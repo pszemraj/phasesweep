@@ -1,12 +1,16 @@
 """Check configuration warnings on the launch-preview surfaces."""
 
+import logging
+from datetime import date
 from pathlib import Path
 
 import pytest
 
 from phasesweep import load_experiment, run_experiment
-from tests.conftest import invoke_cli
-from tests.experiments import phase_payload, write_experiment
+from phasesweep.config.models import experiment_warnings, plan_warnings
+from tests.conftest import REPO, invoke_cli
+from tests.experiments import json_metric, phase_payload, write_experiment
+from tests.plan_helpers import plan_text
 
 
 def test_preview_renders_config_warnings(
@@ -34,8 +38,245 @@ def test_preview_renders_config_warnings(
     )
 
     report = invoke_cli(["validate", str(path)])
+    caplog.set_level(logging.INFO)
     run_experiment(load_experiment(path), dry_run=True)
 
     for text in expected:
         assert text in " ".join(report.output.split())
-        assert any(text in record.getMessage() for record in caplog.records)
+        assert text in " ".join(plan_text(caplog).split())
+
+
+def _warnings(tmp_path: Path, **fields: object) -> list[str]:
+    """Load a config written with ``fields`` and return its experiment-wide warnings."""
+    return experiment_warnings(load_experiment(write_experiment(tmp_path / "sweep.yaml", **fields)))
+
+
+def test_argparse_warns_about_a_list_or_null_value(tmp_path: Path) -> None:
+    """A list or null renders as ``--key=[a,b]`` or ``--key=None``, which argparse parsers do not read back."""
+    (warning,) = _warnings(
+        tmp_path,
+        trainer_config={"milestones": [1, 2]},
+        phases=[phase_payload(name="warm", fixed_overrides={"scheduler": None})],
+    )
+
+    assert "--milestones (trainer_config)" in warning
+    assert "--scheduler (phase 'warm' fixed_overrides)" in warning
+    assert "list or null" in warning
+
+
+def test_a_numeric_looking_string_warns_outside_categorical_choices(tmp_path: Path) -> None:
+    """YAML 1.1 reads ``1e-4`` as text; a trainer_config or fixed_overrides value warns as a choice does."""
+    warnings = _warnings(
+        tmp_path,
+        trainer_config={"optimizer": {"lr": "1e-4"}},
+        phases=[phase_payload(name="warm", fixed_overrides={"decay": "1e-2"})],
+    )
+
+    assert any("'optimizer.lr' in trainer_config is the string '1e-4'" in w for w in warnings)
+    assert any(
+        "'decay' in phase 'warm' fixed_overrides is the string '1e-2'" in w for w in warnings
+    )
+
+
+def test_numeric_strings_in_repeat_values_warn_once_per_phase(tmp_path: Path) -> None:
+    """Each repeat axis with numeric-looking strings names its values in one warning."""
+    path = write_experiment(
+        tmp_path / "sweep.yaml",
+        phases=[
+            phase_payload(
+                name=name,
+                n_trials=2,
+                sampler={"type": "grid"},
+                search_space={},
+                repeats={"key": "seed", "values": values},
+            )
+            for name, values in [("first", ["0", "1"]), ("second", ["0", "1"]), ("ints", [0, 1])]
+        ],
+    )
+    warnings = plan_warnings(load_experiment(path))
+    assert len(warnings) == 2
+    for name, warning in zip(("first", "second"), warnings, strict=True):
+        assert f"phases[{name}].repeats.values" in warning
+        assert "strings, not numbers: '0', '1'" in warning
+
+
+def test_a_placeholder_outside_trainer_config_warns_that_it_stays_literal(tmp_path: Path) -> None:
+    """Only trainer_config expands ``{trial_dir}``; a fixed override or categorical choice keeps the braces."""
+    warnings = _warnings(
+        tmp_path,
+        phases=[
+            phase_payload(
+                name="warm",
+                fixed_overrides={"out": "{trial_dir}/out"},
+                search_space={"tag": {"type": "categorical", "choices": ["{phase}-a", "b"]}},
+            )
+        ],
+    )
+
+    assert any("'out' in phase 'warm' fixed_overrides holds {trial_dir}" in w for w in warnings)
+    assert any("'tag' in phase 'warm' search_space holds {phase}" in w for w in warnings)
+    assert all("Put the value in trainer_config" in w for w in warnings)
+
+
+def _chained(child_space: dict[str, object], **parent: object) -> list[dict[str, object]]:
+    """Build a root phase ``a`` and a phase ``b`` that inherits it and searches ``child_space``."""
+    return [
+        phase_payload(name="a", **parent),
+        phase_payload(name="b", inherits=["a"], search_space=child_space),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("space", "parent", "baseline"),
+    [
+        (
+            {"lr": {"type": "categorical", "choices": [0.001, 0.003]}},
+            {"fixed_overrides": {"lr": 0.0003}},
+            "0.0003",
+        ),
+        ({"lr": {"type": "float", "low": 0.001, "high": 0.01, "log": True}}, {}, "0.0002"),
+    ],
+    ids=["grid-vs-parent-fixed", "range-vs-trainer-config"],
+)
+def test_a_space_without_the_inherited_value_warns(
+    tmp_path: Path, space: dict[str, object], parent: dict[str, object], baseline: str
+) -> None:
+    """A grid or range that excludes the value the inherited phases ran at warns once per phase."""
+    (warning,) = _warnings(
+        tmp_path, trainer_config={"lr": 0.0002}, phases=_chained(space, **parent)
+    )
+
+    assert warning == (
+        f"Phase 'b': search_space lr does not contain {baseline}, the value its inherited "
+        "phases ran at; widen the space or add that value."
+    )
+
+
+@pytest.mark.parametrize(
+    ("phases", "trainer_config"),
+    [
+        (
+            [phase_payload(search_space={"lr": {"type": "float", "low": 0.1, "high": 1.0}})],
+            {"lr": 0.0002},
+        ),
+        (_chained({"lr": {"type": "float", "low": 0.1, "high": 1.0}}), {}),
+        (_chained({"lr": {"type": "int", "low": 0, "high": 8, "step": 2}}), {"lr": 4}),
+        (
+            _chained(
+                {"lr": {"type": "categorical", "choices": [0.1, 0.3]}},
+                fixed_overrides={"lr": 0.3},
+            ),
+            {"lr": 0.0002},
+        ),
+    ],
+    ids=["root", "unknown", "contained", "ancestor-fixed-inside"],
+)
+def test_no_containment_warning_without_an_excluded_inherited_value(
+    tmp_path: Path, phases: list[dict[str, object]], trainer_config: dict[str, object]
+) -> None:
+    """A root phase, a key with no configured value, and a space holding the inherited value stay silent."""
+    assert _warnings(tmp_path, trainer_config=trainer_config, phases=phases) == []
+
+
+@pytest.mark.parametrize("base", [3, date(2024, 1, 1)], ids=["number", "shadowed-date"])
+def test_a_parents_repeat_values_do_not_get_replaced_by_the_trainer_base(
+    tmp_path: Path, base: int | date
+) -> None:
+    """The parent's repeat values displaced the trainer base, so the base was never measured."""
+    phases = _chained(
+        {"fold": {"type": "categorical", "choices": [1, 2]}},
+        n_trials=2,
+        sampler={"type": "grid"},
+        search_space={},
+        repeats={"key": "fold", "values": [1, 2]},
+    )
+    assert (
+        _warnings(
+            tmp_path,
+            override_format="yaml_file",
+            trial_command="cat {config_path}",
+            trainer_config={"fold": base},
+            phases=phases,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize("kind", ["yaml_file", "json_file"])
+@pytest.mark.parametrize("nested", [False, True], ids=["literal", "nested"])
+def test_a_file_baseline_follows_the_actual_nested_override_path(
+    tmp_path: Path, kind: str, nested: bool
+) -> None:
+    """A literal dotted file key supplies no fallback for an override of a separate nested key."""
+    trainer_config: dict[str, object] = {"optimizer.lr": 3}
+    if nested:
+        trainer_config["optimizer"] = {"lr": 5}
+    placeholder = "{config_path}" if kind == "yaml_file" else "{overrides_path}"
+    phases = _chained({"optimizer.lr": {"type": "categorical", "choices": [1, 2]}})
+    baseline = _warnings(
+        tmp_path,
+        override_format=kind,
+        trial_command=f"cat {placeholder}",
+        trainer_config=trainer_config,
+        phases=phases,
+    )
+    if nested:
+        assert len(baseline) == 1
+        assert "optimizer.lr does not contain 5" in baseline[0]
+    else:
+        assert baseline == []
+
+
+def test_a_trainer_base_placeholder_is_not_an_inherited_search_value(tmp_path: Path) -> None:
+    """The parent ran at its substituted dataset name and never at the literal placeholder."""
+    phases = _chained({"dataset": {"type": "categorical", "choices": ["a", "b"]}})
+    assert _warnings(tmp_path, trainer_config={"dataset": "{phase}"}, phases=phases) == []
+
+
+_PACKAGED_CONFIGS = sorted(
+    [
+        *(REPO / "examples").glob("*experiment.yaml"),
+        REPO / "examples" / "example.yaml",
+        *(REPO / "examples" / "tiny_decoder_enwik8").glob("*experiment.yaml"),
+        REPO / "examples" / "tiny_decoder_enwik8" / "repeats.yaml",
+        *(REPO / "examples" / "reference_trainers").glob("*/experiment*.yaml"),
+        *(REPO / "src" / "phasesweep" / "templates").glob("*.yaml"),
+    ]
+)
+
+
+@pytest.mark.parametrize("config", _PACKAGED_CONFIGS, ids=lambda path: str(path.relative_to(REPO)))
+def test_packaged_configs_search_the_values_their_inherited_phases_ran_at(config: Path) -> None:
+    """Every shipped config's later phases search a space that holds what they inherit."""
+    warnings = experiment_warnings(load_experiment(config))
+
+    assert not [warning for warning in warnings if "its inherited phases ran at" in warning]
+
+
+def test_cmaes_warns_when_the_metric_has_bounds(tmp_path: Path) -> None:
+    """CMA-ES ignores feasibility, so it can keep sampling toward a region that breaks the bounds."""
+    (warning,) = _warnings(
+        tmp_path,
+        metric={**json_metric(), "max": 5.0},
+        phases=[phase_payload(name="narrow", sampler={"type": "cmaes", "seed": 0})],
+    )
+
+    assert "Phase 'narrow'" in warning
+    assert "metric.min/metric.max" in warning
+    assert "tpe steers away from infeasible trials and cmaes does not" in warning
+
+
+def test_only_drawn_cmaes_phase_warns_about_constraints(tmp_path: Path) -> None:
+    """A fixed phase never draws from CMA-ES, even when its config names that sampler."""
+    sampler = {"type": "cmaes", "seed": 0}
+    (warning,) = _warnings(
+        tmp_path,
+        constraints=[{"name": "memory", "max": 5, **json_metric("memory")}],
+        phases=[
+            phase_payload(name="fixed", sampler=sampler, search_space={}),
+            phase_payload(name="drawn", sampler=sampler),
+        ],
+    )
+
+    assert "Phase 'drawn'" in warning
+    assert "breaks constraints" in warning

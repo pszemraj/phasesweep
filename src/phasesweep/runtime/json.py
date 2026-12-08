@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping
@@ -206,6 +207,30 @@ def versioned_object(value: object, *, record: str, version: int) -> JsonObject:
     if found != version:
         raise RecordFormatError(f"{record} {format_mismatch(found, version)}")
     return json_object(value)
+
+
+def canonical_json_sha256(value: object) -> str:
+    """Hash a value's sorted-key, compact JSON, the form every recorded identity digest uses.
+
+    Stored fingerprints, study names and lock names hold these digests, so the encoding is fixed.
+
+    :param object value: JSON value; anything else is hashed as its ``str()``.
+    :return str: 64-character hexadecimal digest.
+    """
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def json_text(value: object, *, indent: int | None = None, sort_keys: bool = True) -> str:
+    """Serialize a record the way PhaseSweep writes its JSON files: strict JSON and a final newline.
+
+    :param object value: JSON value.
+    :param int | None indent: Spaces per nesting level, or None for one line.
+    :param bool sort_keys: Sort object keys; the MCP state files keep their insertion order.
+    :raises ValueError: A number is NaN or infinite, which strict readers refuse.
+    :return str: The file's text.
+    """
+    return json.dumps(value, indent=indent, sort_keys=sort_keys, allow_nan=False) + "\n"
 
 
 def dump_json(model: BaseModel) -> JsonObject:

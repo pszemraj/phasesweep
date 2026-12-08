@@ -30,6 +30,7 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
+from phasesweep.runtime.json import canonical_json_sha256
 from tests.conftest import make_experiment, make_trial_context
 
 
@@ -350,7 +351,13 @@ def test_mlflow_capture_is_unreadable_only_when_mlflow_gave_no_answer(
                     errno.ECONNREFUSED, "private endpoint"
                 )
             except RequestsConnectionError as exc:
-                raise MlflowException("private") from (exc if server == "refused-cause" else None)
+                wrapper = exc
+            failure = MlflowException("private")
+            if server == "refused-cause":
+                raise failure from wrapper
+            # An implicit context, which a cause clause would replace and `from None` suppress.
+            failure.__context__ = wrapper
+            raise failure
         if server == "denied":
             raise MlflowException("private", error_code=databricks_pb2.PERMISSION_DENIED)
         if server == "deleted-run":
@@ -566,14 +573,6 @@ def test_json_extractor_reports_missing_or_nonnumeric_values(tmp_path, content, 
     [
         ("result.json", JsonExtractor(type="json", path="result.json", key="x")),
         (
-            "stdout.log",
-            LogRegexExtractor(
-                type="log_regex",
-                file="stdout.log",
-                pattern=r"value=(?P<value>[0-9.]+)",
-            ),
-        ),
-        (
             "result.json",
             JsonEnvelopeExtractor(
                 type="json_envelope",
@@ -583,12 +582,37 @@ def test_json_extractor_reports_missing_or_nonnumeric_values(tmp_path, content, 
             ),
         ),
     ],
-    ids=["json", "log", "envelope"],
+    ids=["json", "envelope"],
 )
 def test_file_extractors_report_invalid_utf8_as_trial_evidence_failure(tmp_path, filename, cfg):
     (tmp_path / filename).write_bytes(b"\xff\xfe")
     with pytest.raises(ExtractorError, match="not valid UTF-8"):
         run_extractor(make_trial_context(tmp_path), cfg)
+
+
+def test_log_regex_matches_around_an_invalid_byte_and_digests_the_original_bytes(tmp_path):
+    """The log reader replaces invalid bytes when matching and records the original bytes and reader revision."""
+    content = b"\xff progress\nvalue=0.5 \xfe\n"
+    (tmp_path / "stdout.log").write_bytes(content)
+    cfg = LogRegexExtractor(
+        type="log_regex", file="stdout.log", pattern=r"value=(?P<value>[0-9.]+)"
+    )
+    provenance: dict[str, object] = {}
+    assert run_extractor(make_trial_context(tmp_path), cfg, provenance=provenance) == 0.5
+    assert provenance["extractor"] == {
+        "kind": "log_regex",
+        "config_sha256": canonical_json_sha256(
+            {**cfg.model_dump(mode="json"), "evaluation_revision": 4}
+        ),
+    }
+    assert provenance["source"] == {
+        "kind": "file",
+        "path": "stdout.log",
+        "sha256": hashlib.sha256(content).hexdigest(),
+        "size_bytes": len(content),
+        "matched_line": 2,
+        "match_count": 1,
+    }
 
 
 @pytest.fixture

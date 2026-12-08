@@ -14,9 +14,9 @@ import phasesweep.engine.evidence as evidence_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Metric
 from phasesweep.config.search import CategoricalParam, Sampler
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import PhaseTrialsFailedError, TrialEvidenceMissingError
 from phasesweep.engine.paths import _last_successful_generation_path
-from phasesweep.engine.selection import PhaseTrialsFailedError, select_winner
+from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import FAILURE_REASON_ATTR, TRIAL_DIR_ATTR, _trial_attempt_dir
 from phasesweep.evidence.evaluation import ExtractorError, evaluate_gates, run_extractor
 from phasesweep.evidence.models import (

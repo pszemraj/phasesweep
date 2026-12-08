@@ -58,6 +58,19 @@ dev = [
     "pre-commit>=3.2",
     "pathlint>=0.3.1",
 ]
+# The reference trainers of docs/development.md. Exact and frozen: a pin moves only as its
+# own change, on a branch that re-runs the trainers. torch comes from the host's own install.
+dev-trainers = [
+    "transformers==5.26.0",
+    "trl==1.19.0",
+    "accelerate==1.16.0",
+    "optax==0.2.9",
+    "flax==0.12.12",
+    "jax==0.12.0.1",
+]
+# torchtitan's datasets pin cannot be met beside the trl and transformers pins above, so the
+# secondary torchtitan trainer installs into an environment of its own.
+dev-trainers-titan = ["torchtitan==0.4.0"]
 
 [project.scripts]
 phasesweep = "phasesweep.cli:main"
@@ -120,10 +133,11 @@ strict_equality = true
 extra_checks = true
 
 [[tool.mypy.overrides]]
-# numpy's bundled stubs use PEP 695 `type` statements, which mypy refuses to
-# parse for a 3.11 target. PhaseSweep never imports numpy; it arrives through
-# Optuna's stubs. Skipping it keeps the 3.11 floor checkable.
-module = ["numpy.*"]
+# numpy's and jax's bundled stubs use PEP 695 syntax, which mypy refuses to
+# parse for a 3.11 target. PhaseSweep imports neither: numpy arrives through
+# Optuna's stubs, and jax, present once the dev-trainers extra is installed,
+# through wandb and scipy. Skipping them keeps the 3.11 floor checkable.
+module = ["numpy.*", "jax.*"]
 follow_imports = "skip"
 follow_imports_for_stubs = true
 
@@ -153,9 +167,10 @@ disallow_any_decorated = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q -m 'not live' --strict-markers"
+addopts = "-q -m 'not live and not reference_trainers' --strict-markers"
 markers = [
     "live: tests that use real host hardware or a live external service; explicit opt-in with -m live",
+    "reference_trainers: the reference trainers of docs/development.md under a real phasesweep run; needs the dev-trainers extra, or dev-trainers-titan and a GPU for torchtitan; explicit opt-in with -m reference_trainers",
     "signals_own_pid: tests that signal pytest's own PID on purpose; lifts that one target from the runner signal guard in tests/conftest.py",
     "integration: slow tests with real process management, durable recovery workflows, or backend integration; excluded from the fast review tier; classification is documented in docs/development.md",
     "contract: tests that pin a cross-module contract; the commit hook and CI run them with -m 'contract and not live'",

@@ -15,8 +15,8 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Constraint
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine import progress
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     DURATION_ATTR,
     FAILURE_REASON_ATTR,

@@ -29,6 +29,7 @@ from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
+    PhaseAbortRefusedError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
 )
@@ -36,7 +37,6 @@ from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.guards import _preflight_existing_studies
 from phasesweep.engine.paths import _attempts_dir, _experiment_dir
 from phasesweep.engine.run import run_experiment
-from phasesweep.engine.selection import PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
@@ -48,6 +48,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
 )
+from phasesweep.engine.study_policy import _record_allocation_context
 from phasesweep.errors import OperatorAction, ProcessCleanupUncertainError
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
@@ -107,6 +108,7 @@ def _claimed_over(
         artifact_root=validated.artifact_root,
         binding_state="bound",
         format_scan_failure=None,
+        journal=None,
         studies=MappingProxyType({name: (study,) for name, study in studies.items()}),
         memory_storage=None,
     )
@@ -203,7 +205,7 @@ def test_mixed_preflight_errors_keep_cleanup_uncertainty_actionable(
             raise ProcessCleanupUncertainError("cleanup uncertain")
         return 0, 0
 
-    monkeypatch.setattr("phasesweep.engine.guards._recover_study_trials", reap)
+    monkeypatch.setattr("phasesweep.engine.cleanup._recover_study_trials", reap)
     monkeypatch.setattr(
         "phasesweep.engine.guards._validate_study_schema",
         lambda _study, **_kwargs: (_ for _ in ()).throw(RuntimeError("schema read failed")),
@@ -249,7 +251,7 @@ def test_preflight_keeps_attempts_reaped_before_a_later_refusal(
         )
         raise ProcessCleanupUncertainError("a later trial's cleanup is uncertain")
 
-    monkeypatch.setattr("phasesweep.engine.guards._recover_study_trials", reap_one_then_refuse)
+    monkeypatch.setattr("phasesweep.engine.cleanup._recover_study_trials", reap_one_then_refuse)
     report = _PreflightCleanupReport()
 
     with pytest.raises(ProcessCleanupUncertainError, match="cleanup is uncertain"):
@@ -268,7 +270,7 @@ def test_registry_storage_failure_marks_cleanup_report_uncertain(
     experiment = make_experiment(workdir=tmp_path / "runs")
     failure = StudyStorageUnavailableError("registry storage unavailable")
     monkeypatch.setattr(
-        "phasesweep.engine.guards._preflight_active_attempts",
+        "phasesweep.engine.cleanup._preflight_active_attempts",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(failure),
     )
     report = _PreflightCleanupReport()
@@ -640,7 +642,7 @@ def test_registry_reads_its_attempt_after_repairing_a_partial_journal_record(
     """A partial final record is cut first, so the attempt is read as on a healthy journal."""
     (tmp_path / "healthy").mkdir()
     (tmp_path / "torn").mkdir()
-    healthy_experiment, healthy_ledger, healthy_entry = _fabricate_registered_journal_attempt(
+    healthy_experiment, _, healthy_entry = _fabricate_registered_journal_attempt(
         tmp_path / "healthy", attempt_id="journal-attempt"
     )
     _preflight_active_attempts(healthy_experiment, _PreflightCleanupReport(), confirm=True)
@@ -651,10 +653,7 @@ def test_registry_reads_its_attempt_after_repairing_a_partial_journal_record(
 
     _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
 
-    (backup,) = ledger.parent.glob(f"{ledger.name}.*.bak")
-    assert backup.read_bytes() == complete + tail
     assert ledger.read_bytes().startswith(complete)
-    assert not list(healthy_ledger.parent.glob(f"{healthy_ledger.name}.*.bak"))
     assert not entry_path.exists()
     assert not healthy_entry.exists()
 
@@ -703,12 +702,13 @@ def test_registry_discards_attempt_whose_journal_ledger_is_gone_without_recreati
 
 
 @pytest.mark.parametrize(
-    "identity_change", [None, "attempt", "generation", "missing-attempt", "missing-generation"]
+    "identity_change",
+    [None, "attempt", "generation", "missing-attempt", "missing-generation", "exited-lifecycle"],
 )
 def test_registry_terminal_cleanup_requires_matching_attempt_identity(
     tmp_path: Path, identity_change: str | None
 ) -> None:
-    """A stale registry entry cannot consume a replacement trial's cleanup evidence."""
+    """A stale registry entry cannot consume a replacement trial's cleanup evidence, nor take a lifecycle claim of exit over the unconfirmed cleanup its terminal trial recorded."""
     experiment = make_experiment(
         experiment="terminal-identity",
         workdir=tmp_path / "runs",
@@ -718,7 +718,17 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
     old_dir.mkdir()
     old_attempt_dir = tmp_path / "old-attempt-records"
     old_attempt_dir.mkdir()
-    write_attempt_lifecycle(old_attempt_dir, attempt_id="old-attempt", state="allocated")
+    if identity_change == "exited-lifecycle":
+        write_attempt_lifecycle(
+            old_attempt_dir,
+            attempt_id="old-attempt",
+            state="exited",
+            ended_by="trainer",
+            return_code=0,
+            cleanup_confirmed=True,
+        )
+    else:
+        write_attempt_lifecycle(old_attempt_dir, attempt_id="old-attempt", state="allocated")
     _register_active_attempt(
         experiment,
         attempt_id="old-attempt",
@@ -764,6 +774,10 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
             _preflight_active_attempts(experiment, report, confirm=True)
         assert exc_info.value.action == OperatorAction.RESTORE_LEDGER
         assert report.uncertain_attempt_ids == {"old-attempt"}
+    elif identity_change == "exited-lifecycle":
+        with pytest.raises(ProcessCleanupUncertainError, match="process identity is missing"):
+            _preflight_active_attempts(experiment, report, confirm=True)
+        assert report.uncertain_attempt_ids == {"old-attempt"}
     else:
         _preflight_active_attempts(experiment, report, confirm=True)
 
@@ -786,8 +800,89 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
             else OperatorAction.INSPECT_LOGS
         )
     assert bool(list(_attempts_dir(experiment).glob("*.json"))) == (
-        identity_change in {"generation", "missing-attempt", "missing-generation"}
+        identity_change
+        in {"generation", "missing-attempt", "missing-generation", "exited-lifecycle"}
     )
+
+
+def test_study_scan_confirms_a_terminal_trial_whose_launch_withheld_its_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A terminal trial whose launch failed before any payload crossed settles from its lifecycle record in the study scan as in the registry scan, also after an interrupted ledger write."""
+    experiment = make_experiment(
+        experiment="withheld-payload",
+        workdir=tmp_path / "runs",
+        storage=f"journal:///{tmp_path / 'ledger.journal'}",
+    )
+    stale = fabricate_stale_trial(experiment, "p", attempt_id="withheld")
+    write_attempt_lifecycle(stale.attempt_dir, attempt_id="withheld", state="launching")
+    [frozen] = stale.study.get_trials(deepcopy=False)
+    optuna.Trial(stale.study, frozen._trial_id).set_user_attr(CLEANUP_CONFIRMED_ATTR, False)
+    stale.study.tell(stale.number, state=optuna.trial.TrialState.FAIL)
+    with monkeypatch.context() as interrupted:
+        real_set_user_attr = optuna.Study.set_user_attr
+
+        def stop_at_ledger(study: optuna.Study, key: str, value: object) -> None:
+            if key == CLEANUP_RECOVERED_TRIALS_ATTR:
+                raise RuntimeError("ledger write stopped")
+            real_set_user_attr(study, key, value)
+
+        interrupted.setattr(optuna.Study, "set_user_attr", stop_at_ledger)
+        with pytest.raises(StudyStorageUnavailableError, match="ledger write stopped"):
+            _recover_study_trials(stale.study, experiment, "p", confirm=True)
+    assert CLEANUP_RECOVERED_TRIALS_ATTR not in stale.study.user_attrs
+
+    report = _PreflightCleanupReport()
+    _recover_study_trials(stale.study, experiment, "p", confirm=True, report=report)
+
+    assert stale.study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [stale.number]
+    assert report.cleanup_recovered_trials == 1
+    assert report.process_actions == {
+        _AttemptRecord(
+            "withheld", stale.attempt_dir, stale.trial_dir, "old-generation", "p", stale.number
+        ): False
+    }
+
+
+def test_registry_settlement_keeps_the_allocation_environment_across_an_interrupted_outcome_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A registered RUNNING trial that recorded no environment takes its allocation's digest before its outcome, as the study scan's does, so an interrupted settlement leaves it for the retry."""
+    experiment = make_experiment(
+        experiment="registry-environment",
+        workdir=tmp_path / "runs",
+        storage=f"journal:///{tmp_path / 'ledger.journal'}",
+    )
+    study = new_phase_study(experiment, "p")
+    _record_allocation_context(study, generation_id="old-generation", trainer_environment="e" * 64)
+    trial = study.ask()
+    trial_dir, attempt_dir = make_stale_trial_dirs(experiment, "p", trial.number, "env-attempt")
+    write_attempt_lifecycle(attempt_dir, attempt_id="env-attempt", state="allocated")
+    _register_active_attempt(
+        experiment,
+        attempt_id="env-attempt",
+        phase_name="p",
+        study_name=study.study_name,
+        trial_number=trial.number,
+        trial_dir=trial_dir,
+        attempt_dir=attempt_dir,
+        generation_id="old-generation",
+    )
+    with monkeypatch.context() as interrupted:
+        patch_rejected_trial_user_attr(interrupted, TRIAL_OUTCOME_ATTR, "outcome write stopped")
+        with pytest.raises(StudyStorageUnavailableError, match="outcome write stopped"):
+            _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
+    [stored] = study.get_trials(deepcopy=False)
+    assert stored.state == optuna.trial.TrialState.RUNNING
+    assert stored.user_attrs[TRAINER_ENV_DIGEST_ATTR] == "e" * 64
+
+    report = _PreflightCleanupReport()
+    _preflight_active_attempts(experiment, report, confirm=True)
+
+    [stored] = study.get_trials(deepcopy=False)
+    assert stored.state == optuna.trial.TrialState.FAIL
+    assert stored.user_attrs[TRAINER_ENV_DIGEST_ATTR] == "e" * 64
+    assert report.recovered_attempt_ids == {"env-attempt"}
 
 
 def test_relative_registry_storage_recovers_from_the_registration_cwd(

@@ -15,12 +15,12 @@ import logging
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import ClassVar, NamedTuple
+from typing import NamedTuple
 
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import phase_draws, sampler_search_space
+from phasesweep.config.search import conditional_member_retries, phase_draws, sampler_search_space
 from phasesweep.engine.attempts import (
     _pending_evidence_refusal,
     _record_stale_trial_outcome,
@@ -44,7 +44,6 @@ from phasesweep.engine.fingerprints import (
     _payload_search_space,
     _recorded_inheritance,
     _same_value,
-    _semantic_payload_digest,
     _stamp_identity,
     _with_search_space,
     extracted_reading,
@@ -53,6 +52,7 @@ from phasesweep.engine.fingerprints import (
     reading_settings,
 )
 from phasesweep.engine.optuna import (
+    _counted_outcome,
     _distribution,
     _draw_positions,
     _measured_trial_count,
@@ -60,7 +60,9 @@ from phasesweep.engine.optuna import (
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_run_state,
+    _trial_target,
     study_named,
+    tpe_feasibility,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
@@ -85,10 +87,8 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
-    _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
-    _counted_outcome,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
     _record_accepted_partial_decision,
@@ -97,9 +97,9 @@ from phasesweep.engine.study_policy import (
     _scheduled_reruns,
     _standing_abort,
     _trial_environment,
-    _undrawn_grid_cells,
+    _undrawn_cells,
 )
-from phasesweep.engine.trial import TrialResult, record_trial_result
+from phasesweep.engine.trial import TrialResult, record_trial_result, result_verdict
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_chain,
@@ -107,9 +107,9 @@ from phasesweep.engine.trial_dirs import (
     directory_launches,
     producing_attempts,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import read_evidence_baseline
-from phasesweep.runtime.json import JsonObject, json_object
+from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
 
 log = logging.getLogger(__name__)
@@ -150,7 +150,7 @@ class Deadline(NamedTuple):
 def _require_reread_time(
     experiment: Experiment, phase: Phase, deadline: Deadline | None, *, exhausted: bool = False
 ) -> None:
-    """Refuse to start or commit a re-read after the invocation's deadline.
+    """Refuse to start another read or accept incomplete evidence after the deadline.
 
     :param Experiment experiment: Current configuration for recovery instructions.
     :param Phase phase: Phase re-reading evidence.
@@ -201,7 +201,7 @@ def adoption_identity(
             continue
         payload = {**record["payload"], READING_KEY: reading}
         candidate = _identity_record(
-            _semantic_payload_digest(payload), payload, list(record["search_spaces"])
+            canonical_json_sha256(payload), payload, list(record["search_spaces"])
         )
         try:
             verdict = _judge_record(
@@ -485,11 +485,9 @@ def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()
         result holds it.
     """
     trials = study.get_trials(deepcopy=False)
-    if len(_finished_trials(trials)) + len(
-        launching
-    ) >= phase.n_trials or _at_accepted_partial_target(
-        _load_accepted_partial_decision(study), phase
-    ):
+    if len(_finished_trials(trials)) + len(launching) >= _trial_target(
+        phase, trials
+    ) or _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
         return None
     by_number = {trial.number: trial for trial in trials}
     for trial in trials:
@@ -836,6 +834,8 @@ def walk(
             policy=measured.policy,
         )
         row = _adopted_row(phase, mirror, slot, match, content, asked, outcome)
+        if row.state == optuna.trial.TrialState.COMPLETE:
+            row.system_attrs.update(tpe_feasibility(phase, experiment, row))
         abort = _abort_decision(
             phase,
             row.number,
@@ -912,9 +912,9 @@ def _evidence_reader(
         :return optuna.trial.FrozenTrial: Carried content or the result of re-reading.
         """
         trial = candidate.owner.trial
+        _require_reread_time(experiment, phase, deadline)
         if not candidate.rereads:
             return candidate.content
-        _require_reread_time(experiment, phase, deadline)
         log.info(
             "Phase %s re-reading trial %d of study %s.",
             phase.name,
@@ -926,9 +926,12 @@ def _evidence_reader(
         physical = trial if owner is None else owner.trial
         seconds = _trainer_seconds(physical)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-        overrides_json = physical.user_attrs.get(OVERRIDES_ATTR)
         # A trainer that failed or timed out holds no result for any reading.
-        if seconds is None or outcome is None or not isinstance(overrides_json, str):
+        if (
+            seconds is None
+            or outcome is None
+            or not isinstance(physical.user_attrs.get(OVERRIDES_ATTR), str)
+        ):
             _require_reread_time(experiment, phase, deadline)
             return trial
         record = None
@@ -950,7 +953,7 @@ def _evidence_reader(
             launched = producing[record.generation_id]
             if isinstance(launched, WinnerIntegrityError):
                 raise ValueError(str(launched))
-            result, _ = read_finished_attempt(
+            result = read_finished_attempt(
                 directory_history(
                     launches,
                     record.trial_dir,
@@ -978,32 +981,34 @@ def _evidence_reader(
                 duration_seconds=seconds,
                 failure_reason=str(exc),
             )
-        _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
-        if result.evidence_unreadable and result.failure_reason is not None:
-            raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
-        attrs = dict(trial.user_attrs)
+        # Successful extraction checks the deadline after reading required evidence and before
+        # optional position and observation reads. Their cleanup can finish after the deadline.
+        if result.metric is None:
+            _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
         # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
         # no rerun; a later retry continues the directory, where the trainer can write it.
         result = replace(result, nothing_to_score=False)
-        attrs.update(record_trial_result(attrs, result, overrides_json=overrides_json))
-        failure = result.failure_reason
-        if failure is None:
+        verdict = result_verdict(result)
+        if verdict is None:
+            assert result.failure_reason is not None
+            raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
+        attrs = dict(trial.user_attrs)
+        attrs.update(record_trial_result(attrs, result))
+        if verdict.cause is None:
             attrs.pop(FAILURE_REASON_ATTR, None)
         else:
-            attrs[FAILURE_REASON_ATTR] = failure
+            attrs[FAILURE_REASON_ATTR] = verdict.cause
         attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
-            outcome.sequence,
-            "success" if failure is None else "failure",
-            metric=result.metric if failure is None else None,
-            cause=failure,
+            outcome.sequence, verdict.outcome, metric=verdict.metric, cause=verdict.cause
         )
         row = copy.copy(trial)
         row.state = (
-            optuna.trial.TrialState.COMPLETE if failure is None else optuna.trial.TrialState.FAIL
+            optuna.trial.TrialState.COMPLETE
+            if verdict.metric is not None
+            else optuna.trial.TrialState.FAIL
         )
-        row.value = result.metric if failure is None else None
+        row.value = verdict.metric
         row.user_attrs = attrs
-        _require_reread_time(experiment, phase, deadline)
         return row
 
     return read
@@ -1083,28 +1088,20 @@ class Adoption:
 
 
 def _write_adopted(
-    experiment: Experiment,
-    phase: Phase,
     study: optuna.Study,
     step: Adopt,
     *,
     launch_follows: bool,
-    deadline: Deadline | None,
 ) -> None:
     """Append one adopted row to the live study, after settling the queued rerun it fills.
 
     Taking a kept attempt launches nothing, so a row records the abort its streak trips only
     when the next slot needs a launch.
 
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
     :param optuna.Study study: The live study.
     :param Adopt step: The row.
     :param bool launch_follows: Whether the slot after this row needs a launch.
-    :param Deadline | None deadline: The deadline a re-read stops at.
-    :raises PhaseTimeoutError: The deadline passed before the row was written.
     """
-    _require_reread_time(experiment, phase, deadline)
     if study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
         # Adoption only gets a slot after the old decision stops governing the target.
         study.set_user_attr(PHASE_DECISION_ATTR, None)
@@ -1154,7 +1151,7 @@ def _partial_replay(
     current = _load_accepted_partial_decision(study)
     if (
         (current is not None and current.trial_target >= phase.n_trials)
-        or finished >= phase.n_trials
+        or finished >= _trial_target(phase, trials)
         or _load_phase_policy_state(study, experiment).abort is not None
     ):
         return None
@@ -1242,7 +1239,6 @@ def carry_partial_decision(study: optuna.Study, replay: _PartialReplay) -> bool:
         finished_trials=finished,
         measured_trials=_measured_trial_count(trials),
         timeout_scope=replay.decision.timeout_scope,
-        recovered_abort_sequence=None,
     )
     return True
 
@@ -1341,7 +1337,7 @@ def adopt_kept_attempts(
         if not retired or not isinstance(first, Adopt):
             pool = []
         else:
-            _record_recovery_boundary(study, phase, _abort_sequence(abort))
+            _record_recovery_boundary(study, phase)
     if pool:
         mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
         read = _evidence_reader(experiment, phase, study, others, deadline, reader_generation_id)
@@ -1351,20 +1347,17 @@ def adopt_kept_attempts(
             """Write and count any held adoption once the following slot is known.
 
             :param bool launch_follows: Whether a new trial follows this row.
-            :raises PhaseTimeoutError: The deadline passed before the held row was written.
             """
             if held:
                 row = held.pop()
-                _write_adopted(
-                    experiment, phase, study, row, launch_follows=launch_follows, deadline=deadline
-                )
+                _write_adopted(study, row, launch_follows=launch_follows)
                 adoption.count(row)
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
 
             :param _Candidate candidate: The attempt filling the next slot.
-            :raises PhaseTimeoutError: The invocation deadline stops the write or re-read.
+            :raises PhaseTimeoutError: The invocation deadline stops the next read.
             :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
             :return optuna.trial.FrozenTrial: The row under the current reading settings.
             """
@@ -1416,8 +1409,8 @@ def launch_batch(
     :return int: Maximum launches before checking kept attempts again.
     """
     trials = study.get_trials(deepcopy=False)
-    remaining = max(0, phase.n_trials - len(_finished_trials(trials)))
-    if undrawn := _undrawn_grid_cells(phase, trials):
+    remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
+    if undrawn := _undrawn_cells(phase, trials):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
         remaining = min(remaining, waiting + undrawn)
     pool, draws = kept_attempts(experiment, phase, study, others)
@@ -1452,6 +1445,8 @@ class AdoptionPlan:
     failed: optuna.Study
     #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
+    #: Extra retry slots if the projected launches fail, by re-read outcome.
+    conditional_reruns: tuple[int, int]
     #: Whether a compatible study's accepted partial boundary carries over.
     partial: bool
 
@@ -1555,15 +1550,17 @@ def plan_adoption(
                     adoption.count(step)
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
             partial = carry_partial_decision(left, replay)
-            projections.append((left, adoption, 0, partial))
+            projections.append((left, adoption, 0, 0, partial))
             continue
         first: optuna.Study | None = None
         last: Adopt | None = None
         abort: JsonObject | None = None
         # Every slot is adopted or launched, so the launches are the finished trials the target
-        # still needs after the adopted ones, unless a stop comes first.
+        # still needs after the adopted ones, unless a stop comes first. The target is read once
+        # the walk has projected the re-reads, since a re-read that fails a repeat member owes it
+        # a retry the target's remainder pays for.
         launches = 0
-        unfilled = phase.n_trials - len(_finished_trials(mirror.get_trials(deepcopy=False)))
+        unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
         stopped = False
         for step in walk(
             experiment,
@@ -1606,29 +1603,56 @@ def plan_adoption(
                 else mirror_study(experiment, phase, mirror, study_name=study_name)
             )
             stopped = abort is not None and launch_follows
+        conditional = 0
         if not stopped:
-            launches = max(0, unfilled)
-        projections.append((first, adoption, launches, False))
-    (complete, adoption, low, partial), (failed, _, high, _) = projections
+            # The walked target less the rows finished before the walk or adopted in it counts
+            # the launches the walk projected as finished rows and every slot left after them.
+            target = _trial_target(phase, mirror.get_trials(deepcopy=False))
+            launches = max(0, target + unfilled)
+            if launches:
+                before_launch = len(_finished_trials(first.get_trials(deepcopy=False)))
+                conditional = conditional_member_retries(
+                    phase, target, max(0, target - before_launch)
+                )
+        projections.append((first, adoption, launches, conditional, False))
+    (complete, adoption, low, low_retries, partial), (failed, _, high, high_retries, _) = (
+        projections
+    )
     return AdoptionPlan(
         adoption=adoption,
         complete=complete,
         failed=failed,
         launches=(low, high),
+        conditional_reruns=(low_retries, high_retries),
         partial=partial,
     )
 
 
-class PendingRereadNotice(PhaseSweepError):
+@dataclass(frozen=True)
+class PendingNotice:
+    """A status notice that a run settles: its diagnosis, its ``fix:`` step, and what it waits on."""
+
+    message: str
+    remediation: str
+    #: Parents whose next winner the phase waits for.
+    parents: tuple[str, ...]
+
+    def __str__(self) -> str:
+        """Return the diagnosis, as a refusal's text reads.
+
+        :return str: :attr:`message`.
+        """
+        return self.message
+
+
+@dataclass(frozen=True)
+class PendingRereadNotice(PendingNotice):
     """A phase not started under the current reading settings, which a run re-reads, not retrains."""
 
-    default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
     #: The value-free sentence the status payload carries (:func:`_pending_notice`).
-    statement: str = ""
+    statement: str
     #: Finished trials the next run re-reads or keeps as recorded, retraining none.
-    finished_trials: int = 0
-    #: Parents whose next winner the re-read waits for.
-    parents: tuple[str, ...] = ()
+    finished_trials: int
 
 
 def _pending_notice(
@@ -1667,14 +1691,13 @@ def _pending_notice(
         statement = (
             f"{opening} ({settings} changed); the next run reuses {trials} without retraining them."
         )
-    notice = PendingRereadNotice(
-        f"{opening} ({format_changed_keys(changes) or 'reading settings'}).",
+    return PendingRereadNotice(
+        message=f"{opening} ({format_changed_keys(changes) or 'reading settings'}).",
         remediation=remediation,
+        statement=statement,
+        finished_trials=rereads,
+        parents=tuple(unsettled),
     )
-    notice.statement = statement
-    notice.finished_trials = rereads
-    notice.parents = tuple(unsettled)
-    return notice
 
 
 def pending_reread(

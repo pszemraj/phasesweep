@@ -2,20 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
-from phasesweep.engine.attempts import (
-    _AttemptRecord,
-    _preflight_active_attempts,
-    _PreflightCleanupReport,
-    _retire_active_attempt,
-)
-from phasesweep.engine.cleanup import _recover_study_trials
+from phasesweep.engine.attempts import _PreflightCleanupReport
+from phasesweep.engine.cleanup import RecoveryPass
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
     StudyFingerprintMismatchError,
@@ -30,17 +24,17 @@ from phasesweep.engine.ledger import (
     read_every_phase_study,
     validate_ledger,
 )
-from phasesweep.engine.optuna import study_named
 from phasesweep.engine.study_policy import (
-    ReachedStudy,
     _reached_study_refusals,
     _validate_study_direction,
     _validate_study_schema,
 )
 from phasesweep.errors import (
+    ForeignPidNamespaceError,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
+    UnsafeProcessCleanupError,
     operator_step,
 )
 
@@ -129,84 +123,63 @@ def _preflight_existing_studies(
         ledger = fresh
     experiment = ledger.experiment
     loaded = ledger.studies
-    studies: dict[str, tuple[optuna.Study, ...]] = {}
     errors: list[Exception] = []
+    recovery = RecoveryPass(experiment, confirm=True, report=report)
     # The registry scan runs FIRST and is independent of the declared phase
     # list, so attempts from renamed/removed phases or changed storage URLs
     # are recovered before any current-config validation or launch.
     try:
-        _preflight_active_attempts(experiment, report, confirm=True)
+        recovery.registry()
     except Exception as exc:
-        if isinstance(exc, (ProcessCleanupUncertainError, StudyStorageUnavailableError)):
-            report.mark_uncertain(exc)
         errors.append(exc)
-    every = [(each, study) for each in experiment.phases for study in loaded.get(each.name, ())]
-    for phase, study in every:
-        recovered: dict[str, _AttemptRecord] = {}
+
+    def settle(phase: Phase, study: optuna.Study) -> bool:
         try:
-            _recover_study_trials(
-                study,
-                experiment,
-                phase.name,
-                confirm=True,
-                report=report,
-                recovered_attempts=recovered,
-            )
-        except Exception as exc:
-            if isinstance(exc, (ProcessCleanupUncertainError, StudyStorageUnavailableError)):
-                report.mark_uncertain(exc)
-            errors.append(exc)
-            continue
-        finally:
-            # A later trial's refusal keeps the evidence of the trials already settled.
-            report.recovered_attempt_ids.update(recovered)
-            report.record_generations(recovered)
-            for attempt_id in recovered:
-                _retire_active_attempt(experiment, attempt_id)
-        try:
-            _validate_known_study_direction(experiment, phase, study)
-            _validate_study_schema(study)
+            recovery.settle(phase.name, study)
         except Exception as exc:
             errors.append(exc)
-        else:
-            studies[phase.name] = (*studies.get(phase.name, ()), study)
-    _refresh_recovered_trials_csv(loaded, experiment, settled=report.settled_studies.values())
+            return False
+        return True
+
+    studies = _checked_studies(experiment, loaded, errors, settle=settle)
+    recovery.refresh_trials_csv(loaded)
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
     # retry ceiling nor the need for a trainer is known, and the run reports pending evidence.
     if not report.unreadable_evidence:
-        known = known_studies(experiment, studies)
-        errors.extend(
-            _reached_study_refusals(
-                experiment,
-                [
-                    ReachedStudy(phase, known[phase.name], siblings=studies[phase.name])
-                    for _, phase in experiment.phases_from(from_phase)
-                    if phase.name in known
-                ],
-            )
-        )
+        errors.extend(_reached_study_refusals(experiment, studies, from_phase=from_phase))
     _raise_collected_errors(errors)
     return studies
 
 
-def known_studies(
-    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> dict[str, optuna.Study]:
-    """Return the studies a launch can name before any phase runs: those of phases that inherit nothing.
+def _checked_studies(
+    experiment: Experiment,
+    loaded: Mapping[str, Sequence[optuna.Study]],
+    errors: list[Exception],
+    *,
+    settle: Callable[[Phase, optuna.Study], bool] | None = None,
+) -> dict[str, tuple[optuna.Study, ...]]:
+    """Check the direction and schema of every existing study, in phase order.
 
     :param Experiment experiment: Current experiment config.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase.
-    :return dict[str, optuna.Study]: The study of each phase that inherits nothing and has one,
-        by phase name.
+    :param Mapping[str, Sequence[optuna.Study]] loaded: Every existing study of each phase.
+    :param list[Exception] errors: Receives each refusal, in study order.
+    :param Callable[[Phase, optuna.Study], bool] | None settle: Runs first on each study and
+        returns False, after recording its own refusal, to skip the checks, defaults to None.
+    :return dict[str, tuple[optuna.Study, ...]]: The studies that passed, by phase name.
     """
-    known: dict[str, optuna.Study] = {}
+    checked: dict[str, tuple[optuna.Study, ...]] = {}
     for phase in experiment.phases:
-        if phase.inherits:
-            continue
-        study = study_named(studies.get(phase.name, ()), phase_study_name(experiment, phase, {}))
-        if study is not None:
-            known[phase.name] = study
-    return known
+        for study in loaded.get(phase.name, ()):
+            if settle is not None and not settle(phase, study):
+                continue
+            try:
+                _validate_known_study_direction(experiment, phase, study)
+                _validate_study_schema(study)
+            except Exception as exc:
+                errors.append(exc)
+            else:
+                checked[phase.name] = (*checked.get(phase.name, ()), study)
+    return checked
 
 
 def _raise_collected_errors(errors: Sequence[Exception]) -> None:
@@ -219,7 +192,9 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     :raises StudyStorageUnavailableError: Every collected refusal is one.
     :raises TrialTargetRefusedError: Every collected refusal is one.
     :raises LaunchEnvironmentError: Every collected refusal is one.
-    :raises ProcessCleanupUncertainError: Every collected refusal is one.
+    :raises ForeignPidNamespaceError: At least one collected refusal is one.
+    :raises UnsafeProcessCleanupError: Every collected refusal is one.
+    :raises ProcessCleanupUncertainError: At least one collected refusal is one.
     :raises PhaseSweepError: The collected refusals are expected but of mixed kinds.
     :raises RuntimeError: At least one collected error is an unexpected
         implementation failure that must retain traceback reporting.
@@ -249,12 +224,23 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     if any(error.remediation for error in routed):
         steps = (operator_step(error) for error in routed)
         remediation = " ".join(dict.fromkeys(step[:1].upper() + step[1:] for step in steps))
+    # Another namespace's processes can be proven gone only from a shell outside it, whatever
+    # else was collected, so one such refusal keeps the aggregate's class and its outside-sandbox
+    # step. Its FIX_CONFIG means the shell recovery runs from, while another refusal's means the
+    # config, so beside another kind no single step speaks for both and the log lists each.
+    foreign = next((error for error in errors if isinstance(error, ForeignPidNamespaceError)), None)
+    if foreign is not None:
+        if not all(isinstance(error, ForeignPidNamespaceError) for error in errors):
+            shared = OperatorAction.INSPECT_LOGS
+        raise ForeignPidNamespaceError(message, action=shared, remediation=remediation) from foreign
+    # A shared subclass keeps its routing.
     for error_type in (
         StudySchemaMismatchError,
         StudyFingerprintMismatchError,
         StudyStorageUnavailableError,
         TrialTargetRefusedError,
         LaunchEnvironmentError,
+        UnsafeProcessCleanupError,
     ):
         if all(isinstance(error, error_type) for error in errors):
             raise error_type(message, action=shared, remediation=remediation) from first

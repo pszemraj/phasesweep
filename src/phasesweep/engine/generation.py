@@ -17,9 +17,8 @@ import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.paths as path_ops
 import phasesweep.engine.provenance as provenance_ops
 import phasesweep.engine.publication as publication_ops
-import phasesweep.engine.publication_validation as validation_ops
 from phasesweep._metadata import __version__
-from phasesweep.config.models import Experiment
+from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import (
     PublicationCommitError,
     PublicationIntegrityError,
@@ -27,7 +26,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.state import PhaseCounts, Winner
-from phasesweep.errors import OperatorAction, as_sentence
+from phasesweep.errors import as_sentence
 from phasesweep.formats import PUBLICATION_POINTER_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_create_text
 from phasesweep.runtime.shutdown import absorb_shutdown_signals, signal_name
@@ -185,21 +184,34 @@ def _publication_holds(experiment: Experiment, winners: Mapping[str, Winner]) ->
     :param Experiment experiment: Experiment whose last-success pointer is resolved.
     :param Mapping[str, Winner] winners: Winners an invocation would publish.
     :return str | None: The published generation id when its publication validates, its
-        recorded fingerprint matches ``experiment`` and its winner files hold exactly these
-        phases with these payloads, else ``None``.
+        recorded fingerprint, metric semantics and phase comments match ``experiment`` and its
+        winner files hold exactly these phases with these payloads, else ``None``.
     """
     validated = publication_ops._resolve_publication_pointer(experiment).validated
     if validated is None or set(validated.winners) != set(winners):
         return None
+    phase_count = len(validated.phase_plan)
     if not _recorded_config_matches(
-        experiment,
-        validated.summary.get("config_fingerprint"),
-        phase_count=len(validated.phase_plan),
+        experiment, validated.summary.get("config_fingerprint"), phase_count=phase_count
+    ):
+        return None
+    # The fingerprint leaves out the metric name and phase comments, and a decoded winner
+    # carries neither, so the labels this run would write are compared with the recorded ones.
+    planned = tuple(
+        publication_ops.PlannedPhase(phase.name, phase.comment)
+        for phase in experiment.phases[:phase_count]
+    )
+    if (
+        validated.metric != _metric_semantics_payload(experiment.metric)
+        or validated.phase_plan != planned
     ):
         return None
     for phase_name, winner in winners.items():
-        payload = artifact_io._winner_payload(experiment, phase_name, winner)
-        if yaml.safe_load(yaml.safe_dump(payload)) != validated.winners[phase_name].payload:
+        written, published = (
+            yaml.safe_load(yaml.safe_dump(artifact_io._winner_payload(experiment, phase_name, w)))
+            for w in (winner, validated.winners[phase_name])
+        )
+        if written != published:
             return None
     return validated.generation_id
 
@@ -305,7 +317,7 @@ def _record_superseded_publication(experiment: Experiment, *, superseding_id: st
     :raises PublicationAccessError: The current pointer cannot be read by the current user.
     :raises OSError: The record could not be written.
     """
-    target = validation_ops._read_pointer_target(experiment)
+    target = publication_ops._read_pointer_target(experiment)
     if target is None or target.generation_id == superseding_id:
         return
     if path_ops._generation_record_path(experiment, target.generation_id).exists():
@@ -343,14 +355,13 @@ def _publish_generation(
     with absorb_shutdown_signals() as absorbed:
         try:
             try:
-                publication = validation_ops._validate_generation(experiment, generation_id)
+                publication = publication_ops._validate_generation(experiment, generation_id)
             except PublicationIntegrityError as exc:
                 # An access failure keeps its own restore step: no rerun publishes until the
                 # permission is back.
                 raise PublicationCommitError(
                     f"{as_sentence(exc)} The last-success pointer was not advanced, so any previous "
-                    "publication still stands; rerunning the same command publishes again.",
-                    action=OperatorAction.RETRY,
+                    "publication still stands; rerunning the same command publishes again."
                 ) from exc
             _record_superseded_publication(experiment, superseding_id=generation_id)
             if publication_hook is not None:

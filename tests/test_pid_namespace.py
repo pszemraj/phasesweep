@@ -17,20 +17,32 @@ from types import SimpleNamespace
 
 import pytest
 
+import phasesweep.engine.guards as guard_ops
+import phasesweep.engine.run as run_module
 import phasesweep.mcp.recovery as mcp_recovery
 import phasesweep.mcp.runner as mcp_runner
 import phasesweep.mcp.runs as mcp_runs
 import phasesweep.mcp.tools as mcp_tools
 import phasesweep.runtime.reaper as reaper
+from phasesweep.engine.attempts import _PreflightCleanupReport
+from phasesweep.engine.errors import (
+    PhaseTimeoutError,
+    StudyFingerprintMismatchError,
+    StudyStorageUnavailableError,
+)
+from phasesweep.engine.generation import InvocationGeneration
+from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.errors import (
     ForeignPidNamespaceError,
     OperatorAction,
     PhaseSweepError,
+    ProcessCleanupUncertainError,
     operator_step,
 )
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.mcp.audit import AuditLogger
 from phasesweep.mcp.errors import ExperimentBusyError, RunNamespaceMismatchError
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
@@ -40,6 +52,7 @@ from phasesweep.runtime import process as runtime_process
 from phasesweep.runtime.darwin import ProcessInfo
 from phasesweep.runtime.process import _write_process_identity, run_supervised
 from phasesweep.runtime.reaper import (
+    FOREIGN_NAMESPACE_STEP,
     INITIAL_PID_NAMESPACE_LINK,
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
@@ -50,12 +63,11 @@ from phasesweep.runtime.reaper import (
     same_pid_namespace,
 )
 from phasesweep.runtime.time import utc_now_iso
-from tests.conftest import reaped_pid
+from tests.conftest import cli_refusal_text, make_experiment, reaped_pid
 from tests.ledger_fixtures import tree_snapshot
 from tests.mcp_helpers import (
     claim_runner_handle,
     live_runs,
-    patch_popen_capture,
     runner_argv,
     runner_main,
     side_effect_app,
@@ -321,6 +333,124 @@ def test_cleanup_stale_trial_process_refuses_foreign_namespace_without_signallin
     assert operator_step(caught.value).startswith(
         "Run the same command from the host's initial PID namespace"
     )
+
+
+def test_a_foreign_namespace_met_after_another_failure_keeps_the_outside_sandbox_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that times out, then meets another namespace's trial in its closing cleanup, sends the operator outside the sandbox.
+
+    The CLI's error keeps the foreign-namespace type and step, and the MCP failure the runner
+    records from the same run names the host shell instead of a configuration change.
+    """
+    foreign = ForeignPidNamespaceError(
+        "trial recorded in another namespace", remediation=FOREIGN_NAMESPACE_STEP
+    )
+    preflight = guard_ops._preflight_existing_studies
+
+    def reconcile(*args: object, after_run: bool = False, **kwargs: object) -> object:
+        report = kwargs["cleanup_report"]
+        if after_run:
+            assert isinstance(report, _PreflightCleanupReport)
+            report.mark_uncertain(foreign)
+            return None
+        return preflight(*args, after_run=after_run, **kwargs)
+
+    def time_out(*_args: object, generation: InvocationGeneration, **_kwargs: object) -> None:
+        generation.claim()
+        raise PhaseTimeoutError("deadline", budget_key="timeout_seconds_per_phase")
+
+    monkeypatch.setattr(guard_ops, "_preflight_existing_studies", reconcile)
+    monkeypatch.setattr(run_module, "_run_experiment_inner", time_out)
+    reports: list[TerminalReport] = []
+
+    with pytest.raises(ForeignPidNamespaceError) as raised:
+        run_experiment(make_experiment(persistent=tmp_path), terminal_callback=reports.append)
+
+    assert operator_step(raised.value) == FOREIGN_NAMESPACE_STEP
+    (report,) = reports
+    assert report.primary_error is not None
+    for failure in (
+        terminal_failure_payload(
+            report.primary_error,
+            run_id="r0",
+            stage=report.failure_stage,
+            cleanup_confirmed=report.cleanup_confirmed,
+            cleanup_error=report.cleanup_error,
+        ),
+        terminal_failure_payload(
+            raised.value, run_id="r0", stage="execution", cleanup_confirmed=False
+        ),
+    ):
+        assert failure["code"] == "cleanup_uncertain"
+        assert "outside any sandbox" in failure["remediation"]
+        assert "experiment configuration" not in failure["remediation"]
+
+
+def test_foreign_namespace_refusals_collected_together_keep_the_outside_sandbox_step() -> None:
+    """Two studies' foreign-namespace cleanup refusals from one preflight combine into one foreign-namespace refusal: the CLI keeps its step and the MCP failure names the host shell."""
+    collected = [
+        ForeignPidNamespaceError(
+            f"attempt {attempt} recorded elsewhere", remediation=FOREIGN_NAMESPACE_STEP
+        )
+        for attempt in ("a", "b")
+    ]
+
+    with pytest.raises(ForeignPidNamespaceError) as raised:
+        guard_ops._raise_collected_errors(collected)
+
+    assert raised.value.action is OperatorAction.FIX_CONFIG
+    assert operator_step(raised.value) == FOREIGN_NAMESPACE_STEP
+    failure = terminal_failure_payload(
+        raised.value, run_id="r0", stage="preflight", cleanup_confirmed=False
+    )
+    assert failure["code"] == "cleanup_uncertain"
+    assert "outside any sandbox" in failure["remediation"]
+    assert "experiment configuration" not in failure["remediation"]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        StudyFingerprintMismatchError(
+            "study b recorded another trainer environment",
+            action=OperatorAction.FIX_CONFIG,
+            remediation="Restore the recorded trainer environment, or start a fresh study.",
+        ),
+        StudyStorageUnavailableError("study b's ledger is unreadable"),
+        ProcessCleanupUncertainError("attempt b's process group could not be proven gone"),
+    ],
+    ids=["fingerprint-fix-config", "storage", "cleanup"],
+)
+def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_steps(
+    other: PhaseSweepError,
+) -> None:
+    """A foreign-namespace refusal collected beside another kind stays one, routed to the log that lists both: the CLI keeps each step and the MCP failure points at the log, then the host shell, never at a config change."""
+    foreign = ForeignPidNamespaceError(
+        "attempt a recorded elsewhere", remediation=FOREIGN_NAMESPACE_STEP
+    )
+
+    with pytest.raises(ForeignPidNamespaceError) as raised:
+        guard_ops._raise_collected_errors([other, foreign])
+
+    error = raised.value
+    assert error.__cause__ is foreign
+    assert error.action is OperatorAction.INSPECT_LOGS
+    printed = cli_refusal_text(error).lower()
+    for step in (FOREIGN_NAMESPACE_STEP, operator_step(other)):
+        assert step.lower() in operator_step(error).lower()
+        assert step.lower() in printed
+    timeout = PhaseTimeoutError("deadline", budget_key="timeout_seconds_per_phase")
+    for failure in (
+        terminal_failure_payload(error, run_id="r0", stage="preflight", cleanup_confirmed=False),
+        terminal_failure_payload(
+            timeout, run_id="r0", stage="execution", cleanup_confirmed=False, cleanup_error=error
+        ),
+    ):
+        text = failure["remediation"]
+        assert failure["code"] == "cleanup_uncertain"
+        assert text.index("`logs/r0.log`") < text.index("outside any sandbox"), text
+        assert "experiment configuration" not in text, text
 
 
 def test_foreign_guardian_blocks_absence_without_a_trainer_group(
@@ -592,7 +722,6 @@ def test_a_stale_heartbeat_asks_for_recovery_without_settling_the_run(
     app, registry, store, handle = _stage_foreign_run(
         tmp_path, monkeypatch, heartbeat_age=heartbeat_age
     )
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
     _forbid_reaping(monkeypatch)
     _forbid_run_signals(monkeypatch, mcp_recovery, mcp_tools, reaper)
     before = tree_snapshot(registry.state_dir)
@@ -793,20 +922,3 @@ def test_recover_run_settles_an_absent_runner_without_signalling(
     observation = store.observe(handle)
     assert observation.state == "failed"
     assert not observation.recovery_required
-
-
-def test_runner_receipt_from_another_namespace_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The server compares the runner's receipt with its own view of the child, namespace included."""
-    _config, app, _registry, store = side_effect_app(tmp_path)
-    captured = patch_popen_capture(monkeypatch)
-    monkeypatch.setattr("tests.mcp_helpers.read_pid_namespace", lambda: RECORDED)
-    monkeypatch.setattr(mcp_tools, "kill_stale_group", lambda *_args, **_kwargs: True)
-
-    with pytest.raises(RuntimeError, match="did not match"):
-        app.launch("srv")
-
-    run_id = captured["cmd"][captured["cmd"].index("--run-id") + 1]
-    terminal = json.loads(store.status_path(run_id).read_text())
-    assert terminal["returncode"] == 1

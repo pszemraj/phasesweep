@@ -16,6 +16,7 @@ from optuna.trial import TrialState
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
     TrackingTargetUnavailableError,
@@ -24,7 +25,6 @@ from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import TerminalReport, run_experiment
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,

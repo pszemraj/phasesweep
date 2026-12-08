@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shlex
 import textwrap
 import threading
@@ -13,6 +14,7 @@ from typing import Literal, TypedDict
 
 import optuna
 import pytest
+from optuna.samplers._base import _CONSTRAINTS_KEY
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
@@ -21,7 +23,13 @@ from phasesweep.config.search import (
     Sampler,
 )
 from phasesweep.engine import phase as phase_module
-from phasesweep.engine.errors import StudyStorageUnavailableError
+from phasesweep.engine.cleanup import RecoveryPass
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
+    StudyStorageUnavailableError,
+)
 from phasesweep.engine.ledger import (
     _resolve_storage,
 )
@@ -38,11 +46,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import (
-    NoFeasibleTrialError,
-    PhaseAbortRefusedError,
-    PhaseTrialsFailedError,
-)
 from phasesweep.engine.state import (
     CLEANUP_CONFIRMED_ATTR,
     CLEANUP_RECOVERED_TRIALS_ATTR,
@@ -67,6 +70,7 @@ from phasesweep.engine.trial import (
 from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
+    UnsafeProcessCleanupError,
 )
 from phasesweep.evidence.models import (
     Gate,
@@ -75,6 +79,7 @@ from phasesweep.evidence.models import (
     WandbSummaryRequiredGate,
 )
 from phasesweep.formats import TRIAL_OUTCOME_SCHEMA_VERSION
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime import process as process_module
 from phasesweep.runtime import remote_worker
 from phasesweep.runtime.process import (
@@ -580,6 +585,80 @@ def test_persistent_outcome_write_failure_leaves_trial_running_until_recovery(
         assert launches.read_text().splitlines() == ["0", "1"]
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("value", "fixed", "feasibility"),
+    [
+        pytest.param(0.5, False, (0.0,), id="inside-bounds"),
+        pytest.param(1.0, False, (1.0,), id="outside-metric-bound"),
+        pytest.param(0.5, True, None, id="fixed"),
+    ],
+)
+def test_tpe_feasibility_is_retained_in_stale_trial_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value: float,
+    fixed: bool,
+    feasibility: tuple[float] | None,
+) -> None:
+    """Recovery keeps the measured trial's feasibility for TPE when the phase samples a search space.
+
+    :param Path tmp_path: Directory for the trainer, journal and artifacts.
+    :param pytest.MonkeyPatch monkeypatch: Fixture used to interrupt the outcome write.
+    :param float value: Objective reported by the trainer.
+    :param bool fixed: Whether the phase runs a fixed configuration.
+    :param tuple[float] | None feasibility: Expected stored constraint, or None when absent.
+    """
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path, value=value),
+        metric=bounded_metric(min=0.25, max=0.75),
+        n_trials=1,
+        sampler={"type": "tpe", "seed": 7},
+        search_space={} if fixed else {"x": IntParam(type="int", low=0, high=10)},
+        fixed_overrides={"x": 0} if fixed else {},
+    )
+    with monkeypatch.context() as interrupted:
+        patch_rejected_trial_user_attr(interrupted, TRIAL_OUTCOME_ATTR, "outcome write stopped")
+        with pytest.raises(StudyStorageUnavailableError, match="The trial stays RUNNING"):
+            run_experiment(experiment)
+
+    (stale,) = phase_trials(experiment)
+    assert stale.state is optuna.trial.TrialState.RUNNING
+    assert _CONSTRAINTS_KEY not in stale.system_attrs
+
+    recovery = RecoveryPass(experiment, confirm=True)
+    recovery.registry()
+
+    assert recovery.report.retained_results == 1
+    (settled,) = phase_trials(experiment)
+    assert settled.number == stale.number
+    assert settled.state is optuna.trial.TrialState.COMPLETE
+    assert settled.value == value
+    if feasibility is None:
+        assert _CONSTRAINTS_KEY not in settled.system_attrs
+    else:
+        assert tuple(settled.system_attrs[_CONSTRAINTS_KEY]) == feasibility
+
+
+def _assert_settled_cleanup_abort(error: PhaseAbortRefusedError, target: int) -> None:
+    """Assert the CLI and the MCP word a confirmed cleanup abort alike: no streak, no recovery, a raised target.
+
+    :param PhaseAbortRefusedError error: The refusal of the phase whose cleanup is now confirmed.
+    :param int target: The target the phase aborted at.
+    """
+    cli = cli_refusal_text(error)
+    mcp = terminal_failure_payload(error, run_id="r0", stage="preflight", cleanup_confirmed=True)
+    assert "aborted for unconfirmed trial cleanup, which is now confirmed" in cli
+    assert f"phases[p].n_trials above {target}" in cli
+    assert "for unconfirmed trial cleanup" in mcp["remediation"]
+    assert "that cleanup is now settled" in mcp["remediation"]
+    assert "`phases[p].n_trials` above the target it aborted at" in mcp["remediation"]
+    for text in (cli, mcp["remediation"]):
+        for wrong in ("recover-run", "streak", "max_consecutive_failures"):
+            assert wrong not in text, text
+
+
 @pytest.mark.parametrize("cleanup_attr_persists", [True, False])
 @pytest.mark.parametrize("identity_persists", [True, False])
 @pytest.mark.integration
@@ -674,8 +753,9 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
         # launch without a cleanup verdict and only the recorded abort remains.
         assert list(_attempts_dir(_exp(2)).glob("*.json")) == []
         assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [unsafe_trial.number]
-        with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+        with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as settled:
             run_experiment(_exp(2))
+        _assert_settled_cleanup_abort(settled.value, 2)
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(_exp(3))
         return
@@ -689,6 +769,11 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     assert "First confirm the cleanup:" in message
     assert "phasesweep run" in message and "phasesweep mcp recover-run" in message
     assert "Then raise phases[p].n_trials above 2" in message
+    awaiting = terminal_failure_payload(
+        previewed.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )["remediation"]
+    assert awaiting.index("`recover-run`") < awaiting.index("`phases[p].n_trials`")
+    assert "streak" not in awaiting and "max_consecutive_failures" not in awaiting
     # A preview of the larger target refuses the same way, as the live run below does,
     # and asks only for the cleanup that target still waits on.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as raised:
@@ -716,8 +801,7 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     # Once the preflight has confirmed cleanup, only the target is left to raise.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as confirmed:
         run_experiment(_exp(2))
-    assert "phases[p].n_trials above 2" in cli_refusal_text(confirmed.value)
-    assert "mcp recover-run" not in cli_refusal_text(confirmed.value)
+    _assert_settled_cleanup_abort(confirmed.value, 2)
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(_exp(3))
 
@@ -834,6 +918,27 @@ def test_metric_outside_bounds_is_complete_and_infeasible(tmp_path: Path) -> Non
     )
     with pytest.raises(NoFeasibleTrialError, match="aborted"):
         run_experiment(always_out)
+
+
+def test_sdk_worker_logs_supervision_notice_before_cleanup_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A supervision warning is visible even when the tracker worker cannot confirm cleanup."""
+    notice = "Lease guardian exited while the process group stayed alive."
+    result = ProcessResult(-1, False, 123, 0.1, cleanup_confirmed=False, notices=(notice,))
+    monkeypatch.setattr(process_module, "run_supervised", lambda *args, **kwargs: result)
+    with pytest.raises(UnsafeProcessCleanupError):
+        run_worker(
+            {},
+            tmp_path / "worker.py",
+            "wandb",
+            statuses=frozenset(),
+            run_id="a",
+            attempt_dir=tmp_path,
+            environment={},
+            deadline=time.monotonic() + 10,
+        )
+    assert ("phasesweep.runtime.remote_worker", logging.WARNING, notice) in caplog.record_tuples
 
 
 @pytest.mark.parametrize("no_user_site", [0, 1])

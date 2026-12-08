@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import shutil
 import statistics
 from pathlib import Path
@@ -20,6 +21,7 @@ from phasesweep.config.search import (
     Sampler,
     sampler_search_space,
 )
+from phasesweep.engine.attempts import _PreflightCleanupReport, _tell_recovered_trial
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _build_sampler, _suggest
 from phasesweep.engine.paths import (
@@ -29,11 +31,15 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import (
+    experiment_status,
     read_result,
     read_status,
     read_trial_tables,
 )
+from phasesweep.mcp.redaction import status_payload
+from phasesweep.mcp.snapshots import RunResultSnapshot, capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.terminal import REPORT_LOGGER
 from tests.conftest import (
     make_experiment,
     write_trainer,
@@ -281,6 +287,96 @@ def test_trial_tables_label_repeat_groups_and_star_every_winning_member(tmp_path
         assert [row["repeat_group"] for row in csv.DictReader(handle)] == [
             str(row["repeat_group"]) for row in table.rows
         ]
+
+
+@pytest.mark.integration
+def test_trial_tables_group_rows_by_the_repeat_key_the_study_recorded(tmp_path: Path) -> None:
+    """An edit to repeats.key leaves status --trials grouping the study's rows as selection does."""
+    published, _ = _repeats_publication(tmp_path)
+    edited = published.model_copy(
+        update={"phases": [_repeats_phase(repeats=Repeats(key="y", values=[0, 1, 2]))]}
+    )
+
+    (table,) = read_trial_tables(edited).phases
+
+    assert [row["repeat_group"] for row in table.rows] == [2, 2, 2, 5, 5, 5]
+
+
+@pytest.mark.integration
+def test_status_reports_the_target_the_engine_completes_at(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Retry headroom past whole repeat groups lapses in status once no failed member owes one."""
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=_seed_trainer(tmp_path), phases=[_repeats_phase(n_trials=4)]
+    )
+    with caplog.at_level(logging.INFO, logger=REPORT_LOGGER):
+        run_experiment(experiment)
+    lines = [str(r.msg) for r in caplog.records if r.name == REPORT_LOGGER]
+    counts = [line.split()[7] for line in lines if "COMPLETE" in line.split()]
+    assert counts == ["1/3", "2/3", "3/3"]
+
+    (cli_phase,) = experiment_status(experiment)["phases"]
+    assert (cli_phase["trials"], cli_phase["n_trials"]) == ({"COMPLETE": 3}, 3)
+    (table,) = read_trial_tables(experiment).phases
+    assert (table.finished, table.target) == (3, 3)
+    frozen = RunResultSnapshot.model_validate(capture_result_snapshot(experiment)).status
+    (mcp_phase,) = status_payload(
+        "exp",
+        frozen,
+        {"run_id": "run"},
+        tracking_delivery=None,
+        result_source="frozen_run_snapshot",
+        elapsed_seconds=None,
+    )["phases"]
+    assert (mcp_phase["target_finished_trials"], mcp_phase["remaining_trials"]) == (3, 0)
+
+
+@pytest.mark.integration
+def test_a_phase_without_a_study_reports_the_target_the_engine_completes_at(
+    tmp_path: Path,
+) -> None:
+    """Status and the trial table report a seeded random repeats target the way the run will print it before the phase starts."""
+    trainer = _seed_trainer(tmp_path)
+    first = Phase(name="a", n_trials=1)
+    run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[first]))
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, phases=[first, _repeats_phase(n_trials=4)]
+    )
+
+    (_, fresh) = experiment_status(experiment)["phases"]
+    (_, empty) = read_trial_tables(experiment).phases
+
+    assert (fresh["n_trials"], empty.target) == (3, 3)
+
+
+def test_a_recovered_trial_line_counts_against_the_effective_target(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Recovery's trial line reads 3/3 for a repeats phase whose n_trials sits one above a group."""
+    experiment = make_experiment(persistent=tmp_path, phases=[_repeats_phase(n_trials=4)])
+    phase = experiment.phases[0]
+    study = optuna.create_study()
+    for number in range(2):
+        study.add_trial(
+            optuna.trial.create_trial(
+                value=float(number),
+                params={"x": number},
+                distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+            )
+        )
+    stale = study.ask().number
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=REPORT_LOGGER):
+        _tell_recovered_trial(
+            study,
+            study.get_trials(deepcopy=False)[stale],
+            1.0,
+            _PreflightCleanupReport(),
+            (phase, experiment),
+        )
+    (line,) = [str(r.msg) for r in caplog.records if r.name == REPORT_LOGGER]
+    assert "  3/3  " in line
 
 
 @pytest.mark.integration

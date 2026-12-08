@@ -173,6 +173,8 @@ def winners_payload(
                     "operator can inspect show-winners for which one."
                 ),
                 "edge_advisory_status": view.edge_advisory_status,
+                # Value-free under every policy, as run_result_snapshot stores it.
+                "inherited_advisory": view.inherited_advisory,
                 "interrupted_reruns": view.interrupted_reruns,
                 "interrupted_reruns_earlier_attempt": view.interrupted_reruns_earlier_attempt,
                 "winner_interrupted_rerun": view.winner_interrupted_rerun,

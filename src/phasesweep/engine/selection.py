@@ -11,21 +11,27 @@ import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
 
 import optuna
 
-from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, SearchParam
+from phasesweep.config.composition import inherited_baselines, winner_overrides
+from phasesweep.config.models import Experiment, Phase, _trial_command_fields
+from phasesweep.config.search import CategoricalParam, SearchParam, grid_cardinality
 from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
 from phasesweep.engine.confound import _assess_population, _describe_flagged
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
+    PhaseTrialsInfeasibleError,
+    TrialEvidenceMissingError,
+)
 from phasesweep.engine.evidence import (
     _selection_candidate_identity,
     _trial_objective_provenance,
     _verify_winner_evidence,
 )
+from phasesweep.engine.fingerprints import _inherited_override_payload, _semantic_phase_dump
 from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
@@ -48,9 +54,8 @@ from phasesweep.engine.repeats import (
     noise_band,
     observed_means,
     ranked_group,
-    recorded_repeat_axis,
-    repeat_axis,
     standing_repeat_attempts,
+    study_repeat_axis,
 )
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -66,7 +71,6 @@ from phasesweep.engine.state import (
     Winner,
     _failure_reason_starts,
     _finished_trials,
-    _recorded_identity,
     _recorded_trial_dir,
     _validate_observed_block,
     constraint_attr,
@@ -74,6 +78,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _failure_advice,
     _PhasePolicyState,
+    _raise_answer,
     _raised_target_step,
     _recovery_action,
     _recovery_advice,
@@ -88,14 +93,15 @@ from phasesweep.errors import (
     REJUDGE_BOUNDS_STEP,
     STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,
-    PhaseSweepError,
     ProcessCleanupUncertainError,
     as_sentence,
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.json import float_or_none, json_map
+from phasesweep.runtime.commands import compose_trainer_input, trial_substitutions
+from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_map
 from phasesweep.runtime.terminal import (
+    PhaseWarning,
     display_path,
     objective_text,
     param_facts,
@@ -135,36 +141,6 @@ def _no_feasible_remedy(
     return f"{evidence} {advice}"
 
 
-class NoFeasibleTrialError(PhaseSweepError):
-    """Raised when no trial in a completed phase satisfies all constraints."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-
-class PhaseTrialsFailedError(NoFeasibleTrialError):
-    """A counted trial failed, so the phase holds no winner."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-
-class PhaseTrialsInfeasibleError(NoFeasibleTrialError):
-    """Only infeasible trials kept the phase from a winner."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-
-class ReplayWithoutFeasibleTrialError(NoFeasibleTrialError):
-    """The run launched no trial and the recorded trials it replayed hold no feasible one."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-
-class PhaseAbortRefusedError(PhaseSweepError):
-    """Raised when a phase's recorded abort or failure streak stops a run before any trial."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
-
-
 def _phase_refusal(
     experiment: Experiment,
     phase: Phase,
@@ -183,20 +159,34 @@ def _phase_refusal(
     if abort is None or retired:
         return None
     advice = _recovery_advice(experiment, phase, study, abort)
+    trials = study.get_trials(deepcopy=False)
+    answer = _raise_answer(phase, trials, abort)
+    policy = abort["policy"]
+    assert isinstance(policy, str)  # an abort, recorded or replayed, names its policy
     if policy_state.abort is None:
-        # A replayed streak meets the current limit, so only a raised n_trials retires it.
+        # A replayed streak meets the current limit and awaits no cleanup: a config change retires it.
         return PhaseAbortRefusedError(
             f"Phase {phase.name!r} has {abort['consecutive_failures']} consecutive "
             f"failed/infeasible trials, which meets "
             f"max_consecutive_failures={phase.max_consecutive_failures}.",
             action=OperatorAction.FIX_CONFIG,
             remediation=advice,
+            phase=phase.name,
+            abort_policy=policy,
+            retiring_raise=answer.retiring_raise,
+            exhausted_target=answer.exhausted_target,
+            raised_n_trials=answer.raised_n_trials,
         )
     return PhaseAbortRefusedError(
         f"Phase {phase.name!r} previously aborted at its accepted "
         f"n_trials={abort['trial_target']}: {as_sentence(abort['cause'])}",
         action=_recovery_action(study, abort),
         remediation=advice,
+        phase=phase.name,
+        abort_policy=policy,
+        retiring_raise=answer.retiring_raise,
+        exhausted_target=answer.exhausted_target,
+        raised_n_trials=answer.raised_n_trials,
     )
 
 
@@ -210,7 +200,55 @@ class _GroupRanking:
     members: dict[int, list[tuple[optuna.trial.FrozenTrial, float]]]
     standing: dict[int, list[optuna.trial.FrozenTrial]]
     incomplete_group: list[int]
-    incomplete_groups: int
+
+
+@dataclass(frozen=True)
+class StudyRanking:
+    """One phase study ranked as recorded: the winning trial or group, and what it left out."""
+
+    trials: list[optuna.trial.FrozenTrial]
+    #: The study's repeat groups, complete and not, or ``None`` when it has no repeat axis.
+    groups: _GroupRanking | None
+    #: Every trial, or complete-group member, that ranks, with the value it ranks by.
+    scored: list[tuple[optuna.trial.FrozenTrial, float]]
+    #: The winning trial, or the winning group's members ascending; empty when nothing ranks.
+    members: list[tuple[optuna.trial.FrozenTrial, float]]
+    #: The winning group, when the phase has repeats and one ranks.
+    group: RankedGroup | None
+
+
+def rank_study(study: optuna.Study, experiment: Experiment, phase: Phase | None) -> StudyRanking:
+    """Rank a study's feasible COMPLETE trials, or its complete repeat groups, and pick the best.
+
+    An exact tie in the signed value goes to the lowest draw position. A study with a
+    recorded identity ranks its own repeat groups, so a sibling's new config cannot regroup it.
+
+    :param optuna.Study study: Study of the phase being ranked.
+    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
+    :param Phase | None phase: Phase supplying the repeat axis of a study without a record, or
+        ``None`` to rank single trials.
+    :return StudyRanking: The ranking, whose ``members`` is empty when nothing ranks.
+    """
+    trials = study.get_trials(deepcopy=False)
+    axis = None if phase is None else study_repeat_axis(study, phase)
+    groups = None if axis is None else _rank_groups(trials, experiment, axis)
+    scored = (
+        [(t, value) for t in trials if (value := _ranked_value(t, experiment)) is not None]
+        if groups is None
+        else [pair for group in groups.groups for pair in groups.members[group.representative]]
+    )
+    if not scored:
+        return StudyRanking(trials, groups, scored, [], None)
+    positions = _draw_positions(trials)
+    sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
+    if groups is None:
+        best = min(scored, key=lambda pair: (sign * pair[1], positions[pair[0].number]))
+        return StudyRanking(trials, groups, scored, [best], None)
+    winning = min(
+        groups.groups,
+        key=lambda group: (sign * group.aggregate, min(positions[n] for n in group.numbers)),
+    )
+    return StudyRanking(trials, groups, scored, groups.members[winning.representative], winning)
 
 
 def select_winner(
@@ -218,19 +256,19 @@ def select_winner(
     experiment: Experiment,
     *,
     phase_name: str | None = None,
+    inherited: Mapping[str, Winner] | None = None,
     emit_advisories: bool = True,
     verify_evidence: bool = False,
 ) -> Winner:
-    """Select the best feasible COMPLETE trial, or complete repeat group, and assess its confounds.
-
-    An exact tie in the signed value goes to the lowest draw position. A study with a
-    recorded identity ranks its own repeat groups, so a sibling's new config cannot regroup it.
+    """Materialize the winner :func:`rank_study` picks, with its evidence and confounds.
 
     :param optuna.Study study: Study of the phase whose winner is selected.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param str | None phase_name: Phase supplying repeat axis, advisories and retry step, or
         ``None`` for none of them.
-    :param bool emit_advisories: Whether to log the confound, edge and cost advisories.
+    :param Mapping[str, Winner] | None inherited: The phase's parents' winners, for the
+        inherited-configuration advisory, defaults to None.
+    :param bool emit_advisories: Whether to log the confound, edge, cost and inherited-configuration advisories.
     :param bool verify_evidence: Whether to verify the selected files and warn on environment drift.
     :raises NoFeasibleTrialError: No COMPLETE trial within every bound, or no complete group.
     :raises TrialEvidenceMissingError: A winning trial's gates, provenance or observed values
@@ -238,52 +276,36 @@ def select_winner(
     :return Winner: The winning trial or group before composing inherited overrides.
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
-    repeats = None
-    if phase is not None:
-        identity = _recorded_identity(study)
-        repeats = (
-            repeat_axis(phase.repeats, phase.sampler.type)
-            if identity is None
-            else recorded_repeat_axis(identity)
-        )
-    trials = study.get_trials(deepcopy=False)
-    ranking = None if repeats is None else _rank_groups(trials, experiment, repeats)
-    scored = (
-        [(t, value) for t in trials if (value := _ranked_value(t, experiment)) is not None]
-        if ranking is None
-        else [pair for group in ranking.groups for pair in ranking.members[group.representative]]
-    )
-    if not scored:
+    ranking = rank_study(study, experiment, phase)
+    trials, ranked, winning = ranking.trials, ranking.groups, ranking.group
+    if not ranking.members:
         message = "No completed trials in phase."
-        if ranking is not None:
-            size, incomplete = len(ranking.axis.values), ranking.incomplete_groups
+        if ranked is not None:
+            size, incomplete = len(ranked.axis.values), len(ranked.standing) - len(ranked.groups)
             message = (
                 f"No complete repeat group: a configuration ranks only when all {size} trials "
-                f"(one per repeats.values of {ranking.axis.key!r}) are COMPLETE, feasible and "
+                f"(one per repeats.values of {ranked.axis.key!r}) are COMPLETE, feasible and "
                 f"within bounds; {plural(incomplete, 'group')} "
                 f"{'was' if incomplete == 1 else 'were'} incomplete."
             )
         failed = any(_trial_run_state(trial) == "FAIL" for trial in trials)
+        answer = None if phase is None else _raise_answer(phase, trials, None)
         raise (PhaseTrialsFailedError if failed else PhaseTrialsInfeasibleError)(
             message + _metric_bounds_note(trials, experiment),
             remediation=_no_feasible_remedy(experiment, trials, phase),
+            phase=phase_name,
+            exhausted_target=None if answer is None else answer.exhausted_target,
+            raised_n_trials=(
+                answer.raised_n_trials if answer is not None and experiment.persistent else None
+            ),
         )
 
-    survivors = [trial for trial, _ in scored]
-    positions = _draw_positions(trials)
-    sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
-    winning: RankedGroup | None = None
+    survivors = [trial for trial, _ in ranking.scored]
+    best, metric = ranking.members[-1]
     record: RepeatsRecord | None = None
-    if ranking is None:
-        best, metric = min(scored, key=lambda pair: (sign * pair[1], positions[pair[0].number]))
-    else:
-        winning = min(
-            ranking.groups,
-            key=lambda group: (sign * group.aggregate, min(positions[n] for n in group.numbers)),
-        )
-        members = ranking.members[winning.representative]
-        best, metric = members[-1][0], winning.aggregate
-        record = _repeats_record(members, winning, ranking.axis, experiment)
+    if ranked is not None and winning is not None:
+        metric = winning.aggregate
+        record = _repeats_record(ranking.members, winning, ranked.axis, experiment)
 
     gates: object = []
     if (raw_gates := best.user_attrs.get(GATES_ATTR)) is not None:
@@ -307,7 +329,7 @@ def select_winner(
         if t is not best:
             with contextlib.suppress(TrialEvidenceMissingError):
                 provenance[t.number] = _trial_objective_provenance(t)
-    groups = None if ranking is None else ranking.groups
+    groups = None if ranked is None else ranked.groups
     extractor = experiment.metric.extractor
     confound = _assess_population(
         trials,
@@ -318,9 +340,9 @@ def select_winner(
             _load_generation_code_revision, _experiment_dir(experiment)
         ),
         revision_sources=_ranked_revision_sources(study, trials, survivors),
-        axis=repeats,
+        axis=None if ranked is None else ranked.axis,
         groups=groups,
-        incomplete_group=() if ranking is None else ranking.incomplete_group,
+        incomplete_group=() if ranked is None else ranked.incomplete_group,
         best_value_select=(
             extractor.select
             if isinstance(extractor, MlflowExtractor) and extractor.select in ("min", "max")
@@ -329,7 +351,9 @@ def select_winner(
     )
     flagged = _describe_flagged(confound, winner_trial=best.number, trials=trials, groups=groups)
     if flagged and emit_advisories:
-        log.warning("[%s] %s", phase_name or study.study_name, "; ".join(flagged))
+        log.warning(PhaseWarning(phase_name or study.study_name, "; ".join(flagged)))
+    environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
+    advisory_facts: list[str] = []
     if phase is not None and emit_advisories:
         params = best.params if winning is None else winning.params
         edge = _edge_advisory(phase, trials, params, persistent=experiment.persistent)
@@ -338,11 +362,14 @@ def select_winner(
             if winning is None or groups is None
             else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
         )
-        for advisory in (edge, cost):
+        start = _inherited_advisory(
+            experiment, phase, metric, inherited or {}, trainer_env_digest=environment_digest
+        )
+        for advisory in (edge, cost, start):
             if advisory is not None:
-                log.warning("[%s] %s", phase.name, advisory)
+                log.warning(PhaseWarning(phase.name, advisory.text))
+                advisory_facts.append(advisory.fact)
 
-    environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
     winner = Winner(
         trial_number=best.number,
         params={
@@ -369,6 +396,7 @@ def select_winner(
             else observed_means([member["observed"] for member in record["members"]])
         ),
         repeats=record,
+        advisory_facts=tuple(advisory_facts),
     )
     if verify_evidence:
         assert phase is not None
@@ -382,13 +410,33 @@ def select_winner(
     return winner
 
 
+@dataclass(frozen=True)
+class Advisory:
+    """What a selection found about its winner, and the clauses that follow the finding.
+
+    ``show-winners`` and MCP results carry :attr:`text`; the run summary names only the fact.
+    """
+
+    fact: str
+    #: The clauses after the fact: the remedies, or the note that the winner is unchanged.
+    rest: tuple[str, ...] = ()
+
+    @property
+    def text(self) -> str:
+        """Join the fact to the clauses after it with ``; ``.
+
+        :return str: The whole advisory.
+        """
+        return "; ".join([self.fact, *self.rest])
+
+
 def _cost_advisory(
     phase: Phase,
     winner: RankedGroup,
     groups: Sequence[RankedGroup],
     *,
     goal: typing.Literal["minimize", "maximize"],
-) -> str | None:
+) -> Advisory | None:
     """Describe a cheaper configuration within one standard error of the winner's mean.
 
     The standard error uses the tie check's :func:`phasesweep.engine.repeats.noise_band`.
@@ -398,7 +446,7 @@ def _cost_advisory(
     :param Sequence[RankedGroup] groups: Complete feasible configuration groups.
     :param typing.Literal["minimize", "maximize"] goal: Objective direction for breaking cost ties.
     :raises ValueError: The groups rank by median, which the cost-key validator refuses.
-    :return str | None: Advisory text, or ``None`` without a cheaper group or a cost key.
+    :return Advisory | None: The advisory, or ``None`` without a cheaper group or a cost key.
     """
     key = phase.cost_key
     if key is None:
@@ -424,13 +472,14 @@ def _cost_advisory(
     cheapest = min(eligible, key=lambda group: (cost(group), sign * group.aggregate, group.numbers))
     if cost(cheapest) < cost(winner):
         # The params carry the cheaper cost, so the winner's one value says by how much.
-        return (
+        return Advisory(
             f"cost advisory: "
             f"{' '.join(param_facts(cheapest.params))}"
             " is cheaper than the "
             f"winner's {key}={param_text(winner.params[key])}, with a mean within one standard "
             f"error of the winner's (gap {objective_text(abs(cheapest.aggregate - winner.aggregate))}"
-            f", standard error {objective_text(winner_se)}); the selected winner is unchanged"
+            f", standard error {objective_text(winner_se)})",
+            ("the selected winner is unchanged",),
         )
     return None
 
@@ -463,7 +512,7 @@ def _edge_advisory(
     params: Mapping[str, object],
     *,
     persistent: bool,
-) -> str | None:
+) -> Advisory | None:
     """Say which searched numeric parameters no finished trial tried beyond the winner's value.
 
     A parameter qualifies when its winning value is the lowest or highest of at least three
@@ -473,8 +522,8 @@ def _edge_advisory(
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
     :param Mapping[str, object] params: The winning params, the winning group's for repeats.
     :param bool persistent: Whether subsequent runs can keep the finished trials.
-    :return str | None: One clause per qualifying parameter plus the remedy for each configured
-        end reached, or ``None`` when none qualifies.
+    :return Advisory | None: One clause per qualifying parameter as the fact, then the remedy for
+        each configured end reached, or ``None`` when none qualifies.
     """
     finished = _finished_trials(trials)
     clauses: list[str] = []
@@ -505,46 +554,185 @@ def _edge_advisory(
             f"(tried {param_text(tried[0])}..{param_text(tried[-1])}, {place})"
         )
         if at_end:
-            remedies[_edge_remedy(phase, param, persistent=persistent)] = None
+            remedies[_search_further(phase, [name], persistent=persistent, beyond=True)] = None
     if not clauses:
         return None
-    return "; ".join(["no trial ran " + " or ".join(clauses), *remedies])
+    return Advisory("no trial ran " + " or ".join(clauses), tuple(remedies))
 
 
-def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
-    """Say how to search beyond the configured end the winner sits on.
+def _search_further(phase: Phase, grow: Sequence[str], *, persistent: bool, beyond: bool) -> str:
+    """Say how to search further in a phase, with new values for the searched keys in ``grow``.
 
-    :param Phase phase: The phase whose winner sits on the end.
-    :param SearchParam param: The parameter at its configured end.
+    The edge and inherited-configuration advisories both take their remedy from here, so they agree on what a study accepts in place: a raised ``n_trials``, new values on a grid's int or float axis, or a wider range for another sampler. Optuna refuses new choices for a categorical axis and a new range under CMA-ES, which take a phase of their own.
+
+    :param Phase phase: The phase to search further.
+    :param Sequence[str] grow: Searched keys that need values ``search_space`` lacks; empty when more trials over the same space are enough.
     :param bool persistent: Whether subsequent runs can keep the finished trials.
+    :param bool beyond: Whether the new values lie beyond a configured bound.
     :return str: The remedy clause.
     """
-    sampler = phase.sampler.type
+    grid = phase.sampler.type == "grid"
+    where = " beyond the bound" if beyond else ""
     if not persistent:
-        target = " and raise n_trials to the new grid size" if sampler == "grid" else ""
-        return (
-            f"extend search_space beyond the bound{target} and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
-        )
+        if not grow:
+            return f"raise n_trials and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
+        target = " and raise n_trials to the new grid size" if grid else ""
+        return f"extend search_space{where}{target} and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
     kept = "; the study keeps its finished trials"
-    if sampler == "grid" and _grid_axis_kind(param) != "categorical":
-        return f"add values beyond the bound to search_space and raise n_trials to cover the enlarged grid{kept}"
-    if sampler == "cmaes":
-        return "add a seeded random or TPE phase over the wider range, " + STANDALONE_PHASE.format(
-            phase=phase.name
+    if not grow:
+        return f"raise n_trials to search further{kept}"
+    standalone = STANDALONE_PHASE.format(phase=phase.name)
+    if phase.sampler.type == "cmaes":
+        return f"add a seeded random or TPE phase over the wider range, {standalone}"
+    in_place = [
+        name
+        for name in grow
+        if (grid and _grid_axis_kind(phase.search_space[name]) != "categorical")
+        or (not grid and not isinstance(phase.search_space[name], CategoricalParam))
+    ]
+    choices = [name for name in grow if name not in in_place]
+    # Name the keys only when the two ways split them.
+    split = bool(in_place and choices)
+    remedies = []
+    if in_place:
+        keys = f" of {', '.join(in_place)}" if split else ""
+        remedies.append(
+            f"add values{keys}{where} to search_space and raise n_trials to cover the enlarged grid{kept}"
+            if grid
+            else f"widen the range in search_space and raise n_trials{kept}"
         )
-    if isinstance(param, CategoricalParam):
-        return "add a phase over values beyond the bound, " + STANDALONE_PHASE.format(
-            phase=phase.name
+    if choices:
+        keys = f" of {', '.join(choices)}" if split else ""
+        values = "values beyond the bound" if beyond else "other values"
+        remedies.append(f"add a phase over {values}{keys}, {standalone}")
+    return "; or ".join(remedies)
+
+
+def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
+    """Return what decides the devices one of a phase's trials trains on.
+
+    The GPU policy and a whole node's device count are part of what a trial means, as the phase fingerprint (:func:`phasesweep.engine.fingerprints._semantic_phase_dump`) records them: a trainer spread over two GPUs trains differently from one on a single leased GPU.
+
+    :param Phase phase: The phase.
+    :return tuple[str, JsonValue]: The GPU policy and the whole-node device count, ``None`` for another policy.
+    """
+    return phase.gpu_policy, _semantic_phase_dump(phase).get("whole_node_device_count")
+
+
+def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject) -> str | None:
+    """Render the input with its known phase binding and require it to be stable across attempts.
+
+    :param Experiment experiment: Config supplying the trainer base and override format.
+    :param str phase: Phase name to substitute.
+    :param JsonObject overrides: Override layer for the compared trainer input.
+    :return str | None: Comparable input, or None if it can depend on the attempt's identity.
+    """
+    bindings = trial_substitutions(Path(), 0, phase, "")
+    compose = functools.partial(
+        compose_trainer_input, experiment.trainer_config, overrides, experiment.override_format
+    )
+    wire = json.dumps(compose(substitutions={"{phase}": phase}), sort_keys=True)
+    # Overrides and mapping keys can contain literal placeholder text.
+    if (
+        any(placeholder in wire for placeholder in bindings if placeholder != "{phase}")
+        and json.dumps(compose(substitutions=bindings), sort_keys=True) != wire
+    ):
+        return None
+    return wire
+
+
+def _inherited_advisory(
+    experiment: Experiment,
+    phase: Phase,
+    metric: float,
+    inherited: Mapping[str, Winner],
+    *,
+    trainer_env_digest: str | None,
+) -> Advisory | None:
+    """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
+
+    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`) and under the same recorded trainer environment: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
+
+    :param Experiment experiment: The winner's producing config.
+    :param Phase phase: The phase whose winner is judged.
+    :param float metric: The winner's metric, its group's reduced value under repeats.
+    :param Mapping[str, Winner] inherited: The parents' winners by phase name.
+    :param str | None trainer_env_digest: The selected trial's recorded trainer environment.
+    :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
+    """
+    if (
+        trainer_env_digest is None
+        or not phase.search_space
+        or any(name not in inherited for name in phase.inherits)
+    ):
+        return None
+    layer = _inherited_override_payload(phase, inherited)
+    try:
+        baselines = inherited_baselines(experiment, phase, layer)
+    except (TypeError, ValueError):
+        return None
+    if len(baselines) != len(phase.search_space):
+        return None
+    # Let trainer_config supply its own fallback so its runtime substitution still applies.
+    started = winner_overrides(phase, layer, phase.fixed_overrides, {})
+    phases = {configured.name: configured for configured in experiment.phases}
+    gates = sorted(gate.model_dump_json() for gate in phase.gates)
+    devices = _trial_devices(phase)
+    try:
+        bindings = trial_substitutions(Path(), 0, phase.name, "")
+        fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
+        if any(placeholder[1:-1] in fields for placeholder in bindings):
+            # The command might use the changing value to choose a training input.
+            return None
+        wanted = _comparison_input(experiment, phase.name, started)
+        if wanted is None:
+            return None
+        found = next(
+            (
+                (name, winner)
+                for name in phase.inherits
+                if (winner := inherited[name]).trial_number >= 0
+                and math.isfinite(winner.metric)
+                and winner.trainer_env_digest == trainer_env_digest
+                and phases[name].repeats == phase.repeats
+                and sorted(gate.model_dump_json() for gate in phases[name].gates) == gates
+                and _trial_devices(phases[name]) == devices
+                and _comparison_input(experiment, name, winner.effective_overrides) == wanted
+            ),
+            None,
         )
-    return f"widen the range in search_space and raise n_trials{kept}"
+    except (TypeError, ValueError):
+        return None
+    if found is None:
+        return None
+    parent, measured = found
+    sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
+    if sign * metric < sign * measured.metric:
+        return None
+    # A whole grid has tried every value it holds, so searching further needs new ones; a
+    # partial grid still has cells for a raised n_trials.
+    whole_grid = phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase)
+    grow = list(phase.search_space) if whole_grid else []
+    name = experiment.metric.name
+    keep = f"or use `{parent}`'s measured winner"
+    if experiment.phases_inheriting(phase.name):
+        keep += (
+            f" by pointing dependents' `inherits` at `{parent}` instead of `{phase.name}`"
+            " and checking `run --dry-run` for new work"
+        )
+    return Advisory(
+        f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}, "
+        f"{parent} winner trial {measured.trial_number} measured "
+        f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}",
+        (
+            _search_further(phase, grow, persistent=experiment.persistent, beyond=False),
+            keep,
+        ),
+    )
 
 
 def _rank_groups(
-    trials: Sequence[optuna.trial.FrozenTrial],
-    experiment: Experiment,
-    axis: RepeatAxis,
-    *,
-    labels: Mapping[int, int] | None = None,
+    trials: Sequence[optuna.trial.FrozenTrial], experiment: Experiment, axis: RepeatAxis
 ) -> _GroupRanking:
     """Group a repeats phase's trials by configuration and keep the complete groups.
 
@@ -553,12 +741,10 @@ def _rank_groups(
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study.
     :param Experiment experiment: Parsed experiment supplying the eligibility bounds.
     :param RepeatAxis axis: The phase's repeat axis.
-    :param Mapping[int, int] | None labels: Group labels when the caller already computed them.
-    :return _GroupRanking: The complete groups, the eligible trials in incomplete groups, and
-        the incomplete-group count.
+    :return _GroupRanking: Every group's standing trials, the complete groups, and the eligible
+        trials in incomplete groups.
     """
-    if labels is None:
-        labels = group_labels_for(trials, axis)
+    labels = group_labels_for(trials, axis)
     standing: dict[int, list[optuna.trial.FrozenTrial]] = {}
     for trial in standing_repeat_attempts(trials):
         if (label := labels.get(trial.number)) is not None:
@@ -591,7 +777,6 @@ def _rank_groups(
             for t in trials
             if t.number not in ranked and _ranked_value(t, experiment) is not None
         ],
-        incomplete_groups=len(standing) - len(groups),
     )
 
 

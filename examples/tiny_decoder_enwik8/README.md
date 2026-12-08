@@ -1,6 +1,6 @@
 # Tiny Decoder Enwik8 example
 
-This example runs a tiny Enwik8 decoder training sweep with PhaseSweep using the pinned [`decoder-pytorch-template`](upstream/) git submodule ([upstream project](https://github.com/pszemraj/decoder-pytorch-template)). The model shape stays fixed while three phases tune optimizer scale, regularization, and training stability; [`run_trial.py`](run_trial.py) is the trainer each trial runs: it calls the upstream trainer's `train()` with each materialized trainer config and publishes the final-checkpoint objective.
+This example tunes learning rate, weight decay, then gradient clipping for a fixed-size Enwik8 decoder. [`run_trial.py`](run_trial.py) trains the [pinned upstream model](upstream/) with each trial's configuration, reloads `final.pt`, and reports its validation loss.
 
 ## Setup
 
@@ -11,17 +11,17 @@ git submodule update --init examples/tiny_decoder_enwik8/upstream
 pip install -e examples/tiny_decoder_enwik8/upstream
 ```
 
-The submodule checkout also brings the [dataset](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/data/README.md): `upstream/data/enwik8.gz` (~36 MB, from the Hutter Prize distribution) ships inside the trainer repo, so no separate download step is needed. `run_trial.py` trains with the upstream checkout as its working directory, which is how the embedded relative `data_path: data/enwik8.gz` resolves. It loads the checkout's `train.py` in its own process, and that script imports `decoder_pytorch` from the environment, so the editable install above must come from the same checkout.
+The submodule includes [the dataset](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/data/README.md) at `upstream/data/enwik8.gz`. Install the trainer from that checkout so the imported `decoder_pytorch` package matches its `train.py`. The trainer runs from `upstream/`, where its relative `data_path` resolves.
 
 For MCP runs, install the [MCP extra](../../docs/mcp_setup.md#1-install-the-mcp-extra) as well.
 
-Review the pinned trainer's [device and precision support](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/README.md#device-selection--precision) and [requirements](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/README.md#requirements) before extending this example. Make trainer changes upstream, then update the submodule pointer here.
+See the pinned trainer's [requirements](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/README.md#requirements) and [device and precision support](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/README.md#device-selection--precision) before extending this example. Make trainer changes upstream, then update the submodule pointer here.
 
-Run GPU validation, dry runs, and training from a shell with [host GPU access](../../docs/runtime.md#gpu-isolation). Run the commands below from the PhaseSweep repo root. The example commands are repo-relative. A CLI config with no `execution.cwd` runs the trainer from the invocation directory. A relative `execution.cwd`, as in `repeats.yaml`, resolves against the YAML file. For a config copied outside the checkout, set `execution.cwd` to the absolute PhaseSweep repo path. See the [trainer contract](../../docs/config.md#trainer-contract).
+Run the commands below from the PhaseSweep repo root. If you copy a config elsewhere, set [`execution.cwd`](../../docs/config.md#trainer-contract) to the repo root so the command can find `run_trial.py`. For [GPU validation, dry runs and training](../../docs/runtime.md#gpu-isolation) on Linux, use a shell that can see the host GPUs.
 
 ## CLI smoke sweep
 
-For a short GPU integration check, run the two-trial [`gpu_smoke.yaml`](gpu_smoke.yaml) first. `run_trial.py` passes the `trainer_config` keys to the upstream trainer and requires `run_dir` for checkpoint output. The config leases one discovered GPU, runs 10 training batches per trial, sets trial/run timeouts, and writes its experiment outputs under `/tmp/phasesweep-tiny-decoder-enwik8-gpu-smoke`. The same commands use CUDA on Linux or MPS on Apple silicon macOS; the trainer chooses the device, and PhaseSweep holds its host lease:
+[`gpu_smoke.yaml`](gpu_smoke.yaml) runs two learning rates for ten batches each on one discovered GPU. Each trial writes its checkpoint under `{trial_dir}/trainer`. The smoke uses in-memory storage, so each invocation runs both trials. Artifacts remain under `/tmp/phasesweep-tiny-decoder-enwik8-gpu-smoke`.
 
 ```bash
 phasesweep validate examples/tiny_decoder_enwik8/gpu_smoke.yaml
@@ -29,7 +29,7 @@ phasesweep run examples/tiny_decoder_enwik8/gpu_smoke.yaml
 phasesweep show-winners examples/tiny_decoder_enwik8/gpu_smoke.yaml
 ```
 
-The in-memory smoke executes both trials on every invocation. The `runtime.accelerated == true` gate requires final-checkpoint evaluation on CUDA or MPS. `result.json` records the device type.
+The smoke requires final evaluation on CUDA or MPS. The recorded device type in `result.json` distinguishes them.
 
 Use the full three-phase example only when you want the longer experiment:
 
@@ -40,11 +40,11 @@ phasesweep run examples/tiny_decoder_enwik8/experiment.yaml
 phasesweep show-winners examples/tiny_decoder_enwik8/experiment.yaml
 ```
 
-The full sweep targets three finished trials per phase across three phases, with 1,000 training batches per trial. A resumed study launches only the attempts needed to reach that target. Both the smoke and full sweeps discover devices automatically. The smoke requires a CUDA or MPS evaluation result. The full sweep also accepts CPU results. Outputs land under `examples/tiny_decoder_enwik8/runs/`: the Optuna study at `runs/phases.journal`, each trial's directory under `runs/trials/tiny_decoder_enwik8_hparams/<phase>/`, and each attempt's `stdout.log` and `stderr.log` beside them in `<phase>/attempts/<attempt-id>/`. The phase comments in [`experiment.yaml`](experiment.yaml) explain the learning-rate, weight-decay, and gradient-clipping order.
+The full [`experiment.yaml`](experiment.yaml) runs three trials per phase, 1,000 batches each, and also accepts CPU results. Its journal is `examples/tiny_decoder_enwik8/runs/phases.journal`. Trial directories and [attempt logs](../../docs/runtime.md#output-layout) are under `runs/trials/tiny_decoder_enwik8_hparams/` beside the journal.
 
 The example sweeps only supported trainer controls. The upstream template does not expose warmup ratio or grouped-query attention, and its SwiGLU feedforward rounds hidden width to a multiple of 256. At `dim: 128`, `ffn_dim_multiplier` values up to 2.0 therefore build the same 256-wide feedforward layer.
 
-The upstream trainer records periodic validation with labels 0, 100, ..., 900, after that iteration's optimizer update, then saves `final.pt` at step 1000. After training finishes, `run_trial.py` reloads that checkpoint and evaluates it once with the same validation settings. Only this step-1000 `final_checkpoint` evaluation is published through `report_objective(...)`; the periodic log minimum is not used. The configured [`json_envelope` extractor](../../docs/config.md#objective-evidence-constraints-and-gates) validates that report.
+In the full sweep, training logs validation after updates labelled 0, 100, ..., 900. The [objective](../../docs/config.md#reporting-an-objective) comes from a separate evaluation of the step-1000 checkpoint with the same validation settings.
 
 ## Learning rates over seeds
 
@@ -59,13 +59,13 @@ phasesweep show-winners examples/tiny_decoder_enwik8/repeats.yaml
 phasesweep run examples/tiny_decoder_enwik8/repeats.yaml
 ```
 
-The nine trials run sequentially on CUDA device `0`, with 80 optimizer updates, batch size 4, and sequence length 128 each. The objective is the saved step-80 `final.pt` loss over eight held-out validation batches. Each learning rate is ranked by its mean over the three seeds; `status --trials` includes every group's mean and sample SD. A within-noise advisory means the current seeds do not separate the candidate rates; this short example demonstrates the workflow rather than convergence.
+The nine trials run sequentially on CUDA device `0`, with 80 optimizer updates, batch size 4, and sequence length 128 each. Each learning rate is ranked by its mean step-80 loss over three seeds, using eight validation batches per checkpoint. Read the per-seed scores, means, and sample standard deviations with [`status --trials`](../../docs/runtime.md#repeat-groups).
 
 The last command replays a completed study without training again. Artifacts and the journal stay under `/tmp/phasesweep-tiny-decoder-enwik8-repeats`. See [continuation](../../docs/runtime.md#timeouts-cleanup-and-continuation) for interruption recovery, failure aborts and retry budgets.
 
 ## Continue one checkpoint
 
-To continue training a particular saved model, use the pinned upstream trainer's `--resume` option. For a [repeat winner](../../docs/runtime.md#repeat-groups), choose the member to continue from `show-winners`. Its checkpoint is at `trainer/final.pt` below that member's `trial_dir`.
+Replaying a finished sweep does not train its winner further. To continue one model, choose a member from `show-winners` and pass `trainer/final.pt` under that member's `trial_dir` to the upstream trainer's `--resume` option. The sweep's `run_trial.py` starts training from the supplied config on each attempt.
 
 Run this from the PhaseSweep repository root, replacing the checkpoint path with the chosen member's file. The recipe reads the checkpoint's own trainer config and requests five additional optimizer updates. A step-80 checkpoint therefore finishes at step 85. The pinned trainer interprets `num_batches` as additional updates when resuming; setting it to 85 would instead finish at 165.
 
@@ -108,7 +108,7 @@ phasesweep show-winners examples/tiny_decoder_enwik8/mlflow_gpu_smoke.yaml
 phasesweep status examples/tiny_decoder_enwik8/mlflow_gpu_smoke.yaml
 ```
 
-The `--mlflow` option of `run_trial.py` logs the evaluated `final.pt` loss as native `val_loss` at step `10`, with trainer parameters and evaluation/device tags. It logs `runtime/cuda=1` when final evaluation uses CUDA; a native constraint requires that value before a trial can win. Periodic upstream validation losses remain local and do not enter the objective. In this mode, the objective comes from MLflow rather than a JSON envelope. The upstream trainer runs as pinned, with no modification.
+`run_trial.py --mlflow` logs the checkpoint loss as `val_loss` at step 10, along with trainer parameters and evaluation tags. The sweep reads the objective from MLflow and requires `runtime/cuda=1` for a trial to win.
 
 The smoke uses [managed run ownership](../../docs/mlflow.md#choose-run-ownership). To exercise trainer ownership, copy the config, set `mlflow.run_mode: trainer`, and choose a fresh local `experiment` and `workdir`. You can keep the existing remote `mlflow.experiment_name`. Open `http://127.0.0.1:5000` to inspect the native metrics and `phasesweep.*` results.
 
@@ -116,7 +116,7 @@ The MLflow smoke uses persistent storage. Rerunning the same configuration reuse
 
 ## MCP smoke
 
-For the same two-trial, 10-batch check through MCP, start from [`gpu_smoke.yaml`](gpu_smoke.yaml) instead of the full MCP experiment. Following the [fresh MCP state requirement](../../docs/mcp.md#fresh-mcp-state), copy it into a new scratch directory from the repo root:
+To run the two-trial smoke through MCP, give it [persistent storage](../../docs/mcp.md#the-catalog) and a scratch directory. From the repo root:
 
 ```bash
 mkdir -p /tmp/phasesweep-tiny-decoder-mcp-smoke
@@ -136,8 +136,6 @@ execution:
   cwd: /absolute/path/to/phasesweep
 ```
 
-These root-key changes preserve the smoke search while satisfying the [persistent storage requirement for MCP](../../docs/mcp.md#the-catalog).
-
 ```bash
 phasesweep validate /tmp/phasesweep-tiny-decoder-mcp-smoke/experiment.yaml
 phasesweep mcp init-catalog --from /tmp/phasesweep-tiny-decoder-mcp-smoke/experiment.yaml -o /tmp/phasesweep-tiny-decoder-mcp-smoke/catalog.yaml
@@ -155,4 +153,4 @@ phasesweep mcp check --catalog examples/tiny_decoder_enwik8/catalog.yaml
 
 [Configure your MCP client](../../docs/mcp_setup.md#3-configure-your-client) with this catalog's absolute path and [verify the connection](../../docs/mcp_setup.md#4-verify-the-connection).
 
-The MCP variant uses scratch `workdir`, storage, and state paths under `/tmp/phasesweep-mcp-tiny-decoder-enwik8`; choose a fresh root before the first run as described in the [fresh MCP state](../../docs/mcp.md#fresh-mcp-state) section.
+The full MCP example keeps its artifacts, journal, and server state under `/tmp/phasesweep-mcp-tiny-decoder-enwik8`. Reuse that directory to resume. If the server refuses an existing state directory, follow the [state-format instructions](../../docs/mcp.md#fresh-mcp-state).

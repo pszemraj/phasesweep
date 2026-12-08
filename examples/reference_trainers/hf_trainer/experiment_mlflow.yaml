@@ -1,0 +1,47 @@
+# Reference trainer: the Hugging Face Trainer of experiment.yaml, logging through its own MLflow callback
+# into the managed run PhaseSweep supplies (docs/development.md#reference-trainers, docs/mlflow.md).
+# tests/test_reference_trainers.py runs it against a local MLflow server with
+# --set workdir=<scratch> --set mlflow.tracking_uri=<server>, after creating the experiment there.
+
+experiment: hf_trainer_mlflow
+storage: auto
+workdir: ./runs
+provenance:
+  trainer: reference-hf-trainer
+execution:
+  cwd: .
+# CPU only by design: no device is leased and CUDA is hidden from the trainer. Nothing is downloaded.
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  HF_HUB_OFFLINE: "1"
+  MLFLOW_DISABLE_TELEMETRY: "true"
+trial_command: "python train.py {overrides}"
+override_format: argparse
+trainer_config:
+  max_steps: 40
+  # Checkpoints every 20 updates and evaluations every 10, so an interrupted attempt can log an
+  # evaluation past the checkpoint its rerun loads.
+  save_steps: 20
+  eval_steps: 10
+  report_to: mlflow
+  seed: 0
+  # Paces the loop so an interruption lands between checkpoints.
+  seconds_per_update: 0.05
+mlflow:
+  tracking_uri: http://127.0.0.1:5000
+  experiment_name: hf_trainer_mlflow
+  run_mode: managed
+
+metric:
+  name: eval_loss
+  goal: minimize
+  extractor: {type: mlflow, metric_key: eval_loss, select: last}
+
+phases:
+  - name: learning_rate
+    n_trials: 2
+    gpu_policy: none
+    timeout_seconds_per_trial: 300
+    sampler: {type: random, seed: 0}
+    search_space:
+      learning_rate: {type: float, low: 0.0003, high: 0.01, log: true}

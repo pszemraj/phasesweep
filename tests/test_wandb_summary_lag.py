@@ -17,8 +17,7 @@ import pytest
 import phasesweep.evidence.wandb as wandb_reader
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Metric
-from phasesweep.engine.errors import TrackingTargetUnavailableError
-from phasesweep.engine.selection import NoFeasibleTrialError
+from phasesweep.engine.errors import NoFeasibleTrialError, TrackingTargetUnavailableError
 from phasesweep.engine.state import ATTEMPT_ID_ATTR
 from phasesweep.evidence.evaluation import (
     DeadlineExceededError,

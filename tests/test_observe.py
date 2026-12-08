@@ -22,6 +22,7 @@ from phasesweep.engine.state import (
     GATES_ATTR,
     GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
+    OVERRIDES_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRAINER_INPUT_ATTR,
@@ -32,6 +33,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.trial import TrialResult, record_trial_result
 from phasesweep.evidence.evaluation import GateResult
 from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor, LogRegexExtractor
+from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.tracking.publication import _accepted_projection
 from tests.conftest import (
     invoke_cli,
@@ -57,6 +59,7 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
     for key, value in {
         ATTEMPT_ID_ATTR: "attempt",
         GENERATION_ID_ATTR: "generation",
+        OVERRIDES_ATTR: "{}",
         TRAINER_ENV_ATTR: {},
         TRAINER_ENV_DIGEST_ATTR: "a" * 64,
         TRAINER_INPUT_ATTR: {"schema_version": 1},
@@ -72,7 +75,7 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
         objective_provenance=log_regex_provenance(),
         observed={"old": 3.0, "kept": 4.0},
     )
-    for key, value in record_trial_result(trial.user_attrs, original, overrides_json="{}").items():
+    for key, value in record_trial_result(trial.user_attrs, original).items():
         trial.set_user_attr(key, value)
 
     study = optuna.load_study(study_name="retry", storage=_resolve_storage(storage))
@@ -81,7 +84,6 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
     for key, value in record_trial_result(
         retried.user_attrs,
         replace(original, metric=0.5, constraints={}, gate_results=None, observed={"kept": 5.0}),
-        overrides_json="{}",
     ).items():
         retried.set_user_attr(key, value)
     study.tell(retried, 0.5)
@@ -92,7 +94,7 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
 
     experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1)
     assert select_winner(study, experiment, emit_advisories=False).observed == {"kept": 5.0}
-    table = _trial_table(experiment, experiment.phases[0], [completed], None)
+    table = _trial_table(experiment, experiment.phases[0], study, None)
     assert table.rows[0][observed_attr("old")] is None
     assert table.rows[0][observed_attr("kept")] == 5.0
     projection = _accepted_projection(completed, {}, experiment)
@@ -109,16 +111,16 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
         duration_seconds=1.0,
         failure_reason="missing evidence",
     )
-    for key, value in record_trial_result(failed.user_attrs, original, overrides_json="{}").items():
+    for key, value in record_trial_result(failed.user_attrs, original).items():
         failed.set_user_attr(key, value)
-    for key, value in record_trial_result(failed.user_attrs, rejected, overrides_json="{}").items():
+    for key, value in record_trial_result(failed.user_attrs, rejected).items():
         failed.set_user_attr(key, value)
     assert failed.user_attrs[OBJECTIVE_PROVENANCE_ATTR] is None
     assert failed.user_attrs[constraint_attr("old")] is None
     assert failed.user_attrs[observed_attr("old")] is None
 
     fresh = study.ask()
-    for key, value in record_trial_result(fresh.user_attrs, rejected, overrides_json="{}").items():
+    for key, value in record_trial_result(fresh.user_attrs, rejected).items():
         fresh.set_user_attr(key, value)
     assert OBJECTIVE_PROVENANCE_ATTR not in fresh.user_attrs
     assert GATES_ATTR not in fresh.user_attrs
@@ -171,6 +173,17 @@ def test_observe_failure_records_nothing_and_keeps_trial_complete(
     for name in ("absent", "unbounded"):
         assert sum(f"observation {name} not recorded" in m for m in messages) == 3
     assert sum("observation mem not recorded" in m for m in messages) == 1
+    # Each warning is a block the console draws in the phase column, led by its trial.
+    blocks = [r.msg for r in caplog.records if "observation" in r.getMessage()]
+    assert all(isinstance(block, PhaseWarning) for block in blocks)
+    heads = [
+        block.render(100, color=False)[0].partition(" not recorded")[0]
+        for block in blocks
+        if isinstance(block, PhaseWarning)
+    ]
+    observed = [(0, "absent"), (0, "unbounded"), (1, "mem"), (1, "absent"), (1, "unbounded")]
+    observed += [(2, "absent"), (2, "unbounded")]
+    assert heads == [f"p  warning: trial {trial}: observation {name}" for trial, name in observed]
 
     # The best metric wins whatever was observed, and its own values are published.
     assert winners["p"].trial_number == 0
@@ -214,17 +227,17 @@ def test_validate_and_dry_run_name_each_observation(
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
     expected = [
-        "observe heldout_f05: json path=result.json key=heldout_f05 (report-only)",
-        "observe mem: log_regex file=stdout.log pattern=mem=(?P<value>[0-9.]+) select=last "
-        "(report-only)",
-        "observe envelope: json_envelope path=result.json objective_name=loss split=test "
-        "policy=final evaluation_axis=step (report-only)",
+        "observe heldout_f05 (report-only): json: path result.json, key heldout_f05",
+        "observe mem (report-only): log_regex: file stdout.log, "
+        "pattern mem=(?P<value>[0-9.]+), select last",
+        "observe envelope (report-only): json_envelope: path result.json, "
+        "objective_name loss, split test, policy final, evaluation_axis step",
     ]
 
     result = invoke_cli(["validate", str(config)], env={"COLUMNS": "500"})
-    assert all(f"  {line}\n" in result.output for line in expected)
+    assert all(f"{line}\n" in result.output for line in expected)
 
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         run_experiment(experiment, dry_run=True)
-    assert all(f"DRY RUN {line}" in caplog.text for line in expected)
+    assert all(f"{line}\n" in caplog.text for line in expected)
     assert not (tmp_path / "runs").exists()

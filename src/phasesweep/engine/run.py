@@ -21,16 +21,11 @@ import phasesweep.engine.guards as guard_ops
 import phasesweep.engine.ledger as ledger_ops
 import phasesweep.engine.locking as locking_ops
 import phasesweep.engine.paths as path_ops
-import phasesweep.engine.publication_validation as validation_ops
+import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.common import _validate_safe_name
-from phasesweep.config.models import (
-    Experiment,
-    Phase,
-    _metric_semantics_payload,
-    experiment_disclosures,
-)
+from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload, plan_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
     IncompleteJournalRecordError,
@@ -46,7 +41,7 @@ from phasesweep.engine.preview import (
     _dry_run_total_line,
     _preview_ledger,
     _preview_phase,
-    warn_dry_run,
+    place_held_warnings,
 )
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
@@ -68,14 +63,22 @@ from phasesweep.errors import (
     recover_run_command,
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
-from phasesweep.run_report import duration_text, progress_line, report, run_totals, winner_line
+from phasesweep.plan_report import DryRunOutlook, PhaseOutlook, PlanReport
+from phasesweep.run_report import (
+    duration_text,
+    progress_line,
+    report,
+    run_totals,
+    winner_line,
+)
+from phasesweep.runtime.console import WarningHold, held_warnings
 from phasesweep.runtime.files import ensure_artifact_dir, require_supported_runtime
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     service_pending_shutdown,
     signal_handler_scope,
 )
-from phasesweep.runtime.terminal import ReportFields
+from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 if TYPE_CHECKING:
@@ -170,12 +173,12 @@ def run_experiment(
     if from_phase is not None and from_phase not in {phase.name for phase in experiment.phases}:
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:
-        return _run_experiment_inner(
-            experiment,
-            from_phase=from_phase,
-            ledger=None,
-            generation=None,
-        )
+        with held_warnings() as hold:
+            for warning in plan_warnings(experiment):
+                log.warning("%s", warning)
+            return _run_experiment_inner(
+                experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
+            )
     binding_path = path_ops._artifact_root_binding_path(experiment)
     environments_preflighted = _artifact_path_mode(binding_path) == 0
     if environments_preflighted:
@@ -333,7 +336,8 @@ def run_experiment(
                 and control_error is None
             ):
                 if isinstance(cleanup.error, ProcessCleanupUncertainError):
-                    raise ProcessCleanupUncertainError.rewrap(
+                    # The subclass says where cleanup can be proven, such as outside a sandbox.
+                    raise type(cleanup.error).rewrap(
                         cleanup.error,
                         "The run failed and subsequent process cleanup could not be confirmed. "
                         f"{cleanup.error}",
@@ -490,10 +494,12 @@ def _phase_counts(
         study = study_named(studies, study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         producers = producing_attempts(studies)
-        for warning in reused_checkpoint_warnings(studies, standing):
-            log.warning("[%s] %s", phase.name, warning)
+        for warning in reused_checkpoint_warnings(producers, standing):
+            log.warning(PhaseWarning(phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
-        log.warning("Could not count phase %r's trials for the run summary: %s", phase.name, exc)
+        log.warning(
+            PhaseWarning(phase.name, f"Could not count its trials for the run summary: {exc}")
+        )
         return None
     trials = [] if study is None else study.get_trials(deepcopy=False)
     states = Counter(_trial_count_state(trial, experiment) for trial in trials)
@@ -529,6 +535,7 @@ def _run_experiment_inner(
     run_deadline: float | None = None,
     publication_hook: PublicationHook | None = None,
     tracking: DeliveryTally | None = None,
+    hold: WarningHold | None = None,
 ) -> dict[str, Winner]:
     """Execute the phase sequence under the caller's locks and signal handlers.
 
@@ -540,6 +547,8 @@ def _run_experiment_inner(
     :param float | None run_deadline: Monotonic deadline for the whole run.
     :param PublicationHook | None publication_hook: Optional publication sidecar.
     :param DeliveryTally | None tracking: The run's MLflow delivery tally, if any.
+    :param WarningHold | None hold: A dry run's collection of the warnings the preview logs, which
+        the plan shows, or None for a live run.
     :return dict[str, Winner]: Phase winners, or dry-run placeholders and replayed winners.
     :raises TimeoutError: The run deadline expired before a phase started.
     :raises PublicationAccessError: A recorded dry-run publication is inaccessible.
@@ -551,30 +560,23 @@ def _run_experiment_inner(
     winners: dict[str, Winner] = {}
     recorded: RecordedStudies | None = None
     previews: list[PhasePreview] = []
+    outlooks: list[PhaseOutlook] = []
     preview_context = ""
 
     if dry_run:
         try:
             busy = locking_ops.experiment_is_busy(experiment)
         except locking_ops.BUSY_PROBE_ERRORS as exc:
-            warn_dry_run("could not check whether the experiment is active: %s", exc)
+            log.warning("could not check whether the experiment is active: %s", exc)
             busy = None
         if busy is not False:
-            preview_context = "hypothetical restart "
+            preview_context = "as a hypothetical restart, "
         if busy:
-            warn_dry_run(
+            log.warning(
                 "another operation is active. Counts below assume a restart from this "
                 "snapshot. In-flight trials can still finish without a rerun."
             )
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
-        for _phase, lines in experiment_disclosures(experiment):
-            for warning, line in lines:
-                if warning:
-                    warn_dry_run("%s", line)
-                elif isinstance(line, ReportFields):
-                    report.info(ReportFields(("DRY RUN", *line.fields)))
-                else:
-                    report.info("DRY RUN %s", line)
         preloaded_winners = resume_ops._preflight_skipped_winners(
             experiment, from_phase=from_phase, run_deadline=None
         )
@@ -594,7 +596,10 @@ def _run_experiment_inner(
             and phase.name not in preloaded_winners
         ):
             why = "no published or required winner"
-            report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
+            if dry_run:
+                outlooks.append(PhaseOutlook(phase.name, f"skipped: {why}"))
+            else:
+                report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
             continue
         inherited = {p: winners[p] for p in phase.inherits}
 
@@ -604,19 +609,16 @@ def _run_experiment_inner(
             if generation is not None:
                 generation.save_winner(phase.name, winners[phase.name])
             why = "using its validated earlier winner"
-            report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
+            if dry_run:
+                outlooks.append(PhaseOutlook(phase.name, f"skipped: {why}"))
+            else:
+                report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
             continue
         skip_until = False
 
         if ledger is None:
-            previews.append(
-                _preview_phase(
-                    experiment,
-                    phase,
-                    inherited,
-                    recorded,
-                )
-            )
+            outlooks.append(PhaseOutlook(phase.name))
+            previews.append(_preview_phase(experiment, phase, inherited, recorded, outlooks[-1]))
             winner = previews[-1].winner
         else:
             assert generation is not None
@@ -643,8 +645,12 @@ def _run_experiment_inner(
         winners[phase.name] = winner
 
     if generation is None:
-        report.info("DRY RUN %s%s", preview_context, _dry_run_total_line(previews))
-        report.info("DRY RUN complete. No trials launched, no summary written.")
+        dry_warnings: list[str] = []
+        if hold is not None:
+            place_held_warnings(hold, outlooks, dry_warnings)
+        total = f"{preview_context}{_dry_run_total_line(previews)}"
+        outlook = DryRunOutlook(outlooks, dry_warnings, total)
+        report.info(PlanReport(experiment, "run --dry-run", outlook))
         return winners
 
     if not generation.claimed:
@@ -670,11 +676,8 @@ def _run_experiment_inner(
         "phase_plan": [
             {"name": phase.name, "comment": phase.comment} for phase in experiment.phases
         ],
-        "phases": [
-            {"name": pname, "metric": w.metric, **artifact_io._winner_common_payload(w)}
-            for pname, w in winners.items()
-        ],
-        "artifacts": validation_ops._generation_artifact_manifest(experiment, generation_id),
+        "phases": [publication_ops.summary_phase_entry(pname, w) for pname, w in winners.items()],
+        "artifacts": publication_ops._generation_artifact_manifest(experiment, generation_id),
     }
     if experiment.override_format == "argparse":
         summary["trainer_config"] = experiment.trainer_config

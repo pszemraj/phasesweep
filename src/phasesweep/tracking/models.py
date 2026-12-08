@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from contextlib import suppress
 from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 
-from phasesweep.config.common import ConfigFloat, _Frozen, _normalize_http_endpoint
+from phasesweep.config.common import (
+    ConfigFloat,
+    _Frozen,
+    _normalize_http_endpoint,
+    has_userinfo,
+)
 from phasesweep.tracking.records import MlflowTarget, RunMode, SourceIdentity
 
 
@@ -37,9 +44,8 @@ class MlflowSettings(_Frozen):
             if (
                 parsed.netloc
                 and not any(c.isspace() for c in parsed.netloc)
-                and not any(
-                    (parsed.path, parsed.query, parsed.fragment, parsed.username, parsed.password)
-                )
+                and not any((parsed.path, parsed.query, parsed.fragment))
+                and not has_userinfo(parsed)
             ):
                 return value
         elif (endpoint := _normalize_http_endpoint(parsed)) is not None:
@@ -83,3 +89,35 @@ class MlflowSettings(_Frozen):
             "poll_seconds": controls.poll_seconds,
             "timeout_seconds": controls.timeout_seconds,
         }
+
+
+def compose_mlflow_environment(
+    settings: MlflowSettings, configured: Mapping[str, str], environment: Mapping[str, str]
+) -> dict[str, str]:
+    """Bind the MLflow target into the trainer environment, leaving the run ID to launch.
+
+    :param MlflowSettings settings: The experiment's MLflow target.
+    :param Mapping[str, str] configured: Explicit experiment environment entries.
+    :param Mapping[str, str] environment: Already composed trainer environment.
+    :raises ValueError: An explicit entry names the run or a different target than ``settings``.
+    :return dict[str, str]: Environment bound to the target, without a run ID.
+    """
+    bindings = {
+        "MLFLOW_TRACKING_URI": settings.tracking_uri,
+        "MLFLOW_EXPERIMENT_ID": settings.experiment_id,
+        "MLFLOW_EXPERIMENT_NAME": settings.experiment_name,
+    }
+    for key, value in configured.items():
+        if key == "MLFLOW_TRACKING_URI":
+            with suppress(ValueError):
+                value = MlflowSettings._target(value)
+        if key == "MLFLOW_RUN_ID" or (key in bindings and value != bindings[key]):
+            raise ValueError(f"env.{key} conflicts with PhaseSweep's MLflow run binding.")
+    result = dict(environment)
+    result.pop("MLFLOW_RUN_ID", None)
+    for key, bound in bindings.items():
+        if bound is None:
+            result.pop(key, None)
+        else:
+            result[key] = bound
+    return result

@@ -413,7 +413,6 @@ def reseal_winner(
     winner: JsonObject,
     *,
     phase: str = "p",
-    mirror_summary: bool = False,
 ) -> None:
     """Rewrite a phase winner and re-anchor the manifest to its new bytes.
 
@@ -423,9 +422,6 @@ def reseal_winner(
     :param str generation_id: Published generation holding the winner.
     :param JsonObject winner: Replacement winner payload.
     :param str phase: Phase owning the winner, defaults to ``p``.
-    :param bool mirror_summary: Also write the winner's ``winner_source`` into the
-        summary's own per-phase copy, so the two copies agree and the summary
-        cross-check cannot be the reason the winner is refused.
     """
     winner_path = _generation_winner_path(experiment, generation_id, phase)
     winner_path.write_text(yaml.safe_dump(dict(winner), sort_keys=False))
@@ -435,11 +431,6 @@ def reseal_winner(
         item for item in summary["artifacts"] if item["kind"] == "winner" and item["phase"] == phase
     )
     artifact["sha256"] = hashlib.sha256(winner_path.read_bytes()).hexdigest()
-    if mirror_summary:
-        winner_source = winner["winner_source"]
-        assert isinstance(winner_source, dict)
-        phase_item = next(item for item in summary["phases"] if item["name"] == phase)
-        phase_item["winner_source"] = dict(winner_source)
     summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
     reanchor_summary_pointer(_last_successful_generation_path(experiment), summary_path)
 

@@ -56,29 +56,60 @@ def _parse_kv(tokens: list[str]) -> dict[str, int | float]:
     return overrides
 
 
-def _setting(
-    config: JsonValue, overrides: dict[str, int | float], key: str, default: float
-) -> float:
-    """Read one setting: a dotted or short override, then the config file, then the default.
+def _lookup(
+    config: JsonValue, overrides: dict[str, int | float], key: str
+) -> int | float | str | None:
+    """Find one setting: a dotted or short override, then the config file.
 
     :param JsonValue config: Parsed trainer config YAML, empty without ``--config``.
     :param dict[str, int | float] overrides: Parsed command-line overrides.
     :param str key: Dotted config path, such as ``optimizer.lr``; its last segment is the short name.
+    :raises ValueError: The config holds a non-numeric value at ``key``.
+    :return int | float | str | None: The value as written, or None when neither sets it.
+    """
+    for name in (key, key.rsplit(".", 1)[-1]):
+        if name in overrides:
+            return overrides[name]
+    value = config
+    for part in key.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"Trainer config value {key}={value!r} must be a number.")
+    return value
+
+
+def _setting(
+    config: JsonValue, overrides: dict[str, int | float], key: str, default: float
+) -> float:
+    """Read one setting as a float.
+
+    :param JsonValue config: Parsed trainer config YAML, empty without ``--config``.
+    :param dict[str, int | float] overrides: Parsed command-line overrides.
+    :param str key: Dotted config path, such as ``optimizer.lr``.
     :param float default: Value when neither an override nor the config sets it.
     :raises ValueError: The config holds a non-numeric value at ``key``.
     :return float: The setting.
     """
-    for name in (key, key.rsplit(".", 1)[-1]):
-        if name in overrides:
-            return float(overrides[name])
-    value = config
-    for part in key.split("."):
-        if not isinstance(value, dict) or part not in value:
-            return default
-        value = value[part]
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise ValueError(f"Trainer config value {key}={value!r} must be a number.")
-    return float(value)
+    value = _lookup(config, overrides, key)
+    return default if value is None else float(value)
+
+
+def _integer_setting(
+    config: JsonValue, overrides: dict[str, int | float], key: str, default: int
+) -> int:
+    """Read one setting as an exact integer, which a float cannot hold beyond ``2**53``.
+
+    :param JsonValue config: Parsed trainer config YAML, empty without ``--config``.
+    :param dict[str, int | float] overrides: Parsed command-line overrides.
+    :param str key: Dotted config path, such as ``model.n_layers``.
+    :param int default: Value when neither an override nor the config sets it.
+    :raises ValueError: The config holds a non-numeric value at ``key``.
+    :return int: The setting.
+    """
+    value = _lookup(config, overrides, key)
+    return default if value is None else int(value)
 
 
 def main() -> None:
@@ -122,7 +153,7 @@ def main() -> None:
     if sleep_seconds > 0:
         time.sleep(sleep_seconds)
 
-    n_layers = int(_setting(config, overrides, "model.n_layers", 8))
+    n_layers = _integer_setting(config, overrides, "model.n_layers", 8)
     lr = _setting(config, overrides, "optimizer.lr", 3e-4)
     weight_decay = _setting(config, overrides, "optimizer.weight_decay", 0.05)
     dropout = _setting(config, overrides, "model.dropout", 0.1)
@@ -135,7 +166,7 @@ def main() -> None:
         + 0.30
     )
     if "seed" in overrides or (isinstance(config, dict) and config.get("seed") is not None):
-        seed = int(_setting(config, overrides, "seed", 0))
+        seed = _integer_setting(config, overrides, "seed", 0)
         noise = random.Random(f"{seed}/{n_layers}/{lr!r}/{weight_decay!r}/{dropout!r}")
         loss += noise.gauss(0.0, SEED_NOISE_SCALE)
 

@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.engine.selection import NoFeasibleTrialError
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.runtime import shutdown as runtime_shutdown
 from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE, fd_ready, run_supervised
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
@@ -546,8 +546,13 @@ def test_cleanup_takes_over_when_guardian_dies_in_final_confirmation(
         if pgid == trainer.pid and not killed_guardian:
             killed_guardian = True
             guardian.kill()
+            # Reap without the Popen lock so the locked case still probes group liveness.
             deadline = time.monotonic() + 5
-            while real_probe(guardian.pid):
+            while True:
+                waited, status = os.waitpid(guardian.pid, os.WNOHANG)
+                if waited == guardian.pid:
+                    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+                    break
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
         return real_probe(pgid, members)

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -24,7 +24,6 @@ from phasesweep.config.reference import (
     reference_notes,
     top_level_entries,
 )
-from phasesweep.engine.artifacts import resume_start
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     PublicationAccessError,
@@ -37,7 +36,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.read import read_result
-from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart
+from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger
 from phasesweep.mcp.errors import (
     CHECK_CATALOG_COMMAND,
@@ -102,7 +101,6 @@ from phasesweep.mcp.runs import (
     write_status_file_if_absent,
 )
 from phasesweep.mcp.snapshots import (
-    McpPublicationState,
     RunResultSnapshot,
     StatusSnapshot,
     WinnerSnapshot,
@@ -136,12 +134,14 @@ AWAIT_MAX_TIMEOUT_SECONDS = 600
 AWAIT_RECHECK_SECONDS = 5
 
 
-def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int | None:
+def _run_elapsed_seconds(
+    handle: RunHandle, state: str, terminal_status: Mapping[str, object] | None
+) -> int | None:
     """Return a run's wall seconds: since launch while running, to its ``ended_at`` once ended.
 
-    :param RunStore store: Run store holding the terminal status.
     :param RunHandle handle: The run.
     :param str state: The run's derived state.
+    :param Mapping[str, object] | None terminal_status: The status that state was derived from.
     :return int | None: Whole seconds, or ``None`` when an endpoint is unreadable.
     """
     started = parse_utc_iso(handle.started_at)
@@ -151,11 +151,39 @@ def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int 
     if state == "running":
         ended = datetime.now(UTC)
     else:
-        status = store.recorded_terminal_status(handle)
-        ended = parse_utc_iso(status.get("ended_at")) if status is not None else None
+        ended = parse_utc_iso(terminal_status.get("ended_at")) if terminal_status else None
     if ended is None:
         return None
     return max(0, round((ended - started).total_seconds()))
+
+
+def _spawned_handle(
+    pending: RunHandle,
+    proc: subprocess.Popen[bytes],
+    pid_starttime: int | None,
+    boot_id: str | None,
+    pid_namespace: str | None,
+) -> RunHandle:
+    """Give a launch's handle the identity of the runner it spawned.
+
+    :param RunHandle pending: The launch's pre-spawn handle.
+    :param subprocess.Popen[bytes] proc: The runner, which leads its own session, so its PID
+        is its group id.
+    :param int | None pid_starttime: The runner's start time, if read.
+    :param str | None boot_id: The host's boot id, if read.
+    :param str | None pid_namespace: This server's PID namespace.
+    :return RunHandle: The spawned handle; a missing start time makes its cleanup refuse to
+        signal.
+    """
+    return replace(
+        pending,
+        pid=proc.pid,
+        pgid=proc.pid,
+        pid_starttime=pid_starttime,
+        launch_state="spawned",
+        boot_id=boot_id,
+        pid_namespace=pid_namespace,
+    )
 
 
 class _RunRead(NamedTuple):
@@ -163,10 +191,13 @@ class _RunRead(NamedTuple):
 
     handle: RunHandle
     view: RunnerView
+    observation: RunObservation  # the observation the result source was chosen from
     experiment: Experiment | None  # the run's config snapshot, when the read loaded it
     status: StatusSnapshot
     winners: Sequence[WinnerSnapshot]
     source: ResultSource
+    # The refusal of this read's own catalog reread; another call can change the shared one.
+    refusal: _CatalogReloadRefusal | None
 
 
 @dataclass(frozen=True)
@@ -278,12 +309,14 @@ class PhaseSweepMCP:
             self._reload_refusal = refusal
             return registry, refusal
 
-    def _catalog_status(self) -> JsonObject:
+    @staticmethod
+    def _catalog_status(refusal: _CatalogReloadRefusal | None) -> JsonObject:
         """Report whether responses come from a catalog whose reread was refused.
 
+        :param _CatalogReloadRefusal | None refusal: The refusal of the reread this call made,
+            so the status agrees with the capabilities built from that same reread.
         :return JsonObject: Staleness, refusal reason and the operator's remedy.
         """
-        refusal = self._reload_refusal
         return {
             "stale": refusal is not None,
             "reload_refusal": refusal.reason if refusal is not None else None,
@@ -320,7 +353,7 @@ class PhaseSweepMCP:
             "experiments": page,
             "total_count": total_count,
             "next_cursor": str(next_offset) if next_offset < total_count else None,
-            "catalog_status": self._catalog_status(),
+            "catalog_status": self._catalog_status(refusal),
         }
 
     @staticmethod
@@ -394,7 +427,7 @@ class PhaseSweepMCP:
                 reg.capabilities if refusal is None else without_launch(reg.capabilities)
             ),
             "phases": phases,
-            "catalog_status": self._catalog_status(),
+            "catalog_status": self._catalog_status(refusal),
         }
 
     def latest_run(self, experiment_id: str) -> JsonObject:
@@ -405,56 +438,52 @@ class PhaseSweepMCP:
         :return JsonObject: The run, or ``found=false``.
         """
         # An entry that failed to load still has runs to report.
+        registry, refusal = self._refresh_registry()
         with contextlib.suppress(CatalogEntryInvalidError):
-            self._refresh_registry()[0].get(experiment_id)
+            registry.get(experiment_id)
         handle = self._runs.latest_run_for(experiment_id)
         run = self._run_payload(handle) if handle is not None else None
         return {
             "experiment_id": experiment_id,
             "found": run is not None,
             "run": run,
-            "catalog_status": self._catalog_status(),
+            "catalog_status": self._catalog_status(refusal),
         }
 
     def _run_payload(
         self,
         handle: RunHandle,
-        view: RunnerView | None = None,
-        *,
-        force_snapshot_unavailable: bool = False,
-        publication_integrity: McpPublicationState | None = None,
+        read: _RunRead | None = None,
     ) -> JsonObject:
         """Build the agent-visible state of one run.
 
         :param RunHandle handle: The run.
-        :param RunnerView | None view: The read's runner view, or ``None`` to derive one.
-        :param bool force_snapshot_unavailable: The response reports the terminal snapshot
-            unavailable, so the failure must too.
-        :param McpPublicationState | None publication_integrity: The response's publication
-            verdict, whose step a run with no failure reports.
+        :param _RunRead | None read: The response's result read, whose observation the state
+            comes from and whose unavailable snapshot or publication verdict the failure
+            reports, or ``None`` to observe the run here.
         :return JsonObject: Run id, state, launch time, recovery flag, observability and failure.
         """
-        if view is None:
+        if read is None:
             view = self._runs.runner_view(handle)
-        observation = self._runs.observe(handle, view=view)
+            observation = self._runs.observe(handle, view=view)
+        else:
+            view, observation = read.view, read.observation
         state = observation.state
         return {
             "run_id": handle.run_id,
             "state": state,
             "started_at": handle.started_at,
-            # A stale heartbeat only asks the operator to check from a host shell;
-            # the run stays running until recover-run settles it there.
-            "recovery_required": (
-                observation.recovery_required or observation.runner_heartbeat_stale
-            ),
+            "recovery_required": observation.agent_recovery_required,
             "runner_observable": not (state == "running" and view.visibility == "unobservable"),
             "failure": response_failure(
                 self._runs,
                 handle,
                 view=view,
                 observation=observation,
-                force_snapshot_unavailable=force_snapshot_unavailable,
-                publication_integrity=publication_integrity,
+                force_snapshot_unavailable=(
+                    read is not None and read.source == "terminal_snapshot_unavailable"
+                ),
+                publication_integrity=None if read is None else read.status.publication_integrity,
             ),
         }
 
@@ -466,13 +495,8 @@ class PhaseSweepMCP:
         """
         read = self._read_result(run_id)
         handle = read.handle
-        # Derived after the result read, so cleanup and recovery state are at least as new.
-        run = self._run_payload(
-            handle,
-            read.view,
-            force_snapshot_unavailable=read.source == "terminal_snapshot_unavailable",
-            publication_integrity=read.status.publication_integrity,
-        )
+        # The observation that chose the result source also gives the run's state.
+        run = self._run_payload(handle, read)
         experiment = read.experiment
         if experiment is None:
             try:
@@ -496,10 +520,10 @@ class PhaseSweepMCP:
             tracking_delivery=delivery,
             result_source=read.source,
             elapsed_seconds=_run_elapsed_seconds(
-                self._runs, handle, json_required(run["state"], str, label="state")
+                handle, read.observation.state, read.observation.terminal_status
             ),
         )
-        result["catalog_status"] = self._catalog_status()
+        result["catalog_status"] = self._catalog_status(read.refusal)
         return result
 
     async def await_run(
@@ -512,13 +536,11 @@ class PhaseSweepMCP:
         A read already running when the deadline passes is not interrupted.
 
         :param str run_id: Run id.
-        :param int timeout_seconds: Requested wait, clamped to the ``AWAIT_*`` bounds.
+        :param int timeout_seconds: Longest wait; the tool's input schema bounds it to the
+            ``AWAIT_*`` range.
         :return JsonObject: The status payload plus ``changed`` and ``reason``.
         """
-        timeout = min(
-            AWAIT_MAX_TIMEOUT_SECONDS, max(AWAIT_MIN_TIMEOUT_SECONDS, int(timeout_seconds))
-        )
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout_seconds
         baseline: tuple[JsonValue, JsonValue] | None = None
         won_before: set[str] = set()
         while True:
@@ -587,16 +609,16 @@ class PhaseSweepMCP:
         :raises RunPersistentStateUnavailableError: The live study read failed.
         :return _RunRead: The read; winners are empty when the publication is not usable.
         """
-        self._refresh_registry()
+        registry, refusal = self._refresh_registry()
         handle = self._require_run_handle(run_id)
         view = self._runs.runner_view(handle)
         try:
-            comparison: Experiment | None = self._registry.get(handle.experiment_id).experiment
+            comparison: Experiment | None = registry.get(handle.experiment_id).experiment
         except UnknownExperimentError:
             comparison = None
         experiment: Experiment | None = None
         observation = self._runs.observe(handle, view=view)
-        snapshot, source = self._result_source(handle, observation)
+        snapshot, source = self._result_source(observation)
         if snapshot is None:
             experiment = self._load_run_experiment(handle)
             if source == "current_shared_study":
@@ -614,7 +636,7 @@ class PhaseSweepMCP:
                     raise RunPersistentStateUnavailableError(handle.run_id) from None
                 # A live read may span the runner's final snapshot write; a durable one wins.
                 observation = self._runs.observe(handle, view=view)
-                snapshot, source = self._result_source(handle, observation)
+                snapshot, source = self._result_source(observation)
                 if source == "current_shared_study" and (
                     observation.recovery_required or not observation.runner_awaiting_terminal_status
                 ):
@@ -622,7 +644,7 @@ class PhaseSweepMCP:
                     source = "terminal_snapshot_unavailable"
                 if source == "current_shared_study":
                     if comparison is None:
-                        live_status["published_config_matches_current"] = None
+                        live_status = replace(live_status, published_config_matches_current=None)
                     snapshot = run_result_snapshot(
                         live_status, views, represented_config_fingerprint=None
                     )
@@ -642,7 +664,7 @@ class PhaseSweepMCP:
             status = status.model_copy(update={"published_config_matches_current": matches})
         usable = status.publication_integrity not in {"failed", "permission_denied", "unknown"}
         winners = snapshot.winners if usable else []
-        return _RunRead(handle, view, experiment, status, winners, source)
+        return _RunRead(handle, view, observation, experiment, status, winners, source, refusal)
 
     def _load_run_experiment(self, handle: RunHandle) -> Experiment:
         """Load the config snapshot a run was launched with.
@@ -687,20 +709,19 @@ class PhaseSweepMCP:
             self._runs,
             read.handle,
             view=read.view,
+            observation=read.observation,
             force_snapshot_unavailable=read.source == "terminal_snapshot_unavailable",
             publication_integrity=status.publication_integrity,
         )
-        result["catalog_status"] = self._catalog_status()
+        result["catalog_status"] = self._catalog_status(read.refusal)
         return result
 
+    @staticmethod
     def _result_source(
-        self,
-        handle: RunHandle,
         observation: RunObservation,
     ) -> tuple[RunResultSnapshot | None, ResultSource]:
         """Decide whether a run's results come from its frozen or live study.
 
-        :param RunHandle handle: Run whose terminal status may have changed.
         :param RunObservation observation: Terminal status and liveness from one observation.
         :return tuple[RunResultSnapshot | None, ResultSource]: Frozen snapshot and result source.
         """
@@ -710,11 +731,6 @@ class PhaseSweepMCP:
         else:
             snapshot = parse_result_snapshot(terminal)
             live = observation.state == "running"
-            if snapshot is None and not live:
-                # Recovery may have persisted the final snapshot since this observation.
-                latest = self._runs.recorded_terminal_status(handle)
-                if latest is not None and latest.get("result_snapshot_state") != "pending":
-                    snapshot = parse_result_snapshot(latest)
             if snapshot is not None:
                 return snapshot, "frozen_run_snapshot"
         return None, "current_shared_study" if live else "terminal_snapshot_unavailable"
@@ -737,8 +753,7 @@ class PhaseSweepMCP:
         :raises RunCapacityUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
         :raises RunnerExitedBeforeReceiptError: The runner exited before its launch receipt.
-        :raises RuntimeError: No unused run id could be minted, or the runner's process
-            identity could not be read.
+        :raises RuntimeError: The runner's process identity could not be read.
         :return JsonObject: The run id, experiment id and ``running`` state.
         """
         args: JsonObject = {"experiment_id": experiment_id, "from_phase": from_phase}
@@ -763,31 +778,24 @@ class PhaseSweepMCP:
                 if not acquired:
                     raise LaunchInProgressError()
                 handles, unreadable = self._runs.launch_inventory()
-                abandoned = sorted(
-                    run_id
-                    for run_id in {handle.run_id for handle in handles}
+                abandoned = False
+                for run_id in sorted(
+                    {handle.run_id for handle in handles}
                     | {record.run_id for record in unreadable if record.run_id is not None}
-                    if self._runs.launch_lease_path(run_id).is_file()
-                    and self._runs.is_pre_spawn_orphan(run_id)
-                )
-                for abandoned_run_id in abandoned:
-                    recovered_log = self._runs.clear_pre_spawn_orphan(abandoned_run_id)
+                ):
+                    lease = self._runs.claim_pre_spawn_orphan(run_id)
+                    if lease is None:
+                        continue
+                    abandoned = True
+                    recovered_log = self._runs.clear_pre_spawn_orphan(run_id, lease)
                     if recovered_log is not None:
                         log.info(
-                            "preserved abandoned launch log run=%s at %s",
-                            abandoned_run_id,
-                            recovered_log,
+                            "preserved abandoned launch log run=%s at %s", run_id, recovered_log
                         )
                 if abandoned:
                     handles, unreadable = self._runs.launch_inventory()
                 if unreadable:
-                    recoverable = sorted(
-                        record.run_id
-                        for record in unreadable
-                        if record.run_id is not None
-                        and self._runs.is_pre_spawn_orphan(record.run_id)
-                    )
-                    raise RunCapacityUnknownError(unreadable, recoverable)
+                    raise RunCapacityUnknownError(unreadable)
                 live: list[RunHandle] = []
                 recovery_required_run_ids: list[str] = []
                 unobservable_run_ids: list[str] = []
@@ -798,7 +806,7 @@ class PhaseSweepMCP:
                         continue
                     live.append(inventory_handle)
                     # Refusal advice only: a stale heartbeat never frees the slot.
-                    if observation.recovery_required or observation.runner_heartbeat_stale:
+                    if observation.agent_recovery_required:
                         recovery_required_run_ids.append(inventory_handle.run_id)
                     if view.visibility == "unobservable":
                         unobservable_run_ids.append(inventory_handle.run_id)
@@ -824,30 +832,25 @@ class PhaseSweepMCP:
                         unobservable_run_ids=unobservable_run_ids,
                     )
                 config_bytes = self._current_config_bytes(reg, refusal)
-                for _ in range(10):
-                    # Persisted before the spawn, with no process identity yet.
-                    pending = RunHandle(
-                        run_id=self._runs.new_run_id(reg.id),
-                        experiment_id=reg.id,
-                        config_sha256=reg.config_sha256,
-                        config_path=str(reg.config_path),
-                        pid=None,
-                        pgid=None,
-                        pid_starttime=None,
-                        started_at=utc_now_iso(),
-                        launch_state="launching",
-                        allow_cancel=reg.allow_cancel,
-                        visible_params_at_launch=(
-                            list(reg.visible_params)
-                            if isinstance(reg.visible_params, list)
-                            else reg.visible_params
-                        ),
-                    )
-                    with contextlib.suppress(FileExistsError):
-                        preparation = self._runs.prepare_launch(pending, config_bytes)
-                        break
-                else:
-                    raise RuntimeError("failed to mint an unused MCP run id")
+                # Persisted before the spawn, with no process identity yet.
+                pending = RunHandle(
+                    run_id=self._runs.new_run_id(reg.id),
+                    experiment_id=reg.id,
+                    config_sha256=reg.config_sha256,
+                    config_path=str(reg.config_path),
+                    pid=None,
+                    pgid=None,
+                    pid_starttime=None,
+                    started_at=utc_now_iso(),
+                    launch_state="launching",
+                    allow_cancel=reg.allow_cancel,
+                    visible_params_at_launch=(
+                        list(reg.visible_params)
+                        if isinstance(reg.visible_params, list)
+                        else reg.visible_params
+                    ),
+                )
+                preparation = self._runs.prepare_launch(pending, config_bytes)
                 resolved["run_id"] = pending.run_id
                 try:
                     handle = self._spawn(reg, from_phase, preparation)
@@ -923,7 +926,7 @@ class PhaseSweepMCP:
                             raise RunLaunchUnsettledError(run_id)
                         if observation.recovery_required and (
                             view.visibility != "observable"
-                            or not self._runs.runner_may_be_alive(handle, view=view)
+                            or not observation.runner_awaiting_terminal_status
                         ):
                             failure = diagnose(
                                 self._runs, handle, view=view, observation=observation
@@ -983,7 +986,7 @@ class PhaseSweepMCP:
                         ).failure
                         if failure is None:
                             failure = cleanup_uncertain_payload([], run_id=handle.run_id)
-                            if self._runs.runner_may_be_alive(handle, view=view):
+                            if observation.runner_awaiting_terminal_status:
                                 live_step = live_runner_step(
                                     identity.pid, identity.pgid, handle.run_id
                                 )
@@ -1105,8 +1108,6 @@ class PhaseSweepMCP:
         """
         try:
             # A runner that already wrote its own terminal status keeps it.
-            if self._runs.recorded_terminal_status(pending) is not None:
-                return
             write_status_file_if_absent(
                 self._runs.status_path(pending.run_id),
                 {
@@ -1208,7 +1209,8 @@ class PhaseSweepMCP:
         :param PreparedRun preparation: The launch's preparation and inherited lease.
         :raises OSError: The log or the runner cannot be opened.
         :raises RuntimeError: This process's PID namespace is unreadable.
-        :return RunHandle: The spawned run's handle, as the runner persisted it.
+        :return RunHandle: The spawned run's handle, which the runner persisted before its
+            receipt.
         """
         pending = preparation.handle
         run_id = pending.run_id
@@ -1217,6 +1219,7 @@ class PhaseSweepMCP:
         pid_starttime: int | None = None
         boot_id: str | None = None
         pid_namespace: str | None = None
+        handle: RunHandle | None = None
         runner_acknowledged = False
         try:
             pid_namespace = read_pid_namespace()
@@ -1266,22 +1269,13 @@ class PhaseSweepMCP:
                     },
                     pass_fds=(ready_write, ack_read, preparation.lease_fd),
                 )
+                pid_starttime = read_proc_starttime(proc.pid)
+                boot_id = read_boot_id()
+                handle = _spawned_handle(pending, proc, pid_starttime, boot_id, pid_namespace)
                 os.close(ready_write)
                 ready_write = -1
                 os.close(ack_read)
                 ack_read = -1
-                pid_starttime = read_proc_starttime(proc.pid)
-                boot_id = read_boot_id()
-                # The child leads its own session, so its PID is its group id.
-                handle = replace(
-                    pending,
-                    pid=proc.pid,
-                    pgid=proc.pid,
-                    pid_starttime=pid_starttime,
-                    launch_state="spawned",
-                    boot_id=boot_id,
-                    pid_namespace=pid_namespace,
-                )
                 if pid_starttime is None:
                     raise RuntimeError("spawned runner has no process start time; launch refused")
                 if boot_id is None:
@@ -1300,9 +1294,6 @@ class PhaseSweepMCP:
                     raise RuntimeError(
                         "detached runner did not persist its launch receipt before launch"
                     )
-                persisted = self._runs.get(run_id)
-                if persisted != handle:
-                    raise RuntimeError("detached runner launch receipt did not match its process")
             # A delivered ACK can release separate trial groups before os.write returns.
             runner_acknowledged = True
             if os.write(ack_write, LAUNCH_ACK_BYTE) != len(LAUNCH_ACK_BYTE):
@@ -1313,19 +1304,20 @@ class PhaseSweepMCP:
                 os.close(acknowledged_fd)
             return handle
         except BaseException as exc:
-            cleanup_confirmed = True
+            # Only a launch that never created a process has nothing to clean up.
+            cleanup_confirmed = proc is None
             if proc is not None:
-                cleanup_handle = replace(
-                    pending,
-                    pid=proc.pid,
-                    pgid=proc.pid,
-                    pid_starttime=pid_starttime,
-                    launch_state="spawned",
-                    boot_id=boot_id,
-                    pid_namespace=pid_namespace,
-                )
+                if pid_starttime is None:
+                    # Nothing has waited on the child, so its PID is still its own and a late
+                    # read of its start time identifies it; without one nothing is signalled.
+                    try:
+                        pid_starttime = read_proc_starttime(proc.pid)
+                    except Exception:
+                        log.exception("cannot read the start time of runner run_id=%s", run_id)
                 cleanup_confirmed = self._terminate_failed_spawn(
-                    cleanup_handle, exc, acknowledged=runner_acknowledged
+                    _spawned_handle(pending, proc, pid_starttime, boot_id, pid_namespace),
+                    exc,
+                    acknowledged=runner_acknowledged,
                 )
             self._record_launch_failure(
                 pending, cleanup_confirmed=cleanup_confirmed, error_class=type(exc).__name__
@@ -1350,14 +1342,14 @@ class PhaseSweepMCP:
         observation = self._runs.observe(handle, view=view)
         if observation.state != "running":
             return None
-        if not self._runs.runner_may_be_alive(handle, view=view):
+        if not observation.runner_awaiting_terminal_status:
             failure = response_failure(self._runs, handle, view=view, observation=observation)
             if failure is not None:
                 return str(failure["remediation"])
             return f"Its runner has exited. {stop_for_recovery(handle.run_id)}"
         if view.visibility == "observable":
             return runner_stop_step(handle.run_id, handle.pid)
-        if observation.recovery_required:
+        if observation.agent_recovery_required:
             failure = diagnose(self._runs, handle, view=view, observation=observation).failure
             if failure is not None:
                 return str(failure["remediation"])

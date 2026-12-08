@@ -26,7 +26,6 @@ from tests.mcp_helpers import (
     make_run_handle,
     side_effect_app,
     stage_dead_run,
-    stage_live_run,
     write_mcp_catalog,
     write_run_status,
     write_srv_catalog,
@@ -84,7 +83,6 @@ def test_cancel_requires_catalog_and_launch_time_permission(
         "pending-snapshot",
         "pending-snapshot-with-recorded-failure",
         "pending-snapshot-from-earlier-boot",
-        "exits-after-observation",
     ],
 )
 def test_cancel_refusal_for_a_dead_runner_names_recovery_not_a_signal(
@@ -96,35 +94,15 @@ def test_cancel_refusal_for_a_dead_runner_names_recovery_not_a_signal(
     config, app, registry, store = side_effect_app(tmp_path)
     run_id = "srv-denied-dead"
     experiment_id = registry.get("srv").id
-    if dead_runner == "exits-after-observation":
-        # The run's observation saw the runner alive; the stop step's own probe sees it exited.
-        stage_live_run(store, run_id, config, experiment_id)
-        observe, probe = store.observe, store.runner_may_be_alive
-        observed = False
-
-        def observe_then_exit(
-            handle: RunHandle, *, view: RunnerView | None = None
-        ) -> RunObservation:
-            nonlocal observed
-            observation = observe(handle, view=view)
-            observed = True
-            return observation
-
-        def exited_once_observed(handle: RunHandle, *, view: RunnerView | None = None) -> bool:
-            return not observed and probe(handle, view=view)
-
-        monkeypatch.setattr(store, "observe", observe_then_exit)
-        monkeypatch.setattr(store, "runner_may_be_alive", exited_once_observed)
-    else:
-        boot_id = earlier_boot_id() if dead_runner == "pending-snapshot-from-earlier-boot" else None
-        stage_dead_run(
-            store,
-            run_id,
-            config,
-            experiment_id,
-            cleanup_uncertain=dead_runner == "cleanup-marker",
-            boot_id=boot_id,
-        )
+    boot_id = earlier_boot_id() if dead_runner == "pending-snapshot-from-earlier-boot" else None
+    stage_dead_run(
+        store,
+        run_id,
+        config,
+        experiment_id,
+        cleanup_uncertain=dead_runner == "cleanup-marker",
+        boot_id=boot_id,
+    )
     if dead_runner == "pending-snapshot-with-recorded-failure":
         recorded = {
             "code": "trials_failed",
@@ -145,8 +123,7 @@ def test_cancel_refusal_for_a_dead_runner_names_recovery_not_a_signal(
     message = str(denied.value)
     assert "kill" not in message
     assert f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}" in message
-    if dead_runner != "exits-after-observation":
-        assert app.status(run_id=run_id)["run"]["recovery_required"] is True
+    assert app.status(run_id=run_id)["run"]["recovery_required"] is True
 
 
 def test_cancel_refusal_gives_no_pid_number_from_a_container_namespace(

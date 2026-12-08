@@ -274,7 +274,8 @@ class RunSnapshotUnavailableError(McpToolError):
         """
         super().__init__(
             f"saved config snapshot for run {run_id!r} is unavailable or invalid, so the run "
-            "cannot be monitored. Report this to the operator."
+            f"cannot be monitored. Ask the operator to restore `logs/{run_id}.config.yaml` under "
+            "the catalog's `state_dir` from a backup; do not retry until they do."
         )
 
 
@@ -288,7 +289,8 @@ class RunPersistentStateUnavailableError(McpToolError):
         """
         super().__init__(
             f"run {run_id!r} cannot be read: its persistent study state is unavailable or "
-            "incompatible. Report this to the operator; do not retry."
+            "incompatible. Ask the operator to restore the ledger and artifact tree the "
+            "experiment's `storage` and `workdir` name; do not retry until they do."
         )
 
 
@@ -382,27 +384,13 @@ class ConcurrencyLimitError(McpToolError):
 class RunCapacityUnknownError(McpToolError):
     """Raised when persisted run records cannot prove launch capacity."""
 
-    def __init__(
-        self, unreadable: Collection[UnreadableRecord], recoverable_run_ids: Sequence[str] = ()
-    ) -> None:
+    def __init__(self, unreadable: Collection[UnreadableRecord]) -> None:
         """Create a fail-closed capacity error without exposing state paths.
 
-        :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records.
-        :param Sequence[str] recoverable_run_ids: Safe run ids whose only
-            evidence is a provably pre-spawn config snapshot.
+        :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records
+            that are not abandoned launch preparations.
         """
-        recovery = ""
-        if recoverable_run_ids:
-            ids = ", ".join(repr(run_id) for run_id in recoverable_run_ids)
-            recovery = (
-                f" Pre-spawn orphan run id(s): {ids}. Ask the operator to "
-                f"{recover_run_step('RUN_ID')} for each of them."
-            )
-        listed = sorted(
-            (record.label, record.run_id is None)
-            for record in unreadable
-            if record.run_id is None or record.run_id not in recoverable_run_ids
-        )
+        listed = sorted((record.label, record.run_id is None) for record in unreadable)
         remaining = ""
         if listed:
             shown_records = listed[:_MAX_LISTED_UNREADABLE_RECORDS]
@@ -428,7 +416,7 @@ class RunCapacityUnknownError(McpToolError):
             )
         super().__init__(
             "cannot prove launch capacity: the MCP state has "
-            f"{plural(len(unreadable), 'unreadable or orphaned run record')}.{recovery}{remaining} "
+            f"{plural(len(unreadable), 'unreadable or orphaned run record')}.{remaining} "
             "Do not retry."
         )
 
@@ -524,7 +512,7 @@ def relaunch_step(start: str | None, purpose: str) -> str:
     """Spell the ``launch_run`` call that resumes from the phase a refusal names.
 
     :param str | None start: Phase to resume from, from
-        :func:`phasesweep.engine.artifacts.resume_start`; ``None`` for a launch without one.
+        :func:`phasesweep.engine.resume.resume_start`; ``None`` for a launch without one.
     :param str purpose: What the launch does, such as ``so that phase runs first``.
     :return str: The step, without a full stop.
     """

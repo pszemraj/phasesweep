@@ -17,7 +17,7 @@ from typing import NoReturn, TypeGuard
 import optuna
 
 from phasesweep.config.common import is_sha256_hex
-from phasesweep.config.models import Experiment, Phase, _wandb_query
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
@@ -60,12 +60,13 @@ from phasesweep.evidence.models import (
     EXTRACTOR_KINDS,
     JsonExtractor,
     WandbExtractor,
-    _WandbSummarySource,
+    compile_wandb_query,
     is_captured_stream,
     validate_trial_path,
+    validate_wandb_capture,
 )
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, TRAINER_INPUT_SCHEMA_VERSION
-from phasesweep.runtime.commands import TRAINER_INPUT_FILENAMES
+from phasesweep.runtime.commands import TRAINER_INPUTS
 from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
@@ -74,7 +75,6 @@ from phasesweep.runtime.json import (
     JsonObject,
     RecordFormatError,
     finite_nonnegative,
-    float_or_none,
     versioned_object,
 )
 from phasesweep.runtime.process import (
@@ -271,6 +271,7 @@ def _validate_objective_provenance(provenance: Mapping[str, object], *, subject:
             action=OperatorAction.FRESH_NAMESPACE,
             # The evidence is a trial attribute, so it stays in an explicit ledger.
             remediation=OTHER_FORMAT_STEP,
+            other_format=True,
         ) from exc
     except ValueError as exc:
         fail(str(exc))
@@ -304,31 +305,10 @@ def _validate_objective_provenance(provenance: Mapping[str, object], *, subject:
         except (ValueError, KeyError, TypeError) as exc:
             fail(f"invalid MLflow capture: {exc}")
     elif capture is not None:
-        if not isinstance(capture, Mapping) or capture.get("kind") != "wandb":
-            fail("invalid remote capture")
-        for field in ("base_url", "entity", "project", "run_id", "retrieved_at"):
-            if not isinstance(capture.get(field), str) or not capture[field]:
-                fail(f"missing remote {field}")
         try:
-            target = _WandbSummarySource(
-                base_url=capture["base_url"], entity=capture["entity"], project=capture["project"]
-            )
-        except ValueError:
-            fail("invalid remote target")
-        if target.base_url != capture["base_url"]:
-            fail("remote target is not normalized")
-        values = capture.get("values")
-        present = capture.get("present_keys")
-        if (
-            not isinstance(values, Mapping)
-            or not isinstance(present, list)
-            or any(not isinstance(key, str) or not key for key in present)
-        ):
-            fail("invalid remote summary subset")
-        for key, value in values.items():
-            number = float_or_none(value)
-            if not isinstance(key, str) or not key or number is None or not math.isfinite(number):
-                fail("invalid remote numeric evidence")
+            validate_wandb_capture(capture)
+        except ValueError as exc:
+            fail(str(exc))
     if kind == "mlflow":
         if (
             source.get("kind") != "mlflow"
@@ -398,41 +378,39 @@ def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mappi
 def _verify_objective_source_evidence(
     trial_dir: Path,
     attempt_dir: Path,
-    provenance: Mapping[str, object] | None,
+    provenance: Mapping[str, object],
     *,
     subject: str,
     verify_digest: bool,
 ) -> None:
-    """Verify an objective's recorded source file, or validate its remote capture offline.
+    """Verify the files an objective's provenance records, the objective's source and each constraint file.
 
     :param Path trial_dir: The trial directory.
     :param Path attempt_dir: The producing attempt's directory.
-    :param Mapping[str, object] | None provenance: Parsed objective provenance.
+    :param Mapping[str, object] provenance: Objective provenance that passed ``_validate_objective_provenance``.
     :param str subject: Trial label for a refusal.
-    :param bool verify_digest: Also hash the source file.
-    :raises TrialEvidenceMissingError: The record is absent or malformed, or
-        its file source is missing, unreadable, outside the attempt, or no longer the
-        recorded bytes.
+    :param bool verify_digest: Also hash each file.
+    :raises TrialEvidenceMissingError: A recorded file is missing, unreadable, outside the
+        attempt, or no longer the recorded bytes.
     """
-    if provenance is None:
-        raise TrialEvidenceMissingError(f"{subject} has no objective provenance record.")
-    _validate_objective_provenance(provenance, subject=subject)
     source = provenance["source"]
-    assert isinstance(source, Mapping)  # required by _validate_objective_provenance
-    if source["kind"] in {"wandb", "mlflow"}:
-        return
-    # _validate_objective_provenance refused any path but a trial-relative one.
-    path = str(source["path"])
-    _verify_recorded_file(
-        trial_dir,
-        attempt_dir,
-        path,
-        subject=subject,
-        what=f"its objective evidence in {path!r}",
-        size=int(source["size_bytes"]),
-        digest=str(source["sha256"]),
-        verify_digest=verify_digest,
-    )
+    constraint_files = provenance.get("local_constraint_files", [])
+    assert isinstance(source, Mapping) and isinstance(constraint_files, list)
+    recorded = [("objective", source)] if source["kind"] == "file" else []
+    recorded += [("constraint", file) for file in constraint_files]
+    for role, file in recorded:
+        # _validate_objective_provenance refused any path but a trial-relative one.
+        path = str(file["path"])
+        _verify_recorded_file(
+            trial_dir,
+            attempt_dir,
+            path,
+            subject=subject,
+            what=f"its {role} evidence in {path!r}",
+            size=int(file["size_bytes"]),
+            digest=str(file["sha256"]),
+            verify_digest=verify_digest,
+        )
 
 
 def _verify_recorded_file(
@@ -514,22 +492,15 @@ def _verify_trainer_input_evidence(
         ) from exc
     input_format = record.get("format")
     filename = record.get("filename")
-    expected_filename = (
-        TRAINER_INPUT_FILENAMES.get(input_format) if isinstance(input_format, str) else None
-    )
-    if expected_filename is None or filename != expected_filename:
+    spec = TRAINER_INPUTS.get(input_format) if isinstance(input_format, str) else None
+    if spec is None or filename != spec.filename:
         raise TrialEvidenceMissingError(
             f"{subject} has a malformed or unsupported {TRAINER_INPUT_ATTR!r} record "
             f"{dict(record)!r}, so its historical trainer input cannot be located safely."
         )
     recorded_size = record.get("size_bytes")
     recorded_digest = record.get("sha256")
-    if (
-        not isinstance(recorded_size, int)
-        or isinstance(recorded_size, bool)
-        or recorded_size < 0
-        or not is_sha256_hex(recorded_digest)
-    ):
+    if type(recorded_size) is not int or recorded_size < 0 or not is_sha256_hex(recorded_digest):
         raise TrialEvidenceMissingError(
             f"{subject} has an invalid size or content identity in its "
             f"{TRAINER_INPUT_ATTR!r} record."
@@ -557,7 +528,7 @@ class _EvidenceVerification:
         """
         self.constraint_names = [constraint.name for constraint in experiment.constraints]
         self.extractor = experiment.metric.extractor
-        self.wandb_query = _wandb_query(experiment, phase.gates)
+        self.wandb_query = compile_wandb_query(experiment, phase.gates)
         self.mlflow_query = compile_mlflow_query(experiment, phase.gates)
         self.mlflow_target = (
             None if experiment.mlflow is None else experiment.mlflow.evidence_identity()
@@ -607,7 +578,7 @@ def _verify_trial_evidence_dir(
     subject: str,
     generation_id: str,
     attempt_id: str,
-    provenance: Mapping[str, object] | None,
+    provenance: Mapping[str, object],
     trainer_input: object,
     verify_objective_digest: bool,
     verification: _EvidenceVerification,
@@ -622,9 +593,10 @@ def _verify_trial_evidence_dir(
     :param str subject: Caller-built label naming the study, phase, and trial.
     :param str generation_id: Producing generation that owns the attempt.
     :param str attempt_id: Attempt identity the lifecycle record must belong to.
-    :param Mapping[str, object] | None provenance: Parsed objective provenance.
+    :param Mapping[str, object] provenance: Objective provenance already validated by
+        ``_validate_objective_provenance``.
     :param object trainer_input: Versioned historical generated-input record.
-    :param bool verify_objective_digest: Re-hash the objective source as well.
+    :param bool verify_objective_digest: Re-hash the objective source and constraint files as well.
     :param _EvidenceVerification verification: Phase evidence bindings.
     :param float metric_value: Selected scalar recorded by the study or winner.
     :param Mapping[str, object] constraints: Saved constraint measurements.
@@ -665,11 +637,11 @@ def _verify_trial_evidence_dir(
         subject=subject,
         verify_digest=verify_objective_digest,
     )
-    assert provenance is not None
     recorded_extractor = provenance["extractor"]
     source = provenance["source"]
     capture = provenance.get("remote_capture")
-    # The two verifications above refused every other shape of these records.
+    # The caller's provenance validation and the trainer-input verification above refused every
+    # other shape of these records.
     assert isinstance(trainer_input, Mapping)
     assert isinstance(recorded_extractor, Mapping) and isinstance(source, Mapping)
     assert capture is None or isinstance(capture, Mapping)
@@ -889,22 +861,20 @@ def _selection_evidence(
         )
     if not pruned:
         return ()
-    from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
+    from phasesweep.engine.selection import rank_study
 
     # Only the trial the ranking selects needs its directory.
-    try:
-        selected = select_winner(study, experiment, phase_name=phase.name, emit_advisories=False)
-    except NoFeasibleTrialError:
-        return tuple(sorted(pruned))
-    for member in evidence_members(selected):
-        gone = pruned.get(member.trial_number)
+    for member, _ in rank_study(study, experiment, phase).members:
+        gone = pruned.get(member.number)
         if gone is not None:
             raise TrialEvidenceMissingError(
                 f"Study {study.study_name!r} phase {phase.name!r} would select trial "
-                f"{member.trial_number}, whose directory {str(gone)!r} is gone; only a "
+                f"{member.number}, whose directory {str(gone)!r} is gone; only a "
                 "winner needs its directory.",
                 remediation=(
-                    f"Restore {gone}, or rename phase {phase.name!r} to retrain its trials "
+                    f"Restore {gone} if it was moved. `prune` deletes for good: if an edited "
+                    "bound or constraint made this trial the selection, restore the earlier "
+                    f"bounds. Otherwise rename phase {phase.name!r} to retrain its trials "
                     "in a new study (later phases keep theirs if it selects the same values)."
                 ),
             )
@@ -953,12 +923,14 @@ def _verify_winner_evidence(
         subject = f"Phase {phase_name!r} {label}"
     verification = _EvidenceVerification(experiment, phase)
     for member in evidence_members(winner):
+        member_subject = (
+            f"{subject} {member.trial_number} "
+            f"(generation {member.generation_id!r}, attempt {member.attempt_id!r})"
+        )
+        _validate_objective_provenance(member.objective_provenance, subject=member_subject)
         _verify_trial_evidence_dir(
             _phase_dir(experiment, phase_name) / member.trial_dir,
-            subject=(
-                f"{subject} {member.trial_number} "
-                f"(generation {member.generation_id!r}, attempt {member.attempt_id!r})"
-            ),
+            subject=member_subject,
             generation_id=member.generation_id,
             attempt_id=member.attempt_id,
             provenance=member.objective_provenance,

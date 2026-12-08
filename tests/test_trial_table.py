@@ -9,8 +9,8 @@ import pytest
 
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
+from phasesweep.engine.errors import PhaseAbortRefusedError
 from phasesweep.engine.read import RepeatGroupView, TrialTable, TrialTables
-from phasesweep.engine.selection import PhaseAbortRefusedError
 from phasesweep.engine.status_refusals import PhaseRefusal
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, JsonValue
@@ -80,10 +80,11 @@ def _table(
     uncounted: tuple[tuple[str, int], ...] = (),
     refusal: PhaseRefusal | None = None,
     growth: tuple[tuple[int, str], ...] = (),
+    target: int = 4,
 ) -> TrialTable:
     """Build a table whose columns are the core ones plus every optional key any row carries.
 
-    Every row counts toward the target unless ``finished`` and ``uncounted`` say otherwise.
+    Every row counts toward ``target`` unless ``finished`` and ``uncounted`` say otherwise.
     """
     core = ("trial", "state", "value", "params", "duration_s", "trial_dir")
     optional = {key for row in rows for key in row} - {*core, "winner"}
@@ -97,6 +98,7 @@ def _table(
         columns=columns,
         rows=tuple({name: row.get(name) for name in columns} for row in rows),
         finished=len(rows) if finished is None else finished,
+        target=target,
         uncounted=uncounted,
         groups=groups,
         refusal=refusal,
@@ -158,6 +160,7 @@ def _starter() -> tuple[TrialTables, tuple[Phase, Phase]]:
                 _row(0, 0.3, {"model.n_layers": 8}, winner=True),
                 _row(1, 0.5, {"model.n_layers": 6}),
             ],
+            target=2,
         ),
         _table(
             "learning_rate",
@@ -165,6 +168,7 @@ def _starter() -> tuple[TrialTables, tuple[Phase, Phase]]:
                 _row(0, 0.3, {"optimizer.lr": 0.0003}, winner=True),
                 _row(1, 0.413822345853, {"optimizer.lr": 0.0001}),
             ],
+            target=2,
         ),
     )
     return tables, (depth, rate)
@@ -189,7 +193,7 @@ def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -
     rows = [_row(index, 0.5, {"lr": 0.001}) for index in range(2)]
     growth = ((12, "lr +0.003, +0.01"), (14, "lr +0.03"))
     tables = _tables(
-        _table("search", rows, refusal=refusal, growth=growth),
+        _table("search", rows, refusal=refusal, growth=growth, target=16),
         represented=None,
         published=None,
         winners={},
@@ -207,7 +211,7 @@ def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -
 
     long_growth = ((12, "lr " + ", ".join(f"+{n / 1000}" for n in range(3, 12))),)
     unrefused = _tables(
-        _table("search", rows[:1], growth=long_growth),
+        _table("search", rows[:1], growth=long_growth, target=16),
         represented=None,
         published=None,
         winners={},
@@ -275,7 +279,7 @@ def test_repeat_groups_mark_every_member_of_the_winning_group(
             observed={}, observed_n={},
         ),
     )  # fmt: skip
-    tables = _tables(_table("r", members, groups=groups))
+    tables = _tables(_table("r", members, groups=groups, target=6))
     directories = [
         "  winner trial 0 directory: runs/r/trial_00000",
         "  winner trial 1 directory: runs/r/trial_00001",
@@ -333,6 +337,7 @@ def test_rows_with_different_key_sets_show_a_dash_and_sort_by_value() -> None:
                 _row(3, 4.0, {"a": 0.0001, "c": 1}),
                 _row(5, 6.0, {"a": 0.03162277}),
             ],
+            target=6,
         ),
         winners={},
     )
@@ -470,8 +475,8 @@ def test_winners_from_different_generations_name_each_phases_own() -> None:
     first = _phase("a", n_trials=1, x=IntParam(type="int", low=0, high=9))
     second = _phase("b", n_trials=1, x=IntParam(type="int", low=0, high=9))
     tables = _tables(
-        _table("a", [_row(0, 0.2, {"x": 1}, winner=True)]),
-        _table("b", [_row(0, 0.3, {"x": 2}, winner=True)]),
+        _table("a", [_row(0, 0.2, {"x": 1}, winner=True)], target=1),
+        _table("b", [_row(0, 0.3, {"x": 2}, winner=True)], target=1),
         winners={"a": (GENERATION, True), "b": ("0123456789abcdef0123456789abcdef", False)},
     )
 
@@ -504,7 +509,7 @@ def _winner_tables(trial_dir: str | None, *, winner: bool = True) -> tuple[Trial
         _row(0, 0.5, {"x": 2}, trial_dir="runs/depth/trial_00000"),
         _row(1, 0.3, {"x": 4}, winner=winner, trial_dir=trial_dir),
     ]
-    return _tables(_table("depth", rows), winners={"depth": (GENERATION, True)}), phase
+    return _tables(_table("depth", rows, target=2), winners={"depth": (GENERATION, True)}), phase
 
 
 @pytest.mark.parametrize(

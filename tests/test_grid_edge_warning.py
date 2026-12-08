@@ -19,23 +19,30 @@ from phasesweep.config.search import (
     Sampler,
     SearchParam,
 )
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _last_successful_generation_path
-from phasesweep.engine.read import read_result
+from phasesweep.engine.read import read_result, read_winners
 from phasesweep.engine.repeats import ranked_group, repeat_axis
 from phasesweep.engine.selection import (
-    NoFeasibleTrialError,
     _cost_advisory,
+    _inherited_advisory,
     _rank_groups,
     select_winner,
 )
 from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
+    Winner,
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
-from phasesweep.mcp.snapshots import capture_result_snapshot
-from phasesweep.runtime.json import JsonValue
+from phasesweep.mcp.redaction import winners_payload
+from phasesweep.mcp.snapshots import (
+    INHERITED_ADVISORY_NOTE,
+    RunResultSnapshot,
+    capture_result_snapshot,
+)
+from phasesweep.runtime.json import JsonValue, json_object, json_text
 from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
@@ -48,6 +55,7 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
+from tests.plan_helpers import plan_lines, plan_total
 
 Row = tuple[dict[str, JsonValue], float | str]
 """One trial: its params, and its metric or the state ``fail``, ``infeasible`` or ``interrupted``."""
@@ -214,16 +222,15 @@ def test_grown_parent_keeps_trials_and_checks_the_winner_before_child_work(
     # A dependent with recorded studies has no launch count until its inherited values are known.
     for phase in (child, grandchild):
         awaits = any(
-            f"phase={phase.name} study and launch count depend on the inherited values" in message
-            for message in caplog.messages
+            f"{phase.name}  warning: study and launch count depend on the inherited values" in line
+            for line in plan_lines(caplog)
         )
         assert awaits is not child_fixes_x
     assert (
-        "DRY RUN total: would launch 1 trial across 1 phase (2 other phases replay)"
+        "would launch 1 trial across 1 phase (2 other phases replay)"
         if child_fixes_x
-        else "DRY RUN total: would launch 1 trial across 1 phase. "
-        "Launch counts are unresolved for 2 phases"
-    ) in caplog.messages
+        else "would launch 1 trial across 1 phase. Launch counts are unresolved for 2 phases"
+    ) == plan_total(caplog)
     assert pointer.read_bytes() == before
     assert phase_trials(edited, parent.name) == parent_trials
 
@@ -348,6 +355,441 @@ def test_edge_advisory_is_recomputed_at_read_over_the_trials_selection_saw(
     )
 
 
+def _grid(key: str, choices: list[JsonValue], **fields: object) -> Phase:
+    """Build a CPU grid phase over one key's choices."""
+    return Phase.model_validate(
+        {
+            "name": key,
+            "n_trials": len(choices),
+            "gpu_policy": "none",
+            "sampler": {"type": "grid"},
+            "search_space": {key: {"type": "categorical", "choices": choices}},
+            **fields,
+        }
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("target", "choices", "parents", "fixed", "advises"),
+    [
+        (3, [1, 5], ["depth"], {}, True),
+        (3, [3, 5], ["depth"], {}, True),
+        (4, [4, 5], ["depth"], {}, False),
+        (3, [1, 5], ["depth"], {"target": 4}, False),
+        (3, [1, 5], ["depth", "width"], {}, False),
+    ],
+    ids=["worse", "equal", "better", "fixed-override", "unrelated-parents"],
+)
+def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    target: int,
+    choices: list[JsonValue],
+    parents: list[str],
+    fixed: dict[str, JsonValue],
+    advises: bool,
+) -> None:
+    """The run, show-winners and get_run_results report a child winner that does not beat the parent's measurement of the configuration the child started from; selection is unchanged.
+
+    get_run_results says so without the values even under visible_params: all, because the configuration the child started from is a parent's fixed value or trainer_config's, never a sampled one.
+    """
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+        parser = argparse.ArgumentParser()
+        for name in ("out", "depth", "width", "lr", "target"):
+            parser.add_argument(f"--{name}", default="0")
+        args, _ = parser.parse_known_args()
+        depth, width, lr, target = (float(v) for v in (args.depth, args.width, args.lr, args.target))
+        print(f"x={(depth - 2) ** 2 + width ** 2 + abs(lr - target)}")
+        """,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trial_command=f"python {trainer} {{overrides}}",
+        trainer_config={"lr": 3, "target": target},
+        phases=[
+            _grid("depth", [1, 2]),
+            _grid("width", [0, 1]),
+            _grid("lr", choices, inherits=parents, fixed_overrides=fixed),
+        ],
+    )
+    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
+        winners = run_experiment(experiment)
+    depth, lr = winners["depth"], winners["lr"]
+    expected = (
+        f"no trial beat the configuration it inherited: winner objective {lr.metric:g}, depth "
+        f"winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values to "
+        "search_space and raise n_trials to cover the enlarged grid; the study keeps its "
+        "finished trials; or use `depth`'s measured winner"
+        if advises
+        else None
+    )
+    logged = [r.getMessage() for r in caplog.records if "no trial beat" in r.getMessage()]
+    assert logged == ([] if expected is None else [f"[lr] {expected}"])
+    # The run summary repeats the fact, which is the advisory up to its remedies.
+    assert lr.advisory_facts == (() if expected is None else (expected.split("; ")[0],))
+    _, views = read_result(experiment)
+    assert {view.phase: view.inherited_advisory for view in views}["lr"] == expected
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    shown = yaml.safe_load(invoke_cli(["show-winners", str(config)]).output.split("=== lr ===")[1])
+    assert shown["inherited_advisory"] == expected
+    engine = capture_result_snapshot(
+        experiment, generation_id=published_generation_id(experiment), engine_winners=winners
+    )
+    for captured in (engine, capture_result_snapshot(experiment)):
+        snapshot = RunResultSnapshot.model_validate(captured)
+        result = winners_payload(
+            "t",
+            snapshot.status,
+            snapshot.winners,
+            result_source="frozen_run_snapshot",
+            run_id=None,
+            visible_params="all",
+        )
+        phases = result["phases"]
+        assert isinstance(phases, list)
+        by_phase = {json_object(entry)["phase"]: json_object(entry) for entry in phases}
+        assert by_phase["lr"]["inherited_advisory"] == (
+            None if expected is None else INHERITED_ADVISORY_NOTE
+        )
+        assert "lr=3" not in json_text(snapshot.model_dump(mode="json"))
+
+
+@pytest.mark.integration
+def test_a_published_child_is_compared_with_the_parent_it_inherited(tmp_path: Path) -> None:
+    """show-winners compares a published child with its own generation's parent, not with a newer parent winner whose child failed."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse
+        import pathlib
+        import sys
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--depth", default="0")
+        parser.add_argument("--lr", default="0")
+        args, _ = parser.parse_known_args()
+        root = pathlib.Path({str(tmp_path)!r})
+        if float(args.lr) == 3:
+            counter = root / "parent_trials"
+            done = int(counter.read_text()) if counter.exists() else 0
+            counter.write_text(str(done + 1))
+            print(f"x={{[1.0, 0.9, -5.0][done]}}")
+        elif (root / "fail_child").exists():
+            sys.exit(1)
+        else:
+            print(f"x={{0.5 if float(args.lr) == 1 else 0.7}}")
+        """,
+    )
+    depth = Phase(
+        name="depth",
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"depth": IntParam(type="int", low=1, high=1000)},
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trial_command=f"python {trainer} {{overrides}}",
+        trainer_config={"lr": 3},
+        phases=[depth, _grid("lr", [1, 5], inherits=["depth"])],
+    )
+    first = run_experiment(experiment)
+    assert (first["depth"].metric, first["lr"].metric) == (0.9, 0.5)
+    (tmp_path / "fail_child").touch()
+    topped_up = experiment.model_copy(
+        update={"phases": [depth.model_copy(update={"n_trials": 3}), experiment.phases[1]]}
+    )
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(topped_up)
+
+    shown = {phase.name: phase.winner for phase in read_winners(topped_up).phases}
+    parent, child = shown["depth"], shown["lr"]
+    assert parent is not None and child is not None
+    assert parent.metric == -5.0 and child.metric == 0.5
+    assert parent.generation_id != child.generation_id
+    # The child's own parent measured 0.9 at lr=3, which the child's 0.5 beat.
+    assert child.inherited_advisory is None
+
+
+@pytest.mark.integration
+def test_inherited_advice_requires_the_same_recorded_trainer_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A carried parent's measurement from another trainer environment does not judge a child."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+        import os
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--lr", type=int)
+        args, _ = parser.parse_known_args()
+        baseline = 0 if os.environ["TZ"] == "Europe/Berlin" else 10
+        print(f"x={baseline if args.lr == 3 else args.lr}")
+        """,
+    )
+    parent = Phase(name="parent", fixed_overrides={"depth": 2}, n_trials=1, gpu_policy="none")
+    child = _grid("lr", [1, 2], inherits=["parent"])
+    base = make_experiment(
+        persistent=tmp_path,
+        trial_command=f"python {trainer} {{overrides}}",
+        trainer_config={"lr": 3},
+        phases=[parent],
+    )
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    assert run_experiment(base)["parent"].metric == 0.0
+
+    experiment = base.model_copy(update={"phases": [parent, child]})
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    winners = run_experiment(experiment, from_phase="lr")
+    assert winners["parent"].trainer_env_digest != winners["lr"].trainer_env_digest
+    assert winners["lr"].metric == 1.0
+    assert winners["lr"].advisory_facts == ()
+    view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
+    assert view.inherited_advisory is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("source", "placeholder", "advises"),
+    [
+        ("trainer_config", "{phase}", False),
+        ("trainer_config", "{trial_id}", False),
+        ("trainer_config", "{trial_dir}", False),
+        ("trainer_config", "{run_name}", False),
+        ("trial_command", "{phase}", False),
+        ("trial_command", "{trial_dir}", False),
+        ("fixed_overrides", "{trial_dir}", True),
+        ("trainer_config_key", "{trial_dir}", True),
+    ],
+)
+def test_inherited_advice_requires_matching_resolved_training_input(
+    tmp_path: Path, source: str, placeholder: str, advises: bool
+) -> None:
+    """Runtime bindings can change the input, while literal placeholder text is comparable."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--lr", type=int)
+        parser.add_argument("--dataset")
+        args, _ = parser.parse_known_args()
+        print(f"x={0 if args.lr == 3 else args.lr}")
+        """,
+    )
+    fixed: dict[str, JsonValue] = {"dataset": placeholder} if source == "fixed_overrides" else {}
+    parent = Phase(name="parent", n_trials=1, gpu_policy="none", fixed_overrides=fixed)
+    child = _grid("lr", [1, 2], inherits=["parent"])
+    base: dict[str, JsonValue] = {"lr": 3}
+    command = f"python {trainer} {{overrides}}"
+    if source == "trainer_config":
+        base["dataset"] = placeholder
+    elif source == "trial_command":
+        command += f" --dataset {placeholder}"
+    elif source == "trainer_config_key":
+        base[placeholder] = "literal mapping key"
+    experiment = make_experiment(
+        persistent=tmp_path, trial_command=command, trainer_config=base, phases=[parent, child]
+    )
+
+    winners = run_experiment(experiment)
+
+    assert winners["parent"].trainer_env_digest == winners["lr"].trainer_env_digest
+    assert winners["parent"].metric == 0.0
+    assert winners["lr"].metric == 1.0
+    assert bool(winners["lr"].advisory_facts) is advises
+    view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
+    assert bool(view.inherited_advisory) is advises
+
+
+_CHECKPOINT_10 = {"type": "required_file", "path": "checkpoint-10/model.bin"}
+_CONFIG_SAVED = {"type": "required_file", "path": "config.json"}
+
+
+@pytest.mark.integration
+def test_a_dependent_can_follow_the_measured_parent_winner_directly(tmp_path: Path) -> None:
+    """Pointing a dependent at the baseline preserves old trials and addresses its new input."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--lr", type=int)
+        args = parser.parse_args()
+        print(f"x={args.lr}")
+        """,
+    )
+    parent = Phase(name="parent", n_trials=1, gpu_policy="none", fixed_overrides={"lr": 1})
+    child = _grid("lr", [2, 3], inherits=["parent"])
+    dependent = Phase(name="dependent", n_trials=1, gpu_policy="none", inherits=["lr"])
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trial_command=f"python {trainer} {{overrides}}",
+        phases=[parent, child, dependent],
+    )
+    original = run_experiment(experiment)
+    assert original["dependent"].metric == 2.0
+    view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
+    assert view.inherited_advisory is not None
+    assert (
+        "use `parent`'s measured winner by pointing dependents' `inherits` at `parent` "
+        "instead of `lr` and checking `run --dry-run` for new work" in view.inherited_advisory
+    )
+
+    follow = Phase(name="dependent", n_trials=1, gpu_policy="none", inherits=["parent"])
+    updated = make_experiment(
+        persistent=tmp_path,
+        trial_command=experiment.trial_command,
+        phases=[parent, follow],
+    )
+    run_experiment(updated, dry_run=True)
+    winners = run_experiment(updated)
+    assert winners["dependent"].metric == 1.0
+    assert winners["dependent"].study_name != original["dependent"].study_name
+    assert winners["parent"].attempt_id == original["parent"].attempt_id
+    assert len(phase_trials(experiment, "lr")) == 2
+    assert winners["dependent"].completion["finished_trials"] == 1
+
+
+def _inherited_text(
+    child: dict[str, object], *, parent: dict[str, object] | None = None
+) -> str | None:
+    """Judge a winner at 0.6 in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields."""
+    measuring = _grid("lr", [1, 2], **(parent or {}))
+    phase = Phase.model_validate(
+        {"name": "save", "inherits": ["lr"], "n_trials": 2, "gpu_policy": "none", **child}
+    )
+    experiment = make_experiment(
+        storage="auto",
+        trainer_config={"lr": 1, "save_steps": 20, "tag": "a"},
+        phases=[measuring, phase],
+    )
+    measured = Winner(
+        trial_number=0,
+        params={"lr": 1},
+        effective_overrides={"lr": 1},
+        metric=0.5,
+        trainer_env_digest="a" * 64,
+    )
+    advisory = _inherited_advisory(
+        experiment, phase, 0.6, {"lr": measured}, trainer_env_digest=measured.trainer_env_digest
+    )
+    return None if advisory is None else advisory.text
+
+
+def _save_grid(**space: list[JsonValue]) -> dict[str, object]:
+    """Build a grid search space of categorical choices."""
+    return {
+        "sampler": {"type": "grid"},
+        "search_space": {
+            key: {"type": "categorical", "choices": choices} for key, choices in space.items()
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("child_gates", "parent_gates", "advises"),
+    [
+        ([_CHECKPOINT_10], [], False),
+        ([_CHECKPOINT_10, _CONFIG_SAVED], [_CONFIG_SAVED, _CHECKPOINT_10], True),
+        ([], [], True),
+    ],
+    ids=["child-gate", "same-gates-reordered", "no-gates"],
+)
+def test_a_parent_judged_by_other_gates_measured_nothing_for_the_child(
+    child_gates: list[dict[str, str]], parent_gates: list[dict[str, str]], advises: bool
+) -> None:
+    """A parent's winner passed only the parent's gates, so a child that gates its trials differently is not compared with it."""
+    text = _inherited_text(
+        {**_save_grid(save_steps=[10, 20]), "gates": child_gates}, parent={"gates": parent_gates}
+    )
+    assert (text is not None) is advises
+
+
+@pytest.mark.parametrize(
+    ("child_devices", "parent_devices", "advises"),
+    [
+        (
+            {"gpu_policy": "single_per_trial"},
+            {"gpu_policy": "whole_node", "gpu_ids": [0, 1]},
+            False,
+        ),
+        (
+            {"gpu_policy": "whole_node", "gpu_ids": [0]},
+            {"gpu_policy": "whole_node", "gpu_ids": [0, 1]},
+            False,
+        ),
+        (
+            {"gpu_policy": "whole_node", "gpu_ids": [2, 3]},
+            {"gpu_policy": "whole_node", "gpu_ids": [0, 1]},
+            True,
+        ),
+        ({"gpu_policy": "single_per_trial"}, {"gpu_policy": "single_per_trial"}, True),
+    ],
+    ids=["whole-node-parent", "fewer-devices", "other-devices-same-count", "both-single"],
+)
+def test_a_parent_trained_on_other_devices_measured_nothing_for_the_child(
+    child_devices: dict[str, object], parent_devices: dict[str, object], advises: bool
+) -> None:
+    """A whole-node trainer spread over two GPUs trains differently from one on a single leased GPU, so only a parent on the child's devices is compared."""
+    text = _inherited_text(
+        {**_save_grid(save_steps=[10, 20]), **child_devices}, parent=parent_devices
+    )
+    assert (text is not None) is advises
+
+
+_STANDALONE_SAVE = "with no `inherits` and `save`'s other values set in `fixed_overrides`"
+_MORE_TRIALS = "raise n_trials to search further; the study keeps its finished trials"
+
+
+@pytest.mark.parametrize(
+    ("child", "remedy"),
+    [
+        (
+            _save_grid(save_steps=[10, 20]),
+            "add values to search_space and raise n_trials to cover the enlarged grid; "
+            "the study keeps its finished trials",
+        ),
+        (_save_grid(tag=["a", "b"]), f"add a phase over other values, {_STANDALONE_SAVE}"),
+        (
+            {**_save_grid(save_steps=[10, 20], tag=["a", "b"]), "n_trials": 4},
+            "add values of save_steps to search_space and raise n_trials to cover the enlarged "
+            "grid; the study keeps its finished trials; or add a phase over other values of tag, "
+            f"{_STANDALONE_SAVE}",
+        ),
+        (
+            {**_save_grid(tag=["a", "b", "c"]), "allow_partial_grid": True},
+            _MORE_TRIALS,
+        ),
+        (
+            {
+                "sampler": {"type": "random", "seed": 0},
+                "search_space": {"save_steps": {"type": "int", "low": 10, "high": 30}},
+            },
+            _MORE_TRIALS,
+        ),
+    ],
+    ids=["growable-grid", "choices-grid", "mixed-grid", "partial-grid", "random"],
+)
+def test_the_inherited_advisory_names_only_extensions_optuna_accepts(
+    child: dict[str, object], remedy: str
+) -> None:
+    """New choices for a categorical grid axis need a phase of their own, as the edge advisory says, and a partial grid still has cells for more trials."""
+    space = json_object(child["search_space"])
+    start = " ".join(f"{key}={20 if key == 'save_steps' else 'a'}" for key in space)
+    assert _inherited_text(child) == (
+        "no trial beat the configuration it inherited: winner objective 0.6, lr winner trial 0 "
+        f"measured 0.5 at {start}; {remedy}; or use `lr`'s measured winner"
+    )
+
+
 @pytest.mark.parametrize(
     ("gap", "half_range", "standard_error"),
     [(0.005, 0.02, "0.02"), (0.025, 0.02, None), (0.05, 0.1, "0.072111")],
@@ -379,7 +821,7 @@ def test_cost_advisory_uses_the_pooled_standard_error_and_keeps_the_winner(
     if standard_error is None:
         assert advisory is None
     else:
-        assert advisory == (
+        assert advisory.text == (
             "cost advisory: epochs=8 is cheaper than the winner's epochs=16, with a mean within "
             f"one standard error of the winner's (gap {gap:g}, standard error {standard_error}); "
             "the selected winner is unchanged"
@@ -413,7 +855,7 @@ def test_cost_advisory_breaks_cost_ties_by_objective_then_trial_order(maximize: 
         )
     advisory = _cost_advisory(phase, winner, groups, goal="maximize" if maximize else "minimize")
     assert advisory is not None
-    assert advisory.startswith("cost advisory: epochs=8 lr=0.2 is cheaper than")
+    assert advisory.text.startswith("cost advisory: epochs=8 lr=0.2 is cheaper than")
     assert (
         _cost_advisory(phase.model_copy(update={"cost_key": None}), winner, groups, goal="minimize")
         is None
@@ -568,7 +1010,7 @@ def test_repeat_advisories_keep_the_selected_population_after_failed_top_up(tmp_
     live_groups = _rank_groups(trials, extended, axis).groups
     represented = next(group for group in live_groups if dict(group.params) == {"width": 3})
     live_advice = _cost_advisory(phase, represented, live_groups, goal="minimize")
-    assert live_advice is not None and "width=1" in live_advice
+    assert live_advice is not None and "width=1" in live_advice.text
     _, historical = read_result(extended)
     assert historical[0].cost_advisory is None
     assert historical[0].cost_advisory_status == "no_cheaper_configuration"

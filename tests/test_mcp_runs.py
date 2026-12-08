@@ -92,8 +92,9 @@ def test_launch_lease_distinguishes_live_child_from_abandoned_preparation(
             proc.kill()
             proc.wait(timeout=5)
 
-    assert store.is_pre_spawn_orphan(handle.run_id)
-    store.clear_pre_spawn_orphan(handle.run_id)
+    lease = store.claim_pre_spawn_orphan(handle.run_id)
+    assert lease is not None
+    store.clear_pre_spawn_orphan(handle.run_id, lease)
     assert store.launch_inventory() == ([], set())
 
 
@@ -110,8 +111,6 @@ def test_free_launch_lease_cannot_override_missing_handle_with_runner_log(
     store.log_path(handle.run_id).write_text("runner may still be active\n")
 
     assert not store.is_pre_spawn_orphan(handle.run_id)
-    with pytest.raises(ValueError, match="not a provably abandoned preparation"):
-        store.clear_pre_spawn_orphan(handle.run_id)
 
     assert store.launch_lease_path(handle.run_id).is_file()
     assert store.config_snapshot_path(handle.run_id).is_file()
@@ -354,7 +353,9 @@ def test_cleanup_recovered_attempt_evidence_uses_one_authorized_snapshot(
         ),
     )
 
-    attempt_ids, locations = store.cleanup_recovered_attempt_evidence(handle)
+    attempt_ids, locations = store.cleanup_recovered_attempt_evidence(
+        handle, store.recorded_terminal_status(handle)
+    )
 
     assert attempt_ids == {"runner-match", "operator-match"}
     assert locations == {"operator-match": ("p", 3, handle.run_id)}
@@ -367,7 +368,9 @@ def test_cleanup_recovered_attempt_evidence_uses_one_authorized_snapshot(
         recovered_attempt_ids=None,
         recovered_attempt_generations={"runner-match": handle.run_id},
     )
-    attempt_ids, locations = store.cleanup_recovered_attempt_evidence(handle)
+    attempt_ids, locations = store.cleanup_recovered_attempt_evidence(
+        handle, store.recorded_terminal_status(handle)
+    )
     assert attempt_ids == {"operator-match"}
     assert locations == {"operator-match": ("p", 3, handle.run_id)}
 
@@ -385,3 +388,15 @@ def test_state_reserves_recovery_on_pid_reuse_mismatch(tmp_path: Path) -> None:
     assert observation.state == "running"
     assert observation.recovery_required
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
+
+
+def test_status_writer_refuses_a_non_finite_number_and_keeps_finite_bytes(tmp_path: Path) -> None:
+    """No MCP payload carries a non-finite number, so the writer refuses one and keeps the file."""
+    status_path = tmp_path / "status.json"
+    finite = {"run_id": "exp-x", "returncode": 0, "metric": 0.5}
+    mcp_runs.write_status_file(status_path, finite)
+    assert status_path.read_text() == json.dumps(finite, indent=2) + "\n"
+
+    with pytest.raises(ValueError, match="JSON compliant"):
+        mcp_runs.write_status_file(status_path, {**finite, "metric": float("nan")})
+    assert json.loads(status_path.read_text(), parse_constant=pytest.fail) == finite

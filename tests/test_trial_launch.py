@@ -24,9 +24,9 @@ import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _attempt_dir
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,

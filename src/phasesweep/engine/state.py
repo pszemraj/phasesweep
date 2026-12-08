@@ -105,7 +105,7 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     if phase != expected_phase:
         raise ValueError(f"winner_source names phase {phase!r}, expected {expected_phase!r}")
     trial_number = data["trial_number"]
-    if not isinstance(trial_number, int) or isinstance(trial_number, bool):
+    if type(trial_number) is not int:
         raise ValueError("invalid winner_source trial_number")
     generation_id = data["generation_id"]
     attempt_id = data["attempt_id"]
@@ -174,6 +174,10 @@ class Winner:
     # a placeholder's own searched keys plus those it carries from placeholder
     # parents. Empty on every winner a run selects or loads, and never persisted.
     placeholder_keys: frozenset[str] = frozenset()
+    # The facts of the edge, cost and inherited-configuration advisories this run's selection
+    # logged for the winner, which the run summary repeats. Empty on a winner that was loaded,
+    # replayed or selected without advisories, and never persisted.
+    advisory_facts: tuple[str, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)

@@ -8,28 +8,28 @@ from __future__ import annotations
 from typing import Literal, TypeAlias
 
 # Optuna ledger: study and trial attrs, guarded by STUDY_SCHEMA_VERSION.
-STUDY_SCHEMA_VERSION = 28
+STUDY_SCHEMA_VERSION = 29
 PHASE_IDENTITY_SCHEMA_VERSION = 4
 # Increment the schema versions when their fingerprint payloads change.
 FINGERPRINT_SCHEMA_VERSION = 14
 TRIAL_OUTCOME_SCHEMA_VERSION = 4
 # The phase abort record a trial outcome carries when it tripped an abort policy.
 ABORT_RECORD_SCHEMA_VERSION = 1
-PHASE_RECOVERY_SCHEMA_VERSION = 1
-PHASE_DECISION_SCHEMA_VERSION = 3
+PHASE_RECOVERY_SCHEMA_VERSION = 2
+PHASE_DECISION_SCHEMA_VERSION = 4
 TRAINER_INPUT_SCHEMA_VERSION = 1
 ALLOCATION_CONTEXT_SCHEMA_VERSION = 1
 # Objective-evidence provenance, a trial attr copied into each winner record.
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 10
-# Log-regex evaluation revision, hashed into the extractor fingerprint the provenance records.
-LOG_REGEX_EVALUATION_REVISION = 3
+# Log-regex evaluation revision, hashed into provenance. Revision 4 matches with UTF-8 replacement.
+LOG_REGEX_EVALUATION_REVISION = 4
 # The compiled MLflow query a provenance capture records and its verification re-checks.
 MLFLOW_QUERY_REVISION = 1
 
 # Artifact root: generations, winners and trial records, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION.
-ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 36
-GENERATION_SUMMARY_SCHEMA_VERSION = 10
+ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 37
+GENERATION_SUMMARY_SCHEMA_VERSION = 11
 PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # generation_id_source records whether the caller supplied the generation ID or the engine minted it.
 REPRODUCIBILITY_SCHEMA_VERSION = 5
@@ -43,8 +43,8 @@ TRACKING_RECEIPT_SCHEMA_VERSION = 1
 SOURCE_SCHEMA_VERSION = 2
 # MLflow tracking records: run identities and bindings, pending creations, inherited runs
 # and delivery records. Identities and bindings are also copied into evidence provenance.
-MlflowRecordSchemaVersion: TypeAlias = Literal[1]
-MLFLOW_RECORD_SCHEMA_VERSION: MlflowRecordSchemaVersion = 1
+MlflowRecordSchemaVersion: TypeAlias = Literal[2]
+MLFLOW_RECORD_SCHEMA_VERSION: MlflowRecordSchemaVersion = 2
 
 # Runtime records in each attempt directory under the artifact root, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION. The guardian runs without the package, so the
@@ -53,10 +53,10 @@ PROCESS_IDENTITY_SCHEMA_VERSION = 4
 ATTEMPT_LIFECYCLE_SCHEMA_VERSION = 4
 
 # MCP state directory, guarded by MCP_STATE_FORMAT_VERSION.
-MCP_STATE_FORMAT_VERSION = 17
+MCP_STATE_FORMAT_VERSION = 18
 CLEANUP_UNCERTAINTY_SCHEMA_VERSION = 1
-ResultSnapshotSchemaVersion: TypeAlias = Literal[9]
-RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 9
+ResultSnapshotSchemaVersion: TypeAlias = Literal[10]
+RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 10
 
 # The objective result envelope a trainer writes with phasesweep.report_objective, its
 # layout documented in docs/config.md. It is a public trainer-facing contract, so it

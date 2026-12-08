@@ -23,20 +23,30 @@ from phasesweep import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine.paths import _phase_dir
-from phasesweep.engine.progress import log_trial_line
+from phasesweep.engine.progress import _warn_deferred_extraction, log_trial_line
 from phasesweep.engine.read import read_trial_tables
-from phasesweep.engine.state import FAILURE_REASON_ATTR, RERUN_OF_ATTR, InterruptedReruns
-from phasesweep.evidence.models import WandbSummaryRequiredGate
-from phasesweep.run_report import banner, interrupted_clause
-from phasesweep.runtime.console import ConsoleHandler
+from phasesweep.engine.state import (
+    DURATION_ATTR,
+    FAILURE_REASON_ATTR,
+    RERUN_OF_ATTR,
+    InterruptedReruns,
+    PhaseCounts,
+    Winner,
+)
+from phasesweep.evidence.evaluation import run_extractor
+from phasesweep.evidence.models import LogRegexExtractor, WandbSummaryRequiredGate
+from phasesweep.plan_report import PlanReport
+from phasesweep.run_report import banner, interrupted_clause, summary
+from phasesweep.runtime.console import ConsoleHandler, held_warnings
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
-from phasesweep.runtime.terminal import REPORT_LOGGER, ReportBlock, command_line
+from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportBlock, command_line
 from tests.conftest import (
     FAKE_TRAIN_METRIC,
     grid_experiment,
     invoke_cli,
     invoke_cli_boundary,
     make_experiment,
+    make_trial_context,
     stub_run_command,
     study_name,
     write_constant_trainer,
@@ -49,9 +59,14 @@ STAMP = "12:00:00  "
 OOM = "non-zero exit code 1; stderr: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"
 
 
-def console(block: ReportBlock, width: int = 80) -> list[str]:
+def console(block: ReportBlock, width: int = 80, *, phase_width: int = 0) -> list[str]:
     """Draw ``block`` as the console prints it: the time before the first line, blanks after."""
-    lines = block.render(width - len(STAMP), color=False)
+    room = width - len(STAMP)
+    lines = (
+        block.render(room, color=False, phase_width=phase_width)
+        if isinstance(block, PhaseWarning)
+        else block.render(room, color=False)
+    )
     return [(STAMP if index == 0 else " " * len(STAMP)) + line for index, line in enumerate(lines)]
 
 
@@ -103,7 +118,10 @@ def trial_block(
 ) -> ReportBlock:
     """Return the line the engine logs for a finished trial."""
     return logged_line(
-        caplog, lambda: log_trial_line(experiment, phase, trial, finished, recovered=recovered)
+        caplog,
+        lambda: log_trial_line(
+            experiment, phase, trial, finished, recovered=recovered, target=phase.n_trials
+        ),
     )
 
 
@@ -136,6 +154,13 @@ def test_trial_params_share_the_line_only_when_it_fits(
         "                         model.n_layers=8",
     ]
     assert str(trial) == "depth  trial 0  COMPLETE  eval_loss 0.3  0.5s  1/4  model.n_layers=8"
+    # The trainer's recorded time is shown, not Optuna's span around the evidence read.
+    timed = finished_trial(
+        0, TrialState.COMPLETE, value=0.3, seconds=14.3, user_attrs={DURATION_ATTR: 2.9}
+    )
+    assert str(trial_block(caplog, experiment, depth, timed, 1)) == (
+        "depth  trial 0  COMPLETE  eval_loss 0.3  2.9s  1/4  model.n_layers=8"
+    )
 
     repeated = lr.model_copy(update={"repeats": Repeats(key="seed", values=[0, 1])})
     rerun = finished_trial(
@@ -282,6 +307,289 @@ def test_records_from_parallel_trials_stay_contiguous(
         assert lines[start + 2] == f"          {tag} third"
 
 
+ADVICE = (
+    "no trial beat the configuration it inherited: winner eval_loss 0.30251, depth winner "
+    "trial 2 measured 0.3 at optimizer.lr=0.0003; raise n_trials to search further"
+)
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"),
+    [
+        pytest.param(
+            100,
+            [
+                "12:00:00  depth          warning: no trial beat the configuration it inherited: winner eval_loss",
+                "                                  0.30251, depth winner trial 2 measured 0.3 at optimizer.lr=0.0003;",
+                "                                  raise n_trials to search further",
+            ],
+            id="100",
+        ),
+        pytest.param(
+            60,
+            [
+                "12:00:00  depth          warning: no trial beat the",
+                "                                  configuration it",
+                "                                  inherited: winner",
+                "                                  eval_loss 0.30251, depth",
+                "                                  winner trial 2 measured",
+                "                                  0.3 at",
+                "                                  optimizer.lr=0.0003; raise",
+                "                                  n_trials to search further",
+            ],
+            id="60",
+        ),
+    ],
+)
+def test_a_phase_warning_sits_in_the_phase_column_of_its_phase(
+    width: int, expected: list[str]
+) -> None:
+    """A warning about a phase reads like a trial line of it, its text hanging under ``warning:``'s."""
+    warning = PhaseWarning("depth", ADVICE)
+    assert console(warning, width, phase_width=13) == expected
+    # run.log keeps the bracketed phase tag its readers match on.
+    assert str(warning) == f"[depth] {ADVICE}"
+
+
+def test_a_trial_warning_names_its_trial_and_keeps_a_long_path_whole() -> None:
+    """The trial leads the text on the console, ``run.log`` keeps ``[phase/trial_N]``, and the path never breaks."""
+    path = "/runs/lr/trial_00003__0123456789abcdef0123456789abcdef"
+    warning = PhaseWarning(
+        "learning_rate", f"Reruns in {path}, where a finished attempt is overwritten.", trial=3
+    )
+    assert console(warning, 60, phase_width=13) == [
+        "12:00:00  learning_rate  warning: trial 3: Reruns in",
+        f"                                  {path},",
+        "                                  where a finished attempt",
+        "                                  is overwritten.",
+    ]
+    assert str(warning).startswith("[learning_rate/trial_3] Reruns in /runs/lr/")
+
+
+def _finished_training_warning(tmp_path: Path) -> None:
+    """Log the warning of a trial whose finished training was not extracted."""
+    _warn_deferred_extraction("attempt-column-test", "depth", 3, persistent=True)
+
+
+def _nonnumeric_capture_warning(tmp_path: Path) -> None:
+    """Log the warning of a log pattern that skipped captures which are not numbers."""
+    (tmp_path / "stdout.log").write_text("loss=bad\nloss=0.5\n")
+    ctx = make_trial_context(tmp_path, phase="depth", trial_id=5)
+    pattern = LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>\S+)", select="last")
+    assert run_extractor(ctx, pattern) == 0.5
+
+
+@pytest.mark.parametrize(
+    ("emit", "trial", "text"),
+    [
+        (
+            _finished_training_warning,
+            3,
+            "finished training; its result is retained. The next run extracts it without "
+            "retraining.",
+        ),
+        (
+            _nonnumeric_capture_warning,
+            5,
+            "Pattern 'loss=(?P<value>\\\\S+)' skipped nonnumeric 'value' captures in "
+            "{tmp}/stdout.log. First unparseable capture 'bad' on line 1. Adjust the capture to "
+            "exclude delimiters around the number.",
+        ),
+    ],
+    ids=["finished-training", "nonnumeric-capture"],
+)
+def test_a_warning_about_one_trial_prints_in_its_phase_column_and_reads_bracketed_in_the_log(
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    emit: Callable[[Path], None],
+    trial: int,
+    text: str,
+) -> None:
+    """A trial's warning is one block: the phase column and ``trial N:`` say where, ``run.log`` keeps ``[phase/trial_N]``."""
+    with caplog.at_level(logging.WARNING):
+        emit(tmp_path)
+    (record,) = [item for item in caplog.records if isinstance(item.msg, PhaseWarning)]
+    assert record.levelno == logging.WARNING
+    body = text.format(tmp=tmp_path)
+    assert str(record.msg) == f"[depth/trial_{trial}] {body}"
+    rendered = console(record.msg, 100, phase_width=13)
+    assert rendered[0].startswith(f"{STAMP}depth          warning: trial {trial}: ")
+    # The column holds the words whole, so the console shows exactly the log's text.
+    words = " ".join(" ".join(line.split()) for line in rendered)
+    assert words == f"12:00:00 depth warning: trial {trial}: {' '.join(body.split())}"
+
+
+def test_the_console_prints_a_phase_warning_beside_its_phase_and_styles_its_label(
+    redirect_stderr: Callable[..., FakeStderr],
+) -> None:
+    """A warning-level record carrying the block reaches stderr as the block draws itself, in the column the command sized."""
+    warning = record("phasesweep.engine.phase", logging.WARNING, PhaseWarning("depth", ADVICE))
+    plain = redirect_stderr()
+    console_handler = ConsoleHandler()
+    console_handler.phase_width = 13
+    console_handler.handle(warning)
+    assert plain.getvalue().splitlines()[0] == (
+        "12:00:00  depth          warning: no trial beat the configuration it inherited:"
+    )
+    styled = redirect_stderr(tty=True)
+    console_handler.handle(warning)
+    assert styled.getvalue().startswith("12:00:00  depth          \x1b[33mwarning:\x1b[0m no trial")
+    # A command that sized no column pads the phase to its own name.
+    unsized = redirect_stderr()
+    ConsoleHandler().handle(warning)
+    assert unsized.getvalue().startswith("12:00:00  depth  warning: no trial beat")
+
+
+def _closing(
+    experiment: Experiment,
+    noted: tuple[str, ...],
+    width: int,
+    *,
+    replayed_generation_id: str | None = None,
+) -> list[str]:
+    """Draw the summary of two finished phases, the second's winner carrying ``noted`` advisories."""
+    first = Winner(trial_number=2, params={"model.n_layers": 8}, effective_overrides={}, metric=0.3)
+    second = Winner(
+        trial_number=3,
+        params={"optimizer.lr": 0.0003},
+        effective_overrides={},
+        metric=0.28,
+        advisory_facts=noted,
+    )
+    return summary(
+        experiment,
+        elapsed=3.0,
+        counts={"depth": PhaseCounts(complete=4), "learning_rate": PhaseCounts(complete=4)},
+        winners={"depth": first, "learning_rate": second},
+        from_phase=None,
+        written_root="",
+        written=[],
+        next_command="phasesweep status c.yaml --trials",
+        show_winners_command="phasesweep show-winners c.yaml",
+        width=width,
+        color=False,
+        replayed_generation_id=replayed_generation_id,
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"),
+    [
+        pytest.param(
+            80,
+            [
+                "  learning_rate  4 complete",
+                "                 winner  trial 3  eval_loss 0.28  optimizer.lr=0.0003",
+                "                         note: no trial beat the configuration it inherited:",
+                "                               winner eval_loss 0.28, depth winner trial 2",
+                "                               measured 0.3 at optimizer.lr=0.0003",
+                "                         note: no trial ran below the winner's",
+                "                               optimizer.lr=0.0003 (tried 0.0003..0.01,",
+                "                               configured range extends to 0)",
+                "",
+                "Next: phasesweep status c.yaml --trials",
+                "Ways out: phasesweep show-winners c.yaml",
+            ],
+            id="80",
+        ),
+        pytest.param(
+            60,
+            [
+                "  learning_rate  4 complete",
+                "                 winner  trial 3  eval_loss 0.28",
+                "                         optimizer.lr=0.0003",
+                "                         note: no trial beat the",
+                "                               configuration it inherited:",
+                "                               winner eval_loss 0.28, depth",
+                "                               winner trial 2 measured 0.3",
+                "                               at optimizer.lr=0.0003",
+                "                         note: no trial ran below the",
+                "                               winner's optimizer.lr=0.0003",
+                "                               (tried 0.0003..0.01,",
+                "                               configured range extends to",
+                "                               0)",
+                "",
+                "Next: phasesweep status c.yaml --trials",
+                "Ways out: phasesweep show-winners c.yaml",
+            ],
+            id="60",
+        ),
+    ],
+)
+def test_the_summary_repeats_a_winners_advisories_as_notes_under_it(
+    experiment: Experiment, width: int, expected: list[str]
+) -> None:
+    """Each advisory fact the winner carried is a note under it, and the last lines point to its remedies."""
+    noted = (
+        "no trial beat the configuration it inherited: winner eval_loss 0.28, depth winner "
+        "trial 2 measured 0.3 at optimizer.lr=0.0003",
+        "no trial ran below the winner's optimizer.lr=0.0003 (tried 0.0003..0.01, configured "
+        "range extends to 0)",
+    )
+    lines = _closing(experiment, noted, width)
+    assert lines[lines.index("  learning_rate  4 complete") :] == expected
+    assert all(len(line) <= width for line in lines)
+    # The first phase's winner carried no advisory, so nothing sits under it.
+    first = lines.index("  depth          4 complete")
+    assert not any(
+        "note:" in line for line in lines[first : lines.index("  learning_rate  4 complete")]
+    )
+
+
+def test_the_summary_without_advisories_has_no_notes_and_no_ways_out_line(
+    experiment: Experiment,
+) -> None:
+    """A run whose winners carried no advisory closes with the Next line alone."""
+    lines = _closing(experiment, (), 80)
+    assert not any("note:" in line or "Ways out:" in line for line in lines)
+    assert lines[-1] == "Next: phasesweep status c.yaml --trials"
+
+
+def test_the_replay_only_summary_has_no_phase_block_but_the_ways_out_line(
+    experiment: Experiment,
+) -> None:
+    """A run that only replays prints its advisories as it goes, so its short summary ends with the pointer to them."""
+    noted = ("no trial ran below the winner's optimizer.lr=0.0003",)
+    assert _closing(experiment, noted, 120, replayed_generation_id="g1") == [
+        "",
+        "Finished in 3.0s: nothing to run, 8 trials already finished, and generation g1 already "
+        "publishes these winners.",
+        "",
+        "Next: phasesweep status c.yaml --trials",
+        "Ways out: phasesweep show-winners c.yaml",
+    ]
+    assert _closing(experiment, (), 120, replayed_generation_id="g1")[-1] == (
+        "Next: phasesweep status c.yaml --trials"
+    )
+
+
+def test_the_summary_prints_a_winner_directory_and_the_written_root_whole(
+    experiment: Experiment,
+) -> None:
+    """A path wider than the terminal runs past it on a line of its own instead of breaking."""
+    trial_dir = (
+        "/srv/sweeps/phasesweep_starter/runs/phasesweep_starter/depth/trial_00004__" + "f" * 32
+    )
+    root = "/srv/sweeps/phasesweep_starter/runs/phasesweep_starter"
+    winner = Winner(trial_number=4, params={}, effective_overrides={}, metric=0.3)
+    lines = summary(
+        experiment,
+        elapsed=3.0,
+        counts={"depth": PhaseCounts(complete=4, winner_dirs=(Path(trial_dir),))},
+        winners={"depth": winner},
+        from_phase=None,
+        written_root=root,
+        written=["generations/summary.yaml"],
+        next_command="phasesweep status c.yaml --trials",
+        show_winners_command="phasesweep show-winners c.yaml",
+        width=60,
+        color=False,
+    )
+    assert any(line.strip() == trial_dir for line in lines)
+    assert "Written under" in lines
+    assert f"  {root}" in lines
+
+
 def _run_config(tmp_path: Path, name: str) -> Path:
     """Write a one-phase, two-trial config whose trials succeed, with its own workdir."""
     experiment = make_experiment(
@@ -300,18 +608,20 @@ def test_a_dry_run_prints_its_lines_on_stderr_alone(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A dry run keeps its message text, prefixed only by the time, and prints nothing on stdout."""
+    """A dry run prints its plan with no time prefix, and prints nothing on stdout."""
     monkeypatch.setenv("COLUMNS", "500")
     config = _run_config(tmp_path, "dry")
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
     captured = capsys.readouterr()
     assert captured.out == ""
-    lines = [re.sub(r"^\d\d:\d\d:\d\d  ", "", line) for line in captured.err.splitlines()]
+    lines = captured.err.splitlines()
     study = study_name(load_experiment(config))
-    assert f"p  2 trials to run, 1 at a time, study {study}" in lines
-    assert "DRY RUN phase=p would launch 2 trials" in lines
-    assert lines[-1] == "DRY RUN complete. No trials launched, no summary written."
-    assert not any(line.startswith(("phasesweep run", "Finished in", "log:")) for line in lines)
+    assert lines[0] == "phasesweep run --dry-run  t"
+    assert "    p  would launch 2 trials" in lines
+    assert f"       study: {study}" in lines
+    assert lines[-1] == "  total  would launch 2 trials across 1 phase"
+    assert not any(re.match(r"\d\d:\d\d:\d\d", line) for line in lines)
+    assert not any(line.startswith(("Finished in", "log:")) for line in lines)
 
 
 def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
@@ -339,8 +649,114 @@ def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
     config = write_experiment_config(tmp_path / "multiline.yaml", experiment)
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
     lines = capsys.readouterr().err.splitlines()
-    command = lines[[i for i, line in enumerate(lines) if "example command" in line][0] + 1]
+    command = lines[lines.index("  example commands") + 2]
     assert command.strip().startswith("echo $'--note=first\\'s\\n    two  \\\\words' --x=")
+
+
+def _two_phase_config(tmp_path: Path) -> Path:
+    """Write a config of two persistent phases, ``a`` then ``b``, whose trials succeed."""
+    phases = [
+        Phase(
+            name=name,
+            n_trials=2,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={f"{name}_x": IntParam(type="int", low=0, high=10)},
+        )
+        for name in ("a", "b")
+    ]
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), phases=phases
+    )
+    return write_experiment_config(tmp_path / "two.yaml", experiment)
+
+
+def test_a_dry_run_prints_an_engine_warning_in_its_plan_and_nowhere_above_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A warning the engine logs while previewing sits under its phase's plan entry, once."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    config = _two_phase_config(tmp_path)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    capsys.readouterr()
+
+    # The skipped phase's winner ran under another timezone, which the engine warns about.
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    dry = ["run", str(config), "--from-phase", "b", "--dry-run"]
+    assert invoke_cli_boundary(dry, monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    warned = [i for i, line in enumerate(lines) if "different trainer environment" in line]
+    assert len(warned) == 1
+    assert warned[0] > lines.index("  plan")
+    assert lines[warned[0] - 1].startswith("    a  ")
+    assert lines[warned[0]].startswith("       warning: reused winner ran under")
+
+
+def test_a_dry_run_prints_a_gpu_pool_warning_under_its_phase_in_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The GPU pool names the phase it resolved, so the plan shows its warning there and nowhere above."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    monkeypatch.setattr(
+        "phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([0], {"0": "GPU-a"})
+    )
+    phase = Phase(
+        name="a",
+        n_trials=2,
+        n_jobs=2,
+        gpu_ids=[0],
+        sampler=Sampler(type="random", seed=0),
+        search_space={"a_x": IntParam(type="int", low=0, high=10)},
+    )
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), phases=[phase]
+    )
+    config = write_experiment_config(tmp_path / "gpu.yaml", experiment)
+    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    warned = [i for i, line in enumerate(lines) if "Excess trials will queue" in line]
+    assert len(warned) == 1
+    assert warned[0] > lines.index("  plan")
+    assert lines[warned[0]].startswith("       warning: n_jobs=2 but only 1 GPU device(s)")
+
+
+def test_a_preview_that_ends_in_a_refusal_prints_the_warnings_it_held(
+    redirect_stderr: Callable[..., FakeStderr],
+) -> None:
+    """A warning held for the plan reaches the console when no plan comes, before the refusal prints."""
+    stderr = redirect_stderr()
+    handler = ConsoleHandler(dry_run=True)
+    logging.getLogger().addHandler(handler)
+    try:
+        with pytest.raises(RuntimeError), held_warnings() as hold:
+            logging.getLogger("phasesweep.engine.preview").warning("held")
+            assert stderr.getvalue() == ""
+            raise RuntimeError
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert [record.getMessage() for record in hold.held] == ["held"]
+    assert stderr.getvalue() == "warning: held\n"
+
+
+def test_a_warning_from_another_library_prints_while_a_preview_holds_the_package_warnings(
+    redirect_stderr: Callable[..., FakeStderr],
+) -> None:
+    """The hold keeps only the records of the ``phasesweep`` logger tree; a library's warning prints live."""
+    stderr = redirect_stderr()
+    handler = ConsoleHandler(dry_run=True)
+    logging.getLogger().addHandler(handler)
+    try:
+        with held_warnings() as hold:
+            logging.getLogger("urllib3.connectionpool").warning("retrying")
+            logging.getLogger("phasesweep.engine.preview").warning("held")
+            assert stderr.getvalue() == "warning: retrying\n"
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert [record.getMessage() for record in hold.held] == ["held"]
+    assert stderr.getvalue() == "warning: retrying\n"
 
 
 def test_banner_names_wandb_when_its_only_reader_is_a_phase_gate() -> None:
@@ -361,8 +777,119 @@ def test_banner_names_wandb_when_its_only_reader_is_a_phase_gate() -> None:
     assert "  tracker   wandb lab/gated" in lines
 
 
-def test_banner_breaks_a_long_path_at_slashes_and_never_shows_the_environment() -> None:
-    """A path wider than the terminal breaks after a slash; env values and passthrough stay out."""
+def _banner_experiment() -> Experiment:
+    """Three phases whose trial counts, samplers and job counts differ in width, on a journal."""
+    space = {"x": IntParam(type="int", low=0, high=10)}
+    choices = {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])}
+    experiment = make_experiment(
+        metric=FAKE_TRAIN_METRIC,
+        phases=[
+            Phase(name="depth", n_trials=4, search_space=choices, sampler=Sampler(type="grid")),
+            Phase(
+                name="learning_rate",
+                n_trials=120,
+                search_space=space,
+                sampler=Sampler(type="tpe"),
+                n_jobs=2,
+            ),
+            Phase(
+                name="wd",
+                n_trials=1,
+                search_space=space,
+                sampler=Sampler(type="random"),
+                n_jobs=10,
+            ),
+        ],
+    )
+    return experiment.model_copy(update={"storage": "journal:////srv/runs/phases.journal"})
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"),
+    [
+        pytest.param(
+            100,
+            [
+                "  phases    depth            4 trials  grid     1 at a time  gpu single_per_trial",
+                "            learning_rate  120 trials  tpe      2 at a time  gpu single_per_trial",
+                "            wd               1 trial   random  10 at a time  gpu single_per_trial",
+            ],
+            id="100",
+        ),
+        pytest.param(
+            60,
+            [
+                "  phases    depth            4 trials  grid     1 at a time",
+                "                           gpu single_per_trial",
+                "            learning_rate  120 trials  tpe      2 at a time",
+                "                           gpu single_per_trial",
+                "            wd               1 trial   random  10 at a time",
+                "                           gpu single_per_trial",
+            ],
+            id="60",
+        ),
+        pytest.param(
+            50,
+            [
+                "  phases    depth          4 trials",
+                "                           grid  1 at a time",
+                "                           gpu single_per_trial",
+                "            learning_rate  120 trials",
+                "                           tpe  2 at a time",
+                "                           gpu single_per_trial",
+                "            wd             1 trial",
+                "                           random  10 at a time",
+                "                           gpu single_per_trial",
+            ],
+            id="50",
+        ),
+    ],
+)
+def test_banner_sizes_the_phase_columns_from_the_displayed_data(
+    width: int, expected: list[str]
+) -> None:
+    """Counts line up on their right edge and the columns after them start together while they fit."""
+    lines = banner(
+        _banner_experiment(),
+        config_path="a.yaml",
+        workdir="runs/t",
+        log_path="/srv/runs/t/run.log",
+        from_phase=None,
+        width=width,
+        color=False,
+    )
+    start = lines.index(expected[0])
+    assert lines[start : start + len(expected)] == expected
+    assert all(len(line) <= width for line in lines)
+
+
+def test_banner_shows_the_journal_as_a_path_and_in_memory_storage_as_words() -> None:
+    """The storage row, in the banner and in the plan ``validate`` prints, is the journal file, not its URL."""
+    experiment = _banner_experiment()
+    for storage, value in (
+        (experiment.storage, "/srv/runs/phases.journal"),
+        (None, "none (in memory)"),
+    ):
+        configured = experiment.model_copy(update={"storage": storage})
+        shown = banner(
+            configured,
+            config_path="a.yaml",
+            workdir="runs/t",
+            log_path="/srv/runs/t/run.log",
+            from_phase=None,
+            width=100,
+            color=False,
+        )
+        plan = PlanReport(configured, "validate").render(100, color=False)
+        for lines in (shown, plan):
+            assert [
+                line.split(maxsplit=1)[1] for line in lines if line.startswith("  storage")
+            ] == [value]
+            assert not any("journal:" in line for line in lines)
+
+
+def test_banner_keeps_a_long_path_whole_and_never_shows_the_environment() -> None:
+    """A path wider than the terminal goes whole under its label; env values and passthrough stay out."""
     experiment = grid_experiment().model_copy(
         update={
             "env": {"API_TOKEN": "hunter2"},
@@ -378,11 +905,10 @@ def test_banner_breaks_a_long_path_at_slashes_and_never_shows_the_environment() 
         width=50,
         color=False,
     )
-    assert block[-5:] == [
+    assert block[-4:] == [
         "  workdir   runs/phasesweep_starter",
-        "  log       /home/someone/projects/",
-        "            a-long-project-name/runs/",
-        "            phasesweep_starter/run.log",
+        "  log",
+        "  /home/someone/projects/a-long-project-name/runs/phasesweep_starter/run.log",
         "",
     ]
     shown = "".join(block)
@@ -441,10 +967,10 @@ def test_the_stop_hint_repeats_the_command_quoted_with_its_settings(
 
 
 @pytest.mark.integration
-def test_a_repeats_run_summary_lists_each_winning_member_under_one_parent(
+def test_a_repeats_run_summary_lists_each_winning_member_by_its_whole_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A real repeats phase names every member of its winning group, in trial order, under one parent."""
+    """A real repeats phase names every member of its winning group, in trial order, by its whole path."""
     monkeypatch.setenv("COLUMNS", "500")
     experiment = make_experiment(
         persistent=tmp_path,
@@ -472,12 +998,11 @@ def test_a_repeats_run_summary_lists_each_winning_member_under_one_parent(
     assert len(members) == 2
     written = next(i for i, line in enumerate(lines) if line.startswith("Written under"))
     summary_lines = lines[lines.index("  p  4 complete") : written - 1]
-    names = [line for line in summary_lines if re.match(r"\s+trial_\d{5}__", line)]
-    assert [int(name.strip().split("__")[0].removeprefix("trial_")) for name in names] == members
-    assert all(re.fullmatch(r"\s+trial_\d{5}__\w{32}", n) for n in names)
-    parent = str(_phase_dir(experiment, "p")) + "/"
-    assert summary_lines.count(f"     {parent}") == 1
-    assert not any(parent + "trial_" in line for line in summary_lines)
+    parent = re.escape(str(_phase_dir(experiment, "p")))
+    shown = [
+        re.fullmatch(rf"\s+{parent}/trial_(\d{{5}})__\w{{32}}", line) for line in summary_lines
+    ]
+    assert [int(match[1]) for match in shown if match] == members
 
 
 def test_a_live_run_opens_with_the_banner_and_closes_with_summary_then_log(
@@ -547,6 +1072,74 @@ def test_a_resumed_run_counts_the_trials_a_previous_run_recorded(
     # directory is no git work tree, so neither generation records a revision to compare.
     assert "flagged: tie\n" in err
     assert f"details: phasesweep show-winners {config} --set 'phases[p].n_trials=4'\n" in err
+
+
+def _advised_config(tmp_path: Path) -> Path:
+    """Write two persistent phases whose first winner no trial ran below, a grid over ``x``."""
+    first = Phase(
+        name="a",
+        n_trials=3,
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
+    )
+    second = Phase(
+        name="b",
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"y": IntParam(type="int", low=0, high=10)},
+    )
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_param_echo_trainer(tmp_path), phases=[first, second]
+    )
+    return write_experiment_config(tmp_path / "advised.yaml", experiment)
+
+
+_EDGE = "no trial ran below the winner's x=1 (tried 1..3, at the configured lower bound)"
+
+
+@pytest.mark.integration
+def test_a_replay_only_run_prints_its_winners_advisory_under_the_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A phase whose target is met warns about its winner before the winner line, as when it ran, and the short summary points to the same advisories."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    config = _advised_config(tmp_path)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    assert f"warning: {_EDGE}" in capsys.readouterr().err
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    warning = next(i for i, line in enumerate(lines) if f"a  warning: {_EDGE}" in line)
+    assert re.match(r"\d\d:\d\d:\d\d  a  warning: ", lines[warning])
+    assert "a  winner: trial " in lines[warning + 1]
+    assert not any("note:" in line for line in lines)
+    assert lines[-3:-1] == [
+        f"Next: phasesweep status {config} --trials",
+        f"Ways out: phasesweep show-winners {config}",
+    ]
+
+
+@pytest.mark.integration
+def test_a_resumed_run_notes_the_advisory_of_a_phase_it_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Growing the second phase replays the first, whose summary block keeps its advisory note."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    config = _advised_config(tmp_path)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    capsys.readouterr()
+
+    grow = ["run", str(config), "--set", "phases[b].n_trials=4"]
+    assert invoke_cli_boundary(grow, monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    summary_b = next(i for i, line in enumerate(lines) if line.startswith("  b  "))
+    block = lines[lines.index("  a  3 complete") : summary_b]
+    assert f"             note: {_EDGE}" in block
+    assert lines[-2].startswith("Ways out: ")
 
 
 def test_the_summary_says_how_many_results_reran_an_interrupted_trial(

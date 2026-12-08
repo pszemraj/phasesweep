@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypeAlias
@@ -12,6 +11,7 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     TrialEvidenceMissingError,
@@ -20,16 +20,9 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import _verify_recorded_identity
 from phasesweep.engine.ledger import phase_studies_for
-from phasesweep.engine.optuna import study_named
-from phasesweep.engine.repeats import repeat_axis
-from phasesweep.engine.reread import PendingRereadNotice, pending_reread
-from phasesweep.engine.selection import (
-    PhaseAbortRefusedError,
-    _no_feasible_remedy,
-    _phase_refusal,
-    _rank_groups,
-    _ranked_value,
-)
+from phasesweep.engine.optuna import _trial_target, study_named
+from phasesweep.engine.reread import PendingNotice, PendingRereadNotice, pending_reread
+from phasesweep.engine.selection import _no_feasible_remedy, _phase_refusal, rank_study
 from phasesweep.engine.state import _finished_trials
 from phasesweep.engine.study_policy import (
     _at_accepted_partial_target,
@@ -40,7 +33,6 @@ from phasesweep.engine.study_policy import (
 from phasesweep.errors import (
     PERSISTENT_STUDY_KEEPS_TRIALS,
     START_AGAIN_STEP,
-    OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
     operator_step,
@@ -55,12 +47,9 @@ class UnpublishedWinnerStep:
     fix: str
 
 
-class PendingParentNotice(PhaseSweepError):
+@dataclass(frozen=True)
+class PendingParentNotice(PendingNotice):
     """The displayed child's rows depend on a parent whose winner may change."""
-
-    default_action: typing.ClassVar[OperatorAction] = OperatorAction.RETRY
-    #: The parents whose next winner the child waits for.
-    parents: tuple[str, ...] = ()
 
 
 PhaseRefusal: TypeAlias = (
@@ -145,13 +134,12 @@ def _pending_study_notices(
             continue
         if parents:
             names = ", ".join(repr(parent) for parent in parents)
-            waiting = PendingParentNotice(
+            pending[phase.name] = PendingParentNotice(
                 f"Phase {phase.name!r} shows counts using the last recorded values from {names}. "
                 "Its study depends on the values selected by the next run.",
                 remediation="Run the current configuration to select the parent winners.",
+                parents=parents,
             )
-            waiting.parents = parents
-            pending[phase.name] = waiting
         try:
             studies = every.get(phase.name, [])
             study = study_named(studies, name)
@@ -210,17 +198,17 @@ def _point_children_at_refused_parents(
     :param dict[str, PhaseRefusal] refusals: Refusals and notices by phase name.
     :return dict[str, PhaseRefusal]: The same, with child notices carrying the parent's step.
     """
-    blockers: dict[str, PhaseRefusal] = {}
+    blockers: dict[str, PhaseSweepError] = {}
     resolved = dict(refusals)
     for phase in experiment.phases:
         current = resolved.get(phase.name)
-        if isinstance(current, (PendingParentNotice, PendingRereadNotice)):
+        if isinstance(current, PendingNotice):
             blocker = next((blockers[name] for name in current.parents if name in blockers), None)
             if blocker is not None:
                 blockers[phase.name] = blocker
-                redirected = PendingParentNotice(str(current), remediation=operator_step(blocker))
-                redirected.parents = current.parents
-                resolved[phase.name] = redirected
+                resolved[phase.name] = PendingParentNotice(
+                    str(current), remediation=operator_step(blocker), parents=current.parents
+                )
         elif current is not None:
             blockers[phase.name] = current
     return resolved
@@ -242,15 +230,9 @@ def unpublished_winner_step(
         if study is None:
             continue
         trials = study.get_trials(deepcopy=False)
-        if len(_finished_trials(trials)) < phase.n_trials:
+        if len(_finished_trials(trials)) < _trial_target(phase, trials):
             continue
-        axis = repeat_axis(phase.repeats, phase.sampler.type)
-        eligible = (
-            any(_ranked_value(trial, experiment) is not None for trial in trials)
-            if axis is None
-            else bool(_rank_groups(trials, experiment, axis).groups)
-        )
-        if not eligible:
+        if not rank_study(study, experiment, phase).members:
             return UnpublishedWinnerStep(
                 f"Phase {phase.name!r} has no feasible winner.",
                 _no_feasible_remedy(experiment, trials, phase),

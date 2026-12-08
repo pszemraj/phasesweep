@@ -16,8 +16,9 @@ import pytest
 from phasesweep import load_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.config.search import CategoricalParam, Sampler
+from phasesweep.engine.errors import PhaseTrialsFailedError
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.selection import PhaseTrialsFailedError
+from phasesweep.runtime.process import fd_ready
 from tests.conftest import (
     console_script,
     invoke_cli_boundary,
@@ -55,52 +56,79 @@ _AT_60 = [
 ]
 
 
-_PAD = " " * 10
+_PAD = " " * 17
 _STARTER_DRY_RUN_AT_80 = [
-    "HH:MM:SS  DRY RUN metric='eval_loss' goal=minimize extractor=json_envelope",
-    f"{_PAD}path=result.json objective_name=eval_loss split=validation",
-    f"{_PAD}policy=synthetic checkpoint=toy_formula expected_step=100",
-    f"{_PAD}evaluation_axis=step",
-    "HH:MM:SS  DRY RUN evaluation_point check: supported (axis 'step' from the",
+    "phasesweep run --dry-run  phasesweep_starter",
+    "",
+    "Dry run: no trial launches and no summary is written.",
+    "",
+    "  objective      eval_loss, minimize",
+    f"{_PAD}read by json_envelope: path result.json,",
+    f"{_PAD}objective_name eval_loss, split validation, policy synthetic,",
+    f"{_PAD}checkpoint toy_formula, expected_step 100, evaluation_axis step",
+    f"{_PAD}evaluation_point check: supported (axis 'step' from the",
     f"{_PAD}envelope; any other axis from evaluation.progress)",
-    "HH:MM:SS  DRY RUN environment: inherit_env=none (digested: PATH, HOME, LANG,",
-    f"{_PAD}LC_ALL, USER, LOGNAME, TZ); env keys: none; passthrough_env: TMPDIR",
-    f"{_PAD}(built in, not digested)",
-    "HH:MM:SS  DRY RUN trainer cwd:",
-    f"{_PAD}TMP",
-    f"{_PAD}(execution.cwd; part of the study identity)",
-    "HH:MM:SS  DRY RUN artifact root:",
-    f"{_PAD}TMP/runs/phasesweep_starter",
-    "HH:MM:SS  DRY RUN phase 'depth': sampler=grid (resumable, reproducible)",
-    "HH:MM:SS  DRY RUN grid order: configurations are shuffled by sampler.seed, not",
-    f"{_PAD}listed choice order.",
-    "HH:MM:SS  DRY RUN phase 'learning_rate': sampler=grid (resumable, reproducible)",
-    "HH:MM:SS  DRY RUN grid order: configurations are shuffled by sampler.seed, not",
-    f"{_PAD}listed choice order.",
-    "HH:MM:SS  depth          2 trials to run, 1 at a time",
-    f"{_PAD}               study {{depth}}",
-    "HH:MM:SS  GPU isolation disabled by gpu_policy='none'.",
-    "HH:MM:SS  DRY RUN phase=depth would launch 2 trials",
-    "HH:MM:SS  DRY RUN example command:",
-    f"{_PAD}  phasesweep-fake-train --config "
+    "  environment    inherit_env: none (digested: PATH, HOME, LANG, LC_ALL, USER,",
+    f"{_PAD}LOGNAME, TZ)",
+    f"{_PAD}env keys: none",
+    f"{_PAD}passthrough_env: TMPDIR (built in, not digested)",
+    "  trainer cwd TMP",
+    f"{_PAD}execution.cwd; part of the study identity",
+    "  artifact root TMP/runs/phasesweep_starter",
+    "  storage TMP/runs/phasesweep_starter/study.journal",
+    "  tracker        none",
+    "",
+    "  phases",
+    "    phase          trials  sampler  at a time  gpu   inherits",
+    "    depth               2  grid     1          none",
+    "      grid order: configurations are shuffled by sampler.seed, not listed choice",
+    "      order.",
+    "      comment: Compare two model depths before tuning the learning rate.",
+    "    learning_rate       2  grid     1          none  depth",
+    "      grid order: configurations are shuffled by sampler.seed, not listed choice",
+    "      order.",
+    "      comment: Keep the winning depth fixed and compare two learning rates.",
+    "",
+    "    every phase is resumable, reproducible",
+    "    GPU isolation disabled by gpu_policy='none'.",
+    "",
+    "  plan",
+    "    depth          would launch 2 trials",
+    "                   study: {depth}",
+    "    learning_rate  would launch 2 trials",
+    "                   study: phasesweep_starter::learning_rate",
+    "",
+    "  example commands",
+    "    depth",
+    "      phasesweep-fake-train --config "
     "TMP/runs/phasesweep_starter/depth/trial_dryrun/trainer_config.yaml",
-    "HH:MM:SS  learning_rate  2 trials to run, 1 at a time",
-    f"{_PAD}               study phasesweep_starter::learning_rate",
-    "HH:MM:SS  GPU isolation disabled by gpu_policy='none'.",
-    "HH:MM:SS  DRY RUN phase=learning_rate would launch 2 trials",
-    "HH:MM:SS  DRY RUN example command (placeholders until 'depth' publishes a",
-    f"{_PAD}winner: model.n_layers):",
-    f"{_PAD}  phasesweep-fake-train --config "
+    "    learning_rate (placeholders until 'depth' publishes a winner:",
+    "      model.n_layers)",
+    "      phasesweep-fake-train --config "
     "TMP/runs/phasesweep_starter/learning_rate/trial_dryrun/trainer_config.yaml",
-    "HH:MM:SS  DRY RUN total: would launch 4 trials across 2 phases",
-    "HH:MM:SS  DRY RUN complete. No trials launched, no summary written.",
+    "",
+    "  total  would launch 4 trials across 2 phases",
 ]
+
+
+def _paths_beside_labels(text: str, root: str) -> list[str]:
+    """Show ``root`` as ``TMP``, and a path that wrapped under its label as if it fit beside it.
+
+    Whether a path fits beside its label depends on how long the temporary directory's name is.
+    The terminal's styling is removed, so the labels read as text.
+
+    :param str text: What the command printed.
+    :param str root: The temporary directory the config lives in.
+    :return list[str]: The lines.
+    """
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", text).replace(root, "TMP")
+    return re.sub(r"(trainer cwd|artifact root|storage)\s+(?=TMP)", r"\1 ", plain).split("\n")
 
 
 def _refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> int:
     """Run ``phasesweep run`` against a config load that refuses with the long diagnosis and step."""
 
-    def refuse(_path: Path) -> Experiment:
+    def refuse(_path: Path, **_: object) -> Experiment:
         raise PhaseTrialsFailedError(_DIAGNOSIS, remediation=_STEP)
 
     monkeypatch.setattr("phasesweep.cli.load_experiment", refuse)
@@ -131,7 +159,7 @@ def test_a_fix_steps_command_stays_whole_and_flush_left_on_a_terminal(
         "--set mlflow.timeout_seconds=30 --generation 0123abcd"
     )
 
-    def refuse(_path: Path) -> Experiment:
+    def refuse(_path: Path, **_: object) -> Experiment:
         raise PhaseTrialsFailedError(
             "MLflow delivery remains pending.",
             remediation=f"Once the server answers, run this command again:\n{command}",
@@ -156,9 +184,9 @@ def test_a_fix_steps_command_stays_whole_and_flush_left_on_a_terminal(
 def test_a_dry_run_wraps_its_lines_to_the_terminal_and_keeps_its_commands_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each flush-left line breaks at spaces under the text after the time, and a path stays whole.
+    """The plan wraps its text at spaces under its labels, with no time before any line.
 
-    The indented example commands are meant to be copied, so they overrun the width on one line.
+    The example commands are meant to be copied, so they overrun the width on one line.
     """
     config = tmp_path / "starter.yaml"
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
@@ -166,38 +194,42 @@ def test_a_dry_run_wraps_its_lines_to_the_terminal_and_keeps_its_commands_whole(
     with terminal_stream("stderr", 80) as stderr:
         assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
 
-    root = str(tmp_path.resolve())
-    lines = [
-        re.sub(r"^\d\d:\d\d:\d\d", "HH:MM:SS", line).replace(root, "TMP")
-        for line in stderr.text.splitlines()
-    ]
+    lines = _paths_beside_labels(stderr.text, str(tmp_path.resolve()))
     starter = load_experiment(config)
     expected = [
         line.replace("{depth}", study_name(starter, "depth")) for line in _STARTER_DRY_RUN_AT_80
     ]
-    assert lines == expected
+    assert lines == [*expected, ""]
 
 
-def test_validate_wraps_its_contract_lines_under_their_prefix_without_dict_syntax(
+def test_validate_wraps_its_rows_under_their_labels_without_dict_syntax(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``validate`` prints the extractor as ``key=value`` words and wraps each line, hanging two columns in."""
+    """``validate`` prints the extractor as ``key value`` words and wraps each row under its label, a path whole."""
     config = tmp_path / "starter.yaml"
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
 
     with terminal_stream("stdout", 60) as stdout:
         assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 0
 
-    lines = stdout.text.splitlines()
-    assert lines[1:5] == [
-        "  metric='eval_loss' goal=minimize extractor=json_envelope",
-        "    path=result.json objective_name=eval_loss",
-        "    split=validation policy=synthetic checkpoint=toy_formula",
-        "    expected_step=100 evaluation_axis=step",
+    lines = _paths_beside_labels(stdout.text, str(tmp_path.resolve()))
+    assert lines[:11] == [
+        "phasesweep validate  phasesweep_starter",
+        "",
+        "OK: the config is valid and nothing was launched.",
+        "",
+        "  objective      eval_loss, minimize",
+        "                 read by json_envelope: path result.json,",
+        "                 objective_name eval_loss, split validation,",
+        "                 policy synthetic, checkpoint toy_formula,",
+        "                 expected_step 100, evaluation_axis step",
+        "                 evaluation_point check: supported (axis",
+        "                 'step' from the envelope; any other axis",
     ]
-    assert "{" not in "\n".join(lines[1:5])
-    # The experiment's contract lines up to the trainer cwd, whose path stays whole.
-    assert all(len(line) <= 60 for line in lines[1:11])
+    assert "{" not in "\n".join(lines)
+    # Everything fits once the temporary directory is shortened; only paths and the pasted
+    # command stay whole when it is not.
+    assert all(len(line) <= 60 for line in lines)
 
 
 @pytest.mark.integration
@@ -225,7 +257,7 @@ def test_a_run_with_nothing_to_run_still_names_the_command_that_reads_the_result
     assert "nothing to run" in lines[closing]
     after = lines[closing + 1 :]
     assert after[after.index("") + 1] == next_line
-    assert after[after.index("") + 2].startswith("log: ")
+    assert after[after.index("") + 2].startswith("log:")
 
 
 @pytest.mark.integration
@@ -308,7 +340,9 @@ def test_a_terminal_closed_mid_trial_leaves_the_runs_own_exit_status(
         while not reached.exists():
             assert run.poll() is None, f"run exited ({run.returncode}) before its trial started"
             assert time.monotonic() < deadline, "the trial never started"
-            time.sleep(0.05)
+            # Drain startup output so a full PTY cannot prevent the trainer from starting.
+            if fd_ready(master, timeout=0.05):
+                os.read(master, 65536)
         os.close(master)
         master = -1
         if sighup == "SIG_IGN":
@@ -334,6 +368,6 @@ def test_a_printed_command_names_a_config_that_starts_with_a_dash_as_a_path(
 
     setting = ["--set", "phases[depth].gpu_policy=none"]
     assert invoke_cli_boundary(["validate", "./-sweep.yaml", *setting], monkeypatch) == 0
-    printed = capsys.readouterr().out.splitlines()[-1]
+    printed = capsys.readouterr().out.splitlines()[-1].removeprefix("Next: ")
     assert printed.startswith("phasesweep run ./-sweep.yaml --set")
     assert invoke_cli_boundary(shlex.split(printed)[1:], monkeypatch) == 0

@@ -520,7 +520,6 @@ def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
             "finished_trials": len(_finished_trials(trials)),
             "measured_trials": _measured_trial_count(trials),
             "timeout_scope": "phase",
-            "recovered_abort_sequence": None,
         },
     )
 
@@ -726,7 +725,7 @@ def guard_runner_signals(
     A default ``make_run_handle`` names pytest's live PID, and
     ``patch_popen_capture`` names pytest's parent, each with a matching start
     time. ``kill_stale_group`` trusts such an identity and signals
-    ``os.getpgid(pid)``: pytest's real process group. Tests patch the reaper out
+    the process group of ``pid``: pytest's real process group. Tests patch the reaper out
     of those paths; this guard catches the one that forgets. A refusal also
     fails the test at teardown, in case a ``BaseException`` boundary in the code
     under test swallowed the in-call failure. A test that signals itself on
@@ -1122,7 +1121,7 @@ def stub_run_command(
     experiment = make_experiment() if config is None else config
     log = _run_log_path(experiment)
     monkeypatch.setattr("phasesweep.cli.install_signal_handlers", lambda: None)
-    monkeypatch.setattr("phasesweep.cli.load_experiment", lambda _path: experiment)
+    monkeypatch.setattr("phasesweep.cli.load_experiment", lambda _path, **_: experiment)
 
     def fail(*_args: object, **_kwargs: object) -> None:
         if writes_log:

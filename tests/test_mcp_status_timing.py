@@ -8,7 +8,11 @@ from pathlib import Path
 import optuna
 import pytest
 
-from phasesweep.engine.paths import _generation_winner_path
+from phasesweep.engine.paths import (
+    _generation_summary_path,
+    _generation_winner_path,
+    _last_successful_generation_path,
+)
 from phasesweep.engine.state import Winner, WinnerSource
 from phasesweep.mcp.runs import RunState, RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
@@ -18,14 +22,20 @@ from phasesweep.mcp.tools import (
     AWAIT_RECHECK_SECONDS,
     _run_elapsed_seconds,
 )
-from tests.conftest import mark_current_format, new_phase_study, phase_study, single_trial_confound
+from tests.conftest import (
+    new_phase_study,
+    phase_study,
+    single_trial_confound,
+    write_experiment_config,
+)
+from tests.ledger_fixtures import golden_publication
 from tests.mcp_helpers import (
     make_dead_run_handle,
     make_mcp_app,
     mcp_experiment_config_text,
     stage_live_run,
-    write_mcp_config_catalog,
     write_run_status,
+    write_srv_catalog,
 )
 
 
@@ -52,7 +62,8 @@ def test_elapsed_seconds_terminal(
     handle = make_dead_run_handle(run_id="r1", started_at="2026-07-16T00:00:00+00:00")
     if status_fields is not None:
         write_run_status(store, "r1", returncode=0, error_class=None, **status_fields)
-    assert _run_elapsed_seconds(store, handle, state) == expected
+    terminal = store.recorded_terminal_status(handle)
+    assert _run_elapsed_seconds(handle, state, terminal) == expected
 
 
 def test_run_scoped_status_reports_zero_progress_before_generation(tmp_path: Path) -> None:
@@ -128,12 +139,13 @@ def test_terminal_run_reads_do_not_drift_with_shared_study_state(tmp_path: Path)
     assert app.winners(run_id="r1")["phases"][0]["metric"] == 0.25
 
 
-def _app_with_run(tmp_path: Path, run_id: str = "r1"):
+def _app_with_run(tmp_path: Path, run_id: str = "r1", *, config: Path | None = None):
     """App plus a fabricated live run resolvable by run_id (snapshot + handle)."""
-    config_text = mcp_experiment_config_text(tmp_path)
-    catalog = write_mcp_config_catalog(tmp_path, {"srv": config_text})
-    app, registry, store = make_mcp_app(catalog)
-    stage_live_run(store, run_id, tmp_path / "srv.yaml", "srv")
+    if config is None:
+        config = tmp_path / "srv.yaml"
+        config.write_text(mcp_experiment_config_text(tmp_path))
+    app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, config))
+    stage_live_run(store, run_id, config, "srv")
     return app, registry, store
 
 
@@ -142,24 +154,32 @@ def test_await_run_returns_when_phase_gains_winner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
 ) -> None:
     """Await reports winner, terminal failure, and failed-trial progress during one wait."""
-    app, registry, store = _app_with_run(tmp_path)
+    config = None
+    run_id = "r1"
+    if event == "winner":
+        measured, run_id = golden_publication(tmp_path)
+        config = write_experiment_config(tmp_path / "srv.yaml", measured)
+        # Start after the trial finished, just before the winner is written and published.
+        _last_successful_generation_path(measured).unlink()
+        _generation_summary_path(measured, run_id).unlink()
+        winner = _generation_winner_path(measured, run_id, measured.phases[0].name)
+        saved = winner.read_bytes()
+        winner.unlink()
+    app, registry, store = _app_with_run(tmp_path, run_id, config=config)
     experiment = registry.get("srv").experiment
     clock = {"now": 0.0}
 
     async def sleep_then_update(seconds: float) -> None:
         clock["now"] += seconds
         if event == "winner":
-            mark_current_format(experiment)
-            winner = _generation_winner_path(experiment, "r1", experiment.phases[0].name)
-            winner.parent.mkdir(parents=True, exist_ok=True)
-            winner.write_text("{}\n")
+            winner.write_bytes(saved)
         elif event == "failed-trial":
             study = new_phase_study(experiment, experiment.phases[0].name)
             study.tell(study.ask(), state=optuna.trial.TrialState.FAIL)
         else:
             write_run_status(
                 store,
-                "r1",
+                run_id,
                 returncode=1,
                 error_class="RuntimeError",
                 cleanup_confirmed=True,
@@ -170,7 +190,7 @@ def test_await_run_returns_when_phase_gains_winner(
     monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_update)
 
     timeout = AWAIT_MIN_TIMEOUT_SECONDS if event == "failed-trial" else AWAIT_MAX_TIMEOUT_SECONDS
-    result = asyncio.run(app.await_run("r1", timeout_seconds=timeout))
+    result = asyncio.run(app.await_run(run_id, timeout_seconds=timeout))
     assert result["changed"] is True
     if event == "failed-trial":
         assert result["reason"] == "timeout"

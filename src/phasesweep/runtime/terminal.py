@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Literal, TextIO
 
 #: Name of the logger whose records are a run's report: the lines a person reads on the console.
@@ -294,51 +294,26 @@ def pack(
     return lines
 
 
-def break_path(text: str, width: int, *, indent: str = "") -> list[str]:
-    """Break a path or URL after a ``/`` so every component stays whole and readable.
+def path_lines(
+    lead: str, path: str, width: int, *, visible: int, under: str, color: bool
+) -> list[str]:
+    """Draw a path whole, never split: after ``lead`` when it fits, else alone on the next line.
 
-    :param str text: The path, absolute or relative.
-    :param int width: Maximum visible width of each line, indent included.
-    :param str indent: Prefix of every line.
-    :return list[str]: The lines, each but the last ending in ``/``.
+    A path that does not fit even alone runs past ``width``, so a person can copy it from the
+    terminal even where it soft-wraps.
+
+    :param str lead: Text before the path, possibly styled; a blank lead is not drawn on its own.
+    :param str path: The path, a journal location or a URI.
+    :param int width: Columns available to each line.
+    :param int visible: Columns ``lead`` takes on screen.
+    :param str under: Prefix of the path when it goes on a line of its own.
+    :param bool color: Whether to style the path.
+    :return list[str]: One line, or the lead and then the path.
     """
-    parts = text.split("/")
-    if text.startswith("/") and len(parts) > 1:
-        parts = ["/" + parts[1], *parts[2:]]
-    return pack(parts, width, indent=indent, separator="/")
-
-
-def directory_lines(directories: Sequence[str], *, width: int | None, color: bool) -> list[str]:
-    """Lay out directory paths dim, each on a line of its own, with a shared parent named once.
-
-    :param Sequence[str] directories: Display paths, as :func:`display_path` spells them.
-    :param int | None width: Columns each line must fit, or ``None`` to keep each path whole.
-    :param bool color: Whether to style the paths.
-    :return list[str]: The lines, without any indent in front of the first column.
-    """
-
-    def drawn(text: str, *, indent: str = "") -> list[str]:
-        """Break text to fit when a width is given and style it.
-
-        :param str text: Path to draw.
-        :param str indent: Prefix for each line.
-        :return list[str]: Indented and styled lines.
-        """
-        fitted = [text] if width is None else break_path(text, max(width - len(indent), 1))
-        return [indent + paint(line, "path", color=color) for line in fitted]
-
-    parents = {PurePosixPath(directory).parent for directory in directories}
-    if len(directories) < 2 or len(parents) != 1 or parents == {PurePosixPath(".")}:
-        return [line for directory in directories for line in drawn(directory)]
-    shared = parents.pop().as_posix().rstrip("/") + "/"
-    return [
-        *drawn(shared),
-        *(
-            line
-            for directory in directories
-            for line in drawn(PurePosixPath(directory).name, indent=INDENT)
-        ),
-    ]
+    shown = paint(path, "path", color=color)
+    if visible + len(path) <= width:
+        return [lead + shown]
+    return [*([lead.rstrip()] if lead.strip() else []), under + shown]
 
 
 class ReportBlock(ABC):
@@ -409,3 +384,55 @@ class ReportFields(ReportBlock):
         :return str: The fields separated by spaces.
         """
         return " ".join(self.fields)
+
+
+@dataclass(frozen=True)
+class PhaseWarning(ReportBlock):
+    """A warning about one phase or one of its trials, drawn in the phase column of its lines.
+
+    ``str()`` keeps the ``[phase] text`` form ``run.log`` readers match on. The record knows no
+    experiment: the console pads the phase name to the column its progress lines share.
+    """
+
+    phase: str
+    text: str
+    trial: int | None = None
+
+    @property
+    def body(self) -> str:
+        """Return the text led by its trial, for a place that already names the phase.
+
+        :return str: For example ``trial 3: Reruns in ...``, or the text alone.
+        """
+        return self.text if self.trial is None else f"trial {self.trial}: {self.text}"
+
+    def render(self, width: int, *, color: bool, phase_width: int = 0) -> list[str]:
+        """Draw the warning beside the phase name, its continuation lines under its text.
+
+        :param int width: Columns available to each line.
+        :param bool color: Whether to style the ``warning:`` label.
+        :param int phase_width: Width of the console's phase column; a longer name overflows it.
+        :return list[str]: The lines of the block.
+        """
+        lead = f"{self.phase:<{phase_width}}{GAP}"
+        lines = fit_lines(self.body, width - len(lead), label="warning:")
+        lines[0] = paint_word(lines[0], "warning:", "warning", color=color)
+        return hang(lead, lines)
+
+    def __str__(self) -> str:
+        """Return the warning on one line, led by the phase (and trial) in brackets.
+
+        :return str: The one-line text.
+        """
+        tag = self.phase if self.trial is None else f"{self.phase}/trial_{self.trial}"
+        return f"[{tag}] {self.text}"
+
+
+@dataclass(frozen=True)
+class Fact:
+    """One line of a labelled block: prose, whole fields, or a path that stays whole."""
+
+    #: The label, or empty for a line that continues the fact above it.
+    label: str
+    text: str | ReportFields
+    is_path: bool = False

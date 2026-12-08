@@ -16,14 +16,13 @@ import phasesweep.mcp.recovery as mcp_recovery
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Metric, Phase, Repeats
 from phasesweep.config.search import CategoricalParam, Sampler
-from phasesweep.engine.errors import StudyStorageUnavailableError
+from phasesweep.engine.errors import NoFeasibleTrialError, StudyStorageUnavailableError
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
 )
 from phasesweep.engine.repeats import RepeatMember, spread
 from phasesweep.engine.run import TerminalReport, run_experiment
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     CLEANUP_RECOVERED_TRIALS_ATTR,
     TRIAL_OUTCOME_ATTR,

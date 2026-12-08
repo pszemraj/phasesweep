@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
@@ -27,14 +27,22 @@ _FILE_CONFIG_VALUE: TypeAdapter[PydanticJsonValue] = TypeAdapter(
     config=ConfigDict(strict=True, allow_inf_nan=False, hide_input_in_errors=True),
 )
 
-# The trainer-input file each ``override_format`` leaves in a trial directory.
-# The trial writer and the evidence verifier both read it; the names are part
-# of the documented output layout.
-TRAINER_INPUT_FILENAMES: dict[str, str] = {
-    "yaml_file": "trainer_config.yaml",
-    "argparse": "overrides_resolved.json",
-    "hydra": "overrides_resolved.json",
-    "json_file": "overrides.json",
+
+class TrainerInput(NamedTuple):
+    """Where an ``override_format`` hands the trainer its input."""
+
+    placeholder: str
+    filename: str
+
+
+# The trial_command placeholder and the trial-directory file of each ``override_format``. Config
+# validation, the command renderer, the trial writer and the evidence verifier all read it; the
+# filenames are part of the documented output layout.
+TRAINER_INPUTS: dict[str, TrainerInput] = {
+    "yaml_file": TrainerInput("config_path", "trainer_config.yaml"),
+    "argparse": TrainerInput("overrides", "overrides_resolved.json"),
+    "hydra": TrainerInput("overrides", "overrides_resolved.json"),
+    "json_file": TrainerInput("overrides_path", "overrides.json"),
 }
 
 
@@ -372,29 +380,22 @@ def render_command(
     :raises TypeError: when a value cannot be represented in the selected format.
     :return tuple[str, str | JsonObject]: Shell command and composed trainer input.
     """
-    config_path = ""
-    overrides_path = ""
-    overrides_str = ""
     composed = compose_trainer_input(
         trainer_config or {},
         overrides,
         fmt,
         substitutions=trial_substitutions(trial_dir, trial_id, phase, run_name),
     )
-    if fmt == "yaml_file":
-        config_path = str(trial_dir / TRAINER_INPUT_FILENAMES[fmt])
-    elif fmt == "json_file":
-        overrides_path = str(trial_dir / TRAINER_INPUT_FILENAMES[fmt])
-    else:
-        assert isinstance(composed, dict)
-        overrides_str = format_cli_overrides(
+    placeholder, filename = TRAINER_INPUTS[fmt]
+    if isinstance(composed, dict):
+        value = format_cli_overrides(
             composed, "argparse" if fmt == "argparse" else "hydra", quote=quote
         )
+    else:
+        value = quote(str(trial_dir / filename))
 
     command = template.format(
-        config_path=quote(config_path) if config_path else "",
-        overrides_path=quote(overrides_path) if overrides_path else "",
-        overrides=overrides_str,
+        **{"config_path": "", "overrides_path": "", "overrides": "", placeholder: value},
         trial_dir=quote(str(trial_dir)),
         trial_id=str(trial_id),
         phase=quote(phase),

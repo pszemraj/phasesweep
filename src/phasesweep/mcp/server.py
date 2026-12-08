@@ -7,7 +7,6 @@ import asyncio
 import functools
 import importlib.util
 import inspect
-import json
 import logging
 import sys
 import typing
@@ -22,7 +21,6 @@ if typing.TYPE_CHECKING:
 
 from phasesweep._metadata import __version__
 from phasesweep.config.common import SAFE_NAME_PATTERN
-from phasesweep.engine.artifacts import LOG_FORMAT
 from phasesweep.engine.read import CostAdvisoryStatus, EdgeAdvisoryStatus
 from phasesweep.engine.read import ResultContext as ResultContextLiteral
 from phasesweep.engine.state import TrialStateName, WinnerSourceKind
@@ -61,7 +59,8 @@ from phasesweep.mcp.tools import (
     DEFAULT_LIST_LIMIT,
     PhaseSweepMCP,
 )
-from phasesweep.runtime.json import JsonObject, json_object
+from phasesweep.runtime.console import LOG_FORMAT
+from phasesweep.runtime.json import JsonObject, json_object, json_text
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 
 log = logging.getLogger("phasesweep.mcp.server")
@@ -218,9 +217,13 @@ AwaitTimeoutSeconds = Annotated[
 
 
 class _ToolPayload(BaseModel):
-    """Strict base for structured MCP tool results."""
+    """Strict base for structured MCP tool results.
 
-    model_config = ConfigDict(extra="forbid")
+    No result carries a non-finite number, so one is refused here rather than sent as the
+    ``null`` the transport would write in its place.
+    """
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class CapabilitiesPayload(_ToolPayload):
@@ -401,7 +404,13 @@ class PhaseStatusPayload(_ToolPayload):
             "not finished, and WAITING counts their scheduled reruns."
         )
     )
-    target_finished_trials: int = Field(ge=0, description="Configured finished-trial target.")
+    target_finished_trials: int = Field(
+        ge=0,
+        description=(
+            "Finished trials at which the phase is complete: the configured n_trials, less the "
+            "retry headroom of a seeded random repeats phase once no failed member owes a retry."
+        ),
+    )
     finished_trials_total: int | None = Field(
         ge=0,
         description="Cumulative COMPLETE + INFEASIBLE + FAIL study rows; null when unavailable.",
@@ -425,13 +434,13 @@ class PhaseStatusPayload(_ToolPayload):
     remaining_trials: int | None = Field(
         ge=0,
         description=(
-            "Additional finished trials needed to reach the configured target, reruns of "
+            "Additional finished trials needed to reach target_finished_trials, reruns of "
             "interrupted trials included; null when counts are unavailable."
         ),
     )
     target_already_satisfied: bool | None = Field(
         description=(
-            "Whether the trials finished before this run already met the configured target; "
+            "Whether the trials finished before this run already met target_finished_trials; "
             "null when counts are unavailable."
         )
     )
@@ -620,6 +629,9 @@ class WinnerPhasePayload(_ToolPayload):
     )
     edge_advisory_status: EdgeAdvisoryStatus = Field(
         description="unavailable when the trials or the producing config cannot be read, not_at_edge when no parameter qualifies, available with an edge_advisory."
+    )
+    inherited_advisory: str | None = Field(
+        description="Set when no trial beat the configuration the phase inherited, as a parent's winner measured it. It never carries values, whatever visible_params is, because that configuration is fixed or inherited; the operator's show-winners gives them and the ways on. Null when the winner is better, no parent measured that configuration, or the producing config cannot be read."
     )
     interrupted_reruns: int = Field(
         ge=0,
@@ -1095,7 +1107,7 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
         return 1
     if isinstance(result, tuple):
         # A tool with structured output returns (unstructured, structured).
-        print(json.dumps(json_object(result[1]), indent=2))
+        print(json_text(json_object(result[1]), indent=2, sort_keys=False), end="")
     else:
         # get_guide returns text blocks.
         text = "".join(block.text for block in result if isinstance(block, TextContent))

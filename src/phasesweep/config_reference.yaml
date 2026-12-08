@@ -67,7 +67,7 @@ metric: object (required)
 # A key parents export with different origins must be fixed in fixed_overrides or be repeats.key. A key an inherited phase sampled cannot be searched again.
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
 # On storage null a grid's n_trials is at most the grid size, and a fixed configuration (empty search_space, no repeats) needs n_trials 1.
-# With repeats under seeded random, n_trials is a multiple of the number of repeat values, and exactly that number when search_space is empty.
+# With repeats under seeded random, n_trials is at least the number of repeat values. Its whole multiples of that number draw new groups; the remainder only retries failed members and lapses when none failed. With an empty search_space only one group is drawn, and everything above the repeat count is retries.
 # On persistent storage, validate, the dry run and launch refuse an n_trials above the grid size plus the study's failed attempts. A fixed configuration is a one-cell grid.
 # Run-control keys, outside the fingerprint: n_trials, comment, cost_key, n_jobs, gpu_ids, gpu_devices, max_consecutive_failures, timeout_seconds_per_phase, timeout_seconds_per_trial, allow_*.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#phase-composition
@@ -100,6 +100,7 @@ phases: list[object] (required)
     # Only phases declared before this one can be listed. trainer_config is not inherited, and an inherited value keeps the phase that produced it as its origin.
     # Warning: only override values are inherited, never weights or checkpoints. Load a checkpoint explicitly through trainer_config or fixed_overrides.
     # The values this phase inherits address its study, so a changed inherited value starts another study and a returning one reuses the study recorded under it; the parents' names are not part of it.
+    # A key this phase searches is expected to keep, in its space, the value the inherited phases ran at (a parent's fixed value, else trainer_config's); validate and run --dry-run warn when the space excludes it.
     inherits: list[string] = []
 
     # Fixed trainer-defined values for every trial of the phase, keyed by dotted paths of nonempty A-Z a-z 0-9 _ - segments, for example optimizer.lr.
@@ -204,7 +205,8 @@ phases: list[object] (required)
     # ---------- Phase GPU placement ----------
     # whole_node needs n_jobs 1; Linux requires exactly one explicit device list, while macOS discovers its pool.
     # none forbids gpu_ids and gpu_devices, and with n_jobs above 1 it needs allow_no_gpu_isolation true.
-    # On Apple silicon macOS the discovered pool is one MPS device; Intel Macs discover no GPU. macOS refuses gpu_ids and gpu_devices.
+    # On Apple silicon macOS the discovered pool is one MPS device; Intel Macs discover no GPU.
+    # On macOS, validate and the dry run check explicit gpu_ids and gpu_devices without probing NVIDIA; a launch there refuses the list.
     # On Linux, without gpu_ids or gpu_devices the pool is discovered from env.CUDA_VISIBLE_DEVICES, else the controller's ambient CUDA_VISIBLE_DEVICES, else nvidia-smi.
     # On Linux, validate, the dry run and the launch check listed devices and env.CUDA_VISIBLE_DEVICES tokens against nvidia-smi, so an unknown one fails there.
     # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#gpu-isolation
@@ -447,7 +449,7 @@ observe: list[object] = []
     extractor: JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor (required)
 
 # ---------- MLflow target and ownership ----------
-# env may set MLFLOW_TRACKING_URI, MLFLOW_EXPERIMENT_ID or MLFLOW_EXPERIMENT_NAME only to the mlflow block's own normalized value, and never MLFLOW_RUN_ID.
+# env may set MLFLOW_TRACKING_URI, MLFLOW_EXPERIMENT_ID or MLFLOW_EXPERIMENT_NAME only to the mlflow block's own value (an HTTP(S) URI is compared after normalization), and never MLFLOW_RUN_ID.
 # Requires: constraint and observation names and override keys make valid MLflow keys after their phasesweep.* prefix, so acc@1 fails config load.
 
 # Native MLflow integration on one existing experiment: the source of the objective's metrics and the destination of PhaseSweep's result projections.
@@ -472,6 +474,7 @@ mlflow: object | null = null
   # Who creates and ends each attempt's run. managed: PhaseSweep supplies MLFLOW_RUN_ID; the trainer's first mlflow.start_run() or mlflow.log_* resumes it.
   # Log everything into that one run. To close and reopen it, save mlflow.active_run().info.run_id and pass the saved ID to mlflow.start_run(run_id=...).
   # Warning: MLflow consumes the environment ID on resume. Do not call mlflow.set_experiment() with another name or log into a separate run.
+  # Transformers' MLflow callback ends the run when training ends, before trainer.evaluate() logs, so call mlflow.start_run() before building the Trainer.
   # trainer: the trainer creates and ends its own run and calls phasesweep.tracking.bind_mlflow_run(run_id) inside it.
   # See: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md#choose-run-ownership
   run_mode: "managed" | "trainer" = "managed"
@@ -481,7 +484,8 @@ mlflow: object | null = null
 
   # Seconds each controller tracking operation may take, at least 1. It never limits training time.
   # Experiment resolution, run creation, evidence capture and each result upload get a separate budget of this length.
-  # A creation whose outcome is unconfirmed is never sent again; a search for its identity tags gets a fresh budget of this length to find the run.
+  # A creation whose outcome is unconfirmed is searched for by its identity tags within the same budget; a later run or sync-tracking searches with a fresh one.
+  # It is sent again only after a search that starts this length after sending finds no run.
   # Phase and run deadlines also cap resolution, creation and capture. If a deadline cuts capture short after training succeeds, persistent storage keeps the trial pending for the next run to retry capture. A timed-out upload waits for the next run or sync-tracking.
   # Recommended: leave room for SDK startup and a slow server. The default suits most servers.
   timeout_seconds: float = 120.0
@@ -582,7 +586,7 @@ JsonEnvelopeExtractor:
 
 LogRegexExtractor:
   # Variant log_regex: extract numbers from a log file in the trial directory with a regular expression.
-  # A missing or unreadable file, a searched line that is not valid UTF-8, or no numeric match fails the read.
+  # A missing or unreadable file, or no numeric match, fails the read. Bytes that are not valid UTF-8 match as replacement characters.
   type: "log_regex" (required)
 
   # Log file, for example stdout.log. stdout.log and stderr.log name the attempt's own captured streams, kept beside the trial directory; Python logging writes to stderr by default.

@@ -12,17 +12,20 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, get_args
 
 from optuna.trial import TrialState
 
+from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _parse_trial_dir_name
 from phasesweep.engine.state import (
-    PhaseIdentityRecord,
+    _recorded_identity,
     _unreplaced_attempts,
     _validate_observed_block,
 )
 from phasesweep.runtime.json import JsonObject, finite_number, json_object, nonempty_text
 
 if TYPE_CHECKING:
+    from optuna import Study
     from optuna.trial import FrozenTrial
 
+    from phasesweep.config.models import Phase
     from phasesweep.config.search import Repeats
     from phasesweep.engine.state import Winner
 
@@ -212,20 +215,27 @@ class EvidenceMember:
     constraints: Mapping[str, float]
 
 
-def recorded_repeat_axis(record: PhaseIdentityRecord) -> RepeatAxis | None:
-    """Return the repeat axis a study recorded, whatever the config's phase says now.
+def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | None:
+    """Return the repeat axis that groups a study's trials: the one it recorded, else the configured one.
 
-    :param PhaseIdentityRecord record: The study's identity record.
+    The recorded axis wins so that an edit to ``repeats`` cannot regroup trials already run.
+
+    :param Study | None study: The phase's study, or ``None`` when it has none yet.
+    :param Phase | None phase: The configured phase, or ``None`` for a study no phase addresses.
+    :raises StudySchemaMismatchError: The study's identity record is malformed.
     :raises pydantic.ValidationError: The record holds an invalid sampler or repeats block.
-    :return RepeatAxis | None: The recorded axis, or ``None`` without repeats.
+    :return RepeatAxis | None: The axis, or ``None`` without repeats.
     """
     from phasesweep.config.search import Repeats, Sampler
 
-    phase = record["payload"].get("phase")
-    if not isinstance(phase, dict) or phase.get("repeats") is None:
+    record = None if study is None else _recorded_identity(study)
+    if record is None:
+        return None if phase is None else repeat_axis(phase.repeats, phase.sampler.type)
+    recorded = record["payload"].get("phase")
+    if not isinstance(recorded, dict) or recorded.get("repeats") is None:
         return None
-    sampler = Sampler.model_validate(phase.get("sampler"))
-    return repeat_axis(Repeats.model_validate(phase["repeats"]), sampler.type)
+    sampler = Sampler.model_validate(recorded.get("sampler"))
+    return repeat_axis(Repeats.model_validate(recorded["repeats"]), sampler.type)
 
 
 def repeat_axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None:
@@ -268,8 +278,6 @@ def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> 
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
     :return dict[int, int]: Group label by trial number; empty without a repeat axis.
     """
-    from phasesweep.engine.optuna import _draw_positions
-
     positions = _draw_positions(trials)
     if axis is None:
         return {}
@@ -292,8 +300,6 @@ def standing_repeat_attempts(trials: Sequence[FrozenTrial]) -> list[FrozenTrial]
     :param Sequence[FrozenTrial] trials: One study's trials in trial-number order.
     :return list[FrozenTrial]: One representative per draw with a non-interrupted attempt.
     """
-    from phasesweep.engine.optuna import _draw_positions
-
     positions = _draw_positions(trials)
     standing = {
         positions[trial.number]: trial for trial in _unreplaced_attempts(trials, interrupted=False)
@@ -313,8 +319,6 @@ def configuration_slots(
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
     :return dict[int, tuple[str, str]]: ``(configuration, slot)`` by trial number.
     """
-    from phasesweep.engine.optuna import _draw_positions
-
     positions = _draw_positions(trials)
     slots: dict[int, tuple[str, str]] = {}
     for trial in trials:

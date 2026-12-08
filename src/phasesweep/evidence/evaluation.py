@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import math
 import re
@@ -64,6 +63,7 @@ from phasesweep.formats import (
 from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
+    canonical_json_sha256,
     finite_nonnegative,
     json_float,
     json_object,
@@ -71,6 +71,7 @@ from phasesweep.runtime.json import (
     strict_json_loads,
     versioned_object,
 )
+from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.runtime.time import utc_now_iso
 
 if TYPE_CHECKING:
@@ -96,8 +97,7 @@ def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
     payload = cfg.model_dump(mode="json", exclude=set(TRACKER_READ_CONTROLS))
     if isinstance(cfg, LogRegexExtractor):
         payload["evaluation_revision"] = LOG_REGEX_EVALUATION_REVISION
-    dumped = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
+    return canonical_json_sha256(payload)
 
 
 def _file_digest(raw: bytes) -> JsonObject:
@@ -523,11 +523,11 @@ class TrialContext:
     # The trainer's directory, and beside it the attempt's own records and process slot.
     trial_dir: Path
     attempt_dir: Path
-    wandb_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
+    # The composed trainer environment the sweep's one remote backend's workers run under.
+    environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     wandb_query: WandbQuery | None = None
     mlflow_settings: MlflowTarget | None = None
     mlflow_query: MlflowQuery | None = None
-    mlflow_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     wandb_capture: tuple[JsonObject, WandbRunAddress] | ExtractorError | None = field(
         default=None, compare=False
     )
@@ -779,9 +779,9 @@ def _extract_log_regex(
     :param JsonObject | None provenance: Optional sink for the digest, selected 1-based line
         and numeric match count.
     :raises ExtractorError: The log is missing, outside the attempt, unreadable, stale, has
-        no numeric match, has a non-finite match under ``min`` or ``max``, or a searched line
-        is invalid UTF-8; a :class:`NothingToScoreError` for a missing log or a captured
-        stream with no match in a reused directory.
+        no numeric match, or has a non-finite match under ``min`` or ``max``; a
+        :class:`NothingToScoreError` for a missing log or a captured stream with no match in a
+        reused directory.
     :return float: Selected match value.
     """
     try:
@@ -799,7 +799,8 @@ def _extract_log_regex(
     pattern = re.compile(cfg.pattern)
 
     # Preserve original bytes for hashing and universal-newline boundaries for matching.
-    # Only lines eligible for matching require strict UTF-8 decoding.
+    # A line is matched as text with replacement characters for invalid bytes, so a stray byte
+    # in a progress bar cannot void the run; the digest covers the bytes as written.
     hasher = hashlib.sha256()
     size_bytes = 0
     result: float | None = None
@@ -816,7 +817,7 @@ def _extract_log_regex(
                     # Value already selected; keep reading only to finish the
                     # whole-file digest.
                     continue
-                line = raw_line.decode("utf-8")
+                line = raw_line.decode("utf-8", errors="replace")
                 if line.endswith("\r\n"):
                     line = line[:-2] + "\n"
                 elif line.endswith("\r"):
@@ -851,8 +852,6 @@ def _extract_log_regex(
                             result, result_line = v, line_no
                     if cfg.select == "first":
                         break
-    except UnicodeError as exc:
-        raise ExtractorError(f"Log file is not valid UTF-8 at {target}: {exc}") from exc
     except OSError as exc:
         raise ExtractorError(f"Could not read log file at {target}: {exc}") from exc
 
@@ -864,10 +863,12 @@ def _extract_log_regex(
                 f"numeric. {first_unparseable}"
             )
         log.warning(
-            "Pattern %r skipped nonnumeric 'value' captures in %s. %s",
-            cfg.pattern,
-            target,
-            first_unparseable,
+            PhaseWarning(
+                ctx.phase,
+                f"Pattern {cfg.pattern!r} skipped nonnumeric 'value' captures in {target}. "
+                f"{first_unparseable}",
+                trial=ctx.trial_id,
+            )
         )
     if result is None:
         # A resumed trainer that skips finished work prints nothing to its own stream. A
@@ -984,7 +985,7 @@ def _capture_wandb(
                 evaluation_axis=(
                     source.evaluation_axis if isinstance(source, WandbExtractor) else "_step"
                 ),
-                environment=ctx.wandb_environment,
+                environment=ctx.environment,
                 deadline=poll_deadline,
             )
             # The worker's marks are not part of the stored capture. A capture decided at the
@@ -1115,6 +1116,9 @@ def locate_objective_position(
 ) -> None:
     """Add an accepted W&B objective's evaluation position, left unset when history gives none.
 
+    A read that fails to start or to decode its response leaves the position unset like one
+    that finds no row, so it never voids the accepted measurement.
+
     :param TrialContext ctx: Accepted attempt.
     :param ObjectiveExtractor cfg: Objective extractor.
     :param JsonObject provenance: Objective evidence updated in place.
@@ -1129,18 +1133,24 @@ def locate_objective_position(
     assert isinstance(accepted, tuple) and isinstance(progress, dict)
     _, location = accepted
     worker_id, worker_dir = ctx.process_slot
-    progress["value"] = locate_wandb_position(
-        **location,
-        attempt_id=worker_id,
-        attempt_dir=worker_dir,
-        poll_seconds=cfg.poll_seconds,
-        timeout_seconds=cfg.timeout_seconds,
-        metric_key=cfg.metric_key,
-        axis=cfg.evaluation_axis,
-        value=value,
-        environment=ctx.wandb_environment,
-        deadline=deadline,
-    )
+    try:
+        progress["value"] = locate_wandb_position(
+            **location,
+            attempt_id=worker_id,
+            attempt_dir=worker_dir,
+            poll_seconds=cfg.poll_seconds,
+            timeout_seconds=cfg.timeout_seconds,
+            metric_key=cfg.metric_key,
+            axis=cfg.evaluation_axis,
+            value=value,
+            environment=ctx.environment,
+            deadline=deadline,
+        )
+    except (OSError, ValueError) as exc:
+        log.warning(
+            PhaseWarning(ctx.phase, f"objective position not recorded: {exc}", trial=ctx.trial_id)
+        )
+        progress["value"] = None
 
 
 def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[RunBinding]:
@@ -1245,7 +1255,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
             },
             operation_id=worker_id,
             directory=worker_dir,
-            environment=ctx.mlflow_environment or {},
+            environment=ctx.environment or {},
             deadline=min(stop, deadline) if deadline is not None else stop,
         )
         source_run = retrieved.pop("objective_run_id", None)
@@ -1412,7 +1422,7 @@ def _file_gate(
             check="contained" if isinstance(gate, Sha256Gate) else "links",
             directory=directory,
         )
-        info = path.stat(follow_symlinks=not directory)
+        info = path.stat()
         if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
             return GateResult(gate.type, False, f"{gate.path} is not a {kind}")
         walk = walk_directory(path) if directory else None

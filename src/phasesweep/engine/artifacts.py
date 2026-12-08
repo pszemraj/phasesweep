@@ -20,12 +20,11 @@ from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
     RepeatAxis,
     group_labels_for,
-    recorded_repeat_axis,
+    study_repeat_axis,
 )
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     Winner,
-    _recorded_identity,
     _trial_attempt_dir,
 )
 from phasesweep.engine.study_policy import _environment_entries
@@ -36,14 +35,11 @@ from phasesweep.errors import (
     short_digest,
     with_fix,
 )
+from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.files import atomic_text_writer
+from phasesweep.runtime.terminal import PhaseWarning
 
 log = logging.getLogger(__name__)
-
-# One log line shape for every file destination. ``run.log`` and the MCP runner's captured log
-# carry the date (``%Y-%m-%d %H:%M:%S``) because those files outlive the day; the CLI console
-# prints its own clock-time layout (``phasesweep.runtime.console``).
-LOG_FORMAT = "%(asctime)s %(levelname).1s %(name)s %(message)s"
 
 
 def read_yaml_or_none(path: Path) -> object:
@@ -200,7 +196,7 @@ def _refresh_recovered_trials_csv(
                 study = study_named(studies.get(phase.name, ()), addressed.get(phase.name))
                 if study is not None:
                     projected[phase.name] = study
-    configured = {phase.name for phase in experiment.phases}
+    configured = {phase.name: phase for phase in experiment.phases}
     # A configured phase shows the study status addresses; a renamed or removed one shows the
     # study the registry settled a trial in.
     for study in settled:
@@ -209,15 +205,19 @@ def _refresh_recovered_trials_csv(
             projected[owner[1]] = study
     for phase_name, study in projected.items():
         try:
-            recorded = _recorded_identity(study)
             _write_trials_csv(
                 study,
                 path_ops._trials_csv_path(experiment, phase_name),
                 experiment,
-                repeats=None if recorded is None else recorded_repeat_axis(recorded),
+                repeats=study_repeat_axis(study, configured.get(phase_name)),
             )
         except Exception as exc:
-            log.warning("Could not refresh trials.csv for study %r: %s", study.study_name, exc)
+            log.warning(
+                PhaseWarning(
+                    phase_name,
+                    f"Could not refresh trials.csv for study {study.study_name!r}: {exc}",
+                )
+            )
 
 
 def _save_winner(
@@ -248,27 +248,11 @@ def _winner_payload(experiment: Experiment, phase_name: str, winner: Winner) -> 
     :param Winner winner: The winning trial.
     :return dict[str, object]: The winner file's payload.
     """
+    source = winner.source
+    assert source is not None, "only the never-persisted dry-run placeholder has no source"
     return {
         "phase": phase_name,
         "metric": {experiment.metric.name: winner.metric, "goal": experiment.metric.goal},
-        **_winner_common_payload(winner),
-        "phase_fingerprint": winner.phase_fingerprint,
-        "study_name": winner.study_name,
-        "study_outcome_sequence": winner.study_outcome_sequence,
-        "objective_provenance": winner.objective_provenance,
-        "trainer_env_digest": winner.trainer_env_digest,
-    }
-
-
-def _winner_common_payload(winner: Winner) -> dict[str, object]:
-    """Serialize winner fields shared by persisted and summary representations.
-
-    :param Winner winner: Winner whose common fields should be serialized.
-    :return dict[str, object]: Shared trial, parameter, evidence, identity, and source fields.
-    """
-    source = winner.source
-    assert source is not None, "only the never-persisted dry-run placeholder has no source"
-    payload: dict[str, object] = {
         "trial_number": winner.trial_number,
         "params": winner.params,
         "effective_overrides": winner.effective_overrides,
@@ -283,8 +267,12 @@ def _winner_common_payload(winner: Winner) -> dict[str, object]:
         "confound": winner.confound,
         "observed": winner.observed,
         "repeats": winner.repeats,
+        "phase_fingerprint": winner.phase_fingerprint,
+        "study_name": winner.study_name,
+        "study_outcome_sequence": winner.study_outcome_sequence,
+        "objective_provenance": winner.objective_provenance,
+        "trainer_env_digest": winner.trainer_env_digest,
     }
-    return payload
 
 
 # Resume preflight and execution can read the same winner; both use the same
@@ -315,23 +303,13 @@ def _warn_environment_drift(
         if stored_environment is not None
         else ""
     )
+    changed = differences or f"{short_digest(stored_digest)} -> {short_digest(current.digest)}"
     _warn_once(
         log,
         ("environment-drift", experiment.experiment, phase_name, stored_digest),
-        "[%s] reused winner ran under a different trainer environment: %s "
-        "(execution.inherit_env=%r).",
-        phase_name,
-        differences or f"{short_digest(stored_digest)} -> {short_digest(current.digest)}",
-        experiment.execution.inherit_env,
+        PhaseWarning(
+            phase_name,
+            f"reused winner ran under a different trainer environment: {changed} "
+            f"(execution.inherit_env={experiment.execution.inherit_env!r}).",
+        ),
     )
-
-
-def resume_start(experiment: Experiment, phase_name: str) -> str | None:
-    """Name the phase to resume from after a resume refused a skipped phase's winner.
-
-    :param Experiment experiment: The experiment being resumed.
-    :param str phase_name: The skipped phase whose winner was refused.
-    :return str | None: That phase, or ``None`` when it is the first phase, where a run with
-        no resume point is the same step.
-    """
-    return None if phase_name == experiment.phases[0].name else phase_name

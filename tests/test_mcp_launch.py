@@ -19,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 from click.testing import CliRunner
 
-import phasesweep.engine.publication_validation as validation_ops
+import phasesweep.engine.publication as publication_ops
 import phasesweep.mcp.tools as mcp_tools
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Phase
@@ -241,8 +241,8 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
 
-    validate = Mock(wraps=validation_ops._validate_generation)
-    monkeypatch.setattr(validation_ops, "_validate_generation", validate)
+    validate = Mock(wraps=publication_ops._validate_generation)
+    monkeypatch.setattr(publication_ops, "_validate_generation", validate)
 
     with pytest.raises(ResumeNotReadyError, match="earlier phase 'q' has no compatible winner"):
         app.launch("srv", from_phase="r")
@@ -464,6 +464,65 @@ def test_launch_terminates_real_runner_when_log_context_exit_fails(
         observation = store.observe(pending)
         assert observation.state == "failed"
         assert not observation.recovery_required
+    finally:
+        for proc in spawned:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("interruption", "reads_again"),
+    [(KeyboardInterrupt, True), (RuntimeError, False)],
+    ids=["interrupted-once", "start-time-unreadable"],
+)
+def test_launch_never_confirms_cleanup_of_a_child_it_could_not_identify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: type[BaseException],
+    reads_again: bool,
+) -> None:
+    """A failure between Popen and the runner's identity stops the child or records cleanup unconfirmed.
+
+    The child is the server's own and not yet reaped, so after a one-off interruption its start
+    time still identifies it and the launch stops it. When the start time stays unreadable,
+    nothing is signalled and the run awaits recovery instead of reading as cleanly failed.
+    """
+    _config, app, _registry, store = side_effect_app(tmp_path)
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+    reads: list[int] = []
+
+    def sleeping_runner(cmd: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        proc = real_popen([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+        spawned.append(proc)
+        return proc
+
+    def failing_starttime(pid: int) -> int | None:
+        reads.append(pid)
+        if len(reads) == 1 or not reads_again:
+            raise interruption("injected start time read failure")
+        return read_proc_starttime(pid)
+
+    monkeypatch.setattr(mcp_tools.subprocess, "Popen", sleeping_runner)
+    monkeypatch.setattr(mcp_tools, "read_proc_starttime", failing_starttime)
+    try:
+        with pytest.raises(interruption, match="injected start time"):
+            app.launch("srv")
+
+        (proc,) = spawned
+        (pending,) = store.launch_inventory()[0]
+        terminal = store.recorded_terminal_status(pending)
+        assert terminal is not None
+        if reads_again:
+            proc.wait(timeout=5)
+            assert terminal["cleanup_confirmed"] is True
+            assert not store.observe(pending).recovery_required
+        else:
+            assert proc.poll() is None
+            assert terminal["cleanup_confirmed"] is False
+            assert store.observe(pending).recovery_required
     finally:
         for proc in spawned:
             if proc.poll() is None:

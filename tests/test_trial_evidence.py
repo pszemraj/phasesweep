@@ -15,7 +15,7 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import NoFeasibleTrialError, TrialEvidenceMissingError
 from phasesweep.engine.fingerprints import phase_study_name
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.paths import (
@@ -27,12 +27,20 @@ from phasesweep.engine.paths import (
     _trial_dir_for,
 )
 from phasesweep.engine.read import inspect_status, read_result, read_status, read_trial_tables
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
+    DURATION_ATTR,
+    OBJECTIVE_PROVENANCE_ATTR,
+    OVERRIDES_ATTR,
+    RETURN_CODE_ATTR,
     TRAINER_INPUT_ATTR,
     _trial_attempt_dir,
 )
-from phasesweep.evidence.models import JsonExtractor, WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.evidence.models import (
+    JsonExtractor,
+    LogRegexExtractor,
+    WandbExtractor,
+    WandbSummaryRequiredGate,
+)
 from tests.conftest import (
     make_experiment,
     phase_trials,
@@ -42,6 +50,27 @@ from tests.conftest import (
 from tests.ledger_fixtures import published_generation_id, winner_payload
 
 pytestmark = pytest.mark.integration
+
+
+def test_a_live_trial_journals_each_unchanged_launch_record_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trial's return code, duration and overrides are journaled once, not again with its result."""
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=1
+    )
+    written: list[str] = []
+    real_set_user_attr = optuna.Trial.set_user_attr
+
+    def counting(trial: optuna.Trial, key: str, value: object) -> None:
+        written.append(key)
+        real_set_user_attr(trial, key, value)
+
+    monkeypatch.setattr(optuna.Trial, "set_user_attr", counting)
+    run_experiment(experiment)
+
+    keys = (RETURN_CODE_ATTR, DURATION_ATTR, OVERRIDES_ATTR)
+    assert [written.count(key) for key in keys] == [1, 1, 1]
 
 
 @pytest.mark.parametrize("mutation", ["changed", "deleted"])
@@ -487,7 +516,11 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     shutil.rmtree(pruned)
     pointer_before = _pointer_bytes(experiment)
     expected = f"phase 'p' would select trial 0, whose directory {str(pruned)!r} is gone"
-    fix = f"Restore {pruned}, or rename phase 'p' to retrain its trials in a new study"
+    fix = (
+        f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound or "
+        "constraint made this trial the selection, restore the earlier bounds. Otherwise "
+        "rename phase 'p' to retrain its trials in a new study"
+    )
 
     for dry_run in (True, False):
         with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)) as excinfo:
@@ -569,6 +602,89 @@ def test_republishing_refuses_a_winner_whose_objective_bytes_changed(tmp_path: P
         run_experiment(_evidence_experiment(tmp_path))
 
     assert _pointer_bytes(experiment) == pointer_before
+
+
+@pytest.mark.parametrize("damage", ["alter", "delete"])
+def test_republishing_verifies_a_winners_captured_constraint_stream(
+    tmp_path: Path, damage: str
+) -> None:
+    """A winner with a JSON objective also depends on the captured log that supplied its constraint."""
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        metric=Metric(extractor=JsonExtractor(type="json", path="r.json", key="x")),
+        constraints=[
+            Constraint(
+                name="level",
+                max=1,
+                extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)"),
+            )
+        ],
+        n_trials=1,
+    )
+    run_experiment(experiment)
+    pointer = _pointer_bytes(experiment)
+    stream = _captured_stdout(experiment)
+    if damage == "alter":
+        stream.write_bytes(stream.read_bytes().replace(b"0.5", b"0.4"))
+        reason = "now hashes to"
+    else:
+        stream.unlink()
+        reason = "missing or unreadable"
+
+    with pytest.raises(
+        TrialEvidenceMissingError,
+        match=rf"recorded its constraint evidence in 'stdout\.log'.*{reason}",
+    ):
+        run_experiment(experiment)
+
+    provenance = json.loads(phase_trials(experiment)[0].user_attrs[OBJECTIVE_PROVENANCE_ATTR])
+    assert [file["path"] for file in provenance["local_constraint_files"]] == ["stdout.log"]
+    assert _pointer_bytes(experiment) == pointer
+
+
+def test_republishing_refuses_a_winner_whose_constraint_file_changed(tmp_path: Path) -> None:
+    """A length-preserving edit of a constraint's own file blocks republication.
+
+    The edited file is a trial artifact, not a published one, so the publication pointer needs
+    no re-anchoring; the recorded constraint digest is the only thing that can refuse it.
+    """
+    trainer = write_constant_trainer(tmp_path)
+
+    def experiment() -> Experiment:
+        return make_experiment(
+            persistent=tmp_path,
+            trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
+            constraints=[
+                Constraint(
+                    name="level",
+                    max=1,
+                    extractor=JsonExtractor(type="json", path="r.json", key="x"),
+                )
+            ],
+            n_trials=1,
+            n_jobs=1,
+        )
+
+    run_experiment(experiment())
+    provenance = json.loads(phase_trials(experiment())[0].user_attrs[OBJECTIVE_PROVENANCE_ATTR])
+    assert [file["path"] for file in provenance["local_constraint_files"]] == ["r.json"]
+    pointer_before = _pointer_bytes(experiment())
+    constraint_file = _sole_trial_dir(experiment()) / "r.json"
+    original = constraint_file.read_bytes()
+    constraint_file.write_bytes(original.replace(b"0.5", b"0.4"))
+    assert constraint_file.stat().st_size == len(original)
+
+    with pytest.raises(
+        TrialEvidenceMissingError,
+        match=(
+            f"constraint evidence in 'r.json' with sha256 .* now hashes to .* "
+            f"at {re.escape(repr(str(constraint_file)))}: its bytes have changed"
+        ),
+    ):
+        run_experiment(experiment())
+
+    assert _pointer_bytes(experiment()) == pointer_before
 
 
 # --------------------------------------------------------------------------

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -54,10 +53,12 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
-from phasesweep.runtime.terminal import command_line, shell_word
+from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 VisibleParamsPolicy: TypeAlias = Literal["none", "all"] | list[str]
+
+_STATE_DIR_STEP = "set state_dir to a writable directory path (owner-only; not a file or symlink)"
 
 
 def require_supported_mcp_host() -> None:
@@ -285,36 +286,13 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
         # These name their own path, and a damaged layout carries its restore step.
         raise CatalogError(
             f"state_dir is not usable: {exc}",
-            suggestion=exc.remediation or _state_dir_remediation(resolved),
+            suggestion=exc.remediation or _STATE_DIR_STEP,
         ) from exc
     except OSError as exc:
         raise CatalogError(
-            f"state_dir is not usable: {resolved}: {exc}",
-            suggestion=_state_dir_remediation(resolved),
+            f"state_dir is not usable: {resolved}: {exc}", suggestion=_STATE_DIR_STEP
         ) from exc
     return resolved
-
-
-def _state_dir_remediation(state_dir: Path) -> str:
-    """Suggest an exact ``chmod`` for an owned state, runs or logs directory with a wrong mode.
-
-    Return generic remediation for missing paths, other owners or non-permission failures.
-
-    :param Path state_dir: Operator-configured MCP state directory root.
-    :return str: Operator-facing suggestion for ``phasesweep mcp check``.
-    """
-    for directory in (state_dir, state_dir / "runs", state_dir / "logs"):
-        try:
-            info = os.stat(directory, follow_symlinks=False)
-        except OSError:
-            continue
-        mode = stat.S_IMODE(info.st_mode)
-        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and mode != 0o700:
-            return (
-                f"run chmod 700 {shell_word(str(directory))}, then retry "
-                f"(found uid {info.st_uid} and mode {mode:04o})"
-            )
-    return "set state_dir to a writable directory path (owner-only; not a file or symlink)"
 
 
 def _parse_catalog(catalog_path: Path) -> tuple[_Catalog, Path, str]:
@@ -440,6 +418,8 @@ def _claim_catalog_entry_identity(
 ) -> None:
     """Claim one entry's engine namespaces, rejecting aliases across catalog ids.
 
+    Neither namespace is claimed unless both are free, so a refused entry holds nothing.
+
     :param RegisteredExperiment loaded: Validated catalog entry to claim.
     :param dict[str, str] namespace_owners: Catalog ids keyed by output namespace.
     :param dict[str, str] storage_owners: Catalog ids keyed by Optuna study namespace.
@@ -449,17 +429,16 @@ def _claim_catalog_entry_identity(
     other = namespace_owners.get(namespace)
     if other is not None:
         raise _alias_refusal(other, loaded.id, "experiment output", namespace)
-    namespace_owners[namespace] = loaded.id
 
     storage = loaded.experiment.resolved_storage
-    if storage is None:
-        return
-    storage_key = f"{storage_locator(storage)}::{loaded.experiment.experiment}"
-    other = storage_owners.get(storage_key)
-    if other is not None:
-        namespace = f"{loaded.experiment.experiment!r} on {journal_file_path(storage)}"
-        raise _alias_refusal(other, loaded.id, "study", namespace)
-    storage_owners[storage_key] = loaded.id
+    if storage is not None:
+        storage_key = f"{storage_locator(storage)}::{loaded.experiment.experiment}"
+        other = storage_owners.get(storage_key)
+        if other is not None:
+            study = f"{loaded.experiment.experiment!r} on {journal_file_path(storage)}"
+            raise _alias_refusal(other, loaded.id, "study", study)
+        storage_owners[storage_key] = loaded.id
+    namespace_owners[namespace] = loaded.id
 
 
 @dataclass(frozen=True)
@@ -536,14 +515,15 @@ def _load_catalog_entries(
             with _catalog_path_errors(f"entry {entry.id!r} ({entry.config})"):
                 registered = _load_entry(base, entry)
                 trainer_cwd = registered.experiment.execution.resolved_cwd()
+                if check_trainers and registered.allow_launch:
+                    try:
+                        _require_launch_target(registered.experiment)
+                    except LaunchEnvironmentError as exc:
+                        raise CatalogError(
+                            f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
+                        ) from exc
+                # Last, so a refused entry leaves its namespaces to a later valid one.
                 _claim_catalog_entry_identity(registered, namespace_owners, storage_owners)
-            if check_trainers and registered.allow_launch:
-                try:
-                    _require_launch_target(registered.experiment)
-                except LaunchEnvironmentError as exc:
-                    raise CatalogError(
-                        f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
-                    ) from exc
         except CatalogError as exc:
             verdicts.append(
                 CatalogCheckEntry(

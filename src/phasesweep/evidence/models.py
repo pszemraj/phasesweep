@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal, NamedTuple, TypeAlias, get_args
+from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, TypeAlias, get_args
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -28,6 +26,10 @@ from phasesweep.config.common import (
     _normalize_http_endpoint,
     check_bounds,
 )
+from phasesweep.runtime.json import canonical_json_sha256, float_or_none
+
+if TYPE_CHECKING:
+    from phasesweep.config.models import Experiment
 
 
 def is_captured_stream(relative: str | Path) -> bool:
@@ -69,8 +71,26 @@ def _validate_json_key(value: str) -> str:
     return value
 
 
+def _validate_mlflow_read_key(value: str) -> str:
+    """Refuse an MLflow metric, param or tag name inside the ``phasesweep.`` namespace.
+
+    :param str value: Candidate MLflow name to read from the trainer's run.
+    :raises ValueError: If ``value`` starts with ``phasesweep.``.
+    :return str: The unchanged name.
+    """
+    if value.startswith("phasesweep."):
+        raise ValueError(
+            f"MLflow key {value!r} is in the reserved phasesweep. namespace, which is written "
+            "by PhaseSweep onto the run; read a name the trainer logs."
+        )
+    return value
+
+
 _TrialFilePath: TypeAlias = Annotated[str, AfterValidator(validate_trial_path)]
 _JsonKey: TypeAlias = Annotated[str, AfterValidator(_validate_json_key)]
+_MlflowReadKey: TypeAlias = Annotated[
+    str, Field(min_length=1), AfterValidator(_validate_mlflow_read_key)
+]
 
 
 class JsonExtractor(_Frozen):
@@ -205,7 +225,7 @@ class _WandbSummarySource(_Frozen):
         """
         parsed = urlsplit(value)
         endpoint = _normalize_http_endpoint(parsed)
-        if endpoint is None or parsed.username is not None or parsed.password is not None:
+        if endpoint is None:
             raise ValueError(
                 "W&B base_url requires an HTTP(S) endpoint without credentials, query, or fragment."
             )
@@ -267,7 +287,7 @@ class MlflowExtractor(_Frozen):
     """Select a native metric-history observation from the attempt's MLflow run."""
 
     type: Literal["mlflow"]
-    metric_key: str = Field(min_length=1)
+    metric_key: _MlflowReadKey
     select: Literal["last", "min", "max", "step"]
     step: ConfigInt | None = Field(default=None, ge=0)
 
@@ -287,9 +307,9 @@ class MlflowRequiredGate(_Frozen):
     """Require finite metrics and named metadata on the bound MLflow run."""
 
     type: Literal["mlflow_required"]
-    metrics: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
-    params: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
-    tags: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    metrics: list[_MlflowReadKey] = Field(default_factory=list)
+    params: list[_MlflowReadKey] = Field(default_factory=list)
+    tags: list[_MlflowReadKey] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _requirements(self) -> MlflowRequiredGate:
@@ -311,6 +331,9 @@ LocalExtractor = JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor
 ExtractorKind = Literal["json", "json_envelope", "log_regex", "wandb", "mlflow"]
 
 EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset(get_args(ExtractorKind))
+
+#: The kinds a tracker serves, which a sweep cannot use for an observation.
+REMOTE_EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset({"wandb", "mlflow"})
 
 #: The kinds whose recorded evidence names where on the evaluation axis the objective was measured.
 POSITIONED_EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset(
@@ -472,8 +495,7 @@ def wandb_gate_identity(gate: WandbSummaryRequiredGate) -> str:
         "project": gate.project,
         "keys": sorted(set(gate.keys)),
     }
-    payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return canonical_json_sha256(identity)
 
 
 @dataclass(frozen=True)
@@ -489,6 +511,110 @@ class WandbQuery:
     # assembled around it from its trial's runs.
     objective_key: str | None = None
     merged_keys: tuple[str, ...] = ()
+
+
+def compile_wandb_query(
+    experiment: Experiment, gates: list[Gate], *, gate_location: str = "gates"
+) -> WandbQuery | None:
+    """Compile a phase's W&B readers and gates into one target and one capture.
+
+    :param Experiment experiment: Primary objective and scalar constraints.
+    :param list[Gate] gates: Current phase's gates.
+    :param str gate_location: Configuration path of the gates, for conflict errors.
+    :raises ValueError: The readers disagree on target, polling or a key's merge_attempts.
+    :return WandbQuery | None: The agreed query, or None without a W&B reader.
+    """
+    consumers: list[tuple[str, _WandbSummarySource]] = []
+    if isinstance(experiment.metric.extractor, WandbExtractor):
+        consumers.append(("metric.extractor", experiment.metric.extractor))
+    consumers.extend(
+        (f"constraints[{index}].extractor", constraint.extractor)
+        for index, constraint in enumerate(experiment.constraints)
+        if isinstance(constraint.extractor, WandbExtractor)
+    )
+    consumers.extend(
+        (f"{gate_location}[{index}]", gate)
+        for index, gate in enumerate(gates)
+        if isinstance(gate, WandbSummaryRequiredGate)
+    )
+    if not consumers:
+        return None
+    first_location, first = consumers[0]
+    for location, source in consumers[1:]:
+        for field in ("base_url", "entity", "project", "poll_seconds", "timeout_seconds"):
+            if getattr(source, field) != getattr(first, field):
+                raise ValueError(
+                    f"{location}.{field} conflicts with {first_location}.{field}; W&B consumers must share one target and polling policy."
+                )
+    numeric: dict[str, bool] = {}
+    for location, source in consumers:
+        if not isinstance(source, WandbExtractor):
+            continue
+        if numeric.setdefault(source.metric_key, source.merge_attempts) != source.merge_attempts:
+            raise ValueError(
+                f"{location}.merge_attempts conflicts with another W&B extractor for "
+                f"{source.metric_key!r}; extractors sharing a key must agree on merge_attempts."
+            )
+    presence = {
+        key
+        for _, source in consumers
+        if isinstance(source, WandbSummaryRequiredGate)
+        for key in source.keys
+    }
+    return WandbQuery(
+        first,
+        tuple(sorted(numeric)),
+        tuple(sorted(presence)),
+        tuple(
+            (constraint.name, constraint.extractor.metric_key)
+            for constraint in experiment.constraints
+            if isinstance(constraint.extractor, WandbExtractor)
+        ),
+        tuple(
+            (wandb_gate_identity(gate), tuple(sorted(set(gate.keys))))
+            for gate in gates
+            if isinstance(gate, WandbSummaryRequiredGate)
+        ),
+        objective_key=(
+            experiment.metric.extractor.metric_key
+            if isinstance(experiment.metric.extractor, WandbExtractor)
+            else None
+        ),
+        merged_keys=tuple(sorted(key for key, merge in numeric.items() if merge)),
+    )
+
+
+def validate_wandb_capture(capture: object) -> None:
+    """Validate the retained W&B subset without constructing a client.
+
+    :param object capture: Accepted remote evidence.
+    :raises ValueError: Capture structure, target or numeric evidence is malformed.
+    """
+    if not isinstance(capture, Mapping) or capture.get("kind") != "wandb":
+        raise ValueError("invalid remote capture")
+    for field in ("base_url", "entity", "project", "run_id", "retrieved_at"):
+        if not isinstance(capture.get(field), str) or not capture[field]:
+            raise ValueError(f"missing remote {field}")
+    try:
+        target = _WandbSummarySource(
+            base_url=capture["base_url"], entity=capture["entity"], project=capture["project"]
+        )
+    except ValueError as exc:
+        raise ValueError("invalid remote target") from exc
+    if target.base_url != capture["base_url"]:
+        raise ValueError("remote target is not normalized")
+    values = capture.get("values")
+    present = capture.get("present_keys")
+    if (
+        not isinstance(values, Mapping)
+        or not isinstance(present, list)
+        or any(not isinstance(key, str) or not key for key in present)
+    ):
+        raise ValueError("invalid remote summary subset")
+    for key, value in values.items():
+        number = float_or_none(value)
+        if not isinstance(key, str) or not key or number is None or not math.isfinite(number):
+            raise ValueError("invalid remote numeric evidence")
 
 
 def compose_wandb_environment(

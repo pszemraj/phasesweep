@@ -49,6 +49,7 @@ from tests.conftest import (
     phase_trials,
     write_trainer,
 )
+from tests.plan_helpers import plan_lines
 from tests.recovery_helpers import RerunHarness
 
 _ORIGINAL = [1e-4, 3e-4, 1e-3, 3e-3]
@@ -248,7 +249,7 @@ def test_full_grid_growth_reserves_new_cells_after_spent_retries(
     full = _experiment(tmp_path, trainer, _phase(_GROWN, n_trials=len(_GROWN) + 1))
     caplog.set_level(logging.INFO, logger="phasesweep")
     run_experiment(full, dry_run=True)
-    assert "DRY RUN phase=p would launch 3 trials" in caplog.messages
+    assert plan_lines(caplog)[0].startswith("p  would launch 3 trials")
     run_experiment(full)
     assert sorted(_calls(calls)[already_finished:]) == sorted(set(_GROWN) - set(_ORIGINAL))
 
@@ -353,7 +354,7 @@ def test_an_empty_reread_keeps_the_donors_draws_when_growth_changes(
     before = journal.read_bytes()
     caplog.set_level(logging.INFO, logger="phasesweep")
     run_experiment(target, dry_run=True)
-    assert "DRY RUN phase=p would launch 1 trial" in caplog.messages
+    assert plan_lines(caplog)[0].startswith("p  would launch 1 trial")
     assert journal.read_bytes() == before
 
     run_experiment(target)
@@ -382,12 +383,11 @@ def test_dry_run_of_grown_phase_leaves_the_journal_unchanged(
 
     assert journal.read_bytes() == before
     assert len(_calls(calls)) == len(_ORIGINAL)
-    growth = [message for message in caplog.messages if "search_space gains" in message]
-    assert growth == [
-        "DRY RUN phase=p search_space gains lr +1e-05, +0.01, +0.03: keeps its 4 finished trials."
-    ]
+    lines = plan_lines(caplog)
+    growth = [line for line in lines if "search_space gains" in line]
+    assert growth == ["p  search_space gains lr +1e-05, +0.01, +0.03: keeps its 4 finished trials."]
     launches = "would launch 4 trials, 1 of them a rerun" if retry else "would launch 3 trials"
-    assert f"DRY RUN phase=p {launches}" in caplog.messages
+    assert lines[0].startswith(f"p  {launches}")
 
 
 def test_partly_drawn_repeat_slot_keeps_its_range_after_growth() -> None:

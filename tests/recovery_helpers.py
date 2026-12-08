@@ -9,7 +9,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import NamedTuple
 
@@ -252,6 +252,7 @@ def load_only_recovery_needs(*, ownership_storage_unavailable: bool = False) -> 
     """Return recovery decisions that load the phase studies and nothing else."""
     return _RecoveryNeeds(
         terminal_status=None,
+        complete_snapshot=False,
         stored_snapshot=None,
         prepared_publication_generation=None,
         cleanup_needed=False,
@@ -327,7 +328,101 @@ def runner_once(
             runner.wait(timeout=5)
 
 
-class RerunHarness:
+class PhasesweepRuns:
+    """``phasesweep run`` processes a test starts, each a session of its own, and their cleanup."""
+
+    def __init__(self, root: Path) -> None:
+        """Collect the runs' console output in ``root/runs.log``.
+
+        :param Path root: The test's scratch directory.
+        """
+        self.root = root
+        self.spawned: list[subprocess.Popen[bytes]] = []
+        self.log = root / "runs.log"
+
+    def spawn(self, config: Path, *options: str) -> subprocess.Popen[bytes]:
+        """Start ``phasesweep run`` on ``config`` as its own session.
+
+        :param Path config: Config to run.
+        :param str options: Further ``run`` arguments, such as ``--set`` assignments.
+        :return subprocess.Popen[bytes]: The run.
+        """
+        with self.log.open("a") as handle:
+            proc = subprocess.Popen(
+                [str(console_script("phasesweep")), "run", str(config), *options],
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                # A wide terminal keeps the closing ``log:`` path on one line.
+                env={**os.environ, "COLUMNS": "500"},
+            )
+        self.spawned.append(proc)
+        return proc
+
+    def interrupt_when(
+        self,
+        config: Path,
+        ready: Callable[[], bool],
+        sig: signal.Signals,
+        *options: str,
+        waiting_for: str,
+    ) -> None:
+        """Run ``config`` until ``ready()`` holds, then stop the run with ``sig``.
+
+        SIGINT, SIGHUP and SIGTERM go to the run's process group, as a terminal's Ctrl-C and
+        hangup do; SIGKILL goes to the orchestrator alone, so its trainer survives it. The call
+        returns once the run has exited, which for the first three is after its cleanup.
+
+        :param Path config: Config to run.
+        :param Callable[[], bool] ready: Polled until the run is where it is to be stopped.
+        :param signal.Signals sig: ``SIGINT``, ``SIGHUP``, ``SIGTERM`` or ``SIGKILL``.
+        :param str options: Further ``run`` arguments, such as ``--set`` assignments.
+        :param str waiting_for: What ``ready`` waits for, for the failure message.
+        """
+        proc = self.spawn(config, *options)
+        deadline = time.monotonic() + _WAIT_SECONDS
+        while not ready():
+            if proc.poll() is not None:
+                raise AssertionError(
+                    f"run exited ({proc.returncode}) before {waiting_for}:\n{self.log.read_text()}"
+                )
+            if time.monotonic() > deadline:
+                raise AssertionError(f"never reached {waiting_for}:\n{self.log.read_text()}")
+            time.sleep(0.05)
+        if sig == signal.SIGKILL:
+            os.kill(proc.pid, signal.SIGKILL)
+        else:
+            os.killpg(proc.pid, sig)
+        assert proc.wait(timeout=_WAIT_SECONDS) != 0, self.log.read_text()
+
+    def complete(self, config: Path, *options: str) -> None:
+        """Run ``config`` to completion and require success.
+
+        :param Path config: Config to run.
+        :param str options: Further ``run`` arguments, such as ``--set`` assignments.
+        """
+        proc = self.spawn(config, *options)
+        assert proc.wait(timeout=_WAIT_SECONDS) == 0, self.log.read_text()
+
+    def kill_survivors(self) -> None:
+        """Kill every spawned run still alive and every trainer group its trials recorded."""
+        for proc in self.spawned:
+            if proc.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=10)
+        for path in self.root.rglob(PROCESS_IDENTITY_FILE):
+            identity = json.loads(path.read_text())
+            kill_stale_group(
+                identity["pid"],
+                identity["proc_starttime"],
+                pgid=identity["pgid"],
+                grace_seconds=1.0,
+            )
+
+
+class RerunHarness(PhasesweepRuns):
     """One test's workdirs, gated trainer and spawned runs."""
 
     def __init__(self, root: Path) -> None:
@@ -335,7 +430,7 @@ class RerunHarness:
 
         :param Path root: The test's scratch directory.
         """
-        self.root = root
+        super().__init__(root)
         self.gate = root / "gate"
         self.gate.mkdir()
         fake_train = copy_fake_train(root)
@@ -365,8 +460,6 @@ class RerunHarness:
             os.execv(sys.executable, [sys.executable, {str(fake_train)!r}, *sys.argv[1:]])
             """,
         )
-        self.spawned: list[subprocess.Popen[bytes]] = []
-        self.log = root / "runs.log"
 
     def experiment(self, name: str, phase: Phase) -> Experiment:
         """Build a persistent experiment ``t`` under ``root/name`` running the gated trainer.
@@ -394,79 +487,18 @@ class RerunHarness:
         write_experiment_config(path, experiment)
         return path
 
-    def _spawn(self, config: Path) -> subprocess.Popen[bytes]:
-        """Start ``phasesweep run`` on ``config`` as its own session.
-
-        :param Path config: Config to run.
-        :return subprocess.Popen[bytes]: The run.
-        """
-        with self.log.open("a") as handle:
-            proc = subprocess.Popen(
-                [str(console_script("phasesweep")), "run", str(config)],
-                stdin=subprocess.DEVNULL,
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                # A wide terminal keeps the closing ``log:`` path on one line.
-                env={**os.environ, "COLUMNS": "500"},
-            )
-        self.spawned.append(proc)
-        return proc
-
     def interrupt(self, config: Path, trial: int, sig: signal.Signals) -> None:
         """Run ``config`` until ``trial`` is in flight, then stop the run with ``sig``.
-
-        SIGINT, SIGHUP and SIGTERM go to the run's process group, as a terminal's Ctrl-C and
-        hangup do; SIGKILL goes to the orchestrator alone, so its trainer survives it.
 
         :param Path config: Config to run.
         :param int trial: Trial number the trainer holds in flight.
         :param signal.Signals sig: ``SIGINT``, ``SIGHUP``, ``SIGTERM`` or ``SIGKILL``.
         """
         (self.gate / f"hold-{trial}").touch()
-        proc = self._spawn(config)
         reached = self.gate / f"reached-{trial}"
-        deadline = time.monotonic() + _WAIT_SECONDS
-        while not reached.exists():
-            if proc.poll() is not None:
-                raise AssertionError(
-                    f"run exited ({proc.returncode}) before trial {trial} started:\n"
-                    f"{self.log.read_text()}"
-                )
-            if time.monotonic() > deadline:
-                raise AssertionError(f"trial {trial} never started:\n{self.log.read_text()}")
-            time.sleep(0.05)
-        if sig == signal.SIGKILL:
-            os.kill(proc.pid, signal.SIGKILL)
-        else:
-            os.killpg(proc.pid, sig)
-        assert proc.wait(timeout=_WAIT_SECONDS) != 0, self.log.read_text()
-
-    def complete(self, config: Path) -> None:
-        """Run ``config`` to completion and require success.
-
-        :param Path config: Config to run.
-        """
-        proc = self._spawn(config)
-        assert proc.wait(timeout=_WAIT_SECONDS) == 0, self.log.read_text()
+        self.interrupt_when(config, reached.exists, sig, waiting_for=f"trial {trial} started")
 
     def release(self) -> None:
         """Remove every hold, so a trainer still waiting on one finishes."""
         for hold in self.gate.glob("hold-*"):
             hold.unlink()
-
-    def kill_survivors(self) -> None:
-        """Kill every spawned run still alive and every trainer group its trials recorded."""
-        for proc in self.spawned:
-            if proc.poll() is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait(timeout=10)
-        for path in self.root.rglob(PROCESS_IDENTITY_FILE):
-            identity = json.loads(path.read_text())
-            kill_stale_group(
-                identity["pid"],
-                identity["proc_starttime"],
-                pgid=identity["pgid"],
-                grace_seconds=1.0,
-            )

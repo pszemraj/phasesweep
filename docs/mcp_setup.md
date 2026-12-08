@@ -1,6 +1,6 @@
 # MCP agent setup
 
-Requirements: Python 3.11+, the [MCP runtime requirements](mcp.md), a PhaseSweep experiment that passes validation, and a client with local stdio MCP support.
+You need Python 3.11 or later on the Linux or macOS server, an experiment that passes validation, and a client with local stdio MCP support. See the [operator guide](mcp.md) for permissions, tools and recovery.
 
 ## Setup
 
@@ -12,7 +12,7 @@ Install PhaseSweep and its optional MCP dependency in the Python environment tha
 pip install "phasesweep[mcp]"
 ```
 
-Contributor and editable-install setup is in [development](development.md). Install the tracking extra needed by the cataloged experiment in that same environment: `phasesweep[mcp,wandb]` for W&B or `phasesweep[mcp,mlflow]` for MLflow. A run needs the selected SDK and access to its configured account or server. See [native MLflow setup and run ownership](mlflow.md) for MLflow's tracking server and experiment.
+For tracked experiments, install `phasesweep[mcp,wandb]` for W&B or `phasesweep[mcp,mlflow]` for MLflow in the same environment. The runner needs access to the configured account or server. See [MLflow setup](mlflow.md) or [contributor setup](development.md) as needed.
 
 ### 2. Create and review the catalog
 
@@ -24,9 +24,11 @@ Before cataloging a source-checkout trainer, follow the [trainer environment pre
 phasesweep mcp init-catalog --from ./starter.yaml
 ```
 
-The command writes `catalog.yaml`, validates it, provisions a fresh [private state layout](mcp.md#fresh-mcp-state), and prints one line per entry with its `trainer cwd`, the directory its trainer starts in: the experiment's `execution.cwd`, or the entry's `cwd` when that is unset. Add another `--from` for each experiment; use `-o` for another catalog filename. The scaffold never replaces an existing catalog. Each entry takes its `id` from the config file name, sets `visible_params: none`, and leaves `description` and the `allow` block commented out, so it is read-only until you grant permissions (see [the catalog fields and permission model](mcp.md#the-catalog)). A config beneath the catalog's directory is written as a relative path with `cwd: "."` (the catalog's directory, and the trainer's while `execution.cwd` is unset). A config elsewhere is written as an absolute path with no `cwd`, so the entry starts in that config's own directory.
+The scaffold validates and writes `catalog.yaml`, provisions its [private state](mcp.md#fresh-mcp-state), and prints each trainer's working directory. Repeat `--from` to add experiments or pass `-o` for another filename. The command refuses to overwrite an existing catalog. Each config filename supplies an entry ID. The entries are read-only with `visible_params: none` until you edit their [permissions](mcp.md#the-catalog).
 
-The scaffold records an absolute `state_dir` under `PHASESWEEP_HOME/mcp/<catalog-digest>`, or `${XDG_STATE_HOME:-~/.local/state}/phasesweep/mcp/<catalog-digest>` when unset; later environment changes do not move it. A missing absolute `PHASESWEEP_HOME` is created mode 0700; relative paths, symlink components and existing directories with another mode are refused. To place state elsewhere, edit `state_dir`. It must be writable by each participating shell, including sandboxes. Give the server and `phasesweep mcp call` the same catalog, and `recover-run` the same `--state-dir`; see [state ownership and format rules](mcp.md#fresh-mcp-state).
+For a config beneath the catalog directory, the scaffold writes a relative path and `cwd: "."`. Other configs get absolute paths and inherit their own directory as `cwd`. A configured `execution.cwd` takes precedence for the trainer.
+
+The scaffold writes an absolute `state_dir` under `PHASESWEEP_HOME/mcp/<catalog-digest>` or, when unset, `${XDG_STATE_HOME:-~/.local/state}/phasesweep/mcp/<catalog-digest>`. It creates a missing absolute `PHASESWEEP_HOME` with mode 0700 and refuses relative paths, symlink components and existing directories that are not owner-only (mode 0700). Later environment changes leave the recorded path in place. To move state, edit `state_dir` and restart the server. Use the same catalog for the server and shell calls, and pass its state path to recovery. Each participating shell needs write access.
 
 Validate the reviewed catalog with its absolute path:
 
@@ -34,7 +36,7 @@ Validate the reviewed catalog with its absolute path:
 phasesweep mcp check --catalog /absolute/path/to/catalog.yaml
 ```
 
-The check prints `ok` with permissions and `trainer cwd` for each ready entry, or `FAIL` with a reason and a `fix:` line. It exits 0 when all checks pass. Unreadable or orphaned run records that block launch produce one error naming them and exit 2 instead of the table. A run that needs [recovery](mcp.md#run-state-and-recovery) can coexist with `ok` entries and appears in tool reads with `recovery_required: true`. For launch-enabled entries the check covers the trainer directory and a program written as an executable path. Use `phasesweep run CONFIG --dry-run` to check a program found through `PATH`. A missing trainer can fail readiness while the server still serves results and other experiments. At startup, the server logs `trainer cwd` for every entry it serves.
+The check prints `ok` with permissions and `trainer cwd` for ready entries and a reason and fix for failures. It exits 0 when all checks pass. If unreadable or orphaned records block launch, it exits 2 and names them instead of printing the table. A catalog can pass while a recorded run still needs [recovery](mcp.md#run-state-and-recovery). For launch-enabled entries the check covers the trainer directory and a program written as an executable path. Run `phasesweep run CONFIG --dry-run` in the launch environment to check a program found through `PATH`.
 
 ### 3. Configure your client
 
@@ -63,7 +65,7 @@ codex mcp list
 
 To keep a client from connecting the server at all, disable it in that client's own MCP settings.
 
-The client supplies the server's environment. If a `trial_command` program is missing from its `PATH`, set `PATH` in the client's server entry or follow the [trainer contract](config.md#trainer-contract) to set it in the experiment. You can also give the program as an absolute path, such as `/absolute/path/to/python train.py --config {config_path}`. The run's `failure.remediation` gives the fix, and its runner log, `<run-id>.log` under `state_dir/logs/`, names the program. For a study started from a shell, compare the [tracked trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment) before continuing from the client.
+The client supplies the server's environment. If the runner cannot find the trainer program, set `PATH` in the client's server entry or in the experiment's [trainer environment](config.md#trainer-contract). You can also use an absolute program path such as `/absolute/path/to/python train.py --config {config_path}`. The runner log under `state_dir/logs/` names the failed program. Match the [tracked trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment) before continuing a study started from a shell.
 
 #### Over SSH
 
@@ -88,13 +90,11 @@ The dry run names a missing program when the study still needs trials. Confirm t
 
 The server starts each runner in a new process session. On hosts that put SSH logins in a systemd session scope, the runner and trainer stay in that scope, so check the server's logout policy with `loginctl show-session --property=KillUserProcesses --property=KillOnlyUsers --property=KillExcludeUsers`. If `KillUserProcesses` is enabled for the server's account after the user-list overrides, logind kills the scope on logout and the run needs [recovery](mcp.md#run-state-and-recovery). Otherwise logind leaves the scope running. The systemd build sets the default, and lingering only keeps the user service manager running. See [logind.conf](https://www.freedesktop.org/software/systemd/man/latest/logind.conf.html#KillUserProcesses=).
 
-Follow the [reconnection workflow](mcp.md#tool-workflow) after reconnecting. Run recovery and the other troubleshooting commands in a shell on the remote machine as the server's user.
-
-For an [environment mismatch](runtime.md#resolve-a-changed-study-or-trainer-environment), the runner log lists the recorded and current values. MCP remediation omits those values. A replay of a finished study reuses its result and logs `reused winner ran under a different trainer environment`. Confirm the difference cannot affect the metric, or rerun the phase under a new `experiment` name.
+After disconnecting, use the [reconnection workflow](mcp.md#tool-workflow). Run recovery and troubleshooting on the remote machine as the server's user. If the runner log warns that a replayed winner used another environment, follow the [environment-cohort guidance](runtime.md#resolve-a-changed-study-or-trainer-environment) before using the result.
 
 ### 4. Verify the connection
 
-Restart or reconnect the client as its documentation requires. Confirm the connection with the read-only `list_experiments` operation; for example, ask the agent to use PhaseSweep to list the available experiments and permitted actions without launching anything. Name PhaseSweep in the request: the server's instructions tell agents to use its tools only when the user asks for it. The response contains catalog-approved IDs, descriptions, phase names, metrics, permitted actions and `catalog_status`; a stale catalog includes its reload refusal and operator remedy.
+Restart or reconnect the client as required. Ask the agent to use PhaseSweep to list the approved experiments and permitted actions without launching anything. Name PhaseSweep because the server tells agents to wait for an explicit request to use it. Check the returned catalog entries and any `catalog_status` remedy.
 
 To check the same operation without a client, run it from a shell:
 
@@ -106,20 +106,12 @@ See [shell calls](mcp.md#calling-a-tool-from-a-shell) for arguments, exit codes 
 
 ## Maintenance and troubleshooting
 
-Use `phasesweep mcp check --catalog /absolute/path/to/catalog.yaml` after a catalog edit or when diagnosing server startup. If you replace the environment that supplies `phasesweep-mcp`, update the client-owned entry (or the SSH command) to the new absolute executable path using that client's documentation.
+Use the [catalog check](#2-create-and-review-the-catalog) after edits or to diagnose startup. If you replace the environment that supplies `phasesweep-mcp`, update the absolute executable path in the client entry or SSH command.
 
 - `MCP support is not installed`: install the MCP extra in the environment that supplies `phasesweep-mcp`.
 - The client cannot start the server: verify the paths in its [stdio entry](#3-configure-your-client) or [SSH command](#over-ssh), then run [the catalog check](#2-create-and-review-the-catalog).
-- `action 'launch' is not permitted`, `action 'cancel' is not permitted` or `action 'from_phase' is not permitted`: check the [catalog permissions](mcp.md#the-catalog). For a refused cancellation, follow the operator step the error gives for that run.
-- `catalog_status.stale: true`, or a launch or inspection refused because a catalog entry `failed to load` or the catalog file `does not validate`: run `phasesweep mcp check --catalog /absolute/path/to/catalog.yaml` and fix what it reports; the server's stderr log names the file. See [catalog reload behavior](mcp.md#the-catalog), including when a restart is required.
-- `concurrency limit reached` or an experiment that already has a running sweep: [run state and recovery](mcp.md#run-state-and-recovery) says which blockers to await and which need the operator.
-- `cannot prove launch capacity`, or an unreadable or orphaned record for one run ID: run the `phasesweep mcp recover-run` command the launch refusal names for each abandoned launch that stopped before spawning a runner. For each other run ID listed by `mcp check`, run `pgrep -af <run-id>` to list its runner and `ps axeww | awk '/[P]HASESWEEP_GENERATION_ID=<run-id>/ {print $1}'` to print its trial PIDs by environment. Run these on the server host as the server's user so `ps` can see the trial environment. Wait for the listed processes to exit or stop them. Move `runs/<run-id>.json` and `logs/<run-id>.*` out of `state_dir` only once both commands print nothing.
-- `another launch is in progress`: a launch sharing this `state_dir` holds the launch lock; retry in a moment.
-- Lock-directory access failure (`storage_unavailable`): set the same `PHASESWEEP_LOCK_DIR` for every participating shell, MCP server, and sandbox, following the [lock directory rules](runtime.md#storage-and-locks).
-- `recovery_required: true`, unresolved launch, or uncertain cleanup: stop agent activity and follow [run state and recovery](mcp.md#run-state-and-recovery), running the command it names in a shell on the machine that holds the catalog.
-- Unavailable terminal snapshot: follow `failure.remediation` and inspect run/server diagnostics when it asks. [Historical results](mcp.md#reading-status-responses) cannot be reconstructed from the current ledger.
-- `runner_observable: false`, alone or with `recovery_required: true`, or a PID-namespace refusal: follow [PID namespace recovery](mcp.md#pid-namespaces).
-- Catalog path, storage, or working-directory rejection: follow [the catalog requirements](mcp.md#the-catalog).
-- Trainer environment cohort mismatch: follow the [environment-mismatch remedy](runtime.md#resolve-a-changed-study-or-trainer-environment) and check which [environment the client starts with](#3-configure-your-client).
-- A run refused because its trial program is missing from `PATH`: see [client environment setup](#3-configure-your-client) or [SSH environment setup](#over-ssh).
-- `its runner exited with code`: see [startup failure and the runner log](mcp.md#run-state-and-recovery).
+- Permission refusals and catalog path or storage errors point to the [catalog rules](mcp.md#the-catalog). For `catalog_status.stale: true`, run the catalog check and read the server's stderr.
+- `another launch is in progress` means a launch holds the lock for this `state_dir`. Retry once that launch finishes. For a lock-directory access failure, align `PHASESWEEP_LOCK_DIR` across shells, servers and sandboxes. See [storage and locks](runtime.md#storage-and-locks).
+- For a missing trainer program, check the [client](#3-configure-your-client) or [SSH](#over-ssh) environment. For a changed cohort, see [the environment remedy](runtime.md#resolve-a-changed-study-or-trainer-environment).
+
+For busy runs, unreadable or orphaned run records, a runner that exited before startup, or any required recovery, use the [operator recovery guide](mcp.md#run-state-and-recovery). [PID namespace guidance](mcp.md#pid-namespaces) applies when `runner_observable` is false. Follow `failure.remediation` when a [terminal snapshot is unavailable](mcp.md#reading-status-responses).

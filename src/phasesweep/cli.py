@@ -22,14 +22,8 @@ import click
 import optuna
 import yaml
 
-from phasesweep.config.common import CONFIG_DIR_CONTEXT
-from phasesweep.config.io import (
-    ConfigError,
-    describe_validation_error,
-    load_experiment,
-    load_yaml_mapping,
-)
-from phasesweep.config.models import Experiment, experiment_disclosures
+from phasesweep.config.io import ConfigError, describe_validation_error, load_experiment
+from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
     ReferenceEntry,
     first_sentence,
@@ -48,32 +42,22 @@ from phasesweep.config.run_overrides import (
     apply_set,
     created_key_notes,
 )
-from phasesweep.config.search import phase_draws
 from phasesweep.engine.evidence import pruned_trials_note
-from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
 from phasesweep.engine.paths import (
     _experiment_dir,
-    _generation_dir,
-    _generation_winner_path,
-    _phase_dir,
     _run_log_path,
 )
-from phasesweep.engine.preview import validate_trial_targets
-from phasesweep.engine.provenance import (
-    CodeRevision,
-    _load_generation_code_revision,
-    _load_generation_experiment,
-)
+from phasesweep.engine.preview import check_gpus, place_held_warnings, validate_trial_targets
+from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.publication import (
     raise_for_unusable_publication,
 )
 from phasesweep.engine.read import (
-    _read_generation_selection,
-    _represented_winners,
     inspect_status,
     read_trial_tables,
+    read_winners,
     require_study,
 )
 from phasesweep.engine.reread import PendingRereadNotice
@@ -111,16 +95,17 @@ from phasesweep.next_steps import (
     sync_stopped_text,
     unsaved_tracking_comment,
 )
+from phasesweep.plan_report import PhaseOutlook, PlanReport
 from phasesweep.reporting import progress_values, report_objective
 from phasesweep.run_report import (
     INTERRUPTED_LABEL,
     banner,
     interrupted_clause,
     log_path_lines,
+    phase_column,
 )
-from phasesweep.runtime.console import ConsoleHandler
+from phasesweep.runtime.console import ConsoleHandler, held_warnings
 from phasesweep.runtime.files import atomic_create_text, entry_exists, private_atomic_write_text
-from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import (
     JsonObject,
     json_object,
@@ -131,10 +116,9 @@ from phasesweep.runtime.shutdown import (
     install_signal_handlers,
 )
 from phasesweep.runtime.terminal import (
-    ReportFields,
     command_line,
     display_path,
-    fit_lines,
+    paint,
     path_word,
     plural,
     terminal_width,
@@ -184,12 +168,13 @@ _RUN_LOG: ContextVar[Path | None] = ContextVar("phasesweep_run_log", default=Non
 
 
 @contextlib.contextmanager
-def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[None]:
+def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[ConsoleHandler]:
     """Show a run's report and warnings on stderr, leave the rest to ``run.log``, restore on exit.
 
     :param bool verbose: Record ``DEBUG`` messages in ``run.log``; the console is unchanged.
-    :param bool dry_run: Print the package's INFO lines, part of the launch contract, too.
-    :return Iterator[None]: Context manager for the command's lifetime.
+    :param bool dry_run: Print lines without the clock stamp, as the report of a plan has none.
+    :return Iterator[ConsoleHandler]: Context manager for the command's lifetime, yielding the
+        handler so a command that loads an experiment can size the phase column.
     """
     package = logging.getLogger("phasesweep")
     root = logging.getLogger()
@@ -200,7 +185,7 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[None]:
     optuna.logging.set_verbosity(optuna.logging.ERROR)
     root.addHandler(handler)
     try:
-        yield
+        yield handler
     finally:
         root.removeHandler(handler)
         optuna.logging.set_verbosity(previous_verbosity)
@@ -612,12 +597,13 @@ def run(
         with status 2.
     :raises PhaseSweepShutdown: An interrupted run is re-raised unchanged.
     """
-    with _console_logging(verbose, dry_run=dry_run):
+    with _console_logging(verbose, dry_run=dry_run) as console:
         # Install before config parsing so CLI SIGINT/SIGTERM behavior and exit
         # codes remain structured throughout startup, including dry-run previews.
         # run_experiment() repeats this idempotently for direct library callers.
         install_signal_handlers()
         config = _command_config(config_path, settings=settings)
+        console.phase_width = phase_column(config)
         if from_phase is not None:
             valid = [p.name for p in config.phases]
             if from_phase not in valid:
@@ -709,10 +695,8 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
     from pydantic import ValidationError
 
     created: list[CreatedKey] = []
-    try:
-        if not settings:
-            return load_experiment(path)
-        payload = json_object(load_yaml_mapping(path.read_text(encoding="utf-8"), path))
+
+    def assign(payload: dict[object, object]) -> None:
         for setting in settings:
             try:
                 new_key = apply_set(payload, setting)
@@ -720,9 +704,9 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
                 raise click.BadParameter(str(exc), param_hint="--set") from exc
             if new_key is not None:
                 created.append(new_key)
-        return Experiment.model_validate(
-            payload, context={CONFIG_DIR_CONTEXT: path.resolve().parent}
-        )
+
+    try:
+        return load_experiment(path, edit=assign)
     except ConfigError:
         raise
     except ValidationError as exc:
@@ -752,13 +736,23 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
         recorded retry ceiling.
     :raises StudyStorageUnavailableError: The ledger cannot be read to check a raised target.
     """
-    config = _command_config(config_path, settings=settings)
-    _require_launch_target(config)
-    validate_trial_targets(config)
-    for phase in config.phases:
-        GpuPool.for_phase(phase, cuda_visible_devices=config.env.get("CUDA_VISIBLE_DEVICES"))
-    click.echo(f"OK: {config.experiment} ({plural(len(config.phases), 'phase')})")
-    _render_experiment_phases(config)
+    with _console_logging(verbose=False, dry_run=True) as console:
+        config = _command_config(config_path, settings=settings)
+        console.phase_width = phase_column(config)
+        checked = [PhaseOutlook(phase.name) for phase in config.phases]
+        # The report is the one place a warning of these checks appears; a refusal prints the
+        # ones held before it.
+        with held_warnings() as hold:
+            _require_launch_target(config)
+            validate_trial_targets(config)
+            for phase, found in zip(config.phases, checked, strict=True):
+                check_gpus(config, phase, found)
+        unplaced: list[str] = []
+        place_held_warnings(hold, checked, unplaced)
+    width, color = terminal_width(sys.stdout), use_color(sys.stdout)
+    lines = PlanReport(config, "validate", checked=checked, checked_warnings=unplaced).render(
+        width, color=color
+    )
     # Validation never compares the config with a study's recorded identity or the environment
     # of its recorded trials, and it leaves a trial program found through PATH to the launch's
     # PATH, so an edit that a recorded study refuses and a program that is not installed both
@@ -766,49 +760,11 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     # recorded and says it every time.
     sentence = (
         "Checked the config alone. A dry run also compares it with the recorded study and "
-        "its trials' environment, and checks the trial program on PATH:"
+        "its trials' environment, and checks the trial program on PATH."
     )
     dry_run = config_command("run", config_path, settings, "--dry-run")
-    click.echo("\n".join([*wrap(sentence, terminal_width(sys.stdout)), dry_run]))
-
-
-def _render_experiment_phases(experiment: Experiment) -> None:
-    """Render phase summaries and sampler capability lines for ``validate``, wrapped and hanging.
-
-    :param Experiment experiment: Experiment whose phases should be printed.
-    """
-    width = terminal_width(sys.stdout)
-    indent = "  "
-    for phase, lines in experiment_disclosures(experiment):
-        prefix = indent
-        if phase is not None:
-            # Such as ``- depth: n_trials=2 sampler=grid inherits=a,b``.
-            sampling = (
-                f"sampler={phase.sampler.type}" if phase_draws(phase) else "(fixed configuration)"
-            )
-            inherits = f" inherits={','.join(phase.inherits)}" if phase.inherits else ""
-            header = f"- {phase.name}: n_trials={phase.n_trials} {sampling}{inherits}"
-            click.echo(
-                "\n".join(
-                    f"{indent}{part}"
-                    for part in fit_lines(header, width - len(indent), hanging="  ")
-                )
-            )
-            prefix += "    "
-        for warning, line in lines:
-            if warning:
-                shown = fit_lines(str(line), width, label="warning:", indent=prefix)
-            else:
-                room = width - len(prefix)
-                parts = (
-                    line.render(room, color=False, hanging="  ")
-                    if isinstance(line, ReportFields)
-                    else fit_lines(line, room, hanging="  ")
-                )
-                shown = [f"{prefix}{part}" for part in parts]
-            click.echo("\n".join(shown))
-        if phase is not None:
-            _render_phase_comment(phase.comment, prefix=f"{indent}    # ")
+    lines.extend(["", *wrap(sentence, width), f"{paint('Next:', 'label', color=color)} {dry_run}"])
+    click.echo("\n".join(lines))
 
 
 def _render_phase_comment(comment: str | None, *, prefix: str) -> None:
@@ -946,103 +902,42 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
     :raises PublicationIntegrityError: The publication is corrupt; nothing is rendered.
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unavailable or invalid.
     """
-    experiment = _command_config(config_path, settings=settings)
-    require_study(experiment)
-    ledger = validate_ledger(experiment)
-    selection = _read_generation_selection(experiment, latest=True)
-    generation_id, publication = selection.represented_id, selection.publication
-    raise_for_unusable_publication(
-        experiment.experiment, publication.state, publication.error, _experiment_dir(experiment)
-    )
-    is_published = publication.validated is not None and generation_id == publication.generation_id
-    validated = publication.validated if is_published else None
-    producing = (
-        _load_generation_experiment(_experiment_dir(experiment), generation_id)
-        if generation_id is not None and not is_published
-        else experiment
-    )
-    phase_names = (
-        [phase.name for phase in validated.phase_plan]
-        if validated is not None
-        else [phase.name for phase in producing.phases]
-    )
-    views = _represented_winners(
-        experiment,
-        publication,
-        generation_id,
-        phase_names,
-        ledger=ledger,
-        fallback_published=True,
-    )
-    winners = {view.phase: view for view in views}
-    phase_plan: list[tuple[str, str | None]] = [(p.name, p.comment) for p in producing.phases]
-    if generation_id is not None:
-        label = "" if is_published else " (unpublished)"
-        generation_path = _generation_dir(_experiment_dir(experiment), generation_id)
-        click.echo(f"# generation: {generation_path}{label}")
-    if not is_published and any(
+    read = read_winners(_command_config(config_path, settings=settings))
+    views = [phase.winner for phase in read.phases if phase.winner is not None]
+    if read.generation_id is not None:
+        label = "" if read.is_published else " (unpublished)"
+        click.echo(f"# generation: {read.generation_dir}{label}")
+    if not read.is_published and any(
         not view.is_published and view.config_matches_current is False for view in views
     ):
         click.echo(
-            f"# Historical experiment result: unpublished generation {generation_id} "
+            f"# Historical experiment result: unpublished generation {read.generation_id} "
             "does not match the current config."
         )
-    if validated is not None:
-        phase_plan = [(phase.name, phase.comment) for phase in validated.phase_plan]
-        config_matches = _recorded_config_matches(
-            experiment,
-            validated.summary.get("config_fingerprint"),
-            phase_count=len(validated.phase_plan),
-        )
-        if config_matches is True and len(experiment.phases) > len(validated.phase_plan):
+    if (published := read.publication) is not None:
+        if read.publication_matches is True and len(read.phases) > len(published.phase_plan):
             click.echo("# Published phase results; appended phases have not run yet.")
-            phase_plan.extend(
-                (phase.name, phase.comment)
-                for phase in experiment.phases[len(validated.phase_plan) :]
-            )
-        elif config_matches is False:
+        elif read.publication_matches is False:
             click.echo(
                 "# Historical experiment result: published generation "
-                f"{validated.generation_id} does not match the current config."
+                f"{published.generation_id} does not match the current config."
             )
             click.echo("# Rendering the saved phase plan and annotations.")
-        click.echo(f"# publication code revision: {_code_revision_text(validated.code_revision)}")
-    trainer_bases: dict[str | None, JsonObject] = {}
-    for view in views:
-        winner_publication = publication.validated if view.is_published else None
-        trainer_base = (
-            winner_publication.argparse_trainer_config
-            if winner_publication is not None
-            else producing.trainer_config
-            if generation_id is not None and producing.override_format == "argparse"
-            else None
-        )
-        if trainer_base is not None:
-            trainer_bases[view.generation_id] = trainer_base
+        click.echo(f"# publication code revision: {_code_revision_text(published.code_revision)}")
     multiple_sources = len({view.generation_id for view in views}) > 1
-    for source_id, trainer_base in trainer_bases.items():
+    for source_id, trainer_base in read.trainer_bases.items():
         source_label = f" for generation {source_id}" if multiple_sources else ""
         click.echo(f"# Producing argparse trainer base{source_label}, before phase overrides.")
         click.echo(
             yaml.dump({"trainer_config": trainer_base}, Dumper=_WinnerDumper, sort_keys=False)
         )
 
-    for name, comment in phase_plan:
-        winner = winners.get(name)
+    for phase in read.phases:
+        name, winner = phase.name, phase.winner
         if winner is not None:
-            winner_publication = publication.validated if winner.is_published else None
-            metric_name = producing.metric.name
-            if winner_publication is not None:
-                metric_name = str(winner_publication.metric["name"])
-                comment = next(
-                    phase.comment for phase in winner_publication.phase_plan if phase.name == name
-                )
             click.echo(f"=== {name} ===")
             carried = ""
-            if winner.source is not None and winner.source.generation_id != winner.generation_id:
-                revision = _load_generation_code_revision(
-                    _experiment_dir(experiment), winner.source.generation_id
-                )
+            if (revision := phase.carried_revision) is not None and winner.source is not None:
                 source_text = (
                     "unreadable (its reproducibility.json cannot be read)"
                     if revision == "unreadable"
@@ -1056,11 +951,15 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 f"# winner generation: {winner.generation_id} "
                 f"({'published' if winner.is_published else 'unpublished'}){carried}"
             )
-            if winner.is_published and not is_published and winner.config_matches_current is False:
+            if (
+                winner.is_published
+                and not read.is_published
+                and winner.config_matches_current is False
+            ):
                 click.echo(
                     "# Historical published phase result: does not match the current config."
                 )
-            _render_phase_comment(comment, prefix="# ")
+            _render_phase_comment(phase.comment, prefix="# ")
             for warning in winner.checkpoint_warnings:
                 click.echo(f"# WARNING: {warning}")
             if (interrupted := interrupted_clause(winner.reruns)) is not None:
@@ -1072,13 +971,11 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 click.echo(
                     "# Choose a checkpoint explicitly from repeats.members below; each member includes its trial_dir."
                 )
-            if winner.generation_id is not None:
-                click.echo(
-                    f"# full record: {_generation_winner_path(experiment, winner.generation_id, name)}"
-                )
+            if phase.record is not None:
+                click.echo(f"# full record: {phase.record}")
             payload: JsonObject = {
                 "trial_number": winner.trial_number,
-                "metric": {metric_name: winner.metric},
+                "metric": {phase.metric_name: winner.metric},
                 "params": json_object(winner.params),
                 "effective_overrides": json_object(winner.effective_overrides),
                 "gates_passed": winner.gates_passed,
@@ -1095,6 +992,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 ),
                 "edge_advisory": winner.edge_advisory,
                 "edge_advisory_status": winner.edge_advisory_status,
+                "inherited_advisory": winner.inherited_advisory,
             }
             if winner.repeats_detail is not None:
                 detail = winner.repeats_detail
@@ -1104,14 +1002,14 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                         {
                             "trial_number": member["trial_number"],
                             "repeat": member["repeat"],
-                            "trial_dir": str(_phase_dir(experiment, name) / member["trial_dir"]),
+                            "trial_dir": str(phase.phase_dir / member["trial_dir"]),
                         }
                         for member in detail["members"]
                     ]
             click.echo(yaml.dump(payload, Dumper=_WinnerDumper, sort_keys=False).rstrip())
         else:
             click.echo(f"=== {name} === (no winner yet)")
-            _render_phase_comment(comment, prefix="# ")
+            _render_phase_comment(phase.comment, prefix="# ")
 
 
 class _WinnerDumper(yaml.SafeDumper):
@@ -1334,8 +1232,9 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
         *(() if generation_id is None else ("--generation", generation_id)),
     )
     tally = DeliveryTally()
-    with _console_logging(verbose=False):
+    with _console_logging(verbose=False) as console:
         config = _command_config(config_path, settings=settings)
+        console.phase_width = phase_column(config)
         require_study(config)
         # Every creation search starts after this, so a window open now was open at its search.
         started = time.time()

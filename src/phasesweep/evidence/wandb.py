@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import importlib
 import json
 import math
@@ -20,7 +19,13 @@ from phasesweep.runtime.json import (
     json_list,
     json_required,
 )
-from phasesweep.runtime.remote_worker import report_reserve, run_worker
+from phasesweep.runtime.remote_worker import (
+    error_chain,
+    http_status,
+    report_reserve,
+    run_worker,
+    serve_worker,
+)
 
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _HISTORY_RETRY_SECONDS = 2.0
@@ -123,40 +128,6 @@ def require_wandb_sdk() -> None:
         raise PhaseSweepError(WANDB_SDK_MISSING, action=OperatorAction.FIX_CONFIG) from exc
 
 
-def _error_chain(exc: BaseException) -> Iterable[BaseException]:
-    """Walk active SDK causes, including the public CommError wrapper.
-
-    :param BaseException exc: Outermost error raised by the SDK or transport.
-    :return Iterable[BaseException]: ``exc`` and each distinct cause, context, or
-        wrapped ``exc`` attribute behind it, outermost first.
-    """
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        yield current
-        if current.__cause__ is not None:
-            current = current.__cause__
-        elif current.__context__ is not None and not current.__suppress_context__:
-            current = current.__context__
-        else:
-            wrapped = getattr(current, "exc", None)
-            current = wrapped if isinstance(wrapped, BaseException) else None
-
-
-def _http_status(exc: BaseException) -> int | None:
-    """Read requests or SDK transport response status without private imports.
-
-    :param BaseException exc: Error that may carry a transport ``response``.
-    :return int | None: HTTP status code, or ``None`` when none is attached.
-    """
-    response = getattr(exc, "response", None)
-    status = getattr(response, "status_code", None)
-    if status is None:
-        status = getattr(response, "http_status", None)
-    return status if isinstance(status, int) else None
-
-
 def _is_retryable_setup_error(exc: Exception) -> bool:
     """Recognize temporary transport failures using public SDK/request errors.
 
@@ -166,10 +137,10 @@ def _is_retryable_setup_error(exc: Exception) -> bool:
     """
     import requests.exceptions as request_errors
 
-    if any(_http_status(error) in {401, 403} for error in _error_chain(exc)):
+    if any(http_status(error) in {401, 403} for error in error_chain(exc)):
         return False
-    for error in _error_chain(exc):
-        if _http_status(error) in _RETRYABLE_HTTP_STATUSES or isinstance(
+    for error in error_chain(exc):
+        if http_status(error) in _RETRYABLE_HTTP_STATUSES or isinstance(
             error,
             (ConnectionError, TimeoutError, request_errors.ConnectionError, request_errors.Timeout),
         ):
@@ -178,7 +149,7 @@ def _is_retryable_setup_error(exc: Exception) -> bool:
         if (
             type(error).__module__.startswith("wandb.")
             and hasattr(error, "response")
-            and _http_status(error) in {None, 0}
+            and http_status(error) in {None, 0}
         ):
             return True
     return False
@@ -190,7 +161,7 @@ def _error_detail(exc: Exception) -> str:
     :param Exception exc: Error to describe.
     :return str: Exception type name plus any HTTP statuses found in its chain.
     """
-    statuses = [str(status) for error in _error_chain(exc) if (status := _http_status(error))]
+    statuses = [str(status) for error in error_chain(exc) if (status := http_status(error))]
     suffix = f" (HTTP {', '.join(statuses)})" if statuses else ""
     return f"{type(exc).__name__}{suffix}"
 
@@ -784,7 +755,7 @@ def _lookup(clients: dict[str, _Api], address: WandbRunAddress, deadline: float)
     try:
         return api.run(f"{address['entity']}/{address['project']}/{run_id}")
     except Exception as exc:
-        if any(_http_status(error) in {400, 401, 403, 422} for error in _error_chain(exc)) or (
+        if any(http_status(error) in {400, 401, 403, 422} for error in error_chain(exc)) or (
             isinstance(exc, (AuthenticationError, UsageError))
             and not _is_retryable_setup_error(exc)
         ):
@@ -794,7 +765,7 @@ def _lookup(clients: dict[str, _Api], address: WandbRunAddress, deadline: float)
         if any(
             isinstance(error, (ValueError, CommError))
             and str(error).startswith("Could not find run ")
-            for error in _error_chain(exc)
+            for error in error_chain(exc)
         ):
             return None
         raise _NoAnswer(_error_detail(exc)) from exc
@@ -1243,67 +1214,53 @@ def _locate_wandb_position(
         time.sleep(interval)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run an internal request and return typed, bounded evidence to its owner.
+def respond(request_path: Path) -> dict[str, object]:
+    """Answer one private request with typed, bounded evidence for its owner.
 
-    :param list[str] | None argv: Request and response paths; ``None`` reads
-        ``sys.argv``.
-    :return int: Process exit status, ``0`` once the response file is written.
+    :param Path request_path: Private polling request.
+    :return dict[str, object]: The response, whose ``status`` names the outcome.
     """
-    from phasesweep.runtime.files import private_atomic_write_text
-
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
-    )
-    parser.add_argument("request", type=Path, help="Private polling request")
-    parser.add_argument("response", type=Path, help="Private polling response")
-    args = parser.parse_args(argv)
-    request = json.loads(args.request.read_text(encoding="utf-8"))
+    request = json.loads(request_path.read_text(encoding="utf-8"))
     task = request.pop("task")
-
-    response: dict[str, object]
     try:
         if task == "position":
-            response = {"status": "position", "value": _locate_wandb_position(**request)}
-        else:
-            # Stop polling early enough that a lookup in flight and the report of a missing run,
-            # missing keys or a timeout finish before the supervisor's deadline.
-            remaining = max(0.0, request["deadline"] - time.monotonic())
-            request["deadline"] -= report_reserve(remaining, _REPORT_SECONDS)
-            response = {"status": "summary", "capture": _poll_wandb_summary(**request)}
+            return {"status": "position", "value": _locate_wandb_position(**request)}
+        # Stop polling early enough that a lookup in flight and the report of a missing run,
+        # missing keys or a timeout finish before the supervisor's deadline.
+        remaining = max(0.0, request["deadline"] - time.monotonic())
+        request["deadline"] -= report_reserve(remaining, _REPORT_SECONDS)
+        return {"status": "summary", "capture": _poll_wandb_summary(**request)}
     except ImportError:
-        response = {"status": "import_error"}
+        return {"status": "import_error"}
     except WandbSetupError as exc:
-        response = {"status": "setup_error", "cause": exc.cause}
+        return {"status": "setup_error", "cause": exc.cause}
     except WandbRunTerminalError as exc:
-        response = {"status": "terminal_error", "state": exc.state}
+        return {"status": "terminal_error", "state": exc.state}
     except WandbMissingKeysError as exc:
-        response = {
+        return {
             "status": "missing_keys",
             "missing": exc.missing,
             "available": exc.available,
             "waited_seconds": exc.waited_seconds,
         }
     except WandbRunMissingError:
-        response = {"status": "run_missing"}
+        return {"status": "run_missing"}
     except WandbNothingToScoreError as exc:
-        response = {"status": "nothing_to_score", "cause": exc.cause}
+        return {"status": "nothing_to_score", "cause": exc.cause}
     except WandbPollTimeout as exc:
-        response = {
+        return {
             "status": "timeout",
             "cause": str(exc.last_error) if exc.last_error else None,
             "reached": exc.reached,
         }
     except _RetainedHistoryError as exc:
-        response = {"status": "invalid_evidence", "cause": str(exc)}
+        return {"status": "invalid_evidence", "cause": str(exc)}
     except ValueError:
-        response = {
+        return {
             "status": "invalid_evidence",
             "cause": "Requested W&B summary evidence is not a finite JSON number.",
         }
-    private_atomic_write_text(args.response, json.dumps(response, allow_nan=False))
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(serve_worker(__doc__, respond))

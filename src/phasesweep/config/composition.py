@@ -1,0 +1,118 @@
+"""How a phase composes trainer overrides from its parents' exports (values or origins, by parent name) and its own keys, for config validation and the engine alike."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar
+
+from phasesweep.runtime.commands import flatten_trainer_config, trial_substitutions
+from phasesweep.runtime.json import JsonObject, JsonValue, json_path
+
+if TYPE_CHECKING:
+    from phasesweep.config.models import Experiment, Phase
+
+V = TypeVar("V")
+
+
+def override_keys(phase: Phase) -> Iterator[tuple[str, str]]:
+    """Yield each trainer key the phase sets, which shadows any parent's value, with its field.
+
+    :param Phase phase: The phase.
+    :return Iterator[tuple[str, str]]: ``(field, key)`` pairs for ``fixed_overrides``, ``search_space`` and ``repeats.key``.
+    """
+    yield from (("fixed_overrides", key) for key in phase.fixed_overrides)
+    yield from (("search_space", key) for key in phase.search_space)
+    if phase.repeats is not None:
+        yield "repeats.key", phase.repeats.key
+
+
+def local_keys(phase: Phase) -> set[str]:
+    """Return the trainer keys a phase sets itself, which no parent's value reaches.
+
+    :param Phase phase: The phase.
+    :return set[str]: Its fixed, searched and repeat keys.
+    """
+    return {key for _field, key in override_keys(phase)}
+
+
+def parent_layer(phase: Phase, exports: Mapping[str, Mapping[str, V]]) -> dict[str, V]:
+    """Return each exported key's value from the last parent in ``inherits`` that exports it.
+
+    :param Phase phase: The phase whose inheritance order applies.
+    :param Mapping[str, Mapping[str, V]] exports: Each parent's exported values, by parent name.
+    :return dict[str, V]: Parent values by key, including keys the phase shadows.
+    """
+    return {key: value for parent in phase.inherits for key, value in exports[parent].items()}
+
+
+def effective_inherited(phase: Phase, layer: Mapping[str, V]) -> dict[str, V]:
+    """Keep the parent values the phase's own keys do not shadow, which reach its trainer.
+
+    :param Phase phase: The phase.
+    :param Mapping[str, V] layer: The parent layer.
+    :return dict[str, V]: The inherited values the trainer receives, by key.
+    """
+    shadowed = local_keys(phase)
+    return {key: value for key, value in layer.items() if key not in shadowed}
+
+
+def inherited_baselines(
+    experiment: Experiment, phase: Phase, layer: Mapping[str, JsonValue]
+) -> JsonObject:
+    """Return stable values the trainer would receive if an inheriting phase did not search their keys.
+
+    CLI formats flatten literal dotted trainer keys. File formats keep them separate from
+    nested overrides. A trainer-config value expanded from a runtime placeholder has no
+    shared fallback across phases. Only scalars can be searched.
+
+    :param Experiment experiment: Trainer base and wire format.
+    :param Phase phase: The phase.
+    :param Mapping[str, JsonValue] layer: The parent layer.
+    :return JsonObject: The parent layer's value, else the trainer base's, by searched key.
+    """
+    if not phase.inherits:
+        return {}
+    cli = experiment.override_format in ("argparse", "hydra")
+    base = flatten_trainer_config(experiment.trainer_config) if cli else experiment.trainer_config
+    placeholders = trial_substitutions(Path(), 0, "", "")
+    values: JsonObject = {}
+    for key in phase.search_space:
+        path = (key,) if cli else key.split(".")
+        try:
+            value = layer[key] if key in layer else json_path(base, *path)
+        except (KeyError, TypeError):
+            continue
+        if key not in layer and isinstance(value, str) and any(p in value for p in placeholders):
+            continue
+        if value is None or isinstance(value, str | bool | int | float):
+            values[key] = value
+    return values
+
+
+def trial_overrides(phase: Phase, layer: Mapping[str, JsonValue], params: JsonObject) -> JsonObject:
+    """Compose a trial's overrides: the parent layer, then fixed overrides, then sampled values.
+
+    :param Phase phase: The phase.
+    :param Mapping[str, JsonValue] layer: The parent layer.
+    :param JsonObject params: The trial's sampled values, its repeat value included.
+    :return JsonObject: The overrides the trainer receives.
+    """
+    return {**layer, **phase.fixed_overrides, **params}
+
+
+def winner_overrides(
+    phase: Phase, layer: Mapping[str, V], fixed: Mapping[str, V], params: Mapping[str, V]
+) -> dict[str, V]:
+    """Compose what a winner exports: its trial's overrides without the repeat key, which differs between replicates.
+
+    :param Phase phase: The phase.
+    :param Mapping[str, V] layer: The parent layer.
+    :param Mapping[str, V] fixed: A value for each ``fixed_overrides`` key: its own, or its origin.
+    :param Mapping[str, V] params: The winner's values; only ``search_space`` keys are exported.
+    :return dict[str, V]: The exported values by key.
+    """
+    out = {**layer, **fixed, **{key: params[key] for key in phase.search_space if key in params}}
+    if phase.repeats is not None:
+        out.pop(phase.repeats.key, None)
+    return out

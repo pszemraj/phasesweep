@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from phasesweep.config.models import Phase
 from phasesweep.config.search import IntParam, Sampler
@@ -30,6 +31,14 @@ from tests.conftest import (
     patch_directory_fsync_failure,
     write_experiment_config,
 )
+
+
+def test_the_longest_experiment_name_still_fits_its_lock_file_names(tmp_path: Path) -> None:
+    """Config load refuses an experiment name whose lock file name would exceed a 255-byte filename."""
+    longest = make_experiment(experiment="e" * 215, persistent=tmp_path)
+    assert max(len(path.name) for path in _run_lock_paths(longest)) == 255
+    with pytest.raises(ValidationError, match="use at most 215"):
+        make_experiment(experiment="e" * 216, persistent=tmp_path)
 
 
 def test_busy_probe_observes_run_locks_without_creating_paths(
@@ -150,6 +159,35 @@ def test_home_override_refuses_symlinked_ancestor_without_creating_the_root(
         runtime_files.phasesweep_home()
 
     assert list(target.iterdir()) == []
+
+
+def test_private_dir_check_reads_permission_bits_and_names_the_chmod(tmp_path: Path) -> None:
+    """A setgid directory with owner-only permissions passes; a wider one is refused with the exact chmod."""
+    inherited = tmp_path / "inherited"
+    inherited.mkdir(mode=0o700)
+    inherited.chmod(0o2700)
+    runtime_files.ensure_private_dir(inherited, create=False)
+
+    wide = tmp_path / "wide"
+    wide.mkdir()
+    wide.chmod(0o750)
+    with pytest.raises(runtime_files.UnsafePrivatePathError, match="mode 0750") as caught:
+        runtime_files.ensure_private_dir(wide, create=False)
+    assert caught.value.remediation == f"Run `chmod 700 {wide}`, then retry."
+
+
+def test_unsafe_default_lock_dir_names_the_chmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default lock directory with wider permissions reports the command that restores it."""
+    monkeypatch.delenv("PHASESWEEP_LOCK_DIR")
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path)))
+    path = runtime_files.lock_dir()
+    path.chmod(0o755)
+
+    with pytest.raises(runtime_files.UnsafeLockPathError, match="mode 0755") as caught:
+        runtime_files.lock_dir()
+    assert caught.value.remediation == f"Run `chmod 700 {path}`, then retry."
 
 
 def test_lock_dir_accepts_admin_shared_directory_and_creates_group_lock(

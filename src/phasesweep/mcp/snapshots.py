@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Iterable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -18,9 +18,9 @@ from phasesweep.engine.paths import _generation_record_path
 from phasesweep.engine.read import (
     CostAdvisoryStatus,
     EdgeAdvisoryStatus,
-    EngineStatus,
     PhaseWinnerView,
     ResultContext,
+    StatusCapture,
     _read_status,
     phase_winner_view,
     read_result,
@@ -44,6 +44,13 @@ NonNegativeInt = Annotated[int, Field(ge=0)]
 PositiveInt = Annotated[int, Field(ge=1)]
 NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 McpPublicationState = PublicationState | Literal["unknown"]  # "unknown": snapshot unavailable
+
+#: What MCP carries for an inherited-configuration advisory under every ``visible_params``: the
+#: values it compares at are a parent's fixed value or ``trainer_config``'s, never sampled ones.
+INHERITED_ADVISORY_NOTE = (
+    "No trial beat the configuration the phase inherited, as a parent's winner measured it; "
+    "the operator can inspect show-winners for the values."
+)
 
 
 class _SnapshotModel(BaseModel):
@@ -174,16 +181,16 @@ class EvaluationPointSummary(_SnapshotModel):
 
 
 class SurvivorshipSummary(_SnapshotModel):
-    """How the configurations the phase tried ended: ranked, infeasible, failed or never tried.
+    """How the configurations the phase tried ended: ranked, infeasible or failed.
 
     A configuration is a trial's params, or a repeat group in a repeats phase.
     """
 
     verdict: ConfoundVerdict = Field(
         description=(
-            f"{_VERDICT_DESCRIPTION} Heterogeneous when any configuration failed or a grid "
-            "cell was never tried, so the winner was chosen without them; infeasible "
-            "configurations never flag."
+            f"{_VERDICT_DESCRIPTION} Heterogeneous when any configuration failed, so the winner was chosen without "
+            "it; infeasible configurations never flag, and a configuration with no trial "
+            "is not counted."
         )
     )
     remedy: str | None = Field(
@@ -368,6 +375,8 @@ class WinnerSnapshot(_SnapshotModel):
     tie_groups: list[TieGroupSnapshot] | None
     edge_advisory: str | None
     edge_advisory_status: EdgeAdvisoryStatus
+    #: :data:`INHERITED_ADVISORY_NOTE` when the advisory applies, else ``None``.
+    inherited_advisory: str | None
     interrupted_reruns: NonNegativeInt
     interrupted_reruns_earlier_attempt: NonNegativeInt
     winner_interrupted_rerun: bool
@@ -384,18 +393,19 @@ class RunResultSnapshot(_SnapshotModel):
 
 
 def run_result_snapshot(
-    status: EngineStatus,
+    status: StatusCapture,
     views: Iterable[PhaseWinnerView],
     *,
     represented_config_fingerprint: str | None,
 ) -> RunResultSnapshot:
-    """Project an engine status and winner views onto the result snapshot model.
+    """Project a status capture and winner views onto the result snapshot model.
 
     Engine-only status keys are dropped, and each winner takes its execution identity from
-    its source trial, which differs from the view's own generation for a reselected trial.
+    its source trial, which differs from the view's own generation for a reselected trial. Live
+    and frozen MCP results both pass through here, so an inherited-configuration advisory is
+    kept only as :data:`INHERITED_ADVISORY_NOTE`, and its values reach no MCP record.
 
-    :param EngineStatus status: Path-free status from :func:`phasesweep.engine.read.read_status`
-        or :func:`phasesweep.engine.read.read_result`.
+    :param StatusCapture status: Status from :func:`phasesweep.engine.read.read_result`.
     :param Iterable[PhaseWinnerView] views: Winner views of the represented generation.
     :param str | None represented_config_fingerprint: Semantic fingerprint of the config
         that produced the result, or ``None`` when unknown.
@@ -433,6 +443,9 @@ def run_result_snapshot(
                 ),
                 edge_advisory=view.edge_advisory,
                 edge_advisory_status=view.edge_advisory_status,
+                inherited_advisory=(
+                    None if view.inherited_advisory is None else INHERITED_ADVISORY_NOTE
+                ),
                 interrupted_reruns=view.reruns.reruns,
                 interrupted_reruns_earlier_attempt=view.reruns.earlier_attempt,
                 winner_interrupted_rerun=view.reruns.winner,
@@ -441,7 +454,11 @@ def run_result_snapshot(
     return RunResultSnapshot(
         schema_version=RESULT_SNAPSHOT_SCHEMA_VERSION,
         status=StatusSnapshot.model_validate(
-            {key: value for key, value in status.items() if key in StatusSnapshot.model_fields}
+            {
+                key: value
+                for key, value in status.payload().items()
+                if key in StatusSnapshot.model_fields
+            }
         ),
         winners=winners,
         represented_config_fingerprint=represented_config_fingerprint,
@@ -513,7 +530,7 @@ def capture_result_snapshot(
             )
     ledger = validate_ledger(experiment)
     if engine_winners is not None:
-        status, _, _, _, captured = _read_status(
+        status = _read_status(
             experiment,
             generation_id=generation_id,
             trial_generation_id=trial_generation_id,
@@ -521,8 +538,13 @@ def capture_result_snapshot(
             ledger=ledger,
         )
         # The engine's winners count even where the generation holds no winner file.
-        for phase in status["phases"]:
-            phase["winner_present"] = phase["phase"] in engine_winners
+        status = replace(
+            status,
+            phases=tuple(
+                replace(phase, winner_present=phase.phase in engine_winners)
+                for phase in status.phases
+            ),
+        )
         winner_views = [
             phase_winner_view(
                 experiment,
@@ -530,17 +552,18 @@ def capture_result_snapshot(
                 phase_name,
                 config_matches=True,
                 ledger=ledger,
-                captured=captured,
+                captured=status.every,
+                inherited=engine_winners,
             )
             for phase_name, winner in engine_winners.items()
         ]
     else:
         status, winner_views = read_result(experiment, generation_id=generation_id, ledger=ledger)
     if not generation_claimed:
-        status["represented_generation_id"] = None
+        status = replace(status, represented_generation_id=None)
     fingerprint = (
-        _experiment_semantic_fingerprint(experiment, phase_count=len(status["result_phase_plan"]))
-        if status["published_config_matches_current"] is True
+        _experiment_semantic_fingerprint(experiment, phase_count=len(status.result_phase_plan))
+        if status.published_config_matches_current is True
         else None
     )
     return dump_json(

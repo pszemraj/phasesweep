@@ -2,18 +2,35 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
+import optuna
 import pytest
+from optuna.samplers._base import _CONSTRAINTS_KEY
+from optuna.samplers._tpe.sampler import _split_trials
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Phase
-from phasesweep.engine.errors import ResumeBoundsChangedError
+from phasesweep.config.search import Sampler
+from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
+    PhaseTrialsInfeasibleError,
+    ResumeBoundsChangedError,
+)
+from phasesweep.engine.optuna import _suggest_all
 from phasesweep.engine.paths import _experiment_dir, _generations_dir
 from phasesweep.engine.read import read_trial_tables
-from phasesweep.engine.selection import PhaseAbortRefusedError, PhaseTrialsInfeasibleError
+from phasesweep.engine.reread import mirror_study
 from phasesweep.evidence.models import LogRegexExtractor
-from tests.conftest import bounded_metric, make_experiment, phase_trials, write_trainer
+from tests.conftest import (
+    addressed_phase_study,
+    bounded_metric,
+    make_experiment,
+    phase_trials,
+    write_param_echo_trainer,
+    write_trainer,
+)
 
 # Trial 0 measures x=1.0, trial 1 x=0.3 and trial 2 x=1.1; each also prints its memory use.
 _TRAINER = """
@@ -175,3 +192,37 @@ def test_from_phase_requires_reselection_when_bounds_change(
     assert _launches(tmp_path) == 4
     assert run_experiment(current, from_phase="q")["p"] == replay["p"]
     assert _launches(tmp_path) == 4
+
+
+@pytest.mark.integration
+def test_tpe_ranks_trials_outside_the_bounds_behind_every_trial_inside(tmp_path: Path) -> None:
+    """TPE keeps each trial's verdict at measurement and leaves the best raw metrics, which break a constraint, out of its good group; a replay of the ledger draws the same next trial."""
+    metric = bounded_metric()
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_param_echo_trainer(tmp_path),
+        metric=metric,
+        constraints=[Constraint(name="floor", extractor=metric.extractor, min=5)],
+        n_trials=8,
+        max_consecutive_failures=8,
+        sampler=Sampler(type="tpe", seed=0, n_startup_trials=4),
+    )
+    run_experiment(experiment)
+
+    study = addressed_phase_study(experiment)
+    measured = study.get_trials(states=(optuna.trial.TrialState.COMPLETE,))
+    verdicts = [tuple(trial.system_attrs[_CONSTRAINTS_KEY]) for trial in measured]
+    assert verdicts == [(0.0,) if trial.params["x"] >= 5 else (1.0,) for trial in measured]
+    feasible = [trial.number for trial in measured if trial.params["x"] >= 5]
+    assert 0 < len(feasible) < len(measured)
+    below, _ = _split_trials(study, measured, len(feasible), True)
+    assert [trial.number for trial in below] == feasible
+
+    phase = experiment.phases[0]
+    draws = []
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*does not have constraint values")
+        for _ in range(2):
+            mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
+            draws.append(_suggest_all(mirror.ask(), phase))
+    assert draws[0] == draws[1]

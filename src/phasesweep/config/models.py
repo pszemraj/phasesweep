@@ -6,7 +6,7 @@ import posixpath
 import re
 import string
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -29,41 +29,51 @@ from phasesweep.config.common import (
     anchor_relative_path,
     check_bounds,
 )
+from phasesweep.config.composition import (
+    inherited_baselines,
+    local_keys,
+    override_keys,
+    parent_layer,
+    trial_overrides,
+    winner_overrides,
+)
 from phasesweep.config.search import (
     CategoricalParam,
     Repeats,
     Sampler,
     SearchParam,
+    _is_numeric_string,
+    _numeric_spellings,
     _placeholder_values_for,
     _validate_sampler_search_space,
     phase_draws,
-    sampler_capability_line,
     sampler_search_space,
     sampler_warnings,
     search_space_warnings,
+    space_contains,
 )
 from phasesweep.evidence.models import (
     POSITIONED_EXTRACTOR_KINDS,
+    REMOTE_EXTRACTOR_KINDS,
     Gate,
     JsonEnvelopeExtractor,
     LocalExtractor,
     MlflowExtractor,
     ObjectiveExtractor,
     WandbExtractor,
-    WandbQuery,
-    WandbSummaryRequiredGate,
-    _WandbSummarySource,
     best_value_position_reason,
+    compile_wandb_query,
     compose_wandb_environment,
     no_position_reason,
-    wandb_gate_identity,
 )
 from phasesweep.runtime.commands import (
+    TRAINER_INPUTS,
     _OverrideValueError,
     _render_override_value,
     _validate_file_config_value,
     flatten_trainer_config,
     render_command,
+    trial_substitutions,
 )
 from phasesweep.runtime.files import (
     artifact_root_path,
@@ -72,7 +82,7 @@ from phasesweep.runtime.files import (
     local_storage_url,
 )
 from phasesweep.runtime.json import JsonObject, float_or_none
-from phasesweep.runtime.terminal import ReportFields
+from phasesweep.runtime.terminal import Fact, ReportFields, param_text
 from phasesweep.tracking.models import MlflowSettings
 
 OverrideFormat = Literal["yaml_file", "argparse", "hydra", "json_file"]
@@ -97,14 +107,6 @@ _PLACEHOLDERS = (
     "phase",
     "run_name",
 )
-
-#: The trial_command placeholder that carries the trainer input under each override_format.
-_INPUT_PLACEHOLDER: dict[OverrideFormat, str] = {
-    "yaml_file": "config_path",
-    "json_file": "overrides_path",
-    "argparse": "overrides",
-    "hydra": "overrides",
-}
 
 _OVERRIDE_KEY = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 
@@ -155,10 +157,10 @@ def _metric_semantics_payload(metric: Metric) -> JsonObject:
 
 
 def _extractor_fields(extractor: _Frozen) -> tuple[str, ...]:
-    """Describe an extractor as its kind and its set ``key=value`` fields.
+    """Describe an extractor as its kind and its set fields.
 
     :param _Frozen extractor: A configured metric or observation extractor.
-    :return tuple[str, ...]: The kind, then the fields in declaration order; a string is quoted when empty or holding whitespace or a double quote, and escaped when it spans lines.
+    :return tuple[str, ...]: The kind, then whole ``key value`` fields in declaration order; a string is quoted when empty or holding whitespace or a double quote, and escaped when it spans lines.
     """
     fields = extractor.model_dump(mode="json", exclude_none=True)
     kind = fields.pop("type")
@@ -174,57 +176,173 @@ def _extractor_fields(extractor: _Frozen) -> tuple[str, ...]:
             text = value
         else:
             text = '"' + value.replace('"', '\\"') + '"'
-        shown.append(f"{key}={text}")
-    return (str(kind), *shown)
+        shown.append(f"{key} {text}")
+    if not shown:
+        return (str(kind),)
+    return (f"{kind}:", *(f"{field}," for field in shown[:-1]), shown[-1])
 
 
-def experiment_contract_lines(experiment: Experiment) -> list[str | ReportFields]:
-    """List the experiment-level contract lines that ``validate`` and ``run --dry-run`` print.
+def experiment_facts(experiment: Experiment) -> list[Fact]:
+    """List the experiment-wide facts that ``validate`` and ``run --dry-run`` print.
 
     :param Experiment experiment: Loaded experiment.
-    :return list[str | ReportFields]: One line per experiment-wide contract, in print order.
+    :return list[Fact]: The objective, its reading and evaluation-point check, the observations, the trainer environment and working directory, and the artifact root, in print order.
     """
     metric = experiment.metric
     bounds = metric.model_dump(mode="json", include={"min", "max"}, exclude_none=True)
-    kind, *fields = _extractor_fields(metric.extractor)
     cwd = experiment.execution.cwd
-    lines: list[str | ReportFields] = [
-        ReportFields(
-            (
-                f"metric={metric.name!r}",
-                f"goal={metric.goal}",
-                *(f"{key}={value}" for key, value in bounds.items()),
-                f"extractor={kind}",
-                *fields,
-            )
+    return [
+        Fact(
+            "objective",
+            ", ".join([metric.name, metric.goal, *(f"{k} {v}" for k, v in bounds.items())]),
         ),
-        _evaluation_point_line(metric),
+        Fact("", ReportFields(("read by", *_extractor_fields(metric.extractor)))),
+        Fact("", _evaluation_point_line(metric)),
         *(
-            ReportFields(
-                (
-                    "observe",
-                    f"{observation.name}:",
-                    *_extractor_fields(observation.extractor),
-                    "(report-only)",
-                )
+            Fact(
+                "",
+                ReportFields(
+                    (f"observe {item.name} (report-only):", *_extractor_fields(item.extractor))
+                ),
             )
-            for observation in experiment.observe
+            for item in experiment.observe
         ),
-        _environment_contract_line(experiment),
-        (
-            "trainer cwd: follows the directory phasesweep runs from (the catalog cwd under "
-            "MCP) and is part of the study identity; set execution.cwd to pin it"
+        *_environment_facts(experiment),
+        *(
+            [
+                Fact(
+                    "trainer cwd",
+                    "follows the directory phasesweep runs from (the catalog cwd under MCP) "
+                    "and is part of the study identity; set execution.cwd to pin it",
+                )
+            ]
             if cwd is None
-            else f"trainer cwd: {experiment.execution.resolved_cwd()} "
-            "(execution.cwd; part of the study identity)"
+            else [
+                Fact("trainer cwd", str(experiment.execution.resolved_cwd()), is_path=True),
+                Fact("", "execution.cwd; part of the study identity"),
+            ]
+        ),
+        Fact(
+            "artifact root",
+            str(artifact_root_path(experiment.workdir, experiment.experiment)),
+            is_path=True,
         ),
     ]
-    if experiment.mlflow is not None:
-        lines.append(
-            "MLflow target: unchecked by validate and dry-run; credentials and experiment "
-            "access are checked before the phase's first trial."
-        )
-    return lines
+
+
+#: The runtime placeholders a ``trainer_config`` string expands; no other override value does.
+_TRAINER_CONFIG_PLACEHOLDERS = tuple(trial_substitutions(Path(), 0, "", ""))
+
+_ConfiguredValue = tuple[str, str, str, object]
+
+
+def _flat_trainer_config(experiment: Experiment) -> JsonObject:
+    """Flatten ``trainer_config`` to dotted keys for the warnings, or return nothing.
+
+    :param Experiment experiment: Loaded experiment.
+    :return JsonObject: Dotted key to leaf value; empty when the config cannot flatten.
+    """
+    try:
+        return flatten_trainer_config(experiment.trainer_config)
+    except (TypeError, ValueError):
+        # A file format may nest a mapping beside a literal dotted key; only a command-line
+        # format refuses that, in validation.
+        return {}
+
+
+def _configured_values(experiment: Experiment) -> Iterator[_ConfiguredValue]:
+    """Yield every value the trainer receives as written, with where it was configured.
+
+    :param Experiment experiment: Loaded experiment.
+    :return Iterator[_ConfiguredValue]: ``(kind, where, key, value)`` for each flattened ``trainer_config`` value, each ``fixed_overrides`` value and each categorical choice, repeat axis included; ``kind`` is ``trainer_config``, ``fixed_overrides`` or ``choice``, and ``where`` names the phase for the last two.
+    """
+    for key, value in _flat_trainer_config(experiment).items():
+        yield "trainer_config", "trainer_config", key, value
+    for phase in experiment.phases:
+        for key, value in phase.fixed_overrides.items():
+            yield "fixed_overrides", f"phase {phase.name!r} fixed_overrides", key, value
+        for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
+            if isinstance(param, CategoricalParam):
+                axis = (
+                    "repeats"
+                    if phase.repeats is not None and key == phase.repeats.key
+                    else "search_space"
+                )
+                for choice in param.choices:
+                    yield "choice", f"phase {phase.name!r} {axis}", key, choice
+
+
+def _argparse_flags(
+    values: list[_ConfiguredValue], predicate: Callable[[object], bool]
+) -> list[str]:
+    """Name each configured key whose value satisfies ``predicate``, once, as the flag argparse would get.
+
+    :param list[_ConfiguredValue] values: The experiment's configured values.
+    :param Callable[[object], bool] predicate: Tells whether a value renders badly.
+    :return list[str]: ``--key (where)`` labels in configuration order.
+    """
+    return list(
+        dict.fromkeys(f"--{key} ({where})" for _, where, key, value in values if predicate(value))
+    )
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Yield the strings in a configured value, looking inside lists and mappings.
+
+    :param object value: A configured override value.
+    :return Iterator[str]: Each string it holds.
+    """
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+
+
+def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
+    """Warn per phase about searched keys whose space excludes a stable value its inherited phases ran at.
+
+    A parent's repeat key took several values even if its winner exports none of them.
+
+    :param Experiment experiment: Loaded experiment.
+    :return Iterator[str]: One sentence per phase naming every such key.
+    """
+    # Each phase's fixed exports; a sampled export has no value before a run, and validation
+    # refuses a later phase that searches it.
+    exports: dict[str, JsonObject] = {}
+    for phase in experiment.phases:
+        layer = parent_layer(phase, exports)
+        repeated = {
+            repeats.key
+            for parent in phase.inherits
+            if (repeats := experiment.phase(parent).repeats) is not None
+        }
+        missed = {
+            key: value
+            for key, value in inherited_baselines(experiment, phase, layer).items()
+            if key not in repeated and not space_contains(phase.search_space[key], value)
+        }
+        exports[phase.name] = {
+            key: value
+            for key, value in winner_overrides(phase, layer, phase.fixed_overrides, {}).items()
+            if key not in phase.search_space
+        }
+        if missed:
+            keys = " and ".join(
+                f"{key} does not contain {param_text(value)}" for key, value in missed.items()
+            )
+            fact, remedy = (
+                ("the value", "widen the space or add that value")
+                if len(missed) == 1
+                else ("the values", "widen each space or add those values")
+            )
+            yield (
+                f"Phase {phase.name!r}: search_space {keys}, {fact} its inherited phases ran at; "
+                f"{remedy}."
+            )
 
 
 def experiment_warnings(experiment: Experiment) -> list[str]:
@@ -234,30 +352,70 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
     :return list[str]: One sentence per warning.
     """
     warnings: list[str] = []
-    flags: list[str] = []
+    values = list(_configured_values(experiment))
     if experiment.override_format == "argparse":
-        flags += [
-            f"--{key} (trainer_config)"
-            for key, value in flatten_trainer_config(experiment.trainer_config).items()
-            if isinstance(value, bool)
-        ]
-        for phase in experiment.phases:
-            flags += [
-                f"--{key} (phase {phase.name!r} fixed_overrides)"
-                for key, value in phase.fixed_overrides.items()
-                if isinstance(value, bool)
-            ]
-            flags += [
-                f"--{key} (phase {phase.name!r} "
-                f"{'repeats' if phase.repeats is not None and key == phase.repeats.key else 'search_space'})"
-                for key, param in sampler_search_space(phase.search_space, phase.repeats).items()
-                if isinstance(param, CategoricalParam)
-                and any(isinstance(choice, bool) for choice in param.choices)
-            ]
-    if flags:
+        if flags := _argparse_flags(values, lambda value: isinstance(value, bool)):
+            warnings.append(
+                "argparse renders booleans as --key=true/--key=false, which a store_true flag "
+                f"rejects: {', '.join(flags)}. Set them in trial_command."
+            )
+        if flags := _argparse_flags(values, lambda value: value is None or isinstance(value, list)):
+            warnings.append(
+                "argparse renders a list or null as --key=[a,b] or --key=None, which an nargs or "
+                f"typed parser does not read as a list or as None: {', '.join(flags)}. Set them "
+                "in trial_command."
+            )
+    for kind, where, key, value in values:
+        if kind != "choice":
+            text = next((text for text in _strings(value) if _is_numeric_string(text)), None)
+            if text is not None:
+                warnings.append(
+                    f"{key!r} in {where} is the string {text!r}, not a number (YAML 1.1 reads an "
+                    f"exponent without a decimal point and sign as text). Write {text.strip()} as "
+                    f"{_numeric_spellings(text)}."
+                )
+    placeholders = {
+        (where, key, placeholder)
+        for kind, where, key, value in values
+        if kind != "trainer_config"
+        for text in _strings(value)
+        for placeholder in _TRAINER_CONFIG_PLACEHOLDERS
+        if placeholder in text
+    }
+    warnings.extend(
+        f"{key!r} in {where} holds {placeholder}, which stays literal there: only trainer_config "
+        "is substituted. Put the value in trainer_config."
+        for where, key, placeholder in sorted(placeholders)
+    )
+    bounded = [
+        name
+        for name, present in (
+            ("constraints", bool(experiment.constraints)),
+            (
+                "metric.min/metric.max",
+                experiment.metric.min is not None or experiment.metric.max is not None,
+            ),
+        )
+        if present
+    ]
+    warnings.extend(
+        f"Phase {phase.name!r}: sampler cmaes does not use feasibility, so it can keep sampling "
+        f"toward a region that breaks {' and '.join(bounded)}; tpe steers away from infeasible "
+        "trials and cmaes does not."
+        for phase in experiment.phases
+        if bounded and phase.sampler.type == "cmaes" and phase_draws(phase)
+    )
+    warnings.extend(_baseline_warnings(experiment))
+    explicit_devices = [
+        repr(phase.name)
+        for phase in experiment.phases
+        if phase.gpu_ids is not None or phase.gpu_devices is not None
+    ]
+    if sys.platform == "darwin" and explicit_devices:
         warnings.append(
-            "argparse renders booleans as --key=true/--key=false, which a store_true flag "
-            f"rejects: {', '.join(flags)}. Set them in trial_command."
+            f"CUDA inventory check for phases {', '.join(explicit_devices)} is deferred on macOS. "
+            "Validate and dry runs check the listed gpu_ids/gpu_devices without probing NVIDIA. "
+            "The Linux host checks its inventory, and a run on macOS refuses the list."
         )
     listed = experiment.execution.inherit_env
     credentials = sorted(
@@ -274,49 +432,38 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
     return warnings
 
 
-def experiment_disclosures(
-    experiment: Experiment,
-) -> Iterator[tuple[Phase | None, list[tuple[bool, str | ReportFields]]]]:
-    """Yield the contract and warning lines ``validate`` and ``run --dry-run`` print, in order.
+def plan_warnings(experiment: Experiment) -> list[str]:
+    """List every config warning ``validate`` and ``run --dry-run`` print, each once.
 
-    :param Experiment experiment: Loaded experiment to describe.
-    :return Iterator[tuple[Phase | None, list[tuple[bool, str | ReportFields]]]]: The phase (``None`` for the experiment block) and its lines, each flagged ``True`` when a warning.
+    :param Experiment experiment: Loaded experiment.
+    :return list[str]: The experiment-wide warnings, then each phase's sampler and search-space warnings.
     """
-    yield (
-        None,
-        [
-            *((False, line) for line in experiment_contract_lines(experiment)),
-            (
-                False,
-                f"artifact root: {artifact_root_path(experiment.workdir, experiment.experiment)}",
-            ),
-            *((True, line) for line in experiment_warnings(experiment)),
-        ],
-    )
-    for phase in experiment.phases:
-        yield (
-            phase,
-            [
-                (False, sampler_capability_line(phase, persistent=experiment.persistent)),
-                *(
-                    [
-                        (
-                            False,
-                            "grid order: configurations are shuffled by sampler.seed, not listed choice order."
-                            + (
-                                " Repeat values stay consecutive in their listed order."
-                                if phase.repeats is not None
-                                else ""
-                            ),
-                        )
-                    ]
-                    if phase.sampler.type == "grid" and phase_draws(phase)
-                    else []
-                ),
-                *((True, line) for line in sampler_warnings(phase)),
-                *((True, line) for line in search_space_warnings(phase)),
-            ],
+    return [
+        *experiment_warnings(experiment),
+        *(
+            warning
+            for phase in experiment.phases
+            for warning in (*sampler_warnings(phase), *search_space_warnings(phase))
+        ),
+    ]
+
+
+def phase_notes(phase: Phase) -> list[str]:
+    """List what the phase's table row does not say about how it draws trials.
+
+    :param Phase phase: Phase to describe.
+    :return list[str]: That the phase is a fixed configuration, its repeat axis, and the order a grid runs in.
+    """
+    repeats = phase.repeats
+    notes = [] if phase_draws(phase) else ["fixed configuration, no sampler draws"]
+    if repeats is not None:
+        notes.append(f"repeats: {repeats.key}×{len(repeats.values)} ({repeats.reduce})")
+    if phase.sampler.type == "grid" and phase_draws(phase):
+        notes.append(
+            "grid order: configurations are shuffled by sampler.seed, not listed choice order."
+            + (" Repeat values stay consecutive in their listed order." if repeats else "")
         )
+    return notes
 
 
 def _evaluation_point_line(metric: Metric) -> str:
@@ -346,11 +493,11 @@ def _evaluation_point_line(metric: Metric) -> str:
     return f"{prefix} supported (position is the step of the selected observation)"
 
 
-def _environment_contract_line(experiment: Experiment) -> str:
+def _environment_facts(experiment: Experiment) -> list[Fact]:
     """Describe the trainer environment contract and which of its values pin a study, from the config alone so every shell prints the same text.
 
     :param Experiment experiment: Loaded experiment.
-    :return str: One line naming the digested inherited names, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
+    :return list[Fact]: The inherited and digested names, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
     """
     execution = experiment.execution
     contract = execution.inherit_env
@@ -368,11 +515,11 @@ def _environment_contract_line(experiment: Experiment) -> str:
     )
     if contract == "all":
         inherited = (
-            f"inherit_env=all (digested: {digested}; other ambient variables are not compared)"
+            f"inherit_env: all (digested: {digested}; other ambient variables are not compared)"
         )
     else:
         label = f"[{', '.join(contract)}]" if isinstance(contract, list) else contract
-        inherited = f"inherit_env={label} (digested: {digested})"
+        inherited = f"inherit_env: {label} (digested: {digested})"
     built_in = sorted(excluded & set(BUILTIN_PASSTHROUGH_ENV))
     listed = sorted(excluded - set(BUILTIN_PASSTHROUGH_ENV))
     if not excluded:
@@ -387,8 +534,11 @@ def _environment_contract_line(experiment: Experiment) -> str:
         passthrough += (
             f" ({', '.join(shadowed)} set under env, so the configured value is digested)"
         )
-    parts = [inherited, f"env keys: {', '.join(sorted(configured)) or 'none'}", passthrough]
-    return "environment: " + "; ".join(parts)
+    return [
+        Fact("environment", inherited),
+        Fact("", f"env keys: {', '.join(sorted(configured)) or 'none'}"),
+        Fact("", passthrough),
+    ]
 
 
 class _NamedExtractor(_Frozen):
@@ -447,7 +597,7 @@ class Observation(_NamedExtractor):
         :return object: The value, unchanged.
         """
         kind = value.get("type") if isinstance(value, Mapping) else getattr(value, "type", None)
-        if kind in ("wandb", "mlflow"):
+        if isinstance(kind, str) and kind in REMOTE_EXTRACTOR_KINDS:
             raise ValueError(
                 f"an observation cannot use a {kind} extractor; write the value with "
                 "report_objective(..., extra=...) and read it with a local json extractor."
@@ -458,6 +608,8 @@ class Observation(_NamedExtractor):
 GpuPolicy = Literal["single_per_trial", "whole_node", "none"]
 
 _RESERVED_PHASE_NAMES = frozenset({"attempts", "generations", "tracking"})
+#: The storage lock file is ``<experiment>__storage__<24 hex>.lock``, which must fit 255 bytes.
+_EXPERIMENT_NAME_MAX = 215
 
 
 class Phase(_Frozen):
@@ -654,16 +806,6 @@ class Phase(_Frozen):
                 )
         return self
 
-    def _override_keys(self) -> Iterator[tuple[str, str]]:
-        """Yield each trainer key the phase sets, with the field that sets it.
-
-        :return Iterator[tuple[str, str]]: ``(field, key)`` pairs for ``fixed_overrides``, ``search_space`` and ``repeats.key``.
-        """
-        yield from (("fixed_overrides", key) for key in self.fixed_overrides)
-        yield from (("search_space", key) for key in self.search_space)
-        if self.repeats is not None:
-            yield "repeats.key", self.repeats.key
-
     @model_validator(mode="after")
     def _validate_override_keys(self) -> Phase:
         """Require dotted keys, each set by one field, and no searched seed.
@@ -672,7 +814,7 @@ class Phase(_Frozen):
         :return Phase: Self, unchanged.
         """
         seen: dict[str, str] = {}
-        for field, key in self._override_keys():
+        for field, key in override_keys(self):
             if not _OVERRIDE_KEY.fullmatch(key):
                 raise ValueError(
                     f"{field} key {key!r} must be dotted segments of A-Z a-z 0-9 _ and -, "
@@ -1075,12 +1217,18 @@ class Experiment(_Frozen):
     @field_validator("experiment")
     @classmethod
     def _experiment_name_is_safe(cls, v: str) -> str:
-        """Require an experiment name matching ``[A-Za-z0-9_-]+``.
+        """Require an experiment name matching ``[A-Za-z0-9_-]+`` that its lock file names can hold.
 
         :param str v: Configured experiment name.
+        :raises ValueError: The name is unsafe or longer than ``_EXPERIMENT_NAME_MAX``.
         :return str: The name, unchanged.
         """
-        return _validate_safe_name("Experiment", v)
+        if len(_validate_safe_name("Experiment", v)) > _EXPERIMENT_NAME_MAX:
+            raise ValueError(
+                f"Experiment name is {len(v)} characters; use at most {_EXPERIMENT_NAME_MAX}, "
+                "the longest whose lock file name fits a 255-byte filename."
+            )
+        return v
 
     @model_validator(mode="after")
     def _validate_persistent_provenance(self) -> Experiment:
@@ -1174,7 +1322,7 @@ class Experiment(_Frozen):
             *(
                 (f"phases[{phase.name}].{field}", "phasesweep.override.", key)
                 for phase in self.phases
-                for field, key in phase._override_keys()
+                for field, key in override_keys(phase)
             ),
         ]
         for source, prefix, name in published:
@@ -1201,7 +1349,7 @@ class Experiment(_Frozen):
         """
         fmt = self.override_format
         fields = _trial_command_fields(self.trial_command, fmt)
-        own = _INPUT_PLACEHOLDER[fmt]
+        own = TRAINER_INPUTS[fmt].placeholder
         seen: dict[str, str] = {}
         origins_by_phase: dict[str, dict[str, str]] = {}
         for index, phase in enumerate(self.phases):
@@ -1219,10 +1367,10 @@ class Experiment(_Frozen):
             exported = _export_origins(phase, origins_by_phase)
             _validate_sampler_search_space(phase, persistent=self.persistent)
 
-            overrides: JsonObject = {key: "<inherited>" for key in exported}
-            overrides.update(phase.fixed_overrides)
-            overrides.update(
-                _placeholder_values_for(sampler_search_space(phase.search_space, phase.repeats))
+            overrides = trial_overrides(
+                phase,
+                dict.fromkeys(exported, "<inherited>"),
+                _placeholder_values_for(sampler_search_space(phase.search_space, phase.repeats)),
             )
             try:
                 render_command(
@@ -1249,7 +1397,7 @@ class Experiment(_Frozen):
             from phasesweep.evidence.mlflow import compile_query
 
             compile_query(self, phase.gates)
-            query = _wandb_query(self, phase.gates, gate_location=f"phases[{index}].gates")
+            query = compile_wandb_query(self, phase.gates, gate_location=f"phases[{index}].gates")
             if query is not None:
                 compose_wandb_environment(query, self.env, self.env)
 
@@ -1298,8 +1446,8 @@ def _trial_command_fields(command: str, fmt: OverrideFormat) -> set[str]:
             f"the placeholders are {', '.join('{' + p + '}' for p in _PLACEHOLDERS)}, and "
             "{{ and }} write literal braces."
         )
-    own = _INPUT_PLACEHOLDER[fmt]
-    foreign = sorted(fields & set(_INPUT_PLACEHOLDER.values()) - {own})
+    own = TRAINER_INPUTS[fmt].placeholder
+    foreign = sorted(fields & {spec.placeholder for spec in TRAINER_INPUTS.values()} - {own})
     if foreign:
         raise ValueError(
             f"trial_command uses {{{foreign[0]}}}, which override_format {fmt} does not fill; "
@@ -1322,13 +1470,13 @@ def _export_origins(
     for parent in phase.inherits:
         for key, origin in origins_by_phase[parent].items():
             inherited.setdefault(key, set()).add(origin)
-    repeat_key = None if phase.repeats is None else phase.repeats.key
-    kept = {
-        key: origins
+    # Only a fixed or repeat value settles parents that disagree; a searched key cannot.
+    settled = local_keys(phase) - phase.search_space.keys()
+    unresolved = sorted(
+        (key, sorted(origins))
         for key, origins in inherited.items()
-        if key not in phase.fixed_overrides and key != repeat_key
-    }
-    unresolved = sorted((key, sorted(origins)) for key, origins in kept.items() if len(origins) > 1)
+        if len(origins) > 1 and key not in settled
+    )
     if unresolved:
         details = ", ".join(f"{key!r} from {origins}" for key, origins in unresolved)
         raise ValueError(
@@ -1349,10 +1497,13 @@ def _export_origins(
             f"phases[{phase.name}].search_space re-samples {details}, which an inherited phase "
             "already sampled; remove the key from search_space or drop the inherit."
         )
-    exported = {key: next(iter(origins)) for key, origins in kept.items()}
-    exported.update({key: f"{phase.name}:fixed" for key in phase.fixed_overrides})
-    exported.update({key: f"{phase.name}:sampled" for key in phase.search_space})
-    collisions = _find_prefix_collisions(set(exported) | ({repeat_key} if repeat_key else set()))
+    exported = winner_overrides(
+        phase,
+        parent_layer(phase, origins_by_phase),
+        dict.fromkeys(phase.fixed_overrides, f"{phase.name}:fixed"),
+        dict.fromkeys(phase.search_space, f"{phase.name}:sampled"),
+    )
+    collisions = _find_prefix_collisions(set(exported) | local_keys(phase))
     if collisions:
         owner = {key: origin.rpartition(":")[0] for key, origin in exported.items()}
         pairs = ", ".join(
@@ -1364,74 +1515,3 @@ def _export_origins(
             "rename one of each pair."
         )
     return exported
-
-
-def _wandb_query(
-    experiment: Experiment, gates: list[Gate], *, gate_location: str = "gates"
-) -> WandbQuery | None:
-    """Compile a phase's W&B readers and gates into one target and one capture.
-
-    :param Experiment experiment: Primary objective and scalar constraints.
-    :param list[Gate] gates: Current phase's gates.
-    :param str gate_location: Configuration path of the gates, for conflict errors.
-    :raises ValueError: The readers disagree on target, polling or a key's merge_attempts.
-    :return WandbQuery | None: The agreed query, or None without a W&B reader.
-    """
-    consumers: list[tuple[str, _WandbSummarySource]] = []
-    if isinstance(experiment.metric.extractor, WandbExtractor):
-        consumers.append(("metric.extractor", experiment.metric.extractor))
-    consumers.extend(
-        (f"constraints[{index}].extractor", constraint.extractor)
-        for index, constraint in enumerate(experiment.constraints)
-        if isinstance(constraint.extractor, WandbExtractor)
-    )
-    consumers.extend(
-        (f"{gate_location}[{index}]", gate)
-        for index, gate in enumerate(gates)
-        if isinstance(gate, WandbSummaryRequiredGate)
-    )
-    if not consumers:
-        return None
-    first_location, first = consumers[0]
-    for location, source in consumers[1:]:
-        for field in ("base_url", "entity", "project", "poll_seconds", "timeout_seconds"):
-            if getattr(source, field) != getattr(first, field):
-                raise ValueError(
-                    f"{location}.{field} conflicts with {first_location}.{field}; W&B consumers must share one target and polling policy."
-                )
-    numeric: dict[str, bool] = {}
-    for location, source in consumers:
-        if not isinstance(source, WandbExtractor):
-            continue
-        if numeric.setdefault(source.metric_key, source.merge_attempts) != source.merge_attempts:
-            raise ValueError(
-                f"{location}.merge_attempts conflicts with another W&B extractor for "
-                f"{source.metric_key!r}; extractors sharing a key must agree on merge_attempts."
-            )
-    presence = {
-        key
-        for _, source in consumers
-        if isinstance(source, WandbSummaryRequiredGate)
-        for key in source.keys
-    }
-    return WandbQuery(
-        first,
-        tuple(sorted(numeric)),
-        tuple(sorted(presence)),
-        tuple(
-            (constraint.name, constraint.extractor.metric_key)
-            for constraint in experiment.constraints
-            if isinstance(constraint.extractor, WandbExtractor)
-        ),
-        tuple(
-            (wandb_gate_identity(gate), tuple(sorted(set(gate.keys))))
-            for gate in gates
-            if isinstance(gate, WandbSummaryRequiredGate)
-        ),
-        objective_key=(
-            experiment.metric.extractor.metric_key
-            if isinstance(experiment.metric.extractor, WandbExtractor)
-            else None
-        ),
-        merged_keys=tuple(sorted(key for key, merge in numeric.items() if merge)),
-    )

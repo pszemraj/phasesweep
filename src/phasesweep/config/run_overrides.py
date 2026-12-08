@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from phasesweep.config.io import load_yaml_document
 from phasesweep.config.reference import pin_documentation_links
-from phasesweep.runtime.json import JsonObject, JsonValue, json_value
+from phasesweep.runtime.json import json_value
 
 SET_SYNTAX = pin_documentation_links(
     "Syntax: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#run-time-overrides"
@@ -58,10 +58,10 @@ class _Segment:
     end: int
 
 
-def apply_set(payload: JsonObject, setting: str) -> CreatedKey | None:
-    """Assign one ``KEY=VALUE`` setting into ``payload`` in place, creating absent mapping keys but never list positions.
+def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
+    """Assign one ``KEY=VALUE`` setting by editing the root mapping and replacing each mapping or list along the path with a shallow copy.
 
-    :param JsonObject payload: Raw config mapping to edit.
+    :param dict[object, object] payload: Parsed config mapping to edit. Absent mapping keys can be created, and list positions must already exist.
     :param str setting: ``KEY=VALUE`` with a YAML ``VALUE``.
     :raises SetPathError: The key is malformed or does not address the payload, or the value is not valid YAML.
     :return CreatedKey | None: The first mapping key this assignment created, so a later validation error there can name the setting.
@@ -80,7 +80,7 @@ def apply_set(payload: JsonObject, setting: str) -> CreatedKey | None:
     except (ValueError, yaml.YAMLError) as exc:
         raise SetPathError(f"{_shown(setting)}: the value is not valid YAML: {exc}") from exc
     key = setting[: segments[-1].end]
-    container: JsonValue = payload
+    container: object = payload
     location: list[str | int] = []
     created: CreatedKey | None = None
     before = 0
@@ -96,15 +96,19 @@ def apply_set(payload: JsonObject, setting: str) -> CreatedKey | None:
             if last:
                 container[name] = value
             else:
+                child = _copy_container(container[name])
+                container[name] = child
                 location.append(name)
-                container = container[name]
+                container = child
         elif isinstance(container, list):
             position = _list_position(setting, segment, prefix, container)
             if last:
                 container[position] = value
             else:
+                child = _copy_container(container[position])
+                container[position] = child
                 location.append(position)
-                container = container[position]
+                container = child
         else:
             kind = "null" if container is None else type(container).__name__
             raise _path_error(
@@ -113,6 +117,19 @@ def apply_set(payload: JsonObject, setting: str) -> CreatedKey | None:
             )
         before = segment.end
     return created
+
+
+def _copy_container(value: object) -> object:
+    """Copy a path container so edits to it cannot affect a YAML alias elsewhere.
+
+    :param object value: The value at the next path step.
+    :return object: A shallow copy of a mapping or list, or the original scalar.
+    """
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, list):
+        return list(value)
+    return value
 
 
 def created_key_notes(exc: ValidationError, created: Sequence[CreatedKey]) -> list[str]:
@@ -221,13 +238,13 @@ def _read_bracket(setting: str, start: int) -> tuple[int, str]:
     raise _path_error(setting, f"the '[' at offset {start} has no closing ']'")
 
 
-def _list_position(setting: str, segment: _Segment, prefix: str, items: list[JsonValue]) -> int:
+def _list_position(setting: str, segment: _Segment, prefix: str, items: list[object]) -> int:
     """Resolve an index or, for a bracketed name, the element whose ``name`` matches.
 
     :param str setting: Original assignment used to label path errors.
     :param _Segment segment: Numeric index or bracketed name to resolve.
     :param str prefix: Path identifying the list in an error message.
-    :param list[JsonValue] items: Existing list elements; resolution never extends the list.
+    :param list[object] items: Existing list elements; resolution never extends the list.
     :raises SetPathError: The index is out of range or the name does not identify exactly one element.
     :return int: Zero-based position of the selected element.
     """

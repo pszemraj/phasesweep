@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import numbers
 import os
@@ -11,7 +10,7 @@ from pathlib import Path
 
 from phasesweep.formats import OBJECTIVE_ENVELOPE_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import finite_nonnegative, nonempty_text
+from phasesweep.runtime.json import finite_nonnegative, json_text, nonempty_text
 
 _IDENTITY_ENV = (
     "PHASESWEEP_GENERATION_ID",
@@ -128,7 +127,10 @@ def report_objective(
     """
     number = _json_number(value)
     if number is None:
-        raise ValueError(f"value must be a real number, got {value!r}.")
+        raise ValueError(
+            f"value must be a real number, got {value!r}; convert a 0-D tensor or array "
+            "with .item() or float()."
+        )
     try:
         numeric_value = float(number)
     except OverflowError:
@@ -167,6 +169,5 @@ def report_objective(
         },
         "evaluation": evaluation,
     }
-    text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
-    atomic_write_text(destination, text)
+    atomic_write_text(destination, json_text(payload, indent=2))
     return destination

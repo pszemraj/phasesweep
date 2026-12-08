@@ -11,10 +11,12 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from phasesweep.config.models import Experiment, Phase, _wandb_query
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import phase_draws
 from phasesweep.engine.confound import _flagged_checks
 from phasesweep.engine.state import InterruptedReruns, PhaseCounts, Winner
+from phasesweep.evidence.models import compile_wandb_query
+from phasesweep.runtime.files import journal_file_path
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -22,8 +24,6 @@ from phasesweep.runtime.terminal import (
     REPORT_LOGGER,
     ReportBlock,
     Style,
-    break_path,
-    directory_lines,
     display_path,
     fit_lines,
     hang,
@@ -32,6 +32,7 @@ from phasesweep.runtime.terminal import (
     paint,
     paint_word,
     param_facts,
+    path_lines,
     plural,
     significant,
     wrap,
@@ -126,6 +127,15 @@ class ProgressLine(ReportBlock):
         return GAP.join([self.phase, *([facts] if facts else []), *note])
 
 
+def phase_column(experiment: Experiment) -> int:
+    """Return the width of the phase-name column of the run's progress lines and warnings.
+
+    :param Experiment experiment: The experiment whose phases the lines name.
+    :return int: The longest phase name.
+    """
+    return max(len(item.name) for item in experiment.phases)
+
+
 def progress_line(
     experiment: Experiment,
     phase: Phase,
@@ -149,7 +159,7 @@ def progress_line(
     :param str separator: Text between two facts, defaults to two spaces.
     :return ProgressLine: The block to log.
     """
-    width = max(len(item.name) for item in experiment.phases)
+    width = phase_column(experiment)
     return ProgressLine(
         phase.name, width, tuple(head), tuple(tail), note, note_label, marked, separator
     )
@@ -250,26 +260,34 @@ def _labelled(
 
     :param str label: The label text.
     :param str | list[str] value: Text to fit, or lines already drawn.
-    :param bool is_path: Whether the text is a path, dim and broken only at slashes.
+    :param bool is_path: Whether the text is a path, dim and never split: on its own line under
+        the label when it does not fit after it.
     :param str indent: Prefix before the label.
     :param int column: Columns the indent and padded label take.
     :param int width: Columns available to each line.
     :param bool color: Whether to style the label and a path.
     :return list[str]: The lines, the label on the first only.
     """
-    lines = value
-    room = max(width - column, MIN_TEXT_WIDTH)
-    if isinstance(value, str) and len(value) > room:
-        lines = break_path(value, room) if is_path else wrap(value, room)
-    elif isinstance(value, str):
-        lines = [value]
-    if is_path:
-        lines = [paint(line, "path", color=color) for line in lines]
     lead = indent + paint(label, "label", color=color) + " " * (column - len(indent) - len(label))
-    return hang(lead, lines, visible=column)
+    if isinstance(value, list):
+        return hang(lead, value, visible=column)
+    if is_path:
+        return path_lines(lead, value, width, visible=column, under=indent, color=color)
+    room = max(width - column, MIN_TEXT_WIDTH)
+    return hang(lead, wrap(value, room) if len(value) > room else [value], visible=column)
 
 
-def _trackers(experiment: Experiment) -> str:
+def storage_text(experiment: Experiment) -> str:
+    """Name where a run records its trials: the journal file, or ``none (in memory)``.
+
+    :param Experiment experiment: The experiment; ``auto`` storage resolves under its artifact root.
+    :return str: The journal file as :func:`display_path` spells it, or that none is kept.
+    """
+    url = experiment.resolved_storage
+    return "none (in memory)" if url is None else display_path(journal_file_path(url))
+
+
+def trackers_text(experiment: Experiment) -> str:
     """Name the services a run reads results from, MLflow and W&B, never a credential.
 
     :param Experiment experiment: The experiment; W&B is named from each phase's compiled query,
@@ -280,12 +298,67 @@ def _trackers(experiment: Experiment) -> str:
     if experiment.mlflow is not None:
         names.append(f"mlflow {experiment.mlflow.tracking_uri}")
     for phase in experiment.phases:
-        query = _wandb_query(experiment, phase.gates)
+        query = compile_wandb_query(experiment, phase.gates)
         if query is not None:
             name = f"wandb {query.source.entity}/{query.source.project}"
             if name not in names:
                 names.append(name)
     return ", ".join(names) or "none"
+
+
+def _phase_plans(experiment: Experiment, room: int) -> list[str]:
+    """Draw one line per phase, its columns sized from the displayed data.
+
+    The trial and job counts are right-aligned. When the GPU policy would overrun ``room`` on any
+    phase's line, every phase puts it on a line of its own under the counts; when even the counts
+    overrun, each phase packs its facts under its name instead.
+
+    :param Experiment experiment: The experiment about to run.
+    :param int room: Columns available to each line.
+    :return list[str]: The lines, a phase's continuation lines after its first.
+    """
+    phases = experiment.phases
+    name_width = max(len(phase.name) for phase in phases)
+    trials_width = max(len(f"{phase.n_trials:,}") for phase in phases)
+    jobs_width = max(len(f"{phase.n_jobs:,}") for phase in phases)
+    sampling: list[str] = []
+    gpus: list[str] = []
+    for phase in phases:
+        sampling.append(phase.sampler.type if phase_draws(phase) else "fixed")
+        # The GPU policy with the device list the config sets, if any.
+        gpu = f"gpu {phase.gpu_policy}"
+        if phase.gpu_ids is not None:
+            gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
+        elif phase.gpu_devices is not None:
+            gpu += f" devices {','.join(phase.gpu_devices)}"
+        gpus.append(gpu)
+    trials = [
+        f"{phase.n_trials:>{trials_width},} {'trial' if phase.n_trials == 1 else 'trials'}"
+        for phase in phases
+    ]
+    jobs = [f"{phase.n_jobs:>{jobs_width},} at a time" for phase in phases]
+    sizes = [max(len(cell) for cell in column) for column in (trials, sampling, jobs)]
+    heads = [
+        f"{phase.name:<{name_width}}{GAP}"
+        + GAP.join([trial.ljust(sizes[0]), draws.ljust(sizes[1]), job.ljust(sizes[2])])
+        for phase, trial, draws, job in zip(phases, trials, sampling, jobs, strict=True)
+    ]
+    if all(len(head) + len(GAP) + len(gpu) <= room for head, gpu in zip(heads, gpus, strict=True)):
+        return [head + GAP + gpu for head, gpu in zip(heads, gpus, strict=True)]
+    if all(len(head) <= room for head in heads):
+        under = " " * (name_width + len(GAP))
+        return [line for head, gpu in zip(heads, gpus, strict=True) for line in (head, under + gpu)]
+    return [
+        line
+        for phase, draws, gpu in zip(phases, sampling, gpus, strict=True)
+        for line in _lay_out(
+            phase.name,
+            name_width,
+            [plural(phase.n_trials, "trial")],
+            [draws, f"{phase.n_jobs} at a time", gpu],
+            room,
+        )
+    ]
 
 
 def banner(
@@ -311,38 +384,27 @@ def banner(
     """
     column = len(INDENT) + _BANNER_LABEL_WIDTH
     room = max(width - column, MIN_TEXT_WIDTH)
-    name_width = max(len(phase.name) for phase in experiment.phases)
-    plans: list[str] = []
-    for phase in experiment.phases:
-        # The GPU policy with the device list the config sets, if any.
-        gpu = f"gpu {phase.gpu_policy}"
-        if phase.gpu_ids is not None:
-            gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
-        elif phase.gpu_devices is not None:
-            gpu += f" devices {','.join(phase.gpu_devices)}"
-        sampling = phase.sampler.type if phase_draws(phase) else "fixed"
-        facts = (sampling, f"{phase.n_jobs} at a time", gpu)
-        plans.extend(
-            _lay_out(phase.name, name_width, [plural(phase.n_trials, "trial")], facts, room)
-        )
-    rows: list[tuple[str, str | list[str]]] = [("config", config_path), ("phases", plans)]
+    rows: list[tuple[str, str | list[str], bool]] = [
+        ("config", config_path, True),
+        ("phases", _phase_plans(experiment, room), False),
+    ]
     if from_phase is not None:
-        rows.append(("from", from_phase))
+        rows.append(("from", from_phase, False))
     rows.extend(
         [
-            ("storage", "none (in memory)" if experiment.storage is None else experiment.storage),
-            ("tracker", _trackers(experiment)),
-            ("workdir", workdir),
-            ("log", log_path),
+            ("storage", storage_text(experiment), experiment.persistent),
+            ("tracker", trackers_text(experiment), False),
+            ("workdir", workdir, True),
+            ("log", log_path, True),
         ]
     )
     lines = [f"{paint('phasesweep run', 'label', color=color)}{GAP}{experiment.experiment}", ""]
-    for label, value in rows:
+    for label, value, is_path in rows:
         lines.extend(
             _labelled(
                 label,
                 value,
-                is_path=label in {"config", "workdir", "log"},
+                is_path=is_path,
                 indent=INDENT,
                 column=column,
                 width=width,
@@ -389,12 +451,12 @@ def interrupted_clause(reruns: InterruptedReruns) -> str | None:
 
 
 def log_path_lines(path: str, width: int, *, color: bool) -> list[str]:
-    """Draw the run log's path, breaking it at slashes to fit the terminal.
+    """Draw the run log's path whole, on its own line under ``log:`` when it does not fit after it.
 
     :param str path: Absolute path to the run log.
     :param int width: Columns available to each line.
     :param bool color: Whether to style the label and path.
-    :return list[str]: Label and path, with later lines indented under the path.
+    :return list[str]: The label and the path.
     """
     return _labelled(
         "log:", path, is_path=True, indent="", column=len("log: "), width=width, color=color
@@ -422,13 +484,16 @@ def summary(
     :param Experiment experiment: The experiment that ran.
     :param float elapsed: Wall-clock seconds the engine took.
     :param Mapping[str, PhaseCounts] counts: Trial counts of each phase the run executed.
-    :param Mapping[str, Winner] winners: Every phase's winner.
+    :param Mapping[str, Winner] winners: Every phase's winner; the advisories its selection
+        logged (:attr:`Winner.advisory_facts`) are repeated as notes under it, and a replay-only
+        summary, which draws no phase block, still ends with the ways-out line when any carried one.
     :param str | None from_phase: The phase ``--from-phase`` started at; earlier phases are
         reported as skipped.
     :param str written_root: The directory the written files are under, as shown.
     :param Sequence[str] written: The files this run wrote, relative to ``written_root``.
     :param str next_command: The command that reads the result.
-    :param str show_winners_command: The ``show-winners`` command a flagged winner points to.
+    :param str show_winners_command: The ``show-winners`` command a flagged winner and the
+        closing ways-out line point to.
     :param str | None launch_free_generation_id: The generation a run that launched no trial
         wrote only to publish its winners, which the headline names, defaults to None.
     :param int width: Columns available to each line.
@@ -453,8 +518,13 @@ def summary(
     lines = ["", *wrap(headline, width)]
     lines[1] = paint_word(lines[1], finish, "label", color=color)
     next_line = f"{paint('Next:', 'label', color=color)} {next_command}"
+    ways_out = (
+        [f"{paint('Ways out:', 'label', color=color)} {show_winners_command}"]
+        if any(winner.advisory_facts for winner in winners.values())
+        else []
+    )
     if replayed_generation_id is not None:
-        return [*lines, "", next_line]
+        return [*lines, "", next_line, *ways_out]
 
     name_width = max((len(phase.name) for phase in experiment.phases), default=0)
     pad = INDENT + " " * (name_width + len(GAP))
@@ -505,22 +575,21 @@ def summary(
             lines.extend(note("flagged:", ", ".join(flagged), "warning"))
             details = paint("details:", "label", color=color)
             lines.append(f"{notes}{details} {show_winners_command}")
+        for fact in winner.advisory_facts:
+            lines.extend(note("note:", fact, "warning"))
         if counted is not None:
             if (interrupted := interrupted_clause(counted.reruns)) is not None:
                 lines.extend(note(INTERRUPTED_LABEL, interrupted, "label"))
-            directories = [display_path(path) for path in counted.winner_dirs]
-            directory_notes = directory_lines(directories, width=width - len(pad), color=color)
-            lines.extend(pad + line for line in directory_notes)
+            lines.extend(
+                pad + paint(display_path(path), "path", color=color) for path in counted.winner_dirs
+            )
     if written:
-        written_heading = f"Written under {written_root}"
-        drawn = (
-            [written_heading]
-            if len(written_heading) <= width
-            else ["Written under", *break_path(written_root, width, indent=INDENT)]
+        heading = paint("Written under", "label", color=color) + " "
+        root = path_lines(
+            heading, written_root, width, visible=len("Written under "), under=INDENT, color=color
         )
-        drawn[0] = paint_word(drawn[0], "Written under", "label", color=color)
-        lines.extend(["", *drawn, *(INDENT + paint(path, "path", color=color) for path in written)])
-    return [*lines, "", next_line]
+        lines.extend(["", *root, *(INDENT + paint(path, "path", color=color) for path in written)])
+    return [*lines, "", next_line, *ways_out]
 
 
 def run_totals(counts: Mapping[str, PhaseCounts]) -> str:

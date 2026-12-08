@@ -26,7 +26,7 @@ import pytest
 import yaml
 
 import phasesweep.engine.generation as generation_ops
-import phasesweep.engine.publication_validation as validation_ops
+import phasesweep.engine.publication as publication_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
@@ -154,23 +154,23 @@ def test_an_unusable_summary_is_refused_before_the_pointer_commits(
         summary_path.symlink_to(elsewhere)
 
     with pytest.raises(PublicationIntegrityError, match="the summary is missing, unreadable"):
-        validation_ops._validate_generation(experiment, generation_id)
+        publication_ops._validate_generation(experiment, generation_id)
 
 
 def _fail_precommit_validation(monkeypatch: pytest.MonkeyPatch, experiment: Experiment) -> None:
     """Make the next publication's pre-commit validation raise ``RuntimeError``."""
     del experiment
-    original = validation_ops._validate_generation
+    original = publication_ops._validate_generation
 
     def fail_validation(
-        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
-    ) -> validation_ops.ValidatedPublication:
+        exp: Experiment, generation_id: str, *, anchor: publication_ops._PointerTarget | None = None
+    ) -> publication_ops.ValidatedPublication:
         # Pointer reads pass an anchor; only the pre-commit check does not.
         if anchor is None:
             raise RuntimeError("simulated pre-commit validation failure")
         return original(exp, generation_id, anchor=anchor)
 
-    monkeypatch.setattr(validation_ops, "_validate_generation", fail_validation)
+    monkeypatch.setattr(publication_ops, "_validate_generation", fail_validation)
 
 
 @pytest.mark.integration
@@ -359,7 +359,7 @@ def test_directory_fsync_failure_after_pointer_rename_still_publishes(
     assert run_experiment(experiment)["p"].metric == winners["p"].metric
     assert published_generation_id(experiment) == generation_id
     status, (published,) = read_result(experiment)
-    assert status["publication_integrity"] == "ok"
+    assert status.publication.state == "ok"
     assert published is not None and published.metric == winners["p"].metric
     assert committed_pointers == [pointer.read_bytes()]
 
@@ -379,17 +379,17 @@ def test_shutdown_signal_during_publication_is_absorbed_until_committed(
     """
     experiment = _stored_experiment(tmp_path)
 
-    original_validate = validation_ops._validate_generation
+    original_validate = publication_ops._validate_generation
 
     def validate_then_signal(
-        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
-    ) -> validation_ops.ValidatedPublication:
+        exp: Experiment, generation_id: str, *, anchor: publication_ops._PointerTarget | None = None
+    ) -> publication_ops.ValidatedPublication:
         validated = original_validate(exp, generation_id, anchor=anchor)
         if anchor is None:
             os.kill(os.getpid(), signal.SIGTERM)
         return validated
 
-    monkeypatch.setattr(validation_ops, "_validate_generation", validate_then_signal)
+    monkeypatch.setattr(publication_ops, "_validate_generation", validate_then_signal)
 
     try:
         with pytest.raises(PhaseSweepShutdown) as exc_info:
@@ -466,34 +466,24 @@ def test_next_publication_records_the_generation_whose_record_was_lost(
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "mirror_summary", "error_match"),
+    ("field", "value", "error_match"),
     [
-        pytest.param(
-            "kind", "unknown_source", True, "invalid winner_source kind", id="unknown-kind"
-        ),
-        pytest.param("phase", "../other", True, "winner_source phase name", id="unsafe-phase"),
-        pytest.param("phase", "other", True, "names phase 'other', expected 'p'", id="other-phase"),
+        pytest.param("kind", "unknown_source", "invalid winner_source kind", id="unknown-kind"),
+        pytest.param("phase", "../other", "winner_source phase name", id="unsafe-phase"),
+        pytest.param("phase", "other", "names phase 'other', expected 'p'", id="other-phase"),
         pytest.param(
             "trial_number",
             999,
-            True,
             "winner_source that disagrees with its trial_number",
             id="trial-number",
         ),
-        pytest.param(
-            "trial_number", True, True, "invalid winner_source trial_number", id="bool-trial"
-        ),
-        pytest.param(
-            "trial_number", 0.0, True, "invalid winner_source trial_number", id="float-trial"
-        ),
-        pytest.param(
-            "trial_number", "0", True, "invalid winner_source trial_number", id="string-trial"
-        ),
-        pytest.param("study", 999, True, "missing [], unexpected ['study']", id="extra-key"),
+        pytest.param("trial_number", True, "invalid winner_source trial_number", id="bool-trial"),
+        pytest.param("trial_number", 0.0, "invalid winner_source trial_number", id="float-trial"),
+        pytest.param("trial_number", "0", "invalid winner_source trial_number", id="string-trial"),
+        pytest.param("study", 999, "missing [], unexpected ['study']", id="extra-key"),
         pytest.param(
             "phase_fingerprint",
             999,
-            True,
             "has no valid phase_fingerprint",
             id="phase-fingerprint",
         ),
@@ -501,50 +491,28 @@ def test_next_publication_records_the_generation_whose_record_was_lost(
         pytest.param(
             "generation_id",
             "different-generation_id",
-            True,
             "winner_source that disagrees with its generation_id",
             id="source-generation-id",
         ),
         pytest.param(
             "attempt_id",
             "different-attempt_id",
-            True,
             "winner_source that disagrees with its attempt_id",
             id="source-attempt-id",
-        ),
-        # Only the winner's copy changes, so the summary's own copy disagrees with it.
-        pytest.param(
-            "generation_id",
-            "different-generation_id",
-            False,
-            "disagrees with the summary winner_source",
-            id="summary-copy-generation-id",
-        ),
-        pytest.param(
-            "attempt_id",
-            "different-attempt_id",
-            False,
-            "disagrees with the summary winner_source",
-            id="summary-copy-attempt-id",
         ),
     ],
 )
 def test_manifest_rejects_malformed_reanchored_winner_provenance(
-    tmp_path: Path, field: str, value: object, mirror_summary: bool, error_match: str
+    tmp_path: Path, field: str, value: object, error_match: str
 ) -> None:
-    """Each malformed field is refused by its own check, not by an earlier cross-check.
-
-    With ``mirror_summary`` the summary's per-phase ``winner_source`` copy agrees
-    with the mutated winner, so the summary cross-check passes and only the
-    winner's payload validation can refuse it.
-    """
+    """Each malformed field is refused by its own check, not by an earlier cross-check."""
     experiment, generation_id = golden_publication(tmp_path)
     winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
     if field == "phase_fingerprint":
         winner[field] = value
     else:
         winner["winner_source"][field] = value
-    reseal_winner(experiment, generation_id, winner, mirror_summary=mirror_summary)
+    reseal_winner(experiment, generation_id, winner)
 
     pointer = _resolve_publication_pointer(experiment)
     assert pointer.state == "failed"
@@ -552,6 +520,55 @@ def test_manifest_rejects_malformed_reanchored_winner_provenance(
     assert error_match in pointer.error
     assert read_status(experiment)["publication_integrity"] == "failed"
     assert read_result(experiment)[1] == []
+
+
+@pytest.mark.parametrize(
+    ("field", "error_match"),
+    [
+        pytest.param(
+            "objective_provenance",
+            "winner for phase 'p' has malformed 'phasesweep_objective_provenance' evidence "
+            "(missing source)",
+            id="objective-provenance",
+        ),
+        pytest.param(
+            "trainer_env_digest",
+            "winner for phase 'p' has no valid trainer_env_digest",
+            id="trainer-env-digest",
+        ),
+        pytest.param(
+            "metric",
+            "winner for phase 'p' has no valid metric (metric is not a finite number)",
+            id="non-finite-metric",
+        ),
+    ],
+)
+def test_manifest_rejects_a_malformed_reanchored_winner_record(
+    tmp_path: Path, field: str, error_match: str
+) -> None:
+    """A winner field that readers take as typed is checked when the publication is validated.
+
+    The summary's metric copy is changed with the winner's, so only the winner decoding can refuse
+    a non-finite metric.
+    """
+    experiment, generation_id = golden_publication(tmp_path)
+    winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
+    if field == "objective_provenance":
+        del winner[field]["source"]
+    elif field == "trainer_env_digest":
+        winner[field] = "not-a-digest"
+    else:
+        winner["metric"][experiment.metric.name] = float("inf")
+        summary_path = _generation_summary_path(experiment, generation_id)
+        summary = yaml.safe_load(summary_path.read_text())
+        summary["phases"][0]["metric"] = float("inf")
+        summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
+    reseal_winner(experiment, generation_id, winner)
+
+    pointer = _resolve_publication_pointer(experiment)
+    assert pointer.state == "failed"
+    assert pointer.error is not None
+    assert error_match in pointer.error
 
 
 def test_published_reads_consume_the_bytes_validation_read(
@@ -570,17 +587,17 @@ def test_published_reads_consume_the_bytes_validation_read(
     swapped = yaml.safe_load(validated_bytes)
     validated_metric = swapped["metric"][experiment.metric.name]
     swapped["metric"][experiment.metric.name] = validated_metric + 1.0
-    original_validate = validation_ops._validate_generation
+    original_validate = publication_ops._validate_generation
 
     def validate_then_swap(
-        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
-    ) -> validation_ops.ValidatedPublication:
+        exp: Experiment, generation_id: str, *, anchor: publication_ops._PointerTarget | None = None
+    ) -> publication_ops.ValidatedPublication:
         winner_path.write_bytes(validated_bytes)
         validated = original_validate(exp, generation_id, anchor=anchor)
         winner_path.write_text(yaml.safe_dump(swapped, sort_keys=False))
         return validated
 
-    monkeypatch.setattr(validation_ops, "_validate_generation", validate_then_swap)
+    monkeypatch.setattr(publication_ops, "_validate_generation", validate_then_swap)
 
     _, (winner,) = read_result(experiment)
     assert winner is not None

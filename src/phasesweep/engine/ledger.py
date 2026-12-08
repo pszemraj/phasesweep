@@ -6,12 +6,10 @@ import errno
 import json
 import logging
 import os
-import stat
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import IO
@@ -22,6 +20,7 @@ from optuna.storages.journal import BaseJournalBackend
 from optuna.storages.journal._file import BaseJournalFileLock
 
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import phase_draws
 from phasesweep.engine.artifact_roots import (
     BindingState,
     _check_artifact_root_binding,
@@ -63,7 +62,7 @@ from phasesweep.errors import (
     format_reads,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.runtime.files import fsync_directory, journal_file_path, try_flock, unlock_file
+from phasesweep.runtime.files import journal_file_path, try_flock, unlock_file
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import defer_shutdown_signals
 
@@ -85,6 +84,17 @@ class ValidatedLedger:
     binding_state: BindingState
     #: Why a bound tree's format scan could not read the ledger, or ``None`` when it completed.
     format_scan_failure: StudyStorageUnavailableError | None
+    #: The journal the format scan replayed, which a read reuses while the file is unchanged.
+    journal: JournalCapture | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournalCapture:
+    """A journal's complete records, replayed once, and the file state they were read at."""
+
+    #: ``(st_dev, st_ino, st_size, st_mtime_ns)`` taken before the read; any write changes it.
+    stamp: tuple[int, int, int, int] | None
+    storage: JournalStorage
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,18 +132,25 @@ def _build_phase_study(
     Journal storage appends a creation record even when ``create_study(load_if_exists=True)``
     finds the study, so an existing study is loaded first.
 
-    :param Experiment experiment: Config supplying the metric direction.
+    :param Experiment experiment: Config supplying the metric direction and the bounds TPE's
+        feasibility judges.
     :param Phase phase: Phase whose sampler and search space are used.
     :param optuna.storages.BaseStorage | None storage: Storage, or ``None`` for a fresh
         in-memory study.
     :param str study_name: The study's name.
     :return optuna.Study: The study.
     """
-    sampler = _build_sampler(
-        phase.sampler,
-        phase.search_space,
-        n_jobs=phase.n_jobs,
-        repeats=phase.repeats,
+    # A fixed configuration never consults its sampler, so it gets no TPE or grid state.
+    sampler = (
+        _build_sampler(
+            phase.sampler,
+            phase.search_space,
+            n_jobs=phase.n_jobs,
+            repeats=phase.repeats,
+            experiment=experiment,
+        )
+        if phase_draws(phase)
+        else optuna.samplers.RandomSampler(seed=phase.sampler.seed)
     )
     pruner = optuna.pruners.NopPruner()
     if storage is not None:
@@ -211,87 +228,69 @@ def _read_journal(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
             if final and isinstance(exc, json.JSONDecodeError):
                 break
             raise StudyStorageUnavailableError(
-                f"Journal storage {path} holds a malformed record that other records follow. "
-                f"Repair backups, if present, are beside it as `{path.name}.*.bak`."
+                f"Journal storage {path} holds a malformed record that other records follow."
             ) from exc
         end += len(line) + 1
     return data, records, end
 
 
-def _journal_snapshot(storage_url: str) -> JournalStorage | None:
-    """Replay a journal's complete records as read-only storage.
+def _journal_snapshot(
+    storage_url: str, reuse: JournalCapture | None = None
+) -> JournalCapture | None:
+    """Replay a journal's complete records as read-only storage, or reuse an unchanged replay.
 
     :param str storage_url: Journal URL.
-    :return JournalStorage | None: The snapshot, or ``None`` when no journal exists.
+    :param JournalCapture | None reuse: An earlier replay of the same journal, returned as is
+        while the file's identity, size and modification time are unchanged.
+    :return JournalCapture | None: The snapshot, or ``None`` when no journal exists.
     :raises StudyStorageUnavailableError: The journal could not be read or replayed.
     """
     path = journal_file_path(storage_url)
+    try:
+        found = path.stat()
+        stamp: tuple[int, int, int, int] | None = (
+            found.st_dev,
+            found.st_ino,
+            found.st_size,
+            found.st_mtime_ns,
+        )
+    except OSError:
+        stamp = None
+    if reuse is not None and stamp is not None and reuse.stamp == stamp:
+        return reuse
     journal = _read_journal(path)
     if journal is None:
         return None
     try:
-        return JournalStorage(_JournalSnapshot(journal[1]))
+        return JournalCapture(stamp, JournalStorage(_JournalSnapshot(journal[1])))
     except Exception as exc:
         raise StudyStorageUnavailableError(
             f"Journal storage {path} could not be replayed."
         ) from exc
 
 
-def _journal_changed_error(
-    path: Path, change: str, *, backup: Path | None = None
-) -> IncompleteJournalRecordError:
-    """Refuse a repair or append because the journal changed under it.
+def _truncate_incomplete_journal_record(lock: _JournalLock) -> int | None:
+    """Cut a journal's incomplete final record; the caller holds its lock.
 
-    :param Path path: Journal file.
-    :param str change: What happened to the journal.
-    :param Path | None backup: Where the repair saved the journal, if it had, defaults to None.
-    :return IncompleteJournalRecordError: Error routed to a retry.
-    """
-    outcome = (
-        ""
-        if backup is None
-        else f", so its incomplete final record was not truncated. The journal as it was is saved at {backup}"
-    )
-    return IncompleteJournalRecordError(
-        f"Journal storage {path} {change}{outcome}.", action=OperatorAction.RETRY
-    )
-
-
-def _truncate_incomplete_journal_record(lock: _JournalLock) -> tuple[Path, int] | None:
-    """Back up a journal, then cut its incomplete final record; the caller holds its lock.
+    The cut is one ``ftruncate`` of the locked descriptor, fsynced before any append, so a
+    kill at any point leaves either the damaged journal, which the next writer repairs again,
+    or the repaired one.
 
     :param _JournalLock lock: The held journal lock.
-    :return tuple[Path, int] | None: The backup and the number of bytes removed, or ``None``
-        when the final record had completed by the time the lock was taken.
-    :raises IncompleteJournalRecordError: The backup or truncation failed, or the journal
-        was replaced or changed size while the lock was held.
-    :raises StudyStorageUnavailableError: The journal could not be read, holds a malformed
-        record before its last, or does not replay once repaired.
+    :return int | None: The number of bytes removed, or ``None`` when the final record had
+        completed by the time the lock was taken.
+    :raises IncompleteJournalRecordError: The truncation failed.
+    :raises StudyStorageUnavailableError: The journal could not be read or holds a malformed
+        record before its last.
     """
     path = lock.path
     journal = _read_journal(path)
     if journal is None or journal[2] == len(journal[0]):
         return None
     data, _records, end = journal
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    backup = path.with_name(f"{path.name}.{stamp}.bak")
+    handle = lock._handle
+    assert handle is not None
     try:
-        handle = lock._handle
-        assert handle is not None
-        source = os.fstat(handle.fileno())
-        # The backup carries the journal's permissions, narrowed by the umask.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
-        with os.fdopen(os.open(backup, flags, stat.S_IMODE(source.st_mode)), "wb") as copy:
-            copy.write(data)
-            copy.flush()
-            os.fsync(copy.fileno())
-        fsync_directory(path.parent)
-        if not lock.held():
-            raise _journal_changed_error(
-                path, "was removed or replaced during repair", backup=backup
-            )
-        if os.fstat(handle.fileno()).st_size != len(data):
-            raise _journal_changed_error(path, "changed during repair", backup=backup)
         handle.truncate(end)
         os.fsync(handle.fileno())
     except OSError as exc:
@@ -299,17 +298,7 @@ def _truncate_incomplete_journal_record(lock: _JournalLock) -> tuple[Path, int] 
             f"Journal storage {path} ends with an incomplete record that could not be "
             f"repaired: {exc}"
         ) from exc
-    try:
-        repaired = _read_journal(path)
-        if repaired is None or len(repaired[0]) != end or repaired[2] != end:
-            raise ValueError("the repaired journal does not end at its last complete record")
-        JournalStorage(_JournalSnapshot(repaired[1]))
-    except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Journal storage {path} does not replay after its incomplete final record was "
-            f"removed. The journal as it was is saved at {backup}."
-        ) from exc
-    return backup, len(data) - end
+    return len(data) - end
 
 
 #: Maximum wait for the journal lock during repair, in seconds.
@@ -351,9 +340,10 @@ class _JournalLock(BaseJournalFileLock):
                     if acquired:
                         self._handle = handle
                         if not self.held():
-                            raise _journal_changed_error(
-                                self.path,
-                                "was removed or replaced while its journal lock was being taken",
+                            raise IncompleteJournalRecordError(
+                                f"Journal storage {self.path} was removed or replaced while "
+                                "its journal lock was being taken.",
+                                action=OperatorAction.RETRY,
                             )
                 if acquired:
                     return True
@@ -401,15 +391,13 @@ class _JournalLock(BaseJournalFileLock):
 
 
 def _repair_incomplete_journal_record(storage_url: str) -> None:
-    """Back up and cut a journal's incomplete final record under the journal lock.
-
-    A replacement of the journal pathname during the repair is left in place.
+    """Cut a journal's incomplete final record, which a writer killed mid-append leaves, under the journal lock.
 
     :param str storage_url: Journal URL a caller is about to write through.
-    :raises IncompleteJournalRecordError: The record could not be repaired, the lock stayed
-        held past its wait, or the journal was replaced during the repair.
-    :raises StudyStorageUnavailableError: The journal could not be read, holds a malformed
-        record before its last, or does not replay once repaired.
+    :raises IncompleteJournalRecordError: The record could not be repaired, or the lock stayed
+        held past its wait.
+    :raises StudyStorageUnavailableError: The journal could not be read or holds a malformed
+        record before its last.
     """
     path = journal_file_path(storage_url)
     journal = _read_journal(path)
@@ -422,21 +410,14 @@ def _repair_incomplete_journal_record(storage_url: str) -> None:
     lock = _JournalLock(path, timeout=_JOURNAL_LOCK_WAIT_SECONDS)
     lock.acquire()
     try:
-        repaired = _truncate_incomplete_journal_record(lock)
-        if not lock.held():
-            raise _journal_changed_error(
-                path, "was removed or replaced during repair; the replacement was left in place"
-            )
+        dropped = _truncate_incomplete_journal_record(lock)
     finally:
         lock.release()
-    if repaired is not None:
-        backup, dropped = repaired
+    if dropped is not None:
         log.warning(
-            "Repaired journal storage %s: removed an incomplete final record of %d bytes; "
-            "the journal as it was is saved at %s.",
+            "Repaired journal storage %s: removed an incomplete final record of %d bytes.",
             path,
             dropped,
-            backup,
         )
 
 
@@ -476,7 +457,7 @@ def refuse_unsupported_schemas(studies: Iterable[tuple[str, object, bool]]) -> N
         )
 
 
-def _scan_ledger_format(storage_url: str) -> None:
+def _scan_ledger_format(storage_url: str) -> JournalCapture | None:
     """Refuse a journal holding any PhaseSweep study of another format, without writing.
 
     Every PhaseSweep-shaped study counts, including other experiments'.
@@ -484,10 +465,12 @@ def _scan_ledger_format(storage_url: str) -> None:
     :param str storage_url: Journal URL.
     :raises StudyStorageUnavailableError: The journal could not be read or replayed.
     :raises StudySchemaMismatchError: A PhaseSweep study has another format.
+    :return JournalCapture | None: The replay the scan checked, or ``None`` without a journal.
     """
-    snapshot = _journal_snapshot(storage_url)
-    if snapshot is None:
-        return
+    capture = _journal_snapshot(storage_url)
+    if capture is None:
+        return None
+    snapshot = capture.storage
     refuse_unsupported_schemas(
         (
             study.study_name,
@@ -497,6 +480,7 @@ def _scan_ledger_format(storage_url: str) -> None:
         for study in snapshot.get_all_studies()
         if "::" in study.study_name
     )
+    return capture
 
 
 def _load_snapshot_study(
@@ -526,37 +510,51 @@ def _load_snapshot_study(
     return study
 
 
-def _phase_studies(
-    storage: optuna.storages.BaseStorage,
-    experiment_name: str,
-    phase_name: str,
-    *,
-    addressed: optuna.Study | None = None,
-) -> tuple[optuna.Study, ...]:
-    """Load every study of one phase from one storage, whatever values each was addressed by.
+def _study_names_by_phase(
+    storage: optuna.storages.BaseStorage, experiment_name: str
+) -> dict[str, list[str]]:
+    """List a storage's studies once and index the experiment's by phase, whatever values each was addressed by.
 
     :param optuna.storages.BaseStorage storage: A captured ledger or a live study's storage.
     :param str experiment_name: The experiment.
-    :param str phase_name: The phase, configured or historical.
-    :param optuna.Study | None addressed: A study of the phase already loaded from ``storage``,
-        reused as is, defaults to None.
-    :return tuple[optuna.Study, ...]: The studies, oldest first.
-    :raises StudyStorageUnavailableError: The storage could not be read.
-    :raises StudySchemaMismatchError: A study has another format.
+    :return dict[str, list[str]]: Each phase's study names, oldest first; configured or historical.
+    :raises StudyStorageUnavailableError: The storage could not be listed.
     """
     try:
         summaries = sorted(storage.get_all_studies(), key=lambda study: study._study_id)
     except Exception as exc:
         raise StudyStorageUnavailableError(
-            f"The studies of phase {phase_name!r} could not be listed from their storage."
+            f"The studies of experiment {experiment_name!r} could not be listed from their storage."
         ) from exc
-    studies: list[optuna.Study] = []
+    names: dict[str, list[str]] = {}
     for summary in summaries:
-        if _study_phase(summary.study_name) != (experiment_name, phase_name):
-            continue
-        if addressed is not None and summary.study_name == addressed.study_name:
+        owner = _study_phase(summary.study_name)
+        if owner is not None and owner[0] == experiment_name:
+            names.setdefault(owner[1], []).append(summary.study_name)
+    return names
+
+
+def _phase_studies(
+    storage: optuna.storages.BaseStorage,
+    names: Iterable[str],
+    *,
+    addressed: optuna.Study | None = None,
+) -> tuple[optuna.Study, ...]:
+    """Load the named studies of one phase from one storage.
+
+    :param optuna.storages.BaseStorage storage: A captured ledger or a live study's storage.
+    :param Iterable[str] names: The phase's study names, from :func:`_study_names_by_phase`.
+    :param optuna.Study | None addressed: A study of the phase already loaded from ``storage``,
+        reused as is, defaults to None.
+    :return tuple[optuna.Study, ...]: The studies, in ``names`` order.
+    :raises StudyStorageUnavailableError: A study could not be read.
+    :raises StudySchemaMismatchError: A study has another format.
+    """
+    studies: list[optuna.Study] = []
+    for name in names:
+        if addressed is not None and name == addressed.study_name:
             studies.append(addressed)
-        elif (study := _load_snapshot_study(storage, summary.study_name)) is not None:
+        elif (study := _load_snapshot_study(storage, name)) is not None:
             studies.append(study)
     return tuple(studies)
 
@@ -571,7 +569,8 @@ def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     owner = _study_phase(study.study_name)
     if owner is None:
         return (study,)
-    return _phase_studies(study._storage, *owner, addressed=study)
+    names = _study_names_by_phase(study._storage, owner[0]).get(owner[1], ())
+    return _phase_studies(study._storage, names, addressed=study)
 
 
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
@@ -652,7 +651,7 @@ def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
     _scan_ledger_format(locator)
     _repair_incomplete_journal_record(locator)
     snapshot = _journal_snapshot(locator)
-    study = None if snapshot is None else _load_snapshot_study(snapshot, study_name)
+    study = None if snapshot is None else _load_snapshot_study(snapshot.storage, study_name)
     return None if study is None else _open_live(locator, [study])[0]
 
 
@@ -757,16 +756,18 @@ def read_every_phase_study(
     """
     phases = tuple(phase_names)
     failure = ledger.format_scan_failure
+    snapshot: optuna.storages.BaseStorage | None = None
+    names: dict[str, list[str]] = {}
     try:
         if failure is not None:
             raise type(failure).rewrap(failure, str(failure)) from failure
-        snapshot: optuna.storages.BaseStorage | None
         if ledger.storage_url is not None:
-            snapshot = _journal_snapshot(ledger.storage_url)
+            capture = _journal_snapshot(ledger.storage_url, ledger.journal)
+            snapshot = None if capture is None else capture.storage
         elif isinstance(ledger, ClaimedLedger):
             snapshot = ledger.memory_storage
-        else:
-            snapshot = None
+        if snapshot is not None:
+            names = _study_names_by_phase(snapshot, ledger.experiment.experiment)
     except StudySchemaMismatchError:
         raise
     except Exception as exc:
@@ -779,9 +780,7 @@ def read_every_phase_study(
     for name in phases:
         try:
             result[name] = (
-                []
-                if snapshot is None
-                else list(_phase_studies(snapshot, ledger.experiment.experiment, name))
+                [] if snapshot is None else list(_phase_studies(snapshot, names.get(name, ())))
             )
         except StudySchemaMismatchError:
             raise
@@ -823,11 +822,12 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
         artifact_root=_artifact_root_identity(experiment),
         binding_state=binding_state,
         format_scan_failure=None,
+        journal=None,
     )
     if ledger.storage_url is None:
         return ledger
     try:
-        _scan_ledger_format(ledger.storage_url)
+        return replace(ledger, journal=_scan_ledger_format(ledger.storage_url))
     except StudyStorageUnavailableError as exc:
         if binding_state == "unbound":
             raise
@@ -840,7 +840,6 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
             cause,
         )
         return replace(ledger, format_scan_failure=exc)
-    return ledger
 
 
 # mkdir fails with these when the configured path itself is unusable.
@@ -868,8 +867,8 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
     """
     if ledger.format_scan_failure is not None:
         assert ledger.storage_url is not None
-        _scan_ledger_format(ledger.storage_url)
-        ledger = replace(ledger, format_scan_failure=None)
+        journal = _scan_ledger_format(ledger.storage_url)
+        ledger = replace(ledger, format_scan_failure=None, journal=journal)
     repair_incomplete_journal_record(ledger)
     experiment = ledger.experiment
     try:
@@ -920,6 +919,7 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         artifact_root=ledger.artifact_root,
         binding_state="bound",
         format_scan_failure=None,
+        journal=ledger.journal,
         studies=MappingProxyType(loaded),
         memory_storage=optuna.storages.InMemoryStorage() if ledger.storage_url is None else None,
     )

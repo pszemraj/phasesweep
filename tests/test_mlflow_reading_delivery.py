@@ -297,3 +297,41 @@ def test_an_older_distinct_reading_lost_to_a_kill_reaches_the_runs_metric_histor
     sent = len(uploads)
     assert publication.sync_tracking(restored)["pending"] == 0
     assert len(uploads) == sent
+
+
+@pytest.mark.integration
+def test_a_generation_published_from_a_later_phase_delivers_its_winners(tmp_path, monkeypatch):
+    """A phase skipped for want of a published winner owes no winner record and blocks no other."""
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    config.update(storage="auto")
+    config["phases"][1]["inherits"] = []
+    experiment = Experiment.model_validate(config)
+    reports: list[TerminalReport] = []
+    winners = run_experiment(experiment, from_phase="rate", terminal_callback=reports.append)
+    assert list(winners) == ["rate"]
+    sent = {upload["name"] for upload in uploads}
+    assert "winner-rate" in sent and "generation" in sent and "winner-depth" not in sent
+    assert publication.delivery_counts(experiment, reports[0].generation_id).pending == 0
+
+
+@pytest.mark.integration
+def test_a_repeats_winner_reference_names_its_reducer_and_member_runs(tmp_path, monkeypatch):
+    """The reduced metric of a repeat group is sent with its reducer and every member's run."""
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    config["trainer_config"]["seed"] = 0
+    config.update(storage="auto", phases=config["phases"][:1])
+    config["phases"][0].update(
+        search_space={}, n_trials=2, repeats={"key": "seed", "values": [0, 1], "reduce": "mean"}
+    )
+    experiment = Experiment.model_validate(config)
+    assert run_experiment(experiment)["depth"].metric == 1.0
+    sent = {upload["name"]: upload["projection"]["summary"] for upload in uploads}
+    members = sorted(
+        upload["binding"]["run_id"] for upload in uploads if upload["name"].startswith("attempt-")
+    )
+    assert len(members) == 2
+    reference = sent["winner-depth"]
+    assert (reference["reduce"], sorted(reference["member_run_ids"])) == ("mean", members)
+    assert sent["generation"]["phases"]["depth"] == {
+        key: value for key, value in reference.items() if key != "phase"
+    }

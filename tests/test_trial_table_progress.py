@@ -70,7 +70,7 @@ def _heading_and_rows(
     for trial in trials:
         study.add_trial(trial)
     experiment = make_experiment(phases=[phase], metric=_metric())
-    table = _trial_table(experiment, phase, study.get_trials(deepcopy=False), None)
+    table = _trial_table(experiment, phase, study, None)
     tables = TrialTables(
         experiment="t",
         published_generation_id=None,

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -23,7 +22,7 @@ from phasesweep.engine.paths import (
     _artifact_root_identity,
     _experiment_dir,
 )
-from phasesweep.engine.publication import usable_publication
+from phasesweep.engine.publication import published_trial_ref, usable_publication
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.errors import (
     FRESH_STUDY,
@@ -36,6 +35,7 @@ from phasesweep.runtime.files import atomic_write_text, storage_locator
 from phasesweep.runtime.json import (
     JsonObject,
     RecordFormatError,
+    json_text,
     strict_json_loads,
     versioned_object,
 )
@@ -229,10 +229,7 @@ def _write_artifact_root_binding(experiment: Experiment) -> None:
     """
     expected = _artifact_root_binding_payload(experiment)
     try:
-        atomic_write_text(
-            _artifact_root_binding_path(experiment),
-            json.dumps(expected, sort_keys=True) + "\n",
-        )
+        atomic_write_text(_artifact_root_binding_path(experiment), json_text(expected))
     except OSError as exc:
         raise ArtifactRootConflictError(
             f"Could not bind fresh artifact root {expected['artifact_root']!r} to "
@@ -308,7 +305,9 @@ def _check_published_phase_studies(
         if (winner := validated.winners.get(phase_name)) is None:
             continue
         try:
-            missing = published_history_issue(loaded.get(phase_name, ()), winner.trial_ref)
+            missing = published_history_issue(
+                loaded.get(phase_name, ()), published_trial_ref(winner)
+            )
         except Exception as exc:
             raise StudyStorageUnavailableError.rewrap(
                 exc,

@@ -8,7 +8,7 @@ the ledger rather than from the current config's schedule, which an edit after t
 change: an interrupted draw no finished row measured
 (:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
 (:func:`phasesweep.engine.state._unreplaced_attempts`), the directory a launch continues (:func:`phasesweep.engine.trial_dirs._expected_trial_dir_name`), and
-the trial selection picks (:func:`phasesweep.engine.selection.select_winner`).
+the trial selection picks (:func:`phasesweep.engine.selection.rank_study`).
 
 A confirmed prune holds the experiment lock, copies the files a reading reads into the scoring
 attempt's retained evidence, then renames the directory into ``<phase>/.pruning/`` and removes it.
@@ -23,6 +23,7 @@ import os
 import shutil
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache, partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
 
@@ -51,12 +52,10 @@ from phasesweep.engine.paths import (
     _winner_paths,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.publication_validation import _read_pointer_target, _validate_generation
-from phasesweep.engine.repeats import evidence_members, recorded_repeat_axis, repeat_axis
-from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
+from phasesweep.engine.publication import _read_pointer_target, _validate_generation
+from phasesweep.engine.selection import rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    _recorded_identity,
     _recorded_trial_dir,
     _unreplaced_attempts,
 )
@@ -321,13 +320,8 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
     """
     found = _PhaseRows(producing_attempts(studies))
     for study in studies:
-        identity = _recorded_identity(study)
-        axis = (
-            repeat_axis(phase.repeats, phase.sampler.type)
-            if identity is None
-            else recorded_repeat_axis(identity)
-        )
-        trials = study.get_trials(deepcopy=False)
+        ranking = rank_study(study, experiment, phase)
+        trials = ranking.trials
         numbered = {trial.number: trial for trial in trials}
         names: dict[int, str] = {}
         for trial in trials:
@@ -339,19 +333,11 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
             if recorded is not None:
                 names[trial.number] = recorded.name
                 found.rows.setdefault(recorded.name, []).append(trial)
-        try:
-            selected = select_winner(
-                study, experiment, phase_name=phase.name, emit_advisories=False
-            )
-        except NoFeasibleTrialError:
-            selected = None
-        if selected is not None:
-            label = "current winner" if axis is None else "member of the winning repeat group"
-            for member in evidence_members(selected):
-                found.keep(member.trial_dir, label)
-        if axis is not None:
-            for number in _rank_groups(trials, experiment, axis).incomplete_group:
-                found.keep(names.get(number), "member of an incomplete repeat group")
+        label = "current winner" if ranking.groups is None else "member of the winning repeat group"
+        for member, _ in ranking.members:
+            found.keep(names.get(member.number), label)
+        for number in () if ranking.groups is None else ranking.groups.incomplete_group:
+            found.keep(names.get(number), "member of an incomplete repeat group")
         unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
         unreplaced = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
         for trial in trials:
@@ -599,14 +585,15 @@ def _retain_results(
     experiment: Experiment,
     phase: Phase,
     entry: PruneEntry,
-    producing_configs: dict[str, Experiment],
+    producing_config: Callable[[str], Experiment],
 ) -> None:
     """Copy into the attempts' retained evidence what a later reading reads from a directory.
 
     :param Experiment experiment: Current config, whose readers name the files.
     :param Phase phase: The phase, whose gates name files too.
     :param PruneEntry entry: A directory to delete.
-    :param dict[str, Experiment] producing_configs: Generation configs already read for this prune.
+    :param Callable[[str], Experiment] producing_config: This prune's cached loader of a
+        generation's config.
     :raises PhaseSweepError: A file the last attempt's reading reads could not be kept.
     :raises OSError: A file could not be read or copied.
     """
@@ -614,11 +601,7 @@ def _retain_results(
     launch = entry.last_measured
     if launch is None:
         return
-    if launch.generation not in producing_configs:
-        producing_configs[launch.generation] = _load_generation_experiment(
-            _experiment_dir(experiment), launch.generation
-        )
-    producing = producing_configs[launch.generation]
+    producing = producing_config(launch.generation)
     attempt_dir = _attempt_dir(entry.path.parent, launch.attempt_id)
     # Gates that test artifacts without reading a value from them stay with the directory.
     paths = read_paths(experiment, phase) | read_paths(producing, producing.phase(phase.name))
@@ -669,13 +652,13 @@ def prune_trial_directories(
             for path, size in phase.leftovers:
                 _remove_tree(path)
                 deleted(path, size)
-        producing_configs: dict[str, Experiment] = {}
+        producing_config = cache(partial(_load_generation_experiment, _experiment_dir(experiment)))
         for phase in plan.phases:
             pruning = _phase_dir(experiment, phase.phase.name) / PRUNING_DIR
             for entry in phase.entries:
                 if entry.kept is not None:
                     continue
-                _retain_results(experiment, phase.phase, entry, producing_configs)
+                _retain_results(experiment, phase.phase, entry, producing_config)
                 pruning.mkdir(exist_ok=True)
                 moved = pruning / entry.path.name
                 entry.path.rename(moved)

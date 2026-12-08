@@ -6,8 +6,10 @@ import dataclasses
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -27,6 +29,7 @@ from phasesweep.tracking.mlflow import (
     _find,
 )
 from phasesweep.tracking.models import MlflowSettings
+from tests import tracking_helpers
 from tests.tracking_helpers import (
     attempt_identity,
     bind_mlflow_attempt,
@@ -37,6 +40,39 @@ from tests.tracking_helpers import (
     resolve_creations,
     run_mlflow_worker_in_process,
 )
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_mlflow_http_server_uses_parent_death_hook_only_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    """Start the server with the host's available launch hook and always clean up on exit."""
+    store = tmp_path / "migrated.db"
+    store.touch()
+    process = Mock()
+    popen = Mock(return_value=process)
+    sock = Mock()
+    sock.getsockname.return_value = ("127.0.0.1", 5000)
+    monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(MlflowClient=Mock()))
+    monkeypatch.setattr(tracking_helpers, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(tracking_helpers, "subprocess", SimpleNamespace(Popen=popen))
+    monkeypatch.setattr(
+        tracking_helpers, "socket", SimpleNamespace(socket=lambda: nullcontext(sock))
+    )
+    urlopen = Mock(return_value=nullcontext(SimpleNamespace(status=200)))
+    monkeypatch.setattr(
+        tracking_helpers, "urllib", SimpleNamespace(request=SimpleNamespace(urlopen=urlopen))
+    )
+    monkeypatch.setattr(tracking_helpers, "console_script", lambda name: tmp_path / name)
+
+    with tracking_helpers.mlflow_http_server(tmp_path, store):
+        pass
+
+    process.terminate.assert_called_once_with()
+    process.wait.assert_called_once_with(timeout=15)
+    popen.assert_called_once()
+    hook = tracking_helpers._die_with_parent if platform == "linux" else None
+    assert popen.call_args.kwargs.get("preexec_fn") is hook
 
 
 def spec(selection="last", **kwargs):
@@ -92,6 +128,9 @@ def test_invalid_history(history):
         ("databricks://WorkProfile", True),
         ("http://localhost:5000", True),
         ("databricks://Work Profile", False),
+        ("http://@localhost:5000", False),
+        ("http://:@localhost:5000", False),
+        ("databricks://@WorkProfile", False),
     ],
 )
 def test_native_target_spelling(uri, accepted):
@@ -330,14 +369,36 @@ def test_mlflow_published_keys_validated_only_with_target(
         assert "depth" in message
 
 
+@pytest.mark.parametrize("field", ["objective", "constraint", "metrics", "params", "tags"])
+def test_mlflow_reads_refuse_the_phasesweep_namespace(tmp_path, field):
+    """Every MLflow read spec refuses a name PhaseSweep itself writes onto the run."""
+    key = "phasesweep.objective"
+    config = native_experiment(tmp_path).model_dump()
+    gate = {"type": "mlflow_required", field: [key]}
+    if field == "objective":
+        config["metric"]["extractor"]["metric_key"] = key
+    elif field == "constraint":
+        config["constraints"][0]["extractor"]["metric_key"] = key
+    else:
+        config["phases"][0]["gates"] = [gate]
+    with pytest.raises(ValidationError) as caught:
+        Experiment.model_validate(config)
+    message = str(caught.value)
+    assert repr(key) in message
+    assert "written by PhaseSweep" in message
+
+
 _ABSENT = {"found": False}
 
 
 def _write_pending(path, identity):
+    from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
     from phasesweep.tracking import session
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    session.write_record(path, {"schema_version": 1, "identity": identity, "run_name": "r"})
+    session.write_record(
+        path, {"schema_version": MLFLOW_RECORD_SCHEMA_VERSION, "identity": identity}
+    )
     return path
 
 
@@ -625,3 +686,13 @@ def test_missing_mlflow_step_names_requested_and_available_steps() -> None:
         select_observation(history, spec("step", step=5))
     assert "loss" in str(failure.value) and "5" in str(failure.value)
     assert "[0, 2, 10]" in str(failure.value)
+
+
+def test_env_tracking_uri_conflicts_only_with_a_different_target(tmp_path):
+    """An env tracking URI that normalizes to the configured one is no conflict; another target is."""
+    config = native_experiment(tmp_path).model_dump()
+    config["env"] = {"MLFLOW_TRACKING_URI": "HTTP://127.0.0.1:5000/"}
+    Experiment.model_validate(config)
+    config["env"] = {"MLFLOW_TRACKING_URI": "http://127.0.0.1:5001"}
+    with pytest.raises(ValidationError, match="env.MLFLOW_TRACKING_URI conflicts"):
+        Experiment.model_validate(config)

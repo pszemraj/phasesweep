@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import platform
@@ -15,7 +14,8 @@ import optuna
 from pydantic.main import IncEx
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS
-from phasesweep.config.models import Experiment, Phase, _wandb_query
+from phasesweep.config.composition import effective_inherited, parent_layer
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.growth import _GrowthVerdict, _search_space_growth, describe_gains
@@ -34,14 +34,14 @@ from phasesweep.errors import (
     restore_or_new_study,
     short_digest,
 )
-from phasesweep.evidence.models import WANDB_DESTINATION_ENV
+from phasesweep.evidence.models import WANDB_DESTINATION_ENV, compile_wandb_query
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
     FINGERPRINT_SCHEMA_VERSION,
     PHASE_IDENTITY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, json_object
-from phasesweep.runtime.terminal import plural
+from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
+from phasesweep.runtime.terminal import PhaseWarning, plural
 
 log = logging.getLogger(__name__)
 
@@ -91,18 +91,6 @@ def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
     }
 
 
-def _semantic_payload_digest(payload: object) -> str:
-    """Return the canonical SHA-256 digest of a semantic payload.
-
-    The encoding is hashed into stored fingerprints, so changing it changes recorded hashes.
-
-    :param object payload: The JSON-compatible payload.
-    :return str: Hex digest of the canonical compact JSON.
-    """
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
-    return hashlib.sha256(encoded).hexdigest()
-
-
 def _trainer_core(experiment: Experiment) -> JsonObject:
     """Return the experiment-level fields that say what a trainer ran and where it logged.
 
@@ -149,7 +137,7 @@ def _experiment_reading(experiment: Experiment) -> JsonObject:
     reading = experiment.model_dump(
         mode="json", include=set(_EXPERIMENT_READING), exclude=_EXPERIMENT_READING
     )
-    return json_object(json.loads(json.dumps(reading, default=str)))
+    return json_object(reading)
 
 
 def reading_settings(experiment: Experiment, phase: Phase) -> JsonObject:
@@ -213,7 +201,7 @@ def _experiment_semantic_fingerprint(
         "bounds": selection_bounds(experiment.metric, experiment.constraints),
         "phases": _semantic_phase_plan(experiment.phases[:phase_count]),
     }
-    return _semantic_payload_digest(payload)
+    return canonical_json_sha256(payload)
 
 
 def _recorded_config_matches(
@@ -269,35 +257,18 @@ def _semantic_phase_dump(phase: Phase) -> JsonObject:
     return dump
 
 
-def _inherited_override_suppliers(
-    phase: Phase, inherited_winners: Mapping[str, Winner]
-) -> dict[str, str]:
-    """Name the last parent supplying each key.
-
-    :param Phase phase: The phase whose inheritance order applies.
-    :param Mapping[str, Winner] inherited_winners: Parent winners supplying overrides.
-    :return dict[str, str]: Parent by override key.
-    """
-    return {
-        key: parent
-        for parent in phase.inherits
-        for key in inherited_winners[parent].effective_overrides
-    }
-
-
 def _inherited_override_payload(
     phase: Phase, inherited_winners: Mapping[str, Winner]
 ) -> JsonObject:
-    """Return the parent layer of a trial's composed overrides.
+    """Return the parent layer of a trial's composed overrides from the parents' winners.
 
-    :param Phase phase: The phase whose local keys and inheritance precedence apply.
+    :param Phase phase: The phase whose inheritance precedence applies.
     :param Mapping[str, Winner] inherited_winners: Parent winners supplying overrides.
     :return JsonObject: Parent values, including keys the phase replaces.
     """
-    return {
-        key: inherited_winners[parent].effective_overrides[key]
-        for key, parent in _inherited_override_suppliers(phase, inherited_winners).items()
-    }
+    return parent_layer(
+        phase, {name: winner.effective_overrides for name, winner in inherited_winners.items()}
+    )
 
 
 def _inherited_values(phase: Phase, inherited: Mapping[str, object]) -> JsonObject:
@@ -307,21 +278,8 @@ def _inherited_values(phase: Phase, inherited: Mapping[str, object]) -> JsonObje
     :param Mapping[str, object] inherited: The parent layer before local overrides.
     :return JsonObject: Effective inherited values by key, in JSON representation.
     """
-    local_keys = _local_keys(phase)
-    values = {key: value for key, value in inherited.items() if key not in local_keys}
+    values = effective_inherited(phase, inherited)
     return json_object(json.loads(json.dumps(values, default=str)))
-
-
-def _local_keys(phase: Phase) -> set[str]:
-    """Return the trainer keys a phase sets itself, which no parent's value reaches.
-
-    :param Phase phase: The phase.
-    :return set[str]: Its fixed, searched and repeat keys.
-    """
-    local_keys = set(phase.fixed_overrides) | phase.search_space.keys()
-    if phase.repeats is not None:
-        local_keys.add(phase.repeats.key)
-    return local_keys
 
 
 #: Hex digits of the address digest in a study name.
@@ -337,7 +295,7 @@ def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[st
     :return str: The study name.
     """
     namespace = _phase_namespace(experiment.experiment, phase.name)
-    digest = _semantic_payload_digest(
+    digest = canonical_json_sha256(
         {
             "inherited": _inherited_values(phase, inherited),
             "reading": reading_settings(experiment, phase),
@@ -375,7 +333,7 @@ def _identity_payload(
     :param Mapping[str, object] inherited: The parent layer of the phase's overrides.
     :return JsonObject: The payload in its hashed JSON form.
     """
-    payload = {
+    payload: JsonObject = {
         "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
         **_trainer_core(experiment),
         "phase": {
@@ -384,13 +342,10 @@ def _identity_payload(
         "inherited_effective_overrides": _inherited_values(phase, inherited),
         READING_KEY: reading_settings(experiment, phase),
     }
-    if _wandb_query(experiment, phase.gates) is not None:
-        payload["env"] = {
-            name: value
-            for name, value in experiment.env.items()
-            if name not in WANDB_DESTINATION_ENV
-        }
-    return json_object(json.loads(json.dumps(payload, default=str)))
+    if compile_wandb_query(experiment, phase.gates) is not None:
+        env = experiment.env.items()
+        payload["env"] = {name: value for name, value in env if name not in WANDB_DESTINATION_ENV}
+    return payload
 
 
 def _phase_fingerprint(
@@ -405,7 +360,7 @@ def _phase_fingerprint(
     :param dict[str, Winner] inherited_winners: Parent winners supplying inherited overrides.
     :return str: SHA-256 of the canonical payload.
     """
-    return _semantic_payload_digest(
+    return canonical_json_sha256(
         _identity_payload(experiment, phase, _inherited_override_payload(phase, inherited_winners))
     )
 
@@ -656,11 +611,13 @@ def _verify_fingerprint(
     if verdict.record is not None:
         if verdict.rebound_from is not None:
             log.warning(
-                "Rebinding the fingerprint of empty study %s (%s -> %s): no trial "
-                "ever ran under the previous config.",
-                study.study_name,
-                short_digest(verdict.rebound_from),
-                short_digest(verdict.fingerprint),
+                PhaseWarning(
+                    phase.name,
+                    f"Rebinding the fingerprint of empty study {study.study_name} "
+                    f"({short_digest(verdict.rebound_from)} -> "
+                    f"{short_digest(verdict.fingerprint)}): no trial ever ran under the "
+                    "previous config.",
+                )
             )
         if verdict.gained:
             log.info(
@@ -711,7 +668,7 @@ def _judge_record(
     :return _IdentityVerdict: The current fingerprint and the record to write, if any.
     """
     payload = _identity_payload(experiment, phase, inherited)
-    fingerprint = _semantic_payload_digest(payload)
+    fingerprint = canonical_json_sha256(payload)
     space = _payload_search_space(payload)
     fresh = _identity_record(fingerprint, payload, [{"search_space": space, "first_position": 0}])
     if record is None:
@@ -883,7 +840,7 @@ def _mismatch_refusal(
         way_forward = NEW_STUDY_STEP
         found = (
             f" (fingerprint {short_digest(existing)} != "
-            f"{short_digest(_semantic_payload_digest(payload))})."
+            f"{short_digest(canonical_json_sha256(payload))})."
         )
     else:
         found = f". Changed: {format_changed_keys(changes)}."

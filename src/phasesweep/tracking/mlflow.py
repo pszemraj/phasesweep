@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import time
@@ -12,14 +11,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Protocol
 
-from phasesweep.runtime.files import private_atomic_write_text
 from phasesweep.runtime.json import (
     JsonObject,
     json_map,
     json_object,
     json_required,
 )
-from phasesweep.runtime.remote_worker import report_reserve, run_worker
+from phasesweep.runtime.remote_worker import (
+    error_chain,
+    http_status,
+    report_reserve,
+    run_worker,
+    serve_worker,
+)
 from phasesweep.runtime.time import utc_now_iso
 from phasesweep.tracking.records import (
     OUTCOME_TAG,
@@ -499,9 +503,7 @@ def _error_code(exc: BaseException) -> object:
     :param BaseException exc: SDK or transport failure.
     :return object: The code, or ``None`` when the failure carries none.
     """
-    return getattr(exc, "error_code", None) or getattr(
-        getattr(exc, "response", None), "status_code", None
-    )
+    return getattr(exc, "error_code", None) or http_status(exc)
 
 
 def _failure_cause(exc: BaseException) -> str:
@@ -1032,45 +1034,29 @@ def _dispatch(request: JsonObject) -> JsonObject:
     raise ValueError("Unknown internal MLflow operation.")
 
 
-class _Arguments(argparse.Namespace):
-    """Private request and response paths."""
+def respond(request_path: Path) -> JsonObject:
+    """Answer one request without the SDK's error text, which may hold secrets.
 
-    request: Path
-    response: Path
-
-
-def main(argv: list[str] | None = None) -> int:
-    """Run one request and write its response without the SDK's error text, which may hold secrets.
-
-    :param list[str] | None argv: Private request/response paths.
-    :return int: Zero after a structured response, 130 on interruption.
+    :param Path request_path: Private request file.
+    :return JsonObject: The response, whose ``status`` names the outcome.
     """
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
-    )
-    parser.add_argument("request", type=Path)
-    parser.add_argument("response", type=Path)
-    args = parser.parse_args(argv, namespace=_Arguments())
-    request = json_object(json.loads(args.request.read_text(encoding="utf-8")))
-    response: JsonObject
+    request = json_object(json.loads(request_path.read_text(encoding="utf-8")))
     try:
-        response = {"status": "ok", "result": _dispatch(request)}
+        return {"status": "ok", "result": _dispatch(request)}
     except ImportError as exc:
         missing = exc.name or "an optional dependency"
-        response = {
+        return {
             "status": "unavailable",
             "message": "MLflow requires phasesweep[mlflow] in the controller environment."
             if missing.partition(".")[0] == "mlflow"
             else f"MLflow {request['action']} needs Python module {missing!r}, which is not installed in the controller environment.",
         }
     except OperationOutcomeUnknownError as exc:
-        response = {"status": "unknown", "message": str(exc)}
+        return {"status": "unknown", "message": str(exc)}
     except ObjectiveMissingError as exc:
-        response = {"status": "objective_missing", "message": str(exc)}
+        return {"status": "objective_missing", "message": str(exc)}
     except (ValueError, TimeoutError) as exc:
-        response = {"status": "error", "message": str(exc)}
-    except KeyboardInterrupt:
-        return 130
+        return {"status": "error", "message": str(exc)}
     except Exception as exc:
         from mlflow.exceptions import MlflowException
         from requests.exceptions import RequestException
@@ -1081,12 +1067,10 @@ def main(argv: list[str] | None = None) -> int:
         # artifact upload carries no secrets; the exception text may.
         code = _error_code(exc)
         cause = _failure_cause(exc)
-        failure: BaseException | None = exc
-        while failure is not None and not isinstance(failure, ConnectionRefusedError):
-            failure = failure.__cause__ or failure.__context__
+        refused = next((e for e in error_chain(exc) if isinstance(e, ConnectionRefusedError)), None)
         advice: str | None
-        if isinstance(failure, ConnectionRefusedError):
-            cause = _failure_cause(failure)
+        if refused is not None:
+            cause = _failure_cause(refused)
             advice = "check tracking_uri"
         elif code in {"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", 404}:
             advice = "the experiment or run no longer exists"
@@ -1101,18 +1085,16 @@ def main(argv: list[str] | None = None) -> int:
         # A refused connection, a request that got no response, or a server error that is not
         # a verdict on the experiment, run or value leaves the request unanswered.
         unanswered = (
-            isinstance(failure, ConnectionRefusedError)
+            refused is not None
             or (isinstance(exc, RequestException) and exc.response is None)
             or (isinstance(exc, MlflowException) and code not in _ANSWERED_CODES)
         )
-        response = {
+        return {
             "status": "unavailable" if unanswered else "error",
             "message": f"MLflow {request['action']} failed ({cause})"
             + (f"; {advice}." if advice else "."),
         }
-    private_atomic_write_text(args.response, json.dumps(response, allow_nan=False))
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(serve_worker(__doc__, respond))

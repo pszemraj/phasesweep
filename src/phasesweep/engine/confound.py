@@ -952,8 +952,9 @@ def _survivorship_remedy(*, persistent: bool, dependents: Sequence[str]) -> str:
     if not persistent:
         return f"Fix the failure and rerun; {STORAGE_NULL_KEEPS_NOTHING}."
     step = (
-        "Fix the failure, then raise the phase's n_trials and rerun: a grid or fixed "
-        "configuration retries its failed cells, and another sampler draws new configurations."
+        "Fix the failure, then raise the phase's n_trials and rerun: a grid, a fixed "
+        "configuration and seeded random repeats retry their failed attempts, and another "
+        "sampler draws new configurations."
     )
     if dependents:
         step += (

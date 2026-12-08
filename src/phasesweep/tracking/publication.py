@@ -24,7 +24,7 @@ from phasesweep.errors import (
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, json_object, json_path
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
-from phasesweep.runtime.terminal import REPORT_LOGGER, ReportText, plural
+from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportText, plural
 from phasesweep.tracking.projections import (
     _accepted_projection,
     _projection,
@@ -72,7 +72,8 @@ if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
     from phasesweep.engine.generation import _RecordedGeneration
     from phasesweep.engine.ledger import ValidatedLedger
-    from phasesweep.engine.publication_validation import ValidatedPublication
+    from phasesweep.engine.publication import ValidatedPublication
+    from phasesweep.engine.repeats import RepeatsRecord
     from phasesweep.tracking.records import DeliveryRecord, Projection, PublishAction, RunBinding
 
 log = logging.getLogger(__name__)
@@ -116,7 +117,7 @@ def _read_delivery(path: Path) -> _Delivery:
                 ("finish", finish is None or isinstance(finish, str)),
                 ("source", isinstance(source, dict)),
                 ("binding", isinstance(binding, dict)),
-                ("projection", isinstance(timestamp, int) and not isinstance(timestamp, bool)),
+                ("projection", type(timestamp) is int),
             )
             if not ok
         ),
@@ -237,7 +238,7 @@ def _bind_summaries(
     :raises ProcessCleanupUncertainError: A creation worker's cleanup is uncertain.
     :raises PublicationIntegrityError: A generation's artifacts no longer validate.
     """
-    from phasesweep.engine.publication_validation import _validate_generation
+    from phasesweep.engine.publication import _validate_generation
 
     for generation_id in generation_ids:
         if not tally.sending:
@@ -549,9 +550,11 @@ def _warn_unreadable_phase(phase: str, exc: Exception) -> None:
     :param Exception exc: Why its study could not be read.
     """
     log.warning(
-        "MLflow attempt outcomes of phase %s are unresolved: its study is unreadable (%s).",
-        phase,
-        str(exc).rstrip("."),
+        PhaseWarning(
+            phase,
+            f"MLflow attempt outcomes are unresolved: its study is unreadable "
+            f"({str(exc).rstrip('.')}).",
+        )
     )
 
 
@@ -708,7 +711,8 @@ def _reading_attempts(
             _warn_unreadable_phase(phase, exc)
             continue
         study = study_named(studies, winner.study_name)
-        if study is None:
+        sequence = winner.study_outcome_sequence
+        if study is None or sequence is None:
             continue
         recovered = _cleanup_recovered_trial_numbers(study)
         for trial in study.get_trials(deepcopy=False):
@@ -716,7 +720,7 @@ def _reading_attempts(
             if not isinstance(attempt_id, str) or attempt_id not in bound or attempt_id in trials:
                 continue
             outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-            if outcome is None or outcome.sequence > winner.study_outcome_sequence:
+            if outcome is None or outcome.sequence > sequence:
                 continue
             trials[attempt_id] = _AttemptTrial(trial, trial.number in recovered)
     directories = [bound[attempt_id] for attempt_id in trials]
@@ -744,13 +748,11 @@ def _save_reading(
     """
     from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.provenance import _load_generation_experiment
-    from phasesweep.engine.publication_validation import _validate_generation
+    from phasesweep.engine.publication import _validate_generation
 
     publication = _validate_generation(experiment, generation_id)
     bindings = {
-        name: validate_binding(
-            json_path(winner.payload, "objective_provenance", "remote_capture", "binding")
-        )
+        name: validate_binding(json_path(winner.objective_provenance, "remote_capture", "binding"))
         for name, winner in publication.winners.items()
     }
     timestamp = _generation_timestamp(experiment, generation_id) if ended else None
@@ -781,6 +783,27 @@ def _save_reading(
     _save_generation_intents(experiment, publication, bindings, superseded=superseded)
 
 
+def _repeats_reference(repeats: RepeatsRecord | None) -> dict[str, object]:
+    """Name the reducer and member runs behind a repeat group's reduced winner metric.
+
+    The reference's ``run_id`` is the last member's run, which never scored the reduced value alone.
+
+    :param RepeatsRecord | None repeats: The winner's validated ``repeats`` block, if it has one.
+    :return dict[str, object]: ``reduce`` and ``member_run_ids``, or nothing without repeats.
+    """
+    if repeats is None:
+        return {}
+    return {
+        "reduce": repeats["reduce"],
+        "member_run_ids": [
+            validate_binding(
+                json_path(member["objective_provenance"], "remote_capture", "binding")
+            )["run_id"]
+            for member in repeats["members"]
+        ],
+    }
+
+
 def _save_generation_intents(
     experiment: Experiment,
     publication: ValidatedPublication,
@@ -806,10 +829,13 @@ def _save_generation_intents(
                 "run_id": bindings[item["name"]]["run_id"],
                 "metric": item["metric"],
                 "effective_overrides": item["effective_overrides"],
+                **_repeats_reference(publication.winners[item["name"]].repeats),
             }
         )
         for item in phases
     }
+    # The plan lists every configured phase, but a run started from a later phase publishes
+    # winners for only some of them.
     winners = {
         phase.name: _projection(
             metrics={},
@@ -827,6 +853,7 @@ def _save_generation_intents(
             summary={"phase": phase.name, **references[phase.name]},
         )
         for phase in publication.phase_plan
+        if phase.name in bindings
     }
     for name, projection in winners.items():
         _save_intent(experiment, generation_id, f"winner-{name}", bindings[name], projection)
@@ -859,7 +886,7 @@ def _generation_publication_record(
     """
     from phasesweep.engine.generation import _recorded_generation, _RecordedGeneration
     from phasesweep.engine.paths import _generation_record_path
-    from phasesweep.engine.publication_validation import _read_pointer_target
+    from phasesweep.engine.publication import _read_pointer_target
 
     # The pointer commits first; the lifecycle record after it is best-effort.
     target = _read_pointer_target(experiment)
@@ -1059,7 +1086,7 @@ def _delivery_generations(experiment: Experiment, scope: str | None, skip: str |
     :return list[str]: Generation IDs, without ``skip``.
     """
     from phasesweep.engine.paths import _experiment_dir, _generations_dir
-    from phasesweep.engine.publication_validation import _validate_generation
+    from phasesweep.engine.publication import _validate_generation
 
     root = tracking_root(experiment)
     bound = {
@@ -1530,7 +1557,7 @@ def sync_tracking(
     :return dict[str, int]: Remaining pending and delivered counts in that scope.
     """
     from phasesweep.config.common import _validate_safe_name
-    from phasesweep.engine.attempts import _preflight_active_attempts, _PreflightCleanupReport
+    from phasesweep.engine.cleanup import RecoveryPass
     from phasesweep.engine.ledger import validate_ledger
     from phasesweep.engine.locking import _experiment_lock
     from phasesweep.tracking.mlflow import require_mlflow_sdk
@@ -1549,12 +1576,7 @@ def sync_tracking(
         # Refuse a tree this checkout cannot own before anything here writes to it.
         ledger = validate_ledger(experiment)
         # A later run registers its own workers even when they send an earlier run's records.
-        _preflight_active_attempts(
-            experiment,
-            _PreflightCleanupReport(),
-            confirm=True,
-            tracking_only=True,
-        )
+        RecoveryPass(experiment, confirm=True).registry(tracking_only=True)
         root = tracking_root(experiment)
         had_creations = bool(pending_creation_records(experiment, generation_id))
         errors: list[TrackingSyncRefusedError] = []

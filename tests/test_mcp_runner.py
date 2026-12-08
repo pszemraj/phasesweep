@@ -70,6 +70,7 @@ from tests.ledger_fixtures import published_generation_id
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     SEEDED_RANDOM,
+    acknowledged_launch,
     claim_runner_handle,
     fail_prepared_snapshot_reads,
     live_runs,
@@ -131,11 +132,13 @@ def _spawned_runner(
         experiment_id="cancel_me",
     )
     store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    launch, launch_fds = acknowledged_launch()
     cmd = [
         sys.executable,
         "-P",
         str(mcp_runner.RUNNER_SCRIPT_PATH),
         *runner_argv(store, run_id),
+        *launch,
         "--cwd",
         str(cwd),
     ]
@@ -146,6 +149,7 @@ def _spawned_runner(
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            pass_fds=launch_fds,
         )
     try:
         yield proc
@@ -252,12 +256,14 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
         )
         snapshot = store.config_snapshot_path(run_id)
         snapshot.write_bytes(config_path.read_bytes())
+        launch, launch_fds = acknowledged_launch()
         result = subprocess.run(
             [
                 sys.executable,
                 "-P",
                 str(mcp_runner.RUNNER_SCRIPT_PATH),
                 *runner_argv(store, run_id),
+                *launch,
                 "--cwd",
                 str(tmp_path),
                 *resume_args,
@@ -266,6 +272,7 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
             text=True,
             start_new_session=True,
             timeout=30,
+            pass_fds=launch_fds,
         )
         assert result.returncode == 1, result.stderr
         terminal_before = store.status_path(run_id).read_bytes()
@@ -339,9 +346,12 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
     assert recovered_status["run"]["state"] == "failed"
     assert recovered_status["run"]["recovery_required"] is False
     recovered_failure = recovered_status["run"]["failure"]
+    # With cleanup settled, the agent's new run is the only step left.
     assert recovered_failure == {
         **status["failure"],
         "remediation": recovered_failure["remediation"],
+        "actor": "agent",
+        "retryable": True,
     }
     assert "settled this run's process cleanup" in recovered_failure["remediation"]
     assert "before another launch" not in recovered_failure["remediation"]
@@ -594,6 +604,48 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     )
 
 
+@pytest.mark.parametrize("unsafe_path", ["status_symlink", "logs_mode"])
+def test_unsafe_status_path_is_logged_without_retry(
+    tmp_path: Path, unsafe_path: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unsafe terminal destination leaves no status record and is refused immediately."""
+    path = RunStore(tmp_path / "state").status_path("unsafe-status")
+    if unsafe_path == "status_symlink":
+        path.symlink_to(tmp_path / "target")
+    else:
+        path.parent.chmod(0o777)
+
+    assert not mcp_runner._write_status(
+        path, {"run_id": "unsafe-status"}, result_snapshot=None, result_snapshot_error=None
+    )
+    assert "no terminal MCP evidence" in caplog.text
+    assert "retrying" not in caplog.text
+    assert not path.exists()
+
+
+@pytest.mark.integration
+def test_runner_preserves_engine_failure_when_final_status_path_becomes_unsafe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A mode change after the pending write leaves that record and the original engine error."""
+    store = RunStore(tmp_path / "state")
+    run_id = "unsafe-final-status"
+    write_status = mcp_runner.write_status_file
+
+    def write_then_change_mode(path: Path, payload: dict[str, object]) -> None:
+        write_status(path, payload)
+        path.parent.chmod(0o777)
+
+    engine_error = RuntimeError("engine stopped")
+    monkeypatch.setattr(mcp_runner, "run_experiment", Mock(side_effect=engine_error))
+    monkeypatch.setattr(mcp_runner, "write_status_file", write_then_change_mode)
+    with pytest.raises(RuntimeError, match="engine stopped") as caught:
+        run_claimed_runner(store, run_id, write_srv_config(tmp_path))
+    assert caught.value is engine_error
+    assert "failed to persist the finalized result snapshot state" in caplog.text
+    assert json.loads(store.status_path(run_id).read_text())["result_snapshot_state"] == "pending"
+
+
 @pytest.mark.integration
 def test_runner_exits_nonzero_when_terminal_evidence_cannot_be_persisted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -722,7 +774,10 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
     child = os.fork()
     if child == 0:
         try:
-            os._exit(mcp_runner.main([*runner_argv(store, run_id), "--cwd", str(tmp_path)]))
+            launch = acknowledged_launch()[0]
+            os._exit(
+                mcp_runner.main([*runner_argv(store, run_id), *launch, "--cwd", str(tmp_path)])
+            )
         finally:
             # Runner exceptions belong to this child process.
             os._exit(1)
@@ -802,7 +857,6 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
     app, _registry, _store = make_mcp_app(
         write_mcp_catalog(tmp_path, {crash_boundary: config_path})
     )
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
     for payload in (
         app.status(run_id=run_id),
         asyncio.run(app.await_run(run_id, timeout_seconds=0)),

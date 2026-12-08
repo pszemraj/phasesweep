@@ -1,5 +1,6 @@
 """Derive a run from one config without editing or copying that config."""
 
+import datetime
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -10,8 +11,14 @@ import yaml
 import phasesweep.cli as cli_module
 import phasesweep.engine.read as read_module
 from phasesweep import load_experiment, run_experiment
+from phasesweep.config.io import load_yaml_mapping
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.errors import StudyFingerprintMismatchError, StudyStorageUnavailableError
+from phasesweep.config.run_overrides import apply_set
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    StudyFingerprintMismatchError,
+    StudyStorageUnavailableError,
+)
 from phasesweep.engine.ledger import ValidatedLedger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
@@ -23,7 +30,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import experiment_status, read_result
 from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import PHASE_DECISION_ATTR, PHASE_RECOVERY_ATTR, Winner
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
@@ -72,6 +78,18 @@ def test_run_overrides_are_typed_validated_and_leave_yaml_unchanged(
     assert experiment.env == {"NOTE": "a=b"}
     assert path.read_bytes() == original
     assert not (caller / "derived").exists()
+
+
+def test_set_replaces_a_value_the_json_model_cannot_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A YAML date the config would refuse is no obstacle to an assignment that replaces it."""
+    path = write_experiment(
+        tmp_path / "sweep.yaml",
+        phases=[phase_payload(fixed_overrides={"when": datetime.date(2024, 1, 1)})],
+    )
+    experiment = _derived(path, monkeypatch, "phases.0.fixed_overrides={seed: 9}")
+    assert experiment.phases[0].fixed_overrides == {"seed": 9}
 
 
 def test_derived_run_writes_its_overrides_to_the_config_snapshot(tmp_path: Path) -> None:
@@ -258,7 +276,7 @@ def test_unpublished_winner_discloses_semantic_config_drift(tmp_path: Path) -> N
     result_status, (winner,) = read_result(
         comparison, generation_id=status["represented_generation_id"]
     )
-    assert result_status["published_config_matches_current"] is False
+    assert result_status.published_config_matches_current is False
     assert winner.config_matches_current is False
 
 
@@ -529,6 +547,73 @@ def test_set_addresses_a_phase_by_dotted_index_bracket_index_or_name(
 
     assert [phase.n_trials for phase in experiment.phases] == [1, 3]
     assert [phase.name for phase in experiment.phases] == ["lr", "wd"]
+
+
+def test_set_edits_only_the_addressed_phase_with_an_aliased_mapping() -> None:
+    """An assignment through one phase leaves the other phase's anchored map alone."""
+    payload = load_yaml_mapping(
+        """
+        phases:
+          - name: warm
+            fixed_overrides: &rates {learning_rate: 0.001}
+          - name: fine
+            fixed_overrides: *rates
+        """,
+        "sweep.yaml",
+    )
+
+    apply_set(payload, "phases[warm].fixed_overrides.learning_rate=0.004")
+
+    assert payload["phases"] == [
+        {"name": "warm", "fixed_overrides": {"learning_rate": 0.004}},
+        {"name": "fine", "fixed_overrides": {"learning_rate": 0.001}},
+    ]
+
+
+def test_set_edits_only_the_addressed_phase_with_an_aliased_list() -> None:
+    """An indexed assignment changes only the selected nested list under one phase."""
+    payload = load_yaml_mapping(
+        """
+        phases:
+          - name: warm
+            fixed_overrides: {schedule: &stages [[1, 2], [3, 4]]}
+          - name: fine
+            fixed_overrides: {schedule: *stages}
+        """,
+        "sweep.yaml",
+    )
+
+    apply_set(payload, "phases[warm].fixed_overrides.schedule[0][1]=9")
+
+    assert payload["phases"] == [
+        {"name": "warm", "fixed_overrides": {"schedule": [[1, 9], [3, 4]]}},
+        {"name": "fine", "fixed_overrides": {"schedule": [[1, 2], [3, 4]]}},
+    ]
+
+
+def test_dry_run_renders_distinct_commands_after_setting_aliased_override(tmp_path: Path) -> None:
+    """The two example commands reflect the override and the unchanged alias separately."""
+    shared_overrides = {"learning_rate": 0.001}
+    path = write_experiment(
+        tmp_path / "sweep.yaml",
+        workdir="runs",
+        phases=[
+            phase_payload(
+                name=name, gpu_policy="none", search_space={}, fixed_overrides=shared_overrides
+            )
+            for name in ("warm", "fine")
+        ],
+    )
+    result = invoke_cli(
+        ["run", str(path), "--dry-run", "--set", "phases[warm].fixed_overrides.learning_rate=0.004"]
+    )
+    commands = [
+        line.strip()
+        for line in result.output.splitlines()
+        if line.lstrip().startswith("echo --learning_rate=")
+    ]
+
+    assert commands == ["echo --learning_rate=0.004", "echo --learning_rate=0.001"]
 
 
 def test_set_bracket_addresses_a_search_space_key_that_contains_dots(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,18 +15,7 @@ from phasesweep.engine.artifact_roots import (
     _check_published_phase_studies,
     _check_study_artifact_root,
 )
-from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
-from phasesweep.engine.attempts import (
-    _AttemptRecord,
-    _preflight_active_attempts,
-    _PreflightCleanupReport,
-    _retire_active_attempt,
-    _tracking_cleanup_receipts,
-)
-from phasesweep.engine.cleanup import (
-    _previously_recovered_attempt_locations,
-    _recover_study_trials,
-)
+from phasesweep.engine.cleanup import RecoveryPass
 from phasesweep.engine.errors import (
     TRACKER_UNREADABLE_STEP,
     ArtifactRootConflictError,
@@ -62,6 +50,7 @@ from phasesweep.mcp.runs import (
     RunHandle,
     RunnerView,
     RunStore,
+    TerminalStatus,
     UnsupportedStateFormatError,
     write_status_file,
 )
@@ -72,7 +61,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
 )
 from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
-from phasesweep.runtime.json import json_required
+from phasesweep.runtime.json import json_required, json_text
 from phasesweep.runtime.reaper import (
     is_same_live_process,
     kill_stale_group,
@@ -92,8 +81,9 @@ class RunRecoveryError(PhaseSweepError):
 class _RecoveryNeeds:
     """Recovery decisions derived from the recorded run and its existing evidence."""
 
-    terminal_status: dict[str, object] | None
+    terminal_status: TerminalStatus | None
     stored_snapshot: RunResultSnapshot | None
+    complete_snapshot: bool
     prepared_publication_generation: str | None
     cleanup_needed: bool
     terminal_cleanup_uncertain: bool
@@ -109,12 +99,11 @@ class _CleanupEvidence:
 
     reaped_attempt_ids: set[str]
     reaped_attempt_locations: dict[str, tuple[str, int, str]]
-    registered_recovery_attempt_ids: set[str] = field(default_factory=set)
+    recovery: RecoveryPass
     reaped_attempt_states: dict[str, TrialStateName] = field(default_factory=dict)
     # What each settled attempt adds to the frozen interrupted-rerun counters, read from its row.
     reaped_attempt_reruns: dict[str, InterruptedReruns] = field(default_factory=dict)
     registered_attempts_reconciled: int = 0
-    report: _PreflightCleanupReport = field(default_factory=_PreflightCleanupReport)
     # The ledger a confirmed pass settled trials in, from which delivery rebuilds and sends their
     # MLflow outcomes once the recovery is committed.
     ledger: ValidatedLedger | None = None
@@ -228,15 +217,15 @@ def recover_run(
                     view=view,
                     stop_group=needs.cleanup_needed and store.cleanup_recovery(handle) is None,
                 )
-            # The runner may have written its terminal status after the initial
-            # read. Cleanup has now confirmed it is dead, so use its final status
-            # before deciding whether recovery must synthesize or repair one.
-            needs = _recovery_needs(store, handle, view)
-            terminal_status = needs.terminal_status
+                # The runner may have written its terminal status after the initial
+                # read. Cleanup has now confirmed it is dead, so use its final status
+                # before deciding whether recovery must synthesize or repair one.
+                needs = _recovery_needs(store, handle, view)
+            terminal_status = None if needs.terminal_status is None else dict(needs.terminal_status)
             publication_action, publication_summary = _publication_recovery_action(config, needs)
             evidence = _recover_trial_evidence(store, handle, config, needs, confirm=confirm)
             if not confirm:
-                for message in (evidence.report.inspection_messages or {}).values():
+                for message in (evidence.recovery.report.inspection_messages or {}).values():
                     emit(message)
                 emit(_preflight_message(run_id, needs, evidence, publication_action))
                 return
@@ -253,21 +242,9 @@ def recover_run(
                     "result_snapshot_error": "HistoricalSnapshotUnavailable",
                 }
             delivering = config.mlflow is not None and evidence.ledger is not None
-            complete_snapshot = terminal_status.get("result_snapshot_state") == "complete"
-            keep_reservation = delivering or (needs.snapshot_finalize_needed and complete_snapshot)
-            if needs.snapshot_finalize_needed and not complete_snapshot:
-                # Reserve unfinished snapshots before cleanup can release the run.
-                # A complete snapshot must stay readable if cleanup persistence fails.
-                terminal_status.pop("result_snapshot_error", None)
-                terminal_status["result_snapshot_state"] = "pending"
-                try:
-                    write_status_file(store.status_path(run_id), terminal_status)
-                except (PhaseSweepError, OSError) as exc:
-                    raise RunRecoveryError.rewrap(
-                        exc,
-                        f"failed to finalize terminal result snapshot for {run_id}: "
-                        f"{type(exc).__name__}",
-                    ) from None
+            keep_reservation = delivering or (
+                needs.snapshot_finalize_needed and needs.complete_snapshot
+            )
             if keep_reservation:
                 # Keep the recovery reservation while the prior frozen result stays readable,
                 # and while tracking workers may start: once the cleanup record below is written,
@@ -276,7 +253,7 @@ def recover_run(
                 # evidence is reflected in the immutable snapshot.
                 store.mark_cleanup_uncertain(handle)
             if needs.cleanup_needed:
-                _persist_cleanup_recovery(store, handle, config, evidence)
+                _persist_cleanup_recovery(store, handle, evidence)
             _finish_result_recovery(
                 store,
                 run_id,
@@ -289,7 +266,7 @@ def recover_run(
             )
             from phasesweep.tracking.session import SYNC_TRACKING_STEP, DeliveryTally
 
-            pending_evidence = evidence.report.unreadable_evidence
+            pending_evidence = evidence.recovery.report.unreadable_evidence
             tally: DeliveryTally | None = None
             if delivering:
                 from phasesweep.tracking.publication import deliver_ended_generations
@@ -364,23 +341,21 @@ def _recover_pre_spawn_orphan(
     with store.launch_lock() as acquired:
         if not acquired:
             raise RunRecoveryError(LAUNCH_LOCK_BUSY, action=OperatorAction.RETRY)
-        if store.is_pre_spawn_orphan(run_id):
+        lease = store.claim_pre_spawn_orphan(run_id)
+        if lease is not None:
             if not confirm:
-                log_path, archive_path = store.orphan_log(run_id)
+                lease.close()
+                orphan_log = store.orphan_log(run_id)
                 log_action = ""
-                if log_path is not None:
+                if orphan_log is not None:
+                    log_path, archive_path = orphan_log
                     log_action = f" Would preserve runner log {log_path} as {archive_path}."
-                elif archive_path is not None:
-                    log_action = f" Runner log already preserved at {archive_path}."
                 emit(
                     f"Recovery preflight for {run_id}: would remove the abandoned launch "
                     f"preparation.{log_action} Re-run with --confirm to perform that action."
                 )
                 return
-            try:
-                recovered_log = store.clear_pre_spawn_orphan(run_id)
-            except ValueError as exc:
-                raise RunRecoveryError(str(exc)) from None
+            recovered_log = store.clear_pre_spawn_orphan(run_id, lease)
             log_result = (
                 f" Preserved runner log at {recovered_log}." if recovered_log is not None else ""
             )
@@ -474,8 +449,9 @@ def _recovery_needs(
             remediation="No further cleanup or result repair is available for this run.",
         )
     return _RecoveryNeeds(
-        terminal_status=None if terminal is None else dict(terminal),
+        terminal_status=terminal,
         stored_snapshot=stored_snapshot,
+        complete_snapshot=complete_snapshot,
         prepared_publication_generation=prepared_publication_generation,
         cleanup_needed=cleanup_needed,
         terminal_cleanup_uncertain=cleanup_uncertain and cleanup_required,
@@ -599,9 +575,9 @@ def _load_recovery_studies(
                 loaded_studies,
                 from_phase=(
                     json_required(
-                        needs.terminal_status["from_phase"], str, type(None), label="from_phase"
+                        needs.terminal_status.get("from_phase"), str, type(None), label="from_phase"
                     )
-                    if needs.terminal_status is not None and "from_phase" in needs.terminal_status
+                    if needs.terminal_status is not None
                     else None
                 ),
             )
@@ -642,41 +618,27 @@ def _recover_trial_evidence(
         to retire.
     """
     run_id = handle.run_id
-    reaped_ids, reaped_locations = store.cleanup_recovered_attempt_evidence(handle)
-    active_report = _PreflightCleanupReport(inspection_messages={} if not confirm else None)
-    evidence = _CleanupEvidence(reaped_ids, reaped_locations, report=active_report)
-    causal_attempt_ids = store.cleanup_uncertain_attempt_ids(handle)
-    inspected_attempts: dict[str, _AttemptRecord] = {}
+    terminal = needs.terminal_status
+    reaped_ids, reaped_locations = store.cleanup_recovered_attempt_evidence(handle, terminal)
+    # A pass that clears cleanup uncertainty keeps the registry entries it settles until the
+    # run's cleanup record is written, which retires them.
+    recovery = RecoveryPass(config, confirm, retain_recovery_evidence=needs.cleanup_needed)
+    active_report = recovery.report
+    evidence = _CleanupEvidence(reaped_ids, reaped_locations, recovery)
+    # The attempts the runner's terminal report named cleanup-uncertain.
+    causal_attempt_ids = set(terminal.get("uncertain_attempt_ids") or ()) if terminal else set()
     inspected_studies = 0
     loaded_studies: dict[str, tuple[optuna.Study, ...]] = {}
     if needs.cleanup_needed:
         ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=confirm)
-        registered_attempts = _preflight_active_attempts(
-            config, active_report, confirm=confirm, retain_recovery_evidence=True
-        )
-        if confirm:
-            registered_evidence = active_report.recovered_attempt_generations
-            # An entry without its receipt stays registered: it is still the
-            # only proof of that cleanup for any generation but this run's.
-            evidence.registered_recovery_attempt_ids.update(
-                active_report.recovered_attempt_ids - active_report.unreceipted_attempt_ids
-            )
-        else:
-            # Preflight cannot know which entries a confirmed pass will reap,
-            # so every registered attempt stands as potential evidence.
-            registered_evidence = registered_attempts
-        evidence.registered_attempts_reconciled = len(registered_attempts)
+        recovery.registry()
+        evidence.registered_attempts_reconciled = len(recovery.registered)
+        # Preflight cannot know which entries a confirmed pass will reap, so every registered
+        # attempt stands as potential evidence there.
         evidence.reaped_attempt_ids.update(
             attempt_id
-            for attempt_id, generation_id in registered_evidence.items()
+            for attempt_id, generation_id in recovery.proven_clean().items()
             if generation_id == run_id or attempt_id in causal_attempt_ids
-        )
-        # A tracking operation owns no trial, so another pass may have retired
-        # its registry entry; the receipt that pass left is the same evidence.
-        evidence.reaped_attempt_ids.update(
-            operation_id
-            for operation_id, generation_id in _tracking_cleanup_receipts(config).items()
-            if generation_id == run_id or operation_id in causal_attempt_ids
         )
         every = [(each, s) for each in config.phases for s in loaded_studies.get(each.name, ())]
         try:
@@ -684,32 +646,23 @@ def _recover_trial_evidence(
                 inspected_studies += 1
                 # The study ledger precedes the run recovery record. Read evidence
                 # left by an interrupted pass before this pass can append to it.
-                previously_recovered = _previously_recovered_attempt_locations(
+                previously_recovered = recovery.recovered_locations(
                     study, phase.name, run_id, causal_attempt_ids=causal_attempt_ids
                 )
                 evidence.reaped_attempt_ids.update(previously_recovered)
                 evidence.reaped_attempt_locations.update(previously_recovered)
-                _recover_study_trials(
-                    study,
-                    config,
-                    phase.name,
-                    confirm=confirm,
-                    report=active_report,
-                    recovered_attempts=inspected_attempts,
-                )
+                recovery.settle(phase.name, study)
         finally:
             if confirm and (
                 active_report.reaped_running_trials
                 or active_report.cleanup_recovered_trials
-                or inspected_attempts
+                or recovery.attempts
                 or evidence.reaped_attempt_locations
             ):
-                _refresh_recovered_trials_csv(
-                    loaded_studies, config, settled=active_report.settled_studies.values()
-                )
+                recovery.refresh_trials_csv(loaded_studies)
         if confirm:
             evidence.ledger = ledger
-        for attempt_id, record in inspected_attempts.items():
+        for attempt_id, record in recovery.attempts.items():
             if record.generation_id == run_id or attempt_id in causal_attempt_ids:
                 evidence.reaped_attempt_ids.add(attempt_id)
                 if record.generation_id is not None and record.trial_number is not None:
@@ -721,21 +674,14 @@ def _recover_trial_evidence(
     elif (
         config.mlflow is not None
         and needs.snapshot_recovery_required
-        and needs.terminal_status is not None
-        and needs.terminal_status.get("result_publication_state") is not None
+        and terminal is not None
+        and terminal.get("result_publication_state") is not None
     ):
         # Publication records trainer cleanup before mirroring. A hard exit during the
         # mirror can leave a tracking operation registered under this run.
         validate_ledger(config)
-        evidence.registered_attempts_reconciled = len(
-            _preflight_active_attempts(
-                config,
-                active_report,
-                confirm=confirm,
-                tracking_only=True,
-                generation_id=run_id,
-            )
-        )
+        recovery.registry(tracking_only=True, generation_id=run_id)
+        evidence.registered_attempts_reconciled = len(recovery.registered)
     if confirm and needs.stored_snapshot is not None:
         captured = [
             attempt
@@ -805,7 +751,7 @@ def _cleanup_actions(evidence: _CleanupEvidence, *, trials: bool, done: bool) ->
         if done
         else ("reconcile", "terminate", "settle", "keep", "confirm")
     )
-    report = evidence.report
+    report = evidence.recovery.report
     terminated = sum(report.process_actions.values())
     if not trials:
         return (
@@ -863,7 +809,6 @@ def _preflight_message(
 def _persist_cleanup_recovery(
     store: RunStore,
     handle: RunHandle,
-    config: Experiment,
     evidence: _CleanupEvidence,
 ) -> None:
     """Persist cleanup evidence and retire recovered attempts before finalization.
@@ -873,16 +818,17 @@ def _persist_cleanup_recovery(
 
     :param RunStore store: Existing run store that receives the cleanup recovery record.
     :param RunHandle handle: Durable handle whose cleanup uncertainty is being cleared.
-    :param Experiment config: Experiment used to retire registered active attempts.
-    :param _CleanupEvidence evidence: Attributable cleanup counts, IDs, and trial locations.
+    :param _CleanupEvidence evidence: Attributable cleanup counts, IDs, and trial locations,
+        with the recovery pass whose retained registry entries are retired.
     """
     run_id = handle.run_id
+    report = evidence.recovery.report
     payload = {
         "run_id": run_id,
         "config_sha256": handle.config_sha256,
         "recovered_at": utc_now_iso(),
         "cleanup_confirmed": True,
-        "reaped_running_trials": evidence.report.reaped_running_trials,
+        "reaped_running_trials": report.reaped_running_trials,
         "registered_attempts_reconciled": evidence.registered_attempts_reconciled,
         "reaped_attempt_ids": sorted(evidence.reaped_attempt_ids),
         "reaped_attempt_locations": {
@@ -895,13 +841,12 @@ def _persist_cleanup_recovery(
                 evidence.reaped_attempt_locations.items()
             )
         },
-        "cleanup_uncertain_terminal_trials": evidence.report.cleanup_recovered_trials,
+        "cleanup_uncertain_terminal_trials": report.cleanup_recovered_trials,
     }
     private_atomic_write_text(
-        store.cleanup_recovery_path(run_id), json.dumps(payload, indent=2) + "\n"
+        store.cleanup_recovery_path(run_id), json_text(payload, indent=2, sort_keys=False)
     )
-    for attempt_id in evidence.registered_recovery_attempt_ids:
-        _retire_active_attempt(config, attempt_id)
+    evidence.recovery.release()
 
 
 def _finish_result_recovery(
@@ -989,11 +934,9 @@ def _finalize_stored_terminal_result_snapshot(
             f"run {run_id} has no immutable snapshot to finalize; refusing to read current "
             "shared state as historical evidence"
         )
-    prior_state = terminal_status.get("result_snapshot_state")
-    raw_snapshot = snapshot.model_dump(mode="json")
     try:
         terminal_status["result_snapshot"] = finalize_result_snapshot(
-            raw_snapshot,
+            snapshot.model_dump(mode="json"),
             confirmed_attempt_ids=evidence.reaped_attempt_ids,
             confirmed_attempt_locations=evidence.reaped_attempt_locations,
             confirmed_attempt_states=evidence.reaped_attempt_states,
@@ -1001,18 +944,8 @@ def _finalize_stored_terminal_result_snapshot(
         )
         terminal_status["result_snapshot_state"] = "complete"
         write_status_file(store.status_path(run_id), terminal_status)
-    except Exception as exc:
-        # Whatever failed, the prior frozen view is put back before it propagates.
-        terminal_status["result_snapshot"] = raw_snapshot
-        terminal_status["result_snapshot_state"] = prior_state
-        if prior_state != "complete":
-            terminal_status["result_snapshot_error"] = type(exc).__name__
-            with contextlib.suppress(Exception):
-                write_status_file(store.status_path(run_id), terminal_status)
-        # Only a refusal or the status write's filesystem failure is the
-        # operator's to repair; anything else is a defect and keeps its traceback.
-        if not isinstance(exc, (PhaseSweepError, OSError)):
-            raise
+    except (PhaseSweepError, OSError) as exc:
+        # A failure leaves the recorded status as it was, so recover-run can be repeated.
         raise RunRecoveryError.rewrap(
             exc, f"failed to finalize terminal result snapshot for {run_id}: {type(exc).__name__}"
         ) from None

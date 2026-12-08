@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, Self, TypeAlias, TypeGuard
 
 from pydantic import AfterValidator, Field, SkipValidation, model_validator
 
@@ -19,6 +19,7 @@ from phasesweep.config.common import (
     _Frozen,
     check_bounds,
 )
+from phasesweep.runtime.json import canonical_json_sha256
 from phasesweep.runtime.terminal import plural
 
 if TYPE_CHECKING:
@@ -30,8 +31,20 @@ _OPTUNA_EXACT_INT_LIMIT = 1 << 53
 _MAX_GRID_CARDINALITY = 4_096
 
 
+def lattice_steps(value: float, origin: float, step: float) -> int | None:
+    """Count the steps from ``origin`` to ``value``, compared on Python's shortest decimal spelling.
+
+    :param float value: The value to place.
+    :param float origin: The lattice's origin.
+    :param float step: Positive spacing.
+    :return int | None: Steps from ``origin`` to ``value``, or ``None`` when ``value`` is off the lattice.
+    """
+    ratio = (Fraction(str(value)) - Fraction(str(origin))) / Fraction(str(step))
+    return ratio.numerator if ratio.denominator == 1 else None
+
+
 def _step_count(low: float, high: float, step: float) -> int:
-    """Count the steps from ``low`` to ``high``, compared on Python's shortest decimal spelling.
+    """Count the steps from ``low`` to ``high``.
 
     :param float low: Inclusive lower bound.
     :param float high: Inclusive upper bound.
@@ -39,12 +52,11 @@ def _step_count(low: float, high: float, step: float) -> int:
     :raises ValueError: ``high - low`` is not a whole number of steps.
     :return int: Number of steps between the bounds.
     """
-    ratio = (Fraction(str(high)) - Fraction(str(low))) / Fraction(str(step))
-    if ratio.denominator != 1:
+    if (steps := lattice_steps(high, low, step)) is None:
         raise ValueError(
             f"step {step} does not divide high - low ({high} - {low}); choose a step that does."
         )
-    return ratio.numerator
+    return steps
 
 
 class _RangeParam(_Frozen):
@@ -136,6 +148,25 @@ SearchParam = Annotated[
 ]
 
 
+def space_contains(param: SearchParam, value: object) -> bool:
+    """Say whether a search parameter can draw ``value``.
+
+    A choice matches by the canonical JSON the study identity digests, so ``8`` and ``8.0`` differ as they do on the trainer's wire; a range holds a number within its bounds and on its step lattice.
+
+    :param SearchParam param: A searched parameter.
+    :param object value: The value to look for.
+    :return bool: Whether ``param`` contains ``value``.
+    """
+    if isinstance(param, CategoricalParam):
+        wanted = canonical_json_sha256(value)
+        return any(canonical_json_sha256(choice) == wanted for choice in param.choices)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return param.low <= value <= param.high and (
+        param.step is None or lattice_steps(value, param.low, param.step) is not None
+    )
+
+
 class Repeats(_Frozen):
     """Run every configuration once per repeat value and rank it by a reducer over them."""
 
@@ -205,34 +236,21 @@ def phase_draws(phase: Phase) -> bool:
     return bool(phase.search_space) or phase.repeats is not None
 
 
-def sampler_capability_line(phase: Phase, *, persistent: bool) -> str:
+def phase_capability(phase: Phase, *, persistent: bool) -> str:
     """Describe a phase's resume and reproduction contract.
 
     :param Phase phase: Phase whose sampler is described.
     :param bool persistent: Whether the experiment's trials outlive the run.
-    :return str: One line naming the phase and its sampler, seed, capability and repeat axis, or that it is a fixed configuration.
+    :return str: ``resumable, reproducible``, or the part of it the phase and storage give.
     """
     resume = "resumable" if persistent else "not resumable: in-memory storage"
-    if not phase_draws(phase):
-        return f"phase {phase.name!r}: fixed configuration, no sampler draws ({resume})"
     sampler = phase.sampler
-    seed = "" if sampler.seed is None else f" seed={sampler.seed}"
     reproducible = (sampler.type == "grid" or sampler.seed is not None) and not (
         sampler.type in ("tpe", "cmaes") and phase.n_jobs > 1
     )
-    if not reproducible:
-        capability = resume
-    elif not persistent:
-        capability = f"reproducible, {resume}"
-    else:
-        capability = f"{resume}, reproducible"
-    repeats = phase.repeats
-    axis = (
-        ""
-        if repeats is None
-        else f", repeats={repeats.key}×{len(repeats.values)} ({repeats.reduce})"
-    )
-    return f"phase {phase.name!r}: sampler={sampler.type}{seed} ({capability}){axis}"
+    if not phase_draws(phase) or not reproducible:
+        return resume
+    return f"{resume}, reproducible" if persistent else f"reproducible, {resume}"
 
 
 def sampler_warnings(phase: Phase) -> list[str]:
@@ -322,11 +340,11 @@ def _numeric_spellings(text: str) -> str:
 def search_space_warnings(phase: Phase) -> list[str]:
     """Warn about categorical choices that are numeric-looking strings (PyYAML's YAML 1.1 loads ``1e-4`` as text).
 
-    :param Phase phase: Phase whose categorical choices are checked.
-    :return list[str]: One sentence per categorical key with such choices.
+    :param Phase phase: Phase whose search space and repeat values are checked.
+    :return list[str]: One warning per categorical axis with such choices.
     """
     warnings: list[str] = []
-    for key, param in phase.search_space.items():
+    for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
         if not isinstance(param, CategoricalParam):
             continue
         numeric = [choice for choice in param.choices if _is_numeric_string(choice)]
@@ -335,8 +353,13 @@ def search_space_warnings(phase: Phase) -> list[str]:
         shown = [repr(choice) for choice in numeric[:_MAX_REPORTED_CHOICES]]
         if len(numeric) > _MAX_REPORTED_CHOICES:
             shown.append(f"and {len(numeric) - _MAX_REPORTED_CHOICES} more")
+        location = (
+            f"phases[{phase.name}].repeats.values"
+            if phase.repeats is not None and key == phase.repeats.key
+            else f"Phase {phase.name!r}: search_space {key!r}"
+        )
         warnings.append(
-            f"Phase {phase.name!r}: search_space {key!r} has categorical choices that load as "
+            f"{location} has categorical choices that load as "
             f"strings, not numbers: {', '.join(shown)} (YAML 1.1 reads an exponent without a "
             "decimal point and sign as text). Write "
             f"{numeric[0].strip()} as {_numeric_spellings(numeric[0])}, and the rest likewise."
@@ -344,19 +367,74 @@ def search_space_warnings(phase: Phase) -> list[str]:
     return warnings
 
 
-def retry_target_ceiling(phase: Phase, *, finished: int, measured: int) -> int | None:
-    """Return the largest ``n_trials`` a fixed configuration (one retry until COMPLETE) or grid (one per cell) may be raised to.
+def draws_whole_groups(phase: Phase) -> bool:
+    """Return whether a phase draws whole repeat groups: seeded random with ``repeats``.
+
+    :param Phase phase: Phase to inspect.
+    :return bool: ``True`` when ``n_trials`` beyond whole groups only retries failed members.
+    """
+    return phase.sampler.type == "random" and phase.repeats is not None
+
+
+def conditional_member_retries(phase: Phase, target: int, remaining: int) -> int:
+    """Bound extra retries by the unspent budget and the failure streak limit.
+
+    :param Phase phase: Phase with more trials to launch under its effective target.
+    :param int target: The effective target if those launches measure.
+    :param int remaining: Planned slots from the next launch onward, including later adoption.
+    :return int: Extra retry slots a later member failure could use.
+    """
+    if not draws_whole_groups(phase) or phase.max_consecutive_failures == 1:
+        return 0
+    budget = max(0, phase.n_trials - target)
+    if phase.n_jobs == 1:
+        # Each planned measurement can end a streak. The last can instead end in an abort.
+        return min(budget, remaining * (phase.max_consecutive_failures - 1))
+    return budget
+
+
+def drawn_cells(phase: Phase, *, retried: int) -> int | None:
+    """Return the draws a phase's target makes before the rest of it only retries failed draws.
+
+    A grid draws its cells. Seeded random with ``repeats`` draws the whole repeat groups that
+    ``n_trials`` buys beyond the retries its study already spent, none when a lowered target
+    leaves no room past them, or the one group of an empty ``search_space``, so a remainder never
+    starts a partial group.
+
+    :param Phase phase: Phase whose target is split into draws and retries.
+    :param int retried: Attempts beyond the first at their draw position, finished or still owed.
+    :return int | None: The draws, or ``None`` when every slot of the target draws.
+    """
+    if phase.sampler.type == "grid":
+        return grid_cardinality(phase)
+    if phase.repeats is None or not draws_whole_groups(phase):
+        return None
+    count = len(phase.repeats.values)
+    if not phase.search_space:
+        return count
+    return max(0, phase.n_trials - retried) // count * count
+
+
+def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried: int) -> int | None:
+    """Return the most finished trials a fixed configuration (one retry until COMPLETE), grid or seeded random repeats phase (one per unmeasured draw) can use.
+
+    A lowered target that buys fewer draws than the study has measured leaves zero unmeasured draws. Seeded random repeats also stop below the next whole group, since a target that reaches it draws that group instead of retrying.
 
     :param Phase phase: Phase whose ceiling is computed.
     :param int finished: Finished attempts its study holds, interrupted ones left out.
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
+    :param int retried: Attempts beyond the first at their draw position, finished or still owed.
     :return int | None: The ceiling, or ``None`` when the phase is unrestricted.
     """
     if not phase_draws(phase):
         return finished if measured >= 1 else finished + 1
-    if phase.sampler.type != "grid":
+    cells = drawn_cells(phase, retried=retried)
+    if cells is None:
         return None
-    return finished + grid_cardinality(phase) - measured
+    unmeasured = max(0, cells - measured)
+    if phase.repeats is not None and draws_whole_groups(phase) and phase.search_space:
+        return min(finished + unmeasured, retried + cells + len(phase.repeats.values) - 1)
+    return finished + unmeasured
 
 
 def grid_cardinality(phase: Phase) -> int:
@@ -384,56 +462,80 @@ def _repeat_note(phase: Phase, cardinality: int) -> str:
     return f" ({cardinality // repeats} configurations x {repeats} repeats)"
 
 
+class TargetCeilingRefusal(NamedTuple):
+    """A fixed-configuration or grid target above what the phase can run."""
+
+    diagnosis: str
+    remedy: str
+    #: The most trials the phase can run: :func:`retry_target_ceiling`.
+    at_most: int
+    #: Whether the ceiling equals the accepted target, the only target left.
+    exact: bool
+
+
 def trial_target_refusal(
     phase: Phase, *, finished: int, measured: int, accepted: int
-) -> tuple[str, str] | None:
+) -> TargetCeilingRefusal | None:
     """Refuse a fixed-configuration or grid target above :func:`retry_target_ceiling`.
+
+    Seeded random with ``repeats`` is never refused: a target's remainder beyond whole groups
+    only retries failed members, and it lapses when none owes a retry.
 
     :param Phase phase: Phase whose ``n_trials`` is checked.
     :param int finished: Finished attempts its study already holds, interrupted ones left out.
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
     :param int accepted: The target its study already accepted, 0 without one; a ceiling equal
         to it is the only target the remedy can name.
-    :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when the target is allowed.
+    :return TargetCeilingRefusal | None: Diagnosis, remedy and ceiling, or ``None`` when the
+        target is allowed.
     """
-    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured)
+    if draws_whole_groups(phase):
+        return None
+    # Only seeded random repeats draw fewer cells after retries, so the retries spent are moot.
+    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured, retried=0)
     name, target = phase.name, phase.n_trials
     if ceiling is None or target <= ceiling:
         return None
     exact = f"Set phases[{name}].n_trials to {accepted}." if ceiling == accepted else None
+    bound = (ceiling, ceiling == accepted)
     if phase_draws(phase):
         cardinality = ceiling - finished + measured
         repeat_note = _repeat_note(phase, cardinality)
         remedy = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
         if finished == 0:
-            return (
+            return TargetCeilingRefusal(
                 f"phases[{name}].n_trials={target} exceeds the grid size "
                 f"{cardinality}{repeat_note}.",
                 remedy,
+                *bound,
             )
-        return (
+        return TargetCeilingRefusal(
             f"phases[{name}].n_trials={target} exceeds what the grid allows: "
             f"{plural(finished, 'finished attempt')} and "
             f"{plural(measured, 'COMPLETE or INFEASIBLE cell')} "
             f"in a {cardinality}-cell grid{repeat_note} allow at most {ceiling}.",
             remedy,
+            *bound,
         )
     if measured >= 1:
-        return (
+        return TargetCeilingRefusal(
             f"phases[{name}] is a fixed configuration that already has a COMPLETE or "
             f"INFEASIBLE trial; n_trials={target} would run the same configuration again.",
             f"Keep n_trials at {finished}.",
+            *bound,
         )
     if finished == 0:
-        return (
+        return TargetCeilingRefusal(
             f"phases[{name}].n_trials={target} with an empty search_space would run {target} "
             "identical trials.",
             exact or "Use n_trials: 1.",
+            *bound,
         )
-    return (
+    return TargetCeilingRefusal(
         f"phases[{name}] is a fixed configuration with {plural(finished, 'failed attempt')} "
         "and no completed one; raising n_trials retries it one attempt at a time.",
         exact or f"Use n_trials at most {finished + 1}, not {target}.",
+        *bound,
     )
 
 
@@ -470,20 +572,21 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
                 f"phases[{name}].allow_partial_grid and repeats cannot be combined; for a "
                 "subset of configurations use sampler.type random with a seed."
             )
+        if sampler.type == "random" and phase.n_trials < count:
+            raise ValueError(
+                f"phases[{name}].n_trials={phase.n_trials} must be at least the {count} "
+                "repeats.values, because seeded random runs each configuration once per value."
+            )
         if (
-            not phase.search_space
+            sampler.type == "grid"
+            and not phase.search_space
             and phase.n_trials != count
-            and not (persistent and sampler.type == "grid" and phase.n_trials > count)
+            and not (persistent and phase.n_trials > count)
         ):
             raise ValueError(
                 f"phases[{name}].n_trials={phase.n_trials} must equal the {count} "
                 "repeats.values, because an empty search_space runs one configuration once "
                 "per repeat value."
-            )
-        if sampler.type == "random" and phase.n_trials % count:
-            raise ValueError(
-                f"phases[{name}].n_trials={phase.n_trials} must be a multiple of the {count} "
-                "repeats.values, because seeded random runs each configuration once per value."
             )
     if sampler.type == "cmaes":
         categorical = [k for k, p in phase.search_space.items() if isinstance(p, CategoricalParam)]
@@ -503,7 +606,7 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
     if not persistent and (
         refusal := trial_target_refusal(phase, finished=0, measured=0, accepted=0)
     ):
-        raise ValueError(" ".join(refusal))
+        raise ValueError(f"{refusal.diagnosis} {refusal.remedy}")
     if sampler.type == "grid" and phase_draws(phase):
         cardinality = grid_cardinality(phase)
         if not phase.allow_partial_grid and phase.n_trials < cardinality:

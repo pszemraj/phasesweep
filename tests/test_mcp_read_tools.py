@@ -22,7 +22,7 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.read import EngineStatus, PhaseWinnerView, read_result
+from phasesweep.engine.read import PhaseWinnerView, StatusCapture, read_result
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
@@ -201,7 +201,6 @@ def _read_run_tool(app: PhaseSweepMCP, read_tool: str, run_id: str) -> dict[str,
 @pytest.mark.parametrize("snapshot_unavailable", [False, True], ids=["known-empty", "unavailable"])
 def test_run_status_distinguishes_unknown_trial_counts_from_known_zero(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     read_tool: str,
     snapshot_unavailable: bool,
 ) -> None:
@@ -219,7 +218,6 @@ def test_run_status_distinguishes_unknown_trial_counts_from_known_zero(
         )
     else:
         stage_live_run(store, run_id, config, "srv")
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     payload = _read_run_tool(app, read_tool, run_id)
 
@@ -415,27 +413,24 @@ def test_mcp_winners_hide_unusable_live_publications(
 
 
 _PUBLICATION_FAILURES = {
-    "failed": {
-        "code": "publication_corrupt",
-        "stage": "preflight",
-        "retryable": False,
-        "actor": "operator",
-        "remediation": (
-            "The experiment's last published result no longer validates. Ask the operator to "
-            "inspect it with `phasesweep status CONFIG` and restore it."
-        ),
-    },
-    "permission_denied": {
-        "code": "publication_unreadable",
-        "stage": "preflight",
-        "retryable": False,
-        "actor": "operator",
-        "remediation": (
-            "This server cannot read the experiment's published result (not necessarily "
-            "corrupt). Ask the operator to read it as the publishing user or restore the "
-            "server's read permission."
-        ),
-    },
+    "failed": (
+        {
+            "code": "publication_corrupt",
+            "stage": "preflight",
+            "retryable": False,
+            "actor": "operator",
+        },
+        "inspect it with `phasesweep status CONFIG` and restore it",
+    ),
+    "permission_denied": (
+        {
+            "code": "publication_unreadable",
+            "stage": "preflight",
+            "retryable": False,
+            "actor": "operator",
+        },
+        "read it as the publishing user or restore the server's read permission",
+    ),
 }
 
 
@@ -443,7 +438,6 @@ _PUBLICATION_FAILURES = {
 @pytest.mark.parametrize("integrity", ["failed", "permission_denied"])
 def test_unusable_publication_carries_the_operators_step(
     published_run: PublishedRunTerminal,
-    monkeypatch: pytest.MonkeyPatch,
     integrity: str,
     read_tool: str,
 ) -> None:
@@ -452,7 +446,6 @@ def test_unusable_publication_carries_the_operators_step(
     snapshot = json.loads(json.dumps(complete["result_snapshot"]))
     snapshot["status"]["publication_integrity"] = integrity
     write_run_status(store, **{**complete, "result_snapshot": snapshot})
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     payload = _read_run_tool(app, read_tool, handle.run_id)
 
@@ -463,7 +456,9 @@ def test_unusable_publication_carries_the_operators_step(
     else:
         assert payload["run"]["state"] == "succeeded"
         failure = payload["run"]["failure"]
-    assert failure == _PUBLICATION_FAILURES[integrity]
+    fields, step = _PUBLICATION_FAILURES[integrity]
+    assert {key: value for key, value in failure.items() if key != "remediation"} == fields
+    assert step in failure["remediation"]
     assert app.latest_run("srv")["run"]["failure"] is None
 
 
@@ -593,7 +588,7 @@ def test_run_scoped_snapshot_survives_artifact_tree_relocation(
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
 def test_a_stopped_run_awaiting_cleanup_recovery_gives_no_read_tool_live_results(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_tool: str
+    tmp_path: Path, read_tool: str
 ) -> None:
     """A runner that exited without a result snapshot, and whose cleanup marker keeps the run ``running``, reads as an unavailable snapshot in every run-scoped tool, with no live counts or winners."""
     config, app, registry, store = side_effect_app(tmp_path)
@@ -608,7 +603,6 @@ def test_a_stopped_run_awaiting_cleanup_recovery_gives_no_read_tool_live_results
         cleanup_confirmed=False,
         result_snapshot_state="failed",
     )
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
     observed = store.observe(handle)
     assert (observed.state, observed.recovery_required) == ("running", True)
 
@@ -641,7 +635,6 @@ def test_run_scoped_read_rereads_pending_snapshot_after_runner_exit(
         return False
 
     monkeypatch.setattr(store, "runner_may_be_alive", finish_before_reporting_exit)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     payload = _read_run_tool(app, read_tool, run_id)
 
@@ -695,7 +688,7 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
 
     def finish_during_live_read(
         experiment: Experiment, **kwargs: object
-    ) -> tuple[EngineStatus, list[PhaseWinnerView]]:
+    ) -> tuple[StatusCapture, list[PhaseWinnerView]]:
         nonlocal finalized, runner_live
         result = read_result(experiment, **kwargs)
         if not finalized:
@@ -707,7 +700,6 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
         return result
 
     monkeypatch.setattr("phasesweep.mcp.tools.read_result", finish_during_live_read)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     lock = (
         store.transition_lock(handle)

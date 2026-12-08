@@ -95,6 +95,29 @@ REJUDGE_BOUNDS_STEP = (
 )
 
 
+def grown_grid_step(n_trials: str) -> str:
+    """Name how a grid whose every cell was measured tries other configurations.
+
+    Validation refuses a grown grid below a target that covers its new cells, and that target
+    is also above any target the phase aborted at, so added values alone never run.
+
+    :param str n_trials: The ``n_trials`` key as the reader sees it, such as ``phases[p].n_trials``.
+    :return str: A lower-case step ending without punctuation.
+    """
+    return f"add values to the search space and raise {n_trials} to cover the new cells"
+
+
+def new_configuration_step(name: str) -> str:
+    """Name how a measured fixed configuration tries another.
+
+    Changed overrides under the phase's own name are refused as a fingerprint mismatch.
+
+    :param str name: The phase's ``name`` key as the reader sees it.
+    :return str: A lower-case step ending without punctuation.
+    """
+    return f"give the phase a new {name} to try a different configuration"
+
+
 def restore_or_new_study(recorded: str) -> str:
     """Offer restoring what changed, or starting a fresh study.
 
@@ -163,7 +186,8 @@ def unreadable_objective_step(*, persistent: bool) -> str:
 
 # A ledger the config names holds every experiment's studies, so a new `experiment` name alone
 # leaves the unsupported study in it, and a new ledger alone leaves the tree bound to the old one.
-OTHER_FORMAT_STEP = "Set a new `experiment` name, and a new ledger if `storage` names one."
+FRESH_FORMAT_STUDY = "set a new `experiment` name, and a new ledger if `storage` names one"
+OTHER_FORMAT_STEP = f"{FRESH_FORMAT_STUDY[0].upper()}{FRESH_FORMAT_STUDY[1:]}."
 
 
 def as_sentence(text: object) -> str:
@@ -280,3 +304,25 @@ class GpuConfigurationError(PhaseSweepError):
     """Configured GPU isolation cannot be honored."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        opt_in_cures: bool = False,
+        nvidia_smi_blind: bool = False,
+    ) -> None:
+        """Create the refusal with the agent-safe facts its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param bool opt_in_cures: ``allow_no_gpu_isolation: true`` admits the phase; the pool
+            consults it only when nothing configures a device, defaults to False.
+        :param bool nvidia_smi_blind: nvidia-smi listed no GPUs the check needs, as in a sandbox
+            that hides them, defaults to False.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.opt_in_cures = opt_in_cures
+        self.nvidia_smi_blind = nvidia_smi_blind

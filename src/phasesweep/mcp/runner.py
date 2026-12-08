@@ -14,7 +14,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from phasesweep.config.models import Experiment
-from phasesweep.engine.artifacts import LOG_FORMAT
 from phasesweep.engine.run import PublicationHook, TerminalReport, run_experiment
 from phasesweep.engine.state import Winner
 from phasesweep.errors import ProcessCleanupUncertainError
@@ -34,7 +33,8 @@ from phasesweep.mcp.snapshots import (
     finalize_result_snapshot,
     mark_result_snapshot_published,
 )
-from phasesweep.runtime.files import open_private_text
+from phasesweep.runtime.console import LOG_FORMAT
+from phasesweep.runtime.files import UnsafePrivatePathError, open_private_text
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.shutdown import (
@@ -74,7 +74,7 @@ _STATUS_WRITE_BACKOFF_SECONDS: tuple[float, ...] = (0.05, 0.25)
 
 
 def _write_status_file_with_retry(status_path: Path, payload: dict[str, object]) -> None:
-    """Write terminal status, retrying only :class:`OSError`.
+    """Write terminal status, retrying I/O errors and refusing unsafe paths immediately.
 
     :param Path status_path: Destination ``status.json`` path for the run.
     :param dict[str, object] payload: JSON-serializable terminal status payload.
@@ -152,16 +152,10 @@ class _RunnerPublicationHook(PublicationHook):
         """Record the committed publication in memory, then persist it.
 
         :param str generation_id: Generation whose pointer commit completed.
-        :raises RuntimeError: If no matching prepared snapshot exists.
         :raises OSError: If the committed receipt cannot be persisted.
         """
-        if (
-            self._status.get("result_publication_state") != "prepared"
-            or self.snapshot is None
-            or self._status.get("result_publication_generation_id") != generation_id
-            or self.summary is None
-        ):
-            raise RuntimeError("publication commit has no matching prepared run snapshot")
+        # The engine commits only the generation it prepared through this hook.
+        assert self.snapshot is not None and self.summary is not None
         committed = mark_result_snapshot_published(
             self.snapshot,
             generation_id=generation_id,
@@ -188,8 +182,7 @@ def _write_status(
 ) -> bool:
     """Persist terminal evidence and its snapshot without masking the engine failure.
 
-    A failed final write leaves the durable pending snapshot for operator recovery. Shutdown
-    signals stay deferred until persistence finishes.
+    An I/O error or unsafe path is logged at either write. A failed final write leaves the durable pending snapshot for operator recovery. Shutdown signals stay deferred until persistence finishes.
 
     :param Path status_path: JSON file where terminal cause should be recorded.
     :param dict[str, object] payload: Status payload containing run id, return code, and error class.
@@ -207,53 +200,30 @@ def _write_status(
             terminal["result_snapshot"] = result_snapshot
         try:
             _write_status_file_with_retry(status_path, terminal)
-        except OSError:
+        except (OSError, UnsafePrivatePathError):
             log.exception(
-                "failed to persist terminal status.json after every retry; the sweep's own "
+                "failed to persist terminal status.json; the sweep's own "
                 "outcome is unaffected but this run has no terminal MCP evidence"
             )
             return False
-        except Exception as exc:  # terminal evidence must not mask the run's exit
-            log.exception("failed to write status.json with the captured result snapshot")
-            terminal.pop("result_snapshot", None)
-            terminal["result_snapshot_state"] = "failed"
-            terminal["result_snapshot_error"] = result_snapshot_error or type(exc).__name__
-            try:
-                _write_status_file_with_retry(status_path, terminal)
-            except Exception:  # no further persistence fallback is available
-                log.exception("failed to write status.json without the result snapshot")
-                return False
-            return True
 
-        try:
-            if result_snapshot is None:
-                raise RuntimeError(result_snapshot_error or "terminal snapshot was not captured")
-            terminal["result_snapshot"] = finalize_result_snapshot(result_snapshot)
-        except Exception as exc:  # minimal terminal evidence is already durable
-            terminal.pop("result_snapshot", None)
+        if result_snapshot is None:
+            log.error(
+                "failed to finalize terminal result snapshot: %s",
+                result_snapshot_error or "terminal snapshot was not captured",
+            )
             terminal["result_snapshot_state"] = "failed"
-            terminal["result_snapshot_error"] = result_snapshot_error or type(exc).__name__
-            log.exception("failed to finalize terminal result snapshot")
+            terminal["result_snapshot_error"] = result_snapshot_error or "RuntimeError"
         else:
+            terminal["result_snapshot"] = finalize_result_snapshot(result_snapshot)
             terminal["result_snapshot_state"] = "complete"
-
         try:
             _write_status_file_with_retry(status_path, terminal)
-        except OSError:
+        except (OSError, UnsafePrivatePathError):
             log.exception(
-                "failed to persist the finalized result snapshot state after every retry; "
+                "failed to persist the finalized result snapshot state; "
                 f"to recover it, {recover_run_step(str(payload['run_id']))}"
             )
-            return True
-        except Exception as exc:  # preserve a serializable failed state
-            log.exception("failed to finalize result snapshot state in status.json")
-            terminal.pop("result_snapshot", None)
-            terminal["result_snapshot_state"] = "failed"
-            terminal["result_snapshot_error"] = type(exc).__name__
-            try:
-                _write_status_file_with_retry(status_path, terminal)
-            except Exception:  # no further persistence fallback is available
-                log.exception("failed to persist result snapshot finalization failure")
         return True
 
 
@@ -305,8 +275,7 @@ def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
 
     :param RunStore store: The server's run store, holding the pending handle.
     :param str run_id: Run id minted by the launching server.
-    :raises RuntimeError: The process start time, boot id or PID namespace is unreadable, or
-        the server created no pending handle for ``run_id``.
+    :raises RuntimeError: The process start time, boot id or PID namespace is unreadable.
     :return RunHandle: The spawned handle now on disk.
     """
     pid = os.getpid()
@@ -328,8 +297,8 @@ def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
             "unavailable"
         )
     pending = store.get(run_id)
-    if pending is None:
-        raise RuntimeError(f"cannot persist runner identity for unknown run {run_id!r}")
+    # The server created the handle before the spawn, and the lease this runner holds keeps it.
+    assert pending is not None
     handle = replace(
         pending,
         pid=pid,
@@ -388,17 +357,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="phasesweep mcp runner")
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--state-dir", required=True, type=Path)
-    parser.add_argument("--launch-ready-fd", type=int)
-    parser.add_argument("--launch-ack-fd", type=int)
-    parser.add_argument("--launch-lease-fd", type=int)
+    parser.add_argument("--launch-ready-fd", required=True, type=int)
+    parser.add_argument("--launch-ack-fd", required=True, type=int)
+    parser.add_argument("--launch-lease-fd", required=True, type=int)
     parser.add_argument("--cwd", required=True, type=Path)
     parser.add_argument("--from-phase", default=None)
     args = parser.parse_args(argv)
-    launch_fds = (args.launch_ready_fd, args.launch_ack_fd, args.launch_lease_fd)
-    if any(fd is None for fd in launch_fds) and any(fd is not None for fd in launch_fds):
-        parser.error(
-            "--launch-ready-fd, --launch-ack-fd, and --launch-lease-fd must be supplied together"
-        )
 
     project_cwd = args.cwd.expanduser()
     store = RunStore(args.state_dir)
@@ -438,19 +402,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         # Persist identity even if the spawning server has exited.
         handle = _persist_spawned_handle(store=store, run_id=args.run_id)
-        if (
-            args.launch_ready_fd is not None
-            and args.launch_ack_fd is not None
-            and args.launch_lease_fd is not None
-        ):
-            try:
-                _complete_launch_handshake(
-                    args.launch_ready_fd,
-                    args.launch_ack_fd,
-                    args.launch_lease_fd,
-                )
-            finally:
-                store.remove_launch_lease(args.run_id)
+        try:
+            _complete_launch_handshake(
+                args.launch_ready_fd, args.launch_ack_fd, args.launch_lease_fd
+            )
+        finally:
+            store.remove_launch_lease(args.run_id)
         os.chdir(project_cwd)
         try:
             config = store.load_config_snapshot(handle)

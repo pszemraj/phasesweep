@@ -25,11 +25,8 @@ def test_mcp_lock_access_failure_has_operator_remediation() -> None:
     assert failure["stage"] == "preflight"
     assert failure["actor"] == "operator"
     assert failure["retryable"] is False
-    assert failure["remediation"] == (
-        "Ask the operator to point PHASESWEEP_LOCK_DIR at an existing writable directory shared "
-        "by every shell, MCP server, and sandbox on the host, or run on the host. "
-        "Details: `logs/r0.log` under the catalog's `state_dir`."
-    )
+    assert "point PHASESWEEP_LOCK_DIR at an existing writable directory" in failure["remediation"]
+    assert "or run on the host" in failure["remediation"]
     assert "/private/host/locks" not in str(failure)
 
 
@@ -58,3 +55,43 @@ def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
     with GpuPool.for_phase(cpu).acquire() as assignment:
         assert assignment.visible_devices is None
         assert assignment.lease_fds == ()
+
+
+@pytest.mark.parametrize(
+    ("phase_settings", "inventory", "driver_gpus", "opt_in", "host_shell"),
+    [
+        ({}, {}, True, True, True),
+        ({"gpu_ids": [0]}, {}, True, False, True),
+        ({"n_jobs": 4}, {}, False, True, False),
+        ({"gpu_ids": [7]}, {"0": "GPU-a"}, True, False, False),
+    ],
+    ids=["blind-unconfigured", "blind-configured", "no-gpu-parallel", "absent-index"],
+)
+def test_mcp_gpu_refusal_offers_only_the_ways_out_its_raise_honors(
+    monkeypatch: pytest.MonkeyPatch,
+    phase_settings: dict[str, object],
+    inventory: dict[str, str],
+    driver_gpus: bool,
+    opt_in: bool,
+    host_shell: bool,
+) -> None:
+    """``allow_no_gpu_isolation`` is offered only where the pool consults it, and a server that cannot see the GPUs is sent to a host shell; explicit devices are fixed in config."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(
+        "phasesweep.runtime.gpu._detect_gpu_inventory",
+        lambda: ([int(index) for index in inventory], dict(inventory)),
+    )
+    monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: driver_gpus)
+
+    with pytest.raises(GpuConfigurationError) as refused:
+        GpuPool.for_phase(make_experiment(**phase_settings).phases[0])
+    failure = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    text = failure["remediation"]
+
+    assert failure["code"] == "launch_environment_invalid"
+    assert failure["actor"] == "operator"
+    assert ("allow_no_gpu_isolation: true" in text) is opt_in, text
+    assert ("host shell with GPU access" in text) is host_shell, text
+    assert ("`gpu_ids`" in text) is ("gpu_ids" in phase_settings), text

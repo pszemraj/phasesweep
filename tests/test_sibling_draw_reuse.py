@@ -10,6 +10,7 @@ from unittest.mock import DEFAULT, patch
 
 import optuna
 import pytest
+from optuna.samplers._base import _CONSTRAINTS_KEY
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
@@ -17,16 +18,15 @@ from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sam
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
+    PhaseAbortRefusedError,
     PhaseTimeoutError,
+    PhaseTrialsFailedError,
     TrialTargetRefusedError,
     phase_timeout,
 )
+from phasesweep.engine.optuna import tpe_feasibility
 from phasesweep.engine.paths import _generation_config_snapshot_path
 from phasesweep.engine.read import read_status
-from phasesweep.engine.selection import (
-    PhaseAbortRefusedError,
-    PhaseTrialsFailedError,
-)
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -236,7 +236,7 @@ def test_grown_grid_reuses_a_later_donor_between_parallel_launches(
     caplog.set_level(logging.INFO)
 
     run_experiment(target, dry_run=True)
-    assert "DRY RUN phase=p would launch 2 trials" in caplog.text
+    assert "p  would launch 2 trials" in caplog.text
     assert _launches(launches) == 2
     run_experiment(target)
 
@@ -266,6 +266,26 @@ def test_returning_tpe_study_adopts_every_sibling_draw(tmp_path: Path) -> None:
         row.user_attrs[ATTEMPT_ID_ATTR] for row in donors
     ]
     assert _launches(launches) == 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("fixed", [False, True], ids=["searched", "fixed"])
+def test_a_reread_tpe_row_stores_the_constraint_only_where_tpe_samples(
+    tmp_path: Path, fixed: bool
+) -> None:
+    """A re-read row of a ``tpe`` phase stores TPE's feasibility constraint, except for a fixed configuration, whose sampler is never TPE."""
+    trainer, launches = _trainer(tmp_path)
+    phase = _phase("tpe", 1)
+    if fixed:
+        phase = phase.model_copy(update={"search_space": {}, "fixed_overrides": {"x": 2.0}})
+    run_experiment(_config(tmp_path, trainer, phase, "acc"))
+    target = _config(tmp_path, trainer, phase)
+    run_experiment(target)
+
+    (row,) = addressed_phase_study(target).trials
+    assert _launches(launches) == 1
+    assert (_CONSTRAINTS_KEY in row.system_attrs) is not fixed
+    assert (tpe_feasibility(phase, target, row) == {}) is fixed
 
 
 @pytest.mark.integration
@@ -355,16 +375,13 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
         patch.object(
             reread_ops,
             "read_finished_attempt",
-            return_value=(
-                TrialResult(
-                    metric=None,
-                    constraints={},
-                    return_code=0,
-                    duration_seconds=1.0,
-                    failure_reason="deadline",
-                    deadline_exhausted=True,
-                ),
-                None,
+            return_value=TrialResult(
+                metric=None,
+                constraints={},
+                return_code=0,
+                duration_seconds=1.0,
+                failure_reason="deadline",
+                deadline_exhausted=True,
             ),
         ) as read,
         pytest.raises(PhaseTimeoutError, match=scope + " deadline") as exc,

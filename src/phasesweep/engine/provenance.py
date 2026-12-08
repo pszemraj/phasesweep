@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 import subprocess
@@ -28,10 +27,12 @@ from phasesweep.formats import (
     REPRODUCIBILITY_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.files import atomic_text_writer, file_sha256, private_atomic_write_text
+from phasesweep.runtime.files import atomic_write_text, file_sha256, private_atomic_write_text
 from phasesweep.runtime.json import (
+    canonical_json_sha256,
     json_object,
     json_required,
+    json_text,
     strict_json_loads,
     versioned_object,
 )
@@ -287,7 +288,7 @@ def _write_generation_provenance(
         "phase_config_fingerprints": [
             {
                 "name": phase["name"],
-                "sha256": fingerprint_ops._semantic_payload_digest(
+                "sha256": canonical_json_sha256(
                     {"fingerprint_schema_version": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION, **phase}
                 ),
             }
@@ -300,5 +301,4 @@ def _write_generation_provenance(
             "sha256": file_sha256(snapshot_path),
         },
     }
-    with atomic_text_writer(reproducibility_path) as handle:
-        handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    atomic_write_text(reproducibility_path, json_text(payload, indent=2))

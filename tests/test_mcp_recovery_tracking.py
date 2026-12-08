@@ -16,6 +16,7 @@ from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers, _retire
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.engine.state import CLEANUP_CONFIRMED_ATTR
 from phasesweep.errors import UnsafeProcessCleanupError
+from phasesweep.formats import TRACKING_RECEIPT_SCHEMA_VERSION
 from phasesweep.mcp.runs import RunHandle, RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.mcp.tools import PhaseSweepMCP
@@ -646,7 +647,10 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
     recovered = recover_run_cli(registry.state_dir, _SENDING_RUN_ID, confirm=True)
     assert recovered.exit_code == 0, recovered.output
     assert not entry.exists()
-    assert read_record(receipt)["generation_id"] == _SENDING_RUN_ID
+    assert (
+        read_record(receipt, schema_version=TRACKING_RECEIPT_SCHEMA_VERSION)["generation_id"]
+        == _SENDING_RUN_ID
+    )
     assert store.observe(handle).state == "succeeded"
     assert not store.observe(handle).recovery_required
     assert app.winners(_SENDING_RUN_ID)["winner_count"] == 1

@@ -19,12 +19,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import optuna
 from optuna.trial import FrozenTrial
 
-from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation, _wandb_query
+from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
 from phasesweep.engine.errors import LaunchEnvironmentError
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
@@ -37,7 +37,6 @@ from phasesweep.engine.state import (
     METRIC_EXTRACTOR_LABEL,
     OBJECTIVE_PROVENANCE_ATTR,
     OBSERVED_PREFIX,
-    OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
     constraint_attr,
     observed_attr,
@@ -60,18 +59,19 @@ from phasesweep.evidence.models import (
     WANDB_DESTINATION_ENV,
     Gate,
     JsonEnvelopeExtractor,
+    LocalExtractor,
     ObjectiveExtractor,
+    compile_wandb_query,
     compose_wandb_environment,
-    is_captured_stream,
 )
 from phasesweep.formats import TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import (
-    TRAINER_INPUT_FILENAMES,
+    TRAINER_INPUTS,
     encode_overrides_json,
     render_command,
 )
 from phasesweep.runtime.files import atomic_write_text, private_atomic_write_text
-from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.json import JsonObject, JsonValue, json_text
 from phasesweep.runtime.process import (
     TIMEOUT_REASON_PREFIX,
     AttemptEnd,
@@ -79,6 +79,8 @@ from phasesweep.runtime.process import (
     ProcessResult,
     run_supervised,
 )
+from phasesweep.runtime.terminal import PhaseWarning
+from phasesweep.tracking.models import compose_mlflow_environment
 
 log = logging.getLogger("phasesweep.engine.trial")
 
@@ -157,20 +159,21 @@ def _fresh_rerun_reason(reason: str) -> str:
     )
 
 
-def record_trial_result(
-    previous: Mapping[str, object], result: TrialResult, *, overrides_json: str
-) -> JsonObject:
-    """Return extracted evidence attributes, replacing an earlier extraction's optional values.
+def record_trial_result(previous: Mapping[str, object], result: TrialResult) -> JsonObject:
+    """Return the extracted evidence attributes that differ from what the trial already records.
+
+    Each attribute set is a journal record taken under the journal lock, and the launch (or the
+    recovery that settles it) records the return code and duration as soon as the trainer exits,
+    so only a changed value is written again. An earlier extraction's optional values that this
+    one lacks are cleared.
 
     :param Mapping[str, object] previous: The trial's attributes recorded so far.
     :param TrialResult result: Canonical extraction result.
-    :param str overrides_json: Fully composed trainer overrides serialized as JSON.
     :return JsonObject: Attributes to set, in recording order, before the terminal outcome.
     """
     attrs: JsonObject = {
         RETURN_CODE_ATTR: result.return_code,
         DURATION_ATTR: result.duration_seconds,
-        OVERRIDES_ATTR: overrides_json,
     }
     optional: dict[str, str | float | None] = {}
     if result.objective_provenance is not None:
@@ -211,7 +214,42 @@ def record_trial_result(
         ):
             optional[key] = None
     attrs.update(optional)
-    return attrs
+    return {
+        key: value for key, value in attrs.items() if key not in previous or previous[key] != value
+    }
+
+
+class ResultVerdict(NamedTuple):
+    """What the ledger records for an extraction: ``success`` (COMPLETE, or INFEASIBLE out of bounds) with its metric, or ``failure`` or ``interrupted`` (FAIL) with its cause."""
+
+    outcome: str
+    metric: float | None
+    cause: str | None
+
+
+def result_verdict(result: TrialResult, *, can_wait: bool = True) -> ResultVerdict | None:
+    """Decide the verdict of a finished trainer's extraction, for a launch, its recovery and a re-read alike.
+
+    The verdict reads only the extraction: a trainer that failed carries its failure in
+    ``result`` and is never rescued into a measurement here. An attempt that left nothing to
+    score is owed a fresh rerun; a re-read, which launches nothing, clears that flag first.
+
+    :param TrialResult result: The extraction result.
+    :param bool can_wait: Whether the ledger can keep finished training while its tracker gives
+        no answer, defaults to True; an in-memory study cannot.
+    :return ResultVerdict | None: The verdict, or None while the tracker gives no answer.
+    """
+    cause = result.failure_reason
+    if cause is None:
+        assert result.metric is not None
+        return ResultVerdict("success", result.metric, None)
+    if result.evidence_unreadable and not result.deadline_exhausted and can_wait:
+        return None
+    if result.deadline_exhausted:
+        return ResultVerdict("interrupted", None, cause)
+    if result.nothing_to_score:
+        return ResultVerdict("interrupted", None, _fresh_rerun_reason(cause))
+    return ResultVerdict("failure", None, cause)
 
 
 # How far back from the end of ``stderr.log`` a failed trial's reason reads.
@@ -287,7 +325,7 @@ def _environment_identity(
     for name in TRIAL_BOUND_ENV:
         env.pop(name, None)
     phase = experiment.phase(phase_name)
-    query = _wandb_query(experiment, phase.gates)
+    query = compile_wandb_query(experiment, phase.gates)
     if query is not None:
         cohort_names.difference_update(WANDB_DESTINATION_ENV)
         try:
@@ -303,17 +341,10 @@ def _environment_identity(
         # Track explicit trainer-owned W&B identities, but exclude inherited ids from the cohort.
         env.pop("WANDB_RUN_ID", None)
     if experiment.mlflow is not None:
-        env.pop("MLFLOW_RUN_ID", None)
-        env.pop("MLFLOW_EXPERIMENT_NAME", None)
-        env["MLFLOW_TRACKING_URI"] = experiment.mlflow.tracking_uri
+        env = compose_mlflow_environment(experiment.mlflow, experiment.env, env)
         cohort_names.update(
             ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID", "MLFLOW_EXPERIMENT_NAME")
         )
-        if experiment.mlflow.experiment_id is not None:
-            env["MLFLOW_EXPERIMENT_ID"] = experiment.mlflow.experiment_id
-        else:
-            env.pop("MLFLOW_EXPERIMENT_ID", None)
-            env["MLFLOW_EXPERIMENT_NAME"] = str(experiment.mlflow.experiment_name)
     passthrough = frozenset(experiment.execution.effective_passthrough_env()) - set(experiment.env)
     # A lookup stops at an entry's first occurrence, so a later repeat never changes what
     # resolves; order and empty entries can, so both are kept.
@@ -357,9 +388,7 @@ def _record_trainer_environment(
         "env": dict(env),
     }
     private_atomic_write_text(
-        attempt_dir / "environment.json",
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        require_private_dir=False,
+        attempt_dir / "environment.json", json_text(payload, indent=2), require_private_dir=False
     )
 
 
@@ -549,7 +578,7 @@ def prepare_trainer_input(
     :return PreparedTrainerInput: Command, trainer-visible run name, and input record.
     """
     run_name = trial_run_name(experiment, phase_name, trial_id, attempt_id)
-    filename = TRAINER_INPUT_FILENAMES[experiment.override_format]
+    filename = TRAINER_INPUTS[experiment.override_format].filename
     command, composed = render_command(
         experiment.trial_command,
         overrides,
@@ -644,7 +673,7 @@ def launch_trial(
 
     env = dict(environment_identity.values)
     phase = experiment.phase(phase_name)
-    wandb_query = _wandb_query(experiment, phase.gates)
+    wandb_query = compile_wandb_query(experiment, phase.gates)
     wandb_destination = None
     # Every attempt logs to a new run of its own, a rerun from its trial's checkpoint
     # included; the reader assembles a rerun's result from its trial's runs. Without a W&B
@@ -710,12 +739,13 @@ def launch_trial(
         _warn_once(
             log,
             ("dropped-cuda-visibility", experiment.experiment, phase_name, ambient_devices),
-            "[%s] ambient CUDA_VISIBLE_DEVICES=%r is dropped by execution.inherit_env=%r and "
-            "this phase leases no device, so trials see every host GPU. Set a top-level "
-            "env.CUDA_VISIBLE_DEVICES to bind them.",
-            phase_name,
-            ambient_devices,
-            experiment.execution.inherit_env,
+            PhaseWarning(
+                phase_name,
+                f"ambient CUDA_VISIBLE_DEVICES={ambient_devices!r} is dropped by "
+                f"execution.inherit_env={experiment.execution.inherit_env!r} and this phase "
+                "leases no device, so trials see every host GPU. Set a top-level "
+                "env.CUDA_VISIBLE_DEVICES to bind them.",
+            ),
         )
     _record_trainer_environment(experiment, environment_identity, env, attempt_dir)
     # Before the trainer starts: what an earlier attempt left in this directory is refused.
@@ -746,6 +776,8 @@ def launch_trial(
             cwd=None if trainer_cwd is None else str(trainer_cwd),
             gpu_lease_fds=gpu_lease_fds,
         )
+    for notice in proc_result.notices:
+        log.warning(PhaseWarning(phase_name, notice, trial=trial_id))
 
     ctx = TrialContext(
         phase=phase_name,
@@ -755,11 +787,10 @@ def launch_trial(
         overrides_sha256=overrides_sha256,
         trial_dir=trial_dir,
         attempt_dir=attempt_dir,
-        wandb_environment=env if wandb_query is not None else None,
+        environment=env,
         wandb_query=wandb_query,
         mlflow_settings=None if experiment.mlflow is None else experiment.mlflow.target(),
         mlflow_query=compile_mlflow_query(experiment, phase.gates),
-        mlflow_environment=env if experiment.mlflow is not None else None,
         baseline=baseline,
         earlier_attempts=earlier_attempts,
     )
@@ -822,19 +853,19 @@ def extract_trial_result(
             and admitted is not None
             and (stderr_line is None or _MISSING_ENVIRONMENT_STDERR.search(stderr_line))
         ):
+            last_line = "" if stderr_line is None else f' Last stderr line: "{stderr_line}".'
             _warn_once(
                 log,
                 ("narrowed-environment-exit", experiment.experiment, ctx.phase),
-                "[%s/trial_%d] the trainer exited with code %d under execution.inherit_env=%r, "
-                "so it received only %s plus env and passthrough_env values.%s If it needs "
-                "another ambient variable, name it in execution.inherit_env: [NAME]; see "
-                "`phasesweep explain execution.inherit_env`.",
-                ctx.phase,
-                ctx.trial_id,
-                rc,
-                experiment.execution.inherit_env,
-                ", ".join(admitted),
-                "" if stderr_line is None else f' Last stderr line: "{stderr_line}".',
+                PhaseWarning(
+                    ctx.phase,
+                    f"the trainer exited with code {rc} under "
+                    f"execution.inherit_env={experiment.execution.inherit_env!r}, so it received "
+                    f"only {', '.join(admitted)} plus env and passthrough_env values.{last_line} "
+                    "If it needs another ambient variable, name it in execution.inherit_env: "
+                    "[NAME]; see `phasesweep explain execution.inherit_env`.",
+                    trial=ctx.trial_id,
+                ),
             )
 
     if failure_reason is not None:
@@ -871,28 +902,30 @@ def extract_trial_result(
             unreadable = isinstance(exc, EvidenceUnreadableError)
             # A failed trial prints the same cause as its ``reason:``; only a trial left
             # pending by an unreadable tracker has no progress line to carry it.
-            log.log(
-                logging.WARNING if unreadable else logging.INFO,
-                "[%s/trial_%d] %s extraction %s: %s",
-                ctx.phase,
-                ctx.trial_id,
-                log_label,
+            outcome = (
                 "exceeded deadline"
                 if exhausted
                 else "got no answer from the tracker"
                 if unreadable
-                else "failed",
-                exc,
+                else "failed"
+            )
+            log.log(
+                logging.WARNING if unreadable else logging.INFO,
+                PhaseWarning(
+                    ctx.phase, f"{log_label} extraction {outcome}: {exc}", trial=ctx.trial_id
+                ),
             )
             if isinstance(exc, MlflowObjectiveMissingError):
                 _warn_once(
                     log,
                     ("mlflow-objective-missing", experiment.experiment, ctx.phase),
-                    "[%s/trial_%d] the managed MLflow run finished without the objective "
-                    "metric. Log the configured metric key into the run PhaseSweep supplies "
-                    "(MLFLOW_RUN_ID); see `phasesweep explain mlflow.run_mode`.",
-                    ctx.phase,
-                    ctx.trial_id,
+                    PhaseWarning(
+                        ctx.phase,
+                        "the managed MLflow run finished without the objective metric. Log the "
+                        "configured metric key into the run PhaseSweep supplies (MLFLOW_RUN_ID); "
+                        "see `phasesweep explain mlflow.run_mode`.",
+                        trial=ctx.trial_id,
+                    ),
                 )
             # Gates run only on a result that has its objective. A trial left pending by an
             # unreadable tracker meets them when a later read answers, with the same verdict.
@@ -929,9 +962,7 @@ def extract_trial_result(
     for c in experiment.constraints:
         if deadline_reached(f"constraint extractor {c.name!r}"):
             return result
-        provenance: JsonObject | None = (
-            {} if c.extractor.type in ("json", "json_envelope", "log_regex") else None
-        )
+        provenance: JsonObject | None = {} if isinstance(c.extractor, LocalExtractor) else None
         v = extract_required(
             c.extractor,
             label=f"constraint extractor {c.name!r}",
@@ -945,9 +976,8 @@ def extract_trial_result(
             source = provenance["source"]
             assert isinstance(source, dict) and isinstance(source["path"], str)
             fields = ("path", "sha256", "size_bytes")
-            if is_captured_stream(source["path"]) or (
-                isinstance(primary_source, dict)
-                and all(primary_source.get(field) == source[field] for field in fields)
+            if isinstance(primary_source, dict) and all(
+                primary_source.get(field) == source[field] for field in fields
             ):
                 continue
             file = {field: source[field] for field in fields}
@@ -970,10 +1000,7 @@ def extract_trial_result(
         # progress line that carries the failure.
         log.log(
             logging.WARNING if unreadable else logging.INFO,
-            "[%s/trial_%d] evidence gate(s) failed: %s",
-            ctx.phase,
-            ctx.trial_id,
-            detail,
+            PhaseWarning(ctx.phase, f"evidence gate(s) failed: {detail}", trial=ctx.trial_id),
         )
         result.failure_reason = f"evidence gates failed: {detail}"
         result.objective_provenance = objective_provenance
@@ -1021,22 +1048,17 @@ def _observe(
         try:
             value = run_extractor(ctx, observation.extractor, deadline=deadline)
         except ExtractorError as exc:
-            log.warning(
-                "[%s/trial_%d] observation %s not recorded: %s",
+            cause = str(exc)
+        else:
+            if math.isfinite(value):
+                observed[observation.name] = value
+                continue
+            cause = f"extractor returned non-finite value {value!r}"
+        log.warning(
+            PhaseWarning(
                 ctx.phase,
-                ctx.trial_id,
-                observation.name,
-                exc,
+                f"observation {observation.name} not recorded: {cause}",
+                trial=ctx.trial_id,
             )
-            continue
-        if not math.isfinite(value):
-            log.warning(
-                "[%s/trial_%d] observation %s not recorded: extractor returned non-finite value %r",
-                ctx.phase,
-                ctx.trial_id,
-                observation.name,
-                value,
-            )
-            continue
-        observed[observation.name] = value
+        )
     return observed

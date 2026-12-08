@@ -33,6 +33,8 @@ from phasesweep.engine.attempts import (
 )
 from phasesweep.engine.errors import (
     TRACKER_UNREADABLE_STEP,
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
@@ -48,7 +50,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     DURATION_ATTR,
@@ -595,7 +596,7 @@ def test_unreadable_tracker_leaves_finished_training_pending_until_it_answers(
     assert len(trials) == n_jobs
     for trial in trials:
         _assert_evidence_pending(experiment, trial)
-        retained = f"Trial {trial.number} in phase p finished training; its result is retained."
+        retained = f"[p/trial_{trial.number}] finished training; its result is retained."
         assert caplog.text.count(retained) == 1
     # Each trial read the tracker once; reconciliation did not spend another read.
     assert tracker.lookups("denied") == n_jobs
@@ -1021,15 +1022,14 @@ def test_recovery_preview_names_trial_group_liveness(
     monkeypatch.setattr(reaper, "same_pid_namespace", lambda _: case != "foreign_absent")
     monkeypatch.setattr(reaper, "recorded_process_blocker", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 12345 and case == "live")
-    monkeypatch.setattr(reaper, "read_proc_starttime", lambda _: 1)
-    monkeypatch.setattr(reaper.os, "getpgid", lambda _: 12345)
     monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: case != "group_exited")
+    starttimes = {"live": 1, "reused_group": 2}
     monkeypatch.setattr(
         reaper,
         "process_info",
         lambda pid: (
-            SimpleNamespace(pgrp=12345, starttime=2)
-            if pid == 12345 and case == "reused_group"
+            SimpleNamespace(pgrp=12345, starttime=starttimes[case])
+            if pid == 12345 and case in starttimes
             else None
         ),
     )
@@ -1044,7 +1044,6 @@ def test_recovery_preview_names_trial_group_liveness(
         record,
         context="RUNNING trial 0",
         evidence_action=OperatorAction.RESTORE_TREE,
-        lifecycle_settles=True,
         confirm=False,
     )
     assert not signalled
@@ -1063,7 +1062,6 @@ def test_recovery_preview_names_trial_group_liveness(
                 record,
                 context="RUNNING trial 0",
                 evidence_action=OperatorAction.RESTORE_TREE,
-                lifecycle_settles=True,
                 confirm=True,
             )
     else:
@@ -1071,7 +1069,6 @@ def test_recovery_preview_names_trial_group_liveness(
             record,
             context="RUNNING trial 0",
             evidence_action=OperatorAction.RESTORE_TREE,
-            lifecycle_settles=True,
             confirm=True,
         )
     assert signalled == ([12345] if should_signal else [])

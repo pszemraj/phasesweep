@@ -1,0 +1,39 @@
+# Reference trainer: a hand-written loop on Hugging Face Accelerate (docs/development.md#reference-trainers).
+# tests/test_reference_trainers.py runs it with --set workdir=<scratch>.
+
+experiment: accelerate_loop
+storage: auto
+workdir: ./runs
+provenance:
+  trainer: reference-accelerate-loop
+execution:
+  cwd: .
+# CPU only by design: no device is leased and CUDA is hidden from the trainer.
+env:
+  CUDA_VISIBLE_DEVICES: ""
+trial_command: "python train.py {overrides}"
+override_format: argparse
+trainer_config:
+  max_steps: 40
+  save_steps: 10
+  seed: 0
+  # Paces the loop so an interruption lands between checkpoints.
+  seconds_per_update: 0.05
+
+metric:
+  name: loss
+  goal: minimize
+  extractor:
+    type: json_envelope
+    objective_name: loss
+    split: validation
+    policy: final
+
+phases:
+  - name: learning_rate
+    n_trials: 2
+    gpu_policy: none
+    timeout_seconds_per_trial: 300
+    sampler: {type: random, seed: 0}
+    search_space:
+      learning_rate: {type: float, low: 0.001, high: 0.03, log: true}

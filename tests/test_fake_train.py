@@ -72,6 +72,20 @@ def test_one_seed_gives_different_configurations_different_noise(
     assert seeded_gap != pytest.approx(formula_gap)
 
 
+@pytest.mark.parametrize("source", ["config", "token"])
+def test_seeds_beyond_float_precision_stay_distinct(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, source: str
+) -> None:
+    """``2**53`` and ``2**53 + 1`` are one float, so a seed read through float would repeat the draw."""
+
+    def loss(seed: int) -> float:
+        if source == "config":
+            return _run_trainer(monkeypatch, tmp_path, {"seed": seed})
+        return _run_trainer(monkeypatch, tmp_path, {}, f"seed={seed}")
+
+    assert loss(2**53) != loss(2**53 + 1)
+
+
 @pytest.mark.parametrize("token", ["--seed=1", "seed=1"])
 def test_seed_token_matches_a_seed_in_the_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, token: str

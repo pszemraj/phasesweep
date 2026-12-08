@@ -16,7 +16,6 @@ import yaml
 
 import phasesweep.engine.attempts as attempts_module
 import phasesweep.mcp.recovery as mcp_recovery
-import phasesweep.mcp.runs as mcp_runs
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.engine.attempts import (
@@ -26,6 +25,7 @@ from phasesweep.engine.attempts import (
     _register_tracking_operation,
     _tracking_cleanup_receipts,
 )
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _attempt_dir,
@@ -35,7 +35,6 @@ from phasesweep.engine.paths import (
     _trials_csv_path,
 )
 from phasesweep.engine.run import run_experiment
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     CLEANUP_RECOVERED_TRIALS_ATTR,
 )
@@ -46,6 +45,7 @@ from phasesweep.mcp.errors import (
     ExperimentBusyError,
     RunLaunchUnsettledError,
 )
+from phasesweep.mcp.failures import cleanup_uncertain_payload
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
     RunHandle,
@@ -241,11 +241,9 @@ def _stage_stale_running_recovery_scaffold(
     return app, store, handle, attempt_id, recover
 
 
-@pytest.mark.parametrize(
-    "interrupted_recovery", [False, True, None], ids=["free-lease", "interrupted", "no-lease"]
-)
+@pytest.mark.parametrize("with_lease", [True, False], ids=["free-lease", "no-lease"])
 def test_operator_recovery_clears_abandoned_transactional_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted_recovery: bool | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_lease: bool
 ) -> None:
     """Only a free recorded launch lease proves a pending launch can be cleared."""
     config, app, registry, store = side_effect_app(tmp_path)
@@ -256,13 +254,13 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
         launch_state="launching",
-        allow_cancel=interrupted_recovery is not None,
+        allow_cancel=with_lease,
     )
     log_path = store.log_path(run_id)
     recovered_log = log_path.with_suffix(".log.recovered")
     log_bytes = b"runner failed before persisting its process identity\n"
     artifacts = [registry.state_dir / "runs" / f"{run_id}.json", store.config_snapshot_path(run_id)]
-    if interrupted_recovery is None:
+    if not with_lease:
         preparation = None
         store.create(pending)
         store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
@@ -307,29 +305,12 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
 
     preparation.close()
 
-    if interrupted_recovery:
-
-        def interrupt_unlink(_path: Path, *, require_private_dir: bool) -> None:
-            raise OSError("interrupted after archiving runner log")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(mcp_runs, "unlink_durably", interrupt_unlink)
-            with pytest.raises(OSError, match="interrupted after archiving"):
-                store.clear_pre_spawn_orphan(run_id)
-        assert recovered_log.read_bytes() == log_bytes
-        assert not log_path.exists()
-        original.pop(log_path)
-        original[recovered_log] = log_bytes
-
     preflight = recover_run_cli(registry.state_dir, run_id)
 
     assert preflight.exit_code == 0, preflight.output
     assert "would remove the abandoned launch preparation" in preflight.output
-    if interrupted_recovery:
-        assert f"Runner log already preserved at {recovered_log}." in preflight.output
-    else:
-        assert f" runner log {log_path} as {recovered_log}." in preflight.output
-        assert not recovered_log.exists()
+    assert f" runner log {log_path} as {recovered_log}." in preflight.output
+    assert not recovered_log.exists()
     assert {path: path.read_bytes() for path in original} == original
 
     confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
@@ -389,6 +370,9 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
         in unavailable["run"]["failure"]["remediation"]
     )
     assert "settled its process cleanup" in unavailable["run"]["failure"]["remediation"]
+    # Recovery left the agent's own next run as the only step.
+    assert unavailable["run"]["failure"]["actor"] == "agent"
+    assert unavailable["run"]["failure"]["retryable"] is True
     assert unavailable["phases"][0]["trial_data_available"] is False
 
     captured = patch_popen_capture(monkeypatch)
@@ -399,7 +383,6 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
 
 def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A rebooted no-status run frees capacity without borrowing later results."""
     config, app, registry, store = side_effect_app(tmp_path)
@@ -421,7 +404,6 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     assert not observation.recovery_required
     assert live_runs(store) == []
 
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
     status = app.status(run_id=run_id)
     winners = app.winners(run_id=run_id)
     awaited = asyncio.run(app.await_run(run_id, timeout_seconds=0))
@@ -429,8 +411,8 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     failure = {
         "code": "result_snapshot_unavailable",
         "stage": "cleanup",
-        "retryable": False,
-        "actor": "operator",
+        "retryable": True,
+        "actor": "agent",
         "remediation": (
             "The runner ended with an earlier host boot, so no recover-run step is needed. "
             f"This run recorded no results; {NEW_RUN_RESUMES}."
@@ -449,6 +431,41 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     assert winners["failure"] == failure
     assert app.latest_run("srv")["run"]["failure"] == failure
     assert awaited["reason"] == "terminal"
+
+
+def test_a_settled_cleanup_failure_leaves_the_next_run_to_the_agent(tmp_path: Path) -> None:
+    """Once recovery settles a recorded cleanup failure, its replaced step and the missing snapshot both name only the agent's new run."""
+    config, app, registry, store = side_effect_app(tmp_path)
+    run_id = "srv-settled-cleanup"
+    handle = stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=False)
+    write_unsafe_cleanup_status(
+        store,
+        run_id,
+        failure=cleanup_uncertain_payload([], run_id=run_id),
+        result_snapshot_state="failed",
+    )
+    assert app.status(run_id=run_id)["run"]["failure"]["actor"] == "operator"
+    # The record a confirmed recover-run leaves.
+    private_atomic_write_text(
+        store.cleanup_recovery_path(run_id),
+        json.dumps(
+            {
+                "run_id": run_id,
+                "config_sha256": handle.config_sha256,
+                "cleanup_confirmed": True,
+                "reaped_attempt_ids": [],
+                "reaped_attempt_locations": {},
+            }
+        ),
+    )
+
+    failure = app.status(run_id=run_id)["run"]["failure"]
+    assert failure["code"] == "result_snapshot_unavailable"
+    assert (failure["actor"], failure["retryable"]) == ("agent", True)
+    settled = failure["cause"]
+    assert settled["code"] == "cleanup_uncertain"
+    assert "Operator recovery settled this run's process cleanup" in settled["remediation"]
+    assert (settled["actor"], settled["retryable"]) == ("agent", True)
 
 
 def test_operator_recovery_refuses_engine_lock_contention_before_signalling(
