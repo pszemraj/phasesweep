@@ -950,7 +950,11 @@ def test_a_stopped_cli_sweep_names_the_operators_rerun(
     code: str,
     step: str,
 ) -> None:
-    """A signal reads cancelled, any other stop or a kill reads failed, and each names the rerun."""
+    """A signal reads cancelled, any other stop or a kill reads failed, and each names the rerun.
+
+    A kill reads like a sweep still running under another lock directory, so only that
+    remediation names the operator's check that tells them apart.
+    """
     app, experiment = _cli_sweep(tmp_path)
     generation_id = app.status(run_id="srv")["current_generation_id"]
     assert isinstance(generation_id, str)
@@ -970,6 +974,8 @@ def test_a_stopped_cli_sweep_names_the_operators_rerun(
     assert (run.failure.code, run.failure.actor, run.failure.retryable) == (code, "operator", False)
     assert step in run.failure.remediation
     assert "same `phasesweep run` command" in run.failure.remediation
+    unshared = "still running under a lock directory this server does not share"
+    assert (unshared in run.failure.remediation) is (pointer_state == "running")
 
 
 def test_a_cli_sweep_with_overrides_reports_its_own_results_as_historical(tmp_path: Path) -> None:
