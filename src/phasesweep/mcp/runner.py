@@ -15,7 +15,7 @@ from pathlib import Path
 from phasesweep.config.models import Experiment
 from phasesweep.engine.run import PublicationHook, TerminalReport, run_experiment
 from phasesweep.engine.state import Winner
-from phasesweep.errors import ProcessCleanupUncertainError
+from phasesweep.errors import PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.mcp.errors import recover_run_step
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.runs import (
@@ -31,6 +31,7 @@ from phasesweep.mcp.snapshots import (
     finalize_result_snapshot,
     mark_result_snapshot_published,
 )
+from phasesweep.next_steps import refusal_lines
 from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
@@ -475,5 +476,22 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if status_persisted else 1
 
 
+def _exit_status(argv: list[str] | None = None) -> int:
+    """Run :func:`main`, ending the run log as the CLI ends its output for a refusal.
+
+    The operator reads the log for a failure's detail, so a PhaseSweep refusal ends it with its
+    message and ``fix:`` line from the CLI's own formatter; an unexpected exception keeps its
+    traceback.
+
+    :param list[str] | None argv: Argument vector; defaults to ``sys.argv``.
+    :return int: :func:`main`'s status, or one after a refusal.
+    """
+    try:
+        return main(argv)
+    except PhaseSweepError as exc:
+        print("\n".join(refusal_lines(exc, None, label="phasesweep:")), file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_exit_status())

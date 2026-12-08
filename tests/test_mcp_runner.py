@@ -53,6 +53,7 @@ from phasesweep.mcp.errors import NEW_RUN_RESUMES, ConcurrencyLimitError
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
+from phasesweep.next_steps import refusal_lines
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
@@ -924,3 +925,23 @@ def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: P
     assert status["failure"]["remediation"].startswith(
         "The run was stopped by SIGTERM (cancel_run, a logout, a host shutdown or a kill)"
     )
+
+
+def test_a_refused_run_ends_its_log_with_the_clis_refusal_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A PhaseSweep refusal ends the runner log with the CLI's message and fix line, no traceback."""
+    refusal = StudyFingerprintMismatchError(
+        "Study 'srv::p::0' ran its trials under a different trainer environment.",
+        remediation="restore the recorded PATH",
+    )
+
+    def refuse(_argv: list[str] | None) -> int:
+        raise refusal
+
+    monkeypatch.setattr(mcp_runner, "main", refuse)
+
+    assert mcp_runner._exit_status([]) == 1
+    logged = capsys.readouterr().err
+    assert logged == "\n".join(refusal_lines(refusal, None, label="phasesweep:")) + "\n"
+    assert logged.splitlines()[-1] == "fix: restore the recorded PATH"
