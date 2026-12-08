@@ -1,6 +1,6 @@
 """Plain-text report of ``phasesweep prune``: each phase's trial directories, deleted or kept.
 
-One row per directory names the action, the trial that opened it and its size, then the
+One row per directory names the action, the directory by its ``trial_NNNNN`` name and its size, then the
 measured state and params of a deleted trial or the reason a directory is kept. A deleted
 directory's path follows on a line of its own, whole, so it can be copied. Prose wraps to the
 terminal; rows wrap only their last column.
@@ -101,7 +101,10 @@ def _render_prune_plan(
             action, label = "delete", " ".join([entry.state, *param_facts(entry.params)]).strip()
             if entry.kept is not None:
                 action, label, shown = "keep", entry.kept, None
-            rows.append((action, f"trial {entry.trial}", _size_text(entry.size), label, shown))
+            # The directory's own name, as `status` shows a winner's: a rerun that scored in a
+            # directory another trial opened has a number of its own.
+            directory = entry.path.name.partition("__")[0]
+            rows.append((action, directory, _size_text(entry.size), label, shown))
         deleted = sum(entry.kept is None for entry in phase.entries)
         heading = f"{phase.phase.name}: no trial directories"
         if phase.entries:

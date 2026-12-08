@@ -151,7 +151,7 @@ def test_report_only_changes_nothing_and_prints_the_confirm_command(
     out = capsys.readouterr().out
     assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
     assert f"p: delete {len(losers)} of 4 trial directories" in out
-    assert "current winner" in out
+    assert re.search(r"keep +trial_\d{5} .* current winner", out)
     assert out.rstrip().endswith(f"phasesweep prune {config} --confirm")
     assert invoke_cli_boundary(["prune", str(config), "--set", "storage=null"], monkeypatch) == 1
     refusal = capsys.readouterr().err
