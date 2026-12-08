@@ -34,7 +34,7 @@ from phasesweep.mcp.snapshots import (
     mark_result_snapshot_published,
 )
 from phasesweep.runtime.console import LOG_FORMAT
-from phasesweep.runtime.files import UnsafePrivatePathError, open_private_text
+from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.shutdown import (
@@ -74,7 +74,7 @@ _STATUS_WRITE_BACKOFF_SECONDS: tuple[float, ...] = (0.05, 0.25)
 
 
 def _write_status_file_with_retry(status_path: Path, payload: dict[str, object]) -> None:
-    """Write terminal status, retrying I/O errors and refusing unsafe paths immediately.
+    """Write terminal status, retrying I/O errors and raising any other failure at once.
 
     :param Path status_path: Destination ``status.json`` path for the run.
     :param dict[str, object] payload: JSON-serializable terminal status payload.
@@ -182,7 +182,7 @@ def _write_status(
 ) -> bool:
     """Persist terminal evidence and its snapshot without masking the engine failure.
 
-    An I/O error or unsafe path is logged at either write. A failed final write leaves the durable pending snapshot for operator recovery. Shutdown signals stay deferred until persistence finishes.
+    An I/O error is logged at either write. A failed final write leaves the durable pending snapshot for operator recovery. Shutdown signals stay deferred until persistence finishes.
 
     :param Path status_path: JSON file where terminal cause should be recorded.
     :param dict[str, object] payload: Status payload containing run id, return code, and error class.
@@ -200,7 +200,7 @@ def _write_status(
             terminal["result_snapshot"] = result_snapshot
         try:
             _write_status_file_with_retry(status_path, terminal)
-        except (OSError, UnsafePrivatePathError):
+        except OSError:
             log.exception(
                 "failed to persist terminal status.json; the sweep's own "
                 "outcome is unaffected but this run has no terminal MCP evidence"
@@ -219,7 +219,7 @@ def _write_status(
             terminal["result_snapshot_state"] = "complete"
         try:
             _write_status_file_with_retry(status_path, terminal)
-        except (OSError, UnsafePrivatePathError):
+        except OSError:
             log.exception(
                 "failed to persist the finalized result snapshot state; "
                 f"to recover it, {recover_run_step(str(payload['run_id']))}"
@@ -236,7 +236,6 @@ class _RunnerHeartbeat:
         :param Path path: The run's heartbeat path in the MCP state directory.
         :param float interval_seconds: Seconds between refreshes.
         :raises OSError: If the heartbeat file cannot be created.
-        :raises UnsafePrivatePathError: If the heartbeat path or its directory is unsafe.
         """
         self._handle = open_private_text(path, "w")
         self._interval_seconds = interval_seconds

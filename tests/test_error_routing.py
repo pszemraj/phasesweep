@@ -64,11 +64,8 @@ from phasesweep.errors import (
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.failures import _FAILURE_CODES, FailureCode, terminal_failure_payload
 from phasesweep.mcp.recovery import RunRecoveryError
-from phasesweep.runtime.files import (
-    PlatformCapabilityError,
-    UnsafeLockPathError,
-    UnsafePrivatePathError,
-)
+from phasesweep.mcp.runs import DamagedStateError
+from phasesweep.runtime.files import PlatformCapabilityError, UnsafeLockPathError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import cli_refusal_text, make_experiment
 
@@ -572,8 +569,7 @@ _RAISED: list[BaseException] = [
         UnsafeLockPathError("m", action=action)
         for action in (None, _A.FIX_CONFIG, _A.PROVISION_LOCK_DIR)
     ),
-    UnsafePrivatePathError("m"),
-    UnsafePrivatePathError("m", action=_A.FIX_CONFIG),
+    DamagedStateError("m"),
     ActiveAttemptPersistenceError("m"),
     PublicationIntegrityError("m"),
     PublicationAccessError("m"),

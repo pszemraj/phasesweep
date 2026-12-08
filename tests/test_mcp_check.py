@@ -22,25 +22,6 @@ def _in_memory_config(tmp_path: Path, name: str) -> str:
     return mcp_experiment_config_text(tmp_path, name=name, with_storage=False)
 
 
-def test_check_catalog_rejects_unsafe_existing_state_layout_without_mutation(
-    tmp_path: Path,
-) -> None:
-    catalog = write_mcp_config_catalog(
-        tmp_path, {"quiet": mcp_experiment_config_text(tmp_path, name="quiet")}
-    )
-    state_dir = tmp_path / "state"
-    state_dir.mkdir(mode=0o755)
-    state_dir.chmod(0o755)
-
-    with pytest.raises(CatalogError, match="found uid.*mode 0755") as exc_info:
-        check_catalog(catalog)
-
-    assert f"chmod 700 {state_dir}" in (exc_info.value.suggestion or "")
-    assert state_dir.stat().st_mode & 0o777 == 0o755
-    assert not (state_dir / "runs").exists()
-    assert not (state_dir / "logs").exists()
-
-
 def test_check_catalog_flags_duplicate_and_missing_config(tmp_path: Path) -> None:
     config = tmp_path / "one.yaml"
     config.write_text(mcp_experiment_config_text(tmp_path, name="one"))
@@ -186,7 +167,7 @@ def test_check_catalog_refuses_pre_cutover_state_cleanly(tmp_path: Path) -> None
     assert result.exit_code == 2
     assert "durable run data has no format marker" in result.output
     assert f"\nfix: {FRESH_STATE_DIR_STEP}" in result.output
-    assert "writable directory path" not in result.output
+    assert "directory path this user can write" not in result.output
 
 
 @pytest.mark.parametrize(

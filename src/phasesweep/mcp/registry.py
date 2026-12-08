@@ -39,13 +39,13 @@ from phasesweep.mcp.errors import (
 from phasesweep.mcp.runs import (
     _MAX_RUN_ID_LENGTH,
     FRESH_STATE_DIR_STEP,
+    DamagedStateError,
     RunStore,
     UnsupportedStateFormatError,
 )
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
-    UnsafePrivatePathError,
     file_sha256,
     journal_file_path,
     require_supported_runtime,
@@ -58,7 +58,7 @@ from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 VisibleParamsPolicy: TypeAlias = Literal["none", "all"] | list[str]
 
-_STATE_DIR_STEP = "set state_dir to a writable directory path (owner-only; not a file or symlink)"
+_STATE_DIR_STEP = "set state_dir to a directory path this user can write, not a file"
 
 
 def require_supported_mcp_host() -> None:
@@ -282,7 +282,7 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
         ) from exc
     except ValueError as exc:
         raise CatalogError(f"state_dir is not usable: {resolved}: {exc}") from exc
-    except (UnsafeLockPathError, UnsafePrivatePathError) as exc:
+    except (UnsafeLockPathError, DamagedStateError) as exc:
         # These name their own path, and a damaged layout carries its restore step.
         raise CatalogError(
             f"state_dir is not usable: {exc}",

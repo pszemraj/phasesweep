@@ -252,8 +252,9 @@ OPERATOR_STEPS: dict[OperatorAction, str] = {
     OperatorAction.RESTORE_LEDGER: "restore or repair the storage ledger and access to it",
     OperatorAction.RESTORE_TREE: "restore the files and permissions identified in the error",
     OperatorAction.PROVISION_LOCK_DIR: (
-        "point PHASESWEEP_LOCK_DIR at an existing writable directory shared by every shell, "
-        "MCP server, and sandbox on the host, or run on the host"
+        "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory this user can "
+        "write, a symlink to one included, and use that one path in every shell, MCP server, and "
+        "sandbox on the host, or run on the host"
     ),
     OperatorAction.RUN_RECOVER_RUN: RERUN_CLEANUP_RECOVERY,
     OperatorAction.FIX_CONFIG: "correct the experiment configuration or the environment it runs in",

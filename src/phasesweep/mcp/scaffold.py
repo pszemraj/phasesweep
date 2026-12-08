@@ -15,7 +15,7 @@ import yaml
 
 from phasesweep.config.reference import pin_documentation_links
 from phasesweep.mcp.errors import CatalogError
-from phasesweep.runtime.files import UnsafePrivatePathError, phasesweep_home, xdg_home
+from phasesweep.runtime.files import phasesweep_home, xdg_home
 from phasesweep.runtime.terminal import command_line
 
 _UNSAFE_ID_CHARS = re.compile(r"[^A-Za-z0-9_-]+")
@@ -54,9 +54,8 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
     :param Sequence[Path] configs: Experiment configs, one catalog entry each.
     :return str: Complete catalog YAML with explanatory comments.
     :raises CatalogError: Two configs derive the same experiment id, or
-        ``PHASESWEEP_HOME`` is relative, has a symlinked component, or names an
-        existing directory that is not owner-only. A missing ``PHASESWEEP_HOME``
-        is created owner-only.
+        ``PHASESWEEP_HOME`` is relative or cannot be created. A missing
+        ``PHASESWEEP_HOME`` is created owner-only.
     """
     catalog_dir = output.parent.resolve()
     seen: dict[str, Path] = {}
@@ -105,7 +104,7 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
     digest = hashlib.sha256(str(output.resolve()).encode("utf-8")).hexdigest()[:12]
     try:
         root = phasesweep_home()
-    except (OSError, UnsafePrivatePathError) as exc:
+    except (OSError, ValueError) as exc:
         raise CatalogError(str(exc)) from exc
     if root is None:
         root = xdg_home("XDG_STATE_HOME", Path.home() / ".local" / "state") / "phasesweep"

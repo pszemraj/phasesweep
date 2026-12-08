@@ -376,8 +376,6 @@ def _record_trainer_environment(
     :param Mapping[str, str] env: Final environment passed to the trainer process.
     :param Path attempt_dir: Existing attempt directory.
     :raises OSError: The record could not be written.
-    :raises UnsafePrivatePathError: An existing environment.json is not a private,
-        unshared regular file.
     """
     if not experiment.execution.record_env:
         return
@@ -388,7 +386,7 @@ def _record_trainer_environment(
         "env": dict(env),
     }
     private_atomic_write_text(
-        attempt_dir / "environment.json", json_text(payload, indent=2), require_private_dir=False
+        attempt_dir / "environment.json", json_text(payload, indent=2), private_dir=False
     )
 
 
@@ -662,8 +660,6 @@ def launch_trial(
     :return ExecutedTrial: Trial context and supervised process result.
     :raises TrialExecutionError: Configured execution.cwd is not a directory.
     :raises OSError: A pre-launch artifact or output stream could not be written.
-    :raises UnsafePrivatePathError: The opt-in environment.json is not a private,
-        unshared regular file.
     """
     opener_number, opener_attempt = opened_by or (trial_id, attempt_id)
     run_name = prepared_input.run_name

@@ -46,6 +46,7 @@ from phasesweep.mcp.failures import failure_payload
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
     RUNNER_STOP_GRACE_SECONDS,
+    DamagedStateError,
     ProcessIdentity,
     RunHandle,
     RunnerView,
@@ -60,7 +61,7 @@ from phasesweep.mcp.snapshots import (
     mark_result_snapshot_published,
     parse_result_snapshot,
 )
-from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
+from phasesweep.runtime.files import private_atomic_write_text
 from phasesweep.runtime.json import json_required, json_text
 from phasesweep.runtime.reaper import (
     is_same_live_process,
@@ -147,7 +148,7 @@ def recover_run(
                 "catalog's directory."
             ),
         ) from None
-    except UnsafePrivatePathError as exc:
+    except DamagedStateError as exc:
         raise RunRecoveryError.rewrap(exc, str(exc)) from None
     handle = store.get(run_id)
     if handle is None or (handle.launch_state == "launching" and store.is_pre_spawn_orphan(run_id)):

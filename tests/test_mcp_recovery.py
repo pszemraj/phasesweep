@@ -663,8 +663,6 @@ def test_tracking_receipt_of_another_generation_is_evidence_only_when_reported(
         "extra_field",
         "missing_field",
         "not_json",
-        "shared_mode",
-        "symlink",
         "misfiled",
         "renamed",
     ],
@@ -695,18 +693,12 @@ def test_damaged_tracking_receipt_is_not_cleanup_evidence(
     }
     if damage in field_damage:
         text = json.dumps({**receipt, **field_damage[damage]}) + "\n"
-        private_atomic_write_text(path, text, require_private_dir=False)
+        private_atomic_write_text(path, text, private_dir=False)
     elif damage == "missing_field":
         del receipt["cleanup_confirmed"]
-        private_atomic_write_text(path, json.dumps(receipt) + "\n", require_private_dir=False)
+        private_atomic_write_text(path, json.dumps(receipt) + "\n", private_dir=False)
     elif damage == "not_json":
-        private_atomic_write_text(path, "{", require_private_dir=False)
-    elif damage == "shared_mode":
-        path.chmod(0o644)
-    elif damage == "symlink":
-        forged = tmp_path / "forged.json"
-        path.rename(forged)
-        path.symlink_to(forged)
+        private_atomic_write_text(path, "{", private_dir=False)
     elif damage == "misfiled":
         elsewhere = run.receipt_path("other-generation")
         elsewhere.parent.mkdir(parents=True)

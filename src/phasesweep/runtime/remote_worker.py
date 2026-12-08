@@ -18,7 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from phasesweep.runtime.files import cache_dir, private_atomic_write_text
+from phasesweep.runtime.files import cache_dir, ensure_private_dir, private_atomic_write_text
 from phasesweep.runtime.json import json_object
 
 if TYPE_CHECKING:
@@ -158,7 +158,7 @@ def run_worker(
 
     diagnostic_path: Path | None = None
     worker_cache = cache_dir() / backend / "workers"
-    worker_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_dir(worker_cache)
     with TemporaryDirectory(prefix="operation-", dir=worker_cache) as directory:
         worker_dir = Path(directory)
         request_path = worker_dir / "request.json"
@@ -213,9 +213,5 @@ def run_worker(
             diagnostic = stderr_path.read_text(encoding="utf-8", errors="replace")
             if diagnostic:
                 diagnostic_path = attempt_dir / f"{backend}-worker.stderr.log"
-                private_atomic_write_text(
-                    diagnostic_path,
-                    diagnostic,
-                    require_private_dir=False,
-                )
+                private_atomic_write_text(diagnostic_path, diagnostic, private_dir=False)
     return result, response, diagnostic_path

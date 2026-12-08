@@ -55,9 +55,9 @@ from phasesweep.mcp.errors import (
     recover_run_step,
     run_log_reference,
 )
-from phasesweep.mcp.runs import RunHandle, RunnerView, RunObservation, RunStore
+from phasesweep.mcp.runs import DamagedStateError, RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
-from phasesweep.runtime.files import UnsafeLockPathError, UnsafePrivatePathError
+from phasesweep.runtime.files import UnsafeLockPathError
 from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.tracking.session import SYNC_TRACKING_STEP
@@ -387,24 +387,21 @@ def _published_study_wording(_error: PhaseSweepError, _run_id: str) -> str:
 
 
 def _storage_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Name the store each storage failure needs back: ledger, lock directory or private file.
+    """Name the store each storage failure needs back: ledger, lock directory or state directory.
 
     :param PhaseSweepError error: The storage failure; its type and action tell them apart.
-    :param str run_id: Run whose log names an unsafe file.
+    :param str run_id: Run whose log names the damaged path.
     :return str: The remediation.
     """
     if isinstance(error, StudyStorageUnavailableError) and error.action is OperatorAction.RETRY:
         return "The study ledger was busy or replaced while this run opened it. Launch again."
     if isinstance(error, UnsafeLockPathError):
-        return "The host's PhaseSweep lock directory is missing, unsafe or unreachable. " + (
-            _relaunch(
-                f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}, or make the directory "
-                "owner-only"
-            )
+        return "The host's PhaseSweep lock directory is missing or not writable. " + (
+            _relaunch(OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR])
         )
-    if isinstance(error, UnsafePrivatePathError):
-        return "A PhaseSweep private file or directory has an unsafe owner, mode or type. " + (
-            _relaunch(f"restore owner-only access to it {_logged(run_id)}")
+    if isinstance(error, DamagedStateError):
+        return "The MCP state directory is missing a part or its format marker is unreadable. " + (
+            _relaunch(f"restore the state directory {_logged(run_id)}")
         )
     if isinstance(error, ActiveAttemptPersistenceError):
         return "No trainer started: an attempt record could not be written. " + _relaunch(
@@ -801,7 +798,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(IncompleteJournalRecordError, "storage_unavailable", _storage_wording),
     _Route(StudyStorageUnavailableError, "storage_unavailable", _storage_wording),
     _Route(UnsafeLockPathError, "storage_unavailable", _storage_wording),
-    _Route(UnsafePrivatePathError, "storage_unavailable", _storage_wording),
+    _Route(DamagedStateError, "storage_unavailable", _storage_wording),
     _Route(ActiveAttemptPersistenceError, "storage_unavailable", _storage_wording),
     _Route(
         PublicationIntegrityError,

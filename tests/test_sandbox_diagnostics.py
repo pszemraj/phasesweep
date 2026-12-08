@@ -25,7 +25,10 @@ def test_mcp_lock_access_failure_has_operator_remediation() -> None:
     assert failure["stage"] == "preflight"
     assert failure["actor"] == "operator"
     assert failure["retryable"] is False
-    assert "point PHASESWEEP_LOCK_DIR at an existing writable directory" in failure["remediation"]
+    assert (
+        "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory"
+        in (failure["remediation"])
+    )
     assert "or run on the host" in failure["remediation"]
     assert "/private/host/locks" not in str(failure)
 

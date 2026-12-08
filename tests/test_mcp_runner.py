@@ -604,41 +604,25 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     )
 
 
-@pytest.mark.parametrize("unsafe_path", ["status_symlink", "logs_mode"])
-def test_unsafe_status_path_is_logged_without_retry(
-    tmp_path: Path, unsafe_path: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An unsafe terminal destination leaves no status record and is refused immediately."""
-    path = RunStore(tmp_path / "state").status_path("unsafe-status")
-    if unsafe_path == "status_symlink":
-        path.symlink_to(tmp_path / "target")
-    else:
-        path.parent.chmod(0o777)
-
-    assert not mcp_runner._write_status(
-        path, {"run_id": "unsafe-status"}, result_snapshot=None, result_snapshot_error=None
-    )
-    assert "no terminal MCP evidence" in caplog.text
-    assert "retrying" not in caplog.text
-    assert not path.exists()
-
-
 @pytest.mark.integration
-def test_runner_preserves_engine_failure_when_final_status_path_becomes_unsafe(
+def test_runner_preserves_engine_failure_when_final_status_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A mode change after the pending write leaves that record and the original engine error."""
+    """A final status write that fails after the pending one leaves that record and the engine error."""
     store = RunStore(tmp_path / "state")
-    run_id = "unsafe-final-status"
+    run_id = "failed-final-status"
     write_status = mcp_runner.write_status_file
+    written: list[Path] = []
 
-    def write_then_change_mode(path: Path, payload: dict[str, object]) -> None:
+    def write_once_then_fail(path: Path, payload: dict[str, object]) -> None:
+        if written:
+            raise PermissionError("simulated final status write failure")
         write_status(path, payload)
-        path.parent.chmod(0o777)
+        written.append(path)
 
     engine_error = RuntimeError("engine stopped")
     monkeypatch.setattr(mcp_runner, "run_experiment", Mock(side_effect=engine_error))
-    monkeypatch.setattr(mcp_runner, "write_status_file", write_then_change_mode)
+    monkeypatch.setattr(mcp_runner, "write_status_file", write_once_then_fail)
     with pytest.raises(RuntimeError, match="engine stopped") as caught:
         run_claimed_runner(store, run_id, write_srv_config(tmp_path))
     assert caught.value is engine_error

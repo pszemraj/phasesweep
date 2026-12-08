@@ -257,7 +257,6 @@ def _write_generation_provenance(
     :param bool caller_owned_id: Whether the caller supplied ``generation_id``.
     :param Path | None config_file: Sweep config the run was launched from, or ``None``.
     :raises OSError: Either file could not be written.
-    :raises phasesweep.runtime.files.UnsafePrivatePathError: The snapshot path is unsafe.
     :raises yaml.YAMLError: The config could not be serialized.
     """
     artifact_root = path_ops._experiment_dir(experiment)
@@ -268,7 +267,7 @@ def _write_generation_provenance(
     private_atomic_write_text(
         snapshot_path,
         yaml.safe_dump(snapshot, sort_keys=False),
-        require_private_dir=False,
+        private_dir=False,
     )
     reproducibility_path = path_ops._generation_reproducibility_path(artifact_root, generation_id)
     payload = {

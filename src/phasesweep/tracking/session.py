@@ -16,11 +16,7 @@ from uuid import uuid4
 from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION
-from phasesweep.runtime.files import (
-    UnsafePrivatePathError,
-    private_atomic_write_text,
-    unlink_durably,
-)
+from phasesweep.runtime.files import private_atomic_write_text, unlink_durably
 from phasesweep.runtime.json import (
     JsonObject,
     json_map,
@@ -296,7 +292,7 @@ def write_record(path: Path, record: Mapping[str, object]) -> None:
     :param Path path: Record destination.
     :param Mapping[str, object] record: JSON-compatible payload.
     """
-    private_atomic_write_text(path, json_text(dict(record)), require_private_dir=False)
+    private_atomic_write_text(path, json_text(dict(record)), private_dir=False)
 
 
 def read_record(path: Path, *, schema_version: int = MLFLOW_RECORD_SCHEMA_VERSION) -> JsonObject:
@@ -572,14 +568,14 @@ def _create_bound(
             )
         except OperationRejectedError:
             # A refused or unsent request created nothing, so a later call may send it afresh.
-            unlink_durably(pending, require_private_dir=False)
+            unlink_durably(pending)
             raise
         except (OperationOutcomeUnknownError, TimeoutError) as exc:
             cause = exc
             continue
         binding = validate_binding(created)
         write_record(path, binding)
-        unlink_durably(pending, require_private_dir=False)
+        unlink_durably(pending)
         return binding
 
 
@@ -629,7 +625,7 @@ def _settle_pending_creation(
     if binding is not None:
         write_record(pending.with_suffix("").with_suffix(".json"), binding)
     if binding is not None or expired:
-        unlink_durably(pending, require_private_dir=False)
+        unlink_durably(pending)
     return binding
 
 
@@ -694,7 +690,7 @@ def resolve_pending_creations(
             return
         try:
             if pending.with_suffix("").with_suffix(".json").exists():
-                unlink_durably(pending, require_private_dir=False)
+                unlink_durably(pending)
             else:
                 identity = validate_identity(read_record(pending).get("identity"))
                 if identity["generation_id"] != record_generation(pending):
@@ -722,7 +718,7 @@ def resolve_pending_creations(
                     continue
                 if binding is None and pending.exists():
                     continue
-        except (OSError, UnsafePrivatePathError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             failure = TrackingSyncRefusedError(
                 f"Could not reconcile local MLflow creation record {pending}: {exc}",
                 action=OperatorAction.RESTORE_TREE,

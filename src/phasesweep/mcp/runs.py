@@ -15,7 +15,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Annotated, Literal, NotRequired, TypeAlias, TypeGuard
+from typing import IO, Annotated, ClassVar, Literal, NotRequired, TypeAlias, TypeGuard
 from uuid import UUID, uuid4
 
 from pydantic import (
@@ -32,17 +32,15 @@ from typing_extensions import TypedDict
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
 from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
 from phasesweep.runtime.files import (
-    UnsafePrivatePathError,
-    absolute_path,
     ensure_private_dir,
     entry_exists,
-    open_directory_fd,
+    fsync_directory,
     open_lock_file,
     private_atomic_create_text,
     private_atomic_write_text,
-    read_private_text,
     try_lock_file,
     unlink_durably,
     unlock_file,
@@ -152,6 +150,12 @@ class UnsupportedStateFormatError(ValueError):
         super().__init__(f"MCP state directory {state_dir}: {detail}.")
 
 
+class DamagedStateError(PhaseSweepError):
+    """An MCP state directory in the current format is missing a part or holds an unreadable marker."""
+
+    default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
+
+
 def _read_json_object(path: Path) -> dict[str, object] | None:
     """Read a JSON object, returning ``None`` for missing or malformed files.
 
@@ -159,8 +163,8 @@ def _read_json_object(path: Path) -> dict[str, object] | None:
     :return dict[str, object] | None: Parsed object, or ``None`` when unavailable or invalid.
     """
     try:
-        payload = json.loads(read_private_text(path))
-    except (OSError, UnsafePrivatePathError, ValueError):
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -176,8 +180,6 @@ def write_status_file(status_path: Path, payload: dict[str, object]) -> None:
 
 def write_status_file_if_absent(status_path: Path, payload: dict[str, object]) -> bool:
     """Atomically create a server failure only while no runner status exists.
-
-    A post-link durability failure removes the newly created status file.
 
     :param Path status_path: Destination ``status.json`` path for the run.
     :param dict[str, object] payload: JSON-serializable server failure payload.
@@ -352,8 +354,8 @@ class RunStore:
         :param bool existing: Open a recorded layout without creating paths or changing modes.
         :raises UnsupportedStateFormatError: The marker names another format, or durable run
             data has no marker.
-        :raises UnsafePrivatePathError: A layout directory or the marker is unsafe, unreadable
-            or malformed, or the marker exists and a layout directory is missing.
+        :raises DamagedStateError: The marker is unreadable or malformed, or the marker exists
+            and a layout directory is missing.
         :raises ValueError: ``existing`` is set and ``state_dir`` is not an MCP state directory.
         """
         self._runs_dir = state_dir / "runs"
@@ -363,16 +365,11 @@ class RunStore:
         if existing:
             self._require_existing_layout(state_dir)
             return
-        fresh = True
-        if entry_exists(state_dir):
-            ensure_private_dir(state_dir, create=False)
-            fresh = not entry_exists(self._format_marker_path)
-            if not fresh:
-                self._require_current_marker()
-            elif self._has_durable_state_evidence():
-                raise UnsupportedStateFormatError(
-                    state_dir, "durable run data has no format marker"
-                )
+        fresh = not entry_exists(self._format_marker_path)
+        if not fresh:
+            self._require_current_marker()
+        elif self._has_durable_state_evidence():
+            raise UnsupportedStateFormatError(state_dir, "durable run data has no format marker")
         for directory in (state_dir, self._runs_dir, self._logs_dir):
             ensure_private_dir(directory)
         if fresh:
@@ -386,23 +383,14 @@ class RunStore:
                 self._require_current_marker()
 
     def _require_existing_layout(self, state_dir: Path) -> None:
-        """Require a recorded, marked, private store layout at ``state_dir``.
+        """Require a recorded, marked store layout at ``state_dir``.
 
         :param Path state_dir: Candidate MCP state directory.
         :raises UnsupportedStateFormatError: The marker names another format, or durable run
             data has no marker.
-        :raises UnsafePrivatePathError: The marker exists and the layout is damaged.
+        :raises DamagedStateError: The marker exists and the layout is damaged.
         :raises ValueError: ``state_dir`` is not an MCP state directory.
         """
-        parent = absolute_path(state_dir).parent
-        if parent != parent.parent:
-            try:
-                os.close(open_directory_fd(parent, create=False, private_final=False))
-            except (OSError, UnsafePrivatePathError) as exc:
-                raise ValueError(
-                    f"not an existing MCP state directory; {state_dir} is not reachable "
-                    f"through real directories: {exc}"
-                ) from None
         try:
             os.lstat(self._format_marker_path)
         except (FileNotFoundError, NotADirectoryError):
@@ -422,14 +410,11 @@ class RunStore:
         except OSError:
             # Marker presence is unknown until directory validation succeeds.
             pass
-        missing = []
-        for path in (state_dir, self._runs_dir, self._logs_dir):
-            try:
-                ensure_private_dir(path, create=False)
-            except FileNotFoundError:
-                missing.append(str(path))
+        missing = [
+            str(path) for path in (state_dir, self._runs_dir, self._logs_dir) if not path.is_dir()
+        ]
         if missing:
-            raise UnsafePrivatePathError(
+            raise DamagedStateError(
                 f"MCP state directory {state_dir} has its format marker but is missing "
                 f"{', '.join(missing)}.",
                 remediation="restore the state directory from a backup",
@@ -440,13 +425,13 @@ class RunStore:
         """Require the exact current format marker.
 
         :raises UnsupportedStateFormatError: The marker declares another format.
-        :raises UnsafePrivatePathError: The marker is unreadable, unsafe or malformed.
+        :raises DamagedStateError: The marker is unreadable or malformed.
         """
         marker = self._format_marker_path
         try:
-            raw = read_private_text(marker)
+            raw = marker.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
-            raise UnsafePrivatePathError(
+            raise DamagedStateError(
                 f"MCP state format marker {marker} cannot be read: {exc}.",
                 remediation="restore the marker and this account's access to it",
             ) from exc
@@ -459,7 +444,7 @@ class RunStore:
         except ValueError:
             payload = None
         if payload != _STATE_FORMAT_MARKER_PAYLOAD:
-            raise UnsafePrivatePathError(
+            raise DamagedStateError(
                 f"MCP state format marker {marker} is malformed.",
                 remediation="restore the marker from a backup of the state directory",
             )
@@ -468,7 +453,7 @@ class RunStore:
         """Return whether the layout holds any run or log entry.
 
         :return bool: Whether run-store data is present.
-        :raises UnsafePrivatePathError: A run or log directory cannot be listed.
+        :raises DamagedStateError: A run or log directory cannot be listed.
         """
         for directory in (self._runs_dir, self._logs_dir):
             if not directory.is_dir():
@@ -478,7 +463,7 @@ class RunStore:
                     if next(entries, None) is not None:
                         return True
             except OSError as exc:
-                raise UnsafePrivatePathError(f"cannot list {directory}: {exc}") from exc
+                raise DamagedStateError(f"cannot list {directory}: {exc}") from exc
         return False
 
     @contextlib.contextmanager
@@ -630,7 +615,7 @@ class RunStore:
             cleanup_failed = False
             for path in reversed([path for path in created if path != lease_path]):
                 try:
-                    unlink_durably(path, require_private_dir=True)
+                    unlink_durably(path)
                 except OSError:
                     cleanup_failed = True
                     log.exception("failed to roll back pre-spawn artifact %s", path)
@@ -640,7 +625,7 @@ class RunStore:
             )
             if lease_path in created and not cleanup_failed and not unpublished_survivor:
                 try:
-                    unlink_durably(lease_path, require_private_dir=True)
+                    unlink_durably(lease_path)
                 except OSError:
                     log.exception("failed to roll back pre-spawn artifact %s", lease_path)
             raise
@@ -670,7 +655,7 @@ class RunStore:
         :param str run_id: Run whose durable spawned identity supersedes the lease.
         """
         try:
-            unlink_durably(self.launch_lease_path(run_id), require_private_dir=True)
+            unlink_durably(self.launch_lease_path(run_id))
         except OSError:
             log.warning(
                 "could not remove completed launch lease for run %s",
@@ -695,9 +680,7 @@ class RunStore:
         :param RunHandle handle: The spawned identity of an already-created run.
         """
         target = self._runs_dir / f"{handle.run_id}.json"
-        private_atomic_write_text(
-            target, json_text(asdict(handle), indent=2, sort_keys=False), strict_dir_fsync=True
-        )
+        private_atomic_write_text(target, json_text(asdict(handle), indent=2, sort_keys=False))
 
     def get(self, run_id: str) -> RunHandle | None:
         """Load a run handle, returning ``None`` for missing, unreadable or path-unsafe IDs.
@@ -816,21 +799,8 @@ class RunStore:
                 if orphan_log is not None:
                     log_path, archive = orphan_log
                     # Archive diagnostics durably before removing the reservation.
-                    directory_fd = open_directory_fd(
-                        self._logs_dir,
-                        create=False,
-                        private_final=True,
-                    )
-                    try:
-                        os.rename(
-                            log_path.name,
-                            archive.name,
-                            src_dir_fd=directory_fd,
-                            dst_dir_fd=directory_fd,
-                        )
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
+                    log_path.rename(archive)
+                    fsync_directory(self._logs_dir)
                 paths = (
                     self._runs_dir / f"{run_id}.json",
                     self._logs_dir / f"{run_id}.transition.lock",
@@ -839,7 +809,7 @@ class RunStore:
                     self.launch_lease_path(run_id),
                 )
                 for path in paths:
-                    unlink_durably(path, require_private_dir=True)
+                    unlink_durably(path)
         finally:
             lease.close()
         return None if orphan_log is None else orphan_log[1]
@@ -1036,7 +1006,7 @@ class RunStore:
 
         :param RunHandle handle: Run handle whose process group is now confirmed gone.
         """
-        unlink_durably(self.cleanup_uncertain_path(handle.run_id), require_private_dir=True)
+        unlink_durably(self.cleanup_uncertain_path(handle.run_id))
 
     def cleanup_uncertain(self, handle: RunHandle) -> bool:
         """Return whether a valid cleanup uncertainty marker exists for ``handle``.

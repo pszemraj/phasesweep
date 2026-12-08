@@ -19,7 +19,6 @@ from phasesweep.mcp.runs import (
     RunStore,
 )
 from phasesweep.runtime.files import (
-    UnsafePrivatePathError,
     private_atomic_write_text,
 )
 from phasesweep.runtime.reaper import read_proc_starttime
@@ -152,10 +151,10 @@ def test_run_store_rejects_invalid_format_marker_without_mutation(
     before = tree_snapshot(state_dir)
 
     # A malformed marker is damage to restore; another format is a format refusal.
-    with pytest.raises((UnsafePrivatePathError, ValueError), match=match) as caught:
+    with pytest.raises((mcp_runs.DamagedStateError, ValueError), match=match) as caught:
         RunStore(state_dir)
     damaged = "is malformed" in match
-    assert isinstance(caught.value, UnsafePrivatePathError) is damaged
+    assert isinstance(caught.value, mcp_runs.DamagedStateError) is damaged
     assert isinstance(caught.value, mcp_runs.UnsupportedStateFormatError) is not damaged
 
     assert tree_snapshot(state_dir) == before
@@ -183,12 +182,7 @@ def test_run_store_refuses_unmarked_durable_state_before_initialization(
     before = tree_snapshot(state_dir)
     initialized: list[Path] = []
 
-    real_ensure_private_dir = mcp_runs.ensure_private_dir
-
-    def fail_if_initialized(path: Path, *, create: bool = True) -> None:
-        if not create:
-            real_ensure_private_dir(path, create=False)
-            return
+    def fail_if_initialized(path: Path) -> None:
         initialized.append(path)
         raise AssertionError("unmarked durable state must not be initialized")
 

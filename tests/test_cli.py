@@ -621,8 +621,9 @@ def test_config_error_appends_explain_hint(
         (OperatorAction.RESTORE_TREE, "restore the files and permissions identified in the error"),
         (
             OperatorAction.PROVISION_LOCK_DIR,
-            "point PHASESWEEP_LOCK_DIR at an existing writable directory shared by every shell, "
-            "MCP server, and sandbox on the host, or run on the host",
+            "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory this user "
+            "can write, a symlink to one included, and use that one path in every shell, MCP "
+            "server, and sandbox on the host, or run on the host",
         ),
         (OperatorAction.RUN_RECOVER_RUN, "again with the same config for a CLI run"),
         (OperatorAction.FIX_CONFIG, "correct the experiment configuration"),
