@@ -546,8 +546,13 @@ def test_cleanup_takes_over_when_guardian_dies_in_final_confirmation(
         if pgid == trainer.pid and not killed_guardian:
             killed_guardian = True
             guardian.kill()
+            # Reap without the Popen lock so the locked case still probes group liveness.
             deadline = time.monotonic() + 5
-            while real_probe(guardian.pid):
+            while True:
+                waited, status = os.waitpid(guardian.pid, os.WNOHANG)
+                if waited == guardian.pid:
+                    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
+                    break
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
         return real_probe(pgid, members)
