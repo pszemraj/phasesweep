@@ -14,7 +14,7 @@ Use `golden_publication` from [`ledger_fixtures.py`](../../ledger_fixtures.py) f
 
 | Fixture | Backend | Study schema | Binding schema | `tree` verdict | `ledger-only` verdict |
 | --- | --- | --- | --- | --- | --- |
-| `current-journal` | journal | 29 | 37 | ok | ok |
+| `current-journal` | journal | 29 | 38 | ok | ok |
 
 `tree` reads the artifact root after relocating its bindings. `ledger-only` pairs the same journal with a workdir that has never existed, exercising the ledger format scan without a binding. The table gives the direct-reader format verdicts. In `ledger-only` mode the read-path matrix records `study-absent` for CLI `status`, `status --trials` and `show-winners`.
 
