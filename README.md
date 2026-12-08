@@ -36,8 +36,8 @@ published generation 344606b50f8940bd8b81f4ae3e838bd4
 
 depth: 2 of 2 trials, eval_loss (lower is better)
           trial  eval_loss  model.n_layers  state     time
-              1        0.5               6  COMPLETE  0.5s
-  winner      0        0.3               8  COMPLETE  0.5s
+              1   0.613822               6  COMPLETE  0.5s
+  winner      0   0.413822               8  COMPLETE  0.5s
   winner trial 0 directory:
     runs/phasesweep_starter/depth/trial_00000__d5a3153f2a1049998f24289fa2136e7d
 
