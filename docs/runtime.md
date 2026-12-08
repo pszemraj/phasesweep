@@ -69,17 +69,17 @@ A pruned trial keeps its score, rank, attempt records and the value files its pr
 
 ### Trust boundary
 
-Logs, evidence, winners, resolved overrides and process identities use ordinary paths and permissions: new files follow umask, and replacements preserve existing modes. Process identity and lifecycle records use atomic replacement; lifecycle replacements have mode `0600`.
+PhaseSweep serves one user on one machine and trusts that user's files. It follows symlinks anywhere in a state path, so a home, cache, state directory, `PHASESWEEP_HOME`, lock directory or workdir can live on another disk, and it reads an existing record whatever its mode or link count, so a tree restored from a backup or copied with hard links still works. Logs, evidence, winners, resolved overrides and process identities use ordinary paths and permissions: new files follow umask, and replacements preserve existing modes. Process identity and lifecycle records use atomic replacement; lifecycle replacements have mode `0600`.
 
-Private records inside the tree have these additional requirements:
+Records that can hold configured commands and environment values are created owner-only:
 
-| Path | Mode | PhaseSweep refuses to |
-| --- | --- | --- |
-| `generations/<generation-id>/config.snapshot.yaml` | `0600` | replace it unless the existing file is an owner-only regular file with no other hard links |
-| `environment.json` in an attempt directory, written only when `execution.record_env` is set | `0600` | replace it under the same condition |
-| `attempts/`, the attempt registry | `0700` directory of `0600` entries | read it through a symlink or with shared permissions |
+| Path | Mode when created |
+| --- | --- |
+| `generations/<generation-id>/config.snapshot.yaml` | `0600` |
+| `environment.json` in an attempt directory, written only when `execution.record_env` is set | `0600` |
+| `attempts/`, the attempt registry | `0700` directory of `0600` entries |
 
-The two files are owner-only while their directories keep ordinary permissions, so only the publishing user can fully validate a published tree: another user is refused as unable to read the publication, which is not corruption, until the publishing user re-reads it or read permission is restored. The same validated, no-follow path handling protects the runtime lock namespace and the MCP `state_dir`.
+The two files are owner-only while their directories keep ordinary permissions, so only the publishing user can fully validate a published tree: another user is refused as unable to read the publication, which is not corruption, until the publishing user re-reads it or read permission is restored. The MCP `state_dir`, `PHASESWEEP_HOME` and the default lock directory are created the same way, `0700` directories of `0600` files, whatever the umask. PhaseSweep sets these modes when it creates an entry and never checks or changes them afterwards.
 
 > [!WARNING]
 > `config.snapshot.yaml` is private because it can contain command and environment values. PhaseSweep writes a `.gitignore` containing `*` and a `.ignore` that permits ripgrep searches, without replacing existing files. Keep generated outputs, ledgers, and MCP state out of commits yourself.
@@ -234,7 +234,7 @@ Runs, `sync-tracking` and confirmed MCP recovery check the tree's binding and le
 
 A run, `sync-tracking`, confirmed `prune` or confirmed `recover-run` takes the same-host experiment lock, retrying for at most 0.1 seconds so that a `status` read, which takes the lock for an instant to test it, cannot make it refuse, and is refused with the lock file's path while another process still holds it. The lock covers the artifact root and, with persistent storage, the experiment's ledger studies, so two configs sharing either cannot run at once; an MCP launch for an experiment with a live run is refused as busy before it spawns. Only PhaseSweep writes the live ledger; external Optuna writers do not participate in its lock.
 
-Host locks default to `.cache/phasesweep/locks` beneath the effective user's OS account home, independently of `HOME` and `XDG_CACHE_HOME`. `PHASESWEEP_LOCK_DIR` selects an existing absolute directory; PhaseSweep validates its path, ownership, and permissions without creating or changing it. Provision an owner-only override with `mkdir -p -m 700 /absolute/path`, or use an administrator-owned shared directory with mode `03770` and a group you belong to. On macOS, the root-owned `/var` and `/tmp` aliases resolve to their physical paths before validation; other symlink components are refused. When the OS refuses access to the lock directory or a lock file, as in a sandbox that cannot reach the account home's `.cache`, the refusal names the path and the OS error, and its fix step tells the operator to point `PHASESWEEP_LOCK_DIR` at one existing writable directory shared by every shell, MCP server, and sandbox that launches work on the host, or to run on the host. Separate lock directories bypass coordination, and PhaseSweep never prunes lock files, so do not remove them to clear a permission failure.
+Host locks default to `.cache/phasesweep/locks` beneath the effective user's OS account home, independently of `HOME` and `XDG_CACHE_HOME`; PhaseSweep creates that directory with mode `0700`. `PHASESWEEP_LOCK_DIR` selects another directory by absolute path. It must already exist and be writable by this user, and PhaseSweep never creates or changes it; create one with `mkdir -p -m 700 /absolute/path`. A symlink to such a directory works, and the path is resolved, so every spelling of one directory shares its locks. `validate`, `run --dry-run` and `phasesweep mcp check` report a lock directory that a launch would refuse. When the OS refuses access to the lock directory or a lock file, as in a sandbox that cannot reach the account home's `.cache`, the refusal names the path and the OS error, and its fix step tells the operator to point `PHASESWEEP_LOCK_DIR` at one directory this user can write, by the same path in every shell, MCP server, and sandbox that launches work on the host, or to run on the host. Separate lock directories bypass coordination, and PhaseSweep never prunes lock files, so do not remove them to clear a permission failure.
 
 ### Inspect the ledger with Optuna
 

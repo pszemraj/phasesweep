@@ -50,7 +50,7 @@ The detached runner uses the server's interpreter and strips `PYTHONPATH`, `PYTH
 
 ## Fresh MCP state
 
-`state_dir` is private and owner-only. A new path or an empty private directory can be initialized with the current format marker. Existing run data with no marker or a marker declaring another format requires a fresh path. The PhaseSweep version that wrote an intact older directory can still read it. If the marker is unreadable or malformed, restore the marker from a backup and restore the server account's access to it.
+`state_dir` is created owner-only (mode `0700`). A new path or an empty directory can be initialized with the current format marker. Existing run data with no marker or a marker declaring another format requires a fresh path. The PhaseSweep version that wrote an intact older directory can still read it. If the marker is unreadable or malformed, restore the marker from a backup and restore the server account's access to it.
 
 ## Tool workflow
 

@@ -46,11 +46,11 @@ flowchart TD
 
 Runs, confirmed `recover-run`, confirmed `prune`, and `sync-tracking` hold the same experiment lock before writes and the reads they depend on. Fresh-tree run checks are the exception ([invariant 11](#11-only-work-claims-a-generation-after-every-check-that-could-refuse-it)). `sync-tracking` validates the binding and format before retiring tracking attempts or writing the tracking tree, and reads trials through that validated handle.
 
-The status lock probe controls resume advice only. Both status formats retain trial data and the publication verdict when the probe fails. On macOS, root-owned `/var` and `/tmp` aliases share the physical path's host locks. Operator-controlled symlinks are refused. See [storage and locks](runtime.md#storage-and-locks) for lock path requirements.
+The status lock probe controls resume advice only. Both status formats retain trial data and the publication verdict when the probe fails. `PHASESWEEP_LOCK_DIR` is resolved, so every spelling of one lock directory, a symlink included, shares its host locks, and the default lock directory may sit beneath a symlinked home. See [storage and locks](runtime.md#storage-and-locks) for lock path requirements.
 
 **Held by:** `cli._status_run_is_active`, `runtime.files.lock_dir`, `engine.locking._experiment_lock`, entered as the outermost durable-state context in `engine.run.run_experiment`, in `mcp.recovery.recover_run` only when the operator confirms, in `engine.prune.prune_trial_directories` around its plan and every deletion, and in `tracking.publication.sync_tracking` inside `runtime.shutdown.signal_handler_scope` for its whole body: `engine.ledger.validate_ledger` first, then tracking-only attempt resolution, record rebuilds, and deliveries
 
-**Tests:** `tests/test_locking.py::test_run_refused_for_a_held_experiment_lock_exits_75`
+**Tests:** `tests/test_locking.py::test_run_refused_for_a_held_experiment_lock_exits_75`, `tests/test_locking.py::test_state_beneath_symlinked_directories_works_end_to_end`
 
 #### 2. Validation writes nothing
 
@@ -82,7 +82,7 @@ Config disclosure, auto storage and engine artifact paths derive the same root b
 
 **Held by:** `runtime.files.artifact_root_path`, shared by `config.models.experiment_facts`, `config.models.Experiment.resolved_storage` and `engine.paths._experiment_dir`. `engine.paths._artifact_root_identity` resolves the ownership and lock identity. `engine.artifact_roots._check_artifact_root_binding` runs in `engine.ledger.validate_ledger`, then `engine.artifact_roots._check_study_artifact_root` for every loaded study and a re-check of the binding inside `engine.ledger.claim_ledger`, before it binds or claims anything.
 
-**Tests:** `tests/test_fingerprint.py::test_refused_multi_phase_binding_claims_nothing`
+**Tests:** `tests/test_fingerprint.py::test_refused_multi_phase_binding_claims_nothing`, `tests/test_locking.py::test_output_lock_resolves_symlinked_experiment_leaf`
 
 #### 5. The tree is bound before any study
 
@@ -111,6 +111,14 @@ Recovery validates the binding and format before opening any study and checks ea
 **Held by:** `mcp.recovery._load_recovery_studies`, through `engine.ledger.validate_ledger`, then, when confirmed, `engine.ledger.repair_incomplete_journal_record`, and then `engine.ledger.open_existing_studies`, which opens every study of a phase, including one the current config no longer addresses, and refuses a handle whose scan did not complete, with `engine.artifact_roots._check_study_artifact_root` on every opened study; `engine.artifacts._refresh_recovered_trials_csv`, which projects the same addressed study as status using `engine.preview.replay_study_names` with the `engine.read._latest_parent_overrides` fallback, the studies `engine.attempts._registry_attempt_fail_stale_trial` records in `_PreflightCleanupReport.settled_studies`, and `engine.repeats.study_repeat_axis`; `engine.run.run_experiment` passing its ledger to `engine.guards._preflight_existing_studies` with `after_run`
 
 **Tests:** `tests/test_stale_reaper.py::test_recovery_refuses_a_study_bound_to_another_artifact_root`
+
+#### 43. An interrupted state write leaves a record every reader accepts
+
+Every state record is written by staging its complete text in a new file beside it, fsyncing the stage, then replacing the record with it or, for a record that must not already exist, hard-linking the stage to the record's name, and finally fsyncing the directory, which logs a failure rather than raising it because the change is already visible. A kill or power cut at any point leaves the old record, or none, or the complete new one, beside at most a stray `.phasesweep-*.tmp` or `.<name>.*.tmp` stage that no reader lists. Readers accept a record whatever its mode or link count, so the two links a crash between the hard link and the stage's removal leaves block no later read or create.
+
+**Held by:** `runtime.files._staged_text`, used by `runtime.files.private_atomic_write_text` and `runtime.files.atomic_text_writer` for replacement and by `runtime.files._publish_new_text`, behind `runtime.files.private_atomic_create_text` and `runtime.files.atomic_create_text`, for exclusive creation; `runtime.files.fsync_directory`
+
+**Tests:** `tests/test_filesystem_layout.py::test_stage_left_by_an_interrupted_exclusive_create_blocks_nothing`, `tests/test_filesystem_layout.py::test_private_records_with_shared_mode_or_a_second_link_still_read`, `tests/test_locking.py::test_private_atomic_write_logs_a_directory_fsync_failure`
 
 ### Attempts and trial outcomes
 
