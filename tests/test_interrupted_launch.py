@@ -279,6 +279,7 @@ def test_recover_run_preview_names_a_withheld_payload_and_changes_nothing(
 
     assert preview.exit_code == 0, preview.output
     assert "lifecycle=launching with no process identity: " + _WITHHELD in preview.output
+    assert "keep 1 completed trial result(s)" in preview.output
     assert lifecycle_path.read_bytes() == before
     (unchanged,) = phase_trials(experiment)
     assert unchanged.state == optuna.trial.TrialState.RUNNING

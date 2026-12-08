@@ -21,7 +21,7 @@ from phasesweep.config.search import (
     Sampler,
     sampler_search_space,
 )
-from phasesweep.engine.attempts import _PreflightCleanupReport, _tell_recovered_trial
+from phasesweep.engine.attempts import _tell_recovered_trial
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _build_sampler, _suggest
 from phasesweep.engine.paths import (
@@ -372,7 +372,6 @@ def test_a_recovered_trial_line_counts_against_the_effective_target(
             study,
             study.get_trials(deepcopy=False)[stale],
             1.0,
-            _PreflightCleanupReport(),
             (phase, experiment),
         )
     (line,) = [str(r.msg) for r in caplog.records if r.name == REPORT_LOGGER]

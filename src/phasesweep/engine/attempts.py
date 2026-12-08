@@ -108,6 +108,7 @@ class _PreflightCleanupReport:
     reaped_running_trials: int = 0
     cleanup_recovered_trials: int = 0
     retained_results: int = 0
+    """Stale trials settled, or that an inspecting pass would settle, from a finished result."""
     uncertain_attempt_ids: set[str] = field(default_factory=set)
     unreceipted_attempt_ids: set[str] = field(default_factory=set)
     """Recovered tracking operations whose cleanup receipt could not be written."""
@@ -622,6 +623,7 @@ def _settle_stale_attempt(
         except ProcessCleanupUncertainError:
             report.uncertain_attempt_ids.add(record.attempt_id)
             raise
+    settlement: _StaleSettlement | None = None
     if confirm and terminal:
         _record_cleanup_recovery(study, trial)
     elif confirm:
@@ -634,21 +636,26 @@ def _settle_stale_attempt(
                     optuna.Trial(study, trial._trial_id).set_user_attr(key, value)
         except Exception as exc:
             raise _settlement_error(study, trial, "restore its attempt identity", exc) from exc
-        if not _fail_stale_running_trial(
+        settlement = _fail_stale_running_trial(
             study, trial, record=record, experiment=experiment, report=report
-        ):
+        )
+        if settlement is None:
             return False
         log.info(
             "Confirmed process cleanup for RUNNING trial %d in study %s",
             trial.number,
             study.study_name,
         )
+    elif not terminal:
+        settlement = _read_stale_settlement(study, trial)[2]
     if confirm:
         report.settled_studies[study.study_name] = study
     if terminal:
         report.cleanup_recovered_trials += 1
     else:
         report.reaped_running_trials += 1
+    if settlement is not None and settlement.keeps_result:
+        report.retained_results += 1
     return True
 
 
@@ -1270,6 +1277,16 @@ class _StaleSettlement(NamedTuple):
     refused: str | None
     duration_seconds: float | None = None
 
+    @property
+    def keeps_result(self) -> bool:
+        """Whether the trial holds a finished result recovery keeps instead of rerunning it.
+
+        A recorded measurement or training whose trainer exited 0 qualifies, whatever verdict
+        its evidence then gives. The ``recover-run`` preview and its confirmed pass both count
+        trials by this, so the preview states the number the pass keeps.
+        """
+        return self.state == "EVIDENCE_PENDING"
+
 
 def _stale_trial_settlement(
     trial: optuna.trial.FrozenTrial | optuna.Trial, outcome: _ParsedTrialOutcome | None
@@ -1345,8 +1362,8 @@ def _recover_completed_trial(
     :param _AttemptRecord record: The trial's attempt.
     :param Experiment current: Recovery invocation supplying the artifact root and MLflow
         polling controls.
-    :param _PreflightCleanupReport report: Collector for retained results and for evidence the
-        tracker gave no answer about.
+    :param _PreflightCleanupReport report: Collector for evidence the tracker gave no answer
+        about.
     :return bool: True once the trial is settled, False when shutdown or an unreadable tracker
         leaves extraction pending.
     :raises WinnerIntegrityError: The producing configuration snapshot is unavailable or invalid.
@@ -1455,7 +1472,7 @@ def _recover_completed_trial(
         raise
     except Exception as exc:
         raise _settlement_error(study, trial, "record its extracted result", exc) from exc
-    _tell_recovered_trial(study, trial, verdict.metric, report, (phase, experiment))
+    _tell_recovered_trial(study, trial, verdict.metric, (phase, experiment))
     return True
 
 
@@ -1479,7 +1496,6 @@ def _tell_recovered_trial(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
     metric: float | None,
-    report: _PreflightCleanupReport,
     line: tuple[Phase, Experiment] | None,
 ) -> None:
     """Make a stale trial whose outcome is durable terminal, and print its trial line.
@@ -1487,7 +1503,6 @@ def _tell_recovered_trial(
     :param optuna.Study study: Owning study.
     :param optuna.trial.FrozenTrial trial: Trial to settle.
     :param float | None metric: Accepted objective, or None to mark the trial FAIL.
-    :param _PreflightCleanupReport report: Collector for newly retained measurements.
     :param tuple[Phase, Experiment] | None line: The phase and configuration the trial line is
         printed under and a measurement's feasibility is judged by, or None to print none.
     :raises StudyStorageUnavailableError: The cleanup record or terminal transition failed.
@@ -1507,8 +1522,6 @@ def _tell_recovered_trial(
         raise _settlement_error(
             study, trial, "make it terminal after its processes were confirmed gone", exc
         ) from exc
-    if metric is not None:
-        report.retained_results += 1
     if line is None:
         return
     phase, producing = line
@@ -1536,7 +1549,7 @@ def _fail_stale_running_trial(
     record: _AttemptRecord | None,
     experiment: Experiment,
     report: _PreflightCleanupReport,
-) -> bool:
+) -> _StaleSettlement | None:
     """Settle a resolved RUNNING trial from its recorded measurement, its finished trainer's evidence, or its verdict.
 
     :param optuna.Study study: Study containing ``trial``.
@@ -1544,10 +1557,10 @@ def _fail_stale_running_trial(
         can no longer leak a process.
     :param _AttemptRecord | None record: Attempt record for recovering completed evidence.
     :param Experiment | None experiment: Recovery invocation supplying the artifact root and MLflow polling controls.
-    :param _PreflightCleanupReport | None report: Collector for newly recovered completed
-        results and for the generations whose trials were settled.
-    :return bool: Whether the trial became terminal; False retains completed training during
-        shutdown or while its tracker gives no answer.
+    :param _PreflightCleanupReport | None report: Collector for evidence the tracker gave no
+        answer about and for the generations whose trials were settled.
+    :return _StaleSettlement | None: The settlement the trial became terminal by; None retains
+        completed training during shutdown or while its tracker gives no answer.
     :raises WinnerIntegrityError: Completed trainer evidence requires an unavailable or invalid producing snapshot.
     :raises TrialEvidenceMissingError: Evidence for a recorded measurement is missing or has changed.
     :raises TrackingTargetUnavailableError: The tracker gave no answer and no report collects it.
@@ -1555,16 +1568,7 @@ def _fail_stale_running_trial(
         the terminal state could not be recorded; the trial is left RUNNING
         rather than committed without its outcome.
     """
-    try:
-        trial = study._storage.get_trial(trial._trial_id)
-        outcome = _unique_trial_outcomes(study.study_name, study.get_trials(deepcopy=False)).get(
-            trial.number
-        )
-    except StudySchemaMismatchError:
-        raise
-    except Exception as exc:
-        raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
-    settlement = _stale_trial_settlement(trial, outcome)
+    trial, outcome, settlement = _read_stale_settlement(study, trial)
     if settlement.refused is not None:
         owner = _study_phase(study.study_name)
         log.warning(
@@ -1597,20 +1601,48 @@ def _fail_stale_running_trial(
                 exc, str(exc), remediation=f"{operator_step(exc).rstrip('.')}, or {FRESH_STUDY}."
             ) from exc
         _tell_recovered_trial(
-            study, trial, outcome.metric, report, (producing.phase(record.phase_name), producing)
+            study, trial, outcome.metric, (producing.phase(record.phase_name), producing)
         )
-        return True
+        return settlement
     if settlement.finished is not None:
         # The trial records the attempt every discovery source builds its record from.
         assert record is not None
-        return _recover_completed_trial(
+        settled = _recover_completed_trial(
             study, trial, settlement.finished, record=record, current=experiment, report=report
         )
+        return settlement if settled else None
     line = _record_unfinished_trial_outcome(
         study, trial, outcome, settlement, record=record, experiment=experiment
     )
-    _tell_recovered_trial(study, trial, None, report, line)
-    return True
+    _tell_recovered_trial(study, trial, None, line)
+    return settlement
+
+
+def _read_stale_settlement(
+    study: optuna.Study, trial: optuna.trial.FrozenTrial
+) -> tuple[optuna.trial.FrozenTrial, _ParsedTrialOutcome | None, _StaleSettlement]:
+    """Read a stale RUNNING trial's stored row and committed outcome, and decide how it settles.
+
+    Only reads, so an inspecting recovery pass reaches the decision a confirmed one acts on.
+
+    :param optuna.Study study: Study containing ``trial``.
+    :param optuna.trial.FrozenTrial trial: The stale trial.
+    :raises StudySchemaMismatchError: The study's recorded outcomes are invalid.
+    :raises StudyStorageUnavailableError: The row or its outcome could not be read.
+    :raises ProcessCleanupUncertainError: The trial's lifecycle record is unreadable.
+    :return tuple[optuna.trial.FrozenTrial, _ParsedTrialOutcome | None, _StaleSettlement]: The
+        stored trial, its committed outcome if any, and its settlement.
+    """
+    try:
+        stored = study._storage.get_trial(trial._trial_id)
+        outcome = _unique_trial_outcomes(study.study_name, study.get_trials(deepcopy=False)).get(
+            stored.number
+        )
+    except StudySchemaMismatchError:
+        raise
+    except Exception as exc:
+        raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
+    return stored, outcome, _stale_trial_settlement(stored, outcome)
 
 
 def _record_unfinished_trial_outcome(
