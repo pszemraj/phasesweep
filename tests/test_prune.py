@@ -635,6 +635,18 @@ def test_confirm_refuses_while_another_holder_has_the_lock(
     assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
 
 
+def test_the_size_counts_a_hard_linked_file_once(tmp_path: Path) -> None:
+    """A checkpoint hard-linked under a second name in the same directory frees its blocks once."""
+    directory = tmp_path / "trial"
+    directory.mkdir()
+    (directory / "step_100.ckpt").write_bytes(b"w" * 65536)
+    (directory / "last.ckpt").hardlink_to(directory / "step_100.ckpt")
+
+    assert prune_ops._tree_size(directory) == 512 * (
+        directory.lstat().st_blocks + (directory / "step_100.ckpt").lstat().st_blocks
+    )
+
+
 def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

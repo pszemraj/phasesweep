@@ -163,16 +163,19 @@ def _refuse_unlisted(error: OSError) -> None:
 def _tree_size(path: Path, links: set[Path] | None = None) -> int:
     """Sum the allocated sizes of a directory tree's entries, without following symlinks.
 
+    A file hard-linked under several names in the tree occupies its blocks once, so it counts once.
+
     :param Path path: The directory, or a leftover entry of any kind.
     :param set[Path] | None links: Collect symlinks in a kept entry during the same walk.
     :raises PruneRefusedError: A directory in the tree could not be listed.
-    :return int: Allocated bytes of the tree's entries; a vanished entry counts nothing.
+    :return int: Allocated bytes of the tree's distinct inodes; a vanished entry counts nothing.
     """
     try:
         status = path.lstat()
     except FileNotFoundError:
         return 0
     total = status.st_blocks * 512
+    seen = {(status.st_dev, status.st_ino)}
     # ``os.walk`` follows a link given as its top, whatever ``followlinks`` says.
     if not S_ISDIR(status.st_mode):
         if links is not None and S_ISLNK(status.st_mode):
@@ -185,7 +188,9 @@ def _tree_size(path: Path, links: set[Path] | None = None) -> int:
                 status = child.lstat()
             except FileNotFoundError:
                 continue
-            total += status.st_blocks * 512
+            if (status.st_dev, status.st_ino) not in seen:
+                seen.add((status.st_dev, status.st_ino))
+                total += status.st_blocks * 512
             if links is not None and S_ISLNK(status.st_mode):
                 links.add(child)
     return total
