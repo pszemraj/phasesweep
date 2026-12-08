@@ -555,28 +555,44 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
-def test_prune_keeps_the_target_of_a_winners_checkpoint_link(tmp_path: Path) -> None:
-    """A checkpoint shared through a winner's relative symlink survives a confirmed prune."""
-    experiment = _experiment(
-        tmp_path, n_trials=2, gates=[RequiredFileGate(type="required_file", path="ckpt.bin")]
-    )
-    (loser,) = _losers(experiment)
-    (winner,) = [row for row in _rows(experiment) if row.number != loser.number]
+def test_prune_keeps_the_directories_a_winners_checkpoint_link_reaches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A loser a kept link points into is kept, and so is the loser a link of the kept loser
+    points into; the report names each link, and the remaining loser is deleted."""
+    experiment = _experiment(tmp_path)
+    linked, chained, deleted = _losers(experiment)
+    (winner,) = [
+        row
+        for row in _rows(experiment)
+        if row.number not in {linked.number, chained.number, deleted.number}
+    ]
     checkpoint = _directory(winner) / "ckpt.bin"
-    source = _directory(loser) / "ckpt.bin"
     checkpoint.unlink()
-    checkpoint.symlink_to(Path("..") / source.parent.name / source.name)
+    checkpoint.symlink_to(Path("..") / _directory(linked).name / "ckpt.bin")
+    (_directory(linked) / "base.bin").symlink_to(Path("..") / _directory(chained).name / "ckpt.bin")
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    capsys.readouterr()
 
-    with pytest.raises(prune_ops.PruneRefusedError, match="kept symlink"):
-        _prune(experiment)
+    assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == 0
+    report = " ".join(capsys.readouterr().out.split())
+    assert "p: delete 1 of 4 trial directories" in report
+    assert f"p/{_directory(winner).name}/ckpt.bin links into it" in report
 
-    assert checkpoint.read_bytes() == b"w" * 8192
+    plan = _prune(experiment)
+
+    kept = {entry.path: entry.kept for entry in plan.phases[0].entries}
+    assert kept[_directory(linked)] == f"p/{_directory(winner).name}/ckpt.bin links into it"
+    assert kept[_directory(chained)] == f"p/{_directory(linked).name}/base.bin links into it"
+    assert [entry.path for entry in plan.deletions] == [_directory(deleted)]
+    assert not _directory(deleted).exists()
+    assert (_directory(winner) / "ckpt.bin").read_bytes() == b"w" * 8192
 
 
-def test_prune_refuses_to_break_a_link_from_a_removed_phase_that_never_published(
+def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_published(
     tmp_path: Path,
 ) -> None:
-    """A phase removed from the config before it published keeps its trial directories on disk, so a checkpoint link from one of them into a directory prune would delete refuses the prune."""
+    """A phase removed from the config before it published keeps its trial directories on disk, so the directory a checkpoint link from one of them points into is kept."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -608,9 +624,13 @@ def test_prune_refuses_to_break_a_link_from_a_removed_phase_that_never_published
     checkpoint = next(tmp_path.glob("runs/t/q/trial_00000__*/checkpoint"))
     assert checkpoint.read_bytes() == b"model"
 
-    with pytest.raises(prune_ops.PruneRefusedError, match="kept symlink"):
-        _prune(experiment.model_copy(update={"phases": [p]}))
+    plan = _prune(experiment.model_copy(update={"phases": [p]}))
 
+    kept = {entry.path: entry.kept for entry in plan.phases[0].entries}
+    assert kept[checkpoint.resolve().parent] == (
+        f"q/{checkpoint.parent.name}/checkpoint links into it"
+    )
+    assert plan.deletions == []
     assert checkpoint.read_bytes() == b"model"
 
 

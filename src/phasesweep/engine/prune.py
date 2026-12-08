@@ -21,8 +21,8 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
@@ -483,7 +483,8 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
 
     :param Experiment experiment: Current config.
     :raises PruneRefusedError: The experiment keeps no ledger, the historical winner scan cannot
-        complete, or a phase's ``.pruning`` is not a directory.
+        complete, a phase's ``.pruning`` is not a directory, a kept link depends on a stopped
+        prune's leftover, or a deletion holds the study journal.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: Every phase's entries and leftovers.
     """
@@ -507,12 +508,11 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     }
     winners = _recorded_winner_directories(experiment, artifact_paths)
     kept_links: set[Path] = set()
-    plan = PrunePlan(
-        tuple(
-            _phase_plan(experiment, phase, studies[phase.name], winners, kept_links)
-            for phase in experiment.phases
-        )
+    phases = tuple(
+        _phase_plan(experiment, phase, studies[phase.name], winners, kept_links)
+        for phase in experiment.phases
     )
+    plan = PrunePlan(_keep_linked_directories(experiment, phases, artifact_paths, kept_links))
     journal = resolved_ledger_path(experiment)
     removed = {entry.path.resolve() for entry in plan.deletions}
     removed.update(path.resolve() for phase in plan.phases for path, _ in phase.leftovers)
@@ -521,45 +521,88 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             f"Prune would remove the study journal {journal}.",
             remediation="Keep the journal outside directories that prune removes.",
         )
-    if not removed:
-        return plan
+    return plan
+
+
+def _gate_links(
+    directory: Path, readers: Iterable[ReadPath], links: set[Path], inspected_trees: set[Path]
+) -> None:
+    """Collect the paths a kept directory's artifact gates test, and the file links of a gate tree it reaches elsewhere.
+
+    :param Path directory: A kept trial directory.
+    :param Iterable[ReadPath] readers: Its phase's ``artifact`` and ``tree`` gate paths.
+    :param set[Path] links: Collects the gate paths and the file links found.
+    :param set[Path] inspected_trees: Gate trees already walked, shared across directories.
+    """
+    for reader in readers:
+        path = directory / reader.relative
+        links.add(path)
+        if reader.kind != "tree" or path.is_symlink() or not path.is_dir():
+            continue
+        tree = path.resolve()
+        # The size scan skips linked directories. Only visit an externally reached
+        # gate tree, and use the gate's own rule for which file links contribute.
+        if tree in inspected_trees or (
+            not directory.is_symlink() and tree == directory.resolve() / reader.relative
+        ):
+            continue
+        walk_directory(tree, file_links=links)
+        inspected_trees.add(tree)
+
+
+def _keep_linked_directories(
+    experiment: Experiment,
+    phases: tuple[PhasePrune, ...],
+    artifact_paths: dict[str, set[ReadPath]],
+    kept_links: set[Path],
+) -> tuple[PhasePrune, ...]:
+    """Keep each directory a kept link points into, until no kept link reaches a deletion.
+
+    A directory kept for a link has links and gate paths of its own, which count in turn. Each link
+    is followed through every symlink on its path without walking a linked directory, since an
+    intermediate link can sit inside a deletion even when the final checkpoint is elsewhere.
+
+    :param Experiment experiment: Current config.
+    :param tuple[PhasePrune, ...] phases: Every configured phase's judged entries and leftovers.
+    :param dict[str, set[ReadPath]] artifact_paths: Gate paths by phase; each phase directory on
+        disk is added, since a phase removed from the config keeps its trial directories.
+    :param set[Path] kept_links: Links found in kept directories while their sizes were measured.
+    :raises PruneRefusedError: A kept link depends on a stopped prune's leftover, which cannot
+        be kept, or a directory could not be listed.
+    :return tuple[PhasePrune, ...]: The phases, each linked-into directory kept with the link
+        that reaches it.
+    """
+    deletions = {
+        entry.path.resolve(): (phase.phase.name, entry)
+        for phase in phases
+        for entry in phase.entries
+        if entry.kept is None
+    }
+    leftovers = {path.resolve() for phase in phases for path, _ in phase.leftovers}
+    if not deletions and not leftovers:
+        return phases
+    experiment_dir = _experiment_dir(experiment)
     kept = {
         phase.phase.name: [entry.path for entry in phase.entries if entry.kept is not None]
-        for phase in plan.phases
+        for phase in phases
     }
-    # A phase no config or winner record names any more, such as one removed before it
-    # published, still has its trial directories on disk.
     with contextlib.suppress(FileNotFoundError):
-        for entry in _experiment_dir(experiment).iterdir():
+        for entry in experiment_dir.iterdir():
             if entry.is_dir() and not entry.is_symlink():
                 artifact_paths.setdefault(entry.name, set())
     inspected_trees: set[Path] = set()
     for phase_name, readers in artifact_paths.items():
         if phase_name not in kept:
-            # Removing a phase from the config leaves its trial directories on disk.
             kept[phase_name] = [
                 path for path, _ in _trial_directories(_phase_dir(experiment, phase_name))
             ]
             for directory in kept[phase_name]:
                 _tree_size(directory, kept_links)
         for directory in kept[phase_name]:
-            for reader in readers:
-                path = directory / reader.relative
-                kept_links.add(path)
-                if reader.kind != "tree" or path.is_symlink() or not path.is_dir():
-                    continue
-                tree = path.resolve()
-                # The size scan skips linked directories. Only visit an externally reached
-                # gate tree, and use the gate's own rule for which file links contribute.
-                if tree in inspected_trees or (
-                    not directory.is_symlink() and tree == directory.resolve() / reader.relative
-                ):
-                    continue
-                walk_directory(tree, file_links=kept_links)
-                inspected_trees.add(tree)
-    # An intermediate symlink can itself be inside a deletion, even when the final
-    # checkpoint is elsewhere. Inspect the links, without walking any linked directory.
-    pending = {path: path for path in kept_links}
+            _gate_links(directory, readers, kept_links, inspected_trees)
+    reasons: dict[Path, str] = {}
+    # In path order, so that the same tree always reports the same link as the reason.
+    pending = {path: path for path in sorted(kept_links)}
     inspected: set[Path] = set()
     while pending:
         target, origin = pending.popitem()
@@ -568,14 +611,38 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
         inspected.add(target)
         for component in (target, *target.parents):
             location = component.parent.resolve() / component.name
-            if location in removed:
+            if location in leftovers:
                 raise PruneRefusedError(
-                    f"A kept symlink used by {origin} depends on {location}, which prune would remove.",
-                    remediation="Move the linked artifact outside the deletion and update the link.",
+                    f"A kept link at {origin} depends on {location}, which a stopped prune moved "
+                    f"into {PRUNING_DIR}/ to remove.",
+                    remediation=f"Move the linked file out of {location} and update the link.",
                 )
+            if location in deletions:
+                phase_name, linked = deletions.pop(location)
+                shown = (
+                    origin.relative_to(experiment_dir)
+                    if origin.is_relative_to(experiment_dir)
+                    else origin
+                )
+                reasons[linked.path] = f"{shown} links into it"
+                links: set[Path] = set()
+                _tree_size(linked.path, links)
+                _gate_links(linked.path, artifact_paths.get(phase_name, ()), links, inspected_trees)
+                pending.update((link, link) for link in sorted(links) if link not in pending)
             if location.is_symlink():
                 pending.setdefault(location.parent / location.readlink(), origin)
-    return plan
+    return tuple(
+        replace(
+            phase,
+            entries=tuple(
+                PruneEntry(entry.path, entry.trial, entry.size, reasons[entry.path])
+                if entry.path in reasons
+                else entry
+                for entry in phase.entries
+            ),
+        )
+        for phase in phases
+    )
 
 
 def _remove_tree(path: Path) -> None:
