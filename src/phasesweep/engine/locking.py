@@ -78,6 +78,9 @@ def _run_lock_paths(experiment: Experiment) -> list[Path]:
     :param Experiment experiment: Experiment whose locks are named.
     :return list[Path]: The lock files, sorted by path.
     """
+    # Single-node assumption: a flock beside the state excludes only processes on this kernel;
+    # a second host mounting the same tree is not excluded. See "Single-node assumptions" in
+    # docs/development.md.
     root = Path(_artifact_root_identity(experiment))
     paths = [root / EXPERIMENT_LOCK_FILENAME]
     storage = experiment.resolved_storage
@@ -255,6 +258,8 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
     :raises UnsafeLockPathError: The lock directory is unusable.
     :return Iterator[None]: Context holding the marker.
     """
+    # Single-node assumption: the guard sees only sweeps on this kernel that share this lock
+    # directory. See "Single-node assumptions" in docs/development.md.
     directory = lock_dir()
     token = secrets.token_hex(8)
     marker = directory / f"{_SWEEP_MARKER_PREFIX}{token}{_SWEEP_MARKER_SUFFIX}"

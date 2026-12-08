@@ -67,6 +67,9 @@ def _try_host_gpu_lease(device: str) -> IO[str] | None:
     :param str device: A CUDA index as ``nvidia-smi`` prints it, or ``mps``; it names the lock file.
     :return IO[str] | None: Acquired lock handle, or ``None`` if already locked.
     """
+    # Single-node assumption: a flock on a local file excludes only processes on this kernel,
+    # and only those that share this lock directory. See "Single-node assumptions" in
+    # docs/development.md.
     handle = try_lock_file(lock_dir() / f"gpu_{device}.lock")
     if handle is None:
         return None

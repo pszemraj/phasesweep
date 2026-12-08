@@ -265,9 +265,20 @@ Other training stacks join the list only once they have actually been run under 
 
 The `hf_trainer` MLflow cases score the run logged by Transformers' callback and use the same local server dependency as the [MLflow integration tests](#source-checkout). They skip without the server package. W&B service behavior has its own [live tests](#test-tiers).
 
+## Single-node assumptions
+
+PhaseSweep coordinates the processes on one machine through `flock` on local files, in three places, each marked in the code with a `Single-node assumption:` comment:
+
+- The experiment lock, `.phasesweep.lock` in the artifact root plus one beside a journal outside it (`engine.locking._run_lock_paths`), keeps a second run, a prune or a recovery off an experiment that is in use. It lives with the experiment, so it does not depend on the lock directory.
+- The sweep marker, `sweep-<token>.lock` in the lock directory (`engine.locking.sweep_marker`), refuses a second sweep on the machine unless its config sets `allow_concurrent_sweeps` ([one sweep at a time](runtime.md#storage-and-locks)).
+- The GPU leases, `gpu_<index>.lock` in the lock directory (`runtime.gpu._try_host_gpu_lease`), give each trial its own device.
+
+`flock` assumes one kernel and local disks: two hosts mounting the same tree over a network filesystem do not exclude each other. The sweep guard and the GPU leases are also only as wide as the lock directory. `PHASESWEEP_LOCK_DIR` is how tests and sandboxes isolate themselves, and setting it opts the process out of machine-wide coordination, which `validate`, `run --dry-run` and `mcp check` state while it is set; the experiment lock does not depend on it. Closing that gap is a [tracked TODO](#tracked-todos). A multi-node extension must replace all three mechanisms.
+
 ## Tracked TODOs
 
 - TODO(mcp): Replace the private FastMCP strict-schema patch when the SDK exposes a tested public closed-input-schema API; keep behavior-level request validation as the safety net until then.
+- TODO(locking): Coordinate a process that relocates the lock directory with sweeps under the default. The sweep guard and GPU leases are only as wide as the lock directory, so a process that sets `PHASESWEEP_LOCK_DIR`, such as a sandboxed agent, neither sees nor is seen by sweeps under the default ([single-node assumptions](#single-node-assumptions)). The maintainer wants this closed. It needs a larger change because tests and sandboxes relocate the directory with the same variable, so the program cannot tell isolation from a forced relocation: the fix needs different mechanisms for those two cases, or a coordination point that is not on a relocatable path.
 - TODO(runtime): Design an explicit completion-budget mode only if its attempt accounting, failure cap, and timeout semantics are specified separately.
 - TODO(engine): An order check for a finished chain. Each phase sweeps one field and every later phase inherits the settled value ([phase composition](config.md#phase-composition)), which automates the case where the fields are mostly independent and the order to sweep them in is predictable. They are never fully independent, so a finished chain leaves one question open: was that order right? The check sweeps an early phase's field again with every later winner fixed, for example the learning rate once depth and regularization are settled, and reports whether the value the chain settled on still wins. It is a sanity check for the operator's own judgment, not a new winner: it changes no inherited value and starts no further round, because repeating it could go on forever. The configuration at the settled value is already measured, by the last phase's winning trial. Not designed yet: how the check is requested, where its trials live and what it prints. Until then config load refuses a phase that searches a key an inherited phase sampled, and that refusal is the design, not a gap. Tracked in [#40](https://github.com/pszemraj/phasesweep/issues/40).
 
