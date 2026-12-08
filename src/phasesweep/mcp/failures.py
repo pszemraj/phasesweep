@@ -59,7 +59,7 @@ from phasesweep.mcp.runs import DamagedStateError, RunHandle, RunnerView, RunObs
 from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
 from phasesweep.runtime.files import UnsafeLockPathError
 from phasesweep.runtime.json import JsonObject, json_object
-from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_name
 from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.session import SYNC_TRACKING_STEP
 
@@ -829,6 +829,11 @@ _FAILURE_CODES: tuple[_Route, ...] = (
 )
 
 
+#: What sends a detached runner each shutdown signal. It leads its own session, so no terminal
+#: hangs it up or interrupts it, and only SIGTERM has senders besides a kill.
+_SIGNAL_SENDERS = {"SIGTERM": "cancel_run, a logout, a host shutdown or a kill"}
+
+
 def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> JsonObject:
     """Map one exception to its failure, worded from its code, type, action and typed attributes.
 
@@ -842,10 +847,13 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
     )
     if not isinstance(error, PhaseSweepError):
         if isinstance(error, PhaseSweepShutdown):
+            # cancel_run leaves no record of its own, so the signal is named, never its sender.
+            name = signal_name(error.signum)
+            senders = _SIGNAL_SENDERS.get(name, "a kill")
             return failure_payload(
                 "cancelled",
                 failure_stage,
-                f"The run was cancelled; {NEW_RUN_RESUMES}.",
+                f"The run was stopped by {name} ({senders}); {NEW_RUN_RESUMES}.",
                 agent_retries=True,
             )
         if isinstance(error, TimeoutError):

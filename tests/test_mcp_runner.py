@@ -920,3 +920,7 @@ def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: P
     assert status["returncode"] == 143
     assert status["error_class"] == "cancelled"
     assert status["cleanup_confirmed"] is True
+    # The signal is named, never who sent it: a logout or a kill sends SIGTERM too.
+    assert status["failure"]["remediation"].startswith(
+        "The run was stopped by SIGTERM (cancel_run, a logout, a host shutdown or a kill)"
+    )
