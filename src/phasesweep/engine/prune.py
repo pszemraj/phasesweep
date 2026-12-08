@@ -28,10 +28,12 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
 
 import optuna
+from pydantic import ValidationError
 
-from phasesweep.config.io import load_experiment_bytes
+from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import read_yaml_or_none
+from phasesweep.engine.errors import PublicationIntegrityError
 from phasesweep.engine.evidence import (
     _preserve_shared_measurements,
     _shared_measurements,
@@ -207,9 +209,11 @@ def _recorded_winner_directories(
 
     :param Experiment experiment: Config locating the generations.
     :param dict[str, set[ReadPath]] artifact_paths: Collect paths tested by published file and directory gates, by phase.
-    :raises PruneRefusedError: The winner scan is incomplete or a record cannot be read.
+    :raises PruneRefusedError: The winner scan is incomplete, a record cannot be read, an earlier
+        generation with a summary or published state fails validation, or a generation's config
+        snapshot does not validate as this version's config.
     :raises PublicationAccessError: Publication records are unreadable as this user.
-    :raises PublicationIntegrityError: A generation with a summary or published state fails validation.
+    :raises PublicationIntegrityError: The last-success pointer's generation fails validation.
     :return dict[str, str]: The generation of the first record naming each directory, by name.
     """
     generations = _generations_dir(_experiment_dir(experiment))
@@ -230,10 +234,35 @@ def _recorded_winner_directories(
                 or _recorded_generation(_generation_record_path(experiment, generation)).state
                 == "published"
             ):
-                published = _validate_generation(experiment, generation, anchor=anchor)
-                config = load_experiment_bytes(
-                    published.config_snapshot, config_dir=generations / generation
-                )
+                try:
+                    published = _validate_generation(experiment, generation, anchor=anchor)
+                except PublicationIntegrityError as exc:
+                    if anchor is not None:
+                        raise
+                    # Re-reads of the trials this generation ran load its config snapshot and
+                    # reproducibility record; only its publication records name winners.
+                    raise PruneRefusedError(
+                        str(exc),
+                        remediation=(
+                            "Restore it, or move summary.yaml, generation.yaml and phases/ out of "
+                            f"{generations / generation}, keeping config.snapshot.yaml and "
+                            "reproducibility.json, and rerun prune; trial directories only its "
+                            "winners named become deletable."
+                        ),
+                    ) from exc
+                try:
+                    config = load_experiment_bytes(
+                        published.config_snapshot, config_dir=generations / generation
+                    )
+                except ValidationError as exc:
+                    raise PruneRefusedError(
+                        f"Generation {generation!r} config snapshot does not load as this "
+                        f"phasesweep's config:\n{describe_validation_error(exc, hints=False)}",
+                        remediation=(
+                            "Run prune with the phasesweep version recorded in "
+                            f"{_generation_record_path(experiment, generation)}."
+                        ),
+                    ) from exc
                 for phase in config.phases:
                     artifact_paths.setdefault(phase.name, set()).update(
                         path
@@ -254,7 +283,10 @@ def _recorded_winner_directories(
             raise PruneRefusedError(
                 f"Winner record {path} cannot be read, so prune cannot tell which trial "
                 f"directory it names ({exc}).",
-                remediation=f"Restore {path}, then rerun prune.",
+                remediation=(
+                    "Restore it, or move it out of the experiment directory and rerun prune; "
+                    "trial directories only it named become deletable."
+                ),
             ) from exc
         for name in directories:
             named.setdefault(name, generation)

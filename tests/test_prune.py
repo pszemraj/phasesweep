@@ -478,6 +478,55 @@ def test_prune_reads_a_historical_winners_trial_dir_by_the_publication_rule(
         prune_ops.plan_prune(experiment)
 
 
+def test_an_altered_earlier_publication_names_the_way_out_that_works(tmp_path: Path) -> None:
+    """An earlier generation whose winner record was altered refuses with a way out that works
+    when it cannot be restored: moving its publication records away, keeping its config
+    snapshot, lets a confirmed prune delete the losers that generation ran."""
+    run_experiment(_experiment(tmp_path))
+    pointer = prune_ops._read_pointer_target(_experiment(tmp_path))
+    assert pointer is not None
+    earlier = _experiment_dir(_experiment(tmp_path)) / "generations" / pointer.generation_id
+    experiment = _experiment(tmp_path, n_trials=5)
+    winner = run_experiment(experiment)["p"].trial_number
+    (earlier / "phases" / "p" / "winner.yaml").write_text("altered\n")
+
+    with pytest.raises(prune_ops.PruneRefusedError, match="manifest validation failed") as refused:
+        _prune(experiment)
+
+    assert refused.value.remediation is not None
+    assert (
+        f"move summary.yaml, generation.yaml and phases/ out of {earlier}"
+        in refused.value.remediation
+    )
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    for name in ("summary.yaml", "generation.yaml", "phases"):
+        (earlier / name).rename(moved / name)
+    assert {entry.path for entry in _prune(experiment).deletions} == {
+        _directory(trial) for trial in _rows(experiment) if trial.number != winner
+    }
+
+
+def test_a_snapshot_the_current_config_model_rejects_refuses_by_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A published config snapshot that no longer validates, such as one holding a key the
+    current model dropped, refuses the prune naming the generation and the key."""
+    experiment = _experiment(tmp_path)
+    generation = run_experiment(experiment)["p"].generation_id
+    load = prune_ops.load_experiment_bytes
+    monkeypatch.setattr(
+        prune_ops,
+        "load_experiment_bytes",
+        lambda data, **kwargs: load(data, edit=lambda raw: raw.update(retired_key=1), **kwargs),
+    )
+
+    with pytest.raises(prune_ops.PruneRefusedError, match="retired_key") as refused:
+        prune_ops.plan_prune(experiment)
+
+    assert f"Generation {generation!r} config snapshot" in str(refused.value)
+
+
 def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:
     """After a prune the replay launches nothing and later readings use the copied files.
 
