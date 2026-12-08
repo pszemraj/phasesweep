@@ -18,6 +18,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.errors import PhaseTrialsFailedError
 from phasesweep.engine.publication import _resolve_publication_pointer
+from phasesweep.runtime.process import fd_ready
 from tests.conftest import (
     console_script,
     invoke_cli_boundary,
@@ -339,7 +340,9 @@ def test_a_terminal_closed_mid_trial_leaves_the_runs_own_exit_status(
         while not reached.exists():
             assert run.poll() is None, f"run exited ({run.returncode}) before its trial started"
             assert time.monotonic() < deadline, "the trial never started"
-            time.sleep(0.05)
+            # Drain startup output so a full PTY cannot prevent the trainer from starting.
+            if fd_ready(master, timeout=0.05):
+                os.read(master, 65536)
         os.close(master)
         master = -1
         if sighup == "SIG_IGN":
