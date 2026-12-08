@@ -178,19 +178,33 @@ def test_environment_mutation_names_each_difference(
 def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A changed variable is run with its recorded value, and an added one is run without."""
+    """A changed variable is run with its recorded value as a pasteable prefix, and an added one is run without.
+
+    A search path's difference names only the entries that differ, so the prefix is where the
+    recorded value appears whole.
+    """
     experiment = make_experiment(execution=ExecutionContext(inherit_env=["PS_COHORT_ADDED"]))
     study = study_with_stamped_environment(_identity(experiment))
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
     changed = _refused(study, _identity(experiment))
     monkeypatch.setenv("TZ", _AMBIENT["TZ"])
+    monkeypatch.setenv("PATH", "/usr/bin")
+    path = _refused(study, _identity(experiment))
+    monkeypatch.setenv("PATH", _AMBIENT["PATH"])
     monkeypatch.setenv("PS_COHORT_ADDED", "new")
     added = _refused(study, _identity(experiment))
 
     assert changed.remediation is not None
     assert changed.remediation.startswith(
-        "Run with the recorded `TZ` to continue this study, or set a new `experiment` name"
+        "Run with the recorded `TZ` to continue this study (prefix the command with "
+        "`TZ=Europe/Berlin`), or set a new `experiment` name"
+    )
+    assert "PATH: only recorded: /opt/first/bin." in str(path)
+    assert path.remediation is not None
+    assert path.remediation.startswith(
+        "Run with the recorded `PATH` to continue this study (prefix the command with "
+        f"`PATH={_AMBIENT['PATH']}`), or set a new `experiment` name"
     )
     assert added.remediation is not None
     assert added.remediation.startswith(
@@ -348,7 +362,7 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
 
     refusal = caught.value
     assert str(refusal).count('TZ "Europe/Berlin" -> "Asia/Tokyo"') == 2
-    assert refusal.remediation == _environment_cohort_remediation(["TZ"], [])
+    assert refusal.remediation == _environment_cohort_remediation({"TZ": "Europe/Berlin"}, [])
     assert cli_refusal_text(refusal).endswith(f"\nfix: {refusal.remediation}")
 
 

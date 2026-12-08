@@ -101,7 +101,7 @@ from phasesweep.formats import (
 )
 from phasesweep.runtime.json import JsonObject, json_map, versioned_object
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
-from phasesweep.runtime.terminal import plural
+from phasesweep.runtime.terminal import plural, shell_word
 
 if typing.TYPE_CHECKING:
     from phasesweep.engine.reread import AdoptionPlan
@@ -1175,15 +1175,16 @@ def _path_list_difference(before: str, after: str) -> str:
 
 def _environment_difference(
     current: EnvironmentIdentity, trials: Sequence[optuna.trial.FrozenTrial]
-) -> tuple[str, list[str], list[str]]:
+) -> tuple[str, dict[str, str], list[str]]:
     """Show what differs between this invocation's environment and another cohort's trial.
 
     Compares the tracked mapping against the latest of ``trials`` that recorded one.
 
     :param EnvironmentIdentity current: Environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] trials: Trials from other cohorts, oldest first.
-    :return tuple[str, list[str], list[str]]: A sentence of the differences, the names to
-        restore, and the added names to unset; both lists are empty without a recorded mapping.
+    :return tuple[str, dict[str, str], list[str]]: A sentence of the differences, the
+        recorded values to restore by name, and the added names to unset; both are empty
+        without a recorded mapping.
     """
     for trial in reversed(trials):
         recorded = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
@@ -1191,17 +1192,20 @@ def _environment_difference(
             continue
         changes = _environment_entries(recorded, current.tracked)
         if changes:
-            restore = [name for name in changes if name in recorded]
+            restore = {name: recorded[name] for name in changes if name in recorded}
             unset = [name for name in changes if name not in recorded]
             description = capped_listing(list(changes.values()))
             return f"Compared with trial {trial.number}: {description}.", restore, unset
-    return _NO_RECORDED_ENVIRONMENT, [], []
+    return _NO_RECORDED_ENVIRONMENT, {}, []
 
 
-def _environment_cohort_remediation(restore: Sequence[str], unset: Sequence[str]) -> str:
+def _environment_cohort_remediation(restore: Mapping[str, str], unset: Sequence[str]) -> str:
     """Name the way back to a study's recorded environment, or the way out of it.
 
-    :param Sequence[str] restore: Variables whose recorded value the run needs again.
+    The difference names only the entries of a search path that differ, so the step carries
+    each recorded value whole as a prefix to paste before the command.
+
+    :param Mapping[str, str] restore: Recorded values the run needs again, by name.
     :param Sequence[str] unset: Variables the recorded environment lacks.
     :return str: The step that continues the study and the one that starts a fresh study.
     """
@@ -1212,6 +1216,9 @@ def _environment_cohort_remediation(restore: Sequence[str], unset: Sequence[str]
         if unset:
             parts.append("without " + ", ".join(f"`{name}`" for name in unset))
         way_back = f"Run {' and '.join(parts)} to continue this study"
+        if restore:
+            prefix = " ".join(f"{name}={shell_word(value)}" for name, value in restore.items())
+            way_back += f" (prefix the command with `{prefix}`)"
     else:
         way_back = "Run in the environment that created this study to continue it"
     return f"{way_back}, or {FRESH_STUDY}."
