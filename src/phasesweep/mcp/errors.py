@@ -212,8 +212,8 @@ class OutsideSweepCancelRefusedError(McpToolError):
         """
         super().__init__(
             f"{experiment_id!r} names the experiment's sweep on disk, which this server did not "
-            "start and cannot stop; the operator stops it in the shell that runs it. Nothing "
-            "was signalled; do not retry."
+            "start and cannot stop. Nothing was signalled; do not retry. The operator stops it "
+            "with Ctrl-C in the shell that runs it, or SIGTERM to its `phasesweep run` process."
         )
 
 

@@ -968,8 +968,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "Request bounded cancellation of one launched run. Call only when the user explicitly "
         "asks; next read get_run_results if cancellation finishes cleanly. Never cancel "
         "automatically, and stop for operator recovery when recovery_required is true. A sweep "
-        "started outside MCP, whose run_id is its experiment id, is refused: only its own "
-        "shell stops it.",
+        "started outside MCP, whose run_id is its experiment id, is refused with the "
+        "operator's way to stop it from its own shell.",
         read_only=False,
     )
     async def cancel_run(run_id: RunId) -> CancelRunResult:

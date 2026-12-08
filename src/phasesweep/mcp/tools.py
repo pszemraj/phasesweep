@@ -50,6 +50,7 @@ from phasesweep.mcp.errors import (
     InvalidPhaseError,
     LaunchInProgressError,
     McpToolError,
+    NeverRunError,
     OutsideSweepCancelRefusedError,
     PermissionDeniedError,
     ResumeNotReadyError,
@@ -82,6 +83,7 @@ from phasesweep.mcp.outside_sweeps import (
     outside_status,
     outside_sweep_entry,
     outside_winners,
+    probe_outside_sweep,
 )
 from phasesweep.mcp.redaction import (
     ResultSource,
@@ -886,12 +888,18 @@ class PhaseSweepMCP:
         :raises McpToolError: Cleanup needs operator recovery.
         :raises OutsideSweepCancelRefusedError: The id names an experiment's sweep on disk,
             which this server did not start.
+        :raises NeverRunError: The id names an experiment that never ran.
+        :raises LockProbeUnavailableError: The id names an experiment whose lock cannot be
+            probed.
         :return JsonObject: The final state, cleanup confirmation and recovery flag.
         """
         # A refused reread keeps the last valid catalog, so a typo cannot strand a live run.
         registry, _refusal = self._refresh_registry()
         with contextlib.suppress(CatalogEntryInvalidError):
-            if outside_sweep_entry(registry, run_id) is not None:
+            if (entry := outside_sweep_entry(registry, run_id)) is not None:
+                # As the reads do, so an experiment that never ran is not called a sweep on disk.
+                if not probe_outside_sweep(entry).found:
+                    raise NeverRunError(run_id)
                 raise OutsideSweepCancelRefusedError(run_id)
         handle = self._require_run_handle(run_id)
         # A decataloged run keeps its launch-time permission; an entry that failed to load

@@ -998,12 +998,14 @@ def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapsh
 
 
 def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: Path) -> None:
-    """With no MCP run, no held lock and no generation, latest finds nothing and a read refuses."""
+    """With no MCP run, no held lock and no generation, latest finds nothing and a read or cancel refuses."""
     app, _registry, _store = make_mcp_app(write_srv_catalog(tmp_path, write_srv_config(tmp_path)))
 
     assert app.latest_run("srv")["found"] is False
     with pytest.raises(NeverRunError, match="has never run"):
         app.status(run_id="srv")
+    with pytest.raises(NeverRunError, match="has never run"):
+        app.cancel("srv")
 
 
 def test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id(
@@ -1012,8 +1014,9 @@ def test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id(
     """The server cannot stop a sweep it did not start, and no catalog id can equal a minted run id."""
     app, _experiment = _cli_sweep(tmp_path)
 
-    with pytest.raises(OutsideSweepCancelRefusedError, match="did not start and cannot stop"):
+    with pytest.raises(OutsideSweepCancelRefusedError, match="did not start and cannot stop") as no:
         app.cancel("srv")
+    assert "Ctrl-C in the shell that runs it" in str(no.value)
     assert ends_like_minted_run_id(RunStore.new_run_id("srv"))
     lookalike = write_mcp_catalog(
         tmp_path, {f"srv-{'0' * 32}": tmp_path / "srv.yaml"}, filename="lookalike.yaml"
