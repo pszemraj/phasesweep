@@ -464,7 +464,7 @@ def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
             phase_payload(
                 name="first", gpu_policy="none", fixed_overrides={"disable_tracking": False}
             ),
-            phase_payload(name="second", gpu_policy="whole_node", gpu_devices=["typo"]),
+            phase_payload(name="second", gpu_policy="whole_node", gpu_ids=[7]),
         ],
     )
     monkeypatch.setenv("COLUMNS", "160")
@@ -472,7 +472,7 @@ def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
 
     err = capsys.readouterr().err
-    refusal = err.index("phasesweep: CUDA device token 'typo'")
+    refusal = err.index("phasesweep: nvidia-smi reported no GPU indices to validate ['7']")
     assert err.index(_LEDGER_REFUSED) < refusal
     assert err.count(_LEDGER_REFUSED) == 1
     assert err.index("argparse renders booleans") < refusal

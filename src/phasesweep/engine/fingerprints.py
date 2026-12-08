@@ -50,7 +50,6 @@ _RUN_CONTROL_KEYS = frozenset(
         "n_trials",
         "n_jobs",
         "gpu_ids",
-        "gpu_devices",
         "allow_no_gpu_isolation",
         "max_consecutive_failures",
         "comment",
@@ -247,11 +246,10 @@ def _semantic_phase_dump(phase: Phase) -> JsonObject:
         if k not in _RUN_CONTROL_KEYS and k != "inherits"
     }
     if phase.gpu_policy == "whole_node":
-        tokens = phase.gpu_ids if phase.gpu_ids is not None else phase.gpu_devices
         # Only macOS discovers a whole-node pool: one MPS device on Apple silicon, none on Intel.
         dump["whole_node_device_count"] = (
-            len(tokens)
-            if tokens is not None
+            len(phase.gpu_ids)
+            if phase.gpu_ids is not None
             else int(platform.machine().lower() in {"arm64", "aarch64"})
         )
     return dump

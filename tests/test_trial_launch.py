@@ -95,7 +95,7 @@ def _capture_launch_env(
     experiment_env: dict[str, str] | None = None,
     execution: ExecutionContext | None = None,
     metric: Metric | None = None,
-    gpu_id: int | str | None = 2,
+    gpu_id: str | None = "2",
     gpu_lease_fds: tuple[int, ...] = (),
     experiment_kwargs: _ExperimentFields | None = None,
     overrides: JsonObject | None = None,
@@ -174,27 +174,13 @@ def _capture_launch_env(
 @pytest.mark.parametrize(
     ("experiment_env", "gpu_id", "expected_visible", "expected_order"),
     [
-        pytest.param(None, 2, "2", "PCI_BUS_ID", id="numeric-default-order"),
+        pytest.param(None, "2", "2", "PCI_BUS_ID", id="default-order"),
         pytest.param(
             {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"},
-            2,
-            "2",
+            "2,3",
+            "2,3",
             "PCI_BUS_ID",
-            id="numeric-forces-lock-compatible-order",
-        ),
-        pytest.param(
-            {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"},
-            "GPU-deadbeef",
-            "GPU-deadbeef",
-            "FASTEST_FIRST",
-            id="uuid-preserves-operator-device-order",
-        ),
-        pytest.param(
-            None,
-            "MIG-GPU-deadbeef/3/0",
-            "MIG-GPU-deadbeef/3/0",
-            "PCI_BUS_ID",
-            id="opaque-mig-token",
+            id="forces-lock-compatible-order",
         ),
     ],
 )
@@ -202,10 +188,11 @@ def test_launch_trial_cuda_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     experiment_env: dict[str, str] | None,
-    gpu_id: int | str,
+    gpu_id: str,
     expected_visible: str,
     expected_order: str,
 ) -> None:
+    """Leased indices reach the trainer under the PCI bus order their host locks are named in, over a configured order."""
     env = _capture_launch_env(
         tmp_path,
         monkeypatch,

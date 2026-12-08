@@ -685,7 +685,7 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
     :return str: The remediation.
     """
     if isinstance(error, GpuConfigurationError):
-        devices = f"fix the phase's `gpu_ids` or `gpu_devices` or `CUDA_VISIBLE_DEVICES` {_logged(run_id)}"
+        devices = f"fix the phase's `gpu_ids` or `CUDA_VISIBLE_DEVICES` {_logged(run_id)}"
         # The pool consults the CPU-only opt-in only where nothing configures a device.
         opt_in = "set the phase's `allow_no_gpu_isolation: true` for a CPU-only sweep"
         if error.nvidia_smi_blind:

@@ -627,7 +627,7 @@ def launch_trial(
     earlier_attempts: tuple[tuple[str, str], ...] = (),
     timeout_seconds: float | None,
     wallclock_deadline: float | None = None,
-    gpu_id: int | str | None = None,
+    gpu_id: str | None = None,
     gpu_lease_fds: tuple[int, ...] = (),
     prepared_input: PreparedTrainerInput,
     environment_identity: EnvironmentIdentity,
@@ -652,7 +652,7 @@ def launch_trial(
     :param float | None timeout_seconds: Optional per-trial wallclock budget.
     :param float | None wallclock_deadline: Absolute phase/run deadline including launch
         preparation.
-    :param int | str | None gpu_id: CUDA visibility token, or None to leave it unbound.
+    :param str | None gpu_id: ``CUDA_VISIBLE_DEVICES`` for the trainer: leased indices, comma-joined, or a pinned ``""``/``-1`` disable sentinel; None leaves it unbound.
     :param tuple[int, ...] gpu_lease_fds: Lock descriptors held by the supervisor guardian until
         the trainer group exits, including after an orchestrator exit.
     :param PreparedTrainerInput prepared_input: Exact input materialized before acquiring the GPU
@@ -719,13 +719,10 @@ def launch_trial(
         env.pop("PHASESWEEP_OBJECTIVE_PATH", None)
 
     if gpu_id is not None:
-        visible_devices = str(gpu_id)
-        env["CUDA_VISIBLE_DEVICES"] = visible_devices
-        if any(token.strip().isdigit() for token in visible_devices.split(",")):
-            # Numeric GPU tokens must use the PCI ordering of the host lock inventory.
-            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        else:
-            env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+        env["CUDA_VISIBLE_DEVICES"] = gpu_id
+        # Leased indices are nvidia-smi's, which number GPUs in PCI bus order, and the host
+        # lock is named by that index; any other order would bind a card the lease does not hold.
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         log.debug("[%s/trial_%d] GPU assigned: %s", phase_name, trial_id, gpu_id)
 
     ambient_devices = os.environ.get("CUDA_VISIBLE_DEVICES")

@@ -85,8 +85,6 @@ def _gpu_text(phase: Phase) -> str:
     """
     if phase.gpu_ids is not None:
         return f"{phase.gpu_policy} ids {','.join(str(index) for index in phase.gpu_ids)}"
-    if phase.gpu_devices is not None:
-        return f"{phase.gpu_policy} devices {','.join(phase.gpu_devices)}"
     return phase.gpu_policy
 
 

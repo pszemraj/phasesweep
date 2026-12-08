@@ -69,7 +69,7 @@ metric: object (required)
 # On storage null a grid's n_trials is at most the grid size, and a fixed configuration (empty search_space, no repeats) needs n_trials 1.
 # With repeats under seeded random, n_trials is at least the number of repeat values. Its whole multiples of that number draw new groups; the remainder only retries failed members and lapses when none failed. With an empty search_space only one group is drawn, and everything above the repeat count is retries.
 # On persistent storage, validate, the dry run and launch refuse an n_trials above the grid size plus the study's failed attempts. A fixed configuration is a one-cell grid.
-# Run-control keys, outside the fingerprint: n_trials, comment, cost_key, n_jobs, gpu_ids, gpu_devices, max_consecutive_failures, timeout_seconds_per_phase, timeout_seconds_per_trial, allow_*.
+# Run-control keys, outside the fingerprint: n_trials, comment, cost_key, n_jobs, gpu_ids, max_consecutive_failures, timeout_seconds_per_phase, timeout_seconds_per_trial, allow_*.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#phase-composition
 
 # Ordered list of phase objects, at least one.
@@ -204,11 +204,11 @@ phases: list[object] (required)
 
     # ---------- Phase GPU placement ----------
     # whole_node needs n_jobs 1; Linux requires exactly one explicit device list, while macOS discovers its pool.
-    # none forbids gpu_ids and gpu_devices, and with n_jobs above 1 it needs allow_no_gpu_isolation true.
+    # none forbids gpu_ids, and with n_jobs above 1 it needs allow_no_gpu_isolation true.
     # On Apple silicon macOS the discovered pool is one MPS device; Intel Macs discover no GPU.
-    # On macOS, validate and the dry run check explicit gpu_ids and gpu_devices without probing NVIDIA; a launch there refuses the list.
-    # On Linux, without gpu_ids or gpu_devices the pool is discovered from env.CUDA_VISIBLE_DEVICES, else the controller's ambient CUDA_VISIBLE_DEVICES, else nvidia-smi.
-    # On Linux, validate, the dry run and the launch check listed devices and env.CUDA_VISIBLE_DEVICES tokens against nvidia-smi, so an unknown one fails there.
+    # On macOS, validate and the dry run size the pool from explicit gpu_ids without probing NVIDIA; a launch there refuses the list.
+    # On Linux, without gpu_ids the pool is discovered from env.CUDA_VISIBLE_DEVICES, else the controller's ambient CUDA_VISIBLE_DEVICES, else nvidia-smi.
+    # On Linux, validate, the dry run and the launch check gpu_ids and env.CUDA_VISIBLE_DEVICES entries against the indices nvidia-smi lists, so an unknown index, or an entry that is not an index, fails there.
     # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#gpu-isolation
 
     # Number of trials run at the same time, an integer >= 1. Under single_per_trial each takes its own device lease, so extra trials queue for a smaller pool.
@@ -225,23 +225,16 @@ phases: list[object] (required)
     # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#multi-process-and-multi-gpu-trainers for the objective report and for ranks a killed launcher leaves.
     gpu_policy: "single_per_trial" | "whole_node" | "none" = "single_per_trial"
 
-    # Explicit CUDA device indices, each an integer >= 0, used instead of discovery. An empty list is rejected.
+    # Explicit GPU indices as nvidia-smi numbers them, each an integer >= 0, used instead of discovery. An empty list is rejected.
+    # The index names the card: trainers get CUDA_DEVICE_ORDER=PCI_BUS_ID, the order nvidia-smi uses, and the host lock is gpu_<index>.lock.
     # Duplicates collapse under single_per_trial and fail config load under whole_node.
-    # Conflicts with: phases[].gpu_devices (config load fails if both are set).
     # Unset: the pool is discovered.
     # Recommended: list one index for a predictable single-GPU experiment, because leases rotate across a larger pool. Avoid devices another workload uses.
     gpu_ids: list[int] | null = null
 
-    # Explicit CUDA device tokens: numeric strings such as "0", or GPU- and MIG- prefixes, each matching exactly one nvidia-smi device and rewritten to its full ID.
-    # An empty list, an empty token, a token with a comma, or -1 fails config load. Whitespace around a token is stripped, and MIG tokens need nvidia-smi -L.
-    # Duplicates collapse under single_per_trial, and aliases of one card, such as an index and its UUID, collapse with a warning.
-    # Under whole_node a repeated token fails config load, and an alias or a multi-device list with a MIG token fails when the inventory is checked.
-    # Unset: the pool is discovered.
-    gpu_devices: list[string] | null = null
-
     # Let a phase run without GPU host locks or CUDA isolation where PhaseSweep would refuse.
-    # It does nothing when GPUs are detected, when a device list is set, or under whole_node. With no GPU found, n_jobs above 1 needs it.
-    # Any n_jobs needs it when the driver lists hardware but nvidia-smi cannot enumerate it or resolve the ambient CUDA_VISIBLE_DEVICES tokens.
+    # It does nothing when GPUs are detected, when gpu_ids is set, or under whole_node. With no GPU found, n_jobs above 1 needs it.
+    # Any n_jobs needs it when the driver lists hardware but nvidia-smi cannot enumerate it or list the indices the ambient CUDA_VISIBLE_DEVICES names.
     # A CUDA_VISIBLE_DEVICES of "" or -1, from env or the ambient environment, disables CUDA for single_per_trial trainers and needs no opt-in.
     # Warning: true can let trainers see every GPU without host locks.
     allow_no_gpu_isolation: bool = false

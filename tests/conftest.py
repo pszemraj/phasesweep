@@ -582,7 +582,7 @@ def isolate_host_gpu_detection(
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr("phasesweep.runtime.gpu.sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr("phasesweep.runtime.gpu.platform.machine", lambda: "x86_64")
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: False)
 
 
@@ -641,7 +641,7 @@ def isolated_module_build(root: Path) -> Iterator[None]:
         patch.setenv("XDG_CACHE_HOME", str(root / "cache-home"))
         patch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
         patch.setenv("CUDA_VISIBLE_DEVICES", "")
-        patch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+        patch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
         patch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: False)
         yield
 

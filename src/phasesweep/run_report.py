@@ -329,8 +329,6 @@ def _phase_plans(experiment: Experiment, room: int) -> list[str]:
         gpu = f"gpu {phase.gpu_policy}"
         if phase.gpu_ids is not None:
             gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
-        elif phase.gpu_devices is not None:
-            gpu += f" devices {','.join(phase.gpu_devices)}"
         gpus.append(gpu)
     trials = [
         f"{phase.n_trials:>{trials_width},} {'trial' if phase.n_trials == 1 else 'trials'}"

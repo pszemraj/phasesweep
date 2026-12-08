@@ -700,9 +700,7 @@ def test_a_dry_run_prints_a_gpu_pool_warning_under_its_phase_in_the_plan(
     """The GPU pool names the phase it resolved, so the plan shows its warning there and nowhere above."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("COLUMNS", "500")
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([0], {"0": "GPU-a"})
-    )
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: ["0"])
     phase = Phase(
         name="a",
         n_trials=2,
