@@ -1169,7 +1169,9 @@ def diagnose(
             "cleanup",
             "This run's results are unavailable and are not rebuilt from the shared study; "
             f"{run_log_reference(handle.run_id)} holds the cause. A new run of this experiment "
-            "keeps its finished trials and reports the winners it publishes.",
+            "keeps its finished trials and reports the winners it publishes; get_run_status or "
+            f"get_run_results with run_id {handle.experiment_id!r}, the experiment id, shows "
+            "what is on disk now.",
             agent_retries=True,
         )
         return Diagnosis(_with_cause(snapshot_unavailable, persisted), recorded, False)
