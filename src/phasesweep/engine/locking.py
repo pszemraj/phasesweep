@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -23,6 +24,8 @@ from phasesweep.runtime.files import (
     unlock_file,
 )
 from phasesweep.runtime.json import canonical_json_sha256
+
+log = logging.getLogger("phasesweep.engine.locking")
 
 #: How long a run-style acquisition keeps retrying a held experiment lock before it
 #: refuses as busy. ``flock`` cannot test a lock without taking it, so a ``status``
@@ -79,6 +82,8 @@ BUSY_PROBE_ERRORS: tuple[type[Exception], ...] = (
     UnsafeLockPathError,
     PlatformCapabilityError,
 )
+#: How a preview reports a lock probe that could not run, the lock directory's refusal after it.
+BUSY_PROBE_FAILED = "could not check whether the experiment is active: %s"
 
 
 def experiment_is_busy(experiment: Experiment) -> bool:
@@ -96,6 +101,22 @@ def experiment_is_busy(experiment: Experiment) -> bool:
         except FileNotFoundError:
             continue
     return False
+
+
+def preview_busy(experiment: Experiment) -> bool | None:
+    """Probe an experiment's locks for a preview, warning instead of refusing when the probe cannot run.
+
+    An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it.
+
+    :param Experiment experiment: Experiment whose locks are probed.
+    :return bool | None: Whether another process holds either lock, ``None`` when the probe
+        could not run.
+    """
+    try:
+        return experiment_is_busy(experiment)
+    except BUSY_PROBE_ERRORS as exc:
+        log.warning(BUSY_PROBE_FAILED, exc)
+        return None
 
 
 @contextlib.contextmanager

@@ -23,10 +23,12 @@ from phasesweep.engine.locking import (
 )
 from phasesweep.engine.run import run_experiment
 from phasesweep.errors import PhaseSweepError
+from phasesweep.mcp.registry import check_catalog
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.scaffold import scaffold_catalog_text
 from phasesweep.runtime import files as runtime_files
 from tests.conftest import (
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     patch_directory_fsync_failure,
@@ -34,6 +36,7 @@ from tests.conftest import (
     write_experiment_config,
 )
 from tests.ledger_fixtures import published_generation_id
+from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_config_catalog
 
 
 def test_the_longest_experiment_name_still_fits_its_lock_file_names(tmp_path: Path) -> None:
@@ -188,6 +191,28 @@ def test_lock_dir_rejects_missing_or_non_directory_override(
     )
     assert caught.value.action.value == "provision_lock_dir"
     assert issubclass(runtime_files.UnsafeLockPathError, PhaseSweepError)
+
+
+def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every preflight reports, in one wording, the lock directory a launch would refuse."""
+    override = tmp_path / "missing-locks"
+    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(override))
+    problem = f"could not check whether the experiment is active: Lock directory {override}"
+    config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tmp_path))
+
+    for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        result = invoke_cli(argv)
+        assert result.exit_code == 0, result.output
+        assert problem in " ".join(result.output.split())
+
+    catalog = write_mcp_config_catalog(
+        tmp_path, {"exp": mcp_experiment_config_text(tmp_path)}, allow={"launch": True}
+    )
+    (entry,) = check_catalog(catalog).entries
+    assert problem in (entry.error or "")
+    assert f"mkdir -p -m 700 {override}" in (entry.suggestion or "")
 
 
 def test_lock_open_creates_private_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

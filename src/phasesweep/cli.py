@@ -44,7 +44,7 @@ from phasesweep.config.run_overrides import (
 )
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.ledger import validate_ledger
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
+from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy, preview_busy
 from phasesweep.engine.paths import (
     _experiment_dir,
     _run_log_path,
@@ -747,6 +747,7 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
             validate_trial_targets(config)
             for phase, found in zip(config.phases, checked, strict=True):
                 check_gpus(config, phase, found)
+            preview_busy(config)
         unplaced: list[str] = []
         place_held_warnings(hold, checked, unplaced)
     width, color = terminal_width(sys.stdout), use_color(sys.stdout)

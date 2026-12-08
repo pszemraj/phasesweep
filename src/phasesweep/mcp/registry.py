@@ -25,9 +25,10 @@ from phasesweep.config.io import (
 )
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.locking import BUSY_PROBE_ERRORS, BUSY_PROBE_FAILED, experiment_is_busy
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.study_policy import _require_launch_target
-from phasesweep.errors import operator_step
+from phasesweep.errors import PhaseSweepError, operator_step
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
     CatalogEntryInvalidError,
@@ -521,6 +522,16 @@ def _load_catalog_entries(
                     except LaunchEnvironmentError as exc:
                         raise CatalogError(
                             f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
+                        ) from exc
+                    # The same probe a dry run reports, since a launch would refuse on it.
+                    try:
+                        experiment_is_busy(registered.experiment)
+                    except BUSY_PROBE_ERRORS as exc:
+                        raise CatalogError(
+                            f"{entry.id!r}: {BUSY_PROBE_FAILED % exc}",
+                            suggestion=(
+                                operator_step(exc) if isinstance(exc, PhaseSweepError) else None
+                            ),
                         ) from exc
                 # Last, so a refused entry leaves its namespaces to a later valid one.
                 _claim_catalog_entry_identity(registered, namespace_owners, storage_owners)

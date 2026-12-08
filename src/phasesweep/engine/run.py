@@ -564,11 +564,7 @@ def _run_experiment_inner(
     preview_context = ""
 
     if dry_run:
-        try:
-            busy = locking_ops.experiment_is_busy(experiment)
-        except locking_ops.BUSY_PROBE_ERRORS as exc:
-            log.warning("could not check whether the experiment is active: %s", exc)
-            busy = None
+        busy = locking_ops.preview_busy(experiment)
         if busy is not False:
             preview_context = "as a hypothetical restart, "
         if busy:
