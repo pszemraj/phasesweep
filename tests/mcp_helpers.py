@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import os
 import subprocess
 import sys
@@ -661,6 +662,10 @@ class PopenCapture(TypedDict, total=False):
 
 
 def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
+    # The MCP SDK subscripts subprocess.Popen in annotations it evaluates at import, so a later
+    # call_mcp_tool must not be its first import while Popen is patched.
+    with contextlib.suppress(ImportError):
+        importlib.import_module("mcp")
     captured: PopenCapture = {}
 
     class DummyProc:
