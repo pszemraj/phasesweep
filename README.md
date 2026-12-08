@@ -26,6 +26,7 @@ phasesweep validate starter.yaml          # checks the config without launching 
 phasesweep run starter.yaml               # runs the four trials
 phasesweep status starter.yaml --trials   # lists every recorded trial and marks each winner
 phasesweep show-winners starter.yaml      # prints each phase's winner and the path to its full record
+phasesweep prune starter.yaml             # lists the finished, non-winning trial directories it can delete; --confirm deletes them
 ```
 
 The starter compares two depths, then two learning rates. `status --trials` then prints (the generation and attempt IDs and the durations vary):
