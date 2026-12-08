@@ -73,7 +73,6 @@ Use `get_latest_run(experiment_id)` when reconnecting without the run ID. Resume
     "state": "running",
     "started_at": "2026-01-01T00:00:00Z",
     "recovery_required": false,
-    "runner_observable": true,
     "failure": null
   }
 }
@@ -83,7 +82,7 @@ Use `get_latest_run(experiment_id)` when reconnecting without the run ID. Resume
 
 Use `explain_config(key?)` for [configuration help](config.md#reference-lookups) without an experiment ID. It gives the key and its descendants with their section rules, including the full `phases` tree. Omit the key for top-level entries and general notes. An unknown key returns `found: false` and the `closest` keys. The tool describes the schema and exposes no experiment config values.
 
-`cancel_run` sends SIGTERM to the runner's process group and allows up to 40 seconds for [trial cleanup](runtime.md#timeouts-cleanup-and-continuation) before escalating to SIGKILL. A successful response includes `state`, `cleanup_confirmed` (null when the run already ended) and `recovery_required`. A refusal or unconfirmed cleanup gives the operator's next step. Cancellation needs a saved, observable [runner identity](#pid-namespaces) to signal it.
+`cancel_run` sends SIGTERM to the runner's process group and allows up to 40 seconds for [trial cleanup](runtime.md#timeouts-cleanup-and-continuation) before escalating to SIGKILL. A successful response includes `state`, `cleanup_confirmed` (null when the run already ended) and `recovery_required`. A refusal or unconfirmed cleanup gives the operator's next step. Cancellation needs a saved runner identity in the server's own PID namespace to signal it; a runner started in another sandbox is [refused](#pid-namespaces) without signalling.
 
 `get_run_results` is pinned to the requested run. A plain `phasesweep run` can publish winners without creating an MCP run record. Use the [CLI inspection commands](runtime.md#inspection-commands) for those results.
 
@@ -160,7 +159,7 @@ Every winner carries [confound verdicts](runtime.md#confound-verdicts) with coun
 
 Both status and results count `interrupted_reruns`, the finished reruns of interrupted trials, and `interrupted_reruns_earlier_attempt`, the subset that scored an earlier attempt's result. Confirmed recovery updates those counts in the frozen snapshot. `winner_interrupted_rerun` says whether the winner draws on one of those reruns.
 
-`recovery_required: true` means the operator needs to act. Follow the step in `failure` and see [run state and recovery](#run-state-and-recovery). `runner_observable: false` concerns a `running` run in another [PID namespace](#pid-namespaces).
+`recovery_required: true` means the operator needs to act. Follow the step in `failure` and see [run state and recovery](#run-state-and-recovery).
 
 Frozen scientific reads need no tracking SDK, credentials, or remote access.
 
@@ -168,7 +167,7 @@ For MLflow, `get_run_status` and `await_run` count delivery records and run crea
 
 ## Run state and recovery
 
-Each run has a UUID-bearing handle in `state_dir/runs/` and its runner log, saved config, status, heartbeat and recovery files in `state_dir/logs/`. The runner log is separate from the experiment's [trainer and engine logs](runtime.md#following-a-run).
+Each run has a UUID-bearing handle in `state_dir/runs/` and its runner log, saved config, status, lease and recovery files in `state_dir/logs/`. The runner log is separate from the experiment's [trainer and engine logs](runtime.md#following-a-run).
 
 Inspect the current study with `phasesweep status CONFIG --trials` from the catalog entry's `cwd`. For a historical run's attempts, open a copy of the ledger and filter the producing studies on `phasesweep_generation_id` equal to the run ID. [CLI inspection](runtime.md#inspection-commands) identifies the workdir, ledger and trial tables. These files can expose catalog-hidden values and require separate authorization for agent access.
 
@@ -218,15 +217,15 @@ phasesweep mcp recover-run --state-dir /absolute/path/to/phasesweep-mcp-state --
 Run the preview first: without `--confirm` the command only reports the actions, and `--confirm` performs them. The preview identifies each trial group by attempt, phase, trial, PID and PGID, then says whether confirmation would terminate, reconcile or refuse it. Waiting for a trainer to exit successfully can keep its result. Confirmation rechecks [process identity](invariants.md#22-a-pid-alone-is-never-authority). If the runner is still alive, stop it with `cancel_run` when permitted or follow the host instruction. A process stuck in uninterruptible I/O can ignore SIGKILL until the I/O ends.
 
 > [!WARNING]
-> Do not delete run-handle files individually: a run history consists of its handle and every `logs/` sidecar named after its run ID, such as its log, status, config, and heartbeat. Archive that complete set only between campaigns after the run is terminal and no recovery is required.
+> Do not delete run-handle files individually: a run history consists of its handle and every `logs/` sidecar named after its run ID, such as its log, status, config, and lease. Archive that complete set only between campaigns after the run is terminal and no recovery is required.
 
 ### PID namespaces
 
-Runners and trials belong to the PID namespace that launched them; when a sandbox's namespace ends, so do its processes. A reader in another namespace cannot use the recorded PIDs to establish liveness or signal them. The run stays `running`, holds its slot, and reports `runner_observable: false`; cancellation and recovery refuse when they cannot establish cleanup. While the launching sandbox runs, an operator can cancel or recover from inside it. A step that names the runner to the operator gives its recorded PID and process group only when it is written in the host's initial namespace, where a host shell reads the same numbers; written in a container or sandbox it names the run id. Find the `runner.py --run-id <run-id>` command line in the host process list to identify the runner's PID.
+Runners and trials belong to the PID namespace that launched them; when a sandbox's namespace ends, so do its processes. A reader in another namespace never probes or signals the recorded PIDs, which name unrelated processes there. It asks the kernel instead: the runner holds a lock on its lease file, `state_dir/logs/<run-id>.launch.lock`, from its spawn until it exits, and the kernel releases it however the runner dies. A held lease reads as a live run like any other, `running` with `recovery_required: false`. A free lease, or a lease file removed by hand, reads as a runner that exited: `recovery_required: true` at once, with the slot still held, until recovery settles the run. The lease file stays until a final status or recovery settles the run.
 
-The runner refreshes a heartbeat file under `state_dir/logs/` every 15 seconds, from before its process identity is saved until its final status is written. A reader that cannot observe the runner, finds no final status, and sees that heartbeat missing or more than 120 seconds old reports `recovery_required: true`: the runner has probably stopped, so the agent stops monitoring and the operator should check it and recover from a host shell. The run still reads `running` and keeps its slot, because a stale heartbeat is not proof of death; no read writes, signals, or recovers anything on the strength of it, and a reader that can check the recorded process, from the runner's own namespace or by a host shell's proof that it is gone, relies on that check instead. A host suspend pauses refreshes, so after resuming from one longer than two minutes the flag can read true for up to 15 seconds while the runner is alive; a later read clears it.
+Cancelling a live runner started in another sandbox is refused before anything is marked, with one sentence that names the operator's way to stop it: find the PID of `runner.py --run-id <run-id>` in the host process list and send it SIGTERM. A step that names the runner gives its recorded PID and process group only when the server runs in the host's initial namespace, where a host shell reads the same numbers.
 
-After that sandbox ends, run `recover-run` from a host shell outside any sandbox. The host's initial namespace can prove the recorded runner and stale trials gone without signalling across namespaces. A read proving only the runner gone reports `recovery_required: true`; only recovery checks trial cleanup and settles the run. If a host process blocks that proof, recovery names it: inspect it with the supplied `ps` command and retry after it exits. See [process identity](invariants.md#22-a-pid-alone-is-never-authority) and [dead-runner reservations](invariants.md#23-a-dead-runner-stays-live-until-recovery-decides) for the matching rules.
+Run `recover-run` from a host shell outside any sandbox. A free lease proves only the runner process gone, so recovery also proves the runner's group and stale trials gone from the host's initial namespace, without signalling across namespaces; from inside another sandbox it refuses and names the host shell. A recorded process is told apart from an unrelated one by its start time, so a browser's sandboxed processes with colliding PIDs do not block the proof; a process in a recorded process group has no recorded start time and still blocks. If a host process blocks the proof, recovery names it: inspect it with the supplied `ps` command and retry after it exits. See [process identity](invariants.md#22-a-pid-alone-is-never-authority) and [dead-runner reservations](invariants.md#23-a-dead-runner-stays-live-until-recovery-decides) for the matching rules.
 
 ## Security boundary
 
