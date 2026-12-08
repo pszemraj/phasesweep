@@ -61,6 +61,7 @@ from phasesweep.mcp.errors import (
     StateDirChangedError,
     UnknownExperimentError,
     UnknownRunError,
+    foreign_runner_step,
     live_runner_step,
     recover_run_step,
     relaunch_step,
@@ -431,20 +432,18 @@ class PhaseSweepMCP:
         :param _RunRead | None read: The response's result read, whose observation the state
             comes from and whose unavailable snapshot or publication verdict the failure
             reports, or ``None`` to observe the run here.
-        :return JsonObject: Run id, state, launch time, recovery flag, observability and failure.
+        :return JsonObject: Run id, state, launch time, recovery flag and failure.
         """
         if read is None:
             view = self._runs.runner_view(handle)
             observation = self._runs.observe(handle, view=view)
         else:
             view, observation = read.view, read.observation
-        state = observation.state
         return {
             "run_id": handle.run_id,
-            "state": state,
+            "state": observation.state,
             "started_at": handle.started_at,
             "recovery_required": observation.recovery_required,
-            "runner_observable": not (state == "running" and view.visibility == "unobservable"),
             "failure": response_failure(
                 self._runs,
                 handle,
@@ -761,24 +760,19 @@ class PhaseSweepMCP:
                 raise RunCapacityUnknownError(unreadable)
             live: list[RunHandle] = []
             recovery_required_run_ids: list[str] = []
-            unobservable_run_ids: list[str] = []
             for inventory_handle in handles:
-                view = self._runs.runner_view(inventory_handle)
-                observation = self._runs.observe(inventory_handle, view=view)
+                observation = self._runs.observe(inventory_handle)
                 if observation.state != "running":
                     continue
                 live.append(inventory_handle)
                 if observation.recovery_required:
                     recovery_required_run_ids.append(inventory_handle.run_id)
-                if view.visibility == "unobservable":
-                    unobservable_run_ids.append(inventory_handle.run_id)
             busy = next((h for h in live if h.experiment_id == experiment_id), None)
             if busy is not None:
                 raise ExperimentBusyError(
                     experiment_id,
                     busy.run_id,
                     recovery_required=busy.run_id in recovery_required_run_ids,
-                    runner_observable=busy.run_id not in unobservable_run_ids,
                 )
             if len(live) >= registry.max_concurrent_runs:
                 blocking_run_ids = [
@@ -790,7 +784,6 @@ class PhaseSweepMCP:
                     registry.max_concurrent_runs,
                     blocking_run_ids,
                     recovery_required_run_ids=recovery_required_run_ids,
-                    unobservable_run_ids=unobservable_run_ids,
                 )
             config_bytes = self._current_config_bytes(reg, refusal)
             # Persisted before the spawn, with no process identity yet.
@@ -829,7 +822,7 @@ class PhaseSweepMCP:
         :raises McpToolError: Records exist but no handle can be read.
         :raises PermissionDeniedError: Cancel was not allowed at launch or is not allowed now.
         :raises RunLaunchUnsettledError: The launch has no process identity yet.
-        :raises RunNamespaceMismatchError: The runner is in another PID namespace.
+        :raises RunNamespaceMismatchError: The runner lives in another PID namespace.
         :raises McpToolError: Cleanup needs operator recovery.
         :return JsonObject: The final state, cleanup confirmation and recovery flag.
         """
@@ -1273,8 +1266,5 @@ class PhaseSweepMCP:
             return f"Its runner has exited. {stop_for_recovery(handle.run_id)}"
         if view.visibility == "observable":
             return runner_stop_step(handle.run_id, handle.pid)
-        if observation.recovery_required:
-            failure = diagnose(self._runs, handle, view=view, observation=observation).failure
-            if failure is not None:
-                return str(failure["remediation"])
-        return runner_stop_step(handle.run_id, None)
+        # Only a runner holding its lease in another PID namespace still awaits its status.
+        return foreign_runner_step(handle.run_id)

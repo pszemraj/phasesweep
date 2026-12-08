@@ -702,8 +702,13 @@ def test_a_runner_holding_its_lease_in_another_namespace_reads_running_and_refus
 
     with pytest.raises(RunNamespaceMismatchError) as caught:
         app.cancel(handle.run_id)
-    assert "nothing was signalled" in str(caught.value)
-    assert str(registry.state_dir) not in str(caught.value)
+    assert str(caught.value) == (
+        f"Run {handle.run_id!r} was started in another sandbox, so its runner cannot be "
+        "signalled from here; to stop it, the operator can find the PID of `runner.py "
+        f"--run-id {handle.run_id}` in `ps -A -o pid=,args=` and run `kill -TERM PID` from a "
+        "host shell. Nothing was signalled; do not retry cancellation, and keep monitoring it "
+        "with await_run."
+    )
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
     assert store.observe(handle).state == "running"
 
@@ -731,6 +736,7 @@ def test_a_runner_that_let_go_of_its_lease_needs_recovery_at_once(
             assert failure["code"] == "cleanup_uncertain"
             assert "exited without writing a final status" in str(failure["remediation"])
             assert "phasesweep mcp recover-run" in str(failure["remediation"])
+            assert "outside any sandbox" in str(failure["remediation"])
         assert results["awaited"] == "recovery_required"
         assert results["result_source"] == "terminal_snapshot_unavailable"
         assert live_runs(store) == [handle]

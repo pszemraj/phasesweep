@@ -158,24 +158,24 @@ def _cleanup_remediation(
     :param Sequence[OperatorAction] repairs: Steps that precede the cleanup failure's own, in order.
     :param str run_id: Run whose recover-run step and log the steps name.
     :param BaseException | None cleanup_error: The cleanup failure, whose action follows the
-        repairs; one in another PID namespace is provable only from a shell outside it, which
-        its outside-sandbox recover-run step names in place of its environment action.
+        repairs; one in another PID namespace is provable only from a host shell, which the
+        recover-run step names in place of its environment action.
     :return str: The remediation, pointing at the run's log when a repair needs its details.
     """
     last = OperatorAction.RUN_RECOVER_RUN
-    outside_sandbox = isinstance(cleanup_error, ForeignPidNamespaceError)
     actions = [*repairs]
-    # A foreign namespace's FIX_CONFIG means the shell recovery runs from, which the outside-sandbox
-    # recover-run step names; any other action, such as reading the log that lists the refusals
-    # collected beside it, still comes first.
+    # A foreign namespace's FIX_CONFIG means the shell recovery runs from, which the recover-run
+    # step names; any other action, such as reading the log that lists the refusals collected
+    # beside it, still comes first.
     if isinstance(cleanup_error, ProcessCleanupUncertainError) and not (
-        outside_sandbox and cleanup_error.action is OperatorAction.FIX_CONFIG
+        isinstance(cleanup_error, ForeignPidNamespaceError)
+        and cleanup_error.action is OperatorAction.FIX_CONFIG
     ):
         actions.append(cleanup_error.action)
     skipped = (OperatorAction.RETRY, last)
     steps = [*dict.fromkeys(a for a in actions if a not in skipped), last]
     phrases = [
-        recover_run_step(run_id, outside_sandbox=outside_sandbox)
+        recover_run_step(run_id)
         if step is OperatorAction.RUN_RECOVER_RUN
         else f"inspect {run_log_reference(run_id)}"
         if step is OperatorAction.INSPECT_LOGS
@@ -915,15 +915,13 @@ _CLEANUP_SETTLED_REMEDIATION = (
 )
 
 
-def stop_for_recovery(run_id: str, *, outside_sandbox: bool = False) -> str:
+def stop_for_recovery(run_id: str) -> str:
     """Tell the agent to stop and relay the operator's recover-run step for one run.
 
     :param str run_id: Run the operator recovers.
-    :param bool outside_sandbox: The runner is in another PID namespace.
     :return str: One sentence.
     """
-    step = recover_run_step(run_id, outside_sandbox=outside_sandbox)
-    return f"Stop monitoring and ask the operator to {step}."
+    return f"Stop monitoring and ask the operator to {recover_run_step(run_id)}."
 
 
 # A run's claim refuses either verdict, so the step precedes the next launch's preflight.

@@ -44,8 +44,8 @@ from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
     NEW_RUN_RESUMES,
+    foreign_runner_step,
     live_runner_step,
-    runner_stop_step,
 )
 from phasesweep.mcp.failures import failure_payload
 from phasesweep.mcp.runs import (
@@ -486,7 +486,7 @@ def _require_dead_runner(
         raise RunRecoveryError(
             "runner still appears live",
             action=OperatorAction.RETRY,
-            remediation=f"{runner_stop_step(run_id, None)} Then repeat this recover-run command.",
+            remediation=f"{foreign_runner_step(run_id)} Then repeat this recover-run command.",
         )
     if view.visibility == "absent" and identity.pid is not None and identity.pid_namespace:
         blocker = recorded_process_blocker(
