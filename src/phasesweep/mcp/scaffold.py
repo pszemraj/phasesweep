@@ -121,7 +121,7 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
 # `--catalog` and this file's absolute path. Entry fields:
 # {catalog_docs}
 
-state_dir: {_yaml_string_scalar(state_dir)}   # run handles, logs, audit.jsonl (operator-owned)
+state_dir: {_yaml_string_scalar(state_dir)}   # run handles and logs (operator-owned)
 max_concurrent_runs: 1          # sweeps at once across all experiments; 1 keeps a single GPU sane
 experiments:
 """

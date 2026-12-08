@@ -26,7 +26,6 @@ from phasesweep.engine.read import ResultContext as ResultContextLiteral
 from phasesweep.engine.state import TrialStateName, WinnerSourceKind
 from phasesweep.errors import with_fix
 from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
-from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger, AuditTransport
 from phasesweep.mcp.errors import CatalogError, CatalogReloadRefusal, McpToolError
 from phasesweep.mcp.failures import FailurePayload
 from phasesweep.mcp.redaction import ResultSource
@@ -989,19 +988,19 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     return mcp
 
 
-def _open_app(catalog: Path, transport: AuditTransport) -> PhaseSweepMCP | None:
+def _open_app(catalog: Path, *, served: bool) -> PhaseSweepMCP | None:
     """Configure stderr logging, load the catalog and build the tools over its run store.
 
     Entries that fail to load are reported on stderr and leave launches refused; a
     catalog-level failure or a missing ``mcp`` package stops startup.
 
     :param Path catalog: Catalog file.
-    :param AuditTransport transport: ``stdio`` when served, which also logs served entries
-        at info; ``cli`` for ``phasesweep mcp call``, which logs warnings only.
+    :param bool served: Whether the tools are served over stdio, which also logs served
+        entries at info; ``phasesweep mcp call`` logs warnings only.
     :return PhaseSweepMCP | None: The tools, or ``None`` after reporting a startup failure.
     """
     logging.basicConfig(
-        level=logging.INFO if transport == "stdio" else logging.WARNING,
+        level=logging.INFO if served else logging.WARNING,
         stream=sys.stderr,
         format=LOG_FORMAT,
         datefmt="%H:%M:%S",
@@ -1029,8 +1028,7 @@ def _open_app(catalog: Path, transport: AuditTransport) -> PhaseSweepMCP | None:
             experiment.id,
             experiment.experiment.execution.resolved_cwd(),
         )
-    audit = AuditLogger(registry.state_dir / AUDIT_LOG_NAME, transport=transport)
-    return PhaseSweepMCP(registry, RunStore(registry.state_dir), audit=audit)
+    return PhaseSweepMCP(registry, RunStore(registry.state_dir))
 
 
 def serve(catalog: Path) -> int:
@@ -1039,7 +1037,7 @@ def serve(catalog: Path) -> int:
     :param Path catalog: Catalog file.
     :return int: Exit code; 2 when startup failed before the server could run.
     """
-    app = _open_app(catalog, "stdio")
+    app = _open_app(catalog, served=True)
     if app is None:
         return 2
     build_server(app).run(transport="stdio")
@@ -1055,7 +1053,7 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
     :return int: Exit code: 0 with the result on stdout, 1 with a tool error on stderr, 2
         when startup failed.
     """
-    app = _open_app(catalog, "cli")
+    app = _open_app(catalog, served=False)
     if app is None:
         return 2
 

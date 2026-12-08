@@ -1,4 +1,4 @@
-"""MCP tool names, as agents call them and the audit log records them."""
+"""MCP tool names, as agents call them."""
 
 from __future__ import annotations
 

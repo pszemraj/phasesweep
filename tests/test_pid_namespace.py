@@ -40,13 +40,11 @@ from phasesweep.errors import (
     operator_step,
 )
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
-from phasesweep.mcp.audit import AuditLogger
 from phasesweep.mcp.errors import ExperimentBusyError, RunNamespaceMismatchError
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
-from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import process as runtime_process
 from phasesweep.runtime.darwin import ProcessInfo
@@ -845,8 +843,6 @@ def test_cancel_refuses_foreign_namespace_without_signalling_or_marker(
     app, registry, store, handle = _stage_foreign_run(
         tmp_path, monkeypatch, allow_cancel=True, heartbeat_age=heartbeat_age
     )
-    audit_path = registry.state_dir / "audit.jsonl"
-    app = PhaseSweepMCP(registry, store, audit=AuditLogger(audit_path))
     _forbid_run_signals(monkeypatch, mcp_tools)
 
     with pytest.raises(RunNamespaceMismatchError, match="PID namespace") as caught:
@@ -859,10 +855,6 @@ def test_cancel_refuses_foreign_namespace_without_signalling_or_marker(
     assert str(registry.state_dir) not in str(caught.value)
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
     assert store.observe(handle).state == "running"
-    events = [json.loads(line) for line in audit_path.read_text().splitlines()]
-    assert [(event["tool"], event["outcome"], event["error_type"]) for event in events] == [
-        (TOOL_CANCEL_RUN, "error", "RunNamespaceMismatchError")
-    ]
 
 
 @pytest.mark.parametrize("heartbeat_age", [0.0, None], ids=["fresh", "missing"])

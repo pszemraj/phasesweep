@@ -167,9 +167,8 @@ def test_run_store_rejects_invalid_format_marker_without_mutation(
         (lambda store, _: store.status_path("exp-1"), '{"run_id": "exp-1", "returncode": 0}\n'),
         (lambda store, _: store.log_path("exp-1"), "runner output\n"),
         (lambda store, _: store.launch_lease_path("exp-1"), ""),
-        (lambda _, state_dir: state_dir / "audit.jsonl", '{"tool":"launch_run"}\n'),
     ],
-    ids=["status", "log", "lease", "audit"],
+    ids=["status", "log", "lease"],
 )
 def test_run_store_refuses_unmarked_durable_state_before_initialization(
     tmp_path: Path,

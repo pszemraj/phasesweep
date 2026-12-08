@@ -29,7 +29,6 @@ from phasesweep.engine.paths import (
     _phase_dir,
 )
 from phasesweep.engine.run import run_experiment
-from phasesweep.mcp.audit import AuditLogger
 from phasesweep.mcp.errors import (
     McpToolError,
     PermissionDeniedError,
@@ -687,7 +686,7 @@ def test_runner_that_exits_before_its_receipt_names_its_exit_code(
     assert terminal["error_class"] == "RunnerExitedBeforeReceiptError"
 
 
-def test_launch_artifacts_and_audit_are_private_under_permissive_umask(
+def test_launch_artifacts_are_private_under_permissive_umask(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -695,8 +694,7 @@ def test_launch_artifacts_and_audit_are_private_under_permissive_umask(
     catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     registry = Registry.load(catalog)
     store = RunStore(registry.state_dir)
-    audit_path = registry.state_dir / "audit.jsonl"
-    app = PhaseSweepMCP(registry, store, audit=AuditLogger(audit_path))
+    app = PhaseSweepMCP(registry, store)
     captured = patch_popen_capture(monkeypatch)
 
     old_umask = os.umask(0)
@@ -714,4 +712,3 @@ def test_launch_artifacts_and_audit_are_private_under_permissive_umask(
     assert file_mode(registry.state_dir / "runs" / f"{run_id}.json") == 0o600
     assert file_mode(store.log_path(run_id)) == 0o600
     assert file_mode(store.config_snapshot_path(run_id)) == 0o600
-    assert file_mode(audit_path) == 0o600

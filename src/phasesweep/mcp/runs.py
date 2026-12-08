@@ -465,13 +465,11 @@ class RunStore:
             )
 
     def _has_durable_state_evidence(self) -> bool:
-        """Return whether the layout holds an audit log or any run or log entry.
+        """Return whether the layout holds any run or log entry.
 
         :return bool: Whether run-store data is present.
         :raises UnsafePrivatePathError: A run or log directory cannot be listed.
         """
-        if entry_exists(self._format_marker_path.parent / "audit.jsonl"):
-            return True
         for directory in (self._runs_dir, self._logs_dir):
             if not directory.is_dir():
                 continue
