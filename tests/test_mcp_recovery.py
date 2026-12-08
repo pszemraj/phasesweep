@@ -41,7 +41,6 @@ from phasesweep.engine.state import (
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.formats import MCP_STATE_FORMAT_VERSION
 from phasesweep.mcp.errors import (
-    NEW_RUN_RESUMES,
     ExperimentBusyError,
     RunLaunchUnsettledError,
 )
@@ -412,7 +411,8 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
         "actor": "agent",
         "remediation": (
             "The runner ended with an earlier host boot, so no recover-run step is needed. "
-            f"This run recorded no results; {NEW_RUN_RESUMES}."
+            "The run ended before it published a result snapshot; the trials it finished are "
+            "kept, and a new run of this experiment resumes from them."
         ),
     }
     for payload in (status, awaited):

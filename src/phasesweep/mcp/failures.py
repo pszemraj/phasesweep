@@ -1116,10 +1116,15 @@ def diagnose(
     )
     if runner_exited or runner_ended_with_boot:
         recovery_required = observation.recovery_required
+        # The trials it finished are in the shared study; only its own result snapshot is missing.
+        unpublished = (
+            "The run ended before it published a result snapshot; the trials it finished are "
+            "kept, and a new run of this experiment resumes from them."
+        )
         if runner_ended_with_boot:
             remedy = (
                 "The runner ended with an earlier host boot, so no recover-run step is needed. "
-                f"This run recorded no results; {NEW_RUN_RESUMES}."
+                f"{unpublished}"
             )
         else:
             remedy = (
@@ -1127,7 +1132,7 @@ def diagnose(
                 f"still be alive. {stop_for_recovery(handle.run_id)}"
                 if recovery_required
                 else "The runner exited without writing a final status, and operator recovery "
-                f"settled its process cleanup. This run recorded no results; {NEW_RUN_RESUMES}."
+                f"settled its process cleanup. {unpublished}"
             )
         runner_failure = failure_payload(
             "cleanup_uncertain" if recovery_required else "result_snapshot_unavailable",
