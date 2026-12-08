@@ -352,18 +352,22 @@ def ensure_private_dir(path: Path) -> None:
     """Create ``path`` and any missing parents with mode ``0700``; existing ones stay as they are.
 
     :param Path path: Directory to create when missing; symlinks along it are followed.
-    :raises OSError: A directory cannot be created, or ``path`` exists and is not a directory.
+    :raises OSError: A directory cannot be created, or ``path`` exists and is not a directory;
+        for a symlink, such as one to a disk that is not mounted, the message names its target.
     """
     if path.is_dir():
         return
     ensure_private_dir(path.parent)
     try:
         path.mkdir(mode=PRIVATE_DIR_MODE)
-    except FileExistsError:
+    except FileExistsError as exc:
         # A concurrent first run created it; anything else in its place is an error.
-        if not path.is_dir():
+        if path.is_dir():
+            return
+        detail = broken_symlink_detail(path.parent, path.name, require_directory=True)
+        if detail is None:
             raise
-        return
+        raise OSError(detail) from exc
     # The umask can strip bits from the creation mode.
     path.chmod(PRIVATE_DIR_MODE)
 

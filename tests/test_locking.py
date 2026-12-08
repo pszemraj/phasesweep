@@ -193,6 +193,29 @@ def test_lock_dir_rejects_missing_or_non_directory_override(
     assert issubclass(runtime_files.UnsafeLockPathError, PhaseSweepError)
 
 
+def test_a_state_path_beneath_a_dangling_symlink_names_the_link_and_its_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A ``PHASESWEEP_HOME`` or account home symlinked to a disk that is not mounted refuses with the link, not a bare ``File exists``."""
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to("nowhere")
+    detail = f"symlink {dangling} -> nowhere has a missing target"
+    config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tmp_path))
+
+    monkeypatch.setenv("PHASESWEEP_HOME", str(dangling / "ps"))
+    argv = ["mcp", "init-catalog", "--from", str(config), "-o", str(tmp_path / "catalog.yaml")]
+    assert invoke_cli_boundary(argv, monkeypatch) == 2
+    err = capsys.readouterr().err
+    assert f"phasesweep mcp init-catalog: {detail}" in err
+    assert "File exists" not in err
+
+    monkeypatch.delenv("PHASESWEEP_LOCK_DIR", raising=False)
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(dangling)))
+    with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
+        runtime_files.lock_dir()
+    assert str(caught.value).endswith(f"/locks: {detail}")
+
+
 def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
