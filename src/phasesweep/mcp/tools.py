@@ -119,6 +119,7 @@ from phasesweep.runtime.files import ensure_private_dir, open_private_text
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_required
 from phasesweep.runtime.process import fd_ready
 from phasesweep.runtime.reaper import (
+    READABLE_PID_NAMESPACE_STEP,
     kill_stale_group,
     read_boot_id,
     read_pid_namespace,
@@ -750,6 +751,7 @@ class PhaseSweepMCP:
         :raises RunCapacityUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
         :raises RunnerExitedBeforeReceiptError: The runner exited before its launch receipt.
+        :raises McpToolError: This server's PID namespace is unreadable.
         :raises RuntimeError: The runner's process identity could not be read.
         :return JsonObject: The run id, experiment id and ``running`` state.
         """
@@ -1158,7 +1160,8 @@ class PhaseSweepMCP:
         :param str | None from_phase: Phase to resume from.
         :param PreparedRun preparation: The launch's preparation and inherited lease.
         :raises OSError: The log or the runner cannot be opened.
-        :raises RuntimeError: This process's PID namespace is unreadable.
+        :raises McpToolError: This process's PID namespace is unreadable.
+        :raises RuntimeError: The spawned runner's identity or receipt cannot be read.
         :return RunHandle: The spawned run's handle, which the runner persisted before its
             receipt.
         """
@@ -1174,7 +1177,12 @@ class PhaseSweepMCP:
         try:
             pid_namespace = read_pid_namespace()
             if pid_namespace is None:
-                raise RuntimeError("cannot read this process's PID namespace; launch refused")
+                raise McpToolError(
+                    "launch refused: this server cannot read its own PID namespace, so it could "
+                    "not tell its runner from other processes later. Ask the operator to "
+                    f"restart the MCP server this way: {READABLE_PID_NAMESPACE_STEP} Do not "
+                    "retry until they do."
+                )
             ready_read, ready_write = os.pipe()
             ack_read, ack_write = os.pipe()
             cmd = [
