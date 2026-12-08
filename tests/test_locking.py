@@ -17,6 +17,7 @@ from phasesweep.config.models import Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import ExperimentLockBusyError
 from phasesweep.engine.locking import (
+    EXPERIMENT_LOCK_FILENAME,
     _experiment_lock,
     _run_lock_paths,
     experiment_is_busy,
@@ -47,15 +48,11 @@ def test_the_longest_experiment_name_still_fits_its_lock_file_names(tmp_path: Pa
         make_experiment(experiment="e" * 216, persistent=tmp_path)
 
 
-def test_busy_probe_observes_run_locks_without_creating_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A read-only probe creates nothing and observes the same locks as a live run."""
-    home = tmp_path / "home"
+def test_busy_probe_observes_run_locks_without_creating_paths(tmp_path: Path) -> None:
+    """A read-only probe of a never-run experiment creates nothing, and observes the same locks as a live run."""
+    home = tmp_path / "experiment"
     home.mkdir()
-    monkeypatch.delenv("PHASESWEEP_LOCK_DIR", raising=False)
-    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(home)))
-    experiment = make_experiment(workdir=str(tmp_path / "runs"))
+    experiment = make_experiment(persistent=home)
     assert not experiment_is_busy(experiment)
     assert list(home.iterdir()) == []
     with _experiment_lock(experiment):
@@ -70,6 +67,57 @@ def test_busy_probe_observes_run_locks_without_creating_paths(
         assert "MCP" not in str(busy.value.remediation)
         assert "only if the user" not in str(busy.value.remediation)
     assert not experiment_is_busy(experiment)
+
+
+def test_experiment_locks_live_with_the_experiment_not_in_the_lock_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Processes with different lock directories still exclude each other on one experiment, and the lock directory holds no experiment lock."""
+    first, second = tmp_path / "locks-a", tmp_path / "locks-b"
+    first.mkdir(mode=0o700)
+    second.mkdir(mode=0o700)
+    for experiment in (
+        make_experiment(persistent=tmp_path / "explicit"),
+        make_experiment(workdir=str(tmp_path / "auto"), storage="auto", provenance={"d": "1"}),
+    ):
+        monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(first))
+        with _experiment_lock(experiment):
+            monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(second))
+            assert experiment_is_busy(experiment)
+            with pytest.raises(ExperimentLockBusyError), _experiment_lock(experiment):
+                pytest.fail("a second lock directory bypassed the held experiment lock")
+        root = tmp_path / ("explicit/runs/t" if experiment.storage != "auto" else "auto/t")
+        assert (root / EXPERIMENT_LOCK_FILENAME).is_file()
+        assert list(first.iterdir()) == list(second.iterdir()) == []
+    # Only a journal outside the artifact root gets a lock of its own, beside it.
+    assert [path.name for path in (tmp_path / "explicit").glob(".phasesweep-*.lock")] != []
+    assert list((tmp_path / "auto").glob(".phasesweep-*.lock")) == []
+
+
+def test_an_artifact_root_holding_only_its_lock_reads_as_never_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Taking and releasing the lock of a fresh experiment leaves a tree that status and validate read as one never run."""
+    experiment = make_experiment(persistent=tmp_path)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+
+    def reads() -> tuple[int, str, str]:
+        status = invoke_cli_boundary(["status", str(config)], monkeypatch)
+        refusal = capsys.readouterr().err
+        return status, refusal, invoke_cli(["validate", str(config)]).output
+
+    never_run = reads()
+    with _experiment_lock(experiment):
+        pass
+    root = tmp_path / "runs" / "t"
+    assert sorted(path.name for path in root.iterdir()) == [
+        ".gitignore",
+        ".ignore",
+        EXPERIMENT_LOCK_FILENAME,
+    ]
+    assert not experiment_is_busy(experiment)
+    assert reads() == never_run
+    assert never_run[0] == 1 and "contains a started study" in never_run[1]
 
 
 def test_run_refused_for_a_held_experiment_lock_exits_75(
@@ -141,9 +189,10 @@ def test_state_beneath_symlinked_directories_works_end_to_end(
     experiment = make_experiment(workdir=str(linked / "runs"), trainer=trainer)
     run_experiment(experiment)
     assert published_generation_id(experiment) is not None
-    locks = disk / "home" / ".cache" / "phasesweep" / "locks"
-    assert stat.S_IMODE(locks.stat().st_mode) == 0o700
-    assert list(locks.glob("*.lock"))
+    assert (disk / "runs" / experiment.experiment / EXPERIMENT_LOCK_FILENAME).is_file()
+    locks = runtime_files.lock_dir()
+    assert locks == linked / "home" / ".cache" / "phasesweep" / "locks"
+    assert stat.S_IMODE((disk / "home" / ".cache" / "phasesweep" / "locks").stat().st_mode) == 0o700
 
     request = runtime_files.cache_dir() / "mlflow" / "workers" / "operation" / "request.json"
     runtime_files.private_atomic_write_text(request, "{}")
@@ -353,7 +402,7 @@ def test_run_lock_collides_for_different_storage_same_output_dir(
 
     with (  # testing that the inner enter raises
         _experiment_lock(exp_a),
-        pytest.raises(RuntimeError, match=r"lock file: .*__output__"),
+        pytest.raises(RuntimeError, match=r"lock file: .*/runs/t/\.phasesweep\.lock"),
         _experiment_lock(exp_b),
     ):
         pass
@@ -406,7 +455,7 @@ except ExperimentLockBusyError:
         )
 
     with _experiment_lock(exp_real):
-        lock_inodes = {path: path.stat().st_ino for path in runtime_files.lock_dir().glob("*.lock")}
+        lock_inodes = {path: path.stat().st_ino for path in _run_lock_paths(exp_real)}
         blocked = contender(exp_alias)
         assert (blocked.returncode, blocked.stdout.strip()) == (2, "busy"), blocked.stderr
         control = contender(distinct)

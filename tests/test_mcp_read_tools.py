@@ -950,11 +950,7 @@ def test_a_stopped_cli_sweep_names_the_operators_rerun(
     code: str,
     step: str,
 ) -> None:
-    """A signal reads cancelled, any other stop or a kill reads failed, and each names the rerun.
-
-    A kill reads like a sweep still running under another lock directory, so only that
-    remediation names the operator's check that tells them apart.
-    """
+    """A signal reads cancelled, any other stop or a kill reads failed, and each names the rerun."""
     app, experiment = _cli_sweep(tmp_path)
     generation_id = app.status(run_id="srv")["current_generation_id"]
     assert isinstance(generation_id, str)
@@ -974,8 +970,7 @@ def test_a_stopped_cli_sweep_names_the_operators_rerun(
     assert (run.failure.code, run.failure.actor, run.failure.retryable) == (code, "operator", False)
     assert step in run.failure.remediation
     assert "same `phasesweep run` command" in run.failure.remediation
-    unshared = "still running under a lock directory this server does not share"
-    assert (unshared in run.failure.remediation) is (pointer_state == "running")
+    assert "lock directory" not in run.failure.remediation
 
 
 def test_a_cli_sweep_with_overrides_reports_its_own_results_as_historical(tmp_path: Path) -> None:
@@ -1004,14 +999,21 @@ def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapsh
 
 
 def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: Path) -> None:
-    """With no MCP run, no held lock and no generation, latest finds nothing and a read or cancel refuses."""
-    app, _registry, _store = make_mcp_app(write_srv_catalog(tmp_path, write_srv_config(tmp_path)))
+    """With no MCP run, no held lock and no generation, latest finds nothing and a read or cancel refuses.
 
-    assert app.latest_run("srv")["found"] is False
-    with pytest.raises(NeverRunError, match="has never run"):
-        app.status(run_id="srv")
-    with pytest.raises(NeverRunError, match="has never run"):
-        app.cancel("srv")
+    An artifact root that holds only the experiment's released lock reads the same.
+    """
+    app, registry, _store = make_mcp_app(write_srv_catalog(tmp_path, write_srv_config(tmp_path)))
+
+    for lock_left in (False, True):
+        if lock_left:
+            with _experiment_lock(registry.get("srv").experiment):
+                pass
+        assert app.latest_run("srv")["found"] is False
+        with pytest.raises(NeverRunError, match="has never run"):
+            app.status(run_id="srv")
+        with pytest.raises(NeverRunError, match="has never run"):
+            app.cancel("srv")
 
 
 def test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id(

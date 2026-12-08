@@ -143,8 +143,8 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     more, never as one that ended with no outcome.
 
     :param RegisteredExperiment entry: The experiment.
-    :raises LockProbeUnavailableError: The lock directory cannot be probed, so a running sweep
-        would read as stopped.
+    :raises LockProbeUnavailableError: The experiment's lock file cannot be probed, so a running
+        sweep would read as stopped.
     :return OutsideSweep: The probe and the pointer.
     """
     try:
@@ -203,7 +203,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
     the catalog's config.
 
     :param RegisteredExperiment entry: The experiment.
-    :raises LockProbeUnavailableError: The lock directory cannot be probed.
+    :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: Nothing holds the lock and no generation was ever claimed.
     :raises RunPersistentStateUnavailableError: The study or the generation's config is
         unreadable.
@@ -256,7 +256,7 @@ def outside_status(entry: RegisteredExperiment) -> JsonObject:
     """Build the ``get_run_status`` payload of an experiment's sweep on disk.
 
     :param RegisteredExperiment entry: The experiment.
-    :raises LockProbeUnavailableError: The lock directory cannot be probed.
+    :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.
@@ -277,7 +277,7 @@ def outside_winners(entry: RegisteredExperiment) -> JsonObject:
     """Build the ``get_run_results`` payload of an experiment's sweep on disk.
 
     :param RegisteredExperiment entry: The experiment, whose current policy sets visibility.
-    :raises LockProbeUnavailableError: The lock directory cannot be probed.
+    :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.

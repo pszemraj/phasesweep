@@ -276,7 +276,7 @@ def require_writable_lock_dir() -> None:
 
 
 def open_lock_file(path: Path) -> IO[str]:
-    """Open or create an owner-only lock file with one open, so contenders share its inode.
+    """Open a lock file, creating it owner-only if missing, so contenders share its inode.
 
     :param Path path: Lock file path.
     :return IO[str]: ``"r+"`` UTF-8 handle on the lock file.
@@ -284,14 +284,20 @@ def open_lock_file(path: Path) -> IO[str]:
     :raises UnsafeLockPathError: The OS refused to open or create the file.
     """
     require_supported_runtime()
+    flags = os.O_RDWR | os.O_CLOEXEC
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, PRIVATE_FILE_MODE)
         try:
-            # A umask can strip the creation mode, and every later contender needs read-write.
-            os.fchmod(fd, PRIVATE_FILE_MODE)
-        except BaseException:
-            os.close(fd)
-            raise
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
+        except FileExistsError:
+            # An existing lock keeps whatever mode it has, as every other entry does.
+            fd = os.open(path, flags)
+        else:
+            try:
+                # A umask can strip the creation mode, and every later contender needs read-write.
+                os.fchmod(fd, PRIVATE_FILE_MODE)
+            except BaseException:
+                os.close(fd)
+                raise
     except OSError as exc:
         raise UnsafeLockPathError(f"Cannot open lock file {path}: {exc}") from exc
     return os.fdopen(fd, "r+", encoding="utf-8")

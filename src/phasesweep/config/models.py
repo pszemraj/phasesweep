@@ -606,7 +606,7 @@ class Observation(_NamedExtractor):
 GpuPolicy = Literal["single_per_trial", "whole_node", "none"]
 
 _RESERVED_PHASE_NAMES = frozenset({"attempts", "generations", "tracking"})
-#: The storage lock file is ``<experiment>__storage__<24 hex>.lock``, which must fit 255 bytes.
+#: The lock beside a journal is ``.phasesweep-<experiment>-<22 hex>.lock``, which must fit 255 bytes.
 _EXPERIMENT_NAME_MAX = 215
 
 

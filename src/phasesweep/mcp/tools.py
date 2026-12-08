@@ -71,6 +71,7 @@ from phasesweep.mcp.errors import (
     runner_stop_step,
 )
 from phasesweep.mcp.failures import (
+    EXPERIMENT_LOCK_UNREADABLE,
     LOCK_DIR_UNUSABLE,
     cleanup_uncertain_payload,
     diagnose,
@@ -761,8 +762,8 @@ class PhaseSweepMCP:
         :raises LaunchInProgressError: Another launch holds the launch lock.
         :raises ExperimentBusyError: The experiment already has a live run, or another process
             holds its lock.
-        :raises McpToolError: The lock directory is unusable, so the runner would fail its
-            preflight.
+        :raises McpToolError: The lock directory is unusable or the experiment's lock file
+            unreadable, so the runner would fail its preflight.
         :raises ConcurrencyLimitError: The server is at ``max_concurrent_runs``.
         :raises RunCapacityUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
@@ -828,7 +829,11 @@ class PhaseSweepMCP:
                 lock_held = probe_launch_locks(reg.experiment)
             except BUSY_PROBE_ERRORS as exc:
                 log.info("lock probe failed for experiment=%s: %s", experiment_id, exc)
-                raise McpToolError(LOCK_DIR_UNUSABLE) from None
+                # An OS error comes from the lock file itself, anything else from the lock
+                # directory the sweep marker and GPU leases need.
+                raise McpToolError(
+                    EXPERIMENT_LOCK_UNREADABLE if isinstance(exc, OSError) else LOCK_DIR_UNUSABLE
+                ) from None
             if lock_held:
                 raise ExperimentBusyError(experiment_id, None)
             if len(live) >= registry.max_concurrent_runs:

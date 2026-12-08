@@ -21,7 +21,7 @@ from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import TrialEvidenceMissingError, TrialTargetRefusedError
 from phasesweep.engine.ledger import validate_ledger
-from phasesweep.engine.locking import _experiment_lock
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_winner_path,
@@ -740,6 +740,20 @@ def test_confirm_refuses_while_another_holder_has_the_lock(
     assert "Another phasesweep process holds the lock" in refusal
     assert "--confirm is refused until it stops" in " ".join(report.split())
     assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
+
+
+def test_prune_never_lists_or_deletes_the_experiment_lock(tmp_path: Path) -> None:
+    """The lock file in the artifact root is neither a deletion nor counted, and survives a confirmed prune."""
+    experiment = _experiment(tmp_path)
+    losers = _losers(experiment)
+    lock = _experiment_dir(experiment) / EXPERIMENT_LOCK_FILENAME
+    assert lock.is_file()
+
+    plan = _prune(experiment)
+
+    assert {entry.path for entry in plan.deletions} == {_directory(trial) for trial in losers}
+    assert all(lock not in (entry.path, *entry.path.parents) for entry in plan.phases[0].entries)
+    assert lock.is_file()
 
 
 def test_the_size_counts_a_hard_linked_file_once(tmp_path: Path) -> None:

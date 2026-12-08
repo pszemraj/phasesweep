@@ -22,6 +22,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import _resolve_storage
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
     _experiment_dir,
@@ -351,7 +352,12 @@ def test_retargeted_experiment_symlink_is_rejected_before_claim(
     with pytest.raises(ArtifactRootConflictError, match="publishes into artifact root"):
         run_experiment(retargeted)
 
-    assert list(retargeted_root.iterdir()) == []
+    # The refused run's lock is all it leaves in the root the link now names.
+    assert sorted(path.name for path in retargeted_root.iterdir()) == [
+        ".gitignore",
+        ".ignore",
+        EXPERIMENT_LOCK_FILENAME,
+    ]
     assert (original_root / "artifact_root_binding.json").read_bytes() == original_binding
 
 

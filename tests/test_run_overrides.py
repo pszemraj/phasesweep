@@ -20,7 +20,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.ledger import ValidatedLedger
-from phasesweep.engine.locking import _experiment_lock
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_config_snapshot_path,
@@ -400,12 +400,13 @@ def test_show_winners_reads_unpublished_phase_results(
         live = invoke_cli(["status", str(config_path)])
         assert "Winner retained but not published" not in live.output
 
-    missing_locks = tmp_path / "missing-locks"
-    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(missing_locks))
+    # A directory where the lock file belongs makes the probe fail without creating anything.
+    unreadable_lock = _experiment_dir(experiment) / EXPERIMENT_LOCK_FILENAME
+    unreadable_lock.unlink(missing_ok=True)
+    unreadable_lock.mkdir()
     unavailable = invoke_cli(["status", str(config_path)])
     assert "Winner retained but not published" not in unavailable.output
     assert yaml.safe_load(unavailable.output) == yaml.safe_load(status.output)
-    assert not missing_locks.exists()
 
 
 @pytest.mark.integration

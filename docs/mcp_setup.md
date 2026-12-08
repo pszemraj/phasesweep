@@ -111,7 +111,7 @@ Use the [catalog check](#2-create-and-review-the-catalog) after edits or to diag
 - `MCP support is not installed`: install the MCP extra in the environment that supplies `phasesweep-mcp`.
 - The client cannot start the server: verify the paths in its [stdio entry](#3-configure-your-client) or [SSH command](#over-ssh), then run [the catalog check](#2-create-and-review-the-catalog).
 - Permission refusals and catalog path or storage errors point to the [catalog rules](mcp.md#the-catalog). For `catalog_status.stale: true`, run the catalog check and read the server's stderr.
-- `another launch is in progress` means a launch holds the lock for this `state_dir`. Retry once that launch finishes. For a lock-directory access failure, align `PHASESWEEP_LOCK_DIR` across shells, servers and sandboxes. See [storage and locks](runtime.md#storage-and-locks).
+- `another launch is in progress` means a launch holds the lock for this `state_dir`. Retry once that launch finishes. For a lock-directory access failure, point `PHASESWEEP_LOCK_DIR` at a directory the server can write. See [storage and locks](runtime.md#storage-and-locks).
 - For a missing trainer program, check the [client](#3-configure-your-client) or [SSH](#over-ssh) environment. For a changed cohort, see [the environment remedy](runtime.md#resolve-a-changed-study-or-trainer-environment).
 
 For busy runs, unreadable or orphaned run records, a runner that exited before startup, or any required recovery, use the [operator recovery guide](mcp.md#run-state-and-recovery). [PID namespace guidance](mcp.md#pid-namespaces) applies to a run launched from a sandboxed shell. Follow `failure.remediation` when a [terminal snapshot is unavailable](mcp.md#reading-status-responses).

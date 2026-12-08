@@ -72,7 +72,7 @@ from phasesweep.run_report import (
     winner_line,
 )
 from phasesweep.runtime.console import WarningHold, held_warnings
-from phasesweep.runtime.files import ensure_artifact_dir, require_supported_runtime
+from phasesweep.runtime.files import require_supported_runtime
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     service_pending_shutdown,
@@ -226,7 +226,6 @@ def run_experiment(
                 claimed.studies,
                 from_phase=from_phase,
             )
-        ensure_artifact_dir(path_ops._experiment_dir(experiment))
         run_stack.enter_context(artifact_io._file_log_handler(path_ops._run_log_path(experiment)))
         # The line carries no command line or ``--set`` value, which can hold credentials.
         run_started = time.monotonic()

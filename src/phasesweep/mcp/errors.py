@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from typing import Literal, TypeAlias
 
-from phasesweep.errors import OPERATOR_STEPS, OperatorAction, recover_run_command
+from phasesweep.errors import recover_run_command
 from phasesweep.mcp.runs import UnreadableRecord
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 from phasesweep.runtime.terminal import command_line, plural
@@ -235,14 +235,15 @@ class LockProbeUnavailableError(McpToolError):
     """Raised when a read cannot probe whether a sweep outside MCP holds an experiment's lock."""
 
     def __init__(self, experiment_id: str) -> None:
-        """Name the lock directory both the server and the CLI must share.
+        """Name the access the server needs to the experiment's lock file.
 
         :param str experiment_id: Catalog id whose lock could not be probed.
         """
         super().__init__(
             f"cannot tell whether experiment {experiment_id!r} has a sweep running outside MCP: "
-            "this server cannot read the PhaseSweep lock directory. Ask the operator to "
-            f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}; do not retry until they do."
+            "this server cannot read the experiment's lock file. Ask the operator to restore "
+            "this server's access to the experiment's `workdir` and `storage` journal; do not "
+            "retry until they do."
         )
 
 

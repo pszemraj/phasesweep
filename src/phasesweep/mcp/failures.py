@@ -236,6 +236,11 @@ def _relaunch(step: str) -> str:
 LOCK_DIR_UNUSABLE = "The host's PhaseSweep lock directory is missing or not writable. " + _relaunch(
     OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]
 )
+#: The way out of an experiment lock file, beside the artifact tree or journal it guards, that a
+#: launch's probe cannot read.
+EXPERIMENT_LOCK_UNREADABLE = "This server cannot read the experiment's lock file. " + _relaunch(
+    "restore this server's access to the experiment's `workdir` and `storage` journal"
+)
 
 
 def _logged(run_id: str) -> str:
@@ -976,24 +981,17 @@ def outside_sweep_failure(
             "The sweep was stopped by a signal (Ctrl-C, SIGTERM or SIGHUP). Ask the operator to "
             f"{_RERUN_OUTSIDE_SWEEP}.",
         )
-    status = f"`{command_line('status', 'CONFIG')}`"
-    if outcome == "error":
-        return failure_payload(
-            "run_stopped",
-            "execution",
-            f"The sweep stopped on an error. Ask the operator to check {status} and the sweep's "
-            f"own output, then {_RERUN_OUTSIDE_SWEEP}.",
+    if outcome != "published":
+        how = (
+            "stopped on an error"
+            if outcome == "error"
+            else "ended without recording an outcome, as when its process is killed"
         )
-    if outcome == "no_outcome":
-        # A free lock reads the same whether the process died or holds its lock in a lock
-        # directory this server does not use, which only the operator's shell can tell apart.
         return failure_payload(
             "run_stopped",
             "execution",
-            "The sweep ended without recording an outcome, as when its process is killed, or "
-            "is still running under a lock directory this server does not share. Ask the "
-            f"operator to check {status} in their shell, which tells the two apart, and the "
-            f"sweep's own output, then, if it has stopped, {_RERUN_OUTSIDE_SWEEP}.",
+            f"The sweep {how}. Ask the operator to check `{command_line('status', 'CONFIG')}` "
+            f"and the sweep's own output, then {_RERUN_OUTSIDE_SWEEP}.",
         )
     return (
         None if publication_integrity is None else _PUBLICATION_FAILURES.get(publication_integrity)
