@@ -196,7 +196,7 @@ def test_lock_dir_rejects_missing_or_non_directory_override(
 def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every preflight reports, in one wording, the lock directory a launch would refuse."""
+    """Every preflight reports, in one wording, the lock directory a launch would refuse, and reads still probe it."""
     override = tmp_path / "missing-locks"
     monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(override))
     problem = f"could not check whether the experiment is active: Lock directory {override}"
@@ -213,6 +213,31 @@ def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
     (entry,) = check_catalog(catalog).entries
     assert problem in (entry.error or "")
     assert f"mkdir -p -m 700 {override}" in (entry.suggestion or "")
+
+    # A default lock directory a launch cannot create lock files in, as in a sandbox that mounts
+    # the account home's .cache read-only, is reported the same way, while reads still probe it.
+    monkeypatch.delenv("PHASESWEEP_LOCK_DIR")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(home)))
+    locks = home / ".cache" / "phasesweep" / "locks"
+    for unwritable, problem in (
+        (home, f"{home}, where lock directory {locks} would be created, is not writable"),
+        (locks, f"Lock directory {locks} is not writable"),
+    ):
+        unwritable.mkdir(parents=True, exist_ok=True)
+        unwritable.chmod(0o500)
+        try:
+            for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+                result = invoke_cli(argv)
+                assert result.exit_code == 0, result.output
+                assert problem in " ".join(result.output.split())
+            (entry,) = check_catalog(catalog).entries
+            assert problem in (entry.error or "")
+            assert "point PHASESWEEP_LOCK_DIR at" in (entry.suggestion or "")
+            assert experiment_is_busy(make_experiment(persistent=tmp_path)) is False
+        finally:
+            unwritable.chmod(0o700)
 
 
 def test_lock_open_creates_private_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

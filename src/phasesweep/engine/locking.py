@@ -18,6 +18,7 @@ from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
     lock_dir,
+    require_writable_lock_dir,
     storage_locator,
     try_flock,
     try_lock_file,
@@ -103,6 +104,21 @@ def experiment_is_busy(experiment: Experiment) -> bool:
     return False
 
 
+def probe_launch_locks(experiment: Experiment) -> bool:
+    """Probe an experiment's locks as a launch would need them, creating nothing.
+
+    Unlike :func:`experiment_is_busy`, which serves reads, this also refuses a lock directory
+    the launch could not create its lock files in.
+
+    :param Experiment experiment: Experiment whose locks are probed.
+    :raises UnsafeLockPathError: The lock directory is unusable or not writable by this user.
+    :raises OSError: The lock directory or a lock file cannot be read.
+    :return bool: Whether another process holds either lock.
+    """
+    require_writable_lock_dir()
+    return experiment_is_busy(experiment)
+
+
 def preview_busy(experiment: Experiment) -> bool | None:
     """Probe an experiment's locks for a preview, warning instead of refusing when the probe cannot run.
 
@@ -113,7 +129,7 @@ def preview_busy(experiment: Experiment) -> bool | None:
         could not run.
     """
     try:
-        return experiment_is_busy(experiment)
+        return probe_launch_locks(experiment)
     except BUSY_PROBE_ERRORS as exc:
         log.warning(BUSY_PROBE_FAILED, exc)
         return None

@@ -200,11 +200,9 @@ def lock_dir(*, create: bool = True) -> Path:
             )
         if not path.is_dir():
             raise UnsafeLockPathError(f"{name} is not a directory.")
-        if not os.access(path, os.W_OK | os.X_OK):
-            raise UnsafeLockPathError(
-                f"{name} is not writable by this user.",
-                remediation=f"Run `chmod u+rwx {shell_word(str(path))}`, then retry.",
-            )
+        _require_writable(
+            path, name, remediation=f"Run `chmod u+rwx {shell_word(str(path))}`, then retry."
+        )
         return path.resolve()
 
     require_supported_runtime()
@@ -235,6 +233,37 @@ def lock_dir(*, create: bool = True) -> Path:
                 f"Cannot create or access default lock directory {path}: {exc}"
             ) from exc
     return path
+
+
+def _require_writable(directory: Path, name: str, *, remediation: str | None = None) -> None:
+    """Refuse a lock directory in which this user cannot create lock files.
+
+    :param Path directory: Existing directory that must accept new entries.
+    :param str name: How the refusal names the directory.
+    :param str | None remediation: Concrete step, defaults to provisioning ``PHASESWEEP_LOCK_DIR``.
+    :raises UnsafeLockPathError: This user cannot write or search the directory.
+    """
+    if not os.access(directory, os.W_OK | os.X_OK):
+        raise UnsafeLockPathError(f"{name} is not writable by this user.", remediation=remediation)
+
+
+def require_writable_lock_dir() -> None:
+    """Refuse, creating nothing, a lock directory in which a launch could not create its lock files.
+
+    Launch previews call this so they report what the launch would refuse, as in a sandbox that
+    mounts the account home's ``.cache`` read-only. Reads never do: probing an existing lock
+    needs no write access.
+
+    :raises UnsafeLockPathError: The lock directory, or for a missing default its nearest
+        existing ancestor, is not writable by this user.
+    :raises PlatformCapabilityError: The host is neither Linux nor macOS.
+    """
+    path = lock_dir(create=False)
+    if path.exists():
+        _require_writable(path, f"Lock directory {path}")
+        return
+    ancestor = next(parent for parent in path.parents if parent.exists())
+    _require_writable(ancestor, f"{ancestor}, where lock directory {path} would be created,")
 
 
 def open_lock_file(path: Path) -> IO[str]:

@@ -25,7 +25,7 @@ from phasesweep.config.io import (
 )
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import LaunchEnvironmentError
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, BUSY_PROBE_FAILED, experiment_is_busy
+from phasesweep.engine.locking import BUSY_PROBE_ERRORS, BUSY_PROBE_FAILED, probe_launch_locks
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.study_policy import _require_launch_target
 from phasesweep.errors import PhaseSweepError, operator_step
@@ -536,7 +536,7 @@ def _load_catalog_entries(
                         ) from exc
                     # The same probe a dry run reports, since a launch would refuse on it.
                     try:
-                        experiment_is_busy(registered.experiment)
+                        probe_launch_locks(registered.experiment)
                     except BUSY_PROBE_ERRORS as exc:
                         raise CatalogError(
                             f"{entry.id!r}: {BUSY_PROBE_FAILED % exc}",
