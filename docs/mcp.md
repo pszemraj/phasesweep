@@ -34,7 +34,7 @@ These are all accepted catalog fields. Entry paths expand `~`; relative `state_d
 | `state_dir` | Path; required | Private durable handles, logs and frozen snapshots. Startup and a successful `mcp check` provision and probe the directory; see the fresh-state rules below. |
 | `max_concurrent_runs` | Integer, at least 1; `1` | Maximum live sweeps across the shared `state_dir`, including other servers using that state. This does not set a phase's trial parallelism or assign GPUs. |
 | `experiments` | Nonempty list of objects; required | Use one catalog entry per engine output and study namespace. Aliases are rejected. |
-| `experiments[].id` | String; required | Unique case-sensitive agent-visible identifier matching `[A-Za-z0-9_-]+`, such as `tiny_lm`, of at most 199 characters so the run IDs minted from it fit in a filename. For an MLflow-backed experiment, the limit is 188 so the run ID fits in its MLflow winner tag. It need not equal the experiment YAML's `experiment` name. |
+| `experiments[].id` | String; required | Unique case-sensitive agent-visible identifier matching `[A-Za-z0-9_-]+`, such as `tiny_lm`, of at most 199 characters so the run IDs minted from it fit in a filename. It may not end in `-` and 32 lowercase hex digits, the ending of every minted run ID, because a run ID equal to an experiment ID names that experiment's [sweep on disk](#sweeps-started-outside-mcp). For an MLflow-backed experiment, the limit is 188 so the run ID fits in its MLflow winner tag. It need not equal the experiment YAML's `experiment` name. |
 | `experiments[].config` | Path; required | Existing experiment YAML file, kept operator-only. Its configuration must satisfy the detached-run storage/path rules below. |
 | `experiments[].cwd` | Path or `null`; `null` | Detached-run working directory. Unset/null uses the resolved experiment file's parent directory. See the [trainer contract](config.md#trainer-contract) for precedence with `execution.cwd`. A missing detached-run directory fails entry validation at startup or on reload. Its disappearance alone does not trigger a reload. A startup failure leaves historical results readable by run ID with sampled parameters redacted. An entry can still load and serve saved results after its separate `execution.cwd` disappears. |
 | `experiments[].description` | String, at most 500 characters; `""` | Purpose shown to the agent during catalog discovery; paths and secrets do not belong here. |
@@ -61,7 +61,7 @@ When a user asks for PhaseSweep, call `get_guide` first. It returns the [agent i
 3. After explicit user authorization, call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`.
 4. Follow that ID with `await_run`. Use `get_run_status(run_id)` for a single status check and `get_run_results(run_id)` for terminal results. Call `cancel_run(run_id)` only at the user's request and when permitted.
 
-Use `get_latest_run(experiment_id)` when reconnecting without the run ID. Resume monitoring with `run.run_id` if found. If it returns `found: false` and `run: null`, stop. A missing handle gives no permission to launch a replacement.
+Use `get_latest_run(experiment_id)` when reconnecting without the run ID, or to find a sweep the operator started with `phasesweep run`, whose `run.run_id` is then the experiment ID (see [sweeps started outside MCP](#sweeps-started-outside-mcp)). Resume monitoring with `run.run_id` if found. If it returns `found: false` and `run: null`, stop. A missing handle gives no permission to launch a replacement.
 
 ```json
 {
@@ -84,7 +84,7 @@ Use `explain_config(key?)` for [configuration help](config.md#reference-lookups)
 
 `cancel_run` sends SIGTERM to the runner's process group and allows up to 40 seconds for [trial cleanup](runtime.md#timeouts-cleanup-and-continuation) before escalating to SIGKILL. A successful response includes `state`, `cleanup_confirmed` (null when the run already ended) and `recovery_required`. A refusal or unconfirmed cleanup gives the operator's next step. Cancellation needs a saved runner identity in the server's own PID namespace to signal it; a runner started in another sandbox is [refused](#pid-namespaces) without signalling.
 
-`get_run_results` is pinned to the requested run. A plain `phasesweep run` can publish winners without creating an MCP run record. Use the [CLI inspection commands](runtime.md#inspection-commands) for those results.
+`get_run_results` is pinned to the requested run.
 
 ### Calling a tool from a shell
 
@@ -137,9 +137,11 @@ A [generation](runtime.md#timeouts-cleanup-and-continuation) an MCP run writes t
 
 `failure.stage` is `preflight` before the generation is claimed and `execution` afterwards. A tracker outage during evidence collection reports `tracking_unavailable` at execution. Later runs that cannot yet read the retained evidence report it at preflight. Unconfirmed process cleanup reports `cleanup` and preserves the original failure and stage under `failure.cause`.
 
+A runner stopped by a shutdown signal reads `state: cancelled` with code `cancelled`. Its remediation names the signal and what can send it, for SIGTERM `cancel_run`, a logout, a host shutdown or a kill, because none of them leaves a record of its own.
+
 A phase that ends without a trial inside every metric bound and constraint fails with one of three codes, read from its recorded trials. `trials_failed` means a trial counted `FAIL`, because its trainer exited nonzero, its objective could not be extracted, its metric was not finite or it failed a gate, or a failure streak that included one aborted the phase. `trials_infeasible` means the trainer ran but only `INFEASIBLE` trials kept the phase from a winner, either at the end of the phase or in the streak that aborted it. `replay_without_feasible_trial` means the phase's recorded trials already met `n_trials`, so the run launched no trial, and those trials hold no feasible one. A deadline that leaves no feasible trial reports `timeout` instead.
 
-Use `failure.actor` to decide who acts, then follow the path-free `remediation`: `agent` means the way out is the agent's own next call, and `operator` means the agent relays the operator's step and launches again only after it is done. `retryable` is true only when launching again with the same arguments can succeed; an agent failure that is not retryable, such as `resume_refused`, names the `from_phase` to launch with instead. For details such as the affected trainer program, tracked environment values or file paths, read the runner log as the operator. The [failure types](../src/phasesweep/mcp/failures.py) also define the complete set of codes in the tool output schemas.
+Use `failure.actor` to decide who acts, then follow the path-free `remediation`: `agent` means the way out is the agent's own next call, and `operator` means the agent relays the operator's step and launches again only after it is done. `retryable` is true only when launching again with the same arguments can succeed; an agent failure that is not retryable, such as `resume_refused`, names the `from_phase` to launch with instead. For details such as the affected trainer program, tracked environment values or file paths, read the runner log as the operator; a refusal ends it with the message and `fix:` line the CLI prints for the same error. The [failure types](../src/phasesweep/mcp/failures.py) also define the complete set of codes in the tool output schemas.
 
 `publication_integrity` reports the publication validation recorded in the response; `failed`, `permission_denied` and `unknown` withhold every winner. Terminal responses preserve snapshot-time validation and do not revalidate the current publication tree:
 
@@ -190,7 +192,7 @@ An operator can inspect or remove an abandoned launch with `recover-run`. A late
 
 Nothing restarts a detached run. It survives a client disconnect and server restart while its host session remains alive. If the runner dies without a status within one boot, its reservation remains until recovery. After a reboot, a run with no status reads `failed` because the boot ID proves the processes are gone. A pending result snapshot or unconfirmed cleanup can still require recovery. Check `run.recovery_required` before launching again. The next launch reruns interrupted trials first.
 
-For automatic restart use a [service-managed CLI run](runtime.md#leaving-a-sweep-unattended) with the entry's config and working directory. A CLI run and an MCP run cannot hold the same experiment lock. The CLI exits 75 when its lock is busy, and MCP reports `experiment_busy`. Match the [trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment) before switching launch methods. The CLI creates no MCP handle. After it publishes, an authorized MCP launch can replay the publication and report its winners if the same config still matches.
+For automatic restart use a [service-managed CLI run](runtime.md#leaving-a-sweep-unattended) with the entry's config and working directory. A CLI run and an MCP run cannot hold the same experiment lock. The CLI exits 75 when its lock is busy, and MCP reports `experiment_busy`. Match the [trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment) before switching launch methods. After a CLI run publishes, an authorized MCP launch can replay the publication and report its winners if the same config still matches.
 
 Capacity refusals name each blocker. Await healthy runs and follow the recovery remedy for runs that need it. If `mcp check` reports unreadable or orphaned records and the server cannot prove launch capacity, run the following on the server host as the server user, substituting the affected run ID:
 
@@ -218,6 +220,19 @@ Run the preview first: without `--confirm` the command only reports the actions,
 
 > [!WARNING]
 > Do not delete run-handle files individually: a run history consists of its handle and every `logs/` sidecar named after its run ID, such as its log, status, config, and lease. Archive that complete set only between campaigns after the run is terminal and no recovery is required.
+
+### Sweeps started outside MCP
+
+A sweep started outside MCP, such as with `phasesweep run`, creates no MCP handle. A `run_id` equal to a catalog experiment ID names that experiment's sweep on disk, and `get_latest_run` returns it when it is the newest activity: the experiment's lock is held while no MCP run of this state is running, or the current-generation pointer names a generation no MCP run wrote and the newest MCP run did not see when it ended. Otherwise it returns the newest MCP run, whose ID keeps serving that run's frozen snapshot.
+
+`get_run_status`, `await_run` and `get_run_results` accept that ID and read the sweep as CLI `status` does. A held lock reads `running`. Otherwise the pointer's recorded outcome gives `succeeded` for a publication, `cancelled` for a Ctrl-C, SIGTERM or SIGHUP, and `failed` for any other error or for a sweep killed before it recorded an outcome; each stop names the operator's rerun of the same `phasesweep run` command, and `failed` also names `phasesweep status CONFIG`. Results are a live read (`current_shared_study`) of the generation the pointer names, under that generation's own recorded config, so a sweep started with `--set` overrides or from another directory than the entry's `cwd` reports its own counts and winners with `published_config_matches_current: false`. `recovery_required` is always false, and `cancel_run` refuses the ID: only the sweep's own shell stops it.
+
+Limits of this read:
+
+- Nothing records when such a sweep started, so `started_at` and `elapsed_seconds` are null. `tracking_delivery` is null too; `phasesweep status CONFIG` reports its unsent MLflow records.
+- A held lock also means `sync-tracking` or a confirmed `prune` is running, which reads `running`, as in CLI `status`.
+- Overrides that move the output root, such as `--set workdir=…`, put the sweep where the catalog entry cannot see it.
+- The server and the CLI must use the same lock directory (`PHASESWEEP_LOCK_DIR`), or a running sweep reads as stopped. A server that cannot probe its lock directory refuses these reads and names that step.
 
 ### PID namespaces
 
