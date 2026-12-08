@@ -309,8 +309,7 @@ class ExperimentBusyError(McpToolError):
 
         :param str experiment_id: Catalog id that already has a live run.
         :param str run_id: Existing live run id blocking a new launch.
-        :param bool recovery_required: Whether the blocker requires operator recovery,
-            including an unobservable runner whose heartbeat is stale.
+        :param bool recovery_required: Whether the blocker requires operator recovery.
         :param bool runner_observable: Whether this server can verify runner liveness.
         """
         step = recover_run_step(run_id, outside_sandbox=not runner_observable)
@@ -348,8 +347,7 @@ class ConcurrencyLimitError(McpToolError):
         :param int running: Number of currently live runs.
         :param int limit: Configured maximum number of concurrent runs.
         :param Sequence[str] blocking_run_ids: Live run ids the agent can await.
-        :param Sequence[str] recovery_required_run_ids: Blockers requiring operator
-            recovery, including unobservable runners whose heartbeat is stale.
+        :param Sequence[str] recovery_required_run_ids: Blockers requiring operator recovery.
         :param Sequence[str] unobservable_run_ids: Blockers with unverifiable runner liveness.
         """
         recovery_ids = set(recovery_required_run_ids)

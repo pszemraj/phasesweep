@@ -1064,20 +1064,14 @@ def diagnose(
         observation.terminal_status is None
         and handle.launch_state == "spawned"
         and observation.recovery_required
-        and not observation.runner_heartbeat_stale
         and not runs.runner_may_be_alive(handle, view=view)
     )
-    if runner_exited or runner_ended_with_boot or observation.runner_heartbeat_stale:
-        recovery_required = observation.agent_recovery_required
+    if runner_exited or runner_ended_with_boot:
+        recovery_required = observation.recovery_required
         if runner_ended_with_boot:
             remedy = (
                 "The runner ended with an earlier host boot, so no recover-run step is needed. "
                 f"This run recorded no results; {NEW_RUN_RESUMES}."
-            )
-        elif observation.runner_heartbeat_stale:
-            remedy = (
-                "The runner is in another PID namespace and its heartbeat is stale; it may "
-                f"have stopped. {stop_for_recovery(handle.run_id, outside_sandbox=True)}"
             )
         else:
             remedy = (
@@ -1092,8 +1086,7 @@ def diagnose(
             "cleanup",
             remedy,
             # Without a recover-run step, the agent's new run is the way out.
-            agent_retries=runner_ended_with_boot
-            or not (observation.runner_heartbeat_stale or recovery_required),
+            agent_retries=runner_ended_with_boot or not recovery_required,
         )
         return Diagnosis(runner_failure, recorded, recovery_required)
     if force_snapshot_unavailable or (

@@ -347,8 +347,8 @@ class RunPayload(_ToolPayload):
     recovery_required: bool = Field(
         description=(
             "True when the run needs operator recovery: an unresolved launch, uncertain "
-            "cleanup, interrupted snapshot finalization, or a runner in another PID namespace "
-            "whose heartbeat stopped. failure then names the operator's step."
+            "cleanup, interrupted snapshot finalization, or a runner that exited without a "
+            "final status. failure then names the operator's step."
         )
     )
     runner_observable: bool = Field(

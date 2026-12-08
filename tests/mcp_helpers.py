@@ -14,7 +14,7 @@ import typing
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Required, TypedDict, Unpack
+from typing import IO, Required, TypedDict, Unpack
 
 import optuna
 import pytest
@@ -36,7 +36,7 @@ from phasesweep.mcp.runs import (
     write_status_file,
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
-from phasesweep.runtime.files import open_private_text
+from phasesweep.runtime.files import open_lock_file, try_flock
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import REPO, make_experiment, reaped_pid, restored_signal_ownership
@@ -469,19 +469,23 @@ def runner_main(argv: list[str], *, cwd: Path | None = None) -> int:
     """
     original = Path.cwd()
     # Launch descriptors given in ``argv`` come later, so they override these.
-    launch = acknowledged_launch()[0]
+    launch, (_ready, _ack, lease) = acknowledged_launch()
     with restored_signal_ownership():
         try:
             return mcp_runner.main([*launch, *argv, "--cwd", str(original if cwd is None else cwd)])
         finally:
             os.chdir(original)
+            # A runner process holds its lease until it exits; this one returns instead.
+            with contextlib.suppress(OSError):
+                os.close(lease)
 
 
 def acknowledged_launch() -> tuple[list[str], tuple[int, int, int]]:
     """Open the launch descriptors of a runner no server spawned.
 
     Readiness goes to ``/dev/null`` and the acknowledgement is already written, so the
-    runner's launch handshake returns at once and closes all three.
+    runner's launch handshake returns at once and closes both pipes; the runner keeps the
+    lease, a ``/dev/null`` descriptor here, until it exits.
 
     :return tuple[list[str], tuple[int, int, int]]: The runner arguments naming the
         descriptors, and the descriptors for a spawn's ``pass_fds``.
@@ -548,19 +552,16 @@ def write_run_status(store: RunStore, run_id: str, **payload: object) -> None:
     write_status_file(store.status_path(run_id), full_payload)
 
 
-def write_runner_heartbeat(store: RunStore, run_id: str, *, age_seconds: float = 0.0) -> Path:
-    """Create a run's heartbeat as its runner does, last refreshed ``age_seconds`` ago.
+def hold_runner_lease(store: RunStore, run_id: str) -> IO[str]:
+    """Create a run's lease and hold it as its live runner does, until the handle is closed.
 
     :param RunStore store: Store owning the run.
-    :param str run_id: Run whose heartbeat is written.
-    :param float age_seconds: How long before now the runner last refreshed it.
-    :return Path: The heartbeat path.
+    :param str run_id: Run whose lease is held.
+    :return IO[str]: The open lease; closing it is the runner's exit.
     """
-    path = store.heartbeat_path(run_id)
-    open_private_text(path, "w").close()
-    refreshed = time.time() - age_seconds
-    os.utime(path, (refreshed, refreshed))
-    return path
+    lease = open_lock_file(store.launch_lease_path(run_id))
+    assert try_flock(lease)
+    return lease
 
 
 def _stage_run(

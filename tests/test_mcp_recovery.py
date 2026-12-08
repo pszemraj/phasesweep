@@ -77,7 +77,6 @@ from tests.mcp_helpers import (
     side_effect_app,
     stage_dead_run,
     write_run_status,
-    write_runner_heartbeat,
     write_srv_catalog,
     write_srv_config,
     write_unsafe_cleanup_status,
@@ -269,12 +268,10 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
             app.cancel(run_id)
         log_path.write_bytes(log_bytes)
-        # The runner starts its heartbeat before it persists its process identity.
         artifacts.extend(
             [
                 store.launch_lease_path(run_id),
                 store._logs_dir / f"{run_id}.transition.lock",
-                write_runner_heartbeat(store, run_id),
                 log_path,
             ]
         )

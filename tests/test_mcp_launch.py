@@ -289,10 +289,9 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
         store.status_path("srv-dangling").symlink_to("missing-status.json")
         store.log_path("srv-directory").mkdir()
         (state_dir / "logs" / "srv-transition.transition.lock").write_text("")
-        store.heartbeat_path("srv-heartbeat").write_text("")
         handles, unreadable_records = store.launch_inventory()
         assert {handle.run_id for handle in handles} == valid_ids
-        kinds = ("broken", "orphan", "dangling", "directory", "transition", "heartbeat")
+        kinds = ("broken", "orphan", "dangling", "directory", "transition")
         unreadable_ids = {f"srv-{kind}" for kind in kinds}
         assert unreadable_records == {UnreadableRecord(name, name) for name in unreadable_ids}
         return

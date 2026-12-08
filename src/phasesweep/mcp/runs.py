@@ -9,8 +9,6 @@ import contextlib
 import json
 import logging
 import os
-import stat
-import time
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -52,14 +50,12 @@ from phasesweep.runtime.json import (
     versioned_object,
 )
 from phasesweep.runtime.reaper import (
-    foreign_pid_namespace_reason,
     guardian_exit_timeout,
     identity_from_earlier_boot,
     is_pid_namespace,
     is_same_live_process,
     read_boot_id,
     reap_child,
-    recorded_process_blocker,
     same_pid_namespace,
 )
 from phasesweep.runtime.time import parse_utc_iso
@@ -67,13 +63,12 @@ from phasesweep.runtime.time import parse_utc_iso
 RunState = Literal["running", "succeeded", "failed", "cancelled"]
 RunLaunchState = Literal["launching", "spawned"]
 #: How this process can see a run's runner. ``observable``: its PID and start
-#: time can be probed here. ``absent``: it was recorded in another PID
-#: namespace, and the host's initial namespace found none of its processes
-#: left; it is dead, but its trials may not be, so only recovery settles it.
-#: ``gone``: its boot ended, so neither it nor any trial it started remains.
-#: ``unobservable``: it was recorded in another PID namespace, whose PID
-#: numbers name unrelated processes here, so liveness is unknown rather than
-#: dead.
+#: time can be probed here. ``gone``: its boot ended, so neither it nor any trial
+#: it started remains. A runner recorded in another PID namespace, whose PID
+#: numbers name unrelated processes here, is never probed or signalled; the
+#: kernel lock it holds on its lease for its whole life answers instead:
+#: ``unobservable`` while it is held, ``absent`` once it is free. An absent
+#: runner is dead, but its trials may not be, so only recovery settles it.
 RunnerVisibility: TypeAlias = Literal["observable", "absent", "gone", "unobservable"]
 
 # phasesweep.mcp.runner writes
@@ -82,11 +77,6 @@ RunnerVisibility: TypeAlias = Literal["observable", "absent", "gone", "unobserva
 # receipt, settling ownership of the spawned process.
 LAUNCH_READY_BYTE = b"R"
 LAUNCH_ACK_BYTE = b"A"
-#: Seconds between the detached runner's heartbeat refreshes.
-RUNNER_HEARTBEAT_INTERVAL_SECONDS = 15.0
-#: Heartbeat age, several missed refreshes, past which a reader that cannot
-#: observe the runner reports that it has probably stopped.
-RUNNER_HEARTBEAT_STALE_SECONDS = 120.0
 #: How long a SIGTERMed runner group gets before SIGKILL. A runner confirms its
 #: trials' cleanup by waiting for their guardians, and a guardian whose trainer root
 #: had just exited finishes its helper settle and SIGTERM grace first. The runner allows
@@ -107,7 +97,6 @@ _RUN_EVIDENCE_SUFFIXES = (
     ".cleanup_recovery.json",
     ".launch.lock",
     ".transition.lock",
-    ".heartbeat",
 )
 # Every record of a run is a file named after it, and a filename holds at most 255 bytes.
 _MAX_RUN_ID_LENGTH = 255 - max(len(suffix) for suffix in (".json", *_RUN_EVIDENCE_SUFFIXES))
@@ -208,9 +197,6 @@ class RunnerView:
     """Runner visibility derived once and reused within one state decision."""
 
     visibility: RunnerVisibility
-    #: For an ``unobservable`` runner, why it cannot be acted on from here,
-    #: naming any host process that stopped the proof; ``None`` otherwise.
-    reason: str | None = None
 
 
 class TerminalStatus(TypedDict):
@@ -271,18 +257,8 @@ class RunObservation:
     cleanup_recovery_required: bool
     snapshot_recovery_required: bool
     terminal_status: TerminalStatus | None
-    #: The runner is ``unobservable``, so it was taken as possibly alive, and its
-    #: heartbeat is missing or older than ``RUNNER_HEARTBEAT_STALE_SECONDS``.
-    #: Only agent-facing reports use this guess, to ask for operator recovery;
-    #: it never changes ``state``, drives a write or signal, or authorizes recovery.
-    runner_heartbeat_stale: bool
-    #: Whether an absent or pending terminal record still has a possibly live runner.
+    #: Whether an absent or pending terminal record still has a live runner.
     runner_awaiting_terminal_status: bool
-
-    @property
-    def agent_recovery_required(self) -> bool:
-        """Whether agent-facing reports ask for recovery, which a stale heartbeat only suggests."""
-        return self.recovery_required or self.runner_heartbeat_stale
 
 
 @dataclass(frozen=True)
@@ -336,11 +312,11 @@ class PreparedRun:
 
     @property
     def lease_fd(self) -> int:
-        """Return the open launch lease descriptor inherited by the blocked runner."""
+        """Return the lease descriptor the runner inherits and holds until it exits."""
         return self.lease.fileno()
 
     def close(self) -> None:
-        """Release this server process's copy of the launch lease."""
+        """Release this server process's copy of the lease; the runner's copy keeps it held."""
         self.lease.close()
 
 
@@ -567,20 +543,12 @@ class RunStore:
         return self._logs_dir / f"{run_id}.cleanup_recovery.json"
 
     def launch_lease_path(self, run_id: str) -> Path:
-        """Return the private kernel-backed launch lease path.
+        """Return the private lease path, which the run's runner keeps locked while it lives.
 
-        :param str run_id: Run whose launch lease is located.
+        :param str run_id: Run whose lease is located.
         :return Path: Launch lock path in the store's log directory.
         """
         return self._logs_dir / f"{run_id}.launch.lock"
-
-    def heartbeat_path(self, run_id: str) -> Path:
-        """Return the private heartbeat path whose mtime the live runner refreshes.
-
-        :param str run_id: Run whose heartbeat is located.
-        :return Path: Heartbeat file path in the store's log directory.
-        """
-        return self._logs_dir / f"{run_id}.heartbeat"
 
     def prepare_launch(self, handle: RunHandle, config_bytes: bytes) -> PreparedRun:
         """Reserve and durably prepare one run without spawning a process.
@@ -631,7 +599,7 @@ class RunStore:
             raise
 
     def finish_launch_preparation(self, preparation: PreparedRun) -> None:
-        """Release a preparation and remove its lease after a durable outcome.
+        """Release this server's copy of a preparation's lease, and the lease once the run ended.
 
         :param PreparedRun preparation: Preparation returned by :meth:`prepare_launch`.
         """
@@ -644,15 +612,25 @@ class RunStore:
                 exc_info=True,
             )
         handle = self.get(preparation.handle.run_id) or preparation.handle
-        if handle.launch_state != "spawned" and self.recorded_terminal_status(handle) is None:
-            # Retain the lease for orphan recovery when terminal bookkeeping failed.
-            return
-        self.remove_launch_lease(preparation.handle.run_id)
+        # A spawned runner holds the lease until it exits, and a preparation without terminal
+        # bookkeeping keeps it for orphan recovery.
+        self.remove_settled_lease(handle)
+
+    def remove_settled_lease(self, handle: RunHandle) -> None:
+        """Remove a run's lease once its final terminal status makes liveness irrelevant.
+
+        Readers consult the lease only while a run has no status or a pending one.
+
+        :param RunHandle handle: Run whose lease may be removed.
+        """
+        status = self._read_status(handle)
+        if status is not None and status.get("result_snapshot_state") != "pending":
+            self.remove_launch_lease(handle.run_id)
 
     def remove_launch_lease(self, run_id: str) -> None:
-        """Best-effort remove a completed launch lease sidecar.
+        """Best-effort remove a run's lease file; a holder keeps its lock on the unlinked file.
 
-        :param str run_id: Run whose durable spawned identity supersedes the lease.
+        :param str run_id: Run whose lease no reader needs any more.
         """
         try:
             unlink_durably(self.launch_lease_path(run_id))
@@ -741,7 +719,8 @@ class RunStore:
     def is_pre_spawn_orphan(self, run_id: str) -> bool:
         """Return whether a free inherited lease proves this preparation abandoned.
 
-        The child holds the lease until its process identity is durable or it exits.
+        The runner holds the lease until it exits, and records its spawned identity first
+        thing, so a free lease beside a still-launching handle means no runner lives.
 
         :param str run_id: Candidate orphan run identity.
         :return bool: Whether the preparation is safe to remove automatically.
@@ -763,7 +742,7 @@ class RunStore:
         if not _is_run_id(run_id):
             return None
         lease_path = self.launch_lease_path(run_id)
-        if not lease_path.is_file() or lease_path.is_symlink():
+        if not lease_path.is_file():
             return None
         lease = try_lock_file(lease_path)
         if lease is None:
@@ -804,7 +783,6 @@ class RunStore:
                 paths = (
                     self._runs_dir / f"{run_id}.json",
                     self._logs_dir / f"{run_id}.transition.lock",
-                    self.heartbeat_path(run_id),
                     self.config_snapshot_path(run_id),
                     self.launch_lease_path(run_id),
                 )
@@ -874,7 +852,7 @@ class RunStore:
         :param RunHandle handle: Run whose state and recovery facts are needed.
         :param RunnerView | None view: Runner visibility already derived for this decision.
         :return RunObservation: State, recovery requirements, the same terminal
-            status, and whether an unobservable runner's heartbeat is stale.
+            status, and whether a live runner may still write it.
         """
         if view is None:
             view = self.runner_view(handle)
@@ -935,20 +913,12 @@ class RunStore:
             state = "running"
         else:
             state = "failed" if gone or cleanup_recovered else "running"
-        # Probes cannot reach an unobservable runner, so the decision above took it
-        # as possibly alive; its heartbeat is the only hint left that it stopped.
-        heartbeat_stale = (
-            runner_alive
-            and view.visibility == "unobservable"
-            and self._runner_heartbeat_stale(handle)
-        )
         return RunObservation(
             state,
             launch_outcome_unknown or dead_without_status or cleanup_recovery or snapshot_recovery,
             cleanup_recovery,
             snapshot_recovery,
             status,
-            heartbeat_stale,
             runner_alive,
         )
 
@@ -1032,12 +1002,12 @@ class RunStore:
     def runner_view(self, handle: RunHandle) -> RunnerView:
         """Classify the strongest runner identity in this boot and PID namespace.
 
-        ``gone`` proves its boot ended, including descendants. ``absent`` proves only its runner
-        group absent from another namespace. ``unobservable`` forbids local probes or signals.
+        ``gone`` proves its boot ended, including descendants. For a runner in another
+        namespace, ``unobservable`` (alive) and ``absent`` (exited) come from its lease and
+        forbid local probes or signals; ``absent`` says nothing of its trials.
 
         :param RunHandle handle: Run handle whose recorded boot and namespace are checked.
-        :return RunnerView: ``gone``, ``absent``, ``unobservable`` (with the
-            reason), or ``observable``.
+        :return RunnerView: ``gone``, ``absent``, ``unobservable`` or ``observable``.
         """
         identity = self.cleanup_identity(handle)
         if identity_from_earlier_boot(identity.boot_id, read_boot_id()):
@@ -1047,14 +1017,35 @@ class RunStore:
         # never had a runner identity lacks both.
         if identity.pid is None or namespace is None or same_pid_namespace(namespace):
             return RunnerView("observable")
-        blocker = recorded_process_blocker(
-            namespace,
-            processes={identity.pid: identity.pid_starttime},
-            pgids=() if identity.pgid is None else (identity.pgid,),
-        )
-        if blocker is None:
-            return RunnerView("absent")
-        return RunnerView("unobservable", foreign_pid_namespace_reason(namespace, blocker))
+        return RunnerView("unobservable" if self._lease_held(handle.run_id) else "absent")
+
+    def _lease_held(self, run_id: str) -> bool:
+        """Ask the kernel whether the run's runner still holds its lease, without waiting.
+
+        The runner holds the lease's exclusive lock from its spawn until it exits, however it
+        exits. This probe takes a shared lock on its own open file and drops it on close, so
+        it never blocks the runner, never conflicts with another reader's probe, and creates
+        or removes nothing. A launch's momentary orphan claim reads as held.
+
+        :param str run_id: Run whose lease is probed.
+        :return bool: Whether the lease is held; ``False`` when it is free or its file is
+            missing, which leaves the runner not provably alive.
+        """
+        import fcntl
+
+        try:
+            fd = os.open(self.launch_lease_path(run_id), os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+        return False
 
     def latest_run_for(self, experiment_id: str) -> RunHandle | None:
         """Return the newest persisted handle for an experiment deterministically.
@@ -1119,9 +1110,9 @@ class RunStore:
             or ``None`` to derive it here.
         :return bool: True when PID and starttime still identify a process that has
             not exited, by :func:`phasesweep.runtime.supervisor.has_exited`, in the boot
-            and PID namespace the handle was written under, or when the runner lives
-            in a PID namespace this process cannot observe. False when it is provably
-            gone or absent, or observably exited.
+            and PID namespace the handle was written under, or when a runner in another
+            PID namespace still holds its lease. False when it is gone, its lease is free
+            or missing, or it observably exited.
         """
         if handle.launch_state != "spawned" or handle.pid is None or handle.pid_starttime is None:
             return False
@@ -1130,25 +1121,6 @@ class RunStore:
         if view.visibility != "observable":
             return view.visibility == "unobservable"
         return is_same_live_process(handle.pid, handle.pid_starttime)
-
-    def _runner_heartbeat_stale(self, handle: RunHandle) -> bool:
-        """Return whether a spawned runner's heartbeat is missing or too old.
-
-        The runner creates its heartbeat before its spawned identity is durable,
-        so a missing one counts as stale. A host suspend pauses refreshes, so a
-        resumed runner can read stale until its next refresh.
-
-        :param RunHandle handle: Spawned run whose heartbeat is checked.
-        :return bool: Whether no regular heartbeat file exists or its
-            modification time is more than ``RUNNER_HEARTBEAT_STALE_SECONDS`` old.
-        """
-        try:
-            info = os.stat(self.heartbeat_path(handle.run_id), follow_symlinks=False)
-        except OSError:
-            return True
-        if not stat.S_ISREG(info.st_mode):
-            return True
-        return time.time() - info.st_mtime > RUNNER_HEARTBEAT_STALE_SECONDS
 
     def _read_status(self, handle: RunHandle) -> TerminalStatus | None:
         """Read the runner-written terminal status payload.

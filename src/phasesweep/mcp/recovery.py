@@ -41,7 +41,12 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial_dirs import producing_attempts
 from phasesweep.errors import OperatorAction, PhaseSweepError
-from phasesweep.mcp.errors import LAUNCH_LOCK_BUSY, NEW_RUN_RESUMES, live_runner_step
+from phasesweep.mcp.errors import (
+    LAUNCH_LOCK_BUSY,
+    NEW_RUN_RESUMES,
+    live_runner_step,
+    runner_stop_step,
+)
 from phasesweep.mcp.failures import failure_payload
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
@@ -64,9 +69,12 @@ from phasesweep.mcp.snapshots import (
 from phasesweep.runtime.files import private_atomic_write_text
 from phasesweep.runtime.json import json_required, json_text
 from phasesweep.runtime.reaper import (
+    FOREIGN_NAMESPACE_STEP,
+    foreign_pid_namespace_reason,
     is_same_live_process,
     kill_stale_group,
     read_boot_id,
+    recorded_process_blocker,
 )
 from phasesweep.runtime.shutdown import signal_handler_scope
 from phasesweep.runtime.time import utc_now_iso
@@ -155,9 +163,9 @@ def recover_run(
         _recover_pre_spawn_orphan(store, run_id, confirm=confirm, emit=emit)
         return
     handle = _resolve_launch_state(store, handle)
-    # One derivation of the runner serves every decision below: a runner
-    # proven absent from the host cannot come back, and a later reader's
-    # different view must not mix into this recovery.
+    # One derivation of the runner serves every decision below: a runner that
+    # let go of its lease cannot take it back, and a later reader's different
+    # view must not mix into this recovery.
     view = store.runner_view(handle)
     needs = _recovery_needs(store, handle, view)
     if (
@@ -169,15 +177,6 @@ def recover_run(
         return
 
     identity = store.cleanup_identity(handle)
-    if view.visibility == "unobservable":
-        # The recorded PID, start time, and group are numbered in another PID
-        # namespace, where they name unrelated processes: neither a liveness
-        # check nor a signal would mean anything, so nothing is touched.
-        raise RunRecoveryError(
-            f"the runner of {run_id} cannot be inspected from here: {view.reason}",
-            action=OperatorAction.FIX_CONFIG,
-            remediation="Run this command from a host shell outside any sandbox or container.",
-        )
     current_boot = read_boot_id()
     # Without the boot id and, for a runner this host can probe, its start time, a recorded
     # PID may name a reused process, which cleanup must not signal.
@@ -290,6 +289,7 @@ def recover_run(
                 write_status_file(store.status_path(run_id), terminal_status)
             if needs.cleanup_needed or keep_reservation:
                 store.clear_cleanup_uncertain(handle)
+            store.remove_settled_lease(handle)
             if needs.cleanup_needed:
                 emit(
                     f"Cleared cleanup uncertainty for {run_id}; "
@@ -470,16 +470,37 @@ def _require_dead_runner(
     view: RunnerView,
     stop_group: bool = False,
 ) -> None:
-    """Refuse a live runner, then optionally stop its dead runner's process group.
+    """Refuse a live runner, then make sure a dead runner's process group is gone.
 
-    Only a runner this process can observe is probed or signalled.
+    Only a runner this process can observe is probed or signalled. One recorded in another
+    PID namespace is alive while it holds its lease; once it lets go, only the host's initial
+    namespace can prove the rest of its group gone, and nothing is signalled.
 
     :param ProcessIdentity identity: Recorded runner identity.
     :param str run_id: The run being recovered, named in a refusal.
     :param RunnerView view: This recovery's one derivation of the runner.
-    :param bool stop_group: Signal the dead runner's process group until it is gone.
-    :raises RunRecoveryError: The runner is live, or its group survives the signals.
+    :param bool stop_group: Signal an observable dead runner's process group until it is gone.
+    :raises RunRecoveryError: The runner is live, or its group survives or cannot be proven gone.
     """
+    if view.visibility == "unobservable":
+        raise RunRecoveryError(
+            "runner still appears live",
+            action=OperatorAction.RETRY,
+            remediation=f"{runner_stop_step(run_id, None)} Then repeat this recover-run command.",
+        )
+    if view.visibility == "absent" and identity.pid is not None and identity.pid_namespace:
+        blocker = recorded_process_blocker(
+            identity.pid_namespace,
+            processes={identity.pid: identity.pid_starttime},
+            pgids=() if identity.pgid is None else (identity.pgid,),
+        )
+        if blocker is not None:
+            reason = foreign_pid_namespace_reason(identity.pid_namespace, blocker)
+            raise RunRecoveryError(
+                f"the runner group of {run_id} cannot be proven gone from here: {reason}",
+                action=OperatorAction.FIX_CONFIG,
+                remediation=FOREIGN_NAMESPACE_STEP,
+            )
     if view.visibility != "observable":
         return
     host_step = (

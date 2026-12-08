@@ -443,7 +443,7 @@ class PhaseSweepMCP:
             "run_id": handle.run_id,
             "state": state,
             "started_at": handle.started_at,
-            "recovery_required": observation.agent_recovery_required,
+            "recovery_required": observation.recovery_required,
             "runner_observable": not (state == "running" and view.visibility == "unobservable"),
             "failure": response_failure(
                 self._runs,
@@ -768,8 +768,7 @@ class PhaseSweepMCP:
                 if observation.state != "running":
                     continue
                 live.append(inventory_handle)
-                # Refusal advice only: a stale heartbeat never frees the slot.
-                if observation.agent_recovery_required:
+                if observation.recovery_required:
                     recovery_required_run_ids.append(inventory_handle.run_id)
                 if view.visibility == "unobservable":
                     unobservable_run_ids.append(inventory_handle.run_id)
@@ -884,20 +883,17 @@ class PhaseSweepMCP:
             identity = self._runs.cleanup_identity(handle)
             gone = view.visibility == "gone"
             same_boot = identity.boot_id is not None and identity.boot_id == read_boot_id()
-            # A prior boot ("gone") proves the trials gone too; "absent" proves only the
-            # runner's own group gone. Only a same-boot, observable PID is safe to signal.
-            runner_group_gone = (
-                gone
-                or view.visibility == "absent"
-                or (
-                    same_boot
-                    and view.visibility == "observable"
-                    and kill_stale_group(
-                        identity.pid,
-                        identity.pid_starttime,
-                        pgid=identity.pgid,
-                        grace_seconds=RUNNER_STOP_GRACE_SECONDS,
-                    )
+            # A prior boot ("gone") proves the trials gone too. Only a same-boot, observable
+            # PID is safe to signal; a free lease proves only the runner process gone, so its
+            # group is left to recovery's host-side proof.
+            runner_group_gone = gone or (
+                same_boot
+                and view.visibility == "observable"
+                and kill_stale_group(
+                    identity.pid,
+                    identity.pid_starttime,
+                    pgid=identity.pgid,
+                    grace_seconds=RUNNER_STOP_GRACE_SECONDS,
                 )
             )
             with self._runs.transition_lock(handle):
@@ -1277,7 +1273,7 @@ class PhaseSweepMCP:
             return f"Its runner has exited. {stop_for_recovery(handle.run_id)}"
         if view.visibility == "observable":
             return runner_stop_step(handle.run_id, handle.pid)
-        if observation.agent_recovery_required:
+        if observation.recovery_required:
             failure = diagnose(self._runs, handle, view=view, observation=observation).failure
             if failure is not None:
                 return str(failure["remediation"])

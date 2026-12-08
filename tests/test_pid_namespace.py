@@ -1,16 +1,16 @@
-"""PID-namespace binding of process identities: reading, the absence proof, the runner heartbeat, and stale cleanup."""
+"""PID-namespace binding of process identities: reading, the absence proof, the runner lease, and stale cleanup."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import shutil
-import stat
 import subprocess
 import sys
-import threading
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +20,6 @@ import pytest
 import phasesweep.engine.guards as guard_ops
 import phasesweep.engine.run as run_module
 import phasesweep.mcp.recovery as mcp_recovery
-import phasesweep.mcp.runner as mcp_runner
 import phasesweep.mcp.runs as mcp_runs
 import phasesweep.mcp.tools as mcp_tools
 import phasesweep.runtime.reaper as reaper
@@ -48,6 +47,7 @@ from phasesweep.mcp.runs import RunHandle, RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import process as runtime_process
 from phasesweep.runtime.darwin import ProcessInfo
+from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.process import _write_process_identity, run_supervised
 from phasesweep.runtime.reaper import (
     FOREIGN_NAMESPACE_STEP,
@@ -60,17 +60,13 @@ from phasesweep.runtime.reaper import (
     recorded_process_blocker,
     same_pid_namespace,
 )
-from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import cli_refusal_text, make_experiment, reaped_pid
 from tests.ledger_fixtures import tree_snapshot
 from tests.mcp_helpers import (
-    claim_runner_handle,
+    hold_runner_lease,
     live_runs,
-    runner_argv,
-    runner_main,
     side_effect_app,
     stage_dead_run,
-    write_runner_heartbeat,
 )
 
 RECORDED = "pid:[4026539001]@100"
@@ -173,7 +169,7 @@ def test_read_pid_namespace_refuses_procfs_of_another_namespace(
 
 
 def test_a_reused_inode_with_another_pid_1_start_time_is_foreign(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leases: contextlib.ExitStack
 ) -> None:
     """The kernel reuses an ended namespace's inode within seconds, so the inode alone is not the namespace."""
     reused = f"{_link(RECORDED)}@200"
@@ -186,7 +182,9 @@ def test_a_reused_inode_with_another_pid_1_start_time_is_foreign(
     with pytest.raises(ForeignPidNamespaceError, match="cannot be cleaned from here"):
         cleanup_stale_trial_process(_identity(pid_namespace=RECORDED))
 
-    _app, _registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch, reader=reused)
+    _app, _registry, store, handle = _stage_foreign_run(
+        tmp_path, monkeypatch, leases=leases, reader=reused
+    )
     _forbid_reaping(monkeypatch)
     assert store.runner_view(handle).visibility == "unobservable"
     assert store.observe(handle).state == "running"
@@ -569,24 +567,31 @@ def test_absence_proof_tracks_a_real_child_pid_namespace() -> None:
         child.wait(timeout=10)
 
 
-# A run whose runner was recorded in another PID namespace is neither alive nor
-# dead from here: the MCP server reads it on durable evidence alone and never
-# probes, reaps, or signals the numbers it recorded.
+# A run whose runner was recorded in another PID namespace is never probed, reaped
+# or signalled by the numbers it recorded: its runner is alive exactly while it
+# holds its lease, and only recover-run, from the host, settles it once it let go.
+
+
+@pytest.fixture
+def leases() -> Iterator[contextlib.ExitStack]:
+    """Hold runner leases for one test; leaving the stack is those runners' exit."""
+    with contextlib.ExitStack() as stack:
+        yield stack
 
 
 def _stage_foreign_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
+    leases: contextlib.ExitStack | None = None,
     allow_cancel: bool = False,
     cleanup_uncertain: bool = False,
     reader: str = NESTED_READER,
-    heartbeat_age: float | None = 0.0,
 ) -> tuple[PhaseSweepMCP, Registry, RunStore, RunHandle]:
     """Serve the standard experiment from ``reader``'s PID namespace with one run recorded in another.
 
-    The run's heartbeat was refreshed ``heartbeat_age`` seconds ago, as a live runner's
-    is by default; ``None`` leaves it missing.
+    With ``leases`` the runner lives, holding its lease until the stack closes; without,
+    its lease file is free, as a runner that exited leaves it.
     """
     config, app, registry, store = side_effect_app(tmp_path)
     monkeypatch.setattr(reaper, "read_pid_namespace", lambda: reader)
@@ -599,8 +604,11 @@ def _stage_foreign_run(
         allow_cancel=allow_cancel,
         pid_namespace=RECORDED,
     )
-    if heartbeat_age is not None:
-        write_runner_heartbeat(store, handle.run_id, age_seconds=heartbeat_age)
+    lease = hold_runner_lease(store, handle.run_id)
+    if leases is None:
+        lease.close()
+    else:
+        leases.enter_context(lease)
     return app, registry, store, handle
 
 
@@ -611,7 +619,7 @@ def _stage_absent_run(
     allow_cancel: bool = False,
     cleanup_uncertain: bool = False,
 ) -> tuple[PhaseSweepMCP, Registry, RunStore, RunHandle, Path]:
-    """Serve a foreign run from the host's initial namespace, where none of its processes remains.
+    """Serve a foreign run whose runner exited from the host's initial namespace, where none of its processes remains.
 
     :return tuple: Server, registry, store, handle, and the fake ``/proc`` to add blockers to.
     """
@@ -653,59 +661,102 @@ def _forbid_reaping(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_foreign_namespace_runner_reads_running_and_writes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _app, registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch)
-    before = tree_snapshot(registry.state_dir)
-    _forbid_reaping(monkeypatch)
+def _agent_reports(app: PhaseSweepMCP, run_id: str) -> tuple[list[JsonObject], JsonObject]:
+    """Read one run through every read tool: its run from status, await and latest, and its results.
 
-    view = store.runner_view(handle)
-    assert view.visibility == "unobservable"
-    assert view.reason is not None
-    assert RECORDED in view.reason
-    assert store.runner_may_be_alive(handle)
+    :return tuple: The three ``run`` objects, then the results, with ``reason`` from the
+        await under ``"awaited"``.
+    """
+    run = json_object(app.status(run_id=run_id)["run"])
+    awaited = asyncio.run(app.await_run(run_id, timeout_seconds=0))
+    latest = json_object(app.latest_run("srv")["run"])
+    results = app.winners(run_id=run_id)
+    results["awaited"] = awaited["reason"]
+    return [run, json_object(awaited["run"]), latest], results
+
+
+def test_a_runner_holding_its_lease_in_another_namespace_reads_running_and_refuses_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leases: contextlib.ExitStack
+) -> None:
+    """A live runner the server cannot signal reads like any running run; cancel alone refuses."""
+    app, registry, store, handle = _stage_foreign_run(
+        tmp_path, monkeypatch, leases=leases, allow_cancel=True
+    )
+    _forbid_reaping(monkeypatch)
+    _forbid_run_signals(monkeypatch, mcp_recovery, mcp_tools, reaper)
+    with pytest.raises(ExperimentBusyError, match=handle.run_id):
+        app.launch("srv")
+    before = tree_snapshot(registry.state_dir)
+
+    assert store.runner_view(handle).visibility == "unobservable"
     observation = store.observe(handle)
-    assert observation.state == "running"
-    assert not observation.recovery_required
-    assert not observation.snapshot_recovery_required
+    assert (observation.state, observation.recovery_required) == ("running", False)
+    runs, results = _agent_reports(app, handle.run_id)
+    for run in runs:
+        assert (run["state"], run["recovery_required"], run["failure"]) == ("running", False, None)
+    assert results["awaited"] == "timeout"
+    assert results["result_source"] == "current_shared_study"
+    assert results["failure"] is None
     assert live_runs(store) == [handle]
     assert tree_snapshot(registry.state_dir) == before
 
+    with pytest.raises(RunNamespaceMismatchError) as caught:
+        app.cancel(handle.run_id)
+    assert "nothing was signalled" in str(caught.value)
+    assert str(registry.state_dir) not in str(caught.value)
+    assert not store.cleanup_uncertain_path(handle.run_id).exists()
+    assert store.observe(handle).state == "running"
 
-def test_foreign_namespace_runner_holds_its_concurrency_slot(
+
+def test_a_runner_that_let_go_of_its_lease_needs_recovery_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leases: contextlib.ExitStack
+) -> None:
+    """The kernel frees a dead runner's lease, so the next read asks for recovery; the slot stays held."""
+    app, registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch, leases=leases)
+    _forbid_reaping(monkeypatch)
+    _forbid_run_signals(monkeypatch, mcp_recovery, mcp_tools, reaper)
+    assert not store.observe(handle).recovery_required
+
+    leases.close()
+    for _lease_file in ("free", "missing"):
+        with pytest.raises(ExperimentBusyError, match="needs operator recovery"):
+            app.launch("srv")
+        before = tree_snapshot(registry.state_dir)
+        assert store.runner_view(handle).visibility == "absent"
+        assert not store.runner_may_be_alive(handle)
+        runs, results = _agent_reports(app, handle.run_id)
+        for run in runs:
+            assert (run["state"], run["recovery_required"]) == ("running", True)
+            failure = json_object(run["failure"])
+            assert failure["code"] == "cleanup_uncertain"
+            assert "exited without writing a final status" in str(failure["remediation"])
+            assert "phasesweep mcp recover-run" in str(failure["remediation"])
+        assert results["awaited"] == "recovery_required"
+        assert results["result_source"] == "terminal_snapshot_unavailable"
+        assert live_runs(store) == [handle]
+        assert tree_snapshot(registry.state_dir) == before
+        # A lease file removed by hand leaves the runner just as unprovable.
+        store.launch_lease_path(handle.run_id).unlink(missing_ok=True)
+
+
+def test_only_recover_run_settles_a_released_runner_and_its_status_outlives_the_host_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, _registry, _store, handle = _stage_foreign_run(tmp_path, monkeypatch)
-
-    with pytest.raises(ExperimentBusyError) as caught:
-        app.launch("srv")
-
-    assert handle.run_id in str(caught.value)
-
-
-def test_a_blocker_between_reads_never_reads_failed_and_never_unsettles_a_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The absence proof is not monotonic, so only recover-run settles, and its status outlives any later proof."""
+    """A free lease proves only the runner process gone; recover-run still proves its group gone from the host."""
     app, registry, store, handle, proc = _stage_absent_run(tmp_path, monkeypatch)
     _forbid_run_signals(monkeypatch, mcp_recovery, mcp_tools, reaper)
-
-    first = app.status(run_id=handle.run_id)["run"]
     _add_runner_blocker(proc, handle)
-    second = app.status(run_id=handle.run_id)["run"]
+    before = tree_snapshot(registry.state_dir)
 
-    assert (first["state"], first["recovery_required"], first["runner_observable"]) == (
-        "running",
-        True,
-        True,
-    )
-    assert (second["state"], second["runner_observable"]) == ("running", False)
-    assert live_runs(store) == [handle]
+    with pytest.raises(RunRecoveryError, match="host process"):
+        recover_run(registry.state_dir, handle.run_id, confirm=True, emit=lambda _m: None)
+    assert tree_snapshot(registry.state_dir) == before
+    assert app.status(run_id=handle.run_id)["run"]["state"] == "running"
 
     shutil.rmtree(proc / "900")
     recover_run(registry.state_dir, handle.run_id, confirm=True, emit=lambda _m: None)
     assert store.observe(handle).state == "failed"
+    assert not store.launch_lease_path(handle.run_id).exists()
 
     _add_runner_blocker(proc, handle)
     settled = app.status(run_id=handle.run_id)["run"]
@@ -713,165 +764,22 @@ def test_a_blocker_between_reads_never_reads_failed_and_never_unsettles_a_run(
     assert settled["recovery_required"] is False
 
 
-@pytest.mark.parametrize(
-    ("heartbeat_age", "stale"),
-    [
-        pytest.param(5.0, False, id="fresh"),
-        pytest.param(mcp_runs.RUNNER_HEARTBEAT_STALE_SECONDS + 30.0, True, id="stale"),
-        pytest.param(None, True, id="missing"),
-    ],
-)
-def test_a_stale_heartbeat_asks_for_recovery_without_settling_the_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heartbeat_age: float | None, stale: bool
-) -> None:
-    """A stopped heartbeat is reported to the agent as recovery; it frees, writes and signals nothing."""
-    app, registry, store, handle = _stage_foreign_run(
-        tmp_path, monkeypatch, heartbeat_age=heartbeat_age
-    )
-    _forbid_reaping(monkeypatch)
-    _forbid_run_signals(monkeypatch, mcp_recovery, mcp_tools, reaper)
-    before = tree_snapshot(registry.state_dir)
-
-    observation = store.observe(handle)
-    run = app.status(run_id=handle.run_id)["run"]
-    awaited = asyncio.run(app.await_run(handle.run_id, timeout_seconds=0))
-    latest = app.latest_run("srv")["run"]
-    results = app.winners(run_id=handle.run_id)
-
-    assert observation.runner_heartbeat_stale is stale
-    # Durable evidence alone decides state and recovery; only agent reports carry the guess.
-    assert (observation.state, observation.recovery_required) == ("running", False)
-    for reported in (run, awaited["run"], latest):
-        assert (reported["state"], reported["recovery_required"]) == ("running", stale)
-        assert reported["runner_observable"] is False
-        if stale:
-            assert reported["failure"]["code"] == "cleanup_uncertain"
-            assert "heartbeat is stale" in reported["failure"]["remediation"]
-            assert "phasesweep mcp recover-run" in reported["failure"]["remediation"]
-        else:
-            assert reported["failure"] is None
-    assert awaited["reason"] == ("recovery_required" if stale else "timeout")
-    assert results["result_source"] == "current_shared_study"
-    assert results["failure"] == run["failure"]
-    assert live_runs(store) == [handle]
-    assert tree_snapshot(registry.state_dir) == before
-
-
-def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A reader in another PID namespace never finds a reported runner without a heartbeat.
-
-    The heartbeat exists before the identity write and the launch-ready byte, keeps
-    refreshing while the runner works, and stops when the runner exits, staying
-    with the run's records.
-    """
-    store = RunStore(tmp_path / "state")
-    run_id = "r-heartbeat"
-    started_at = utc_now_iso()
-    claim_runner_handle(
-        store,
-        run_id=run_id,
-        config_sha256="a" * 64,
-        config_path=tmp_path / "exp.yaml",
-        started_at=started_at,
-        experiment_id="cancel_me",
-    )
-    heartbeat = store.heartbeat_path(run_id)
-    interval = 0.01
-    monkeypatch.setattr(mcp_runner, "RUNNER_HEARTBEAT_INTERVAL_SECONDS", interval)
-    observed: dict[str, bool] = {}
-    real_handshake = mcp_runner._complete_launch_handshake
-
-    def persist_identity(**_kwargs: object) -> RunHandle:
-        # The real write needs this process's /proc identity, which a sandbox can hide.
-        observed["at_identity"] = heartbeat.is_file()
-        pending = store.get(run_id)
-        assert pending is not None
-        return pending
-
-    def report_ready(ready_fd: int, ack_fd: int, lease_fd: int) -> None:
-        observed["at_ready"] = heartbeat.is_file()
-        real_handshake(ready_fd, ack_fd, lease_fd)
-
-    def await_refresh(*_args: object, **_kwargs: object) -> None:
-        aged = int(time.time()) - 3600
-        os.utime(heartbeat, (aged, aged))
-        deadline = time.monotonic() + 10
-        while heartbeat.stat().st_mtime < aged + 60:
-            assert time.monotonic() < deadline, "the runner never refreshed its heartbeat"
-            time.sleep(interval)
-        raise ValueError("stop once the heartbeat has refreshed")
-
-    monkeypatch.setattr(mcp_runner, "_persist_spawned_handle", persist_identity)
-    monkeypatch.setattr(mcp_runner, "_complete_launch_handshake", report_ready)
-    monkeypatch.setattr(RunStore, "load_config_snapshot", await_refresh)
-    ready_read, ready_write = os.pipe()
-    ack_read, ack_write = os.pipe()
-    assert os.write(ack_write, b"A") == 1
-    os.close(ack_write)
-    lease_fd = os.open(os.devnull, os.O_RDONLY)
-    try:
-        with pytest.raises(RuntimeError, match="stop once the heartbeat has refreshed"):
-            runner_main(
-                [
-                    *runner_argv(store, run_id),
-                    "--launch-ready-fd",
-                    str(ready_write),
-                    "--launch-ack-fd",
-                    str(ack_read),
-                    "--launch-lease-fd",
-                    str(lease_fd),
-                ],
-                cwd=tmp_path,
-            )
-        os.set_blocking(ready_read, False)
-        assert os.read(ready_read, 1) == b"R"
-    finally:
-        os.close(ready_read)
-        if "at_ready" not in observed:
-            # The handshake closes its own descriptors only once it runs.
-            for fd in (ready_write, ack_read, lease_fd):
-                os.close(fd)
-
-    assert observed == {"at_identity": True, "at_ready": True}
-    assert store.status_path(run_id).is_file()
-    assert stat.S_IMODE(heartbeat.stat().st_mode) == 0o600
-    assert "phasesweep-runner-heartbeat" not in {thread.name for thread in threading.enumerate()}
-    stopped = int(time.time()) - 3600
-    os.utime(heartbeat, (stopped, stopped))
-    time.sleep(interval * 10)
-    assert heartbeat.stat().st_mtime == stopped
-
-
-@pytest.mark.parametrize("heartbeat_age", [0.0, None], ids=["fresh", "missing"])
-def test_cancel_refuses_foreign_namespace_without_signalling_or_marker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heartbeat_age: float | None
-) -> None:
-    app, registry, store, handle = _stage_foreign_run(
-        tmp_path, monkeypatch, allow_cancel=True, heartbeat_age=heartbeat_age
-    )
-    _forbid_run_signals(monkeypatch, mcp_tools)
-
-    with pytest.raises(RunNamespaceMismatchError, match="PID namespace") as caught:
-        app.cancel(handle.run_id)
-
-    assert "nothing was signalled" in str(caught.value)
-    assert "await_run" in str(caught.value)
-    assert "If get_run_status reports recovery_required, stop monitoring" in str(caught.value)
-    assert "phasesweep mcp recover-run" in str(caught.value)
-    assert str(registry.state_dir) not in str(caught.value)
-    assert not store.cleanup_uncertain_path(handle.run_id).exists()
-    assert store.observe(handle).state == "running"
-
-
-@pytest.mark.parametrize("heartbeat_age", [0.0, None], ids=["fresh", "missing"])
+@pytest.mark.parametrize("alive", [False, True], ids=["released", "held"])
 @pytest.mark.parametrize("reader", [NESTED_READER, INITIAL_READER])
 def test_recover_run_refuses_a_runner_it_cannot_prove_gone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, heartbeat_age: float | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    leases: contextlib.ExitStack,
+    reader: str,
+    alive: bool,
 ) -> None:
+    """A held lease is a live runner; a free one still needs the host to prove its group gone."""
     _app, registry, _store, handle = _stage_foreign_run(
-        tmp_path, monkeypatch, cleanup_uncertain=True, reader=reader, heartbeat_age=heartbeat_age
+        tmp_path,
+        monkeypatch,
+        leases=leases if alive else None,
+        cleanup_uncertain=True,
+        reader=reader,
     )
     if reader == INITIAL_READER:
         _add_runner_blocker(_fake_proc(tmp_path / "fake", monkeypatch), handle)
@@ -882,10 +790,14 @@ def test_recover_run_refuses_a_runner_it_cannot_prove_gone(
         with pytest.raises(RunRecoveryError) as caught:
             recover_run(registry.state_dir, handle.run_id, confirm=confirm, emit=lambda _m: None)
         message = str(caught.value)
+        assert "kill -9" not in message
+        if alive:
+            assert caught.value.action is OperatorAction.RETRY
+            assert "runner still appears live" in message
+            continue
         assert caught.value.action is OperatorAction.FIX_CONFIG
         assert RECORDED in message
         assert reader in message
-        assert "kill -9" not in message
         if reader == INITIAL_READER:
             assert "host process(es) 900" in message
 
@@ -919,6 +831,7 @@ def test_recover_run_settles_an_absent_runner_without_signalling(
     assert terminal["error_class"] == "RunnerExitedWithoutStatus"
     assert terminal["cleanup_confirmed"] is True
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
+    assert not store.launch_lease_path(handle.run_id).exists()
     observation = store.observe(handle)
     assert observation.state == "failed"
     assert not observation.recovery_required
