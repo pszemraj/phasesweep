@@ -210,6 +210,20 @@ class OutsideSweepCancelRefusedError(McpToolError):
         )
 
 
+class NeverRunError(McpToolError):
+    """Raised when a read names an experiment whose sweep never ran, by MCP or outside it."""
+
+    def __init__(self, experiment_id: str) -> None:
+        """Say there is nothing to read.
+
+        :param str experiment_id: Catalog id passed as the run id.
+        """
+        super().__init__(
+            f"experiment {experiment_id!r} has never run: it has no MCP run and no sweep on "
+            "disk. Report that; launch it only at the user's request."
+        )
+
+
 class LockProbeUnavailableError(McpToolError):
     """Raised when a read cannot probe whether a sweep outside MCP holds an experiment's lock."""
 

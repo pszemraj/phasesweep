@@ -30,6 +30,7 @@ from phasesweep.engine.read import GenerationSelection, _read_generation_selecti
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
     LockProbeUnavailableError,
+    NeverRunError,
     RunPersistentStateUnavailableError,
     UnknownExperimentError,
 )
@@ -203,11 +204,14 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
 
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The lock directory cannot be probed.
+    :raises NeverRunError: Nothing holds the lock and no generation was ever claimed.
     :raises RunPersistentStateUnavailableError: The study or the generation's config is
         unreadable.
     :return _OutsideRead: The read.
     """
     sweep = probe_outside_sweep(entry)
+    if not sweep.found:
+        raise NeverRunError(entry.id)
     current = sweep.selection.current_id
     catalog_experiment = entry.experiment
     if current is None:
@@ -253,6 +257,7 @@ def outside_status(entry: RegisteredExperiment) -> JsonObject:
 
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The lock directory cannot be probed.
+    :raises NeverRunError: The experiment never ran.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.
     """
@@ -273,6 +278,7 @@ def outside_winners(entry: RegisteredExperiment) -> JsonObject:
 
     :param RegisteredExperiment entry: The experiment, whose current policy sets visibility.
     :raises LockProbeUnavailableError: The lock directory cannot be probed.
+    :raises NeverRunError: The experiment never ran.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.
     """

@@ -32,6 +32,7 @@ from phasesweep.engine.state import (
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
     CatalogError,
+    NeverRunError,
     OutsideSweepCancelRefusedError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
@@ -994,6 +995,15 @@ def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapsh
 
     assert app.latest_run("srv")["run"]["run_id"] == "srv"
     assert app.status(run_id=run_id)["result_source"] == "frozen_run_snapshot"
+
+
+def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: Path) -> None:
+    """With no MCP run, no held lock and no generation, latest finds nothing and a read refuses."""
+    app, _registry, _store = make_mcp_app(write_srv_catalog(tmp_path, write_srv_config(tmp_path)))
+
+    assert app.latest_run("srv")["found"] is False
+    with pytest.raises(NeverRunError, match="has never run"):
+        app.status(run_id="srv")
 
 
 def test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id(
