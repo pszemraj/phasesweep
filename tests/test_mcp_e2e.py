@@ -15,9 +15,9 @@ import pytest
 
 from phasesweep.mcp import agent_prompt_text
 from phasesweep.mcp.errors import (
-    ConcurrencyLimitError,
     ExperimentBusyError,
     LaunchInProgressError,
+    SweepsRunningError,
 )
 from phasesweep.mcp.server import CATALOG_RESOURCE_URI, PROMPT_RUN_AND_MONITOR, _safe_tool
 from phasesweep.mcp.tool_names import (
@@ -200,7 +200,8 @@ def test_launch_then_cancel_from_restarted_server_then_relaunch(tmp_path: Path) 
             cancel_mcp_run_quietly(app, second_run_id)
 
 
-def test_global_concurrency_cap_serializes_sweeps(tmp_path: Path) -> None:
+def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:
+    """A different experiment waits for a live MCP sweep, named by run_id, and starts once it ends."""
     trainer = copy_fake_train(tmp_path)
     catalog = write_mcp_config_catalog(
         tmp_path,
@@ -210,19 +211,18 @@ def test_global_concurrency_cap_serializes_sweeps(tmp_path: Path) -> None:
         },
         allow=ALLOW_SIDE_EFFECTS,
         filename="multi.catalog.yaml",
-    )  # default max_concurrent_runs == 1
+    )
     app, _registry, _store = make_mcp_app(catalog)
 
     run_a = app.launch("slowa")["run_id"]
     run_b = None
     try:
         assert wait_for_mcp_running_trial(app, run_a, timeout=30) == "running"
-        # A *different* experiment cannot start while one sweep is live (single-GPU cap).
-        with pytest.raises(ConcurrencyLimitError, match="max_concurrent_runs=1") as exc_info:
+        with pytest.raises(SweepsRunningError) as exc_info:
             app.launch("slowb")
-        assert run_a in str(exc_info.value)
+        assert f"run_id {run_a!r} ('slowa')" in str(exc_info.value)
         assert "await_run" in str(exc_info.value)
-        # Freeing the slot lets the other experiment launch.
+        # Once the first sweep ends, the other experiment launches.
         assert app.cancel(run_a)["state"] == "cancelled"
         result = app.launch("slowb")
         run_b = result["run_id"]

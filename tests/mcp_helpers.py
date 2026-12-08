@@ -89,13 +89,9 @@ def write_mcp_catalog(
     allow: Mapping[str, bool] | None = None,
     cwd: Mapping[str, Path] | None = None,
     visible_params: Mapping[str, object] | None = None,
-    max_concurrent_runs: int | None = None,
     filename: str = "catalog.yaml",
 ) -> Path:
-    lines = [f"state_dir: {tmp_path}/state"]
-    if max_concurrent_runs is not None:
-        lines.append(f"max_concurrent_runs: {max_concurrent_runs}")
-    lines.append("experiments:")
+    lines = [f"state_dir: {tmp_path}/state", "experiments:"]
     for entry_id, config in entries.items():
         lines += [f"  - id: {entry_id}", f"    config: {config}"]
         if cwd is not None and entry_id in cwd:

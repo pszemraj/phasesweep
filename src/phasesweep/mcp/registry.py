@@ -17,7 +17,7 @@ from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from phasesweep.config.common import ConfigInt, _validate_safe_name
+from phasesweep.config.common import _validate_safe_name
 from phasesweep.config.io import (
     describe_validation_error,
     load_experiment_bytes,
@@ -33,7 +33,7 @@ from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
     CatalogEntryInvalidError,
     CatalogError,
-    RunCapacityUnknownError,
+    RunStateUnknownError,
     StateDirChangedError,
     UnknownExperimentError,
 )
@@ -169,7 +169,6 @@ class _Catalog(_CatalogModel):
     """Top-level catalog file: a server state dir plus one or more entries."""
 
     state_dir: Path
-    max_concurrent_runs: ConfigInt = Field(default=1, ge=1)
     experiments: list[_Entry] = Field(min_length=1)
 
 
@@ -287,7 +286,7 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
                     if record.run_id is None or not store.is_pre_spawn_orphan(record.run_id)
                 }
             if blocking:
-                raise CatalogError(str(RunCapacityUnknownError(blocking)))
+                raise CatalogError(str(RunStateUnknownError(blocking)))
     except UnsupportedStateFormatError as exc:
         raise CatalogError(
             f"state_dir is not usable: {exc}", suggestion=FRESH_STATE_DIR_STEP
@@ -585,7 +584,6 @@ class Registry:
     """Loaded catalog, including failures retained for retry and cancellation."""
 
     state_dir: Path
-    max_concurrent_runs: int
     catalog_path: Path
     catalog_sha256: str
     failures: tuple[CatalogCheckEntry, ...]
@@ -653,7 +651,6 @@ class Registry:
         return cls(
             state_dir=state_dir,
             _items=items,
-            max_concurrent_runs=catalog.max_concurrent_runs,
             catalog_path=catalog_path.absolute(),
             catalog_sha256=catalog_sha256,
             failures=failures,

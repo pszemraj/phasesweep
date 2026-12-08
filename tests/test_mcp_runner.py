@@ -49,7 +49,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
 )
 from phasesweep.mcp import runner as mcp_runner
-from phasesweep.mcp.errors import NEW_RUN_RESUMES, ConcurrencyLimitError
+from phasesweep.mcp.errors import NEW_RUN_RESUMES, SweepsRunningError
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
@@ -167,14 +167,14 @@ def _spawned_runner(
     ["corrupt-interior", pytest.param("permission-denied", marks=requires_nonroot)],
 )
 @pytest.mark.integration
-def test_damaged_storage_recovery_restores_catalog_capacity(
+def test_damaged_storage_recovery_unblocks_launches(
     tmp_path: Path, damage: str, history: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Repairing a pre-launch ledger failure must let operator recovery release its slot.
+    """Repairing a pre-launch ledger failure must let operator recovery unblock launches.
 
     Torn or malformed final records are repaired before writes. Interior
     corruption cannot be an in-flight append, and permission denial prevents
-    repair; both require operator restoration before recovery releases capacity.
+    repair; both require operator restoration before recovery settles the run.
     """
     published = history != "fresh"
     from_phase = "q" if history == "resume" else None
@@ -293,8 +293,11 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
         observation = store.observe(handle)
         assert observation.state == "running"
         assert observation.recovery_required
-        with pytest.raises(ConcurrencyLimitError):
+        # Its trials may outlive the runner's marker, so another experiment waits for recovery.
+        with pytest.raises(SweepsRunningError) as beside_dead_runner:
             app.launch("other")
+        assert f"run_id {run_id!r} ('t')" in str(beside_dead_runner.value)
+        assert f"For a run that needs recovery ({run_id!r})" in str(beside_dead_runner.value)
 
         state_dir = tmp_path / "state"
         for confirm in (False, True):

@@ -457,7 +457,7 @@ class RunStore:
 
     @contextlib.contextmanager
     def launch_lock(self) -> Iterator[bool]:
-        """Try to hold the shared, nonblocking launch lock across capacity checks and spawn.
+        """Try to hold the shared, nonblocking launch lock across the launch checks and spawn.
 
         The file lock serializes threads and servers sharing this state directory.
 
@@ -860,7 +860,9 @@ class RunStore:
         """Read and classify one run without mutating its persisted evidence.
 
         A dead or unverifiable runner without terminal evidence stays running until recovery
-        reconciles its cleanup, so its capacity stays reserved.
+        reconciles its cleanup: its trials may still run after its locks and sweep marker are
+        gone, so it keeps blocking a launch of its experiment and, through the sweep guard,
+        of any other whose config does not set ``allow_concurrent_sweeps``.
 
         :param RunHandle handle: Run whose state and recovery facts are needed.
         :param RunnerView | None view: Runner visibility already derived for this decision.
@@ -947,7 +949,7 @@ class RunStore:
     def mark_cleanup_uncertain(
         self, handle: RunHandle, *, failure: Mapping[str, object] | None = None
     ) -> None:
-        """Persist unconfirmed process-group cleanup to reserve capacity until cleanup is settled.
+        """Persist unconfirmed process-group cleanup, so the run keeps blocking launches until it is settled.
 
         :param RunHandle handle: Run handle whose cleanup is uncertain.
         :param Mapping[str, object] | None failure: Operator failure retained for readers that cannot inspect the runner.

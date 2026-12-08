@@ -2,7 +2,6 @@
 #   phasesweep mcp serve --catalog examples/tiny_decoder_enwik8/catalog.yaml
 
 state_dir: /tmp/phasesweep-mcp-tiny-decoder-enwik8/state
-max_concurrent_runs: 1
 experiments:
   - id: tiny-decoder-enwik8-hparams
     config: ./mcp_experiment.yaml

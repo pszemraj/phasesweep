@@ -44,7 +44,6 @@ from phasesweep.mcp.errors import (
     CatalogError,
     CatalogReloadRefusal,
     CatalogReloadRefusedError,
-    ConcurrencyLimitError,
     ConfigChangedError,
     ExperimentBusyError,
     InvalidPhaseError,
@@ -55,12 +54,12 @@ from phasesweep.mcp.errors import (
     PermissionDeniedError,
     ResumeNotReadyError,
     ResumePublicationUnusableError,
-    RunCapacityUnknownError,
     RunLaunchUnsettledError,
     RunNamespaceMismatchError,
     RunnerExitedBeforeReceiptError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
+    RunStateUnknownError,
     StateDirChangedError,
     SweepsRunningError,
     UnknownExperimentError,
@@ -302,10 +301,9 @@ class PhaseSweepMCP:
                     self._registry = reloaded
                     self._reload_refusal = None
                     log.info(
-                        "reloaded catalog %s: %d experiments, max_concurrent_runs=%d",
+                        "reloaded catalog %s: %d experiments",
                         reloaded.catalog_path,
                         len(reloaded),
-                        reloaded.max_concurrent_runs,
                     )
                     return reloaded, None
                 refusal = _CatalogReloadRefusal.from_failures(reloaded.failures)
@@ -748,13 +746,21 @@ class PhaseSweepMCP:
                 return snapshot, "frozen_run_snapshot"
         return None, "current_shared_study" if live else "terminal_snapshot_unavailable"
 
-    def _sweeps_running(self, reg: RegisteredExperiment) -> SweepsRunningError | None:
+    def _sweeps_running(
+        self, reg: RegisteredExperiment, live: Sequence[RunHandle], recovery_required: Sequence[str]
+    ) -> SweepsRunningError | None:
         """Refuse, before a spawn, a launch the sweep guard would refuse in the runner.
 
+        This state's live runs count as well as the markers: a runner spawned a moment ago has
+        not taken its marker yet, and a dead runner awaiting recovery may still have trials
+        on the GPUs after its marker is gone.
+
         :param RegisteredExperiment reg: The experiment to launch; only its config's setting counts.
+        :param Sequence[RunHandle] live: This state's runs observed running.
+        :param Sequence[str] recovery_required: Run ids among ``live`` that need recovery.
         :raises McpToolError: The lock directory cannot be read.
-        :return SweepsRunningError | None: The refusal, naming this state's MCP runs by run id,
-            or ``None`` when the launch may start.
+        :return SweepsRunningError | None: The refusal, naming this state's runs by run id and
+            catalog id, or ``None`` when the launch may start.
         """
         if reg.experiment.allow_concurrent_sweeps:
             return None
@@ -763,19 +769,16 @@ class PhaseSweepMCP:
         except BUSY_PROBE_ERRORS as exc:
             log.info("sweep marker probe failed for experiment=%s: %s", reg.id, exc)
             raise McpToolError(LOCK_DIR_UNUSABLE) from None
-        if not sweeps:
+        blockers: dict[str | None, str] = {
+            handle.run_id: handle.experiment_id
+            for handle in sorted(live, key=lambda item: (item.started_at, item.run_id))
+        }
+        others = [sweep.experiment for sweep in sweeps if sweep.generation_id not in blockers]
+        if not blockers and not others:
             return None
         return SweepsRunningError(
-            [
-                (
-                    sweep.generation_id
-                    if sweep.generation_id is not None
-                    and self._runs.get(sweep.generation_id) is not None
-                    else None,
-                    sweep.experiment,
-                )
-                for sweep in sweeps
-            ]
+            [*blockers.items(), *((None, name) for name in dict.fromkeys(others))],
+            recovery_required=recovery_required,
         )
 
     def launch(self, experiment_id: str, from_phase: str | None = None) -> JsonObject:
@@ -795,10 +798,10 @@ class PhaseSweepMCP:
             holds its lock.
         :raises McpToolError: The lock directory is unusable or the experiment's lock file
             unreadable, so the runner would fail its preflight.
-        :raises ConcurrencyLimitError: The server is at ``max_concurrent_runs``.
-        :raises SweepsRunningError: Another sweep runs on this machine and the experiment's
-            config does not set ``allow_concurrent_sweeps``.
-        :raises RunCapacityUnknownError: A run record is unreadable.
+        :raises SweepsRunningError: Another sweep runs on this machine, or another of this
+            state's runs is live, and the experiment's config does not set
+            ``allow_concurrent_sweeps``.
+        :raises RunStateUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
         :raises RunnerExitedBeforeReceiptError: The runner exited before its launch receipt.
         :raises McpToolError: This server's PID namespace is unreadable.
@@ -818,7 +821,7 @@ class PhaseSweepMCP:
             if from_phase not in reg.phase_names:
                 raise InvalidPhaseError(experiment_id, from_phase)
             self._require_resume_ready(reg, from_phase)
-        # Hold the launch lock across inventory, capacity checks and spawn.
+        # Hold the launch lock across inventory, the busy and sweep checks, and spawn.
         with self._runs.launch_lock() as acquired:
             if not acquired:
                 raise LaunchInProgressError()
@@ -838,7 +841,7 @@ class PhaseSweepMCP:
             if abandoned:
                 handles, unreadable = self._runs.launch_inventory()
             if unreadable:
-                raise RunCapacityUnknownError(unreadable)
+                raise RunStateUnknownError(unreadable)
             live: list[RunHandle] = []
             recovery_required_run_ids: list[str] = []
             for inventory_handle in handles:
@@ -869,19 +872,8 @@ class PhaseSweepMCP:
                 ) from None
             if lock_held:
                 raise ExperimentBusyError(experiment_id, None)
-            if len(live) >= registry.max_concurrent_runs:
-                blocking_run_ids = [
-                    handle.run_id
-                    for handle in sorted(live, key=lambda item: (item.started_at, item.run_id))
-                ]
-                raise ConcurrencyLimitError(
-                    len(live),
-                    registry.max_concurrent_runs,
-                    blocking_run_ids,
-                    recovery_required_run_ids=recovery_required_run_ids,
-                )
             # The runner's own marker would refuse it at preflight; the operator alone opts in.
-            sweeps_running = self._sweeps_running(reg)
+            sweeps_running = self._sweeps_running(reg, live, recovery_required_run_ids)
             if sweeps_running is not None:
                 raise sweeps_running
             config_bytes = self._current_config_bytes(reg, refusal)

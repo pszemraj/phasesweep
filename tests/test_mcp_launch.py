@@ -36,8 +36,8 @@ from phasesweep.mcp.errors import (
     PermissionDeniedError,
     ResumeNotReadyError,
     ResumePublicationUnusableError,
-    RunCapacityUnknownError,
     RunnerExitedBeforeReceiptError,
+    RunStateUnknownError,
     SweepsRunningError,
 )
 from phasesweep.mcp.registry import Registry
@@ -369,11 +369,11 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
         assert unreadable_records == {UnreadableRecord(name, name) for name in unreadable_ids}
         return
 
-    with pytest.raises(RunCapacityUnknownError) as refused:
+    with pytest.raises(RunStateUnknownError) as refused:
         app.launch("srv")
 
     message = str(refused.value)
-    assert "cannot prove launch capacity: the MCP state has 1 unreadable or orphaned" in message
+    assert "cannot tell which runs are live: the MCP state has 1 unreadable or orphaned" in message
     assert f"Unreadable or orphaned: {listed}." in message
     # A trial carries the run id in its arguments only when its command uses {trial_dir}, and
     # the listing by environment prints PIDs alone, never the environment it matched.

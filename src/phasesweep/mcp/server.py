@@ -943,8 +943,9 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "ends with this server's sandbox. Never launch a replacement run on your own. "
         "Never retry permission refusals. Retry a config-changed refusal once; report an "
         "invalid-catalog or changed-state_dir refusal to the operator and wait for the fix. "
-        "For capacity refusals, await healthy named blockers; report blockers requiring "
-        "recovery to the operator before retrying.",
+        "When another sweep is running, await a named run_id or wait for the named "
+        "experiment; report runs requiring recovery to the operator before retrying, and "
+        "never edit a config to allow concurrent sweeps.",
         read_only=False,
         idempotent=False,
         open_world=True,

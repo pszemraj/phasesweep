@@ -14,7 +14,6 @@ from phasesweep.mcp.runs import UnreadableRecord
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 from phasesweep.runtime.terminal import command_line, plural
 
-_MAX_CAPACITY_BLOCKING_RUN_IDS = 5
 _MAX_LISTED_UNREADABLE_RECORDS = 5
 
 CatalogReloadRefusal: TypeAlias = Literal["invalid", "state_dir_changed"]
@@ -23,11 +22,15 @@ CatalogReloadRefusal: TypeAlias = Literal["invalid", "state_dir_changed"]
 NEW_RUN_RESUMES = "a new run of this experiment keeps its finished trials"
 
 
-def sweeps_running_text(blockers: Sequence[tuple[str | None, str]]) -> str:
+def sweeps_running_text(
+    blockers: Sequence[tuple[str | None, str]], *, recovery_required: Collection[str] = ()
+) -> str:
     """Name the sweeps a launch would compete with and the two ways out, for the agent.
 
     :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if it is
         one of this state's runs, and its experiment.
+    :param Collection[str] recovery_required: Run ids among the blockers whose runner died
+        before its cleanup was confirmed, which only operator recovery ends.
     :return str: The refusal.
     """
     named = ", ".join(
@@ -36,12 +39,18 @@ def sweeps_running_text(blockers: Sequence[tuple[str | None, str]]) -> str:
     )
     one = len(blockers) <= 1
     follow = " await_run follows a run_id." if any(run_id for run_id, _ in blockers) else ""
+    recover = ", ".join(repr(run_id) for run_id, _ in blockers if run_id in recovery_required)
+    if recover:
+        follow += (
+            f" For a run that needs recovery ({recover}), ask the operator to "
+            f"{recover_run_step('RUN_ID')}."
+        )
     return (
         f"Another sweep is running on this machine{f': {named}' if named else ''}; two sweeps "
-        "compete for the same "
-        f"GPUs and memory. Launch again once {'it ends' if one else 'they end'}.{follow} Or ask "
-        "the operator to set `allow_concurrent_sweeps: true` in this experiment's config and "
-        "give each sweep its own `gpu_ids`; never edit the config yourself."
+        f"compete for the same GPUs and memory. Launch again once "
+        f"{'it ends' if one else 'they end'}.{follow} Or ask the operator to set "
+        "`allow_concurrent_sweeps: true` in this experiment's config and give each sweep its "
+        "own `gpu_ids`; never edit the config yourself."
     )
 
 
@@ -435,60 +444,26 @@ class ExperimentBusyError(McpToolError):
 class SweepsRunningError(McpToolError):
     """Raised when a launch would start beside another sweep and its config does not opt in."""
 
-    def __init__(self, blockers: Sequence[tuple[str | None, str]]) -> None:
+    def __init__(
+        self, blockers: Sequence[tuple[str | None, str]], *, recovery_required: Collection[str] = ()
+    ) -> None:
         """Name the running sweeps and the two ways out.
 
         :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if
             it is one of this state's runs, and its experiment.
+        :param Collection[str] recovery_required: Blocking run ids that need operator recovery.
         """
-        super().__init__(sweeps_running_text(blockers))
+        super().__init__(sweeps_running_text(blockers, recovery_required=recovery_required))
 
 
-class ConcurrencyLimitError(McpToolError):
-    """Raised when launching would exceed the server's max concurrent runs."""
-
-    def __init__(
-        self,
-        running: int,
-        limit: int,
-        blocking_run_ids: Sequence[str],
-        *,
-        recovery_required_run_ids: Sequence[str] = (),
-    ) -> None:
-        """Create a concurrency-limit tool error.
-
-        :param int running: Number of currently live runs.
-        :param int limit: Configured maximum number of concurrent runs.
-        :param Sequence[str] blocking_run_ids: Live run ids the agent can await.
-        :param Sequence[str] recovery_required_run_ids: Blockers requiring operator recovery.
-        """
-        recovery_ids = set(recovery_required_run_ids)
-        ordered = sorted(
-            dict.fromkeys(blocking_run_ids), key=lambda run_id: run_id not in recovery_ids
-        )
-        shown = ordered[:_MAX_CAPACITY_BLOCKING_RUN_IDS]
-        blockers = ", ".join(repr(run_id) for run_id in shown)
-        omitted = max(0, running - len(shown))
-        omitted_note = f" ({omitted} more active)" if omitted else ""
-        if recovery_ids:
-            needs_recovery = ", ".join(repr(run_id) for run_id in shown if run_id in recovery_ids)
-            advice = (
-                f"Ask the operator to {recover_run_step('RUN_ID')} for each run that needs "
-                f"recovery: {needs_recovery}."
-            )
-        else:
-            advice = "Call await_run on one, and launch again once it is terminal."
-        super().__init__(
-            f"concurrency limit reached (max_concurrent_runs={limit}); blocking run_ids: "
-            f"{blockers}{omitted_note}. {advice}"
-        )
-
-
-class RunCapacityUnknownError(McpToolError):
-    """Raised when persisted run records cannot prove launch capacity."""
+class RunStateUnknownError(McpToolError):
+    """Raised when persisted run records cannot show which runs are live."""
 
     def __init__(self, unreadable: Collection[UnreadableRecord]) -> None:
-        """Create a fail-closed capacity error without exposing state paths.
+        """Create a fail-closed launch refusal without exposing state paths.
+
+        An unreadable record may belong to a dead runner whose trials still run, which neither
+        the experiment lock nor a sweep marker shows, so no launch may start beside it.
 
         :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records
             that are not abandoned launch preparations.
@@ -518,7 +493,7 @@ class RunCapacityUnknownError(McpToolError):
                 f"state directory{file_note}."
             )
         super().__init__(
-            "cannot prove launch capacity: the MCP state has "
+            "cannot tell which runs are live: the MCP state has "
             f"{plural(len(unreadable), 'unreadable or orphaned run record')}.{remaining} "
             "Do not retry."
         )

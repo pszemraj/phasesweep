@@ -384,7 +384,7 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
 def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     tmp_path: Path,
 ) -> None:
-    """A rebooted no-status run frees capacity without borrowing later results."""
+    """A rebooted no-status run stops blocking launches without borrowing later results."""
     config, app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-earlier-boot-no-status"
