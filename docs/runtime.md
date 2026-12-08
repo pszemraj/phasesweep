@@ -166,7 +166,7 @@ A trial line gives the trial number, state, objective when available, elapsed ti
 
 The trial's `reason:` line shows the first line of its failure reason or outcome cause. Nonzero exits can include the last nonempty stderr line, with control characters removed and text capped at 200 characters. A timeout or leftover helpers can supply the supervisor's own reason instead. Look in `stderr.log` for the trainer output and `user_attr:phasesweep_failure_reason` in `trials.csv` for the recorded diagnosis. [MCP results](mcp.md#reading-status-responses) omit this text.
 
-A signal that killed the trainer can appear directly as `killed by signal 9 (SIGKILL)` or through the shell as exit 137. Exit 137 alone cannot distinguish a kill from a trainer returning that code itself. When PhaseSweep did not send the signal, the trial records `FAIL` and uses a slot. Check the host's memory and logs for a possible OOM kill. Use the [retry rules](#retry-fixed-configurations-and-grids) to retry failed draws. A trainer that exited 0 but left helpers the guardian terminated records return code 1 and stays failed after a reading change.
+A signal that killed the trainer can appear directly as `killed by signal 9 (SIGKILL)` or through the shell as exit 137. Exit 137 alone cannot distinguish a kill from a trainer returning that code itself. When PhaseSweep did not send the signal, the trial records `FAIL` and uses a slot. The exception is a SIGTERM, SIGINT or SIGHUP that reaches the trainer in the same stop that reaches its guardian, as `systemctl stop`, a reboot or a logout sends to every process: that trial is interrupted and reruns. Check the host's memory and logs for a possible OOM kill. Use the [retry rules](#retry-fixed-configurations-and-grids) to retry failed draws. A trainer that exited 0 but left helpers the guardian terminated records return code 1 and stays failed after a reading change.
 
 A fatal objective error logs `FATAL OBJECTIVE ERROR` in `run.log` only, skips the trial's line, and ends the run with the error on the console. A trainer interrupted by a shutdown signal under `n_jobs: 1` also skips that line; its next `RERUN` line names the cause.
 
@@ -412,7 +412,6 @@ WorkingDirectory=/path/to/trainer/repo
 Environment=PATH=/path/to/env/bin:/usr/bin:/bin
 # Add one Environment= line for each variable execution.inherit_env names.
 ExecStart=/path/to/env/bin/phasesweep run /path/to/config.yaml
-KillMode=mixed
 Restart=on-failure
 RestartSec=300
 RestartPreventExitStatus=1 2 70
@@ -421,7 +420,7 @@ RestartPreventExitStatus=1 2 70
 WantedBy=default.target
 ```
 
-`Restart=on-failure` restarts after any nonzero exit status, including 75 and the 143 of an external SIGTERM, and after death by a signal such as SIGKILL; it does not restart after exit 0 or after `systemctl stop`. `RestartPreventExitStatus=1 2 70` leaves the unit stopped on those statuses, and `systemctl --user status` then shows it as failed. `RestartSec=300` waits five minutes between starts, so an outage that lasts hours costs one target check every five minutes. `KillMode=mixed` sends the stop signal to `phasesweep` alone, which asks the trainer's guardian to cancel and records the trial as interrupted; the default would also SIGTERM the trainer directly, which can record a failed trial that counts toward `max_consecutive_failures` ([interrupted trials rerun](#interrupted-trials-rerun)). A persistent study refuses new trials when the trainer environment changed, and a service starts with neither a login shell's `PATH` nor its variables, so set the `PATH` with the Python environment first and one `Environment=` line for each `execution.inherit_env` name, with the values the study recorded ([resolve a changed study or trainer environment](#resolve-a-changed-study-or-trainer-environment)).
+`Restart=on-failure` restarts after any nonzero exit status, including 75 and the 143 of an external SIGTERM, and after death by a signal such as SIGKILL; it does not restart after exit 0 or after `systemctl stop`. `RestartPreventExitStatus=1 2 70` leaves the unit stopped on those statuses, and `systemctl --user status` then shows it as failed. `RestartSec=300` waits five minutes between starts, so an outage that lasts hours costs one target check every five minutes. `systemctl stop` sends SIGTERM to every process in the unit, the trainer included; the trainer's guardian counts a trainer that dies of it as the same stop, so the trial is recorded as interrupted and reruns in its own directory ([interrupted trials rerun](#interrupted-trials-rerun)). A persistent study refuses new trials when the trainer environment changed, and a service starts with neither a login shell's `PATH` nor its variables, so set the `PATH` with the Python environment first and one `Environment=` line for each `execution.inherit_env` name, with the values the study recorded ([resolve a changed study or trainer environment](#resolve-a-changed-study-or-trainer-environment)).
 
 ```bash
 loginctl enable-linger "$USER"
