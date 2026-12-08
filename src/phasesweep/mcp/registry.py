@@ -53,7 +53,11 @@ from phasesweep.runtime.files import (
     storage_locator,
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
-from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
+from phasesweep.runtime.reaper import (
+    READABLE_PID_NAMESPACE_STEP,
+    read_pid_namespace,
+    read_proc_starttime,
+)
 from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
@@ -82,7 +86,7 @@ def require_supported_mcp_host() -> None:
     if read_pid_namespace() is None:
         raise CatalogError(
             "the phasesweep MCP server cannot read its own PID namespace",
-            suggestion="run the MCP server where its own host PID namespace can be read",
+            suggestion=READABLE_PID_NAMESPACE_STEP,
         )
 
 

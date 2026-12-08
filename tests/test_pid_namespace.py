@@ -331,7 +331,7 @@ def test_cleanup_stale_trial_process_refuses_foreign_namespace_without_signallin
     assert "kill -9" not in message
     assert len(message) < 280 and "so run this from there" not in message
     assert operator_step(caught.value).startswith(
-        "Run the same command from the host's initial PID namespace"
+        "Run the same command from a host shell outside any sandbox"
     )
 
 

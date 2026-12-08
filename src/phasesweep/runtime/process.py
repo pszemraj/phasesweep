@@ -30,6 +30,7 @@ from phasesweep.runtime.json import (
 from phasesweep.runtime.reaper import (
     _KILL_GRACE_SECONDS,
     PROCESS_IDENTITY_FILE,
+    READABLE_PID_NAMESPACE_STEP,
     StaleProcessIdentity,
     _terminate_process_groups,
     guardian_exit_timeout,
@@ -574,8 +575,10 @@ def run_supervised(
     pid_namespace = read_pid_namespace()
     if pid_namespace is None:
         raise PhaseSweepError(
-            "cannot launch a trial: this process's host PID namespace cannot be read.",
+            "cannot launch a trial: this process's PID namespace cannot be read, so its "
+            "processes could not be told apart from others later.",
             action=OperatorAction.FIX_CONFIG,
+            remediation=READABLE_PID_NAMESPACE_STEP,
         )
 
     try:

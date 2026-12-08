@@ -38,10 +38,19 @@ INITIAL_PID_NAMESPACE_LINK = "pid:[4026531836]"
 #: time. The pair distinguishes namespace-inode reuse within one boot.
 _PID_NAMESPACE_PATTERN = re.compile(r"pid:\[[1-9][0-9]*\]@(?:0|[1-9][0-9]*)")
 _PROC = Path("/proc")
-#: The step that clears a foreign-namespace refusal: either namespace can settle the attempt.
+#: The step that clears a foreign-namespace refusal. The sandbox that recorded the attempt has
+#: usually ended with its processes, so a host shell is the way out.
 FOREIGN_NAMESPACE_STEP = (
-    "Run the same command from the host's initial PID namespace or the container that recorded "
-    "the attempt, after any host process the error names has exited."
+    "Run the same command from a host shell outside any sandbox (or from the sandbox that "
+    "recorded the attempt, if it is still running), after any host process the error names "
+    "has exited."
+)
+#: Where :func:`read_pid_namespace` succeeds: ``/proc`` is this process's own and PID 1 is
+#: readable, which a sandbox sharing the host's ``/proc`` or a ``hidepid`` mount prevents.
+READABLE_PID_NAMESPACE_STEP = (
+    "Run PhaseSweep from a host shell, or from a sandbox that mounts its own `/proc` "
+    "(bubblewrap: `--proc /proc`); where `/proc` uses `hidepid`, exempt the operator through "
+    "its `gid=` option."
 )
 
 
@@ -169,16 +178,17 @@ def group_members_command(pgid: str) -> str:
 def recorded_process_check(identity_location: str, entry: str = "the entry file") -> str:
     """Word the manual check of a recorded trial process and the deletion it makes safe.
 
-    The recorded group number means something only where the sweep ran, so the step names
-    where to run the command.
+    The recorded group number means something only in the PID namespace the sweep ran in, so
+    a host shell's listing answers for a sandbox-recorded group only once that sandbox ended.
 
     :param str identity_location: Path or description of where ``process_identity.json`` is.
     :param str entry: The registry entry to delete, as a path or ``the entry file``.
     :return str: The step to read the group, list its members and then delete the entry.
     """
     return (
-        f"Read pgid from {identity_location} and run {group_members_command('<pgid>')} on the "
-        f"host or in the container the sweep ran in; once it lists none, delete {entry}."
+        f"Read pgid from {identity_location} and run {group_members_command('<pgid>')} where "
+        "the sweep ran, in a host shell or inside its sandbox; a sandbox that has ended left no "
+        f"process. Once it lists none, delete {entry}."
     )
 
 
