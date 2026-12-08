@@ -22,7 +22,7 @@ from phasesweep.engine.locking import (
     experiment_is_busy,
 )
 from phasesweep.engine.run import run_experiment
-from phasesweep.errors import PhaseSweepError
+from phasesweep.errors import OPERATOR_STEPS, OperatorAction, PhaseSweepError, operator_step
 from phasesweep.mcp.registry import check_catalog
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.scaffold import scaffold_catalog_text
@@ -196,24 +196,33 @@ def test_lock_dir_rejects_missing_or_non_directory_override(
 def test_a_state_path_beneath_a_dangling_symlink_names_the_link_and_its_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A ``PHASESWEEP_HOME`` or account home symlinked to a disk that is not mounted refuses with the link, not a bare ``File exists``."""
+    """A ``PHASESWEEP_HOME``, account home or ``PHASESWEEP_LOCK_DIR`` symlinked to a disk that is not mounted refuses with the link and a way out, not a bare ``File exists`` or a ``mkdir`` that fails on the link."""
     dangling = tmp_path / "dangling"
     dangling.symlink_to("nowhere")
     detail = f"symlink {dangling} -> nowhere has a missing target"
+    way_out = "; mount or create the target, or remove the link"
     config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tmp_path))
 
     monkeypatch.setenv("PHASESWEEP_HOME", str(dangling / "ps"))
     argv = ["mcp", "init-catalog", "--from", str(config), "-o", str(tmp_path / "catalog.yaml")]
     assert invoke_cli_boundary(argv, monkeypatch) == 2
     err = capsys.readouterr().err
-    assert f"phasesweep mcp init-catalog: {detail}" in err
+    assert f"phasesweep mcp init-catalog: {detail}{way_out}" in err
     assert "File exists" not in err
+
+    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(dangling))
+    with pytest.raises(runtime_files.UnsafeLockPathError) as override:
+        runtime_files.lock_dir()
+    assert str(override.value) == (
+        f"Lock directory {dangling} (PHASESWEEP_LOCK_DIR) cannot be used: {detail}."
+    )
+    assert operator_step(override.value) == f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}."
 
     monkeypatch.delenv("PHASESWEEP_LOCK_DIR", raising=False)
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(dangling)))
     with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
         runtime_files.lock_dir()
-    assert str(caught.value).endswith(f"/locks: {detail}")
+    assert str(caught.value).endswith(f"/locks: {detail}{way_out}")
 
 
 def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(

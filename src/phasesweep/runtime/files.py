@@ -180,8 +180,8 @@ def lock_dir(*, create: bool = True) -> Path:
 
     :param bool create: Provision a missing default directory; false for read-only probes.
     :return Path: Directory used for host-local lock files.
-    :raises UnsafeLockPathError: The override is relative, missing, not a directory or not
-        writable, or the default cannot be created.
+    :raises UnsafeLockPathError: The override is relative, missing, a symlink to a missing
+        target, not a directory or not writable, or the default cannot be created.
     :raises PlatformCapabilityError: The host is neither Linux nor macOS.
     """
     override = os.environ.get(_LOCK_DIR_ENV)
@@ -193,6 +193,15 @@ def lock_dir(*, create: bool = True) -> Path:
                 action=OperatorAction.FIX_CONFIG,
             )
         name = f"Lock directory {path} ({_LOCK_DIR_ENV})"
+        dangling = (
+            broken_symlink_detail(path.parent, path.name)
+            if path.is_symlink() and not path.exists()
+            else None
+        )
+        if dangling is not None:
+            # ``mkdir -p`` follows the link and fails with "File exists", so the default step,
+            # pointing the variable at a usable directory, is the way out.
+            raise UnsafeLockPathError(f"{name} cannot be used: {dangling}.")
         if not path.exists():
             raise UnsafeLockPathError(
                 f"{name} does not exist.",
@@ -367,7 +376,7 @@ def ensure_private_dir(path: Path) -> None:
         detail = broken_symlink_detail(path.parent, path.name, require_directory=True)
         if detail is None:
             raise
-        raise OSError(detail) from exc
+        raise OSError(f"{detail}; mount or create the target, or remove the link") from exc
     # The umask can strip bits from the creation mode.
     path.chmod(PRIVATE_DIR_MODE)
 
