@@ -614,8 +614,8 @@ def _apply_stale_process_decision(
 def guardian_exit_timeout() -> float:
     """Return how long the controller waits for a guardian whose trainer root has exited.
 
-    Such a guardian ignores cancellation, waits out its helper settle, then gives survivors
-    its SIGTERM grace.
+    A cancellation does not cut such a guardian's helper settle short; it waits out the settle,
+    then gives survivors its SIGTERM grace.
 
     :return float: The helper settle plus the SIGTERM grace plus the margin, in seconds.
     """
@@ -727,8 +727,8 @@ def _terminate_process_groups(
     survivors = [
         pgid for pgid in pending if guardian_alive(pgid) or signal_group(pgid, signal.SIGKILL)
     ]
-    # A guardian whose root exited as the request arrived ignores it and finishes its own
-    # settle and grace first.
+    # A guardian whose root exited as the request arrived does not cut its own settle and
+    # grace short for it.
     kill_window = 2.0
     if any(pgid in guarded for pgid in survivors):
         kill_window = max(kill_window, guardian_exit_timeout() - grace_seconds)

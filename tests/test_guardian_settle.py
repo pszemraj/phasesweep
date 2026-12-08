@@ -51,8 +51,9 @@ from tests.conftest import (
 pytestmark = pytest.mark.integration
 
 #: Forks a helper that waits for the root to exit, lingers ``sys.argv[2]`` seconds and exits;
-#: the root exits with ``sys.argv[3]``. The helper records a SIGTERM instead of dying of it,
-#: and leaves the root's session first when ``sys.argv[4]`` is ``session``.
+#: the root exits with ``sys.argv[3]``, or dies of signal ``-sys.argv[3]`` when it is negative.
+#: The helper records a SIGTERM instead of dying of it, and leaves the root's session first
+#: when ``sys.argv[4]`` is ``session``.
 _HELPER_TRAINER = """
 import os, signal, sys, time
 from pathlib import Path
@@ -69,7 +70,12 @@ if os.fork() == 0:
     time.sleep(linger)
     (marks / "helper_done").touch()
     os._exit(0)
-os._exit(int(sys.argv[3]))
+code = int(sys.argv[3])
+if code < 0:
+    if -code != signal.SIGKILL:
+        signal.signal(-code, signal.SIG_DFL)
+    os.kill(os.getpid(), -code)
+os._exit(code)
 """
 
 #: Records its PID and the time each SIGTERM arrives, which it survives.
@@ -535,57 +541,100 @@ def test_a_cancellation_before_the_payload_records_the_attempt_not_started(
     assert not supervisor.group_alive(pgid)
 
 
-#: Makes the guardian SIGTERM itself while its root is a zombie, before or after its own
-#: blocking ``waitpid`` reaps it; ``os.kill`` runs the handler before it returns. The root
-#: is the guardian's first child to exit, because the trainer's helpers outlive it.
+#: Makes the guardian send itself a cancellation request at a fixed point after its root
+#: exited: while the root is a zombie (``cancel()`` reaps it), just after its own blocking
+#: ``waitpid`` reaped it, or as the helper settle starts; ``none`` sends nothing. ``os.kill``
+#: runs the handler before it returns. The root is the guardian's first child to exit, because
+#: the trainer's helpers outlive it.
 _RACE_PATCH = """
 import os, signal
 real_waitpid = os.waitpid
+real_wait_for_group_exit = guardian._wait_for_group_exit
+moment = {moment!r}
 fired = []
-def racing_waitpid(pid, options):
-    if options != 0 or fired:
-        return real_waitpid(pid, options)
+def request():
     fired.append(True)
-    if {before_reap!r}:
+    os.kill(os.getpid(), {requested!r})
+def racing_waitpid(pid, options):
+    if options != 0 or fired or moment not in ("before-reap", "after-reap"):
+        return real_waitpid(pid, options)
+    if moment == "before-reap":
         os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
-        os.kill(os.getpid(), signal.SIGTERM)
+        request()
         return real_waitpid(pid, options)
     result = real_waitpid(pid, options)
-    os.kill(os.getpid(), signal.SIGTERM)
+    request()
     return result
+def racing_wait_for_group_exit(*args, **kwargs):
+    if moment == "during-settle" and not fired:
+        request()
+    return real_wait_for_group_exit(*args, **kwargs)
 os.waitpid = racing_waitpid
+guardian._wait_for_group_exit = racing_wait_for_group_exit
 """
+
+_TERM = int(signal.SIGTERM)
+_TIMEOUT = int(supervisor.TIMEOUT_CANCEL_SIGNAL)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="holds the zombie root with os.waitid")
-@pytest.mark.parametrize("before_reap", [True, False], ids=["before-reap", "after-reap"])
-def test_cancellation_between_root_exit_and_reap_keeps_the_finished_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before_reap: bool
+@pytest.mark.parametrize(
+    ("moment", "requested", "root", "ended_by", "return_code"),
+    [
+        pytest.param("before-reap", _TERM, 0, "trainer", 0, id="exit-0-before-reap"),
+        pytest.param("after-reap", _TERM, 0, "trainer", 0, id="exit-0-after-reap"),
+        pytest.param("before-reap", _TERM, 3, "trainer", 3, id="exit-3-before-reap"),
+        pytest.param("before-reap", _TERM, -9, "trainer", -9, id="sigkill-before-reap"),
+        pytest.param("during-settle", _TERM, -9, "trainer", -9, id="sigkill-during-settle"),
+        pytest.param("none", _TERM, -15, "trainer", -15, id="sigterm-without-request"),
+        pytest.param("before-reap", _TERM, -15, "cancelled", None, id="sigterm-before-reap"),
+        pytest.param("after-reap", _TERM, -15, "cancelled", None, id="sigterm-after-reap"),
+        pytest.param("during-settle", _TERM, -15, "cancelled", None, id="sigterm-during-settle"),
+        pytest.param("before-reap", _TERM, -2, "cancelled", None, id="sigint-before-reap"),
+        pytest.param("after-reap", _TERM, -1, "cancelled", None, id="sighup-after-reap"),
+        pytest.param("after-reap", _TIMEOUT, -15, "timed_out", None, id="sigterm-timeout"),
+    ],
+)
+def test_a_request_racing_the_roots_exit_cancels_only_a_root_a_shutdown_signal_killed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    moment: str,
+    requested: int,
+    root: int,
+    ended_by: str,
+    return_code: int | None,
 ) -> None:
-    """A SIGTERM landing after the root exited, before the guardian ignores SIGTERM, is not a cancellation."""
+    """A request that lands after the root ended keeps its exit, its failure or its SIGKILL.
+
+    A root killed by SIGTERM, SIGINT or SIGHUP as the request lands is the request reaching
+    it first, as when a service manager stops every process at once, so the attempt is the
+    cancellation in every order; without a request, that root stays the trainer's ending.
+    """
     use_guardian_timing(
         monkeypatch,
         tmp_path,
         settle_seconds=5.0,
         term_grace_seconds=0.5,
-        patch=_RACE_PATCH.format(before_reap=before_reap),
+        patch=_RACE_PATCH.format(moment=moment, requested=requested),
     )
     trainer, marks = _trainer(tmp_path, _HELPER_TRAINER)
 
     guardian, pgid, status_read = _spawn_guardian(
-        tmp_path, [sys.executable, str(trainer), str(marks), "0.3", "0"]
+        tmp_path, [sys.executable, str(trainer), str(marks), "0.3", str(root)]
     )
     rest = _finish_guardian(guardian, pgid, status_read)
 
-    assert (guardian.returncode, rest) == (0, b"")
+    assert (guardian.returncode, rest) == (-_TERM if return_code is None else return_code, b"")
     lifecycle = read_attempt_lifecycle(tmp_path, expected_attempt_id="settle")
     assert lifecycle is not None
-    assert (lifecycle.state, lifecycle.return_code, lifecycle.cleanup_confirmed) == (
-        "exited",
-        0,
-        True,
-    )
-    assert (marks / "helper_done").exists() and not (marks / "helper_sigterm").exists()
+    assert (
+        lifecycle.state,
+        lifecycle.ended_by,
+        lifecycle.return_code,
+        lifecycle.cleanup_confirmed,
+    ) == ("exited", ended_by, return_code, True)
+    if root == 0:
+        assert (marks / "helper_done").exists() and not (marks / "helper_sigterm").exists()
 
 
 #: Prints the objective, starts ``_PERSISTENT_CHILD``, which outlives any settle, prints an
