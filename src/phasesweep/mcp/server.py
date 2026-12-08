@@ -59,7 +59,6 @@ from phasesweep.mcp.tools import (
 )
 from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.json import JsonObject, json_object, json_text
-from phasesweep.runtime.reaper import in_initial_pid_namespace
 
 log = logging.getLogger("phasesweep.mcp.server")
 
@@ -677,6 +676,13 @@ class LaunchRunResult(_ToolPayload):
     run_id: RunId
     experiment_id: ExperimentId
     state: Literal["running"]
+    warning: str | None = Field(
+        default=None,
+        description=(
+            "Set when this server runs in a sandbox, whose end also ends the run; relay it to "
+            "the user. Null otherwise."
+        ),
+    )
 
 
 class CancelRunResult(_ToolPayload):
@@ -933,7 +939,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "Launch Run",
         "Launch one approved experiment as a detached run and return its run_id. Call only "
         "after inspection and explicit user authorization for that experiment, and keep the "
-        "returned run_id for every later call. Never launch a replacement run on your own. "
+        "returned run_id for every later call. Relay a returned warning to the user: the run "
+        "ends with this server's sandbox. Never launch a replacement run on your own. "
         "Never retry permission refusals. Retry a config-changed refusal once; report an "
         "invalid-catalog or changed-state_dir refusal to the operator and wait for the fix. "
         "For capacity refusals, await healthy named blockers; report blockers requiring "
@@ -1066,14 +1073,6 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
     app = _open_app(catalog, served=False)
     if app is None:
         return 2
-
-    if tool == TOOL_LAUNCH_RUN and not in_initial_pid_namespace():
-        print(
-            "phasesweep mcp call: warning: this process is not in the host's initial PID "
-            "namespace, so a runner launched here ends when that namespace does. Launch from "
-            "a host shell for a run that must outlive it.",
-            file=sys.stderr,
-        )
 
     from mcp.server.fastmcp.exceptions import ToolError
     from mcp.types import TextContent

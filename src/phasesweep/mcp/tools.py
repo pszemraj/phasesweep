@@ -122,6 +122,7 @@ from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_req
 from phasesweep.runtime.process import fd_ready
 from phasesweep.runtime.reaper import (
     READABLE_PID_NAMESPACE_STEP,
+    in_initial_pid_namespace,
     kill_stale_group,
     read_boot_id,
     read_pid_namespace,
@@ -140,6 +141,14 @@ AWAIT_DEFAULT_TIMEOUT_SECONDS = 20
 AWAIT_MIN_TIMEOUT_SECONDS = 5
 AWAIT_MAX_TIMEOUT_SECONDS = 600
 AWAIT_RECHECK_SECONDS = 5
+
+#: A launch result's warning when this process is outside the host's initial PID namespace: the
+#: runner joins this namespace and the kernel ends it with the namespace, which no record shows.
+SANDBOXED_LAUNCH_WARNING = (
+    "This server runs in a sandbox, outside the host's initial PID namespace, so the run ends "
+    "when the sandbox does. For a run that must outlive it, the operator launches from a host "
+    "shell or serves MCP on the host."
+)
 
 
 def _run_elapsed_seconds(
@@ -758,7 +767,8 @@ class PhaseSweepMCP:
         :raises RunnerExitedBeforeReceiptError: The runner exited before its launch receipt.
         :raises McpToolError: This server's PID namespace is unreadable.
         :raises RuntimeError: The runner's process identity could not be read.
-        :return JsonObject: The run id, experiment id and ``running`` state.
+        :return JsonObject: The run id, experiment id, ``running`` state, and a warning when
+            this process runs in a sandbox whose end ends the run.
         """
         registry, refusal = self._refresh_registry()
         if refusal is not None:
@@ -854,7 +864,12 @@ class PhaseSweepMCP:
                 handle = self._spawn(reg, from_phase, preparation)
             finally:
                 self._runs.finish_launch_preparation(preparation)
-        return {"run_id": handle.run_id, "experiment_id": experiment_id, "state": "running"}
+        return {
+            "run_id": handle.run_id,
+            "experiment_id": experiment_id,
+            "state": "running",
+            "warning": None if in_initial_pid_namespace() else SANDBOXED_LAUNCH_WARNING,
+        }
 
     def cancel(self, run_id: str) -> JsonObject:
         """Stop a running run: SIGTERM, a grace period, then SIGKILL to the runner's group.

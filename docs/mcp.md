@@ -58,7 +58,7 @@ When a user asks for PhaseSweep, call `get_guide` first. It returns the [agent i
 
 1. Discover approved experiments with `list_experiments`, which returns the whole catalog. Clients that support resources can read the same list from `phasesweep://catalog`.
 2. Read the chosen experiment's phase plan, metric and permissions with `inspect_experiment(experiment_id)`.
-3. After explicit user authorization, call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`.
+3. After explicit user authorization, call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`. Its `warning` is set when the server, or the shell running `phasesweep mcp call`, is outside the host's initial PID namespace, such as a sandboxed agent's: the runner belongs to that namespace and ends when it does, so a run that must last is launched from a host shell or by a server on the host (see [PID namespaces](#pid-namespaces)).
 4. Follow that ID with `await_run`. Use `get_run_status(run_id)` for a single status check and `get_run_results(run_id)` for terminal results. Call `cancel_run(run_id)` only at the user's request and when permitted.
 
 Use `get_latest_run(experiment_id)` when reconnecting without the run ID, or to find a sweep the operator started with `phasesweep run`, whose `run.run_id` is then the experiment ID (see [sweeps started outside MCP](#sweeps-started-outside-mcp)). Resume monitoring with `run.run_id` if found. If it returns `found: false` and `run: null`, stop. A missing handle gives no permission to launch a replacement.
@@ -96,8 +96,6 @@ phasesweep mcp call inspect_experiment --catalog /absolute/path/to/catalog.yaml 
 ```
 
 The optional last argument is a JSON object of tool arguments and defaults to `{}`. The call goes through the server's own dispatch, so the strict input schema and redaction apply as for a connected client, and the catalog's permissions are the only authority: `launch_run` here starts a real detached run. Exit code 0 prints the result on stdout: the structured result as JSON, or the text for `get_guide`. Exit code 1 prints the tool error on stderr, the same text a client receives in its `isError` result. Exit code 2 means a tool name `phasesweep mcp call --help` does not list, an argument that is not a JSON object, a missing MCP extra, or a catalog that cannot be loaded as a whole; an entry that fails alone is reported on stderr and the call runs against the entries that load, with `catalog_status.stale` true.
-
-A `launch_run` call from a shell outside the host's initial PID namespace, such as a sandboxed agent shell, prints a warning: the runner belongs to that namespace and ends when it does, so launch a run that must last from a shell outside any sandbox (see [PID namespaces](#pid-namespaces)).
 
 To wait longer than one `await_run` call allows, repeat with the same `run_id` until the run reaches a terminal state or needs recovery:
 

@@ -42,6 +42,7 @@ from phasesweep.mcp.errors import (
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
 from phasesweep.mcp.runs import RunStore, UnreadableRecord
+from phasesweep.mcp.tool_names import TOOL_LAUNCH_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.reaper import (
@@ -59,6 +60,7 @@ from tests.conftest import (
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     PopenCapture,
+    call_mcp_tool,
     drift_experiment,
     make_mcp_app,
     make_run_handle,
@@ -192,6 +194,28 @@ def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
 
     assert str(tmp_path) not in str(refusal.value)
     assert store.launch_inventory()[0] == []
+
+
+@pytest.mark.parametrize("on_host", [True, False], ids=["host", "sandbox"])
+def test_launch_result_warns_that_a_sandboxed_run_ends_with_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_host: bool
+) -> None:
+    """A served launch from outside the host's initial PID namespace carries the warning in its result."""
+    _config, app, _registry, _store = side_effect_app(tmp_path)
+    monkeypatch.setattr(mcp_tools, "in_initial_pid_namespace", lambda: on_host)
+    patch_popen_capture(monkeypatch)
+
+    result = call_mcp_tool(app, TOOL_LAUNCH_RUN, {"experiment_id": "srv"})
+
+    assert not result.isError
+    assert result.structuredContent is not None
+    warning = result.structuredContent["warning"]
+    if on_host:
+        assert warning is None
+    else:
+        assert isinstance(warning, str)
+        assert "the run ends when the sandbox does" in warning
+        assert "serves MCP on the host" in warning
 
 
 @pytest.mark.parametrize(
@@ -586,7 +610,7 @@ def test_restarted_server_reaps_abandoned_transaction_before_retry(
         result = restarted.launch("srv")
 
     assert result["run_id"] == "srv-retry"
-    assert set(result) == {"experiment_id", "run_id", "state"}
+    assert set(result) == {"experiment_id", "run_id", "state", "warning"}
     assert (
         "phasesweep.mcp.server",
         logging.INFO,
