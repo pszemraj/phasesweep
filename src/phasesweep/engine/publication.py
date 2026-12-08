@@ -292,6 +292,32 @@ def _winner_measurements(
     return confound, observed, repeats
 
 
+def winner_trial_dirs(record: object) -> list[str]:
+    """Name the trial directories a winner record names: its own, then each repeat member's.
+
+    Publication validation and prune both read a record's directories here, so a name one of
+    them accepts the other accepts too.
+
+    :param object record: The parsed winner file.
+    :raises ValueError: The record is not a mapping, its repeats block holds no list of member
+        records, or a name is not one trial directory name inside the phase.
+    :return list[str]: The directory names, the winner's first.
+    """
+    if not isinstance(record, Mapping):
+        raise ValueError("not a mapping")
+    names = [path_ops._parse_trial_dir_name(record.get("trial_dir"), label="winner trial_dir")[0]]
+    repeats = record.get("repeats")
+    if repeats is None:
+        return names
+    members = repeats.get("members") if isinstance(repeats, Mapping) else None
+    if not isinstance(members, list) or not all(isinstance(item, Mapping) for item in members):
+        raise ValueError("no list of repeats member records")
+    return names + [
+        path_ops._parse_trial_dir_name(item.get("trial_dir"), label="repeats member trial_dir")[0]
+        for item in members
+    ]
+
+
 def _decode_winner(
     payload: Mapping[str, object], phase: str, *, experiment_name: str, metric_name: str | None
 ) -> Winner:
@@ -323,12 +349,6 @@ def _decode_winner(
         metric = finite_number(block.get(metric_name), label="metric")
     except ValueError as exc:
         raise invalid(f"has no valid metric ({exc})") from exc
-    try:
-        trial_dir, _number, _attempt = path_ops._parse_trial_dir_name(
-            payload.get("trial_dir"), label="winner trial_dir"
-        )
-    except ValueError as exc:
-        raise invalid(f"has {exc}") from exc
     # Carried winners retain their original execution identities.
     for id_field in ("generation_id", "attempt_id"):
         recorded_id = payload.get(id_field)
@@ -364,6 +384,11 @@ def _decode_winner(
         confound, observed, repeats = _winner_measurements(payload, source.trial_number, metric)
     except ValueError as exc:
         raise invalid(str(exc)) from exc
+    try:
+        # After the repeats block validated, so only a directory name can fail here.
+        trial_dir = winner_trial_dirs(payload)[0]
+    except ValueError as exc:
+        raise invalid(f"has {exc}") from exc
     records: dict[str, JsonObject] = {}
     for key in ("params", "effective_overrides", "completion", "trainer_input"):
         try:

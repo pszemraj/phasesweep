@@ -463,6 +463,21 @@ def test_confirm_refuses_when_historical_winners_cannot_be_listed(tmp_path: Path
         phases_dir.chmod(original_mode)
 
 
+def test_prune_reads_a_historical_winners_trial_dir_by_the_publication_rule(
+    tmp_path: Path,
+) -> None:
+    """A historical winner record whose ``trial_dir`` is not a trial directory name, which
+    publication validation rejects, refuses the prune instead of protecting nothing."""
+    experiment = _experiment(tmp_path)
+    directory = _directory(_losers(experiment)[0])
+    record = _generation_winner_path(experiment, "older", "p")
+    record.parent.mkdir(parents=True)
+    record.write_text(f"trial_dir: ./{directory.name}\n")
+
+    with pytest.raises(prune_ops.PruneRefusedError, match="invalid winner trial_dir"):
+        prune_ops.plan_prune(experiment)
+
+
 def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:
     """After a prune the replay launches nothing and later readings use the copied files.
 

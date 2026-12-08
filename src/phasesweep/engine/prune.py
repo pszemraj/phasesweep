@@ -52,7 +52,11 @@ from phasesweep.engine.paths import (
     _winner_paths,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.publication import _read_pointer_target, _validate_generation
+from phasesweep.engine.publication import (
+    _read_pointer_target,
+    _validate_generation,
+    winner_trial_dirs,
+)
 from phasesweep.engine.selection import rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -244,21 +248,15 @@ def _recorded_winner_directories(
     named: dict[str, str] = {}
     for generation, phase_name, path in paths:
         artifact_paths.setdefault(phase_name, set())
-        record = read_yaml_or_none(path)
-        repeats = record.get("repeats") if isinstance(record, dict) else None
-        members = repeats.get("members") if isinstance(repeats, dict) else []
-        directories = [
-            item.get("trial_dir") if isinstance(item, dict) else None
-            for item in (record, *(members if isinstance(members, list) else [None]))
-        ]
-        if not all(isinstance(name, str) for name in directories):
+        try:
+            directories = winner_trial_dirs(read_yaml_or_none(path))
+        except ValueError as exc:
             raise PruneRefusedError(
                 f"Winner record {path} cannot be read, so prune cannot tell which trial "
-                "directory it names.",
+                f"directory it names ({exc}).",
                 remediation=f"Restore {path}, then rerun prune.",
-            )
+            ) from exc
         for name in directories:
-            assert isinstance(name, str)
             named.setdefault(name, generation)
     return named
 
