@@ -81,13 +81,6 @@ def test_mcp_call_prints_structured_result_as_json(tmp_path: Path) -> None:
     assert json.loads(result.stdout) == client.structuredContent
     assert [entry["id"] for entry in json.loads(result.stdout)["experiments"]] == ["srv", "other"]
 
-    limited = _mcp_call(catalog, TOOL_LIST_EXPERIMENTS, '{"limit": 1}')
-
-    assert limited.exit_code == 0
-    payload = json.loads(limited.stdout)
-    assert [entry["id"] for entry in payload["experiments"]] == ["srv"]
-    assert payload["next_cursor"] is not None
-
 
 def _audit_records(tmp_path: Path) -> list[dict[str, object]]:
     """Read the audit log of the catalog written by ``_catalog``.

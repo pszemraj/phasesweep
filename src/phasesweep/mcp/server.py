@@ -56,7 +56,6 @@ from phasesweep.mcp.tools import (
     AWAIT_DEFAULT_TIMEOUT_SECONDS,
     AWAIT_MAX_TIMEOUT_SECONDS,
     AWAIT_MIN_TIMEOUT_SECONDS,
-    DEFAULT_LIST_LIMIT,
     PhaseSweepMCP,
 )
 from phasesweep.runtime.console import LOG_FORMAT
@@ -182,20 +181,6 @@ MaybePhaseName = Annotated[
         pattern=SAFE_NAME_JSON_PATTERN,
     ),
 ]
-ListLimit = Annotated[
-    int,
-    Field(
-        description="Maximum catalog entries to return.",
-        ge=1,
-        le=100,
-    ),
-]
-MaybeCursor = Annotated[
-    str | None,
-    Field(
-        description=f"Opaque pagination cursor returned by a previous {TOOL_LIST_EXPERIMENTS} call.",
-    ),
-]
 ConfigKey = Annotated[
     str | None,
     Field(
@@ -259,11 +244,6 @@ class ListExperimentsResult(_ToolPayload):
 
     experiments: list[ExperimentSummaryPayload]
     catalog_status: CatalogStatusPayload
-    total_count: int = Field(ge=0, description="Total catalog entries exposed by this server.")
-    next_cursor: str | None = Field(
-        default=None,
-        description="Opaque cursor for the next page, or null when this page is complete.",
-    )
 
 
 class ConfigEntryPayload(_ToolPayload):
@@ -820,21 +800,15 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         TOOL_LIST_EXPERIMENTS,
         "List Experiments",
         "List the operator-approved experiments and their permitted actions. Call it after "
-        "get_guide to discover experiments; follow next_cursor until null, then call "
-        "inspect_experiment. Read-only: use only ids returned by this catalog.",
+        "get_guide to discover experiments, then call inspect_experiment. Read-only: use only "
+        "ids returned by this catalog.",
     )
-    async def list_experiments(
-        limit: ListLimit = DEFAULT_LIST_LIMIT, cursor: MaybeCursor = None
-    ) -> ListExperimentsResult:
-        """List one catalog page; it may reread an edited catalog, so it runs on a worker thread.
+    async def list_experiments() -> ListExperimentsResult:
+        """List the catalog; it may reread an edited catalog, so it runs on a worker thread.
 
-        :param ListLimit limit: Maximum catalog entries to return.
-        :param MaybeCursor cursor: Pagination cursor from a prior result.
-        :return ListExperimentsResult: The catalog page.
+        :return ListExperimentsResult: The catalog.
         """
-        return ListExperimentsResult.model_validate(
-            await asyncio.to_thread(app.list_experiments, limit=limit, cursor=cursor)
-        )
+        return ListExperimentsResult.model_validate(await asyncio.to_thread(app.list_experiments))
 
     @tool(
         TOOL_EXPLAIN_CONFIG,
@@ -991,20 +965,18 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         return CancelRunResult.model_validate(await asyncio.to_thread(app.cancel, run_id))
 
     async def catalog_resource() -> str:
-        """Return the first catalog page as compact JSON.
+        """Return the catalog as compact JSON.
 
-        :return str: The catalog page.
+        :return str: The catalog.
         """
-        result = ListExperimentsResult.model_validate(
-            await asyncio.to_thread(app.list_experiments, limit=DEFAULT_LIST_LIMIT, cursor=None)
-        )
+        result = ListExperimentsResult.model_validate(await asyncio.to_thread(app.list_experiments))
         return result.model_dump_json(exclude_none=True)
 
     mcp.resource(
         CATALOG_RESOURCE_URI,
         name="phasesweep_catalog",
         title="PhaseSweep Catalog",
-        description="Read-only first page of the human-curated experiment catalog.",
+        description="Read-only human-curated experiment catalog.",
         mime_type="application/json",
     )(_safe_tool(catalog_resource, "phasesweep_catalog"))
 

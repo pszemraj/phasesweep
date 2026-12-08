@@ -29,7 +29,6 @@ from phasesweep.engine.state import (
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
-    McpToolError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
 )
@@ -843,28 +842,17 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     assert restarted.winners(run_id=run_id)["phases"][0]["params"]["lr"] == expected
 
 
-def test_list_experiments_pages_catalog(tmp_path: Path) -> None:
+def test_list_experiments_returns_the_whole_catalog_and_takes_no_arguments(tmp_path: Path) -> None:
     configs = {f"srv{i}": write_srv_config(tmp_path, name=f"srv{i}") for i in range(3)}
     registry = Registry.load(write_mcp_catalog(tmp_path, configs))
     store = RunStore(registry.state_dir)
     app = PhaseSweepMCP(registry, store)
 
-    first = app.list_experiments(limit=2)
-    assert [item["id"] for item in first["experiments"]] == ["srv0", "srv1"]
-    assert first["total_count"] == 3
-    assert first["next_cursor"] == "2"
+    result = app.list_experiments()
 
-    second = app.list_experiments(limit=2, cursor=first["next_cursor"])
-    assert [item["id"] for item in second["experiments"]] == ["srv2"]
-    assert second["total_count"] == 3
-    assert second["next_cursor"] is None
-
-    with pytest.raises(McpToolError, match="invalid cursor"):
-        app.list_experiments(cursor="not-a-cursor")
-    with pytest.raises(McpToolError, match="invalid cursor"):
-        app.list_experiments(cursor="-1")
-    refused = call_mcp_tool(app, TOOL_LIST_EXPERIMENTS, {"limit": 0})
-    assert refused.isError
+    assert [item["id"] for item in result["experiments"]] == ["srv0", "srv1", "srv2"]
+    assert set(result) == {"experiments", "catalog_status"}
+    assert call_mcp_tool(app, TOOL_LIST_EXPERIMENTS, {"limit": 1}).isError
 
 
 def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:

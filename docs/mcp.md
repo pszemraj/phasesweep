@@ -56,7 +56,7 @@ The detached runner uses the server's interpreter and strips `PYTHONPATH`, `PYTH
 
 When a user asks for PhaseSweep, call `get_guide` first. It returns the [agent instructions](../src/phasesweep/mcp/agent_prompt.md) as plain text. The `phasesweep_run_and_monitor` prompt returns the same text.
 
-1. Discover approved experiments with `list_experiments(limit?, cursor?)`. Pages default to 50 entries with a maximum of 100. Pass each `next_cursor` until it is null. Clients that support resources can read `phasesweep://catalog` for the first page.
+1. Discover approved experiments with `list_experiments`, which returns the whole catalog. Clients that support resources can read the same list from `phasesweep://catalog`.
 2. Read the chosen experiment's phase plan, metric and permissions with `inspect_experiment(experiment_id)`.
 3. After explicit user authorization, call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`.
 4. Follow that ID with `await_run`. Use `get_run_status(run_id)` for a single status check and `get_run_results(run_id)` for terminal results. Call `cancel_run(run_id)` only at the user's request and when permitted.

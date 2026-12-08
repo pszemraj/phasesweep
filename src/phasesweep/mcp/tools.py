@@ -108,7 +108,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
     run_result_snapshot,
 )
-from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN, TOOL_LIST_EXPERIMENTS
+from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN
 from phasesweep.runtime.files import ensure_private_dir, open_private_text
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_required
 from phasesweep.runtime.process import fd_ready
@@ -126,7 +126,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("phasesweep.mcp.server")
 
-DEFAULT_LIST_LIMIT = 50
 # Default wait fits within common 30-second MCP client deadlines.
 AWAIT_DEFAULT_TIMEOUT_SECONDS = 20
 AWAIT_MIN_TIMEOUT_SECONDS = 5
@@ -323,36 +322,14 @@ class PhaseSweepMCP:
             "remediation": str(refusal.error()) if refusal is not None else None,
         }
 
-    def list_experiments(
-        self,
-        *,
-        limit: int = DEFAULT_LIST_LIMIT,
-        cursor: str | None = None,
-    ) -> JsonObject:
-        """Return one path-free catalog page.
+    def list_experiments(self) -> JsonObject:
+        """Return the whole path-free catalog.
 
-        :param int limit: Maximum entries to return.
-        :param str | None cursor: ``next_cursor`` from a prior page.
-        :raises McpToolError: The cursor is not a non-negative integer.
-        :return JsonObject: The page.
+        :return JsonObject: The entries and the catalog's freshness.
         """
-        try:
-            offset = 0 if cursor is None else int(cursor)
-        except ValueError:
-            offset = -1
-        if offset < 0:
-            raise McpToolError(
-                f"invalid cursor; use next_cursor returned by {TOOL_LIST_EXPERIMENTS}"
-            )
         registry, refusal = self._refresh_registry()
-        experiments = registry.summaries(launch_refused=refusal is not None)
-        total_count = len(experiments)
-        page = experiments[offset : offset + limit]
-        next_offset = offset + len(page)
         return {
-            "experiments": page,
-            "total_count": total_count,
-            "next_cursor": str(next_offset) if next_offset < total_count else None,
+            "experiments": registry.summaries(launch_refused=refusal is not None),
             "catalog_status": self._catalog_status(refusal),
         }
 
