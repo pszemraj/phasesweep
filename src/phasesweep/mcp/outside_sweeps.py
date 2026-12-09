@@ -161,8 +161,10 @@ def newest_outside_sweep(
     """Return the experiment's sweep on disk when it, not the newest MCP run, is the newest activity.
 
     A running MCP run is the newest. Otherwise the sweep on disk is when its lock is held, or
-    when its pointer names a generation that no MCP run wrote and that the newest MCP run did
-    not see at its end.
+    when its pointer names a generation that no MCP run wrote and that the newest MCP run saw
+    neither at its launch nor at its end. A run that stopped before claiming a generation, or
+    left no terminal status, saw at its end nothing to compare, so the generation it saw at
+    launch keeps an older sweep from reading as newer than it.
 
     :param RunStore runs: The server's run store.
     :param RunHandle | None handle: The experiment's newest MCP run, if any.
@@ -183,7 +185,7 @@ def newest_outside_sweep(
     terminal = runs.recorded_terminal_status(handle)
     snapshot = None if terminal is None else parse_result_snapshot(terminal)
     seen = None if snapshot is None else snapshot.status.current_generation_id
-    return None if seen == current else sweep
+    return None if current in (seen, handle.prior_generation_id) else sweep
 
 
 @dataclass(frozen=True)

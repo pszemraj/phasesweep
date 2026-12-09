@@ -416,9 +416,11 @@ Every number an MCP state file or tool result holds is finite: a trial whose met
 
 A tool's `run_id` that equals a catalog experiment ID names that experiment's sweep on disk, such as one started with `phasesweep run`; any other reference is a run ID. Every minted run ID is a catalog ID, `-` and 32 lowercase hex digits, and the catalog refuses an ID that ends that way, so no catalog ID can equal a run ID minted for any entry. A change to the run ID's shape or to the catalog ID rule must keep the two apart.
 
-**Held by:** `mcp.outside_sweeps.outside_sweep_entry`, the one resolution, called by `mcp.tools.PhaseSweepMCP.status`, `winners` and `cancel`; `mcp.runs.RunStore.new_run_id` and `mcp.runs.ends_like_minted_run_id`, which `mcp.registry._Entry._safe_id` refuses.
+`get_latest_run` reports the sweep on disk over the newest MCP run only while its lock is held or its current generation is one no MCP run wrote and that run saw neither at launch nor at its end. The launch reads the pointer before its lock probe and records it on the handle, so a generation any later sweep claims differs from it: every `phasesweep run` that launches a trial or writes a publication claims a fresh generation ID, and one whose winners the current publication already holds makes that publication current without one. A run refused before it claimed a generation, or lost with no terminal status, has nothing to compare at its end, and without the launch-time record an older CLI sweep would hide its failure.
 
-**Tests:** `tests/test_mcp_read_tools.py::test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id`
+**Held by:** `mcp.outside_sweeps.outside_sweep_entry`, the one resolution, called by `mcp.tools.PhaseSweepMCP.status`, `winners` and `cancel`; `mcp.runs.RunStore.new_run_id` and `mcp.runs.ends_like_minted_run_id`, which `mcp.registry._Entry._safe_id` refuses. `mcp.tools.PhaseSweepMCP.launch` records `mcp.runs.RunHandle.prior_generation_id`, `mcp.outside_sweeps.newest_outside_sweep` compares with it, and `engine.generation.InvocationGeneration` mints each CLI generation ID.
+
+**Tests:** `tests/test_mcp_read_tools.py::test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id`, `tests/test_mcp_read_tools.py::test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapshot`, `tests/test_mcp_read_tools.py::test_an_mcp_launch_refused_before_a_generation_stays_newer_than_the_cli_sweep_before_it`, `tests/test_mcp_read_tools.py::test_an_mcp_run_lost_with_no_status_stays_newer_than_the_cli_sweep_before_it`
 
 ### Local evidence
 

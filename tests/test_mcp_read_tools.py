@@ -9,12 +9,14 @@ import json
 import shutil
 import sys
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.engine.errors import ExperimentLockBusyError
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.generation import _write_generation_state
 from phasesweep.engine.locking import _experiment_lock
@@ -41,6 +43,7 @@ from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus, ends_like_minted_run_id
 from phasesweep.mcp.server import (
     AwaitRunResult,
+    GetLatestRunResult,
     GetRunResultsResult,
     GetRunStatusResult,
 )
@@ -60,8 +63,12 @@ from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
     drift_experiment,
+    earlier_boot_id,
     make_mcp_app,
     make_run_handle,
+    patch_popen_capture,
+    runner_argv,
+    runner_main,
     side_effect_app,
     stage_dead_run,
     stage_live_run,
@@ -996,6 +1003,63 @@ def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapsh
 
     assert app.latest_run("srv")["run"]["run_id"] == "srv"
     assert app.status(run_id=run_id)["result_source"] == "frozen_run_snapshot"
+
+
+def _launch_after_cli_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[PhaseSweepMCP, Experiment, RunStore, RunHandle]:
+    """Publish ``srv`` with a CLI sweep, then launch it through the server with a stub spawn.
+
+    :param Path tmp_path: Directory receiving the trainer, config, ledger and state.
+    :param pytest.MonkeyPatch monkeypatch: Replaces the runner spawn for the launch alone.
+    :return tuple[PhaseSweepMCP, Experiment, RunStore, RunHandle]: The server, the cataloged
+        experiment, the run store and the launched run's handle.
+    """
+    app, experiment = _cli_sweep(tmp_path)
+    cli_generation = app.status(run_id="srv")["current_generation_id"]
+    store = RunStore(tmp_path / "state")
+    with monkeypatch.context() as spawn:
+        patch_popen_capture(spawn)
+        run_id = app.launch("srv")["run_id"]
+    assert isinstance(run_id, str)
+    handle = store.get(run_id)
+    assert handle is not None and handle.prior_generation_id == cli_generation
+    return app, experiment, store, handle
+
+
+def test_an_mcp_launch_refused_before_a_generation_stays_newer_than_the_cli_sweep_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A launch the runner refuses before claiming a generation is the newest activity over the CLI sweep it followed, until a later CLI sweep claims one."""
+    app, experiment, store, handle = _launch_after_cli_sweep(tmp_path, monkeypatch)
+    with _experiment_lock(experiment), pytest.raises(ExperimentLockBusyError):
+        runner_main(runner_argv(store, handle.run_id), cwd=tmp_path)
+
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None and latest.failure is not None
+    assert (latest.run_id, latest.state, latest.failure.code) == (
+        handle.run_id,
+        "failed",
+        "experiment_busy",
+    )
+
+    more = experiment.model_copy(
+        update={"phases": [experiment.phases[0].model_copy(update={"n_trials": 2})]}
+    )
+    run_experiment(more)
+    assert app.latest_run("srv")["run"]["run_id"] == "srv"
+
+
+def test_an_mcp_run_lost_with_no_status_stays_newer_than_the_cli_sweep_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run whose host rebooted before it wrote a terminal status is the newest activity over the CLI sweep it followed."""
+    app, _experiment, store, handle = _launch_after_cli_sweep(tmp_path, monkeypatch)
+    store.update(replace(handle, boot_id=earlier_boot_id()))
+
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None
+    assert (latest.run_id, latest.state) == (handle.run_id, "failed")
 
 
 def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: Path) -> None:

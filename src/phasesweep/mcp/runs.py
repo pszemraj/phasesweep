@@ -300,6 +300,9 @@ class RunHandle:
     boot_id: StrictStr | None = None
     # Platform PID-space identity; None only before spawn.
     pid_namespace: StrictStr | None = None
+    # The experiment's current generation as the launch read it, None when no pointer named a
+    # safe id: a sweep on disk supersedes this run only with a generation written later.
+    prior_generation_id: StrictStr | None = None
 
     @property
     def process_identity(self) -> ProcessIdentity:

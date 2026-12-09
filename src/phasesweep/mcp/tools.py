@@ -36,7 +36,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, probe_launch_locks, running_sweeps
-from phasesweep.engine.read import read_result
+from phasesweep.engine.read import _read_generation_selection, read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.errors import (
     CHECK_CATALOG_COMMAND,
@@ -858,6 +858,10 @@ class PhaseSweepMCP:
                     busy.run_id,
                     recovery_required=busy.run_id in recovery_required_run_ids,
                 )
+            # Read before the lock probe, so any generation claimed after this read belongs to
+            # a sweep that took the lock after the probe and is newer than this run. A missing
+            # or damaged pointer reads as no generation and never stops the launch.
+            prior_generation_id = _read_generation_selection(reg.experiment).current_id
             # A CLI sweep or a lock directory the runner cannot use would fail the runner at
             # preflight after this call reported it running; the runner's own acquisition
             # still covers a lock taken between this probe and its start.
@@ -894,6 +898,7 @@ class PhaseSweepMCP:
                     if isinstance(reg.visible_params, list)
                     else reg.visible_params
                 ),
+                prior_generation_id=prior_generation_id,
             )
             preparation = self._runs.prepare_launch(pending, config_bytes)
             try:
