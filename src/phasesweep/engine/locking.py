@@ -57,15 +57,18 @@ def _journal_lock_path(experiment: Experiment, journal: Path) -> Path:
     """Name the lock beside a journal that guards this experiment's studies in it.
 
     Experiments with different names keep different studies in one journal, so each has its
-    own lock there. The digest tells journals in one directory apart and keeps the name within
-    255 bytes for the longest experiment name.
+    own lock there. The lock's directory identifies the journal's, so the digest covers only
+    the journal's file name, which tells journals in one directory apart and keeps the name
+    within 255 bytes for the longest experiment name. The name is case-folded: a
+    case-insensitive filesystem, the macOS default, reaches one journal through spellings that
+    differ in case, and they must reach one lock.
 
     :param Experiment experiment: Experiment whose studies the lock guards.
     :param Path journal: The journal, as :func:`journal_file_path` resolves it.
     :return Path: ``.phasesweep-<experiment>-<digest>.lock`` beside the journal.
     """
     name = experiment.experiment
-    digest = canonical_json_sha256({"journal": str(journal), "experiment": name})[:22]
+    digest = canonical_json_sha256({"journal": journal.name.casefold(), "experiment": name})[:22]
     return journal.parent / f".phasesweep-{name}-{digest}.lock"
 
 

@@ -118,6 +118,26 @@ def test_two_artifact_roots_naming_one_journal_share_its_lock(tmp_path: Path) ->
         assert not experiment_is_busy(other)
 
 
+def test_spellings_of_a_journal_that_differ_in_case_share_its_lock(tmp_path: Path) -> None:
+    """Two spellings a case-insensitive filesystem resolves to one journal name one lock beside it."""
+    ledgers = tmp_path / "ledgers"
+    one, other = (
+        make_experiment(
+            workdir=str(tmp_path / workdir),
+            storage=f"journal:///{ledgers / name}",
+            provenance={"d": "1"},
+        )
+        for workdir, name in (("a", "Study.journal"), ("b", "study.journal"))
+    )
+    shared = set(_run_lock_paths(one)) & set(_run_lock_paths(other))
+    assert [path.parent for path in shared] == [ledgers]
+    # A different journal in the same directory keeps its own lock.
+    third = make_experiment(
+        workdir=str(tmp_path / "a"), storage=f"journal:///{ledgers / 'x.journal'}"
+    )
+    assert shared.isdisjoint(_run_lock_paths(third))
+
+
 @pytest.mark.parametrize("storage", ["explicit", "auto"])
 def test_an_artifact_root_holding_only_its_lock_reads_as_never_run(
     storage: str,
