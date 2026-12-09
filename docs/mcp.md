@@ -155,7 +155,7 @@ Every winner carries [confound verdicts](runtime.md#confound-verdicts) with coun
 
 `cost_advisory` reports a [qualifying cheaper repeat group](runtime.md#confound-verdicts), and `edge_advisory` reports a [search edge](runtime.md#retry-fixed-configurations-and-grids). Their status fields distinguish lack of an advisory from unavailable evidence. Only `visible_params: all` includes parameter details in these two advisories. `inherited_advisory` reports that the phase's winner did not beat a parent's measurement of its [inherited configuration](runtime.md#retry-fixed-configurations-and-grids). It omits values under every policy. Use `show-winners` for the full comparison and remedies. The advisory and confound calculations use the run's config. The result redaction still follows the current policy.
 
-Both status and results count `interrupted_reruns`, the finished reruns of interrupted trials, and `interrupted_reruns_earlier_attempt`, the subset that scored an earlier attempt's result. Confirmed recovery updates those counts in the frozen snapshot. `winner_interrupted_rerun` says whether the winner draws on one of those reruns.
+Both status and results count `interrupted_reruns`, the finished reruns of interrupted trials whose trainers launched, and `interrupted_reruns_earlier_attempt`, the subset that scored an earlier attempt's result. Confirmed recovery updates those counts in the frozen snapshot. `winner_interrupted_rerun` says whether the winner draws on one of those reruns.
 
 `recovery_required: true` means the operator needs to act. Follow the step in `failure` and see [run state and recovery](#run-state-and-recovery).
 

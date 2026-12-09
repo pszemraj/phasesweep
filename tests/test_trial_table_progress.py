@@ -13,7 +13,7 @@ from optuna.distributions import IntDistribution
 from phasesweep.config.models import Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.read import TrialTables, _trial_table
-from phasesweep.engine.state import DURATION_ATTR, TRIAL_OUTCOME_ATTR
+from phasesweep.engine.state import DURATION_ATTR, TRIAL_DIR_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.runtime.json import JsonValue
 from phasesweep.trial_table import render_trial_tables
 from tests.conftest import make_experiment, trial_outcome
@@ -50,9 +50,11 @@ def _complete(
 
 
 def _interrupted(x: int) -> optuna.trial.FrozenTrial:
-    """Build the FAIL trial that stale recovery or a Ctrl-C leaves, which reruns instead of counting."""
+    """Build the FAIL trial that stale recovery or a Ctrl-C leaves once it launched, which reruns instead of counting."""
     outcome = trial_outcome(1, "interrupted", cause=_SIGINT)
-    return _trial(_STATE.FAIL, x, **{TRIAL_OUTCOME_ATTR: outcome})
+    return _trial(
+        _STATE.FAIL, x, **{TRIAL_OUTCOME_ATTR: outcome, TRIAL_DIR_ATTR: f"/runs/trial_{x}"}
+    )
 
 
 def _heading_and_rows(

@@ -120,7 +120,7 @@ def trial_block(
     return logged_line(
         caplog,
         lambda: log_trial_line(
-            experiment, phase, trial, finished, recovered=recovered, target=phase.n_trials
+            experiment, phase, trial, [trial], finished, recovered=recovered, target=phase.n_trials
         ),
     )
 

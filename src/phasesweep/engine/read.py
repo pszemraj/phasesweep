@@ -108,7 +108,9 @@ from phasesweep.engine.state import (
     _interrupted_reruns,
     _recorded_identity,
     _recorded_trial_dir,
+    _rerun_source,
     _stands_under_winner,
+    _stopped_before_launch,
     _unreplaced_attempts,
     _winning_trials,
 )
@@ -1447,6 +1449,26 @@ _RERUN_OF_COLUMN = "rerun_of"
 _WINNER_COLUMN = "winner"
 
 
+def _row_reason(
+    trial: optuna.trial.FrozenTrial, experiment: Experiment, replacements: Mapping[int, int]
+) -> str | None:
+    """Give a trial row's reason, naming the trial that took the slot of one stopped before launch.
+
+    That replacement shows no rerun link, so this row is where the two meet.
+
+    :param optuna.trial.FrozenTrial trial: The row's trial.
+    :param Experiment experiment: Config whose bounds judge a measured trial.
+    :param Mapping[int, int] replacements: Trial queued in each source's place, by source.
+    :return str | None: :func:`~phasesweep.engine.bounds.trial_reason`, such as
+        ``orchestrator interrupted by SIGTERM; never launched, replaced by trial 2``.
+    """
+    reason = trial_reason(trial, experiment)
+    replacement = replacements.get(trial.number)
+    if replacement is None or not _stopped_before_launch(trial):
+        return reason
+    return f"{reason}, replaced by trial {replacement}"
+
+
 def _trial_table(
     experiment: Experiment,
     phase: Phase,
@@ -1481,8 +1503,15 @@ def _trial_table(
     observed = sorted(
         {name for t in trials for name in t.user_attrs if name.startswith(OBSERVED_PREFIX)}
     )
-    reruns = any(RERUN_OF_ATTR in t.user_attrs for t in trials)
-    reasons = {trial.number: trial_reason(trial, experiment) for trial in trials}
+    by_number = {trial.number: trial for trial in trials}
+    sources = {trial.number: _rerun_source(by_number, trial) for trial in trials}
+    reruns = any(source is not None for source in sources.values())
+    replacements = {
+        source: trial.number
+        for trial in trials
+        if type(source := trial.user_attrs.get(RERUN_OF_ATTR)) is int
+    }
+    reasons = {trial.number: _row_reason(trial, experiment, replacements) for trial in trials}
     has_reason = any(reasons.values())
     columns = (
         *(header for header, _ in _CORE_TRIAL_COLUMNS),
@@ -1509,7 +1538,7 @@ def _trial_table(
         if axis is not None:
             row[_REPEAT_GROUP_COLUMN] = groups.get(trial.number)
         if reruns:
-            row[_RERUN_OF_COLUMN] = trial.user_attrs.get(RERUN_OF_ATTR)
+            row[_RERUN_OF_COLUMN] = sources[trial.number]
         for name in observed:
             row[name] = float_or_none(trial.user_attrs.get(name))
         if has_reason:

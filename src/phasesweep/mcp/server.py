@@ -316,7 +316,8 @@ class PhaseValidationPayload(_ToolPayload):
         ge=1,
         description=(
             "Target number of finished attempts; COMPLETE, INFEASIBLE and FAIL trials all count. "
-            "INTERRUPTED trials never count: each reruns with its parameters before any new draw."
+            "INTERRUPTED trials never count: each reruns with its parameters before any new draw, "
+            "and one stopped before launch gives its slot to an ordinary trial."
         ),
     )
     sampler: str = Field(description="Sampler type only; sampler internals stay in the config.")
@@ -432,7 +433,10 @@ class PhaseStatusPayload(_ToolPayload):
     )
     interrupted_reruns: int | None = Field(
         ge=0,
-        description="Finished trials that rerun an interrupted trial; null when unavailable.",
+        description=(
+            "Finished trials that rerun an interrupted trial whose trainer launched; null when "
+            "unavailable."
+        ),
     )
     interrupted_reruns_earlier_attempt: int | None = Field(
         ge=0,

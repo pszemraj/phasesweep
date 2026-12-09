@@ -662,6 +662,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 experiment,
                 phase,
                 trial,
+                trials,
                 gpu=gpu_assignment.visible_devices,
                 in_place=reusing_directory,
             )
@@ -909,7 +910,7 @@ def _after_trial(
         finished = len(_finished_trials(trials))
         ordinal = run.finished_ordinals.get(trial.number, finished)
         target = _trial_target(phase, trials)
-        log_trial_line(experiment, phase, trial, ordinal, recovered=False, target=target)
+        log_trial_line(experiment, phase, trial, trials, ordinal, recovered=False, target=target)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
         if outcome is not None and outcome.abort is not None:
             log.info("phase=%s ABORTED: %s", phase.name, outcome.abort["cause"])
@@ -1145,7 +1146,7 @@ def _run_phase(
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     remaining = max(0, _trial_target(phase, trials) - finished)
-    reruns = _pending_rerun_count(study, phase)
+    reruns = _pending_rerun_count(study, phase, named=True)
     report.info(
         phase_start(
             experiment, phase, finished=finished, remaining=remaining, reruns=reruns, study=None

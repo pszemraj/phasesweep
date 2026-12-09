@@ -1536,6 +1536,7 @@ def _tell_recovered_trial(
         producing,
         phase,
         settled,
+        trials,
         len(_finished_trials(trials)),
         recovered=True,
         target=_trial_target(phase, trials),

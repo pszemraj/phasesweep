@@ -449,7 +449,7 @@ def _preview_phase(
                 f"keeps its {plural(finished, 'finished trial')}."
             )
     if study is not None:
-        reruns = _pending_rerun_count(study, phase)
+        reruns = _pending_rerun_count(study, phase, named=True)
         resumed = _judge_recorded_phase(
             experiment,
             phase,
@@ -687,7 +687,7 @@ def _preview_adoption(
         check_gpus(experiment, phase, out)
     if low == high_or_unknown:
         out.study = study_name
-        reruns = min(low, _pending_rerun_count(study, phase))
+        reruns = min(low, _pending_rerun_count(study, phase, named=True))
         return _preview_launches(
             experiment,
             phase,
