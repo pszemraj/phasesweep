@@ -204,8 +204,8 @@ def lock_dir(*, create: bool = True) -> Path:
 
     :param bool create: Provision a missing default directory; false for read-only probes.
     :return Path: Directory used for host-local lock files.
-    :raises UnsafeLockPathError: The override is relative, missing, a symlink to a missing
-        target, not a directory or not writable, or the default cannot be created.
+    :raises UnsafeLockPathError: The override is relative, missing, not a directory or not
+        writable, a symlink anywhere on either path is unusable, or the default cannot be created.
     :raises PlatformCapabilityError: The host is neither Linux nor macOS.
     """
     override = os.environ.get(_LOCK_DIR_ENV)
@@ -217,15 +217,35 @@ def lock_dir(*, create: bool = True) -> Path:
                 action=OperatorAction.FIX_CONFIG,
             )
         name = f"Lock directory {path} ({_LOCK_DIR_ENV})"
-        dangling = (
-            broken_symlink_detail(path.parent, path.name)
-            if path.is_symlink() and not path.exists()
-            else None
-        )
-        if dangling is not None:
-            # ``mkdir -p`` follows the link and fails with "File exists", so the default step,
-            # pointing the variable at a usable directory, is the way out.
-            raise UnsafeLockPathError(f"{name} cannot be used: {dangling}.")
+    else:
+        require_supported_runtime()
+        import pwd
+
+        # Shells and services for one account must contend even when HOME or XDG
+        # settings differ. Only the explicit lock override may move this namespace.
+        try:
+            home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        except KeyError as exc:
+            raise UnsafeLockPathError(
+                f"No OS account home exists for uid {os.geteuid()}; provision an absolute "
+                f"lock directory and set {_LOCK_DIR_ENV}.",
+                action=OperatorAction.FIX_CONFIG,
+            ) from exc
+        if not home.is_absolute():
+            raise UnsafeLockPathError(
+                f"The OS account home is not absolute; provision an absolute lock directory "
+                f"and set {_LOCK_DIR_ENV}.",
+                action=OperatorAction.FIX_CONFIG,
+            )
+        path = home / ".cache" / "phasesweep" / "locks"
+        name = f"Default lock directory {path}"
+
+    dangling = broken_symlink_detail(
+        Path(path.anchor), path.relative_to(path.anchor), require_directory=True
+    )
+    if dangling is not None:
+        raise UnsafeLockPathError(f"{name} cannot be used: {dangling}.")
+    if override:
         if not path.exists():
             raise UnsafeLockPathError(
                 f"{name} does not exist.",
@@ -238,26 +258,6 @@ def lock_dir(*, create: bool = True) -> Path:
         )
         return path.resolve()
 
-    require_supported_runtime()
-    import pwd
-
-    # Shells and services for one account must contend even when HOME or XDG
-    # settings differ. Only the explicit lock override may move this namespace.
-    try:
-        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    except KeyError as exc:
-        raise UnsafeLockPathError(
-            f"No OS account home exists for uid {os.geteuid()}; provision an absolute "
-            f"lock directory and set {_LOCK_DIR_ENV}.",
-            action=OperatorAction.FIX_CONFIG,
-        ) from exc
-    if not home.is_absolute():
-        raise UnsafeLockPathError(
-            f"The OS account home is not absolute; provision an absolute lock directory "
-            f"and set {_LOCK_DIR_ENV}.",
-            action=OperatorAction.FIX_CONFIG,
-        )
-    path = home / ".cache" / "phasesweep" / "locks"
     if create:
         try:
             ensure_private_dir(path)

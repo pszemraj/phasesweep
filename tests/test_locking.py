@@ -11,8 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
+from click.testing import CliRunner
 from pydantic import ValidationError
 
+from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import ExperimentLockBusyError
@@ -24,6 +26,7 @@ from phasesweep.engine.locking import (
 )
 from phasesweep.engine.run import run_experiment
 from phasesweep.errors import OPERATOR_STEPS, OperatorAction, PhaseSweepError, operator_step
+from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.registry import check_catalog
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.scaffold import scaffold_catalog_text
@@ -38,7 +41,7 @@ from tests.conftest import (
     write_experiment_config,
 )
 from tests.ledger_fixtures import published_generation_id
-from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_config_catalog
+from tests.mcp_helpers import make_mcp_app, mcp_experiment_config_text, write_mcp_config_catalog
 
 
 def test_the_longest_experiment_name_still_fits_its_lock_file_names(tmp_path: Path) -> None:
@@ -309,6 +312,55 @@ def test_lock_dir_rejects_missing_or_non_directory_override(
     assert issubclass(runtime_files.UnsafeLockPathError, PhaseSweepError)
 
 
+@pytest.mark.parametrize("override", [False, True], ids=["default", "override"])
+@pytest.mark.parametrize("component", ["home", ".cache", "phasesweep", "locks"])
+def test_lock_dir_names_a_dangling_component_in_previews_and_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: bool, component: str
+) -> None:
+    """A missing mounted volume is named before either a preview or a run uses its lock path."""
+    home = tmp_path / "account"
+    locks = home / ".cache" / "phasesweep" / "locks"
+    dangling = (
+        home
+        if component == "home"
+        else next(path for path in (locks, *locks.parents) if path.name == component)
+    )
+    dangling.parent.mkdir(parents=True, exist_ok=True)
+    dangling.symlink_to("unmounted-volume", target_is_directory=True)
+    detail = f"symlink {dangling} -> unmounted-volume has a missing target"
+    if override:
+        monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
+    else:
+        monkeypatch.delenv("PHASESWEEP_LOCK_DIR")
+        monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(home)))
+
+    messages = []
+    for create in (False, True):
+        with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
+            runtime_files.lock_dir(create=create)
+        messages.append(str(caught.value))
+        assert detail in str(caught.value)
+        assert "mkdir" not in operator_step(caught.value)
+        assert "File exists" not in str(caught.value)
+    assert messages[0] == messages[1]
+
+    config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tmp_path))
+    for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        result = invoke_cli(argv)
+        assert detail in " ".join(result.output.split())
+    catalog = write_mcp_config_catalog(
+        tmp_path, {"exp": mcp_experiment_config_text(tmp_path)}, allow={"launch": True}
+    )
+    result = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
+    assert result.exit_code == 2
+    assert detail in " ".join(result.output.split())
+    app, _registry, store = make_mcp_app(catalog)
+    with pytest.raises(McpToolError, match="lock directory is missing or not writable"):
+        app.launch("exp")
+    assert store.launch_inventory()[0] == []
+    assert not (dangling.parent / "unmounted-volume").exists()
+
+
 def test_a_state_path_beneath_a_dangling_symlink_names_the_link_and_its_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -338,7 +390,9 @@ def test_a_state_path_beneath_a_dangling_symlink_names_the_link_and_its_target(
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(dangling)))
     with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
         runtime_files.lock_dir()
-    assert str(caught.value).endswith(f"/locks: {detail}{way_out}")
+    assert str(caught.value) == (
+        f"Default lock directory {dangling}/.cache/phasesweep/locks cannot be used: {detail}."
+    )
 
 
 def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
