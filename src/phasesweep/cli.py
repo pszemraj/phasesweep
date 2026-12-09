@@ -106,9 +106,10 @@ from phasesweep.run_report import (
 )
 from phasesweep.runtime.console import ConsoleHandler, held_warnings
 from phasesweep.runtime.files import (
+    LOCK_DIR_OVERRIDE_HIDES,
     atomic_create_text,
     entry_exists,
-    lock_dir_override_notice,
+    lock_dir_override,
     private_atomic_write_text,
 )
 from phasesweep.runtime.json import (
@@ -121,6 +122,7 @@ from phasesweep.runtime.shutdown import (
     install_signal_handlers,
 )
 from phasesweep.runtime.terminal import (
+    INDENT,
     command_line,
     display_path,
     paint,
@@ -1465,9 +1467,17 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
     except CatalogError as exc:
         _refuse("mcp check", with_fix(exc, exc.suggestion))
     _echo_catalog_report(report)
-    override = lock_dir_override_notice()
+    override = lock_dir_override()
     if override is not None:
-        click.echo(f"this server's {override}")
+        click.echo("\nthis server's lock dir:")
+        click.echo(f"{INDENT}{override}")
+        for line in wrap(
+            LOCK_DIR_OVERRIDE_HIDES,
+            terminal_width(sys.stdout),
+            indent=INDENT,
+            subsequent_indent=INDENT,
+        ):
+            click.echo(line)
     if not report.ok:
         ctx.exit(2)
 

@@ -139,8 +139,10 @@ def test_a_relocated_lock_directory_is_named_with_what_it_hides(
         text = " ".join(invoke_cli(argv).output.split())
         assert f"lock dir {locks} {hides}" in text, argv
     catalog = write_srv_catalog(tmp_path, write_srv_config(tmp_path))
-    checked = " ".join(invoke_cli(["mcp", "check", "--catalog", str(catalog)]).output.split())
-    assert f"this server's lock directory {locks}; {hides}" in checked
+    checked = invoke_cli(["mcp", "check", "--catalog", str(catalog)]).output.splitlines()
+    notice = checked.index("this server's lock dir:")
+    assert checked[notice + 1] == f"  {locks}"
+    assert " ".join(" ".join(checked[notice + 2 :]).split()) == hides
     with caplog.at_level("INFO", logger="phasesweep.engine.run"):
         run_experiment(experiment)
     assert f"Run uses lock directory {locks}; {hides}" in caplog.text
