@@ -460,7 +460,7 @@ class RunStore:
 
     @contextlib.contextmanager
     def launch_lock(self) -> Iterator[bool]:
-        """Try to hold the shared, nonblocking launch lock across the launch checks and spawn.
+        """Try, without blocking, to hold the launch lock across the launch checks and spawn.
 
         The file lock serializes threads and servers sharing this state directory.
 
