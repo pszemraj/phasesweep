@@ -196,10 +196,10 @@ def test_a_dry_run_wraps_its_lines_to_the_terminal_and_keeps_its_commands_whole(
     config = tmp_path / "starter.yaml"
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
 
-    with terminal_stream("stderr", 80) as stderr:
+    with terminal_stream("stdout", 80) as stdout:
         assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
 
-    lines = _paths_beside_labels(stderr.text, str(tmp_path.resolve()))
+    lines = _paths_beside_labels(stdout.text, str(tmp_path.resolve()))
     starter = load_experiment(config)
     expected = [
         line.replace("{depth}", study_name(starter, "depth")) for line in _STARTER_DRY_RUN_AT_80

@@ -90,7 +90,7 @@ The two files are owner-only while their directories keep ordinary permissions, 
 
 `run.log` holds every progress line, warning, error and diagnostic message with its timestamp and logger name, including what the console leaves out, such as the trainer command of each trial and GPU and storage notes. Optuna logs only errors in both. `run --verbose` records PhaseSweep's debug messages and the traceback of a failure in `run.log` and leaves the console as it is.
 
-`run --dry-run` prints one [plan report](#inspection-commands) on stderr. `validate` prints its plan on stdout. Neither includes the live run's timestamps or closing summary.
+`run --dry-run` and `validate` each print one [plan report](#inspection-commands) on stdout, so a pipe or redirect captures it. Refusals and other diagnostics stay on stderr. Neither includes the live run's timestamps or closing summary.
 
 A shutdown signal prints one line naming it and what it stops, before the resume hint: `Interrupted (SIGINT): stopping 1 trial and waiting for it to exit.` while a trainer runs, or `Interrupted (SIGINT): no trial is running.` when it lands between trials, with any worker still running named after a semicolon, as in `Interrupted (SIGINT): no trial is running; stopping 1 MLflow request.`; the cleanup that follows is confirmed in `run.log` and warns on the console only when it is uncertain.
 

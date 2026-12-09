@@ -177,7 +177,8 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[Consol
     """Show a run's report and warnings on stderr, leave the rest to ``run.log``, restore on exit.
 
     :param bool verbose: Record ``DEBUG`` messages in ``run.log``; the console is unchanged.
-    :param bool dry_run: Print lines without the clock stamp, as the report of a plan has none.
+    :param bool dry_run: Print lines without the clock stamp, as the report of a plan has none,
+        and print the plan itself on stdout.
     :return Iterator[ConsoleHandler]: Context manager for the command's lifetime, yielding the
         handler so a command that loads an experiment can size the phase column.
     """

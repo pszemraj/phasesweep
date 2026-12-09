@@ -603,18 +603,18 @@ def _run_config(tmp_path: Path, name: str) -> Path:
     return write_experiment_config(tmp_path / f"{name}.yaml", experiment)
 
 
-def test_a_dry_run_prints_its_lines_on_stderr_alone(
+def test_a_dry_run_prints_its_plan_on_stdout_alone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A dry run prints its plan with no time prefix, and prints nothing on stdout."""
+    """A dry run prints its plan with no time prefix on stdout, and prints nothing on stderr."""
     monkeypatch.setenv("COLUMNS", "500")
     config = _run_config(tmp_path, "dry")
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
     captured = capsys.readouterr()
-    assert captured.out == ""
-    lines = captured.err.splitlines()
+    assert captured.err == ""
+    lines = captured.out.splitlines()
     study = study_name(load_experiment(config))
     assert lines[0] == "phasesweep run --dry-run  t"
     assert "    p  would launch 2 trials" in lines
@@ -648,7 +648,7 @@ def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
     )
     config = write_experiment_config(tmp_path / "multiline.yaml", experiment)
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
-    lines = capsys.readouterr().err.splitlines()
+    lines = capsys.readouterr().out.splitlines()
     command = lines[lines.index("  example commands") + 2]
     assert command.strip().startswith("echo $'--note=first\\'s\\n    two  \\\\words' --x=")
 
@@ -686,7 +686,7 @@ def test_a_dry_run_prints_an_engine_warning_in_its_plan_and_nowhere_above_it(
     monkeypatch.setenv("TZ", "Asia/Tokyo")
     dry = ["run", str(config), "--from-phase", "b", "--dry-run"]
     assert invoke_cli_boundary(dry, monkeypatch) == 0
-    lines = capsys.readouterr().err.splitlines()
+    lines = capsys.readouterr().out.splitlines()
     warned = [i for i, line in enumerate(lines) if "different trainer environment" in line]
     assert len(warned) == 1
     assert warned[0] > lines.index("  plan")
@@ -714,7 +714,7 @@ def test_a_dry_run_prints_a_gpu_pool_warning_under_its_phase_in_the_plan(
     )
     config = write_experiment_config(tmp_path / "gpu.yaml", experiment)
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
-    lines = capsys.readouterr().err.splitlines()
+    lines = capsys.readouterr().out.splitlines()
     warned = [i for i, line in enumerate(lines) if "Excess trials will queue" in line]
     assert len(warned) == 1
     assert warned[0] > lines.index("  plan")

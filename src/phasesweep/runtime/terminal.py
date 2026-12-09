@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import ClassVar, Literal, TextIO
 
 #: Name of the logger whose records are a run's report: the lines a person reads on the console.
 REPORT_LOGGER = "phasesweep.report"
@@ -324,6 +324,10 @@ class ReportBlock(ABC):
 
     ``str()`` is the plain one-line text logs receive; :meth:`render` is what the console prints.
     """
+
+    #: Whether the block is the command's output rather than its log, so that a console in dry-run
+    #: mode prints it on stdout, where a pipe or redirect captures it.
+    is_output: ClassVar[bool] = False
 
     @abstractmethod
     def render(self, width: int, *, color: bool) -> list[str]:

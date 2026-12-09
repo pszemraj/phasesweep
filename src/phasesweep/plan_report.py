@@ -277,6 +277,8 @@ def _outlook_lines(outlook: DryRunOutlook, width: int, *, color: bool) -> list[s
 class PlanReport(ReportBlock):
     """The plan of ``validate`` or ``run --dry-run`` for one config, as a block that draws itself."""
 
+    is_output = True
+
     experiment: Experiment
     #: ``validate`` or ``run --dry-run``.
     command: str
