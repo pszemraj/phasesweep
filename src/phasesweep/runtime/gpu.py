@@ -3,8 +3,7 @@
 A CUDA device is named by the index ``nvidia-smi`` prints for it. Trainers get
 ``CUDA_DEVICE_ORDER=PCI_BUS_ID``, under which CUDA numbers devices as ``nvidia-smi`` does, so
 the index names both the card the trainer binds and its host lock, ``gpu_<index>.lock``. Locks
-coordinate only orchestrators sharing a lock directory, so cross-user coordination needs a
-shared one.
+coordinate only orchestrators sharing a lock directory.
 """
 
 from __future__ import annotations

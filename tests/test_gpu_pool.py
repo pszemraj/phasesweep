@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from phasesweep.errors import GpuConfigurationError, operator_step
+from phasesweep.runtime import gpu
 from phasesweep.runtime.files import open_lock_file
 from phasesweep.runtime.gpu import (
     GpuLeaseCancelledError,
@@ -33,6 +34,13 @@ from tests.conftest import make_experiment, use_guardian_timing
 
 # Bound before any monkeypatching so live tests can restore the real probe.
 _real_detect_gpu_indices = _detect_gpu_indices
+
+
+def test_gpu_module_describes_same_lock_directory_coordination() -> None:
+    """The GPU lease description stays within the supported single-user scope."""
+    assert gpu.__doc__ is not None
+    assert "coordinate only orchestrators sharing a lock directory." in gpu.__doc__
+    assert "cross-user" not in gpu.__doc__
 
 
 @pytest.fixture(autouse=True)
