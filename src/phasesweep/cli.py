@@ -569,7 +569,6 @@ def report_objective_cmd(
 @click.option(
     "--dry-run",
     is_flag=True,
-    show_default=True,
     help=(
         "Print what a run would launch and one example command per phase, and refuse most of "
         "what a run would refuse over the recorded trials, without launching trials."
@@ -580,7 +579,6 @@ def report_objective_cmd(
     "-v",
     "--verbose",
     is_flag=True,
-    show_default=True,
     help="Record DEBUG messages in run.log; the console shows the same lines either way.",
 )
 def run(
