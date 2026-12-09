@@ -14,12 +14,64 @@ from phasesweep.mcp.errors import CatalogError
 from phasesweep.mcp.registry import Registry, check_catalog
 from phasesweep.mcp.runs import FRESH_STATE_DIR_STEP
 from phasesweep.runtime.files import PlatformCapabilityError
-from tests.conftest import invoke_cli, patch_path_method_failure
+from tests.conftest import (
+    invoke_cli,
+    invoke_cli_boundary,
+    patch_path_method_failure,
+    terminal_stream,
+)
 from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_config_catalog
 
 
 def _in_memory_config(tmp_path: Path, name: str) -> str:
     return mcp_experiment_config_text(tmp_path, name=name, with_storage=False)
+
+
+@pytest.mark.parametrize("columns", [80, 60])
+@pytest.mark.parametrize("no_color", [None, "", "1"])
+def test_mcp_check_wraps_lock_notice_only_on_a_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    columns: int,
+    no_color: str | None,
+) -> None:
+    """Pipes keep the notice on one line and terminals wrap it without splitting the lock path."""
+    if no_color is None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    locks = tmp_path / ("operator-locks-" + "x" * 80)
+    locks.mkdir(mode=0o700)
+    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
+    monkeypatch.setenv("COLUMNS", str(columns))
+    catalog = write_mcp_config_catalog(
+        tmp_path, {"tiny": mcp_experiment_config_text(tmp_path, name="tiny")}
+    )
+    argv = ["mcp", "check", "--catalog", str(catalog)]
+    notice = (
+        "PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock directory "
+        "are not seen from here"
+    )
+    redirected = invoke_cli(argv)
+    assert redirected.stderr == ""
+    assert redirected.output.split("this server's lock dir:\n", 1)[1] == (
+        f"  {locks}\n  {notice}\n"
+    )
+    with terminal_stream("stdout", columns) as terminal:
+        assert invoke_cli_boundary(argv, monkeypatch) == 0
+    suffix = terminal.text.split("this server's lock dir:\n", 1)[1].splitlines()
+    assert suffix[0] == f"  {locks}"
+    expected = {
+        80: [
+            "  PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock directory are",
+            "  not seen from here",
+        ],
+        60: [
+            "  PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another",
+            "  lock directory are not seen from here",
+        ],
+    }
+    assert suffix[1:] == expected[columns]
 
 
 def test_check_catalog_flags_duplicate_and_missing_config(tmp_path: Path) -> None:

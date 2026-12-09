@@ -22,7 +22,7 @@ experiments:
 
 The server validates the catalog and experiment files at startup. Both reject unknown fields and duplicate keys. An invalid catalog or unusable `state_dir` prevents startup and exits 2. If an entry fails, the server reports its ID and remedy on stderr, serves the valid entries, and refuses all launches and inspection of the failed entry. When `cancel_run` receives the failed catalog ID, it names the entry and directs the operator to `mcp check`. Saved-run reads and lookup still work, and cancellation by a saved run ID follows the permissions below.
 
-Catalog-backed tools check for edits on every call. A valid edit takes effect on that call. A refused reload keeps the previous cancellation and visibility policies, blocks inspection of entries whose config changed, and blocks all launches. Run `phasesweep mcp check --catalog CATALOG` for the diagnostic. A changed `state_dir` also requires a server restart.
+Catalog-backed tools check for edits on every call. A valid edit takes effect on that call. A refused reload keeps the previous cancellation and visibility policies, blocks inspection of entries whose config changed, and blocks all launches. Run `phasesweep mcp check --catalog CATALOG` for the diagnostic. Its lock-directory notice wraps to the terminal width and stays on one line when redirected. A changed `state_dir` also requires a server restart.
 
 Catalog-backed reads expose `catalog_status.stale`, `reload_refusal` (`invalid` or `state_dir_changed`) and a path-free `remediation` naming affected IDs. While stale, `list_experiments` reports `capabilities.launch: false` for every entry. A successful reload clears the flag. The server logs accepted and refused reloads on stderr.
 
