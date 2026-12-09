@@ -293,9 +293,8 @@ def _preflight_missing_reached_phase_environments(
 ) -> None:
     """Check, before recovery, that each reached phase with no durable study could start its trials.
 
-    A program missing here but on the ``PATH`` the other phases' trials recorded is refused with
-    that recorded environment as its remedy, so a resume from a shell with another ``PATH`` gets
-    the way back in its first refusal.
+    When the shell supplies PATH and the other phases recorded one with the missing program,
+    the first refusal offers that recorded environment as the remedy.
 
     :param Experiment experiment: Parsed experiment supplying phase environments.
     :param Mapping[str, Sequence[optuna.Study]] existing_studies: Durable studies found under

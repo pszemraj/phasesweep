@@ -1395,7 +1395,7 @@ def _require_launch_target(
     :param EnvironmentIdentity | None current: The trainer environment, whose ``PATH`` a plain
         program is looked up on, or ``None`` to judge only a program written with a ``/``.
     :param Sequence[optuna.Study] recorded: This experiment's existing studies, whose trials'
-        recorded environment a missing program's remedy offers back, defaults to none.
+        recorded environment can remedy a missing program when PATH comes from the shell.
     :raises LaunchEnvironmentError: The trainer directory or plain program is known unavailable.
     """
     try:
@@ -1483,10 +1483,9 @@ def _trial_program_refusal(
 ) -> tuple[str, str] | None:
     """Judge whether the shell that runs a trial command can find its program.
 
-    Commands with substitution, assignments or other control flow are left to the shell. A
-    program missing from ``path`` but found on the ``PATH`` an existing study recorded, as when
-    a shell without the trainer's environment directory resumes a sweep, gets the recorded
-    environment as its first remedy, the step the environment check would ask for next.
+    Commands with substitution, assignments or other control flow are left to the shell. When
+    PATH comes from the launching shell and the recorded PATH has the missing program, offer
+    the recorded environment as the first remedy.
 
     :param str command: The trial command template.
     :param str | None path: ``PATH`` the trainer receives, or ``None`` to judge only a program
@@ -1527,7 +1526,7 @@ def _trial_program_refusal(
         else "the PATH PhaseSweep is launched with"
     )
     missing = f"The trial command's program {program!r} is not on the trainer's PATH"
-    if recorded is not None:
+    if not path_from_config and recorded is not None:
         restore, unset = recorded
         earlier = restore.get("PATH")
         if earlier is not None and _on_path(program, earlier, cwd):
@@ -1552,7 +1551,7 @@ def _launch_preflight(
     :param str phase_name: Phase about to allocate trials.
     :param optuna.Study | None study: The phase's existing study, or ``None`` when it has none.
     :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
-        recorded environment a missing program's remedy offers back, defaults to none.
+        recorded environment can remedy a missing program when PATH comes from the shell.
     :return EnvironmentIdentity: The trainer environment the phase launches with.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: The study's trials ran under another environment.

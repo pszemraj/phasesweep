@@ -385,14 +385,15 @@ def test_a_path_in_another_order_is_refused_with_the_recorded_value(
 
 
 @pytest.mark.integration
-def test_a_program_only_on_the_recorded_path_is_refused_with_that_path_first(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("path_source", ["shell", "config"])
+def test_missing_program_refusal_points_to_the_source_of_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_source: str
 ) -> None:
-    """A resume from a shell whose PATH lacks the trainer's directory, as a bare ``ssh HOST 'phasesweep run ...'`` gives, is first refused with the recorded PATH to paste, not only told to fix PATH."""
+    """The shell prefix can restore a missing trainer only when the config leaves PATH to the shell."""
     bin_dir = tmp_path / "venv-bin"
     bin_dir.mkdir()
     program = bin_dir / "ps-probe-train"
-    program.write_text("#!/bin/sh\necho x=0.25\n")
+    program.write_text("#!/bin/sh\necho x=0.25\n", encoding="utf-8")
     program.chmod(0o755)
     phases = [
         Phase(
@@ -413,10 +414,20 @@ def test_a_program_only_on_the_recorded_path_is_refused_with_that_path_first(
     recorded = f"{bin_dir}{os.pathsep}{base}"
     monkeypatch.setenv("PATH", recorded)
     run_experiment(experiment.model_copy(update={"phases": phases[:1]}))
-    monkeypatch.setenv("PATH", base)
+    if path_source == "config":
+        experiment = experiment.model_copy(update={"env": {"PATH": base}})
+    else:
+        monkeypatch.setenv("PATH", base)
 
     with pytest.raises(LaunchEnvironmentError) as caught:
         run_experiment(experiment)
+
+    if path_source == "config":
+        assert "'ps-probe-train' is not on the trainer's PATH" in str(caught.value)
+        assert (
+            caught.value.remediation == "Put 'ps-probe-train' on the PATH the config's `env` sets."
+        )
+        return
 
     assert "'ps-probe-train' is not on the trainer's PATH, but is on the `PATH`" in str(
         caught.value
