@@ -1246,6 +1246,13 @@ class Experiment(_Frozen):
             return self
 
         def render_value(path: str, value: object) -> str:
+            """Render a trainer value, naming its config path in a refusal.
+
+            :param str path: Configuration key or choice position to identify in an error.
+            :param object value: Trainer value to render under the configured override format.
+            :raises ValueError: The value has no representation in that format.
+            :return str: Rendered value passed to the trainer.
+            """
             try:
                 return _render_override_value(value, fmt)
             except _OverrideValueError as exc:

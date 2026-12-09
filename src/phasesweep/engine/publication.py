@@ -335,6 +335,11 @@ def _decode_winner(
     from phasesweep.engine.evidence import _validate_objective_provenance
 
     def invalid(reason: str) -> ValueError:
+        """Build a malformed-winner error that identifies the phase.
+
+        :param str reason: Invalid field or value to describe after the phase name.
+        :return ValueError: Error with the phase name prepended.
+        """
         return ValueError(f"winner for phase {phase!r} {reason}")
 
     block = payload.get("metric")

@@ -717,6 +717,11 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
     created: list[CreatedKey] = []
 
     def assign(payload: dict[object, object]) -> None:
+        """Apply invocation settings and record any keys they create.
+
+        :param dict[object, object] payload: Parsed configuration edited before model validation.
+        :raises click.BadParameter: A setting cannot address a configuration value.
+        """
         for setting in settings:
             try:
                 new_key = apply_set(payload, setting)

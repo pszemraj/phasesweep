@@ -134,6 +134,12 @@ def _preflight_existing_studies(
         errors.append(exc)
 
     def settle(phase: Phase, study: optuna.Study) -> bool:
+        """Settle a study's interrupted work and collect a refusal for later reporting.
+
+        :param Phase phase: Configured phase whose attempts are being settled.
+        :param optuna.Study study: Existing study containing those attempts.
+        :return bool: Whether settlement returned without an exception, permitting later checks.
+        """
         try:
             recovery.settle(phase.name, study)
         except Exception as exc:
