@@ -407,10 +407,13 @@ def test_a_program_only_on_the_recorded_path_is_refused_with_that_path_first(
     experiment = make_experiment(
         persistent=tmp_path, trial_command="ps-probe-train {overrides}", phases=phases
     )
-    recorded = f"{bin_dir}{os.pathsep}{_REAL_PATH}"
+    # A fixed base, since the refusal prints the recorded PATH with repeated entries removed
+    # and the invoking shell's PATH may repeat one.
+    base = os.pathsep.join(("/usr/bin", "/bin"))
+    recorded = f"{bin_dir}{os.pathsep}{base}"
     monkeypatch.setenv("PATH", recorded)
     run_experiment(experiment.model_copy(update={"phases": phases[:1]}))
-    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("PATH", base)
 
     with pytest.raises(LaunchEnvironmentError) as caught:
         run_experiment(experiment)
