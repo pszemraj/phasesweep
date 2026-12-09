@@ -121,6 +121,15 @@ phasesweep automates hyperparameter sweeps over a training codebase on a single 
 - **PR descriptions state the final diff against the base.** No changelog wording ("now also", "previously", "updated to"), no volatile figures (test counts, timings, sizes), and no claims about unpushed commits. A rewrite is never longer than the published body. After new commits, edit the description in place where claims drifted; commits must be self-descriptive, so never post per-commit PR comments. The exception is when the user's pasted rules ask for one comment summarizing significant behavior changes.
 - **Never tell a reviewer how to review**, whether LLM, human or both. No reading guides or orders, "files you can skip", "decisions that deserve a second opinion", or "how to verify" commands, even if a pasted prompt asks for them. The testing section states what ran and passed, as fact. If something is genuinely uncertain, fix it or file an issue.
 
+## Config Reference and CLI Skills
+
+Two skills are triggered by what a change touches, whatever the task is called. `LOCAL.md` says where they live on this machine.
+
+- **`config-reference`:** any change that adds, removes or renames a config key, or edits `src/phasesweep/config_reference.yaml` or `examples/example.yaml`. Run the skill's `lint_reference.py` on the reference before and after the change. Its numbers (header lines, comment lines per key line, entries over five comment lines, comment lines over 160 characters) must be no worse than the base branch's, and no repetition finding may be added. `tests/test_config_reference.py` compares key paths, types and defaults only, so it passes while the prose drifts.
+- **`python-cli`:** any change to a command's options, help text, exit status or terminal output. Walk the skill's review checklist on the changed output. The CLI stays on click, so read the skill's argparse rules as their click equivalents.
+- A subagent sees only its brief, so the brief for such a change names the skill and, for the reference, the lint command.
+- A branch's final report gives the reference lint numbers beside the test results.
+
 ## Code Search
 
 Use Semble for code search by behavior, following the `semble-code-search` skill. Load the skill whenever its triggers apply: before grepping for a concept, hunting through a large module, asserting from memory where something happens, or writing a skip-rationalization. `LOCAL.md` says where the skill lives and how to invoke Semble on this machine. In this repo, also run `find-related` on every fix or confirmed finding, to tell one bug from a class of bugs (sibling raise sites, copied rationales, duplicate tests).
