@@ -566,14 +566,14 @@ def test_the_winning_trials_directory_prints_under_its_table(
 def test_status_trials_styles_the_winner_on_a_terminal_unless_no_color_is_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Escapes reach a terminal only when ``NO_COLOR`` is absent, and an empty value counts as set."""
+    """Escapes reach a terminal unless ``NO_COLOR`` is nonempty, ``0`` included; empty permits them."""
     config = tmp_path / "starter.yaml"
     monkeypatch.delenv("NO_COLOR", raising=False)
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
 
     shown: dict[str | None, str] = {}
-    for no_color in (None, "1", ""):
+    for no_color in (None, "", "0", "1"):
         if no_color is None:
             monkeypatch.delenv("NO_COLOR", raising=False)
         else:
@@ -583,6 +583,7 @@ def test_status_trials_styles_the_winner_on_a_terminal_unless_no_color_is_set(
         shown[no_color] = out.text
 
     assert "\x1b[1;32mwinner\x1b[0m" in shown[None]
+    assert shown[""] == shown[None]
+    assert "\x1b" not in shown["0"]
     assert "\x1b" not in shown["1"]
-    assert "\x1b" not in shown[""]
-    assert ANSI.sub("", shown[None]) == shown["1"] == shown[""]
+    assert ANSI.sub("", shown[None]) == shown["0"] == shown["1"]

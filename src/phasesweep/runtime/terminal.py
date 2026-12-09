@@ -42,10 +42,13 @@ MIN_TEXT_WIDTH = 20
 def use_color(stream: TextIO) -> bool:
     """Decide whether styled text may be written to ``stream``.
 
+    ``NO_COLOR`` follows https://no-color.org: unset or empty permits colour, and every nonempty
+    value, ``0`` included, disables it.
+
     :param TextIO stream: Stream the text is about to be written to.
     :return bool: ``True`` when ANSI styling is appropriate for that stream.
     """
-    return stream.isatty() and "NO_COLOR" not in os.environ
+    return stream.isatty() and not os.environ.get("NO_COLOR")
 
 
 def paint(text: str, style: Style, *, color: bool) -> str:
