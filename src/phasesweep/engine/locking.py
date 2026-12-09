@@ -107,18 +107,18 @@ BUSY_PROBE_FAILED = "could not check whether the experiment is active: %s"
 
 
 def experiment_is_busy(experiment: Experiment) -> bool:
-    """Probe an experiment's existing locks by taking each for an instant, creating nothing.
+    """Probe an experiment's existing locks with a shared lock, creating nothing.
 
     A missing lock file or experiment directory means nothing holds the lock.
 
     :param Experiment experiment: Experiment whose locks are probed.
     :raises OSError: A lock file cannot be read.
-    :return bool: Whether another process holds either lock.
+    :return bool: Whether either lock is held exclusively.
     """
     for path in _run_lock_paths(experiment):
         try:
             with path.open() as handle:
-                if not try_flock(handle):
+                if not try_flock(handle, shared=True):
                     return True
         except (FileNotFoundError, NotADirectoryError):
             continue

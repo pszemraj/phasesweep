@@ -70,6 +70,18 @@ def test_busy_probe_observes_run_locks_without_creating_paths(tmp_path: Path) ->
     assert not experiment_is_busy(experiment)
 
 
+def test_busy_probe_does_not_conflict_with_another_reader(tmp_path: Path) -> None:
+    """An exclusive holder makes an experiment busy, while a shared holder does not."""
+    experiment = make_experiment(persistent=tmp_path)
+    with _experiment_lock(experiment):
+        assert experiment_is_busy(experiment)
+
+    for path in _run_lock_paths(experiment):
+        with path.open() as other_reader:
+            assert runtime_files.try_flock(other_reader, shared=True)
+            assert not experiment_is_busy(experiment)
+
+
 def test_experiment_locks_live_with_the_experiment_not_in_the_lock_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
