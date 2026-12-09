@@ -30,7 +30,7 @@ from phasesweep.runtime.terminal import (
     fit_lines,
     path_word,
     plural,
-    terminal_width,
+    prose_width,
     wrap,
 )
 
@@ -89,10 +89,11 @@ def stopped_text(command: str, *, step: str, done: str = "") -> str:
     :param str command: The shell-quoted command that repeats the stopped one.
     :param str step: What rerunning it does, such as ``resume``.
     :param str done: What the stop left, appended to ``stopped``, defaults to nothing.
-    :return str: The sentence wrapped to stderr's width, then the command whole on its own line.
+    :return str: The sentence, wrapped when stderr is a terminal, then the command whole on its
+        own line.
     """
     sentence = f"phasesweep: stopped{done}. Rerun the same command to {step}:"
-    return "\n".join([*wrap(sentence, terminal_width(sys.stderr)), command])
+    return "\n".join([*wrap(sentence, prose_width(sys.stderr)), command])
 
 
 #: A file's inode, size, modification time and change time, which a rewrite changes.

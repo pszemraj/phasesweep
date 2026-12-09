@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import textwrap
 from abc import ABC, abstractmethod
@@ -37,6 +38,11 @@ _DEFAULT_WIDTH = 80
 
 #: Columns kept for text after an indent, so a very narrow terminal wraps instead of failing.
 MIN_TEXT_WIDTH = 20
+
+#: A backticked span of prose, which wrapping keeps on one line.
+_CODE_SPAN = re.compile(r"`[^`]+`")
+#: Stands in for a space inside a backticked span while the prose around it wraps.
+_HELD_SPACE = "\x00"
 
 
 def use_color(stream: TextIO) -> bool:
@@ -107,26 +113,35 @@ def prose_width(stream: TextIO) -> int | None:
     return terminal_width(stream) if stream.isatty() else None
 
 
-def wrap(text: str, width: int, *, indent: str = "", subsequent_indent: str = "") -> list[str]:
-    """Wrap prose to ``width`` columns at spaces, never cutting a word.
+def wrap(
+    text: str, width: int | None, *, indent: str = "", subsequent_indent: str = ""
+) -> list[str]:
+    """Wrap prose to ``width`` columns at spaces, never cutting a word or a backticked span.
 
-    A word wider than the line, such as a path, stays whole so a person can copy it.
+    A word wider than the line, such as a path, stays whole so a person can copy it, and so
+    does a command quoted in backticks, whose pasted halves would run as two commands.
 
     :param str text: Prose to wrap.
-    :param int width: Maximum visible width of each line, indent included.
+    :param int | None width: Maximum visible width of each line, indent included, or None for
+        one line, as :func:`prose_width` asks for redirected output.
     :param str indent: Prefix of the first line.
     :param str subsequent_indent: Prefix of every later line, the hanging indent.
     :return list[str]: The wrapped lines, empty when ``text`` has no words.
     """
+    words = " ".join(text.split())
+    if width is None:
+        return [indent + words] if words else []
     limit = max(width, len(indent) + MIN_TEXT_WIDTH, len(subsequent_indent) + MIN_TEXT_WIDTH)
-    return textwrap.wrap(
-        " ".join(text.split()),
+    held = _CODE_SPAN.sub(lambda span: span.group().replace(" ", _HELD_SPACE), words)
+    lines = textwrap.wrap(
+        held,
         limit,
         initial_indent=indent,
         subsequent_indent=subsequent_indent,
         break_long_words=False,
         break_on_hyphens=False,
     )
+    return [line.replace(_HELD_SPACE, " ") for line in lines]
 
 
 def fit_lines(

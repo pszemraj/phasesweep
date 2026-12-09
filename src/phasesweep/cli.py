@@ -1504,13 +1504,12 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
     if override is not None:
         click.echo("\nthis server's lock dir:")
         click.echo(f"{INDENT}{override}")
-        width = prose_width(sys.stdout)
-        lines = (
-            [INDENT + LOCK_DIR_OVERRIDE_HIDES]
-            if width is None
-            else wrap(LOCK_DIR_OVERRIDE_HIDES, width, indent=INDENT, subsequent_indent=INDENT)
-        )
-        for line in lines:
+        for line in wrap(
+            LOCK_DIR_OVERRIDE_HIDES,
+            prose_width(sys.stdout),
+            indent=INDENT,
+            subsequent_indent=INDENT,
+        ):
             click.echo(line)
     if not report.ok:
         ctx.exit(2)

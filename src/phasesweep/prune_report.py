@@ -26,7 +26,7 @@ from phasesweep.runtime.terminal import (
     display_path,
     paint,
     param_facts,
-    terminal_width,
+    prose_width,
     use_color,
     wrap,
 )
@@ -74,7 +74,7 @@ def _render_prune_plan(
     command: str,
     confirm: bool,
     busy: bool | None,
-    width: int,
+    width: int | None,
     color: bool,
 ) -> str:
     """Render the plan, and in report mode the size to delete and the command that deletes it.
@@ -85,7 +85,7 @@ def _render_prune_plan(
     :param bool confirm: Whether the plan is being carried out rather than reported.
     :param bool | None busy: Whether another operation holds the experiment lock; ``None``
         when the probe could not run.
-    :param int width: Terminal width prose wraps to.
+    :param int | None width: Terminal width prose wraps to, or None for one line per statement.
     :param bool color: Whether to style the text.
     :return str: The report.
     """
@@ -164,7 +164,7 @@ def prune_command(
     :param bool confirm: Delete the directories instead of only reporting them.
     :raises ExperimentLockBusyError: With ``confirm``, another operation holds the lock.
     """
-    width, color = terminal_width(sys.stdout), use_color(sys.stdout)
+    width, color = prose_width(sys.stdout), use_color(sys.stdout)
 
     def show(plan: PrunePlan) -> None:
         """Print the plan.
