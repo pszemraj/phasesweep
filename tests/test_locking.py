@@ -33,6 +33,7 @@ from tests.conftest import (
     invoke_cli_boundary,
     make_experiment,
     patch_directory_fsync_failure,
+    requires_nonroot,
     write_constant_trainer,
     write_experiment_config,
 )
@@ -298,8 +299,16 @@ def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
     assert problem in (entry.error or "")
     assert f"mkdir -p -m 700 {override}" in (entry.suggestion or "")
 
-    # A default lock directory a launch cannot create lock files in, as in a sandbox that mounts
-    # the account home's .cache read-only, is reported the same way, while reads still probe it.
+
+@requires_nonroot
+def test_validate_dry_run_and_mcp_check_report_an_unwritable_default_lock_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default lock directory a launch cannot create lock files in, as in a sandbox that mounts the account home's .cache read-only, is reported by every preflight while reads still probe it."""
+    config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tmp_path))
+    catalog = write_mcp_config_catalog(
+        tmp_path, {"exp": mcp_experiment_config_text(tmp_path)}, allow={"launch": True}
+    )
     monkeypatch.delenv("PHASESWEEP_LOCK_DIR")
     home = tmp_path / "home"
     home.mkdir()
