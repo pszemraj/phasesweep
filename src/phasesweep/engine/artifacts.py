@@ -45,11 +45,11 @@ log = logging.getLogger(__name__)
 def read_yaml_or_none(path: Path) -> object:
     """Read optional YAML without propagating read or decoding failures.
 
-    :param Path path: YAML artifact path to read with the platform-default encoding.
+    :param Path path: YAML artifact path, read as UTF-8 as every writer of these files writes it.
     :return object: Decoded YAML value, or ``None`` when absent, unreadable, or malformed.
     """
     try:
-        value: object = yaml.safe_load(path.read_text())
+        value: object = yaml.safe_load(path.read_text(encoding="utf-8"))
         return value
     except (OSError, ValueError, yaml.YAMLError):
         return None
