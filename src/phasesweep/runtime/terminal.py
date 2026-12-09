@@ -96,6 +96,17 @@ def terminal_width(stream: TextIO) -> int:
     return size if size > 0 else _DEFAULT_WIDTH
 
 
+def prose_width(stream: TextIO) -> int | None:
+    """Return the width to wrap prose to on ``stream``, or ``None`` when it is not a terminal.
+
+    Redirected output keeps each sentence on one line for the scripts that read it.
+
+    :param TextIO stream: Stream the text is about to be written to.
+    :return int | None: :func:`terminal_width` for a terminal, else ``None``.
+    """
+    return terminal_width(stream) if stream.isatty() else None
+
+
 def wrap(text: str, width: int, *, indent: str = "", subsequent_indent: str = "") -> list[str]:
     """Wrap prose to ``width`` columns at spaces, never cutting a word.
 

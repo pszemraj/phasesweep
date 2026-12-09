@@ -125,9 +125,11 @@ from phasesweep.runtime.terminal import (
     INDENT,
     command_line,
     display_path,
+    fit_lines,
     paint,
     path_word,
     plural,
+    prose_width,
     terminal_width,
     use_color,
     wrap,
@@ -327,11 +329,15 @@ def _error_boundary() -> None:
         click.echo("Aborted.", err=True)
         sys.exit(_ABORT_EXIT)
     except ConfigError as exc:
-        click.echo(f"phasesweep: {exc}", err=True)
+        # Redirected output keeps each sentence on one line for the scripts that match on it.
+        width = prose_width(sys.stderr)
+        text = f"phasesweep: {exc}"
+        if width is not None:
+            text = "\n".join(fit_lines(str(exc), width, label="phasesweep:"))
+        click.echo(text, err=True)
         sys.exit(_USAGE_EXIT)
     except PhaseSweepError as exc:
-        # Redirected output keeps each sentence on one line for the scripts that match on it.
-        width = terminal_width(sys.stderr) if sys.stderr.isatty() else None
+        width = prose_width(sys.stderr)
         click.echo("\n".join(refusal_lines(exc, width, label="phasesweep:")), err=True)
         sys.exit(_RETRY_EXIT if exc.action is OperatorAction.RETRY else _FAILURE_EXIT)
     except OSError as exc:
@@ -433,9 +439,17 @@ def init(template: str, list_templates: bool, output: str) -> None:
     """
     if list_templates:
         names = _template_names()
-        width = max(len(name) for name in names)
+        column = max(len(name) for name in names)
+        room = prose_width(sys.stdout)
         for name in names:
-            click.echo(f"{name:<{width}}  {_template(name)[1]}")
+            lead = f"{name:<{column}}  "
+            purpose = _template(name)[1]
+            if room is None:
+                click.echo(lead + purpose)
+            else:
+                click.echo(
+                    "\n".join(wrap(purpose, room, indent=lead, subsequent_indent=" " * len(lead)))
+                )
         return
     expanded = Path(output).expanduser()
     if expanded.is_dir() or output.endswith(("/", os.sep)):
@@ -814,7 +828,7 @@ def explain(key: str | None, notes: bool) -> None:
         if key is not None:
             raise click.UsageError("--notes takes no KEY.")
         for line in reference_notes():
-            click.echo(line)
+            _echo_reference_line(line)
         return
     if key is None:
         _render_reference_index()
@@ -841,7 +855,23 @@ def explain(key: str | None, notes: bool) -> None:
             click.echo()
         click.echo(f"{entry.path}: {entry.signature}")
         for line in entry.comments:
-            click.echo(f"  {line}")
+            _echo_reference_line(line, indent=INDENT)
+
+
+def _echo_reference_line(line: str, *, indent: str = "") -> None:
+    """Print one line of reference prose, wrapped on a terminal and as written when redirected.
+
+    A wrapped line continues under itself, one indent step deeper. A line that holds a run of
+    spaces is an aligned table row, which keeps its natural width.
+
+    :param str line: One comment, rule or note, without its indent.
+    :param str indent: Prefix of the line, defaults to none.
+    """
+    width = prose_width(sys.stdout)
+    if width is None or "  " in line:
+        click.echo(indent + line)
+        return
+    click.echo("\n".join(fit_lines(line, width, indent=indent, hanging=INDENT)))
 
 
 def _render_rules(entries: Sequence[ReferenceEntry]) -> None:
@@ -852,7 +882,7 @@ def _render_rules(entries: Sequence[ReferenceEntry]) -> None:
     for rules in packaged_reference().rules_for(entries):
         click.echo(f"{rules.title}:")
         for line in rules.lines:
-            click.echo(f"  {line}")
+            _echo_reference_line(line, indent=INDENT)
         click.echo()
 
 
