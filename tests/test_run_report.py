@@ -971,6 +971,8 @@ def test_a_repeats_run_summary_lists_each_winning_member_by_its_whole_path(
 ) -> None:
     """A real repeats phase names every member of its winning group, in trial order, by its whole path."""
     monkeypatch.setenv("COLUMNS", "500")
+    # A path under HOME prints as ~/..., and the temp directory may sit under the invoking HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=write_param_echo_trainer(tmp_path),
@@ -1010,6 +1012,8 @@ def test_a_live_run_opens_with_the_banner_and_closes_with_summary_then_log(
     """A real two-trial sweep prints the banner, its progress, the summary and the log path."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("COLUMNS", "500")
+    # A path under HOME prints as ~/..., and the temp directory may sit under the invoking HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     config = _run_config(tmp_path, "first")
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
     captured = capsys.readouterr()

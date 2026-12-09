@@ -193,6 +193,8 @@ def test_a_dry_run_wraps_its_lines_to_the_terminal_and_keeps_its_commands_whole(
 
     The example commands are meant to be copied, so they overrun the width on one line.
     """
+    # A path under HOME prints as ~/..., and the temp directory may sit under the invoking HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     config = tmp_path / "starter.yaml"
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
 
@@ -211,6 +213,8 @@ def test_validate_wraps_its_rows_under_their_labels_without_dict_syntax(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``validate`` prints the extractor as ``key value`` words and wraps each row under its label, a path whole."""
+    # A path under HOME prints as ~/..., and the temp directory may sit under the invoking HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     config = tmp_path / "starter.yaml"
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
 
@@ -242,6 +246,8 @@ def test_a_run_with_nothing_to_run_still_names_the_command_that_reads_the_result
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The replay's closing sentence is followed by the same ``Next:`` line a launching run prints."""
+    # The closing sentence is matched on one line, so the invoking terminal's width must not wrap it.
+    monkeypatch.setenv("COLUMNS", "500")
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=write_constant_trainer(tmp_path),
