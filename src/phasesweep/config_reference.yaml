@@ -22,7 +22,7 @@
 # Warning: renaming starts new studies and a new artifact directory, and results recorded under the old name are not reused.
 experiment: string (required)
 
-# Shell command template for one trainer attempt under /bin/sh -c in execution.cwd, using the trainer environment.
+# Shell command template for one attempt, run by /bin/sh -c in execution.cwd with the trainer environment. It must exit 0 and leave no child running.
 # {config_path}, {overrides} or {overrides_path} carries the trainer input, as override_format says, for example python train.py --config {config_path}.
 # {trial_dir}, {phase}, {trial_id} and {run_name} carry the absolute trial directory, phase name, study trial number and trainer run name.
 # Write {{ and }} for literal braces. Unknown placeholders, attribute or index access, format specs, conversions or unbalanced braces fail config load.
