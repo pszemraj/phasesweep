@@ -13,7 +13,8 @@ import pytest
 from click.testing import CliRunner
 
 from phasesweep.cli import cli, main
-from tests.conftest import console_script
+from phasesweep.config.search import Sampler
+from tests.conftest import console_script, make_experiment, write_experiment_config
 
 
 def test_top_level_help_shows_the_whole_sync_tracking_summary() -> None:
@@ -49,15 +50,26 @@ def test_a_closed_output_pipe_ends_quietly_with_the_commands_own_status(
 
 
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
-def test_a_full_output_device_fails_the_command_once_with_status_1(tmp_path: Path) -> None:
+@pytest.mark.parametrize("command", ["explain", "dry-run"])
+def test_a_full_output_device_fails_the_command_once_with_status_1(
+    tmp_path: Path, command: str
+) -> None:
     """Output to a full device ends the command with the OS error and status 1, and nothing at exit.
 
     The interpreter's last flush of the text the failed write left behind reports nothing more,
     so the status stays the command's own instead of 120.
     """
-    with Path("/dev/full").open("w") as full:
+    if command == "dry-run":
+        config = write_experiment_config(
+            tmp_path / "experiment.yaml",
+            make_experiment(gpu_policy="none", sampler=Sampler(type="random", seed=0)),
+        )
+        args = ["run", str(config), "--dry-run"]
+    else:
+        args = ["explain", "--notes"]
+    with Path("/dev/full").open("w", encoding="utf-8") as full:
         result = subprocess.run(
-            [str(console_script("phasesweep")), "explain", "--notes"],
+            [str(console_script("phasesweep")), *args],
             stdout=full,
             stderr=subprocess.PIPE,
             text=True,

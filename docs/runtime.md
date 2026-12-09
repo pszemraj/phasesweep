@@ -179,7 +179,7 @@ A fatal objective error logs `FATAL OBJECTIVE ERROR` in `run.log` only, skips th
 | 75 | Retryable refusal, such as a held experiment lock, a tracker that gave no answer, an active run whose trainer finished but whose result is still unread, or `sync-tracking` with uploads pending because MLflow gave no answer or a run creation is still inside its `mlflow.timeout_seconds` window. See [MLflow delivery](mlflow.md#result-delivery-and-recovery) for `sync-tracking` retries. |
 | 128 + signal | The controller handled a shutdown signal. See [interrupted trials](#interrupted-trials-rerun). |
 
-A closed pipe or terminal discards further output without changing the outcome. Other write errors, such as a full disk, exit 1. For automatic restarts, see [leaving a sweep unattended](#leaving-a-sweep-unattended). [`mcp call`](mcp.md#calling-a-tool-from-a-shell) uses its own exit statuses.
+A closed pipe or terminal discards further output without changing the outcome. Other output write errors, such as a full disk when redirecting a dry run, report the OS error and exit 1. For automatic restarts, see [leaving a sweep unattended](#leaving-a-sweep-unattended). [`mcp call`](mcp.md#calling-a-tool-from-a-shell) uses its own exit statuses.
 
 ## Repeat groups
 

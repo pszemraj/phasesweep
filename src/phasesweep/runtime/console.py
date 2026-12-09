@@ -55,13 +55,14 @@ class ConsoleHandler(logging.Handler):
         """Write one record to stderr, or a dry run's plan to stdout, if the console shows it.
 
         :param logging.LogRecord record: The record being handled, under the handler's lock.
+        :raises OSError: The dry run's plan could not be written to stdout.
         """
         report_line = record.name == REPORT_LOGGER
         # Report lines, warnings and errors always print.
         if not (report_line or record.levelno >= logging.WARNING):
             return
+        is_plan = self._dry_run and isinstance(record.msg, ReportBlock) and record.msg.is_output
         try:
-            is_plan = self._dry_run and isinstance(record.msg, ReportBlock) and record.msg.is_output
             stream = sys.stdout if is_plan else sys.stderr
             color = use_color(stream)
             stamp = (
@@ -83,7 +84,9 @@ class ConsoleHandler(logging.Handler):
                 body[0] = paint_word(body[0], f"{style}:", style, color=color)
             stream.write("\n".join(line.rstrip() for line in hang(stamp, body)) + "\n")
             stream.flush()
-        except Exception:
+        except Exception as exc:
+            if is_plan and isinstance(exc, OSError):
+                raise
             self.handleError(record)
 
 
