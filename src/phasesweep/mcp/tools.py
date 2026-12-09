@@ -913,7 +913,8 @@ class PhaseSweepMCP:
         Trial groups are separate from the runner's, so cleanup is confirmed only by the
         runner's own terminal status or by recovery.
 
-        :param str run_id: Run id.
+        :param str run_id: Run id, or a catalog experiment id for its sweep on disk.
+        :raises CatalogEntryInvalidError: The id names a catalog entry that failed to load.
         :raises UnknownRunError: The run has no records.
         :raises McpToolError: Records exist but no handle can be read.
         :raises PermissionDeniedError: Cancel was not allowed at launch or is not allowed now.
@@ -929,12 +930,11 @@ class PhaseSweepMCP:
         """
         # A refused reread keeps the last valid catalog, so a typo cannot strand a live run.
         registry, _refusal = self._refresh_registry()
-        with contextlib.suppress(CatalogEntryInvalidError):
-            if (entry := outside_sweep_entry(registry, run_id)) is not None:
-                # As the reads do, so an experiment that never ran is not called a sweep on disk.
-                if not probe_outside_sweep(entry).found:
-                    raise NeverRunError(run_id)
-                raise OutsideSweepCancelRefusedError(run_id)
+        if (entry := outside_sweep_entry(registry, run_id)) is not None:
+            # As the reads do, so an experiment that never ran is not called a sweep on disk.
+            if not probe_outside_sweep(entry).found:
+                raise NeverRunError(run_id)
+            raise OutsideSweepCancelRefusedError(run_id)
         handle = self._require_run_handle(run_id)
         # A decataloged run keeps its launch-time permission; an entry that failed to load
         # grants it only while every entry with that id declares allow.cancel.
