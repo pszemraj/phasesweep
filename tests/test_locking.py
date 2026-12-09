@@ -312,6 +312,25 @@ def test_lock_dir_rejects_missing_or_non_directory_override(
     assert issubclass(runtime_files.UnsafeLockPathError, PhaseSweepError)
 
 
+@requires_nonroot
+def test_an_unwritable_override_is_refused_with_the_step_to_use_another_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An override this user cannot write gets the default step, which also works for a directory the user does not own or a read-only mount, where a mode change does not."""
+    override = tmp_path / "locks"
+    override.mkdir(mode=0o500)
+    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(override))
+    try:
+        with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
+            runtime_files.lock_dir()
+    finally:
+        override.chmod(0o700)
+    assert f"Lock directory {override} (PHASESWEEP_LOCK_DIR) is not writable by this user." == str(
+        caught.value
+    )
+    assert operator_step(caught.value) == f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}."
+
+
 @pytest.mark.parametrize("override", [False, True], ids=["default", "override"])
 @pytest.mark.parametrize("component", ["home", ".cache", "phasesweep", "locks"])
 def test_lock_dir_names_a_dangling_component_in_previews_and_creation(

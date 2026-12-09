@@ -253,9 +253,7 @@ def lock_dir(*, create: bool = True) -> Path:
             )
         if not path.is_dir():
             raise UnsafeLockPathError(f"{name} is not a directory.")
-        _require_writable(
-            path, name, remediation=f"Run `chmod u+rwx {shell_word(str(path))}`, then retry."
-        )
+        _require_writable(path, name)
         return path.resolve()
 
     if create:
@@ -268,16 +266,18 @@ def lock_dir(*, create: bool = True) -> Path:
     return path
 
 
-def _require_writable(directory: Path, name: str, *, remediation: str | None = None) -> None:
+def _require_writable(directory: Path, name: str) -> None:
     """Refuse a lock directory in which this user cannot create lock files.
+
+    The step is the default one, another directory: a mode change does nothing for a directory
+    this user does not own or one on a read-only mount.
 
     :param Path directory: Existing directory that must accept new entries.
     :param str name: How the refusal names the directory.
-    :param str | None remediation: Concrete step, defaults to provisioning ``PHASESWEEP_LOCK_DIR``.
     :raises UnsafeLockPathError: This user cannot write or search the directory.
     """
     if not os.access(directory, os.W_OK | os.X_OK):
-        raise UnsafeLockPathError(f"{name} is not writable by this user.", remediation=remediation)
+        raise UnsafeLockPathError(f"{name} is not writable by this user.")
 
 
 def require_writable_lock_dir() -> None:
