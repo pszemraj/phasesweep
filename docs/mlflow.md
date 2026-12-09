@@ -78,7 +78,7 @@ Lightning's `MLFlowLogger` needs the supplied run ID passed as its `run_id`; rea
 
 Transformers' MLflow callback ends its run at the end of training, so call `mlflow.start_run()` before constructing the Trainer to keep its final evaluation in the same active run.
 
-Each [checkpoint retry](runtime.md#interrupted-trials-rerun) gets a new managed run and retains the display name when it reuses the training directory. PhaseSweep finishes a successfully read managed run the trainer left open. A run the trainer itself ended `FAILED` or `KILLED` fails its own capture. A corrected reader can recover a run PhaseSweep ended after a read failure. Publishing that reading finishes the run and drops `phasesweep.outcome` and `phasesweep.status_before_delivery`.
+Each [checkpoint retry](runtime.md#interrupted-trials-rerun) gets a new managed run and retains the display name when it reuses the training directory. PhaseSweep finishes a managed run the trainer left open, then reads it. A run the trainer itself ended `FAILED` or `KILLED` fails its own capture. A corrected reader can recover a run PhaseSweep ended after a read failure. Publishing that reading finishes the run and drops `phasesweep.outcome` and `phasesweep.status_before_delivery`.
 
 In **trainer** mode, your existing logger creates and finishes the run. The trainer receives `MLFLOW_TRACKING_URI` and the resolved `MLFLOW_EXPERIMENT_ID`, so a plain `mlflow.start_run()` opens it in the configured experiment. Bind that exact run once it exists:
 
