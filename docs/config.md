@@ -457,9 +457,11 @@ The reader uses the [trainer's composed environment](#trainer-contract). Put rot
 
 `execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. The resolved directory is part of persistent study identity. Relative program paths and `PATH` entries are resolved there.
 
+PhaseSweep shell-quotes substituted paths and names and each `{overrides}` argument. `{trial_id}` is decimal. Write `$VAR` or `${{VAR}}` for a shell variable. The trial number starts at 0 in each study. `{run_name}` takes the form `<experiment>-<phase>-<trial_id>-<attempt ID>` and includes the ID of the attempt that first used the trial directory. See [interrupted trials](runtime.md#interrupted-trials-rerun) for how retries reuse these values.
+
 PhaseSweep sets `PHASESWEEP_TRIAL_DIR`, `PHASESWEEP_TRIAL_ID`, `PHASESWEEP_PHASE`, `PHASESWEEP_RUN_NAME`, `PHASESWEEP_GENERATION_ID`, `PHASESWEEP_ATTEMPT_ID`, `PHASESWEEP_OVERRIDES_SHA256`, the managed objective path when applicable, and leased GPU variables. These per-attempt PhaseSweep names cannot be set in `env`. The generation ID is the MCP run ID for a detached run. In-place retries retain the trial directory and its original trial ID and receive a new attempt ID. Write evidence and any resumable checkpoint in the trial directory.
 
-The trainer must wait for its children, including data loaders and helpers. A helper still running 10 seconds after the trainer root exits is terminated, and the trial fails even if the root exited 0. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation).
+The trainer must exit 0 for PhaseSweep to score it. Follow the [result file rules](#objective-evidence-constraints-and-gates) before exiting. Wait for every child, including data loaders and helpers. A helper still running 10 seconds after the trainer root exits is terminated, and the trial fails even if the root exited 0. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation).
 
 The plan shows the trainer directory and environment contract. [Inspection commands](runtime.md#inspection-commands) describes when PhaseSweep checks trainer executables. A replay that only reads retained results needs no trainer.
 

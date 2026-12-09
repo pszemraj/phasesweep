@@ -17,19 +17,16 @@
 
 # ---------- Experiment ----------
 
-# Name of the experiment, for example bart_search: nonempty, with only the characters A-Z a-z 0-9 _ and -.
+# Name of the experiment, for example bart_search: 1 to 215 characters from A-Z a-z 0-9 _ and -.
 # It names the artifact directory under workdir, keys the experiment lock, and is the experiment part of each study name, <experiment>::<phase>::<digest>.
 # Warning: renaming starts new studies and a new artifact directory, and results recorded under the old name are not reused.
 experiment: string (required)
 
-# Shell command template that runs one trainer attempt under /bin/sh -c in execution.cwd, with the trainer environment rather than the shell's.
-# It must exit 0 and leave nothing it started running.
-# {trial_dir} is the absolute trial directory, {phase} the phase name and {run_name} <experiment>-<phase>-<trial_id>-<attempt ID>.
-# {trial_id} counts from 0 in each study of the phase, so only {trial_dir} and {run_name} are unique. An in-place rerun keeps all four values.
+# Shell command template for one trainer attempt under /bin/sh -c in execution.cwd, using the trainer environment.
 # {config_path}, {overrides} or {overrides_path} carries the trainer input, as override_format says, for example python train.py --config {config_path}.
-# PhaseSweep shell-quotes every placeholder but {trial_id}. Write {{ and }} for literal braces and $VAR or ${{VAR}} for a shell variable.
-# Unknown placeholders, attribute or index access, format specs such as {trial_id:05d}, conversions such as {phase!r}, or unbalanced braces fail config load.
-# Warning: an attempt that exits 0 is scored from the value files in its trial directory, even an earlier attempt's, so exit 0 only once they hold final results.
+# {trial_dir}, {phase}, {trial_id} and {run_name} carry the absolute trial directory, phase name, study trial number and trainer run name.
+# Write {{ and }} for literal braces. Unknown placeholders, attribute or index access, format specs, conversions or unbalanced braces fail config load.
+# Warning: exit 0 can score an earlier attempt's result. Quoting and reruns: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-contract
 trial_command: string (required)
 
 # ---------- Objective ----------
@@ -193,7 +190,7 @@ phases: list[object] (required)
     allow_partial_grid: bool = false
 
     # ---------- Phase GPU placement ----------
-    # whole_node needs n_jobs 1; Linux requires exactly one explicit device list, while macOS discovers its pool.
+    # whole_node needs n_jobs 1 and, on Linux, explicit gpu_ids.
     # none forbids gpu_ids, and with n_jobs above 1 it needs allow_no_gpu_isolation true.
     # On macOS the pool is one MPS device on Apple silicon and none on Intel. validate and the dry run size it from explicit gpu_ids, which a launch refuses.
     # On Linux, without gpu_ids the pool is discovered from env.CUDA_VISIBLE_DEVICES, else the controller's ambient CUDA_VISIBLE_DEVICES, else nvidia-smi.
@@ -418,7 +415,7 @@ observe: list[object] = []
   # Nonempty observation name, distinct from the other names metric.name lists, which labels the value in trials.csv, winner.yaml, MLflow and MCP.
   - name: string (required)
 
-    # Local scalar reader, selected by type. wandb and mlflow readers fail config load, because a key the trainer never wrote would fail every trial.
+    # Local scalar reader, selected by type. wandb and mlflow readers fail config load.
     # Recommended: when metric.extractor is json_envelope, write the value with report_objective(..., extra=...) and read it with a json reader.
     extractor: JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor (required)
 
@@ -490,8 +487,8 @@ execution: object = {}
   inherit_env: "all" | "none" | list[string] = "none"
 
   # Ambient variables whose values may change between invocations, for example MLFLOW_TRACKING_TOKEN or HTTPS_PROXY. TMPDIR is built in.
-  # Their names are fingerprinted, and their values are never recorded in the study ledger or compared. With inherit_env all, the list adds no variable.
-  # Names follow the inherit_env list rules. They also reach PhaseSweep's MLflow and W&B workers, so they must exist in the controller's environment.
+  # Their names are fingerprinted. With inherit_env all, no variables are added. Values join the ledger and comparison only if also set in env.
+  # Names follow the inherit_env list rules except TMPDIR may be listed. Values present in the controller's environment also reach MLflow and W&B workers.
   # Recommended: put rotating credentials and proxy settings here, and PATH only when its differences are harmless, as with an absolute interpreter path.
   # Warning: model, data and cache settings that change what a trial means belong in env or inherit_env instead.
   passthrough_env: list[string] = []
