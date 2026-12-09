@@ -269,7 +269,7 @@ The `hf_trainer` MLflow cases score the run logged by Transformers' callback and
 
 PhaseSweep coordinates the processes on one machine through `flock` on local files, in three places, each marked in the code with a `Single-node assumption:` comment:
 
-- The experiment lock, `.phasesweep.lock` in the artifact root plus one beside a journal outside it (`engine.locking._run_lock_paths`), keeps a second run, a prune or a recovery off an experiment that is in use. It lives with the experiment, so it does not depend on the lock directory.
+- The experiment lock, `.phasesweep.lock` in the artifact root plus one beside the journal (`engine.locking._run_lock_paths`), keeps a second run, a prune or a recovery off an experiment that is in use. It lives with the experiment, so it does not depend on the lock directory.
 - The sweep marker, `sweep-<token>.lock` in the lock directory (`engine.locking.sweep_marker`), refuses a second sweep on the machine unless its config sets `allow_concurrent_sweeps` ([one sweep at a time](runtime.md#storage-and-locks)).
 - The GPU leases, `gpu_<index>.lock` in the lock directory (`runtime.gpu._try_host_gpu_lease`), give each trial its own device.
 

@@ -70,10 +70,13 @@ def _journal_lock_path(experiment: Experiment, journal: Path) -> Path:
 
 
 def _run_lock_paths(experiment: Experiment) -> list[Path]:
-    """Return the experiment's lock in its artifact root and, for a journal outside it, beside the journal.
+    """Return the experiment's lock in its artifact root and, with a journal, its lock beside the journal.
 
     The locks live with the state they guard, so every process that addresses that state meets
-    them, whatever its ``PHASESWEEP_LOCK_DIR``.
+    them, whatever its ``PHASESWEEP_LOCK_DIR``. The journal's lock is taken wherever the journal
+    sits, the artifact root included: a second configuration that names the same journal from
+    another artifact root shares no root lock with this one, and the journal's is then the lock
+    the two have in common.
 
     :param Experiment experiment: Experiment whose locks are named.
     :return list[Path]: The lock files, sorted by path.
@@ -85,10 +88,7 @@ def _run_lock_paths(experiment: Experiment) -> list[Path]:
     paths = [root / EXPERIMENT_LOCK_FILENAME]
     storage = experiment.resolved_storage
     if storage is not None:
-        journal = journal_file_path(storage)
-        # A journal inside the root, as with storage: auto, is guarded by the root's lock.
-        if not journal.is_relative_to(root):
-            paths.append(_journal_lock_path(experiment, journal))
+        paths.append(_journal_lock_path(experiment, journal_file_path(storage)))
     return sorted(paths, key=str)
 
 
@@ -305,7 +305,7 @@ def _take_lock_file(path: Path, root: Path) -> IO[str] | None:
 
 @contextlib.contextmanager
 def _experiment_lock(experiment: Experiment) -> Iterator[None]:
-    """Hold an experiment's lock in its artifact root and, for a journal outside it, beside the journal.
+    """Hold an experiment's lock in its artifact root and, with a journal, its lock beside the journal.
 
     The artifact root and the journal's directory are created first, so the lock files have
     somewhere to live; an artifact root holding nothing but them reads as never run.

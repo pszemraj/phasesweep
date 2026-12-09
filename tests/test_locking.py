@@ -90,16 +90,47 @@ def test_experiment_locks_live_with_the_experiment_not_in_the_lock_directory(
         root = tmp_path / ("explicit/runs/t" if experiment.storage != "auto" else "auto/t")
         assert (root / EXPERIMENT_LOCK_FILENAME).is_file()
         assert list(first.iterdir()) == list(second.iterdir()) == []
-    # Only a journal outside the artifact root gets a lock of its own, beside it.
-    assert [path.name for path in (tmp_path / "explicit").glob(".phasesweep-*.lock")] != []
-    assert list((tmp_path / "auto").glob(".phasesweep-*.lock")) == []
+    # Every journal has a lock of its own beside it: outside the artifact root for an explicit
+    # journal, inside it for storage: auto.
+    assert len(list((tmp_path / "explicit").glob(".phasesweep-*.lock"))) == 1
+    assert len(list((tmp_path / "auto" / "t").glob(".phasesweep-*.lock"))) == 1
 
 
+def test_two_artifact_roots_naming_one_journal_share_its_lock(tmp_path: Path) -> None:
+    """A config that names another artifact root's journal is busy while that root's run holds its locks, and the reverse."""
+    owner = make_experiment(workdir=str(tmp_path / "a"), storage="auto", provenance={"d": "1"})
+    assert owner.resolved_storage is not None
+    journal = runtime_files.journal_file_path(owner.resolved_storage)
+    assert journal.parent == tmp_path / "a" / "t"
+    visitor = make_experiment(
+        workdir=str(tmp_path / "b"), storage=f"journal:///{journal}", provenance={"d": "1"}
+    )
+    assert visitor.resolved_storage is not None
+    assert runtime_files.journal_file_path(visitor.resolved_storage) == journal
+    assert visitor.experiment == owner.experiment
+    shared = set(_run_lock_paths(owner)) & set(_run_lock_paths(visitor))
+    assert [path.parent for path in shared] == [journal.parent]
+    for holder, other in ((owner, visitor), (visitor, owner)):
+        with _experiment_lock(holder):
+            assert experiment_is_busy(other)
+            with pytest.raises(ExperimentLockBusyError), _experiment_lock(other):
+                pytest.fail("two artifact roots entered one journal together")
+        assert not experiment_is_busy(other)
+
+
+@pytest.mark.parametrize("storage", ["explicit", "auto"])
 def test_an_artifact_root_holding_only_its_lock_reads_as_never_run(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    storage: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Taking and releasing the lock of a fresh experiment leaves a tree that status and validate read as one never run."""
-    experiment = make_experiment(persistent=tmp_path)
+    """Taking and releasing the locks of a fresh experiment leaves a tree that status and validate read as one never run."""
+    experiment = (
+        make_experiment(persistent=tmp_path)
+        if storage == "explicit"
+        else make_experiment(workdir=str(tmp_path / "runs"), storage="auto", provenance={"d": "1"})
+    )
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
 
     def reads() -> tuple[int, str, str]:
@@ -111,11 +142,14 @@ def test_an_artifact_root_holding_only_its_lock_reads_as_never_run(
     with _experiment_lock(experiment):
         pass
     root = tmp_path / "runs" / "t"
-    assert sorted(path.name for path in root.iterdir()) == [
+    assert sorted(
+        path.name for path in root.iterdir() if path not in _run_lock_paths(experiment)
+    ) == [
         ".gitignore",
         ".ignore",
-        EXPERIMENT_LOCK_FILENAME,
     ]
+    assert root / EXPERIMENT_LOCK_FILENAME in _run_lock_paths(experiment)
+    assert all(path.is_file() for path in _run_lock_paths(experiment))
     assert not experiment_is_busy(experiment)
     assert reads() == never_run
     assert never_run[0] == 1 and "contains a started study" in never_run[1]
