@@ -1214,28 +1214,44 @@ def _environment_difference(
     return _NO_RECORDED_ENVIRONMENT, {}, []
 
 
-def _environment_cohort_remediation(restore: Mapping[str, str], unset: Sequence[str]) -> str:
-    """Name the way back to a study's recorded environment, or the way out of it.
+def _recorded_environment_step(
+    restore: Mapping[str, str], unset: Sequence[str], purpose: str
+) -> str:
+    """Name the run that gets a recorded trainer environment back.
 
     The difference names only the entries of a search path that differ, so the step carries
     each recorded value whole as a prefix to paste before the command.
 
     :param Mapping[str, str] restore: Recorded values the run needs again, by name.
     :param Sequence[str] unset: Variables the recorded environment lacks.
+    :param str purpose: What that run achieves, such as ``to continue this study``.
+    :return str: Such as ``Run with the recorded `PATH` to continue this study (prefix the
+        command with `PATH=/opt/venv/bin:/usr/bin`)``.
+    """
+    parts = []
+    if restore:
+        parts.append("with the recorded " + ", ".join(f"`{name}`" for name in restore))
+    if unset:
+        parts.append("without " + ", ".join(f"`{name}`" for name in unset))
+    step = f"Run {' and '.join(parts)} {purpose}"
+    if restore:
+        prefix = " ".join(f"{name}={shell_word(value)}" for name, value in restore.items())
+        step += f" (prefix the command with `{prefix}`)"
+    return step
+
+
+def _environment_cohort_remediation(restore: Mapping[str, str], unset: Sequence[str]) -> str:
+    """Name the way back to a study's recorded environment, or the way out of it.
+
+    :param Mapping[str, str] restore: Recorded values the run needs again, by name.
+    :param Sequence[str] unset: Variables the recorded environment lacks.
     :return str: The step that continues the study and the one that starts a fresh study.
     """
-    if restore or unset:
-        parts = []
-        if restore:
-            parts.append("with the recorded " + ", ".join(f"`{name}`" for name in restore))
-        if unset:
-            parts.append("without " + ", ".join(f"`{name}`" for name in unset))
-        way_back = f"Run {' and '.join(parts)} to continue this study"
-        if restore:
-            prefix = " ".join(f"{name}={shell_word(value)}" for name, value in restore.items())
-            way_back += f" (prefix the command with `{prefix}`)"
-    else:
-        way_back = "Run in the environment that created this study to continue it"
+    way_back = (
+        _recorded_environment_step(restore, unset, "to continue this study")
+        if restore or unset
+        else "Run in the environment that created this study to continue it"
+    )
     return f"{way_back}, or {FRESH_STUDY}."
 
 
@@ -1367,12 +1383,19 @@ _SHELL_OWN_WORDS = frozenset(
 _PLAIN_PROGRAM = re.compile(r"[A-Za-z0-9_./+-]+")
 
 
-def _require_launch_target(experiment: Experiment, *, path: str | None = None) -> None:
+def _require_launch_target(
+    experiment: Experiment,
+    *,
+    current: EnvironmentIdentity | None = None,
+    recorded: Sequence[optuna.Study] = (),
+) -> None:
     """Refuse a trainer directory that does not exist or a trial program the shell cannot run.
 
     :param Experiment experiment: Experiment whose ``execution.cwd`` and trial command are checked.
-    :param str | None path: ``PATH`` the trainer receives, or ``None`` to judge only a program
-        written with a ``/``.
+    :param EnvironmentIdentity | None current: The trainer environment, whose ``PATH`` a plain
+        program is looked up on, or ``None`` to judge only a program written with a ``/``.
+    :param Sequence[optuna.Study] recorded: This experiment's existing studies, whose trials'
+        recorded environment a missing program's remedy offers back, defaults to none.
     :raises LaunchEnvironmentError: The trainer directory or plain program is known unavailable.
     """
     try:
@@ -1396,9 +1419,12 @@ def _require_launch_target(experiment: Experiment, *, path: str | None = None) -
         return
     refusal = _trial_program_refusal(
         experiment.trial_command,
-        path=path,
+        path=None if current is None else current.values.get("PATH"),
         cwd=cwd,
         path_from_config="PATH" in experiment.env,
+        recorded=(
+            None if current is None or not recorded else _recorded_environment(current, recorded)
+        ),
     )
     if refusal is not None:
         message, remediation = refusal
@@ -1419,18 +1445,56 @@ def _is_executable_file(path: Path) -> bool | None:
         return None
 
 
+def _recorded_environment(
+    current: EnvironmentIdentity, studies: Sequence[optuna.Study]
+) -> tuple[dict[str, str], list[str]]:
+    """Return what gets the latest differing environment the studies' trials recorded back.
+
+    :param EnvironmentIdentity current: The environment this invocation composes.
+    :param Sequence[optuna.Study] studies: Existing studies of the experiment, in phase order.
+    :return tuple[dict[str, str], list[str]]: Recorded values to restore by name, and the
+        added names to unset; both empty when every recorded environment matches.
+    """
+    trials = [trial for study in studies for trial in study.get_trials(deepcopy=False)]
+    _, restore, unset = _environment_difference(current, trials)
+    return restore, unset
+
+
+def _on_path(program: str, path: str, cwd: Path) -> bool:
+    """Say whether a plain program may be found on a search path.
+
+    :param str program: Program name without a ``/``.
+    :param str path: The search path, entries joined by :data:`os.pathsep`.
+    :param Path cwd: Directory relative entries resolve against.
+    :return bool: ``False`` only when every entry lacks an executable of that name.
+    """
+    return any(
+        _is_executable_file(cwd / entry / program) is not False for entry in path.split(os.pathsep)
+    )
+
+
 def _trial_program_refusal(
-    command: str, *, path: str | None, cwd: Path, path_from_config: bool = False
+    command: str,
+    *,
+    path: str | None,
+    cwd: Path,
+    path_from_config: bool = False,
+    recorded: tuple[Mapping[str, str], Sequence[str]] | None = None,
 ) -> tuple[str, str] | None:
     """Judge whether the shell that runs a trial command can find its program.
 
-    Commands with substitution, assignments or other control flow are left to the shell.
+    Commands with substitution, assignments or other control flow are left to the shell. A
+    program missing from ``path`` but found on the ``PATH`` an existing study recorded, as when
+    a shell without the trainer's environment directory resumes a sweep, gets the recorded
+    environment as its first remedy, the step the environment check would ask for next.
 
     :param str command: The trial command template.
     :param str | None path: ``PATH`` the trainer receives, or ``None`` to judge only a program
         written with a ``/``.
     :param Path cwd: Directory the trainer starts in, which relative paths resolve against.
     :param bool path_from_config: Whether the config's ``env`` sets ``PATH``.
+    :param tuple[Mapping[str, str], Sequence[str]] | None recorded: Recorded values to restore
+        and names to unset (:func:`_recorded_environment`), or ``None`` without a study.
     :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when found or unjudgeable.
     """
     text = command
@@ -1455,31 +1519,40 @@ def _trial_program_refusal(
             f"The trial command's program {where}, which is not an executable file.",
             f"Correct {program!r} in trial_command, or make {resolved} an executable file.",
         )
-    if path is None:
-        return None
-    if any(
-        _is_executable_file(cwd / entry / program) is not False for entry in path.split(os.pathsep)
-    ):
+    if path is None or _on_path(program, path, cwd):
         return None
     source = (
         "the PATH the config's `env` sets"
         if path_from_config
         else "the PATH PhaseSweep is launched with"
     )
-    return (
-        f"The trial command's program {program!r} is not on the trainer's PATH.",
-        f"Put {program!r} on {source}.",
-    )
+    missing = f"The trial command's program {program!r} is not on the trainer's PATH"
+    if recorded is not None:
+        restore, unset = recorded
+        earlier = restore.get("PATH")
+        if earlier is not None and _on_path(program, earlier, cwd):
+            step = _recorded_environment_step(restore, unset, "to continue this experiment")
+            return (
+                f"{missing}, but is on the `PATH` this experiment's trials ran under.",
+                f"{step}, or put {program!r} on {source}.",
+            )
+    return f"{missing}.", f"Put {program!r} on {source}."
 
 
 def _launch_preflight(
-    experiment: Experiment, phase_name: str, study: optuna.Study | None
+    experiment: Experiment,
+    phase_name: str,
+    study: optuna.Study | None,
+    *,
+    recorded: Sequence[optuna.Study] = (),
 ) -> EnvironmentIdentity:
     """Refuse a phase launch whose trials could not start, before any trial is allocated.
 
     :param Experiment experiment: Experiment supplying the trainer environment and command.
     :param str phase_name: Phase about to allocate trials.
     :param optuna.Study | None study: The phase's existing study, or ``None`` when it has none.
+    :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
+        recorded environment a missing program's remedy offers back, defaults to none.
     :return EnvironmentIdentity: The trainer environment the phase launches with.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: The study's trials ran under another environment.
@@ -1488,7 +1561,7 @@ def _launch_preflight(
     identity = _environment_identity(experiment, phase_name)
     if study is not None:
         _validate_environment_cohort(study, identity)
-    _require_launch_target(experiment, path=identity.values.get("PATH"))
+    _require_launch_target(experiment, current=identity, recorded=recorded)
     return identity
 
 

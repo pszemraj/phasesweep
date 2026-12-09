@@ -19,7 +19,7 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import StudyFingerprintMismatchError
+from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
 from phasesweep.engine.study_policy import (
@@ -31,6 +31,7 @@ from phasesweep.engine.trial import (
     _environment_identity,
 )
 from phasesweep.errors import OperatorAction
+from phasesweep.runtime.terminal import shell_word
 from tests.conftest import (
     addressed_phase_study,
     cli_refusal_text,
@@ -380,4 +381,45 @@ def test_a_path_in_another_order_is_refused_with_the_recorded_value(
     assert (
         "PATH: the same entries in another order "
         '(recorded "/opt/a/bin:/usr/bin:/opt/b/bin").' in message
+    )
+
+
+@pytest.mark.integration
+def test_a_program_only_on_the_recorded_path_is_refused_with_that_path_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resume from a shell whose PATH lacks the trainer's directory, as a bare ``ssh HOST 'phasesweep run ...'`` gives, is first refused with the recorded PATH to paste, not only told to fix PATH."""
+    bin_dir = tmp_path / "venv-bin"
+    bin_dir.mkdir()
+    program = bin_dir / "ps-probe-train"
+    program.write_text("#!/bin/sh\necho x=0.25\n")
+    program.chmod(0o755)
+    phases = [
+        Phase(
+            name=name,
+            n_trials=1,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={f"{name}_x": IntParam(type="int", low=0, high=10)},
+        )
+        for name in ("a", "b")
+    ]
+    experiment = make_experiment(
+        persistent=tmp_path, trial_command="ps-probe-train {overrides}", phases=phases
+    )
+    recorded = f"{bin_dir}{os.pathsep}{_REAL_PATH}"
+    monkeypatch.setenv("PATH", recorded)
+    run_experiment(experiment.model_copy(update={"phases": phases[:1]}))
+    monkeypatch.setenv("PATH", _REAL_PATH)
+
+    with pytest.raises(LaunchEnvironmentError) as caught:
+        run_experiment(experiment)
+
+    assert "'ps-probe-train' is not on the trainer's PATH, but is on the `PATH`" in str(
+        caught.value
+    )
+    assert caught.value.remediation == (
+        "Run with the recorded `PATH` to continue this experiment (prefix the command with "
+        f"`PATH={shell_word(recorded)}`), or put 'ps-probe-train' on the PATH PhaseSweep is "
+        "launched with."
     )

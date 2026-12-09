@@ -287,23 +287,28 @@ def _load_winner(
 
 def _preflight_missing_reached_phase_environments(
     experiment: Experiment,
-    existing_studies: Mapping[str, object],
+    existing_studies: Mapping[str, Sequence[optuna.Study]],
     *,
     from_phase: str | None,
 ) -> None:
     """Check, before recovery, that each reached phase with no durable study could start its trials.
 
+    A program missing here but on the ``PATH`` the other phases' trials recorded is refused with
+    that recorded environment as its remedy, so a resume from a shell with another ``PATH`` gets
+    the way back in its first refusal.
+
     :param Experiment experiment: Parsed experiment supplying phase environments.
-    :param Mapping[str, object] existing_studies: Durable studies found under the lock, or in the
-        dry run's capture.
+    :param Mapping[str, Sequence[optuna.Study]] existing_studies: Durable studies found under
+        the lock, or in the dry run's capture.
     :param str | None from_phase: Optional first phase this invocation can execute.
     :raises LaunchEnvironmentError: A missing reached phase has an invalid launch environment, a
         missing trainer directory or a trial program its trainer cannot find; see
         :func:`phasesweep.engine.study_policy._launch_preflight`.
     """
+    recorded = [study for studies in existing_studies.values() for study in studies]
     for _index, phase in experiment.phases_from(from_phase):
         if phase.name not in existing_studies:
-            study_policy_ops._launch_preflight(experiment, phase.name, None)
+            study_policy_ops._launch_preflight(experiment, phase.name, None, recorded=recorded)
 
 
 def _reject_fixed_targets_without_study(
