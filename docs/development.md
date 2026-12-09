@@ -297,7 +297,6 @@ These have been requested and declined. Check this list before proposing one aga
 - **Extending pooled noise calculations to objectives near `1e155`.** These values fall outside the numerical range targeted for sweep advice.
 - **Distinguishing integers past `2**53` in numeric edge advice.** Sweep reporting does not require that precision for integer hyperparameters.
 - **Escaping newlines inside a displayed categorical value.** Multiline categorical labels are outside the table's intended use.
-- **Special handling for `run --dry-run` output redirected to `/dev/full`.** An output device reaching capacity is outside the closed-stream behavior.
 - **Changing the notice for an external GPU lock.** The branch preserves the existing lock behavior and its message.
 - **A separate refusal for an MLflow run binding of another record format inside a trial's objective provenance.** `_validate_objective_provenance` in `engine/evidence.py` reports it as malformed evidence. The study and artifact-root format stamps refuse a ledger or tree written under another format before any trial evidence is read, so only a hand-mixed tree reaches the nested check.
 - **Clearing the stored TPE feasibility value from a trial that a re-read adopts as failed** (`_adopted_row` in `engine/reread.py`). Optuna's TPE never reads that value from a failed trial, only from complete, pruned and, with parallel workers, running ones, and nothing else reads it, so it changes no sampling and no selection.
