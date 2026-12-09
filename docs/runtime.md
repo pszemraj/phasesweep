@@ -86,7 +86,7 @@ The two files are owner-only while their directories keep ordinary permissions, 
 
 ## Following a run
 
-`phasesweep run` reports on stderr and leaves stdout empty. The banner identifies the config, phases, storage, tracker, workdir and log. Progress and warnings carry timestamps and phase names. A phase warning kept in `run.log` also carries that name, as in `[lr] ...`. The closing summary lists trial counts, winners, written files and the next inspection command. When `run.log` exists, the report ends with its path even after a failure or interruption. Long paths print unbroken on their own line.
+`phasesweep run` reports on stderr and leaves stdout empty. The banner identifies the config, phases, storage, tracker, workdir and log. Progress and warnings carry timestamps and phase names. A phase warning kept in `run.log` also carries that name, as in `[lr] ...`. The closing summary lists trial counts, winners, the files the run wrote, each as a whole path on its own line, and the next inspection command. When `run.log` exists, the report ends with its path even after a failure or interruption. Long paths print unbroken on their own line.
 
 `run.log` holds every progress line, warning, error and diagnostic message with its timestamp and logger name, including what the console leaves out, such as the trainer command of each trial and GPU and storage notes. Optuna logs only errors in both. `run --verbose` records PhaseSweep's debug messages and the traceback of a failure in `run.log` and leaves the console as it is.
 
@@ -131,10 +131,10 @@ Finished in 3.0s: 2 phases, 4 trials, 0 from a previous run
                  winner  trial 0  eval_loss 0.3  optimizer.lr=0.0003
                  runs/phasesweep_starter/learning_rate/trial_00000__1a74729fd30f4851ae3ac2cc9ab4ae74
 
-Written under runs/phasesweep_starter
-  generations/43ddc73d84534e679d13d41e93834d02/summary.yaml
-  depth/trials.csv
-  learning_rate/trials.csv
+Written
+  runs/phasesweep_starter/generations/43ddc73d84534e679d13d41e93834d02/summary.yaml
+  runs/phasesweep_starter/depth/trials.csv
+  runs/phasesweep_starter/learning_rate/trials.csv
 
 Next: phasesweep status starter.yaml --trials
 log: /home/you/project/runs/phasesweep_starter/run.log

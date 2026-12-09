@@ -12,6 +12,7 @@ from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.state import PhaseCounts, Winner
 from phasesweep.next_steps import closing_block, output_stamps
 from phasesweep.run_report import summary
+from phasesweep.runtime.terminal import display_path
 from tests.conftest import grid_experiment, make_experiment
 
 
@@ -40,8 +41,7 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
         },
         winners=STARTER_WINNERS,
         from_phase="learning_rate",
-        written_root="runs/phasesweep_starter",
-        written=["learning_rate/trials.csv"],
+        written=["runs/phasesweep_starter/learning_rate/trials.csv"],
         next_command="phasesweep status 'my config.yaml' --set workdir=/data/x --trials",
         show_winners_command="phasesweep show-winners 'my config.yaml' --set workdir=/data/x",
         width=60,
@@ -59,8 +59,8 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
         "                 winner  trial 0  eval_loss 0.3",
         "                         optimizer.lr=0.0003",
         "",
-        "Written under runs/phasesweep_starter",
-        "  learning_rate/trials.csv",
+        "Written",
+        "  runs/phasesweep_starter/learning_rate/trials.csv",
         "",
         # A command is pasted, so it is never broken, even past the width.
         "Next: phasesweep status 'my config.yaml' --set workdir=/data/x --trials",
@@ -104,5 +104,5 @@ def test_theclosing_block_lists_a_rewrite_whose_stamp_predates_the_run(tmp_path:
         width=80,
         color=False,
     )
-    assert "  p/trials.csv" in block
-    assert "  q/trials.csv" not in block
+    assert "  " + display_path(rewritten) in block
+    assert "  " + display_path(_trials_csv_path(experiment, "q")) not in block

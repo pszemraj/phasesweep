@@ -155,14 +155,12 @@ def closing_block(
     :return list[str]: The summary lines.
     """
     next_command = config_command("status", config_path, settings, "--trials")
-    written_root = ""
     written: list[str] = []
     if outcome.replayed_generation_id is None:
         root = _experiment_dir(config)
-        written_root = display_path(root)
         candidates = [_generation_summary_path(config, outcome.generation_id), *before]
         written = [
-            path.relative_to(root).as_posix()
+            display_path(path)
             for path in candidates
             if path.is_relative_to(root)
             and (stamp := _output_stamp(path)) is not None
@@ -174,7 +172,6 @@ def closing_block(
         counts=outcome.phase_counts,
         winners=outcome.winners or {},
         from_phase=from_phase,
-        written_root=written_root,
         written=written,
         next_command=next_command,
         show_winners_command=config_command("show-winners", config_path, settings),
