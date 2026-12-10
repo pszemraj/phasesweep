@@ -40,8 +40,15 @@ from tests.conftest import (
     write_constant_trainer,
     write_experiment_config,
 )
+from tests.experiments import phase_payload, write_experiment
 from tests.ledger_fixtures import published_generation_id
-from tests.mcp_helpers import make_mcp_app, mcp_experiment_config_text, write_mcp_config_catalog
+from tests.mcp_helpers import (
+    make_mcp_app,
+    mcp_experiment_config_text,
+    patch_popen_capture,
+    write_mcp_catalog,
+    write_mcp_config_catalog,
+)
 
 
 def test_the_longest_experiment_name_still_fits_its_lock_file_names(tmp_path: Path) -> None:
@@ -496,6 +503,89 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_p
         assert problem in (entry.error or "")
     finally:
         tree.chmod(0o700)
+
+
+@requires_nonroot
+@pytest.mark.parametrize("tracker", ["mlflow", "wandb"])
+@pytest.mark.parametrize("obstruction", ["permissions", "broken-link"])
+def test_launch_previews_and_mcp_launch_report_an_unwritable_worker_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tracker: str,
+    obstruction: str,
+) -> None:
+    """The shared preflight identifies a tracker's unusable cache without creating it or spawning a runner."""
+    cache = tmp_path / "read-only cache"
+    if obstruction == "permissions":
+        cache.mkdir(mode=0o500)
+    else:
+        cache.symlink_to(tmp_path / "unmounted", target_is_directory=True)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    tracker_fields: dict[str, object] = (
+        {
+            "mlflow": {"tracking_uri": "http://127.0.0.1:1", "experiment_id": "1"},
+            "metric": {"extractor": {"type": "mlflow", "metric_key": "x", "select": "last"}},
+        }
+        if tracker == "mlflow"
+        else {
+            "phases": [
+                phase_payload(
+                    gates=[
+                        {
+                            "type": "wandb_summary_required",
+                            "entity": "example",
+                            "project": "example",
+                            "keys": ["x"],
+                        }
+                    ]
+                )
+            ]
+        }
+    )
+    config = write_experiment(
+        tmp_path / "tracked.yaml", experiment="tracked", storage="auto", **tracker_fields
+    )
+    local = write_experiment(tmp_path / "local.yaml", experiment="local", storage="auto")
+    catalog = write_mcp_catalog(
+        tmp_path, {"tracked": config, "local": local}, allow={"launch": True}
+    )
+    app, _registry, store = make_mcp_app(catalog)
+    captured = patch_popen_capture(monkeypatch)
+    problem = f"cannot prepare worker cache directory {cache / 'phasesweep' / tracker / 'workers'}"
+    step = "Make that directory writable or point `XDG_CACHE_HOME` at a writable directory, then run again."
+
+    try:
+        for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+            result = invoke_cli(argv)
+            output = " ".join(result.output.split())
+            assert problem in output
+            assert (
+                "Permission denied" if obstruction == "permissions" else "Not a directory"
+            ) in output
+            assert f"fix: {step}" in output
+
+        check = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
+        assert check.exit_code == 2, check.output
+        assert problem in check.output
+        assert "local    ok" in check.output
+        assert f"fix: {step}" in check.output
+
+        with pytest.raises(McpToolError, match="tracker worker cache directory") as caught:
+            app.launch("tracked")
+        assert step in str(caught.value)
+        assert str(cache) not in str(caught.value)
+        assert problem in caplog.text
+        assert f"fix: {step}" in caplog.text
+        assert not captured
+        assert store.launch_inventory()[0] == []
+        if obstruction == "permissions":
+            assert list(cache.iterdir()) == []
+        else:
+            assert not cache.exists()
+    finally:
+        if obstruction == "permissions":
+            cache.chmod(0o700)
 
 
 def test_lock_open_creates_private_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

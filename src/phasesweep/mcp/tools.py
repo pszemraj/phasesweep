@@ -43,6 +43,7 @@ from phasesweep.engine.locking import (
 )
 from phasesweep.engine.read import _read_generation_selection, read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
+from phasesweep.errors import operator_step, with_fix
 from phasesweep.mcp.errors import (
     CHECK_CATALOG_COMMAND,
     CatalogEntryInvalidError,
@@ -137,6 +138,7 @@ from phasesweep.runtime.reaper import (
     read_pid_namespace,
     read_proc_starttime,
 )
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.terminal import command_line
 from phasesweep.runtime.time import parse_utc_iso, utc_now_iso
 
@@ -883,6 +885,17 @@ class PhaseSweepMCP:
             if lock_held:
                 raise ExperimentBusyError(experiment_id, None)
             unwritable = unwritable_launch_directory(reg.experiment)
+            if isinstance(unwritable, WorkerPreparationError):
+                step = operator_step(unwritable)
+                log.warning(
+                    "launch refused for experiment=%s: %s",
+                    experiment_id,
+                    with_fix(unwritable, step),
+                )
+                raise McpToolError(
+                    "The tracker worker cache directory is not writable. "
+                    f"Ask the operator to run {CHECK_CATALOG_COMMAND} for its path. {step}"
+                )
             if unwritable is not None:
                 log.info("launch refused for experiment=%s: %s", experiment_id, unwritable)
                 raise McpToolError(EXPERIMENT_TREE_UNWRITABLE)
