@@ -73,6 +73,7 @@ from phasesweep.run_report import (
 )
 from phasesweep.runtime.console import WarningHold, held_warnings
 from phasesweep.runtime.files import lock_dir_override_notice, require_supported_runtime
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     service_pending_shutdown,
@@ -302,7 +303,9 @@ def run_experiment(
             control_error: BaseException | None = None
             if generation.claimed:
                 reconciliation = attempt_ops._PreflightCleanupReport()
-                if isinstance(exc, (TrackingTargetUnavailableError, PhaseTimeoutError)):
+                if isinstance(
+                    exc, (TrackingTargetUnavailableError, PhaseTimeoutError, WorkerPreparationError)
+                ):
                     reconciliation.unreadable_tracker = str(exc)
                 try:
                     guard_ops._preflight_existing_studies(

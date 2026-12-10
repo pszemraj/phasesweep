@@ -27,6 +27,7 @@ from phasesweep.runtime.json import (
     versioned_object,
 )
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, recorded_process_check
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import servicing_shutdown_signal
 from phasesweep.runtime.terminal import command_line, plural
 from phasesweep.tracking.mlflow import (
@@ -139,7 +140,10 @@ class DeliveryTally:
         :param str state: What the warning says of ``path``, defaults to ``is pending``.
         :param str waiting: What else waits when MLflow gave no answer, or an empty string.
         :return bool: Whether the pass ends: on a shutdown or when MLflow gave no answer.
+        :raises WorkerPreparationError: A confirmed non-send needs the local cache repaired.
         """
+        if isinstance(exc, WorkerPreparationError):
+            raise exc
         if servicing_shutdown_signal() is not None:
             self.sending = False
             return True
@@ -507,8 +511,9 @@ def _create_bound(
 ) -> RunBinding:
     """Bind or create an identity's run, saving the creation intent before the request is sent.
 
-    Only a confirmed rejection or an expired intent with no run removes the intent; any other
-    failure keeps it, so a later call searches instead of creating again.
+    A confirmed rejection or non-send removes this call's new intent. An older intent is
+    removed only after a successful search confirms the run or finds none after its creation
+    window; an unsuccessful search keeps it for a later call.
 
     :param Experiment experiment: Configured experiment.
     :param RunIdentity identity: Exact creation identity.
@@ -520,6 +525,7 @@ def _create_bound(
     :param str | None worker_generation: Invocation registering the workers, defaulting to the
         identity's own generation.
     :raises OperationRejectedError: The worker reported that the request failed.
+    :raises WorkerPreparationError: The worker cache could not be prepared; nothing was sent.
     :raises RuntimeError: The creation outcome is unresolved.
     :return RunBinding: Bound native run identity.
     """
@@ -566,7 +572,7 @@ def _create_bound(
                 environment,
                 stop,
             )
-        except OperationRejectedError:
+        except (OperationRejectedError, WorkerPreparationError):
             # A refused or unsent request created nothing, so a later call may send it afresh.
             unlink_durably(pending)
             raise

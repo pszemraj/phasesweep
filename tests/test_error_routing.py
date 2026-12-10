@@ -66,8 +66,23 @@ from phasesweep.mcp.failures import _FAILURE_CODES, FailureCode, terminal_failur
 from phasesweep.mcp.recovery import RunRecoveryError
 from phasesweep.mcp.runs import DamagedStateError
 from phasesweep.runtime.files import PlatformCapabilityError, UnsafeLockPathError
+from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import cli_refusal_text, make_experiment
+
+
+def test_worker_cache_refusal_keeps_the_shared_step_without_exposing_the_path() -> None:
+    """The runner names a local cache failure and its repair rather than an unavailable tracker."""
+    error = WorkerPreparationError(Path("/private/cache"), PermissionError("denied"))
+    failure = terminal_failure_payload(
+        error, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert failure["code"] == "launch_environment_invalid"
+    assert failure["retryable"] is False
+    assert failure["actor"] == "operator"
+    assert WORKER_CACHE_STEP in failure["remediation"]
+    assert "logs/r0.log" in failure["remediation"]
+    assert "/private/cache" not in str(failure)
 
 
 @pytest.mark.contract
@@ -222,7 +237,11 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
         kwargs = typed.get(
             error_type, {"phase": "p"} if issubclass(error_type, NoFeasibleTrialError) else {}
         )
-        error = error_type(leak, remediation=leak, **kwargs)
+        error = (
+            WorkerPreparationError(Path(leak), PermissionError(leak))
+            if error_type is WorkerPreparationError
+            else error_type(leak, remediation=leak, **kwargs)
+        )
         failure = terminal_failure_payload(
             error, run_id="r0", stage="execution", cleanup_confirmed=True
         )

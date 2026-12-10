@@ -62,6 +62,7 @@ from phasesweep.mcp.runs import DamagedStateError, RunHandle, RunnerView, RunObs
 from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
 from phasesweep.runtime.files import UnsafeLockPathError
 from phasesweep.runtime.json import JsonObject, json_object
+from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_name
 from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.session import SYNC_TRACKING_STEP
@@ -569,6 +570,19 @@ def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
     )
 
 
+def _worker_cache_wording(_error: PhaseSweepError, run_id: str) -> str:
+    """Point the operator at the unsent request's directory and its shared repair step.
+
+    :param PhaseSweepError _error: Unused; cache preparation has one repair step.
+    :param str run_id: Run whose log names the directory and OS error.
+    :return str: Path-free remediation.
+    """
+    return (
+        f"The tracker request was not sent; the worker cache directory is named {_logged(run_id)}. "
+        f"{WORKER_CACHE_STEP} Launch again after the operator fixes it."
+    )
+
+
 def _cleanup_abort_wording(error: PhaseSweepError, effect: str) -> str | None:
     """Word a phase abort for unconfirmed trial cleanup: recover-run while it awaits one, then a raised target.
 
@@ -844,6 +858,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(WinnerIntegrityError, "winner_unusable", _winner_wording, _partial_skipped_winner),
     _Route(TrialEvidenceMissingError, "trial_evidence_missing", _evidence_wording),
     _Route(TrackingTargetUnavailableError, "tracking_unavailable", _tracking_wording),
+    _Route(WorkerPreparationError, "launch_environment_invalid", _worker_cache_wording),
     _Route(TrialTargetRefusedError, "trial_target_refused", _target_wording),
     _Route(PhaseAbortRefusedError, "trial_target_refused", _target_wording),
     _Route(LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
-from phasesweep.errors import UnsafeProcessCleanupError
+from phasesweep.errors import UnsafeProcessCleanupError, operator_step, with_fix
 from phasesweep.evidence.baseline import (
     EVIDENCE_BASELINE_FILE,
     DirectoryStamp,
@@ -71,6 +71,7 @@ from phasesweep.runtime.json import (
     strict_json_loads,
     versioned_object,
 )
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.runtime.time import utc_now_iso
 
@@ -1049,7 +1050,7 @@ def _capture_wandb(
             raise EvidenceUnreadableError(WANDB_SDK_MISSING) from exc
         except ValueError as exc:
             raise ExtractorError(f"Invalid W&B numeric evidence for {target}: {exc}") from exc
-        except (ExtractorError, UnsafeProcessCleanupError):
+        except (ExtractorError, UnsafeProcessCleanupError, WorkerPreparationError):
             raise
         except RuntimeError as exc:
             raise EvidenceUnreadableError(f"W&B evidence worker failed for {target}.") from exc
@@ -1149,9 +1150,16 @@ def locate_objective_position(
             environment=ctx.environment,
             deadline=deadline,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, WorkerPreparationError) as exc:
         log.warning(
-            PhaseWarning(ctx.phase, f"objective position not recorded: {exc}", trial=ctx.trial_id)
+            PhaseWarning(
+                ctx.phase,
+                with_fix(
+                    f"objective position not recorded: {exc}",
+                    operator_step(exc) if isinstance(exc, WorkerPreparationError) else None,
+                ),
+                trial=ctx.trial_id,
+            )
         )
         progress["value"] = None
 
@@ -1273,7 +1281,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
             raise ExtractorError(str(exc)) from exc
         raise MlflowObjectiveMissingError(str(exc)) from exc
     except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included
-        if isinstance(exc, UnsafeProcessCleanupError):
+        if isinstance(exc, (UnsafeProcessCleanupError, WorkerPreparationError)):
             raise
         if not gave_no_answer(exc):
             raise ExtractorError(str(exc)) from exc

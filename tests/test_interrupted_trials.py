@@ -64,10 +64,11 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
     _trial_interrupted,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import read_attempt_lifecycle
 from phasesweep.runtime.reaper import read_boot_id
+from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.terminal import REPORT_LOGGER
 from tests.conftest import (
@@ -80,7 +81,12 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.recovery_helpers import write_trial_identity
-from tests.tracking_helpers import SwitchableWandb, switchable_wandb, wandb_objective_experiment
+from tests.tracking_helpers import (
+    SwitchableWandb,
+    remote_mlflow_example,
+    switchable_wandb,
+    wandb_objective_experiment,
+)
 
 
 def _abort(sequence: int) -> JsonObject:
@@ -613,6 +619,63 @@ def test_unreadable_tracker_leaves_finished_training_pending_until_it_answers(
     _assert_restored_tracker_keeps_training(experiment, tracker, launches, caplog)
     # Only a failed run reconciles.
     assert len(reconciliations) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("backend", ["wandb", "mlflow"])
+def test_unsent_tracker_read_keeps_finished_training(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    wandb_worker_sdk: Callable[[str], None],
+    backend: str,
+) -> None:
+    """Fixing the cache lets the next run extract the same trainer's result."""
+    from phasesweep.tracking import mlflow
+
+    real_request = mlflow.request_operation
+    if backend == "wandb":
+        switchable_wandb(wandb_worker_sdk, tmp_path)
+        experiment, launches = wandb_objective_experiment(tmp_path, n_trials=1)
+    else:
+        config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+        launches = tmp_path / "launches"
+        trainer = write_trainer(
+            tmp_path / "trainer.py",
+            f"""
+            from pathlib import Path
+            with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
+                log.write("launch\\n")
+            """,
+        )
+        config["trial_command"] = f"{shlex.quote(str(trainer))} {{config_path}}"
+        config["storage"] = f"journal:///{tmp_path}/study.journal"
+        config["phases"] = config["phases"][:1]
+        config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+        experiment = Experiment.model_validate(config)
+    phase = experiment.phases[0].name
+    cache = tmp_path / "tracker-cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    worker_cache = cache / "phasesweep" / backend / "workers"
+    worker_cache.parent.mkdir(parents=True)
+    worker_cache.touch()
+    with monkeypatch.context() as fault:
+        if backend == "mlflow":
+            # Keep resolve, create and publish local. Only evidence capture tries the cache.
+            fault.setattr(mlflow, "request_operation", real_request)
+        with pytest.raises(WorkerPreparationError, match="request was not sent") as refused:
+            run_experiment(experiment)
+    assert str(worker_cache) in str(refused.value)
+    assert operator_step(refused.value) == WORKER_CACHE_STEP
+    assert "failed to reconcile all existing studies" not in caplog.text
+    [pending] = phase_trials(experiment, phase)
+    _assert_evidence_pending(experiment, pending)
+    worker_cache.unlink()
+    assert run_experiment(experiment)[phase].metric == 1.0
+    [finished] = phase_trials(experiment, phase)
+    assert finished.state.name == "COMPLETE"
+    assert finished.user_attrs[ATTEMPT_ID_ATTR] == pending.user_attrs[ATTEMPT_ID_ATTR]
+    assert launches.read_text(encoding="utf-8").splitlines() == ["launch"]
 
 
 @pytest.mark.integration
