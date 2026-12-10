@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import secrets
 import time
 from collections.abc import Iterator
@@ -140,12 +141,41 @@ def probe_launch_locks(experiment: Experiment) -> bool:
     return experiment_is_busy(experiment)
 
 
+def unwritable_launch_directory(experiment: Experiment) -> PhaseSweepError | None:
+    """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
+
+    The artifact root and the journal's directory are each judged by the nearest directory that
+    exists, as on a read-only mount or in a sandbox that cannot write there.
+
+    :param Experiment experiment: Experiment about to launch.
+    :return PhaseSweepError | None: The refusal the launch would raise, or ``None`` when it can
+        write both.
+    """
+    root = Path(_artifact_root_identity(experiment))
+    # The artifact root first, as the launch creates it first.
+    directories = {path.parent for path in _run_lock_paths(experiment)}
+    for directory in sorted(directories, key=lambda directory: directory != root):
+        existing = next(parent for parent in (directory, *directory.parents) if parent.exists())
+        if os.access(existing, os.W_OK | os.X_OK):
+            continue
+        name = "Artifact root" if directory == root else "Storage ledger directory"
+        message = (
+            f"{name} {directory} is not writable by this user."
+            if existing == directory
+            else f"{name} {directory} cannot be created: {existing} is not writable by this user."
+        )
+        error = ArtifactRootConflictError if directory == root else PhaseSweepError
+        return error(message, action=OperatorAction.RESTORE_TREE)
+    return None
+
+
 def preview_busy(experiment: Experiment) -> bool | None:
     """Probe an experiment's locks and the sweep guard for a preview, warning instead of refusing.
 
     An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it
-    with the step the launch's own refusal would print; they report a launch the sweep guard
-    would refuse the same way.
+    with the step the launch's own refusal would print; they report a launch that could not
+    write its artifact root or journal directory, or that the sweep guard would refuse, the
+    same way.
 
     :param Experiment experiment: Experiment whose locks are probed.
     :return bool | None: Whether another process holds either lock, ``None`` when the probe
@@ -155,7 +185,11 @@ def preview_busy(experiment: Experiment) -> bool | None:
         busy = probe_launch_locks(experiment)
         # A busy experiment's own refusal comes first, so the sweep guard is reported only
         # for a launch that would reach it.
-        refusal = None if busy else concurrent_sweep_refusal(experiment)
+        refusal = (
+            None
+            if busy
+            else unwritable_launch_directory(experiment) or concurrent_sweep_refusal(experiment)
+        )
     except BUSY_PROBE_ERRORS as exc:
         step = operator_step(exc) if isinstance(exc, PhaseSweepError) else None
         log.warning("%s", with_fix(BUSY_PROBE_FAILED % exc, step))

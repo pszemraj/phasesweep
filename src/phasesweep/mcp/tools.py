@@ -35,7 +35,12 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, probe_launch_locks, running_sweeps
+from phasesweep.engine.locking import (
+    BUSY_PROBE_ERRORS,
+    probe_launch_locks,
+    running_sweeps,
+    unwritable_launch_directory,
+)
 from phasesweep.engine.read import _read_generation_selection, read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.errors import (
@@ -72,6 +77,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.failures import (
     EXPERIMENT_LOCK_UNREADABLE,
+    EXPERIMENT_TREE_UNWRITABLE,
     LOCK_DIR_UNUSABLE,
     cleanup_uncertain_payload,
     diagnose,
@@ -876,6 +882,10 @@ class PhaseSweepMCP:
                 ) from None
             if lock_held:
                 raise ExperimentBusyError(experiment_id, None)
+            unwritable = unwritable_launch_directory(reg.experiment)
+            if unwritable is not None:
+                log.info("launch refused for experiment=%s: %s", experiment_id, unwritable)
+                raise McpToolError(EXPERIMENT_TREE_UNWRITABLE)
             # The runner's own marker would refuse it at preflight; the operator alone opts in.
             sweeps_running = self._sweeps_running(reg, live, recovery_required_run_ids)
             if sweeps_running is not None:

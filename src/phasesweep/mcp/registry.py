@@ -25,7 +25,12 @@ from phasesweep.config.io import (
 )
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import LaunchEnvironmentError
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, BUSY_PROBE_FAILED, probe_launch_locks
+from phasesweep.engine.locking import (
+    BUSY_PROBE_ERRORS,
+    BUSY_PROBE_FAILED,
+    probe_launch_locks,
+    unwritable_launch_directory,
+)
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.study_policy import _require_launch_target
 from phasesweep.errors import PhaseSweepError, operator_step
@@ -543,6 +548,11 @@ def _load_catalog_entries(
                                 operator_step(exc) if isinstance(exc, PhaseSweepError) else None
                             ),
                         ) from exc
+                    unwritable = unwritable_launch_directory(registered.experiment)
+                    if unwritable is not None:
+                        raise CatalogError(
+                            f"{entry.id!r}: {unwritable}", suggestion=operator_step(unwritable)
+                        )
                 # Last, so a refused entry leaves its namespaces to a later valid one.
                 _claim_catalog_entry_identity(registered, namespace_owners, storage_owners)
         except CatalogError as exc:

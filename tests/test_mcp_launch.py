@@ -26,6 +26,7 @@ from phasesweep.config.models import Phase
 from phasesweep.config.search import FloatParam, IntParam, Sampler
 from phasesweep.engine.locking import _experiment_lock, sweep_marker
 from phasesweep.engine.paths import (
+    _artifact_root_identity,
     _last_successful_generation_path,
     _phase_dir,
 )
@@ -172,11 +173,14 @@ def test_launch_permission_denied_before_spawn(
         app.launch("srv", **kwargs)
 
 
-@pytest.mark.parametrize("blocker", ["held_lock", "unusable_lock_dir"])
+@pytest.mark.parametrize(
+    "blocker",
+    ["held_lock", "unusable_lock_dir", pytest.param("unwritable_root", marks=requires_nonroot)],
+)
 def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str
 ) -> None:
-    """A lock another process holds, or a lock directory the runner cannot use, refuses the launch.
+    """A lock another process holds, or a lock directory or artifact root the runner cannot write, refuses the launch.
 
     Both would otherwise be reported ``running`` and fail the runner at its preflight.
     """
@@ -187,6 +191,11 @@ def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
             stack.enter_context(_experiment_lock(registry.get("srv").experiment))
             expected: type[McpToolError] = ExperimentBusyError
             message = "Another process holds this experiment's lock.*get_latest_run"
+        elif blocker == "unwritable_root":
+            root = Path(_artifact_root_identity(registry.get("srv").experiment))
+            root.mkdir(parents=True, mode=0o500)
+            stack.callback(root.chmod, 0o700)
+            expected, message = McpToolError, "cannot write under the experiment's `workdir`"
         else:
             monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(tmp_path / "missing-locks"))
             expected, message = McpToolError, "lock directory is missing or not writable"

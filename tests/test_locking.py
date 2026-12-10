@@ -473,6 +473,31 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_default_lock_direct
             unwritable.chmod(0o700)
 
 
+@requires_nonroot
+def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_path: Path) -> None:
+    """A workdir a launch cannot create its artifact root under, as on a read-only mount, is reported by every preflight with the launch's own step."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tree))
+    catalog = write_mcp_config_catalog(
+        tmp_path, {"exp": mcp_experiment_config_text(tree)}, allow={"launch": True}
+    )
+    problem = f"cannot be created: {tree} is not writable by this user."
+    tree.chmod(0o500)
+    try:
+        for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+            result = invoke_cli(argv)
+            assert result.exit_code == 0, result.output
+            text = " ".join(result.output.split())
+            assert "a launch would be refused: Artifact root" in text
+            assert problem in text
+            assert f"fix: {OPERATOR_STEPS[OperatorAction.RESTORE_TREE]}" in text
+        (entry,) = check_catalog(catalog).entries
+        assert problem in (entry.error or "")
+    finally:
+        tree.chmod(0o700)
+
+
 def test_lock_open_creates_private_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lock_root = tmp_path / "locks"
     lock_root.mkdir(mode=0o700)

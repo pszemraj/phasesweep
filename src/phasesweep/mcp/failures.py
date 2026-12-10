@@ -243,6 +243,11 @@ LOCK_DIR_UNUSABLE = "The host's PhaseSweep lock directory is missing or not writ
 EXPERIMENT_LOCK_UNREADABLE = "This server cannot read the experiment's lock file. " + _relaunch(
     "restore this server's access to the experiment's `workdir` and `storage` journal"
 )
+#: The way out of an artifact root or journal directory a launch could not create its locks in.
+EXPERIMENT_TREE_UNWRITABLE = (
+    "This server cannot write under the experiment's `workdir` or beside its `storage` journal. "
+    + _relaunch("restore this server's write access to both")
+)
 
 
 def _logged(run_id: str) -> str:
