@@ -131,7 +131,7 @@ A terminal read uses the run's frozen snapshot when available. An absent or unre
 
 A [generation](runtime.md#timeouts-cleanup-and-continuation) an MCP run writes takes its run ID. A successful replay of a matching publication writes no generation and reports that publication's winners, with `is_published` and `summary_present` true. A preflight refusal writes and represents no generation. `get_run_results` judges `missing_phases` and `all_phases_have_winners` against the represented phase plan.
 
-`failure.stage` is `preflight` before the generation is claimed and `execution` afterwards. A tracker outage during evidence collection reports `tracking_unavailable` at execution. Later runs that cannot yet read the retained evidence report it at preflight. Unconfirmed process cleanup reports `cleanup` and preserves the original failure and stage under `failure.cause`.
+`failure.stage` is `preflight` before the generation is claimed and `execution` afterwards. A tracker outage during evidence collection reports `tracking_unavailable` at execution. Later runs that cannot yet read the retained evidence report it at preflight. A worker-cache preparation failure reports `launch_environment_invalid`, `retryable: false` and the operator's cache-repair step. Unconfirmed process cleanup reports `cleanup` and preserves the original failure and stage under `failure.cause`.
 
 A runner stopped by a shutdown signal reads `state: cancelled` with code `cancelled`. Its remediation names the signal and what can send it, for SIGTERM `cancel_run`, a logout, a host shutdown or a kill, because none of them leaves a record of its own.
 

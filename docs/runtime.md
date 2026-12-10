@@ -173,10 +173,10 @@ A fatal objective error logs `FATAL OBJECTIVE ERROR` in `run.log` only, skips th
 | Exit status | Meaning |
 | --- | --- |
 | 0 | Success, including an accepted incomplete winner or a publication with pending MLflow uploads. |
-| 1 | Failure or refusal that needs action. Read the `fix:` line or OS error. |
+| 1 | Failure or refusal that needs action, including local tracker-worker cache preparation failures. Read the `fix:` line or OS error. |
 | 2 | Invalid config or command arguments, including an unknown `--from-phase` or refused `init` overwrite. |
 | 70 | Internal error with traceback. |
-| 75 | Retryable refusal, such as a held experiment lock, a tracker that gave no answer, an active run whose trainer finished but whose result is still unread, or `sync-tracking` with uploads pending because MLflow gave no answer or a run creation is still inside its `mlflow.timeout_seconds` window. See [MLflow delivery](mlflow.md#result-delivery-and-recovery) for `sync-tracking` retries. |
+| 75 | Retryable refusal, such as a held experiment lock, a tracker that gave no answer about its target or finished training, or `sync-tracking` with uploads pending because MLflow gave no answer or a run creation is still inside its `mlflow.timeout_seconds` window. See [MLflow delivery](mlflow.md#result-delivery-and-recovery) for `sync-tracking` retries. |
 | 128 + signal | The controller handled a shutdown signal. See [interrupted trials](#interrupted-trials-rerun). |
 
 A closed pipe or terminal discards further output without changing the outcome. Other output write errors, such as a full disk when redirecting a dry run, report the OS error and exit 1. For automatic restarts, see [leaving a sweep unattended](#leaving-a-sweep-unattended). [`mcp call`](mcp.md#calling-a-tool-from-a-shell) uses its own exit statuses.
@@ -285,7 +285,9 @@ After the required evidence settles, a second W&B read locates the evaluation po
 
 PhaseSweep keeps accepted captures locally, so selection and replay can verify a score after the remote run changes or disappears, without contacting the tracker. [MLflow metric selection](mlflow.md#select-metrics-and-require-evidence) explains how the captured point and step are chosen. [MLflow delivery](mlflow.md#result-delivery-and-recovery) describes the separate upload pass, which can leave pending records after success.
 
-When a tracker gives no answer about finished training, persistent runs keep the trial `RUNNING` with no outcome. This can follow unavailable credentials, a missing SDK at extraction, a worker failure or a poll that timed out without a reply. The run stops adding work, drains active workers and exits 75 with `TrackingTargetUnavailableError` (MCP code `tracking_unavailable`). Run the same config again once the tracker is reachable to extract the result before new work. With `storage: null`, the trial fails and the phase can continue. A definite failure, such as a settled run that lacks a required key, fails the trial under either storage mode. If the tracker cannot be restored, a fresh study gives up the pending training.
+When a tracker gives no answer about finished training, persistent runs keep the trial `RUNNING` with no outcome. This can follow unavailable credentials, a missing SDK at extraction, a worker failure after launch or a poll that timed out without a reply. The run stops adding work, drains active workers and exits 75 with `TrackingTargetUnavailableError` (MCP code `tracking_unavailable`). Run the same config again once the tracker is reachable to extract the result before new work. With `storage: null`, the trial fails and the phase can continue. A definite failure, such as a settled run that lacks a required key, fails the trial under either storage mode. If the tracker cannot be restored, a fresh study gives up the pending training.
+
+A local worker-cache preparation failure during a required evidence read stops the run with exit 1 and `WorkerPreparationError` (MCP code `launch_environment_invalid`): nothing was sent, and the diagnostic gives the [cache directory repair](#storage-and-locks). Persistent runs keep finished training for extraction after that repair; `storage: null` cannot retain the result across the stopped invocation.
 
 PhaseSweep runs W&B reads and all controller MLflow operations in supervised workers so the deadline can end blocked SDK calls. Workers receive the composed trainer environment and the controller's Python import settings, including its `PYTHON*` variables and user-site policy. They also inherit the controller's `DO_NOT_TRACK` and `MLFLOW_DISABLE_TELEMETRY`. See the [trainer contract](config.md#trainer-contract) for configuring credentials and transport settings.
 
