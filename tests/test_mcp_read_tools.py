@@ -853,6 +853,8 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     restarted = PhaseSweepMCP(Registry.load(catalog), store)
 
     assert restarted.winners(run_id=run_id)["phases"][0]["params"]["lr"] == expected
+    # The same generation read by the experiment ID is held to the launch policy too.
+    assert restarted.winners(run_id="srv")["phases"][0]["params"]["lr"] == expected
 
 
 def test_list_experiments_returns_the_whole_catalog_and_takes_no_arguments(tmp_path: Path) -> None:

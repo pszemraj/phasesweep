@@ -700,7 +700,7 @@ class PhaseSweepMCP:
         """
         registry, refusal = self._refresh_registry()
         if (entry := outside_sweep_entry(registry, run_id)) is not None:
-            result = outside_winners(entry)
+            result = outside_winners(entry, self._runs)
             result["catalog_status"] = self._catalog_status(refusal)
             return result
         read = self._read_result(run_id, registry, refusal)

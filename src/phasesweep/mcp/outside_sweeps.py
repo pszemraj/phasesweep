@@ -35,7 +35,7 @@ from phasesweep.mcp.errors import (
     UnknownExperimentError,
 )
 from phasesweep.mcp.failures import OutsideSweepOutcome, outside_sweep_failure
-from phasesweep.mcp.redaction import status_payload, winners_payload
+from phasesweep.mcp.redaction import intersect_visible_params, status_payload, winners_payload
 from phasesweep.mcp.registry import RegisteredExperiment, Registry
 from phasesweep.mcp.runs import RunHandle, RunState, RunStore
 from phasesweep.mcp.snapshots import (
@@ -275,24 +275,35 @@ def outside_status(entry: RegisteredExperiment) -> JsonObject:
     )
 
 
-def outside_winners(entry: RegisteredExperiment) -> JsonObject:
+def outside_winners(entry: RegisteredExperiment, runs: RunStore) -> JsonObject:
     """Build the ``get_run_results`` payload of an experiment's sweep on disk.
 
+    A generation an MCP run wrote shows a sampled value only when that run's launch policy
+    allows it too, as a read by its run ID does.
+
     :param RegisteredExperiment entry: The experiment, whose current policy sets visibility.
+    :param RunStore runs: This state's run records.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.
     """
     read = _read_outside_sweep(entry)
+    current = read.sweep.selection.current_id
+    # An MCP run names its generation after itself.
+    writer = None if current is None else runs.get(current)
     result = winners_payload(
         entry.id,
         read.status,
         read.winners,
         result_source="current_shared_study",
         run_id=entry.id,
-        visible_params=entry.visible_params,
-        run_generation=read.sweep.selection.current_id,
+        visible_params=(
+            entry.visible_params
+            if writer is None
+            else intersect_visible_params(writer.visible_params_at_launch, entry.visible_params)
+        ),
+        run_generation=current,
     )
     result["failure"] = read.sweep.run_payload(read.status.publication_integrity)["failure"]
     return result
