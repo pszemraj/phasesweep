@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
 from phasesweep.config.io import (
+    ConfigError,
     describe_validation_error,
     load_experiment_bytes,
     load_yaml_mapping,
@@ -545,7 +546,10 @@ def _load_catalog_entries(
                                 operator_step(exc) if isinstance(exc, PhaseSweepError) else None
                             ),
                         ) from exc
-                    unwritable = unwritable_launch_directory(registered.experiment)
+                    try:
+                        unwritable = unwritable_launch_directory(registered.experiment)
+                    except ConfigError as exc:
+                        raise CatalogError(f"{entry.id!r}: {exc}") from exc
                     if unwritable is not None:
                         raise CatalogError(
                             f"{entry.id!r}: {unwritable}", suggestion=operator_step(unwritable)

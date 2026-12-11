@@ -505,6 +505,51 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_p
         tree.chmod(0o700)
 
 
+@pytest.mark.parametrize(
+    ("key", "nested"),
+    [("workdir", False), ("workdir", True), ("storage", False), ("storage", True)],
+)
+def test_file_blocking_launch_directory_is_a_config_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    key: str,
+    nested: bool,
+) -> None:
+    """Every launch surface identifies a file occupying a required directory path."""
+    file = tmp_path / "blocking file"
+    directory = file / "nested" if nested else file
+    workdir = directory if key == "workdir" else tmp_path / "runs"
+    storage = f"journal:///{directory / 'study.journal'}" if key == "storage" else "auto"
+    experiment = make_experiment(workdir=workdir, storage=storage)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    catalog = write_mcp_catalog(tmp_path, {"exp": config}, allow={"launch": True})
+    app, _, _ = make_mcp_app(catalog)
+    spawned = patch_popen_capture(monkeypatch)
+    file.write_text("keep this file", encoding="utf-8")
+    file.chmod(0o700)
+    problem = f"Invalid `{key}`. `{file.resolve()}` is a file where a directory is required."
+
+    for argv in (
+        ["validate", str(config)],
+        ["run", str(config), "--dry-run"],
+        ["run", str(config)],
+    ):
+        assert invoke_cli_boundary(argv, monkeypatch) == 2
+        output = capsys.readouterr()
+        assert not output.out
+        assert problem in output.err
+        assert "Traceback" not in output.err
+    (entry,) = check_catalog(catalog).entries
+    assert problem in (entry.error or "")
+    with pytest.raises(McpToolError) as refusal:
+        app.launch("exp")
+    assert str(refusal.value) == problem
+    assert not spawned
+    assert not (workdir / experiment.experiment).exists()
+    assert file.read_text(encoding="utf-8") == "keep this file"
+
+
 @pytest.mark.parametrize("tracker", ["mlflow", "wandb"])
 def test_launch_previews_leave_worker_cache_preparation_to_runtime(
     tmp_path: Path,

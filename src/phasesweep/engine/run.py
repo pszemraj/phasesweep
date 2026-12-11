@@ -166,6 +166,7 @@ def run_experiment(
     :raises TrackingTargetUnavailableError: Completed training is pending on a silent tracker.
     :raises PhaseSweepShutdown: A shutdown arrived during the run or its MLflow mirroring.
     :raises TrialEvidenceMissingError: A candidate's evidence or objective source changed.
+    :raises ConfigError: A file occupies a required directory path.
     :raises RunRequestError: The supplied generation id already exists.
     :raises ConcurrentSweepError: Another sweep runs on this machine and the config does not
         set ``allow_concurrent_sweeps``.
@@ -176,6 +177,7 @@ def run_experiment(
     :raises ResumeWinnerMissingError: A skipped phase has no published winner.
     """
     experiment = Experiment.model_validate(experiment)
+    locking_ops.require_launch_directories(experiment)
     if from_phase is not None and from_phase not in {phase.name for phase in experiment.phases}:
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from phasesweep.config.io import ConfigError
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
@@ -141,21 +142,36 @@ def probe_launch_locks(experiment: Experiment) -> bool:
     return experiment_is_busy(experiment)
 
 
-def unwritable_launch_directory(experiment: Experiment) -> PhaseSweepError | None:
+def unwritable_launch_directory(
+    experiment: Experiment, *, check_access: bool = True
+) -> PhaseSweepError | None:
     """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
 
-    The artifact root and the journal's directory are each judged by the nearest directory that
-    exists, as on a read-only mount or in a sandbox that cannot write there.
+    Judge the artifact root and the journal's directory by the nearest entry that exists.
 
     :param Experiment experiment: Experiment about to launch.
+    :param bool check_access: Whether to predict permission failures for a read-only probe.
+    :raises ConfigError: A file occupies a required directory path.
     :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
     """
     root = Path(_artifact_root_identity(experiment))
     # The artifact root first, as the launch creates it first.
     directories = {path.parent for path in _run_lock_paths(experiment)}
     for directory in sorted(directories, key=lambda directory: directory != root):
-        existing = next(parent for parent in (directory, *directory.parents) if parent.exists())
-        if os.access(existing, os.W_OK | os.X_OK):
+        try:
+            existing = next(parent for parent in (directory, *directory.parents) if parent.exists())
+            is_file = existing.is_file()
+        except PermissionError:
+            if check_access:
+                raise
+            # The actual lock operation can diagnose inaccessible paths.
+            continue
+        if is_file:
+            key = "workdir" if directory == root else "storage"
+            raise ConfigError(
+                f"Invalid `{key}`. `{existing}` is a file where a directory is required."
+            )
+        if not check_access or os.access(existing, os.W_OK | os.X_OK):
             continue
         name = "Artifact root" if directory == root else "Storage ledger directory"
         message = (
@@ -168,6 +184,15 @@ def unwritable_launch_directory(experiment: Experiment) -> PhaseSweepError | Non
     return None
 
 
+def require_launch_directories(experiment: Experiment) -> None:
+    """Reject obstructed launch paths while leaving access failures to the lock operation.
+
+    :param Experiment experiment: Experiment about to launch or preview.
+    :raises ConfigError: A file occupies a required directory path.
+    """
+    unwritable_launch_directory(experiment, check_access=False)
+
+
 def preview_busy(experiment: Experiment) -> bool | None:
     """Probe an experiment's locks and the sweep guard for a preview, warning instead of refusing.
 
@@ -177,6 +202,7 @@ def preview_busy(experiment: Experiment) -> bool | None:
     same way.
 
     :param Experiment experiment: Experiment whose locks are probed.
+    :raises ConfigError: A file occupies a required directory path.
     :return bool | None: Whether another process holds either lock, ``None`` when the probe
         could not run.
     """

@@ -1,6 +1,7 @@
 """MCP errors for agents and operators.
 
-``McpToolError`` messages exclude paths, commands, environment values and storage URLs.
+``McpToolError`` messages exclude commands, environment values and storage URLs. Paths appear only
+in a launch refusal naming a file that blocks a required directory.
 ``CatalogError`` messages are operator-facing and may include paths.
 """
 

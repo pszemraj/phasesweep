@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from phasesweep.config.common import VisibleParamsPolicy
+from phasesweep.config.io import ConfigError
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
     first_sentence,
@@ -808,8 +809,8 @@ class PhaseSweepMCP:
         :raises LaunchInProgressError: Another launch holds the launch lock.
         :raises ExperimentBusyError: The experiment already has a live run, or another process
             holds its lock.
-        :raises McpToolError: The lock directory is unusable or the experiment's lock file
-            unreadable, so the runner would fail its preflight.
+        :raises McpToolError: A required directory is unusable or the experiment's lock file
+            is unreadable, so the runner would fail its preflight.
         :raises SweepsRunningError: Another sweep runs on this machine, or another of this
             state's runs is live, and the experiment's config does not set
             ``allow_concurrent_sweeps``.
@@ -888,7 +889,10 @@ class PhaseSweepMCP:
                 ) from None
             if lock_held:
                 raise ExperimentBusyError(experiment_id, None)
-            unwritable = unwritable_launch_directory(reg.experiment)
+            try:
+                unwritable = unwritable_launch_directory(reg.experiment)
+            except ConfigError as exc:
+                raise McpToolError(str(exc)) from None
             if unwritable is not None:
                 log.info("launch refused for experiment=%s: %s", experiment_id, unwritable)
                 raise McpToolError(EXPERIMENT_TREE_UNWRITABLE)
