@@ -1253,7 +1253,10 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
     "--generation",
     "generation_id",
     default=None,
-    help="Retry delivery for this generation, including any shared attempt upload it needs.",
+    help=(
+        "Retry delivery for this generation, including any shared attempt upload it needs; "
+        "all generations when omitted."
+    ),
 )
 def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[str, ...]) -> None:
     """Reconcile pending native MLflow runs and retry result delivery, naming itself while any is left.

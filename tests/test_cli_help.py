@@ -28,6 +28,13 @@ def test_top_level_help_shows_the_whole_sync_tracking_summary() -> None:
     assert all(len(line) <= 80 for line in output.splitlines())
 
 
+def test_sync_tracking_help_names_the_omitted_generation_scope() -> None:
+    """The generation filter's help describes the default synchronization scope."""
+    result = CliRunner().invoke(cli, ["sync-tracking", "--help"])
+    assert result.exit_code == 0
+    assert "all generations when omitted" in " ".join(result.output.split())
+
+
 def test_a_closed_output_pipe_ends_quietly_with_the_commands_own_status(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
