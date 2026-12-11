@@ -261,8 +261,8 @@ phases: list[object] (required)
       - type: "artifact_size" (required)
 
         # Where the size comes from: file is one file, directory the total of regular files below a directory, json a nonnegative integer byte count in a JSON file.
-        # directory counts the targets of file symlinks, never follows a directory symlink, and skips broken symlinks and special files.
-        # directory fails on a path that is itself a symlink, an entry it cannot stat, or a subdirectory it cannot list.
+        # directory follows a symlink at path and counts file symlink targets below it. It skips nested directory symlinks, broken symlinks and special files.
+        # An entry the gate cannot stat or a directory it cannot list fails the gate.
         # Requires: key exactly when source is json.
         source: "file" | "directory" | "json" (required)
 

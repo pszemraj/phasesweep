@@ -567,7 +567,7 @@ def _gate_links(
     for reader in readers:
         path = directory / reader.relative
         links.add(path)
-        if reader.kind != "tree" or path.is_symlink() or not path.is_dir():
+        if reader.kind != "tree" or not path.is_dir():
             continue
         tree = path.resolve()
         # The size scan skips linked directories. Only visit an externally reached

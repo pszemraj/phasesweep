@@ -719,6 +719,42 @@ def test_prune_keeps_the_directories_a_winners_checkpoint_link_reaches(
     assert (_directory(winner) / "ckpt.bin").read_bytes() == b"w" * 8192
 
 
+def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(tmp_path: Path) -> None:
+    """A file link counted by a winner's directory-size gate keeps its target trial on disk."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import os
+        from pathlib import Path
+        trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        number = int(os.environ["PHASESWEEP_TRIAL_ID"])
+        checkpoint = trial / "checkpoint"
+        if number == 0:
+            checkpoint.mkdir()
+            (checkpoint / "weights").write_bytes(b"model")
+        else:
+            shared = Path(__file__).parent / "shared"
+            shared.mkdir()
+            weights = next(trial.parent.glob("trial_00000__*/checkpoint/weights"))
+            (shared / "weights").symlink_to(weights)
+            checkpoint.symlink_to(shared, target_is_directory=True)
+        print(f"x={1 - number}")
+        """,
+    )
+    gate = ArtifactSizeGate(
+        type="artifact_size", path="checkpoint", source="directory", min_bytes=5
+    )
+    experiment = make_experiment(persistent=tmp_path, trainer=trainer, gates=[gate])
+    assert run_experiment(experiment)["p"].trial_number == 1
+    loser, winner = [_directory(row) for row in _rows(experiment)]
+
+    plan = _prune(experiment)
+
+    kept = {entry.path: entry.kept for entry in plan.phases[0].entries}
+    assert kept[loser] == f"{tmp_path / 'shared' / 'weights'} links into it"
+    assert (winner / "checkpoint" / "weights").read_bytes() == b"model"
+
+
 def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_published(
     tmp_path: Path,
 ) -> None:
