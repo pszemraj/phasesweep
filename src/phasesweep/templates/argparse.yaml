@@ -15,6 +15,8 @@ execution:
   # the same study. Unset, the cwd follows the invocation directory and is fingerprinted.
   cwd: .
   # none: the trainer sees only a minimal environment. See phasesweep explain execution.inherit_env.
+  # Set HF_HOME and TORCH_HOME in top-level env, or list them in inherit_env to use shell values.
+  # Export HF_TOKEN and WANDB_API_KEY in the shell and list them in passthrough_env to keep values out of the ledger.
   inherit_env: none
 
 # {overrides} expands to every trainer_config leaf plus the phase's own values, shell-quoted:

@@ -280,6 +280,8 @@ PhaseSweep applies inherited, fixed, sampled, and repeat overrides to `trainer_c
 
 Use the pinned [Transformers v4.57.3 example](https://github.com/huggingface/transformers/blob/v4.57.3/examples/pytorch/text-classification/run_glue.py) with its matching library and [example dependencies](https://github.com/huggingface/transformers/blob/v4.57.3/examples/pytorch/text-classification/requirements.txt). Set `execution.cwd` to your checkout and follow [source-checkout preflight](#source-checkout-preflight). The script takes valueless `--do_train` and `--do_eval` flags and scalar `--key=value` settings.
 
+With `inherit_env: none`, set cache paths such as `HF_HOME` and `TORCH_HOME` in top-level `env`, or replace `none` with a list of the cache variables to inherit from your shell. Export any needed `HF_TOKEN` and `WANDB_API_KEY` in the launching shell and list their names in `execution.passthrough_env` to pass them without recording their values. See the [trainer contract](#trainer-contract).
+
 Save this as `hf_sst2.yaml`. It schedules four fine-tunes at four distinct learning rates with one fixed trainer seed, ranked by validation loss. `n_jobs: 1` runs them sequentially, using the default single-GPU policy when a GPU is available.
 
 ```yaml
