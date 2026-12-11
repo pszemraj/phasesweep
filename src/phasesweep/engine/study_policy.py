@@ -1219,8 +1219,8 @@ def _recorded_environment_step(
 ) -> str:
     """Name the run that gets a recorded trainer environment back.
 
-    The difference names only the entries of a search path that differ, so the step carries
-    each recorded value whole as a prefix to paste before the command.
+    The difference names only the entries of a search path that differ, so the command prefix
+    carries each recorded value whole and uses ``env -u`` to remove newly added variables.
 
     :param Mapping[str, str] restore: Recorded values the run needs again, by name.
     :param Sequence[str] unset: Variables the recorded environment lacks.
@@ -1234,9 +1234,12 @@ def _recorded_environment_step(
     if unset:
         parts.append("without " + ", ".join(f"`{name}`" for name in unset))
     step = f"Run {' and '.join(parts)} {purpose}"
-    if restore:
-        prefix = " ".join(f"{name}={shell_word(value)}" for name, value in restore.items())
-        step += f" (prefix the command with `{prefix}`)"
+    prefix = ["env"] if unset else []
+    for name in unset:
+        prefix.extend(("-u", shell_word(name)))
+    prefix.extend(f"{shell_word(name)}={shell_word(value)}" for name, value in restore.items())
+    if prefix:
+        step += f" (prefix the command with `{' '.join(prefix)}`)"
     return step
 
 

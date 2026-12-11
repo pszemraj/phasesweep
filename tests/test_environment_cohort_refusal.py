@@ -176,10 +176,10 @@ def test_environment_mutation_names_each_difference(
     assert expected in _refusal(study, _identity(experiment))
 
 
-def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alone(
+def test_remediation_prefix_restores_values_and_unsets_added_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A changed variable is run with its recorded value as a pasteable prefix, and an added one is run without.
+    """The pasteable prefix restores whole values and removes newly added variables.
 
     A search path's difference names only the entries that differ, so the prefix is where the
     recorded value appears whole.
@@ -195,6 +195,8 @@ def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alo
     monkeypatch.setenv("PATH", _AMBIENT["PATH"])
     monkeypatch.setenv("PS_COHORT_ADDED", "new")
     added = _refused(study, _identity(experiment))
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    mixed = _refused(study, _identity(experiment))
 
     assert changed.remediation is not None
     assert changed.remediation.startswith(
@@ -209,7 +211,14 @@ def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alo
     )
     assert added.remediation is not None
     assert added.remediation.startswith(
-        "Run without `PS_COHORT_ADDED` to continue this study, or set a new `experiment` name"
+        "Run without `PS_COHORT_ADDED` to continue this study (prefix the command with "
+        "`env -u PS_COHORT_ADDED`), or set a new `experiment` name"
+    )
+    assert mixed.remediation is not None
+    assert mixed.remediation.startswith(
+        "Run with the recorded `TZ` and without `PS_COHORT_ADDED` to continue this study "
+        "(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`), "
+        "or set a new `experiment` name"
     )
 
 
