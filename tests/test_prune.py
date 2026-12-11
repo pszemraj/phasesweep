@@ -42,6 +42,7 @@ from phasesweep.evidence.models import (
     JsonExtractor,
     RequiredFileGate,
 )
+from phasesweep.prune_report import _render_prune_plan
 from tests.conftest import (
     add_synthetic_trial,
     addressed_phase_study,
@@ -161,6 +162,47 @@ def test_report_only_changes_nothing_and_prints_the_confirm_command(
     refusal = capsys.readouterr().err
     assert "storage: null keeps no ledger" in refusal
     assert "reads each published winner's" in refusal
+
+
+def test_report_identifies_the_directories_that_share_a_trial_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both actions name the actual directory when sibling studies share a trial number."""
+    monkeypatch.chdir(tmp_path)
+    experiment = make_experiment(persistent=tmp_path)
+    phase_dir = _phase_dir(experiment, "p")
+    keep = phase_dir / f"trial_00000__{'a' * 32}"
+    delete = keep.with_name(f"trial_00000__{'b' * 32}")
+    unique = keep.with_name(f"trial_00001__{'c' * 32}")
+    phase = prune_ops.PhasePrune(
+        experiment.phases[0],
+        (
+            prune_ops.PruneEntry(keep, 0, 1024, "current winner"),
+            prune_ops.PruneEntry(delete, 0, 1024, None, "COMPLETE"),
+            prune_ops.PruneEntry(unique, 1, 1024, "historical winner"),
+        ),
+        (),
+    )
+    plan = prune_ops.PrunePlan((phase,))
+    for width in (60, 80, None):
+        lines = _render_prune_plan(
+            plan,
+            "exp.yaml",
+            command="phasesweep prune exp.yaml --confirm",
+            confirm=False,
+            busy=False,
+            width=width,
+            color=False,
+        ).splitlines()
+        heading = lines.index("p: delete 1 of 3 trial directories")
+        assert lines[heading + 1 : heading + 7] == [
+            "  keep    trial_00000  1.0 KiB  current winner",
+            f"          {keep.relative_to(tmp_path)}",
+            "  delete  trial_00000  1.0 KiB  COMPLETE",
+            f"          {delete.relative_to(tmp_path)}",
+            "  keep    trial_00001  1.0 KiB  historical winner",
+            "",
+        ]
 
 
 def _added(

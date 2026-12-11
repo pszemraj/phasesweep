@@ -1,14 +1,15 @@
 """Plain-text report of ``phasesweep prune``: each phase's trial directories, deleted or kept.
 
-One row per directory names the action, the directory by its ``trial_NNNNN`` name and its size, then the
-measured state and params of a deleted trial or the reason a directory is kept. A deleted
-directory's path follows on a line of its own, whole, so it can be copied. Prose wraps to the
-terminal; rows wrap only their last column.
+One row per directory names the action, the directory's ``trial_NNNNN`` prefix and size, then the
+measured state and params of a deleted trial or the reason a directory is kept. The path follows on
+its own line for deletions and any kept directories sharing a trial prefix in a phase. Prose wraps
+to the terminal; rows wrap only their last column.
 """
 
 from __future__ import annotations
 
 import sys
+from collections import Counter
 from pathlib import Path
 
 import click
@@ -96,14 +97,15 @@ def _render_prune_plan(
             ("finish", "", _size_text(size), f"left in {PRUNING_DIR}/ by a stopped prune", path)
             for path, size in phase.leftovers
         ]
-        for entry in phase.entries:
-            shown: Path | None = entry.path
+        # The directory's own name, as `status` shows a winner's: a rerun that scored in a
+        # directory another trial opened has a number of its own.
+        directories = [entry.path.name.partition("__")[0] for entry in phase.entries]
+        trial_counts = Counter(directories)
+        for entry, directory in zip(phase.entries, directories, strict=True):
             action, label = "delete", " ".join([entry.state, *param_facts(entry.params)]).strip()
             if entry.kept is not None:
-                action, label, shown = "keep", entry.kept, None
-            # The directory's own name, as `status` shows a winner's: a rerun that scored in a
-            # directory another trial opened has a number of its own.
-            directory = entry.path.name.partition("__")[0]
+                action, label = "keep", entry.kept
+            shown = entry.path if entry.kept is None or trial_counts[directory] > 1 else None
             rows.append((action, directory, _size_text(entry.size), label, shown))
         deleted = sum(entry.kept is None for entry in phase.entries)
         heading = f"{phase.phase.name}: no trial directories"
