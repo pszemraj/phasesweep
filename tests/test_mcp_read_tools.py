@@ -19,7 +19,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import ExperimentLockBusyError
 from phasesweep.engine.fingerprints import _recorded_config_matches
-from phasesweep.engine.generation import _write_generation_state
+from phasesweep.engine.generation import InvocationGeneration, _write_generation_state
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
@@ -28,7 +28,13 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.read import PhaseWinnerView, StatusCapture, read_result
+from phasesweep.engine.read import (
+    GenerationSelection,
+    PhaseWinnerView,
+    StatusCapture,
+    _read_generation_selection,
+    read_result,
+)
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
@@ -1033,6 +1039,32 @@ def test_a_running_cli_sweep_reads_as_running_and_await_run_follows_it(tmp_path:
 
     assert latest["run"]["run_id"] == "srv" and latest["run"]["state"] == "running"
     assert (waited.run.state, waited.reason, waited.run.failure) == ("running", "timeout", None)
+
+
+def test_await_run_observes_a_cli_sweep_that_starts_during_the_pointer_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new generation under its writer's lock is running; releasing the lock exposes its stop."""
+    app, experiment = _cli_sweep(tmp_path)
+    generation = InvocationGeneration(
+        experiment, requested_id=None, from_phase=None, config_file=None
+    )
+    with contextlib.ExitStack() as writer, monkeypatch.context() as patch:
+
+        def start_during_pointer_read(config: Experiment) -> GenerationSelection:
+            writer.enter_context(_experiment_lock(experiment))
+            generation.claim()
+            return _read_generation_selection(config)
+
+        patch.setattr(
+            "phasesweep.mcp.outside_sweeps._read_generation_selection", start_during_pointer_read
+        )
+        active = AwaitRunResult.model_validate(asyncio.run(app.await_run("srv", timeout_seconds=0)))
+
+    assert active.current_generation_id == generation.generation_id
+    assert (active.run.state, active.reason, active.run.failure) == ("running", "timeout", None)
+    stopped = AwaitRunResult.model_validate(asyncio.run(app.await_run("srv", timeout_seconds=0)))
+    assert (stopped.run.state, stopped.reason) == ("failed", "terminal")
 
 
 @pytest.mark.parametrize(

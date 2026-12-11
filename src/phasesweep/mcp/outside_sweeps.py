@@ -140,11 +140,25 @@ class OutsideSweep:
         }
 
 
-def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
-    """Probe the experiment's lock, then read its current-generation pointer.
+def _outside_sweep_is_busy(entry: RegisteredExperiment) -> bool:
+    """Probe the experiment lock, redacting the path if it cannot be read.
 
-    The lock comes first: a sweep that ends between the two reads then reads as running once
-    more, never as one that ended with no outcome.
+    :param RegisteredExperiment entry: The experiment.
+    :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
+    :return bool: Whether the lock is held.
+    """
+    try:
+        return experiment_is_busy(entry.experiment)
+    except BUSY_PROBE_ERRORS as exc:
+        log.info("lock probe failed for experiment=%s: %s", entry.id, exc)
+        raise LockProbeUnavailableError(entry.id) from None
+
+
+def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
+    """Read the current-generation pointer, checking the writer's lock on either side.
+
+    A held lock on either probe reports a running sweep, even if a writer starts or ends
+    during the pointer read.
 
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed, so a running
@@ -153,11 +167,7 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     :raises RunPersistentStateUnavailableError: The binding is unreadable or malformed.
     :return OutsideSweep: The probe and the pointer.
     """
-    try:
-        busy = experiment_is_busy(entry.experiment)
-    except BUSY_PROBE_ERRORS as exc:
-        log.info("lock probe failed for experiment=%s: %s", entry.id, exc)
-        raise LockProbeUnavailableError(entry.id) from None
+    busy = _outside_sweep_is_busy(entry)
     # The catalog locates the tree. Only the generation's own config can validate its ledger.
     try:
         _read_artifact_root_binding(
@@ -171,7 +181,8 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     except (OSError, ValueError) as exc:
         log.info("artifact-root binding read failed for experiment=%s: %s", entry.id, exc)
         raise RunPersistentStateUnavailableError(entry.id) from None
-    return OutsideSweep(entry, busy, _read_generation_selection(entry.experiment))
+    selection = _read_generation_selection(entry.experiment)
+    return OutsideSweep(entry, _outside_sweep_is_busy(entry) or busy, selection)
 
 
 def newest_outside_sweep(
