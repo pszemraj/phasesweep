@@ -143,12 +143,13 @@ def _nvidia_driver_reports_gpus() -> bool:
         return False
 
 
-def _check_indices(tokens: list[str]) -> None:
-    """Refuse CUDA device tokens that are not indices ``nvidia-smi`` lists on this host.
+def _check_indices(tokens: list[str], *, check_inventory: bool = True) -> None:
+    """Check CUDA index syntax and, when requested, match the local inventory.
 
     Only the spelling ``nvidia-smi`` prints matches, so one GPU always maps to one lock file.
 
     :param list[str] tokens: Configured or ambient ``CUDA_VISIBLE_DEVICES`` entries.
+    :param bool check_inventory: Check these indices against the GPUs ``nvidia-smi`` lists.
     :raises GpuConfigurationError: A token is not an index, ``nvidia-smi`` lists no GPU, or the index is absent.
     """
     malformed = [token for token in tokens if not token.isdigit()]
@@ -157,6 +158,8 @@ def _check_indices(tokens: list[str]) -> None:
             f"CUDA device entries {malformed} are not GPU indices.",
             remediation="Name each GPU by its nvidia-smi index in gpu_ids or CUDA_VISIBLE_DEVICES.",
         )
+    if not check_inventory:
+        return
     indices = _detect_gpu_indices()
     if not indices:
         raise GpuConfigurationError(
@@ -272,21 +275,11 @@ class GpuPool:
             _log_pool_size(phase.name, n_jobs, devices, "configured")
             return cls(devices=devices, whole_node=policy == "whole_node")
 
-        if macos:
-            if platform.machine().lower() in {"arm64", "aarch64"}:
-                devices = ["mps"]
-                _log_pool_size(phase.name, n_jobs, devices, "discovered")
-                return cls(devices=devices, whole_node=policy == "whole_node")
-            if n_jobs <= 1 or allow_no_gpu:
-                log.info("No GPUs detected on this Intel Mac; phase will run without GPU leases.")
-                return cls(devices=[])
-            raise _no_gpus_parallel(n_jobs, host=" on this Intel Mac")
-
-        user_cvd = (
-            os.environ.get("CUDA_VISIBLE_DEVICES")
-            if cuda_visible_devices is None
-            else cuda_visible_devices
-        )
+        user_cvd = cuda_visible_devices
+        if macos and not preview:
+            user_cvd = None
+        elif not macos and user_cvd is None:
+            user_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
         ambient_cvd = cuda_visible_devices is None and user_cvd is not None
         ambient_inventory_failure = False
         if user_cvd is not None:
@@ -303,7 +296,7 @@ class GpuPool:
                 user_cvd = ""
             visible_tokens = [token for token in tokens if token != "-1"]
         else:
-            visible_tokens = _detect_gpu_indices()
+            visible_tokens = [] if macos else _detect_gpu_indices()
         # Only an empty value and '-1' disable CUDA; a value of only commas names nothing.
         if user_cvd is not None and user_cvd.strip() and not tokens:
             if not ambient_cvd:
@@ -320,8 +313,8 @@ class GpuPool:
             try:
                 # Detected indices come from the inventory itself and need no check.
                 if user_cvd is not None:
-                    _check_indices(visible_tokens)
-                devices = _lease_once(visible_tokens, phase.name)
+                    _check_indices(visible_tokens, check_inventory=not macos)
+                devices = visible_tokens
             except GpuConfigurationError as exc:
                 if not ambient_cvd:
                     raise
@@ -333,6 +326,17 @@ class GpuPool:
                         f"cannot be resolved against the local GPU inventory ({exc})",
                     )
                 user_cvd = ""
+        if macos:
+            if platform.machine().lower() in {"arm64", "aarch64"}:
+                devices = ["mps"]
+                _log_pool_size(phase.name, n_jobs, devices, "discovered")
+                return cls(devices=devices, whole_node=policy == "whole_node")
+            if n_jobs <= 1 or allow_no_gpu:
+                log.info("No GPUs detected on this Intel Mac; phase will run without GPU leases.")
+                return cls(devices=[])
+            raise _no_gpus_parallel(n_jobs, host=" on this Intel Mac")
+
+        devices = _lease_once(devices, phase.name)
         if not devices:
             # A configured or ambient sentinel ("" / "-1") is a decision, not
             # an absence: pin it so trial environments actually receive the

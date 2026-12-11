@@ -7,8 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from click.testing import CliRunner
 
 from phasesweep import load_experiment, run_experiment
+from phasesweep.cli import cli
 from phasesweep.config.models import GpuPolicy
 from phasesweep.errors import GpuConfigurationError, operator_step
 from phasesweep.runtime.gpu import GpuLeaseTimeoutError, GpuPool
@@ -118,3 +120,26 @@ def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sw
     run_experiment(load_experiment(config), dry_run=True)
     with pytest.raises(GpuConfigurationError, match="unavailable on macOS"):
         GpuPool.for_phase(load_experiment(config).phases[0])
+
+
+@pytest.mark.parametrize(
+    ("mask", "message"),
+    [
+        ("GPU-unresolved", "are not GPU indices"),
+        ("0,-1", "cannot be mixed with visible device tokens"),
+        (",,,", "or a comma-separated device list"),
+    ],
+)
+def test_macos_previews_check_configured_cuda_mask_syntax(
+    tmp_path: Path, mask: str, message: str
+) -> None:
+    """Mac previews give the Linux syntax refusal for a configured CUDA mask without GPU probes."""
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        env={"CUDA_VISIBLE_DEVICES": mask},
+    )
+    for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        result = CliRunner().invoke(cli, command)
+        assert isinstance(result.exception, GpuConfigurationError), result.output
+        assert message in str(result.exception)
