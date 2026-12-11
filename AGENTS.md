@@ -40,7 +40,7 @@ phasesweep automates hyperparameter sweeps over a training codebase on a single 
 ## Git
 
 - One logical change per commit, conventional-commit messages, validated at commit time. Prefix `WIP:` for incomplete work. Stage explicit paths only.
-- **Never push.** The user pushes. "Finish", "fix", "verify" and "update the PR" do not authorize a push, and each push request authorizes exactly one. When a push is pending, hand the user the command, with the environment prefix from `LOCAL.md` (the pre-push hook needs it).
+- **Push only a branch that is already on the remote.** Once the gates for the change pass, push the designated topic branch to the remote branch of the same name, with the environment prefix from `LOCAL.md` (the pre-push hook needs it). Never push a branch the remote does not have yet: local work may be experimental and not meant to be public, so a branch's first push is the user's, and you hand them the command. Never force-push, push to `main`, or push tags.
 - **Never merge**, locally or remotely: no `git merge`, merge-producing `git pull`, `gh pr merge` or auto-merge. The user squash-merges on GitHub.
 - **Never create, switch or delete branches without explicit permission.** All work, including cleanups and follow-ups, stays on the branch the user designated, even when a separate branch looks tidier. Exception: temporary `worktree-agent-*` branches and their worktrees are always deleted once their content has landed, without asking.
 - Squash merge means only the final tree reaches main. Do not rebase to hide remove-then-restore churn inside a PR, and don't flag it in reviews; judge the end state.
