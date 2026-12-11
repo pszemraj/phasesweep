@@ -42,13 +42,14 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
     _trial_interrupted,
 )
-from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError
+from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError, operator_step
 from phasesweep.formats import (
     MLFLOW_RECORD_SCHEMA_VERSION,
     SOURCE_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
 )
 from phasesweep.runtime import process
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
@@ -111,6 +112,72 @@ def test_unsent_mirror_keeps_the_result_and_pending_delivery_for_a_later_sync(
     monkeypatch.setattr(publication, "call_tracking", actual_call)
     assert publication.sync_tracking(experiment)["pending"] == 0
     assert publication.delivery_counts(experiment).delivered == counts.pending
+
+
+@pytest.mark.integration
+def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache error before trainer launch interrupts its draw so the next run can retry it."""
+    real_request = worker.request_operation
+    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+    config["storage"] = f"journal:///{tmp_path}/study.journal"
+    config["phases"] = config["phases"][:1]
+    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    experiment = Experiment.model_validate(config)
+    cache = tmp_path / "tracker-cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    worker_cache = cache / "phasesweep" / "mlflow" / "workers"
+    worker_cache.parent.mkdir(parents=True)
+    worker_cache.touch()
+    mock_request = session.request_operation
+
+    def attempt_creation(
+        request: Mapping[str, object],
+        *,
+        operation_id: str,
+        directory: Path,
+        environment: Mapping[str, str],
+        deadline: float,
+    ) -> JsonObject:
+        """Send only an attempt's creation through actual worker preparation."""
+        binding = request.get("binding")
+        send = (
+            real_request
+            if request["action"] == "create"
+            and isinstance(binding, dict)
+            and binding["phase"] == "depth"
+            else mock_request
+        )
+        return send(
+            request,
+            operation_id=operation_id,
+            directory=directory,
+            environment=environment,
+            deadline=deadline,
+        )
+
+    with monkeypatch.context() as fault:
+        fault.setattr(session, "request_operation", attempt_creation)
+        with pytest.raises(WorkerPreparationError, match="request was not sent") as refused:
+            run_experiment(experiment)
+    assert str(worker_cache) in str(refused.value)
+    assert operator_step(refused.value) == WORKER_CACHE_STEP
+    [interrupted] = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert _trial_interrupted(interrupted)
+    attempt_id = interrupted.user_attrs[ATTEMPT_ID_ATTR]
+    attempt_dir = _trial_attempt_dir(interrupted)
+    assert attempt_dir is not None
+    lifecycle = process.read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt_id)
+    assert lifecycle is not None and lifecycle.state == "allocated"
+
+    worker_cache.unlink()
+    assert run_experiment(experiment)["depth"].metric == 1.0
+    original, retried = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert _trial_interrupted(original)
+    assert retried.state == TrialState.COMPLETE
+    assert retried.params == original.params
+    assert retried.user_attrs[RERUN_OF_ATTR] == original.number
 
 
 @pytest.mark.parametrize("requested", ["FINISHED", "FAILED", "KILLED"])

@@ -145,8 +145,6 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
     as_sentence,
-    operator_step,
-    with_fix,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.run_report import phase_start, report
@@ -524,7 +522,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     :raises TrialExecutionError: The subprocess returned non-zero or produced no metric.
     :raises PhaseSweepShutdown: Shutdown interrupted the trial or left training pending extraction.
     :raises ActiveAttemptPersistenceError: Attempt recovery metadata could not be persisted.
-    :raises _TrialLeftRunning: Evidence or outcome could not be persisted or confirmed.
+    :raises _TrialLeftRunning: Cache preparation failed, or evidence or outcome could not be persisted or confirmed.
     :return float: The extracted metric value.
     """
     experiment = run.experiment
@@ -647,11 +645,14 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             except ProcessCleanupUncertainError as exc:
                 run.record_fatal(exc)
                 raise _TrialLeftRunning(exc) from exc
+            except WorkerPreparationError as exc:
+                left_running = _TrialLeftRunning(exc)
+                run.record_fatal(left_running)
+                raise left_running from exc
             except (OSError, ValueError, RuntimeError) as exc:
                 _refuse_launch_during_shutdown()
                 reason = f"MLflow run preparation: {exc}"
-                step = operator_step(exc) if isinstance(exc, WorkerPreparationError) else None
-                log.warning(PhaseWarning(phase.name, with_fix(reason, step), trial=trial.number))
+                log.warning(PhaseWarning(phase.name, reason, trial=trial.number))
                 trial.set_user_attr(FAILURE_REASON_ATTR, reason)
                 if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
                     raise _InterruptedTrialError(reason, report_reason=False) from exc
