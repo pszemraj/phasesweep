@@ -16,7 +16,7 @@ Use `golden_publication` from [`ledger_fixtures.py`](../../ledger_fixtures.py) f
 | --- | --- | --- | --- | --- | --- |
 | `current-journal` | journal | 29 | 38 | ok | ok |
 
-`tree` reads the artifact root after relocating its bindings. `ledger-only` pairs the same journal with a workdir that has never existed, exercising the ledger format scan without a binding. The table gives the direct-reader format verdicts. In `ledger-only` mode the read-path matrix records `study-absent` for CLI `status`, `status --trials` and `show-winners`.
+`tree` reads the artifact root after relocating its bindings. Its generation has a schema 6 `reproducibility.json` with no MCP launch visibility policy. `ledger-only` pairs the same journal with a workdir that has never existed, exercising the ledger format scan without a binding. The table gives the direct-reader format verdicts. In `ledger-only` mode the read-path matrix records `study-absent` for CLI `status`, `status --trials` and `show-winners`.
 
 The manifest records the generating toolchain: PhaseSweep Git revision, Optuna, SQLite library version, Python, and working directory.
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
+from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.engine.state import FINISHED_TRIAL_STATES, TRIAL_STATE_NAMES
-from phasesweep.mcp.registry import VisibleParamsPolicy
 from phasesweep.mcp.snapshots import StatusSnapshot, WinnerSnapshot
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 

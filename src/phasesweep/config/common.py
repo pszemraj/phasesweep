@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Annotated, TypeAlias, TypeGuard
+from typing import Annotated, Literal, TypeAlias, TypeGuard
 from urllib.parse import SplitResult, urlunsplit
 
 from pydantic import (
@@ -21,6 +21,8 @@ from pydantic import (
 )
 
 SAFE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+VisibleParamsPolicy: TypeAlias = Literal["all", "none"] | list[str]
 
 #: Validation-context key holding the absolute directory of the config file being loaded.
 CONFIG_DIR_CONTEXT = "config_dir"

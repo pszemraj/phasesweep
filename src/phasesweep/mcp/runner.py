@@ -414,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
             generation_id=args.run_id,
             publication_hook=publication_hook,
             config_file=Path(handle.config_path),
+            visible_params_at_launch=handle.visible_params_at_launch,
         )
     except BaseException as exc:  # record every terminal cause, then re-raise
         shutdown = exc if isinstance(exc, PhaseSweepShutdown) else None

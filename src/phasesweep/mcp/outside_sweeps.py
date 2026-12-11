@@ -13,6 +13,7 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     StudySchemaMismatchError,
@@ -25,7 +26,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.provenance import _load_generation_experiment
+from phasesweep.engine.provenance import _load_generation_provenance
 from phasesweep.engine.read import GenerationSelection, _read_generation_selection, read_result
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
@@ -195,6 +196,7 @@ class _OutsideRead:
     sweep: OutsideSweep
     status: StatusSnapshot
     winners: Sequence[WinnerSnapshot]
+    visible_params_at_launch: VisibleParamsPolicy | None
 
 
 def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
@@ -216,12 +218,15 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
         raise NeverRunError(entry.id)
     current = sweep.selection.current_id
     catalog_experiment = entry.experiment
+    visible_params_at_launch: VisibleParamsPolicy | None = None
     if current is None:
         # Something holds the lock before any generation exists, so no study can be read yet.
         snapshot = capture_pre_generation_result_snapshot(catalog_experiment)
     else:
         try:
-            experiment = _load_generation_experiment(_experiment_dir(catalog_experiment), current)
+            experiment, visible_params_at_launch = _load_generation_provenance(
+                _experiment_dir(catalog_experiment), current
+            )
             live_status, views = read_result(
                 experiment, generation_id=current, comparison_experiment=catalog_experiment
             )
@@ -251,7 +256,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             )
     status = snapshot.status
     usable = status.publication_integrity not in _UNUSABLE_PUBLICATIONS
-    return _OutsideRead(sweep, status, snapshot.winners if usable else [])
+    return _OutsideRead(sweep, status, snapshot.winners if usable else [], visible_params_at_launch)
 
 
 def outside_status(entry: RegisteredExperiment) -> JsonObject:
@@ -275,14 +280,13 @@ def outside_status(entry: RegisteredExperiment) -> JsonObject:
     )
 
 
-def outside_winners(entry: RegisteredExperiment, runs: RunStore) -> JsonObject:
+def outside_winners(entry: RegisteredExperiment) -> JsonObject:
     """Build the ``get_run_results`` payload of an experiment's sweep on disk.
 
-    A generation an MCP run wrote shows a sampled value only when that run's launch policy
-    allows it too, as a read by its run ID does.
+    An MCP generation's provenance keeps its launch policy even when the server's run state
+    has been replaced. A plain CLI generation has no launch policy to restrict the catalog's.
 
     :param RegisteredExperiment entry: The experiment, whose current policy sets visibility.
-    :param RunStore runs: This state's run records.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
@@ -290,8 +294,6 @@ def outside_winners(entry: RegisteredExperiment, runs: RunStore) -> JsonObject:
     """
     read = _read_outside_sweep(entry)
     current = read.sweep.selection.current_id
-    # An MCP run names its generation after itself.
-    writer = None if current is None else runs.get(current)
     result = winners_payload(
         entry.id,
         read.status,
@@ -300,8 +302,8 @@ def outside_winners(entry: RegisteredExperiment, runs: RunStore) -> JsonObject:
         run_id=entry.id,
         visible_params=(
             entry.visible_params
-            if writer is None
-            else intersect_visible_params(writer.visible_params_at_launch, entry.visible_params)
+            if read.visible_params_at_launch is None
+            else intersect_visible_params(read.visible_params_at_launch, entry.visible_params)
         ),
         run_generation=current,
     )

@@ -24,7 +24,7 @@ import phasesweep.engine.paths as path_ops
 import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
-from phasesweep.config.common import _validate_safe_name
+from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
 from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload, plan_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
@@ -146,6 +146,7 @@ def run_experiment(
     publication_hook: PublicationHook | None = None,
     generation_id: str | None = None,
     config_file: Path | None = None,
+    visible_params_at_launch: VisibleParamsPolicy | None = None,
 ) -> dict[str, Winner]:
     """Run the ordered phases and return their winners.
 
@@ -156,6 +157,8 @@ def run_experiment(
     :param PublicationHook | None publication_hook: Sidecar around the publication commit.
     :param str | None generation_id: Invocation identity, generated if omitted.
     :param Path | None config_file: Sweep config file, left out of the trainer code revision.
+    :param VisibleParamsPolicy | None visible_params_at_launch: MCP launch policy recorded
+        with a claimed generation, or ``None`` for an invocation without one.
     :return dict[str, Winner]: Winners in declaration order; a dry run may return placeholders.
     :raises NoFeasibleTrialError: A phase exhausted its failure limit or has no feasible trial.
     :raises UnsafeProcessCleanupError: A trial's process group may still be alive.
@@ -249,6 +252,7 @@ def run_experiment(
             requested_id=requested_generation_id,
             from_phase=from_phase,
             config_file=config_file,
+            visible_params_at_launch=visible_params_at_launch,
         )
         generation_id = generation.generation_id
         terminal_error: BaseException | None = None

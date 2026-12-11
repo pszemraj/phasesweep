@@ -16,6 +16,7 @@ import pytest
 
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import ExperimentLockBusyError
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.generation import _write_generation_state
@@ -820,12 +821,13 @@ def test_published_winner_survives_a_catalog_phase_rename(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize(
-    ("launch_policy", "current_policy", "visible"),
+    ("launch_policy", "current_policy", "visible", "visible_in_fresh_state"),
     [
-        pytest.param("none", "all", False, id="later-loosening-cannot-reveal"),
-        pytest.param("all", "none", False, id="later-tightening-redacts"),
-        pytest.param(["lr"], "all", True, id="launch-allowlist-remains-visible"),
-        pytest.param("all", ["lr"], True, id="current-allowlist-restricts"),
+        pytest.param("none", "all", (), (), id="later-loosening-cannot-reveal"),
+        pytest.param([], "all", (), (), id="empty-launch-allowlist-remains-empty"),
+        pytest.param("all", "none", (), ("lr", "depth"), id="later-tightening-redacts"),
+        pytest.param(["lr"], "all", ("lr",), ("lr",), id="launch-allowlist-remains-visible"),
+        pytest.param("all", ["lr"], ("lr",), ("lr", "depth"), id="current-allowlist-restricts"),
     ],
 )
 @pytest.mark.integration
@@ -833,28 +835,71 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     tmp_path: Path,
     launch_policy: object,
     current_policy: object,
-    visible: bool,
+    visible: tuple[str, ...],
+    visible_in_fresh_state: tuple[str, ...],
 ) -> None:
+    """Experiment-ID reads keep the publication's cap while run-ID reads use each run's policy."""
     trainer = write_constant_trainer(tmp_path)
-    experiment = drift_experiment(tmp_path, trainer)
+    phase = Phase(
+        name="p",
+        n_trials=1,
+        sampler=Sampler(type="random", seed=0),
+        search_space={
+            "lr": IntParam(type="int", low=1, high=2),
+            "depth": IntParam(type="int", low=3, high=4),
+        },
+    )
+    experiment = drift_experiment(tmp_path, trainer, phases=[phase])
     config = tmp_path / "srv.yaml"
     write_experiment_config(config, experiment)
     catalog = write_srv_catalog(tmp_path, config, visible_params=launch_policy)
     launch_registry = Registry.load(catalog)
     store = RunStore(launch_registry.state_dir)
     reg = launch_registry.get("srv")
-    run_id = "srv-historical"
+    run_id = store.new_run_id(reg.id)
     stage_live_run(store, run_id, config, reg.id, visible_params_at_launch=reg.visible_params)
-    run_experiment(experiment, generation_id=run_id)
+    assert runner_main(runner_argv(store, run_id), cwd=tmp_path) == 0
     (published,) = read_result(experiment)[1]
-    expected = published.params["lr"] if visible else "<redacted>"
+    assert set(published.params) == {"lr", "depth"}
+    expected = {
+        name: value if name in visible else "<redacted>" for name, value in published.params.items()
+    }
 
     write_srv_catalog(tmp_path, config, visible_params=current_policy)
     restarted = PhaseSweepMCP(Registry.load(catalog), store)
 
-    assert restarted.winners(run_id=run_id)["phases"][0]["params"]["lr"] == expected
+    assert restarted.winners(run_id=run_id)["phases"][0]["params"] == expected
     # The same generation read by the experiment ID is held to the launch policy too.
-    assert restarted.winners(run_id="srv")["phases"][0]["params"]["lr"] == expected
+    assert restarted.winners(run_id="srv")["phases"][0]["params"] == expected
+
+    new_catalog_dir = tmp_path / "fresh-catalog"
+    new_catalog_dir.mkdir()
+    fresh, fresh_registry, fresh_store = make_mcp_app(
+        write_srv_catalog(new_catalog_dir, config, visible_params="all")
+    )
+    assert fresh_store.get(run_id) is None
+    expected_fresh = {
+        name: value if name in visible_in_fresh_state else "<redacted>"
+        for name, value in published.params.items()
+    }
+    assert fresh.winners(run_id="srv")["phases"][0]["params"] == expected_fresh
+
+    # A replay writes a frozen MCP snapshot but does not publish a new generation.
+    replay_id = fresh_store.new_run_id(reg.id)
+    stage_live_run(
+        fresh_store,
+        replay_id,
+        config,
+        reg.id,
+        visible_params_at_launch=fresh_registry.get(reg.id).visible_params,
+    )
+    assert runner_main(runner_argv(fresh_store, replay_id), cwd=tmp_path) == 0
+    replay = GetRunResultsResult.model_validate(fresh.winners(run_id=replay_id))
+    assert replay.result_source == "frozen_run_snapshot"
+    assert replay.represented_generation_id == run_id
+    assert replay.run_wrote_generation is False
+    assert replay.phases[0].params == published.params
+    assert fresh.winners(run_id="srv")["phases"][0]["params"] == expected_fresh
 
 
 def test_list_experiments_returns_the_whole_catalog_and_takes_no_arguments(tmp_path: Path) -> None:
@@ -906,7 +951,7 @@ def _cli_sweep(tmp_path: Path, **changes: object) -> tuple[PhaseSweepMCP, Experi
 
 def test_a_published_cli_sweep_reads_as_its_experiment_ids_run(tmp_path: Path) -> None:
     """The newest activity is a CLI sweep, so its experiment id is the run id, and it reads as published."""
-    app, _experiment = _cli_sweep(tmp_path)
+    app, experiment = _cli_sweep(tmp_path)
 
     latest = app.latest_run("srv")
     status = GetRunStatusResult.model_validate(app.status(run_id="srv"))
@@ -928,6 +973,12 @@ def test_a_published_cli_sweep_reads_as_its_experiment_ids_run(tmp_path: Path) -
     assert status.phases[0].finished_trials_total == 1
     assert results.all_phases_have_winners and results.published_config_matches_current is True
     assert results.failure is None
+
+    wider, _registry, _store = make_mcp_app(
+        write_srv_catalog(tmp_path, tmp_path / "srv.yaml", visible_params="all")
+    )
+    (published,) = read_result(experiment)[1]
+    assert wider.winners(run_id="srv")["phases"][0]["params"] == published.params
 
 
 def test_a_running_cli_sweep_reads_as_running_and_await_run_follows_it(tmp_path: Path) -> None:

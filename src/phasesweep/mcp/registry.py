@@ -13,11 +13,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from phasesweep.config.common import _validate_safe_name
+from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
 from phasesweep.config.io import (
     describe_validation_error,
     load_experiment_bytes,
@@ -66,8 +65,6 @@ from phasesweep.runtime.reaper import (
 )
 from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
-
-VisibleParamsPolicy: TypeAlias = Literal["none", "all"] | list[str]
 
 _STATE_DIR_STEP = "set state_dir to a directory path this user can write, not a file"
 

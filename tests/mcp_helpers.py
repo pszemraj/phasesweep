@@ -98,7 +98,7 @@ def write_mcp_catalog(
             lines.append(f"    cwd: {cwd[entry_id]}")
         if visible_params is not None and entry_id in visible_params:
             value = visible_params[entry_id]
-            if isinstance(value, list):
+            if isinstance(value, list) and value:
                 lines.append("    visible_params:")
                 lines.extend(f"      - {item}" for item in value)
             else:

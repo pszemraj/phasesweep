@@ -15,7 +15,7 @@ import yaml
 import phasesweep.engine.fingerprints as fingerprint_ops
 import phasesweep.engine.paths as path_ops
 from phasesweep._metadata import __version__
-from phasesweep.config.common import is_sha256_hex
+from phasesweep.config.common import VisibleParamsPolicy, is_sha256_hex
 from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import WinnerIntegrityError
@@ -196,6 +196,20 @@ def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Expe
     :raises WinnerIntegrityError: The snapshot or record is absent, unreadable or mismatched.
     :return Experiment: The producing configuration.
     """
+    return _load_generation_provenance(artifact_root, generation_id)[0]
+
+
+def _load_generation_provenance(
+    artifact_root: Path, generation_id: str
+) -> tuple[Experiment, VisibleParamsPolicy | None]:
+    """Load a generation's anchored config and its parameter visibility at launch.
+
+    :param Path artifact_root: Experiment artifact directory.
+    :param str generation_id: Generation to load.
+    :raises WinnerIntegrityError: The snapshot or provenance is absent, unreadable or invalid.
+    :return tuple[Experiment, VisibleParamsPolicy | None]: Producing config and launch policy,
+        ``None`` when the invocation had no MCP parameter policy.
+    """
     path = path_ops._generation_config_snapshot_path(artifact_root, generation_id)
     record_path = path_ops._generation_reproducibility_path(artifact_root, generation_id)
     try:
@@ -207,12 +221,29 @@ def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Expe
         snapshot = json_object(record.get("config_snapshot"))
         if snapshot["path"] != GENERATION_CONFIG_SNAPSHOT_FILENAME:
             raise ValueError("reproducibility record does not anchor the configuration snapshot")
-        return load_experiment_snapshot(
+        visible_params: VisibleParamsPolicy | None
+        match record["visible_params_at_launch"]:
+            case None:
+                visible_params = None
+            case "none":
+                visible_params = "none"
+            case "all":
+                visible_params = "all"
+            case list() as names:
+                visible_params = [
+                    json_required(name, str, label="visible_params_at_launch") for name in names
+                ]
+            case _:
+                raise ValueError(
+                    "visible_params_at_launch must be null, none, all or a list of names"
+                )
+        experiment = load_experiment_snapshot(
             path,
             json_required(snapshot["sha256"], str, label="sha256"),
             source=str(path),
             config_dir=path.resolve().parent,
         )
+        return experiment, visible_params
     except (KeyError, OSError, ValueError) as exc:
         raise WinnerIntegrityError(
             f"Cannot read configuration snapshot for generation {generation_id!r} at {path}: {exc}"
@@ -247,6 +278,7 @@ def _write_generation_provenance(
     *,
     caller_owned_id: bool,
     config_file: Path | None,
+    visible_params_at_launch: VisibleParamsPolicy | None = None,
 ) -> None:
     """Write a claimed generation's config snapshot and reproducibility record.
 
@@ -256,6 +288,8 @@ def _write_generation_provenance(
     :param str generation_id: Freshly claimed generation to write into.
     :param bool caller_owned_id: Whether the caller supplied ``generation_id``.
     :param Path | None config_file: Sweep config the run was launched from, or ``None``.
+    :param VisibleParamsPolicy | None visible_params_at_launch: MCP launch policy, or ``None``
+        for an invocation without an MCP parameter policy.
     :raises OSError: Either file could not be written.
     :raises yaml.YAMLError: The config could not be serialized.
     """
@@ -275,6 +309,7 @@ def _write_generation_provenance(
         "experiment": experiment.experiment,
         "generation_id": generation_id,
         "generation_id_source": "caller" if caller_owned_id else "engine",
+        "visible_params_at_launch": visible_params_at_launch,
         "phasesweep_version": __version__,
         "schema_versions": {
             "reproducibility": REPRODUCIBILITY_SCHEMA_VERSION,
