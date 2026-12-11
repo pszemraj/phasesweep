@@ -218,7 +218,7 @@ phases: list[object] (required)
 
     # Let a phase run without GPU host locks or CUDA isolation where PhaseSweep would refuse.
     # It does nothing when GPUs are detected, when gpu_ids is set, or under whole_node. With no GPU found, n_jobs above 1 needs it.
-    # Any n_jobs needs it when the driver lists hardware but nvidia-smi cannot enumerate it or list the indices the ambient CUDA_VISIBLE_DEVICES names.
+    # Any n_jobs needs it when the driver lists hardware but nvidia-smi lists none and no devices are configured or selected in the environment.
     # A CUDA_VISIBLE_DEVICES of "" or -1, from env or the ambient environment, disables CUDA for single_per_trial trainers and needs no opt-in.
     # Warning: true can let trainers see every GPU without host locks.
     allow_no_gpu_isolation: bool = false

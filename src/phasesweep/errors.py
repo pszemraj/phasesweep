@@ -327,3 +327,10 @@ class GpuConfigurationError(PhaseSweepError):
         super().__init__(*args, action=action, remediation=remediation)
         self.opt_in_cures = opt_in_cures
         self.nvidia_smi_blind = nvidia_smi_blind
+
+
+UNSET_CUDA_VISIBILITY_STEP = "unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices"
+
+
+class AmbientCudaVisibilityError(GpuConfigurationError):
+    """The controller's CUDA mask cannot be resolved on a GPU host."""

@@ -41,6 +41,8 @@ from phasesweep.engine.errors import (
 from phasesweep.errors import (
     FRESH_FORMAT_STUDY,
     OPERATOR_STEPS,
+    UNSET_CUDA_VISIBILITY_STEP,
+    AmbientCudaVisibilityError,
     ForeignPidNamespaceError,
     GpuConfigurationError,
     OperatorAction,
@@ -724,6 +726,10 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
     :param str run_id: Run whose log names the unusable setting.
     :return str: The remediation.
     """
+    if isinstance(error, AmbientCudaVisibilityError):
+        return f"The ambient CUDA mask cannot be resolved {_logged(run_id)}. " + _relaunch(
+            UNSET_CUDA_VISIBILITY_STEP
+        )
     if isinstance(error, GpuConfigurationError):
         devices = f"fix the phase's `gpu_ids` or `CUDA_VISIBLE_DEVICES` {_logged(run_id)}"
         # The pool consults the CPU-only opt-in only where nothing configures a device.
@@ -862,6 +868,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(TrialTargetRefusedError, "trial_target_refused", _target_wording),
     _Route(PhaseAbortRefusedError, "trial_target_refused", _target_wording),
     _Route(LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),
+    _Route(AmbientCudaVisibilityError, "launch_environment_invalid", _environment_wording),
     _Route(GpuConfigurationError, "launch_environment_invalid", _environment_wording),
     _Route(PhaseTrialsFailedError, "trials_failed", _no_feasible_wording),
     _Route(PhaseTrialsInfeasibleError, "trials_infeasible", _no_feasible_wording),

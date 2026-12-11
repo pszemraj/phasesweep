@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from phasesweep.errors import GpuConfigurationError, operator_step
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime import gpu
 from phasesweep.runtime.files import open_lock_file
 from phasesweep.runtime.gpu import (
@@ -150,18 +151,12 @@ def test_shutdown_wakes_a_lease_wait_blocked_on_a_busy_local_slot(tmp_path, monk
     assert "shutdown signal SIGINT" in str(result[0])
 
 
-@pytest.mark.parametrize(("ambient", "visible"), [("0,1", ""), (None, None)])
-def test_ambient_cuda_visibility_fails_when_nvidia_smi_is_broken_on_gpu_host(
+def test_cuda_discovery_fails_when_nvidia_smi_is_broken_on_gpu_host(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    ambient: str | None,
-    visible: str | None,
 ) -> None:
-    """A GPU host with a failed inventory probe refuses unless fail-open is explicit."""
-    if ambient is None:
-        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    else:
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ambient)
+    """Automatic discovery on a GPU host with a failed probe needs an explicit opt-in."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
@@ -171,13 +166,45 @@ def test_ambient_cuda_visibility_fails_when_nvidia_smi_is_broken_on_gpu_host(
     with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
         pool = GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
     with pool.acquire() as assignment:
-        assert assignment.visible_devices == visible
-    if ambient is None:
-        assert pool._devices == []
-        assert any("allow_no_gpu_isolation: true" in record.message for record in caplog.records)
-    else:
-        assert "trials run without GPU host locks and with CUDA_VISIBLE_DEVICES=''" in caplog.text
-        assert "or CUDA isolation" not in caplog.text
+        assert assignment.visible_devices is None
+    assert pool._devices == []
+    assert any("allow_no_gpu_isolation: true" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("ambient", "inventory"),
+    [
+        pytest.param("1", ["0"], id="absent-index"),
+        pytest.param("00", ["0"], id="noncanonical-index"),
+        pytest.param("GPU-unresolved", ["0"], id="uuid"),
+        pytest.param("0,-1", ["0"], id="mixed-sentinel"),
+        pytest.param(",,,", ["0"], id="no-tokens"),
+        pytest.param("0", [], id="missing-inventory"),
+    ],
+)
+def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
+    monkeypatch: pytest.MonkeyPatch, ambient: str, inventory: list[str]
+) -> None:
+    """A GPU host refuses an unusable ambient mask even with the CPU-only opt-in."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ambient)
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: inventory)
+    monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
+
+    with pytest.raises(GpuConfigurationError) as refused:
+        GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
+
+    assert f"Ambient CUDA_VISIBLE_DEVICES={ambient!r}" in str(refused.value)
+    assert ("nvidia-smi reported no GPU indices" in str(refused.value)) is (not inventory)
+    assert operator_step(refused.value) == (
+        "Unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices."
+    )
+    failure = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert (
+        "unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices" in failure["remediation"]
+    )
+    assert repr(ambient) not in failure["remediation"]
 
 
 @pytest.mark.parametrize(
@@ -185,11 +212,13 @@ def test_ambient_cuda_visibility_fails_when_nvidia_smi_is_broken_on_gpu_host(
     [
         pytest.param("2,5", "2", id="numeric-devices"),
         pytest.param("", "", id="empty-disable-sentinel"),
+        pytest.param("-1", "-1", id="minus-one-disable-sentinel"),
     ],
 )
 def test_single_job_pins_ambient_cuda_visibility(monkeypatch, ambient, visible) -> None:
     """Select one numeric device or preserve the ambient empty CUDA-disable decision."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ambient)
+    monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
     pool = GpuPool.for_phase(make_experiment().phases[0])
     with pool.acquire() as gid:
         assert gid.visible_devices == visible
