@@ -584,7 +584,8 @@ def _stop_stale_guardian(identity: StaleProcessIdentity) -> bool:
         if pidfd is not None:
             os.close(pidfd)
     deadline = time.monotonic() + guardian_exit_timeout()
-    while (state := _stale_guardian_state(identity)) == "alive" and time.monotonic() < deadline:
+    # On macOS, an exiting guardian's snapshot can vanish before its PID is reaped.
+    while (state := _stale_guardian_state(identity)) != "gone" and time.monotonic() < deadline:
         time.sleep(0.05)
     return state == "gone"
 
