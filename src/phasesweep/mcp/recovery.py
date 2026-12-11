@@ -768,10 +768,10 @@ def _cleanup_actions(evidence: _CleanupEvidence, *, trials: bool, done: bool) ->
     :param bool done: Past tense, for a confirmed pass; otherwise the preview's plan.
     :return str: A lower-case clause without a full stop.
     """
-    reconcile, terminate, settle, keep, confirm = (
-        ("reconciled", "terminated", "settled", "kept", "confirmed")
+    reconcile, terminate, settle, confirm = (
+        ("reconciled", "terminated", "settled", "confirmed")
         if done
-        else ("reconcile", "terminate", "settle", "keep", "confirm")
+        else ("reconcile", "terminate", "settle", "confirm")
     )
     report = evidence.recovery.report
     terminated = sum(report.process_actions.values())
@@ -780,11 +780,16 @@ def _cleanup_actions(evidence: _CleanupEvidence, *, trials: bool, done: bool) ->
             f"{reconcile} {evidence.registered_attempts_reconciled} registered MLflow tracking "
             f"operation(s) and {terminate} {terminated} live process group(s)"
         )
+    results = (
+        f"kept {report.retained_results} completed trial result(s)"
+        if done
+        else f"read results from {report.results_to_read} finished trainer(s)"
+    )
     return (
         f"{reconcile} {evidence.registered_attempts_reconciled} registered attempt(s), "
         f"{terminate} {terminated} live process group(s), {settle} "
         f"{report.reaped_running_trials} stale trial(s), "
-        f"{keep} {report.retained_results} completed trial result(s), and "
+        f"{results}, and "
         f"{confirm} {report.cleanup_recovered_trials} cleanup-uncertain trial(s)"
     )
 
