@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import logging
 import os
 import secrets
@@ -23,7 +22,6 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import ensure_ledger_directory
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step, with_fix
-from phasesweep.evidence.models import compile_wandb_query
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
@@ -41,7 +39,6 @@ from phasesweep.runtime.json import (
     json_text,
     strict_json_loads,
 )
-from phasesweep.runtime.remote_worker import WorkerPreparationError, worker_cache_directory
 
 log = logging.getLogger("phasesweep.engine.locking")
 
@@ -145,50 +142,21 @@ def probe_launch_locks(experiment: Experiment) -> bool:
 
 
 def unwritable_launch_directory(experiment: Experiment) -> PhaseSweepError | None:
-    """Name, creating nothing, an unwritable experiment lock or tracker cache directory.
+    """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
 
-    Each launch directory is judged by the nearest existing ancestor, as on a read-only mount
-    or in a sandbox that cannot write there.
+    The artifact root and the journal's directory are each judged by the nearest directory that
+    exists, as on a read-only mount or in a sandbox that cannot write there.
 
     :param Experiment experiment: Experiment about to launch.
-    :return PhaseSweepError | None: The refusal the launch would raise, or ``None`` when it can
-        write its launch directories.
+    :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
     """
     root = Path(_artifact_root_identity(experiment))
     # The artifact root first, as the launch creates it first.
-    lock_directories = sorted(
-        {path.parent for path in _run_lock_paths(experiment)},
-        key=lambda directory: directory != root,
-    )
-    directories = [(directory, False) for directory in lock_directories]
-    if experiment.mlflow is not None:
-        directories.append((worker_cache_directory("mlflow"), True))
-    elif any(
-        compile_wandb_query(experiment, phase.gates) is not None for phase in experiment.phases
-    ):
-        directories.append((worker_cache_directory("wandb"), True))
-    for directory, worker_cache in directories:
-        try:
-            existing = next(
-                parent
-                for parent in (directory, *directory.parents)
-                if parent.exists() or (worker_cache and parent.is_symlink())
-            )
-        except OSError as exc:
-            if worker_cache:
-                return WorkerPreparationError(directory, exc)
-            raise
-        if worker_cache and not existing.is_dir():
-            return WorkerPreparationError(
-                directory,
-                NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(existing)),
-            )
+    directories = {path.parent for path in _run_lock_paths(experiment)}
+    for directory in sorted(directories, key=lambda directory: directory != root):
+        existing = next(parent for parent in (directory, *directory.parents) if parent.exists())
         if os.access(existing, os.W_OK | os.X_OK):
             continue
-        if worker_cache:
-            return WorkerPreparationError(
-                directory, PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(existing))
-            )
         name = "Artifact root" if directory == root else "Storage ledger directory"
         message = (
             f"{name} {directory} is not writable by this user."
@@ -205,8 +173,8 @@ def preview_busy(experiment: Experiment) -> bool | None:
 
     An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it
     with the step the launch's own refusal would print; they report a launch that could not
-    write its artifact root, journal directory or tracker worker cache, or that the sweep guard
-    would refuse, the same way.
+    write its artifact root or journal directory, or that the sweep guard would refuse, the
+    same way.
 
     :param Experiment experiment: Experiment whose locks are probed.
     :return bool | None: Whether another process holds either lock, ``None`` when the probe
