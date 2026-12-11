@@ -122,10 +122,38 @@ def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sw
         GpuPool.for_phase(load_experiment(config).phases[0])
 
 
+@pytest.mark.parametrize("machine", ["x86_64", "arm64"])
+@pytest.mark.parametrize(
+    ("mask", "note"),
+    [
+        ("2,0", "GPU pool: 2 GPU device(s) for 2 parallel job(s)."),
+        ("", "phase will pin CUDA_VISIBLE_DEVICES='' in trial environments"),
+        ("-1", "phase will pin CUDA_VISIBLE_DEVICES='-1' in trial environments"),
+    ],
+)
+def test_macos_previews_use_the_configured_cuda_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str, mask: str, note: str
+) -> None:
+    """Both Mac architectures preview the configured Linux pool or CUDA disable decision."""
+    monkeypatch.setattr("phasesweep.runtime.gpu.platform.machine", lambda: machine)
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        env={"CUDA_VISIBLE_DEVICES": mask},
+        phases=[phase_payload(name="train", n_jobs=2, n_trials=2)],
+    )
+    for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        output = invoke_cli(command, env={"COLUMNS": "200"}).output
+        assert note in output
+        assert "Intel Mac" not in output
+
+
 @pytest.mark.parametrize(
     ("mask", "message"),
     [
         ("GPU-unresolved", "are not GPU indices"),
+        ("00", "are not GPU indices"),
+        ("\u0660", "are not GPU indices"),
         ("0,-1", "cannot be mixed with visible device tokens"),
         (",,,", "or a comma-separated device list"),
     ],

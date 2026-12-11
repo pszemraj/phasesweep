@@ -238,7 +238,8 @@ def test_configured_cuda_visibility_overrides_ambient_for_pool(monkeypatch) -> N
     ("entry", "error"),
     [
         pytest.param("GPU-32ad40d6-019f-386a-321d-3901216c78ad", "are not GPU indices", id="uuid"),
-        pytest.param("03", "not in the nvidia-smi inventory", id="other-spelling"),
+        pytest.param("03", "are not GPU indices", id="other-spelling"),
+        pytest.param("\u0660", "are not GPU indices", id="non-ascii-digit"),
         pytest.param("16", "not in the nvidia-smi inventory", id="absent"),
     ],
 )

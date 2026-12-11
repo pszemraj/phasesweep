@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import platform
+import re
 import subprocess
 import sys
 import threading
@@ -46,6 +47,7 @@ _GPU_HOST_ACCESS_HINT = "In a sandboxed shell, rerun this from a host shell with
 _NVIDIA_SMI_BLIND = (
     "nvidia-smi could not enumerate GPUs, but /proc/driver/nvidia/gpus reports hardware"
 )
+_CUDA_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 
 class GpuLeaseTimeoutError(TimeoutError):
@@ -130,7 +132,8 @@ def _detect_gpu_indices() -> list[str]:
     stdout = _nvidia_smi("--query-gpu=index", "--format=csv,noheader")
     if stdout is None:
         return []
-    return [line.strip() for line in stdout.splitlines() if line.strip().isdigit()]
+    indices = (line.strip() for line in stdout.splitlines())
+    return [index for index in indices if _CUDA_INDEX.fullmatch(index)]
 
 
 def _nvidia_driver_reports_gpus() -> bool:
@@ -156,7 +159,7 @@ def _check_indices(tokens: list[str], *, check_inventory: bool = True) -> None:
     :param bool check_inventory: Check these indices against the GPUs ``nvidia-smi`` lists.
     :raises GpuConfigurationError: A token is not an index, ``nvidia-smi`` lists no GPU, or the index is absent.
     """
-    malformed = [token for token in tokens if not token.isdigit()]
+    malformed = [token for token in tokens if not _CUDA_INDEX.fullmatch(token)]
     if malformed:
         raise GpuConfigurationError(
             f"CUDA device entries {malformed} are not GPU indices.",
@@ -252,7 +255,7 @@ class GpuPool:
 
         :param Phase phase: Phase supplying isolation policy and requested devices.
         :param str | None cuda_visible_devices: Configured visibility, or None for ambient.
-        :param bool preview: Whether ``validate`` or a dry run asks, which may check a config for a host other than this one; macOS then accepts explicit devices that a run on macOS refuses.
+        :param bool preview: Whether ``validate`` or a dry run asks; macOS then previews configured CUDA devices without a local inventory check.
         :return GpuPool: Pool ready for acquisition, after inventory checks and diagnostics.
         :raises GpuConfigurationError: The phase's isolation policy cannot be honored.
         """
@@ -325,7 +328,7 @@ class GpuPool:
                     user_cvd = ""
         else:
             visible_tokens = [] if macos else _detect_gpu_indices()
-        if macos:
+        if macos and user_cvd is None:
             if platform.machine().lower() in {"arm64", "aarch64"}:
                 devices = ["mps"]
                 _log_pool_size(phase.name, n_jobs, devices, "discovered")
