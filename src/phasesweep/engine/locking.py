@@ -106,6 +106,11 @@ BUSY_PROBE_ERRORS: tuple[type[Exception], ...] = (
 )
 #: How a preview reports a lock probe that could not run, the lock directory's refusal after it.
 BUSY_PROBE_FAILED = "could not check whether the experiment is active: %s"
+#: The snapshot caveat shared by previews of a busy experiment.
+BUSY_EXPERIMENT_PREVIEW = (
+    "another operation is active. Counts below assume a restart from this "
+    "snapshot. In-flight trials can still finish without a rerun."
+)
 
 
 def experiment_is_busy(experiment: Experiment) -> bool:

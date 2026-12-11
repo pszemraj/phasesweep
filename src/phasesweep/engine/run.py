@@ -584,10 +584,7 @@ def _run_experiment_inner(
         if busy is not False:
             preview_context = "as a hypothetical restart, "
         if busy:
-            log.warning(
-                "another operation is active. Counts below assume a restart from this "
-                "snapshot. In-flight trials can still finish without a rerun."
-            )
+            log.warning(locking_ops.BUSY_EXPERIMENT_PREVIEW)
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
         preloaded_winners = resume_ops._preflight_skipped_winners(
             experiment, from_phase=from_phase, run_deadline=None

@@ -23,6 +23,7 @@ from phasesweep.config.models import (
     Phase,
 )
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
@@ -611,6 +612,22 @@ def test_config_error_appends_explain_hint(
     explained = invoke_cli(shlex.split(hint.removeprefix("see: phasesweep ")))
     assert explained.output.startswith("Section Phases:\n")
     assert "\n\nphases[].sampler.type: " in explained.output
+
+
+def test_validate_reports_a_busy_experiment_with_the_dry_run_warning(tmp_path: Path) -> None:
+    """Both previews name a held experiment lock without creating study state."""
+    experiment = make_experiment(persistent=tmp_path)
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    warning = (
+        "another operation is active. Counts below assume a restart from this snapshot. "
+        "In-flight trials can still finish without a rerun."
+    )
+    with _experiment_lock(experiment):
+        for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+            result = invoke_cli(argv)
+            assert result.exit_code == 0, result.output
+            assert warning in " ".join(result.output.split())
+    assert not (tmp_path / "studies.journal").exists()
 
 
 @pytest.mark.parametrize(
