@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
-from phasesweep.errors import UnsafeProcessCleanupError
+from phasesweep.errors import UnsafeProcessCleanupError, operator_step, with_fix
 from phasesweep.evidence.baseline import (
     EVIDENCE_BASELINE_FILE,
     DirectoryStamp,
@@ -71,6 +71,7 @@ from phasesweep.runtime.json import (
     strict_json_loads,
     versioned_object,
 )
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.runtime.time import utc_now_iso
 
@@ -546,6 +547,9 @@ class TrialContext:
     earlier_attempts: tuple[tuple[str, str], ...] = ()
     # Reading a terminal attempt uses a separately registered worker process.
     worker_process: tuple[str, Path] | None = None
+    # Artifact gates of an attempt whose trial directory is gone, with the verdict its
+    # measurement reached while the artifact existed (``engine.attempts.artifact_gate_verdicts``).
+    measured_gates: tuple[tuple[Gate, GateResult], ...] = field(default=(), compare=False)
 
     @property
     def process_slot(self) -> tuple[str, Path]:
@@ -1046,7 +1050,7 @@ def _capture_wandb(
             raise EvidenceUnreadableError(WANDB_SDK_MISSING) from exc
         except ValueError as exc:
             raise ExtractorError(f"Invalid W&B numeric evidence for {target}: {exc}") from exc
-        except (ExtractorError, UnsafeProcessCleanupError):
+        except (ExtractorError, UnsafeProcessCleanupError, WorkerPreparationError):
             raise
         except RuntimeError as exc:
             raise EvidenceUnreadableError(f"W&B evidence worker failed for {target}.") from exc
@@ -1146,9 +1150,16 @@ def locate_objective_position(
             environment=ctx.environment,
             deadline=deadline,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, WorkerPreparationError) as exc:
         log.warning(
-            PhaseWarning(ctx.phase, f"objective position not recorded: {exc}", trial=ctx.trial_id)
+            PhaseWarning(
+                ctx.phase,
+                with_fix(
+                    f"objective position not recorded: {exc}",
+                    operator_step(exc) if isinstance(exc, WorkerPreparationError) else None,
+                ),
+                trial=ctx.trial_id,
+            )
         )
         progress["value"] = None
 
@@ -1270,7 +1281,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
             raise ExtractorError(str(exc)) from exc
         raise MlflowObjectiveMissingError(str(exc)) from exc
     except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included
-        if isinstance(exc, UnsafeProcessCleanupError):
+        if isinstance(exc, (UnsafeProcessCleanupError, WorkerPreparationError)):
             raise
         if not gave_no_answer(exc):
             raise ExtractorError(str(exc)) from exc
@@ -1541,6 +1552,9 @@ def evaluate_gates(
 ) -> list[GateResult]:
     """Evaluate gates in order against a finished attempt.
 
+    A gate in :attr:`TrialContext.measured_gates` keeps the verdict the attempt was measured
+    with, since the artifact it tests is gone with the trial directory.
+
     :param TrialContext ctx: The attempt being read.
     :param list[Gate] gates: Gate configs.
     :param float | None deadline: Absolute ``time.monotonic()`` deadline; once past, each
@@ -1549,6 +1563,7 @@ def evaluate_gates(
     """
     results: list[GateResult] = []
     for gate in gates:
+        measured = next((result for judged, result in ctx.measured_gates if judged == gate), None)
         if deadline is not None and not (deadline > time.monotonic()):
             results.append(
                 GateResult(
@@ -1558,6 +1573,8 @@ def evaluate_gates(
                     deadline_exhausted=True,
                 )
             )
+        elif measured is not None:
+            results.append(measured)
         elif isinstance(gate, RequiredFileGate | Sha256Gate) or (
             isinstance(gate, ArtifactSizeGate) and gate.source != "json"
         ):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -48,6 +49,7 @@ from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
 )
 from phasesweep.runtime import process
+from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
@@ -76,6 +78,39 @@ from tests.tracking_helpers import (
     native_experiment,
     remote_mlflow_example,
 )
+
+
+def test_unsent_mirror_keeps_the_result_and_pending_delivery_for_a_later_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A local cache failure leaves accepted results intact and sync names the same repair."""
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    experiment = Experiment.model_validate(config)
+    failure = WorkerPreparationError(
+        tmp_path / "cache/phasesweep/mlflow/workers",
+        OSError(errno.ENOSPC, "No space left on device"),
+    )
+    actual_call = publication.call_tracking
+
+    def unsent(*_: object, **__: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(publication, "call_tracking", unsent)
+    winners = run_experiment(experiment)
+    assert set(winners) == {"depth", "rate"}
+    assert not uploads
+    counts = publication.delivery_counts(experiment)
+    assert counts.pending > 0
+    assert str(failure) in caplog.text
+    assert WORKER_CACHE_STEP in caplog.text
+    assert session.NO_ANSWER_STEP not in caplog.text
+    with pytest.raises(WorkerPreparationError) as caught:
+        publication.sync_tracking(experiment)
+    assert caught.value is failure
+    assert publication.delivery_counts(experiment).pending == counts.pending
+    monkeypatch.setattr(publication, "call_tracking", actual_call)
+    assert publication.sync_tracking(experiment)["pending"] == 0
+    assert publication.delivery_counts(experiment).delivered == counts.pending
 
 
 @pytest.mark.parametrize("requested", ["FINISHED", "FAILED", "KILLED"])

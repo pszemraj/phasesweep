@@ -26,7 +26,6 @@ from phasesweep.engine.read import ResultContext as ResultContextLiteral
 from phasesweep.engine.state import TrialStateName, WinnerSourceKind
 from phasesweep.errors import with_fix
 from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
-from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger, AuditTransport
 from phasesweep.mcp.errors import CatalogError, CatalogReloadRefusal, McpToolError
 from phasesweep.mcp.failures import FailurePayload
 from phasesweep.mcp.redaction import ResultSource
@@ -56,12 +55,10 @@ from phasesweep.mcp.tools import (
     AWAIT_DEFAULT_TIMEOUT_SECONDS,
     AWAIT_MAX_TIMEOUT_SECONDS,
     AWAIT_MIN_TIMEOUT_SECONDS,
-    DEFAULT_LIST_LIMIT,
     PhaseSweepMCP,
 )
 from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.json import JsonObject, json_object, json_text
-from phasesweep.runtime.reaper import in_initial_pid_namespace
 
 log = logging.getLogger("phasesweep.mcp.server")
 
@@ -88,7 +85,10 @@ ExperimentId = Annotated[
 RunId = Annotated[
     str,
     Field(
-        description=f"MCP run id returned by {TOOL_LAUNCH_RUN} or {TOOL_GET_LATEST_RUN}.",
+        description=(
+            f"Run id returned by {TOOL_LAUNCH_RUN} or {TOOL_GET_LATEST_RUN}; an experiment id "
+            "names that experiment's sweep on disk, such as one started with `phasesweep run`."
+        ),
         pattern=SAFE_NAME_JSON_PATTERN,
     ),
 ]
@@ -141,8 +141,9 @@ ResultSourceField = Annotated[
     ResultSource,
     Field(
         description=(
-            "Where these facts came from: current_shared_study is the live shared study while "
-            "the run runs; frozen_run_snapshot is the run's immutable terminal snapshot; "
+            "Where these facts came from: current_shared_study is the live shared study, read "
+            "while an MCP run runs and for every read of an experiment's sweep on disk; "
+            "frozen_run_snapshot is the run's immutable terminal snapshot; "
             "terminal_snapshot_unavailable is a placeholder whose counts and winners are unknown."
         )
     ),
@@ -164,7 +165,8 @@ RunWroteGeneration = Annotated[
         description=(
             "Whether the queried run has written its own generation, which it does when it "
             "launches a trial or publishes. False for a run that replayed the published winners "
-            "or was refused before its first trial; null for an unavailable placeholder."
+            "or was refused before its first trial; null for an unavailable placeholder. For an "
+            "experiment's sweep on disk, whether it has a current generation."
         )
     ),
 ]
@@ -180,20 +182,6 @@ MaybePhaseName = Annotated[
             "inherit have compatible published winners."
         ),
         pattern=SAFE_NAME_JSON_PATTERN,
-    ),
-]
-ListLimit = Annotated[
-    int,
-    Field(
-        description="Maximum catalog entries to return.",
-        ge=1,
-        le=100,
-    ),
-]
-MaybeCursor = Annotated[
-    str | None,
-    Field(
-        description=f"Opaque pagination cursor returned by a previous {TOOL_LIST_EXPERIMENTS} call.",
     ),
 ]
 ConfigKey = Annotated[
@@ -259,11 +247,6 @@ class ListExperimentsResult(_ToolPayload):
 
     experiments: list[ExperimentSummaryPayload]
     catalog_status: CatalogStatusPayload
-    total_count: int = Field(ge=0, description="Total catalog entries exposed by this server.")
-    next_cursor: str | None = Field(
-        default=None,
-        description="Opaque cursor for the next page, or null when this page is complete.",
-    )
 
 
 class ConfigEntryPayload(_ToolPayload):
@@ -333,7 +316,8 @@ class PhaseValidationPayload(_ToolPayload):
         ge=1,
         description=(
             "Target number of finished attempts; COMPLETE, INFEASIBLE and FAIL trials all count. "
-            "INTERRUPTED trials never count: each reruns with its parameters before any new draw."
+            "INTERRUPTED trials never count: each reruns with its parameters before any new draw, "
+            "and one stopped before launch gives its slot to an ordinary trial."
         ),
     )
     sampler: str = Field(description="Sampler type only; sampler internals stay in the config.")
@@ -364,18 +348,17 @@ class RunPayload(_ToolPayload):
 
     run_id: RunId
     state: RunState
-    started_at: str = Field(description="UTC ISO-8601 launch timestamp.")
+    started_at: str | None = Field(
+        description=(
+            "UTC ISO-8601 launch timestamp; null for an experiment's sweep on disk, whose start "
+            "nothing records."
+        )
+    )
     recovery_required: bool = Field(
         description=(
             "True when the run needs operator recovery: an unresolved launch, uncertain "
-            "cleanup, interrupted snapshot finalization, or a runner in another PID namespace "
-            "whose heartbeat stopped. failure then names the operator's step."
-        )
-    )
-    runner_observable: bool = Field(
-        description=(
-            "False for a running runner in another PID namespace, where liveness and "
-            "cancellation are unavailable."
+            "cleanup, interrupted snapshot finalization, or a runner that exited without a "
+            "final status. failure then names the operator's step."
         )
     )
     failure: Failure = None
@@ -386,7 +369,11 @@ class GetLatestRunResult(_ToolPayload):
 
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
-    found: bool = Field(description="Whether any MCP run is recorded for this experiment.")
+    found: bool = Field(
+        description=(
+            "Whether this experiment has a recorded MCP run or a sweep on disk started outside MCP."
+        )
+    )
     run: RunPayload | None
 
 
@@ -446,7 +433,10 @@ class PhaseStatusPayload(_ToolPayload):
     )
     interrupted_reruns: int | None = Field(
         ge=0,
-        description="Finished trials that rerun an interrupted trial; null when unavailable.",
+        description=(
+            "Finished trials that rerun an interrupted trial whose trainer launched; null when "
+            "unavailable."
+        ),
     )
     interrupted_reruns_earlier_attempt: int | None = Field(
         ge=0,
@@ -690,6 +680,13 @@ class LaunchRunResult(_ToolPayload):
     run_id: RunId
     experiment_id: ExperimentId
     state: Literal["running"]
+    warning: str | None = Field(
+        default=None,
+        description=(
+            "Set when this server runs in a sandbox, whose end also ends the run; relay it to "
+            "the user. Null otherwise."
+        ),
+    )
 
 
 class CancelRunResult(_ToolPayload):
@@ -820,21 +817,15 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         TOOL_LIST_EXPERIMENTS,
         "List Experiments",
         "List the operator-approved experiments and their permitted actions. Call it after "
-        "get_guide to discover experiments; follow next_cursor until null, then call "
-        "inspect_experiment. Read-only: use only ids returned by this catalog.",
+        "get_guide to discover experiments, then call inspect_experiment. Read-only: use only "
+        "ids returned by this catalog.",
     )
-    async def list_experiments(
-        limit: ListLimit = DEFAULT_LIST_LIMIT, cursor: MaybeCursor = None
-    ) -> ListExperimentsResult:
-        """List one catalog page; it may reread an edited catalog, so it runs on a worker thread.
+    async def list_experiments() -> ListExperimentsResult:
+        """List the catalog; it may reread an edited catalog, so it runs on a worker thread.
 
-        :param ListLimit limit: Maximum catalog entries to return.
-        :param MaybeCursor cursor: Pagination cursor from a prior result.
-        :return ListExperimentsResult: The catalog page.
+        :return ListExperimentsResult: The catalog.
         """
-        return ListExperimentsResult.model_validate(
-            await asyncio.to_thread(app.list_experiments, limit=limit, cursor=cursor)
-        )
+        return ListExperimentsResult.model_validate(await asyncio.to_thread(app.list_experiments))
 
     @tool(
         TOOL_EXPLAIN_CONFIG,
@@ -876,9 +867,11 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_GET_LATEST_RUN,
         "Get Latest Run",
-        "Return the most recently launched run for one experiment. Call only to recover a lost "
-        "run_id; then use run.run_id with await_run, get_run_status, or get_run_results. "
-        "Read-only: when found is false, stop; it never authorizes launching a replacement.",
+        "Return the newest run for one experiment: its newest MCP run, or, when a sweep "
+        "started outside MCP (such as with `phasesweep run`) is newer, that sweep with the "
+        "experiment id as its run_id. Call to recover a lost run_id or to find such a sweep; "
+        "then use run.run_id with await_run, get_run_status, or get_run_results. Read-only: "
+        "when found is false, stop; it never authorizes launching a replacement.",
     )
     async def get_latest_run(experiment_id: ExperimentId) -> GetLatestRunResult:
         """Return an experiment's newest run.
@@ -913,9 +906,7 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "running, including after reason phase_completed and after a client disconnect; omit "
         f"timeout_seconds for a client-safe {AWAIT_DEFAULT_TIMEOUT_SECONDS}-second wait, and "
         "request longer waits only when the client permits them. Stop immediately if "
-        "run.recovery_required is true. When run.runner_observable is false, monitor durable "
-        "progress and notify the operator if it stops. Call get_run_results when terminal. "
-        "Read-only.",
+        "run.recovery_required is true. Call get_run_results when terminal. Read-only.",
     )
     async def await_run(
         run_id: RunId, timeout_seconds: AwaitTimeoutSeconds = AWAIT_DEFAULT_TIMEOUT_SECONDS
@@ -952,11 +943,13 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "Launch Run",
         "Launch one approved experiment as a detached run and return its run_id. Call only "
         "after inspection and explicit user authorization for that experiment, and keep the "
-        "returned run_id for every later call. Never launch a replacement run on your own. "
+        "returned run_id for every later call. Relay a returned warning to the user: the run "
+        "ends with this server's sandbox. Never launch a replacement run on your own. "
         "Never retry permission refusals. Retry a config-changed refusal once; report an "
         "invalid-catalog or changed-state_dir refusal to the operator and wait for the fix. "
-        "For capacity refusals, await healthy named blockers; report blockers requiring "
-        "recovery to the operator before retrying.",
+        "When another sweep is running, await a named run_id or wait for the named "
+        "experiment; report runs requiring recovery to the operator before retrying, and "
+        "never edit a config to allow concurrent sweeps.",
         read_only=False,
         idempotent=False,
         open_world=True,
@@ -979,7 +972,9 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "Cancel Run",
         "Request bounded cancellation of one launched run. Call only when the user explicitly "
         "asks; next read get_run_results if cancellation finishes cleanly. Never cancel "
-        "automatically, and stop for operator recovery when recovery_required is true.",
+        "automatically, and stop for operator recovery when recovery_required is true. A sweep "
+        "started outside MCP, whose run_id is its experiment id, is refused with the "
+        "operator's way to stop it from its own shell.",
         read_only=False,
     )
     async def cancel_run(run_id: RunId) -> CancelRunResult:
@@ -991,20 +986,18 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         return CancelRunResult.model_validate(await asyncio.to_thread(app.cancel, run_id))
 
     async def catalog_resource() -> str:
-        """Return the first catalog page as compact JSON.
+        """Return the catalog as compact JSON.
 
-        :return str: The catalog page.
+        :return str: The catalog.
         """
-        result = ListExperimentsResult.model_validate(
-            await asyncio.to_thread(app.list_experiments, limit=DEFAULT_LIST_LIMIT, cursor=None)
-        )
+        result = ListExperimentsResult.model_validate(await asyncio.to_thread(app.list_experiments))
         return result.model_dump_json(exclude_none=True)
 
     mcp.resource(
         CATALOG_RESOURCE_URI,
         name="phasesweep_catalog",
         title="PhaseSweep Catalog",
-        description="Read-only first page of the human-curated experiment catalog.",
+        description="Read-only human-curated experiment catalog.",
         mime_type="application/json",
     )(_safe_tool(catalog_resource, "phasesweep_catalog"))
 
@@ -1017,19 +1010,19 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     return mcp
 
 
-def _open_app(catalog: Path, transport: AuditTransport) -> PhaseSweepMCP | None:
+def _open_app(catalog: Path, *, served: bool) -> PhaseSweepMCP | None:
     """Configure stderr logging, load the catalog and build the tools over its run store.
 
     Entries that fail to load are reported on stderr and leave launches refused; a
     catalog-level failure or a missing ``mcp`` package stops startup.
 
     :param Path catalog: Catalog file.
-    :param AuditTransport transport: ``stdio`` when served, which also logs served entries
-        at info; ``cli`` for ``phasesweep mcp call``, which logs warnings only.
+    :param bool served: Whether the tools are served over stdio, which also logs served
+        entries at info; ``phasesweep mcp call`` logs warnings only.
     :return PhaseSweepMCP | None: The tools, or ``None`` after reporting a startup failure.
     """
     logging.basicConfig(
-        level=logging.INFO if transport == "stdio" else logging.WARNING,
+        level=logging.INFO if served else logging.WARNING,
         stream=sys.stderr,
         format=LOG_FORMAT,
         datefmt="%H:%M:%S",
@@ -1057,8 +1050,7 @@ def _open_app(catalog: Path, transport: AuditTransport) -> PhaseSweepMCP | None:
             experiment.id,
             experiment.experiment.execution.resolved_cwd(),
         )
-    audit = AuditLogger(registry.state_dir / AUDIT_LOG_NAME, transport=transport)
-    return PhaseSweepMCP(registry, RunStore(registry.state_dir), audit=audit)
+    return PhaseSweepMCP(registry, RunStore(registry.state_dir))
 
 
 def serve(catalog: Path) -> int:
@@ -1067,7 +1059,7 @@ def serve(catalog: Path) -> int:
     :param Path catalog: Catalog file.
     :return int: Exit code; 2 when startup failed before the server could run.
     """
-    app = _open_app(catalog, "stdio")
+    app = _open_app(catalog, served=True)
     if app is None:
         return 2
     build_server(app).run(transport="stdio")
@@ -1083,17 +1075,9 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
     :return int: Exit code: 0 with the result on stdout, 1 with a tool error on stderr, 2
         when startup failed.
     """
-    app = _open_app(catalog, "cli")
+    app = _open_app(catalog, served=False)
     if app is None:
         return 2
-
-    if tool == TOOL_LAUNCH_RUN and not in_initial_pid_namespace():
-        print(
-            "phasesweep mcp call: warning: this process is not in the host's initial PID "
-            "namespace, so a runner launched here ends when that namespace does. Launch from "
-            "a host shell for a run that must outlive it.",
-            file=sys.stderr,
-        )
 
     from mcp.server.fastmcp.exceptions import ToolError
     from mcp.types import TextContent

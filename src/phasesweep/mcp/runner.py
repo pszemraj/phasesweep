@@ -7,7 +7,6 @@ import contextlib
 import logging
 import os
 import sys
-import threading
 import time
 from collections.abc import Mapping
 from dataclasses import replace
@@ -16,13 +15,12 @@ from pathlib import Path
 from phasesweep.config.models import Experiment
 from phasesweep.engine.run import PublicationHook, TerminalReport, run_experiment
 from phasesweep.engine.state import Winner
-from phasesweep.errors import ProcessCleanupUncertainError
+from phasesweep.errors import PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.mcp.errors import recover_run_step
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.runs import (
     LAUNCH_ACK_BYTE,
     LAUNCH_READY_BYTE,
-    RUNNER_HEARTBEAT_INTERVAL_SECONDS,
     RunHandle,
     RunStore,
     write_status_file,
@@ -33,8 +31,8 @@ from phasesweep.mcp.snapshots import (
     finalize_result_snapshot,
     mark_result_snapshot_published,
 )
+from phasesweep.next_steps import refusal_lines
 from phasesweep.runtime.console import LOG_FORMAT
-from phasesweep.runtime.files import UnsafePrivatePathError, open_private_text
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.shutdown import (
@@ -74,7 +72,7 @@ _STATUS_WRITE_BACKOFF_SECONDS: tuple[float, ...] = (0.05, 0.25)
 
 
 def _write_status_file_with_retry(status_path: Path, payload: dict[str, object]) -> None:
-    """Write terminal status, retrying I/O errors and refusing unsafe paths immediately.
+    """Write terminal status, retrying I/O errors and raising any other failure at once.
 
     :param Path status_path: Destination ``status.json`` path for the run.
     :param dict[str, object] payload: JSON-serializable terminal status payload.
@@ -182,7 +180,7 @@ def _write_status(
 ) -> bool:
     """Persist terminal evidence and its snapshot without masking the engine failure.
 
-    An I/O error or unsafe path is logged at either write. A failed final write leaves the durable pending snapshot for operator recovery. Shutdown signals stay deferred until persistence finishes.
+    An I/O error is logged at either write. A failed final write leaves the durable pending snapshot for operator recovery. Shutdown signals stay deferred until persistence finishes.
 
     :param Path status_path: JSON file where terminal cause should be recorded.
     :param dict[str, object] payload: Status payload containing run id, return code, and error class.
@@ -200,7 +198,7 @@ def _write_status(
             terminal["result_snapshot"] = result_snapshot
         try:
             _write_status_file_with_retry(status_path, terminal)
-        except (OSError, UnsafePrivatePathError):
+        except OSError:
             log.exception(
                 "failed to persist terminal status.json; the sweep's own "
                 "outcome is unaffected but this run has no terminal MCP evidence"
@@ -219,55 +217,12 @@ def _write_status(
             terminal["result_snapshot_state"] = "complete"
         try:
             _write_status_file_with_retry(status_path, terminal)
-        except (OSError, UnsafePrivatePathError):
+        except OSError:
             log.exception(
                 "failed to persist the finalized result snapshot state; "
                 f"to recover it, {recover_run_step(str(payload['run_id']))}"
             )
         return True
-
-
-class _RunnerHeartbeat:
-    """Refresh one run's heartbeat file's modification time from a daemon thread until stopped."""
-
-    def __init__(self, path: Path, interval_seconds: float) -> None:
-        """Create the private heartbeat file and start refreshing it.
-
-        :param Path path: The run's heartbeat path in the MCP state directory.
-        :param float interval_seconds: Seconds between refreshes.
-        :raises OSError: If the heartbeat file cannot be created.
-        :raises UnsafePrivatePathError: If the heartbeat path or its directory is unsafe.
-        """
-        self._handle = open_private_text(path, "w")
-        self._interval_seconds = interval_seconds
-        self._stopped = threading.Event()
-        self._thread = threading.Thread(
-            target=self._refresh, name="phasesweep-runner-heartbeat", daemon=True
-        )
-        self._thread.start()
-
-    def _refresh(self) -> None:
-        """Advance the heartbeat's modification time once per interval until stopped."""
-        failing = False
-        while not self._stopped.wait(self._interval_seconds):
-            try:
-                os.utime(self._handle.fileno())
-            except OSError:
-                if not failing:
-                    log.warning(
-                        "could not refresh the runner heartbeat; a reader in another PID "
-                        "namespace may report that this runner has probably stopped",
-                        exc_info=True,
-                    )
-                failing = True
-            else:
-                failing = False
-
-    def stop(self) -> None:
-        """Stop refreshing and close the heartbeat file, which stays with the run's records."""
-        self._stopped.set()
-        self._thread.join()
-        self._handle.close()
 
 
 def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
@@ -312,12 +267,11 @@ def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
     return handle
 
 
-def _complete_launch_handshake(ready_fd: int, ack_fd: int, lease_fd: int) -> None:
+def _complete_launch_handshake(ready_fd: int, ack_fd: int) -> None:
     """Report a durable process receipt and block until the server acknowledges it.
 
     :param int ready_fd: Pipe descriptor receiving the runner-ready byte.
     :param int ack_fd: Pipe descriptor supplying the server acknowledgement.
-    :param int lease_fd: Inherited lease proving a child exists before its receipt.
     :raises RuntimeError: If either half of the launch handshake is unavailable.
     """
     try:
@@ -328,8 +282,6 @@ def _complete_launch_handshake(ready_fd: int, ack_fd: int, lease_fd: int) -> Non
     finally:
         with contextlib.suppress(OSError):
             os.close(ready_fd)
-        with contextlib.suppress(OSError):
-            os.close(lease_fd)
     try:
         acknowledgement = os.read(ack_fd, len(LAUNCH_ACK_BYTE))
     except OSError as exc:
@@ -363,6 +315,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cwd", required=True, type=Path)
     parser.add_argument("--from-phase", default=None)
     args = parser.parse_args(argv)
+    # The inherited lease stays open until this process exits, so the kernel releases it however
+    # the runner dies and a reader in another PID namespace learns exactly that. No trial,
+    # guardian or worker may inherit it, or a survivor would keep the runner reading alive.
+    os.set_inheritable(args.launch_lease_fd, False)
 
     project_cwd = args.cwd.expanduser()
     store = RunStore(args.state_dir)
@@ -393,21 +349,10 @@ def main(argv: list[str] | None = None) -> int:
     config: Experiment | None = None
     status_persisted = False
     publication_hook = _RunnerPublicationHook(status_path, status)
-    heartbeat: _RunnerHeartbeat | None = None
     try:
-        # The heartbeat starts before the identity is durable, so no reader finds a
-        # spawned runner without one, and stops only once terminal status is durable.
-        heartbeat = _RunnerHeartbeat(
-            store.heartbeat_path(args.run_id), RUNNER_HEARTBEAT_INTERVAL_SECONDS
-        )
         # Persist identity even if the spawning server has exited.
         handle = _persist_spawned_handle(store=store, run_id=args.run_id)
-        try:
-            _complete_launch_handshake(
-                args.launch_ready_fd, args.launch_ack_fd, args.launch_lease_fd
-            )
-        finally:
-            store.remove_launch_lease(args.run_id)
+        _complete_launch_handshake(args.launch_ready_fd, args.launch_ack_fd)
         os.chdir(project_cwd)
         try:
             config = store.load_config_snapshot(handle)
@@ -469,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
             generation_id=args.run_id,
             publication_hook=publication_hook,
             config_file=Path(handle.config_path),
+            visible_params_at_launch=handle.visible_params_at_launch,
         )
     except BaseException as exc:  # record every terminal cause, then re-raise
         shutdown = exc if isinstance(exc, PhaseSweepShutdown) else None
@@ -502,34 +448,51 @@ def main(argv: list[str] | None = None) -> int:
         )
         raise
     finally:
-        try:
-            if publication_hook.snapshot is not None and result_snapshot is None:
-                result_snapshot = publication_hook.snapshot
-            if status.get("result_publication_state") == "prepared" and status["returncode"] != 0:
-                # Reported non-commit clears the marker; a hard exit leaves it for recovery.
-                status.pop("result_publication_state", None)
-                status.pop("result_publication_generation_id", None)
-            if result_snapshot is None and terminal_report is None and config is not None:
-                try:
-                    result_snapshot = capture_pre_generation_result_snapshot(config).model_dump(
-                        mode="json"
-                    )
-                except Exception as exc:  # preserve the terminal engine failure
-                    result_snapshot_error = type(exc).__name__
-                else:
-                    status["generation_unavailable_reason"] = "engine_generation_not_claimed"
-            status_persisted = _write_status(
-                status_path,
-                status,
-                result_snapshot=result_snapshot,
-                result_snapshot_error=result_snapshot_error,
-            )
-        finally:
-            if heartbeat is not None:
-                heartbeat.stop()
+        if publication_hook.snapshot is not None and result_snapshot is None:
+            result_snapshot = publication_hook.snapshot
+        if status.get("result_publication_state") == "prepared" and status["returncode"] != 0:
+            # Reported non-commit clears the marker; a hard exit leaves it for recovery.
+            status.pop("result_publication_state", None)
+            status.pop("result_publication_generation_id", None)
+        if result_snapshot is None and terminal_report is None and config is not None:
+            try:
+                result_snapshot = capture_pre_generation_result_snapshot(config).model_dump(
+                    mode="json"
+                )
+            except Exception as exc:  # preserve the terminal engine failure
+                result_snapshot_error = type(exc).__name__
+            else:
+                status["generation_unavailable_reason"] = "engine_generation_not_claimed"
+        status_persisted = _write_status(
+            status_path,
+            status,
+            result_snapshot=result_snapshot,
+            result_snapshot_error=result_snapshot_error,
+        )
+        if (recorded := store.get(args.run_id)) is not None:
+            # This process still holds the lease, so a reader finds it held until the final
+            # status is durable; once it is, the lease file has nothing left to answer.
+            store.remove_settled_lease(recorded)
     # Missing terminal evidence makes an otherwise successful run exit nonzero.
     return 0 if status_persisted else 1
 
 
+def _exit_status(argv: list[str] | None = None) -> int:
+    """Run :func:`main`, ending the run log as the CLI ends its output for a refusal.
+
+    The operator reads the log for a failure's detail, so a PhaseSweep refusal ends it with its
+    message and ``fix:`` line from the CLI's own formatter; an unexpected exception keeps its
+    traceback.
+
+    :param list[str] | None argv: Argument vector; defaults to ``sys.argv``.
+    :return int: :func:`main`'s status, or one after a refusal.
+    """
+    try:
+        return main(argv)
+    except PhaseSweepError as exc:
+        print("\n".join(refusal_lines(exc, None, label="phasesweep:")), file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(_exit_status())

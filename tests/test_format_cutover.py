@@ -35,7 +35,7 @@ from phasesweep.engine.ledger import (
     resolved_ledger_path,
     validate_ledger,
 )
-from phasesweep.engine.locking import _experiment_lock
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
     _experiment_dir,
@@ -177,7 +177,12 @@ def test_unsupported_populated_ledger_is_refused_with_a_fresh_output_root(
 
     assert excinfo.value.action is OperatorAction.FRESH_NAMESPACE
     assert excinfo.value.remediation == OTHER_FORMAT_STEP
-    assert not _experiment_dir(experiment).exists()
+    # The run's lock is all the fresh root holds, which reads as an experiment that never ran.
+    assert sorted(path.name for path in _experiment_dir(experiment).iterdir()) == [
+        ".gitignore",
+        ".ignore",
+        EXPERIMENT_LOCK_FILENAME,
+    ]
     assert {
         path.name: path.read_bytes()
         for path in sorted(tmp_path.glob(f"{ledger.name}*"))

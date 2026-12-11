@@ -16,11 +16,7 @@ from uuid import uuid4
 from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION
-from phasesweep.runtime.files import (
-    UnsafePrivatePathError,
-    private_atomic_write_text,
-    unlink_durably,
-)
+from phasesweep.runtime.files import private_atomic_write_text, unlink_durably
 from phasesweep.runtime.json import (
     JsonObject,
     json_map,
@@ -31,6 +27,7 @@ from phasesweep.runtime.json import (
     versioned_object,
 )
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, recorded_process_check
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import servicing_shutdown_signal
 from phasesweep.runtime.terminal import command_line, plural
 from phasesweep.tracking.mlflow import (
@@ -143,7 +140,10 @@ class DeliveryTally:
         :param str state: What the warning says of ``path``, defaults to ``is pending``.
         :param str waiting: What else waits when MLflow gave no answer, or an empty string.
         :return bool: Whether the pass ends: on a shutdown or when MLflow gave no answer.
+        :raises WorkerPreparationError: A confirmed non-send needs the local cache repaired.
         """
+        if isinstance(exc, WorkerPreparationError):
+            raise exc
         if servicing_shutdown_signal() is not None:
             self.sending = False
             return True
@@ -296,7 +296,7 @@ def write_record(path: Path, record: Mapping[str, object]) -> None:
     :param Path path: Record destination.
     :param Mapping[str, object] record: JSON-compatible payload.
     """
-    private_atomic_write_text(path, json_text(dict(record)), require_private_dir=False)
+    private_atomic_write_text(path, json_text(dict(record)), private_dir=False)
 
 
 def read_record(path: Path, *, schema_version: int = MLFLOW_RECORD_SCHEMA_VERSION) -> JsonObject:
@@ -511,8 +511,9 @@ def _create_bound(
 ) -> RunBinding:
     """Bind or create an identity's run, saving the creation intent before the request is sent.
 
-    Only a confirmed rejection or an expired intent with no run removes the intent; any other
-    failure keeps it, so a later call searches instead of creating again.
+    A confirmed rejection or non-send removes this call's new intent. An older intent is
+    removed only after a successful search confirms the run or finds none after its creation
+    window; an unsuccessful search keeps it for a later call.
 
     :param Experiment experiment: Configured experiment.
     :param RunIdentity identity: Exact creation identity.
@@ -524,6 +525,7 @@ def _create_bound(
     :param str | None worker_generation: Invocation registering the workers, defaulting to the
         identity's own generation.
     :raises OperationRejectedError: The worker reported that the request failed.
+    :raises WorkerPreparationError: The worker cache could not be prepared; nothing was sent.
     :raises RuntimeError: The creation outcome is unresolved.
     :return RunBinding: Bound native run identity.
     """
@@ -570,16 +572,16 @@ def _create_bound(
                 environment,
                 stop,
             )
-        except OperationRejectedError:
+        except (OperationRejectedError, WorkerPreparationError):
             # A refused or unsent request created nothing, so a later call may send it afresh.
-            unlink_durably(pending, require_private_dir=False)
+            unlink_durably(pending)
             raise
         except (OperationOutcomeUnknownError, TimeoutError) as exc:
             cause = exc
             continue
         binding = validate_binding(created)
         write_record(path, binding)
-        unlink_durably(pending, require_private_dir=False)
+        unlink_durably(pending)
         return binding
 
 
@@ -629,7 +631,7 @@ def _settle_pending_creation(
     if binding is not None:
         write_record(pending.with_suffix("").with_suffix(".json"), binding)
     if binding is not None or expired:
-        unlink_durably(pending, require_private_dir=False)
+        unlink_durably(pending)
     return binding
 
 
@@ -694,7 +696,7 @@ def resolve_pending_creations(
             return
         try:
             if pending.with_suffix("").with_suffix(".json").exists():
-                unlink_durably(pending, require_private_dir=False)
+                unlink_durably(pending)
             else:
                 identity = validate_identity(read_record(pending).get("identity"))
                 if identity["generation_id"] != record_generation(pending):
@@ -722,7 +724,7 @@ def resolve_pending_creations(
                     continue
                 if binding is None and pending.exists():
                     continue
-        except (OSError, UnsafePrivatePathError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             failure = TrackingSyncRefusedError(
                 f"Could not reconcile local MLflow creation record {pending}: {exc}",
                 action=OperatorAction.RESTORE_TREE,

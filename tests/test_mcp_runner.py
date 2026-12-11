@@ -49,10 +49,11 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
 )
 from phasesweep.mcp import runner as mcp_runner
-from phasesweep.mcp.errors import NEW_RUN_RESUMES, ConcurrencyLimitError
+from phasesweep.mcp.errors import NEW_RUN_RESUMES, SweepsRunningError
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
+from phasesweep.next_steps import refusal_lines
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
@@ -166,14 +167,14 @@ def _spawned_runner(
     ["corrupt-interior", pytest.param("permission-denied", marks=requires_nonroot)],
 )
 @pytest.mark.integration
-def test_damaged_storage_recovery_restores_catalog_capacity(
+def test_damaged_storage_recovery_unblocks_launches(
     tmp_path: Path, damage: str, history: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Repairing a pre-launch ledger failure must let operator recovery release its slot.
+    """Repairing a pre-launch ledger failure must let operator recovery unblock launches.
 
     Torn or malformed final records are repaired before writes. Interior
     corruption cannot be an in-flight append, and permission denial prevents
-    repair; both require operator restoration before recovery releases capacity.
+    repair; both require operator restoration before recovery settles the run.
     """
     published = history != "fresh"
     from_phase = "q" if history == "resume" else None
@@ -292,8 +293,11 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
         observation = store.observe(handle)
         assert observation.state == "running"
         assert observation.recovery_required
-        with pytest.raises(ConcurrencyLimitError):
+        # Its trials may outlive the runner's marker, so another experiment waits for recovery.
+        with pytest.raises(SweepsRunningError) as beside_dead_runner:
             app.launch("other")
+        assert f"run_id {run_id!r} ('t')" in str(beside_dead_runner.value)
+        assert f"For a run that needs recovery ({run_id!r})" in str(beside_dead_runner.value)
 
         state_dir = tmp_path / "state"
         for confirm in (False, True):
@@ -598,47 +602,32 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert status["failure"]["remediation"] == (
         "Ask the operator to restore or repair the storage ledger and access to it, then "
         f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}` (STATE_DIR "
-        "is the MCP catalog's `state_dir`) on the server host, then repeat it with "
+        "is the MCP catalog's `state_dir`) on the server host, outside any sandbox, then "
+        "repeat it with "
         f"`--confirm` before another launch. Details: `logs/{run_id}.log` under the "
         "catalog's `state_dir`."
     )
 
 
-@pytest.mark.parametrize("unsafe_path", ["status_symlink", "logs_mode"])
-def test_unsafe_status_path_is_logged_without_retry(
-    tmp_path: Path, unsafe_path: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An unsafe terminal destination leaves no status record and is refused immediately."""
-    path = RunStore(tmp_path / "state").status_path("unsafe-status")
-    if unsafe_path == "status_symlink":
-        path.symlink_to(tmp_path / "target")
-    else:
-        path.parent.chmod(0o777)
-
-    assert not mcp_runner._write_status(
-        path, {"run_id": "unsafe-status"}, result_snapshot=None, result_snapshot_error=None
-    )
-    assert "no terminal MCP evidence" in caplog.text
-    assert "retrying" not in caplog.text
-    assert not path.exists()
-
-
 @pytest.mark.integration
-def test_runner_preserves_engine_failure_when_final_status_path_becomes_unsafe(
+def test_runner_preserves_engine_failure_when_final_status_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A mode change after the pending write leaves that record and the original engine error."""
+    """A final status write that fails after the pending one leaves that record and the engine error."""
     store = RunStore(tmp_path / "state")
-    run_id = "unsafe-final-status"
+    run_id = "failed-final-status"
     write_status = mcp_runner.write_status_file
+    written: list[Path] = []
 
-    def write_then_change_mode(path: Path, payload: dict[str, object]) -> None:
+    def write_once_then_fail(path: Path, payload: dict[str, object]) -> None:
+        if written:
+            raise PermissionError("simulated final status write failure")
         write_status(path, payload)
-        path.parent.chmod(0o777)
+        written.append(path)
 
     engine_error = RuntimeError("engine stopped")
     monkeypatch.setattr(mcp_runner, "run_experiment", Mock(side_effect=engine_error))
-    monkeypatch.setattr(mcp_runner, "write_status_file", write_then_change_mode)
+    monkeypatch.setattr(mcp_runner, "write_status_file", write_once_then_fail)
     with pytest.raises(RuntimeError, match="engine stopped") as caught:
         run_claimed_runner(store, run_id, write_srv_config(tmp_path))
     assert caught.value is engine_error
@@ -935,3 +924,27 @@ def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: P
     assert status["returncode"] == 143
     assert status["error_class"] == "cancelled"
     assert status["cleanup_confirmed"] is True
+    # The signal is named, never who sent it: a logout or a kill sends SIGTERM too.
+    assert status["failure"]["remediation"].startswith(
+        "The run was stopped by SIGTERM (cancel_run, a logout, a host shutdown or a kill)"
+    )
+
+
+def test_a_refused_run_ends_its_log_with_the_clis_refusal_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A PhaseSweep refusal ends the runner log with the CLI's message and fix line, no traceback."""
+    refusal = StudyFingerprintMismatchError(
+        "Study 'srv::p::0' ran its trials under a different trainer environment.",
+        remediation="restore the recorded PATH",
+    )
+
+    def refuse(_argv: list[str] | None) -> int:
+        raise refusal
+
+    monkeypatch.setattr(mcp_runner, "main", refuse)
+
+    assert mcp_runner._exit_status([]) == 1
+    logged = capsys.readouterr().err
+    assert logged == "\n".join(refusal_lines(refusal, None, label="phasesweep:")) + "\n"
+    assert logged.splitlines()[-1] == "fix: restore the recorded PATH"

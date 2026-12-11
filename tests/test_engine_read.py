@@ -16,6 +16,7 @@ from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.errors import NoFeasibleTrialError, PublishedStudyMissingError
 from phasesweep.engine.generation import InvocationGeneration
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_path,
@@ -111,6 +112,9 @@ def test_journal_malformed_record_before_its_end_never_means_absent(
     }[damage]
     damaged = (original if keep_prefix else b"") + tail
     ledger.write_bytes(damaged)
+    # Every run takes the experiment's lock in its root; nothing else may change.
+    with _experiment_lock(experiment):
+        pass
     before = tree_snapshot(root)
 
     surfaces = _status_phases(experiment)
@@ -639,12 +643,12 @@ def test_status_keeps_running_trials_visible_when_lock_probe_fails(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An unreadable host lock leaves readable trial data and disables idle-run advice."""
+    """An unreadable experiment lock leaves readable trial data and disables idle-run advice."""
     experiment = make_experiment(persistent=tmp_path)
     new_phase_study(experiment, "p").ask()
     config = write_experiment_config(tmp_path / "config.yaml", experiment)
-    lock_dir = tmp_path / "missing-locks"
-    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(lock_dir))
+    # A directory where the lock file belongs cannot be opened as one.
+    (_experiment_dir(experiment) / EXPERIMENT_LOCK_FILENAME).mkdir(parents=True)
 
     for flags, text in (([], "RUNNING: 1"), (["--trials"], "RUNNING")):
         assert invoke_cli_boundary(["status", str(config), *flags], monkeypatch) == 0
@@ -652,7 +656,6 @@ def test_status_keeps_running_trials_visible_when_lock_probe_fails(
         assert text in captured.out
         assert "No run is active" not in captured.out
         assert not captured.err
-    assert not lock_dir.exists()
 
 
 @pytest.mark.integration

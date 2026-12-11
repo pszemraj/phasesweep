@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
+from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.engine.state import FINISHED_TRIAL_STATES, TRIAL_STATE_NAMES
-from phasesweep.mcp.registry import VisibleParamsPolicy
 from phasesweep.mcp.snapshots import StatusSnapshot, WinnerSnapshot
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 
@@ -65,13 +65,14 @@ def _visible_winner_params(
 
 
 def _result_fields(
-    status: StatusSnapshot, result_source: ResultSource, run_id: str | None
+    status: StatusSnapshot, result_source: ResultSource, run_generation: str | None
 ) -> JsonObject:
     """Project the publication facts shared by MCP status and winners.
 
     :param StatusSnapshot status: Status of the represented generation.
     :param ResultSource result_source: Where the result facts came from.
-    :param str | None run_id: Queried run, or ``None`` when no run is queried.
+    :param str | None run_generation: The generation the queried run writes, or ``None``
+        when it writes none.
     :return JsonObject: Path-free publication facts and metric label.
     """
     return {
@@ -80,7 +81,7 @@ def _result_fields(
         "run_wrote_generation": (
             None
             if result_source == "terminal_snapshot_unavailable"
-            else run_id is not None and status.current_generation_id == run_id
+            else run_generation is not None and status.current_generation_id == run_generation
         ),
         "publication_integrity": status.publication_integrity,
         "result_context": status.result_context,
@@ -97,6 +98,7 @@ def winners_payload(
     result_source: ResultSource,
     run_id: str | None,
     visible_params: VisibleParamsPolicy,
+    run_generation: str | None = None,
 ) -> JsonObject:
     """Build the ``get_run_results`` payload from live or frozen winners.
 
@@ -111,6 +113,8 @@ def winners_payload(
         state or a frozen terminal run snapshot.
     :param str | None run_id: Queried run, or ``None`` when no run is queried.
     :param VisibleParamsPolicy visible_params: Catalog policy for sampled param values.
+    :param str | None run_generation: The generation the queried reference writes when it is
+        not ``run_id``, as for an experiment's sweep that no MCP run describes, defaults to None.
     :return JsonObject: MCP-safe winners payload.
     """
     represented_generation_id = status.represented_generation_id
@@ -183,7 +187,7 @@ def winners_payload(
     return {
         "experiment_id": experiment_id,
         "run_id": run_id,
-        **_result_fields(status, result_source, run_id),
+        **_result_fields(status, result_source, run_generation or run_id),
         "declared_phase_count": len(declared_phases),
         "winner_count": len(views),
         "missing_phases": missing_phases,
@@ -200,6 +204,7 @@ def status_payload(
     tracking_delivery: DeliveryCounts | None,
     result_source: ResultSource,
     elapsed_seconds: int | None,
+    run_generation: str | None = None,
 ) -> JsonObject:
     """Map a live or frozen status and detached-run state to the ``get_run_status`` payload.
 
@@ -215,7 +220,9 @@ def status_payload(
     :param ResultSource result_source: Whether status came from current shared
         state or a frozen terminal run snapshot.
     :param int | None elapsed_seconds: Seconds since launch (running) or total
-        run duration (terminal); ``None`` without an associated run.
+        run duration (terminal); ``None`` without an associated run or a known start.
+    :param str | None run_generation: The generation the queried reference writes when it is
+        not the run id, as for an experiment's sweep that no MCP run describes, defaults to None.
     :return JsonObject: MCP-safe status payload.
     """
     phases: list[JsonValue] = []
@@ -285,7 +292,11 @@ def status_payload(
         }
     return {
         "experiment_id": experiment_id,
-        **_result_fields(status, result_source, run_id if isinstance(run_id, str) else None),
+        **_result_fields(
+            status,
+            result_source,
+            run_generation or (run_id if isinstance(run_id, str) else None),
+        ),
         **delivery,
         "current_generation_id": status.current_generation_id,
         "published_generation_id": status.published_generation_id,

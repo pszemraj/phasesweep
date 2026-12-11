@@ -385,7 +385,7 @@ def test_a_stale_queued_rerun_uses_its_siblings_finished_trial_without_a_program
             _STATE.RUNNING,
             2,
             [
-                "a  would launch 1 trial, 1 of them a rerun (1 already finished)",
+                "a  would launch 1 trial (1 already finished)",
                 _RUNNING_WARNING.format(name="a"),
             ],
             id="running-without-outcome",
@@ -393,19 +393,19 @@ def test_a_stale_queued_rerun_uses_its_siblings_finished_trial_without_a_program
         pytest.param(
             _STATE.FAIL,
             3,
-            ["a  would launch 2 trials, 1 of them a rerun (1 already finished)"],
+            ["a  would launch 2 trials (1 already finished)"],
             id="interrupted",
         ),
     ],
 )
-def test_interrupted_attempts_preview_as_reruns(
+def test_unlaunched_attempts_preview_as_budget_left_not_reruns(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     recorded_state: optuna.trial.TrialState,
     target: int,
     expected_lines: list[str],
 ) -> None:
-    """Unfinished or interrupted attempts are reruns rather than completed budget."""
+    """Unfinished or interrupted attempts that recorded no trial directory are budget still to run, and the trials taking their slots are no reruns."""
     experiment = _persistent(tmp_path, _phase("a", target))
     _record(
         experiment, "a", _STATE.COMPLETE, recorded_state, target=target, fail_outcome="interrupted"
@@ -464,7 +464,7 @@ def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
             phase_payload(
                 name="first", gpu_policy="none", fixed_overrides={"disable_tracking": False}
             ),
-            phase_payload(name="second", gpu_policy="whole_node", gpu_devices=["typo"]),
+            phase_payload(name="second", gpu_policy="whole_node", gpu_ids=[7]),
         ],
     )
     monkeypatch.setenv("COLUMNS", "160")
@@ -472,7 +472,7 @@ def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
 
     err = capsys.readouterr().err
-    refusal = err.index("phasesweep: CUDA device token 'typo'")
+    refusal = err.index("phasesweep: nvidia-smi reported no GPU indices to validate ['7']")
     assert err.index(_LEDGER_REFUSED) < refusal
     assert err.count(_LEDGER_REFUSED) == 1
     assert err.index("argparse renders booleans") < refusal

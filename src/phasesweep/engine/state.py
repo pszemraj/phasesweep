@@ -653,6 +653,39 @@ def _trial_interrupted(trial: FrozenTrial) -> bool:
     return parsed is not None and parsed.outcome == "interrupted"
 
 
+def _stopped_before_launch(trial: FrozenTrial) -> bool:
+    """Return whether an interrupted trial stopped before it recorded a trial directory.
+
+    Launch records the directory before any process can start, so such a trial trained nothing,
+    and the trial queued in its place reruns nothing.
+
+    :param FrozenTrial trial: Trial to classify.
+    :return bool: Whether the trial is interrupted and records no trial directory.
+    """
+    return _trial_interrupted(trial) and TRIAL_DIR_ATTR not in trial.user_attrs
+
+
+def _rerun_source(trials: Mapping[int, FrozenTrial], trial: FrozenTrial) -> int | None:
+    """Return the trial a trial reruns as reports name it, past sources that never launched.
+
+    The rerun link still decides the draw position and the slot; only the name skips a source
+    stopped before launch, for the nearest earlier link that launched.
+
+    :param Mapping[int, FrozenTrial] trials: The trial's study rows by number.
+    :param FrozenTrial trial: Trial whose rerun link is read.
+    :return int | None: That trial's number, or ``None`` when no launched trial precedes it.
+    """
+    number, source = trial.number, trial.user_attrs.get(RERUN_OF_ATTR)
+    while (
+        type(source) is int
+        and source < number
+        and (row := trials.get(source)) is not None
+        and _stopped_before_launch(row)
+    ):
+        number, source = source, row.user_attrs.get(RERUN_OF_ATTR)
+    return source if type(source) is int else None
+
+
 def _finished_trials(trials: Iterable[FrozenTrial]) -> list[FrozenTrial]:
     """Return the trials that count toward ``n_trials`` whatever the bounds, in input order.
 
@@ -691,7 +724,7 @@ def _interrupted_reruns(
     producers: Mapping[str, ProducingAttempt],
     counted: Container[int] | None = None,
 ) -> InterruptedReruns:
-    """Count a phase's results whose rerun chain reaches an interrupted attempt.
+    """Count a phase's results whose rerun chain reaches an interrupted attempt that launched.
 
     :param Iterable[FrozenTrial] trials: Every trial of one study.
     :param Mapping[int, str | None] | None standing: The winner's trials, or ``None`` where the
@@ -714,7 +747,7 @@ def _interrupted_reruns(
         trial
         for trial in results
         if any(
-            _trial_interrupted(source)
+            _trial_interrupted(source) and not _stopped_before_launch(source)
             for source in islice(_rerun_chain(by_number, trial, attempts=producers), 1, None)
         )
     ]

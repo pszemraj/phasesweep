@@ -26,6 +26,7 @@ from optuna.trial import FrozenTrial
 
 from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
 from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.locking import held_sweep_marker_fds
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
     CONSTRAINT_PREFIX,
@@ -376,8 +377,6 @@ def _record_trainer_environment(
     :param Mapping[str, str] env: Final environment passed to the trainer process.
     :param Path attempt_dir: Existing attempt directory.
     :raises OSError: The record could not be written.
-    :raises UnsafePrivatePathError: An existing environment.json is not a private,
-        unshared regular file.
     """
     if not experiment.execution.record_env:
         return
@@ -388,7 +387,7 @@ def _record_trainer_environment(
         "env": dict(env),
     }
     private_atomic_write_text(
-        attempt_dir / "environment.json", json_text(payload, indent=2), require_private_dir=False
+        attempt_dir / "environment.json", json_text(payload, indent=2), private_dir=False
     )
 
 
@@ -627,7 +626,7 @@ def launch_trial(
     earlier_attempts: tuple[tuple[str, str], ...] = (),
     timeout_seconds: float | None,
     wallclock_deadline: float | None = None,
-    gpu_id: int | str | None = None,
+    gpu_id: str | None = None,
     gpu_lease_fds: tuple[int, ...] = (),
     prepared_input: PreparedTrainerInput,
     environment_identity: EnvironmentIdentity,
@@ -652,7 +651,7 @@ def launch_trial(
     :param float | None timeout_seconds: Optional per-trial wallclock budget.
     :param float | None wallclock_deadline: Absolute phase/run deadline including launch
         preparation.
-    :param int | str | None gpu_id: CUDA visibility token, or None to leave it unbound.
+    :param str | None gpu_id: ``CUDA_VISIBLE_DEVICES`` for the trainer: leased indices, comma-joined, or a pinned ``""``/``-1`` disable sentinel; None leaves it unbound.
     :param tuple[int, ...] gpu_lease_fds: Lock descriptors held by the supervisor guardian until
         the trainer group exits, including after an orchestrator exit.
     :param PreparedTrainerInput prepared_input: Exact input materialized before acquiring the GPU
@@ -662,8 +661,6 @@ def launch_trial(
     :return ExecutedTrial: Trial context and supervised process result.
     :raises TrialExecutionError: Configured execution.cwd is not a directory.
     :raises OSError: A pre-launch artifact or output stream could not be written.
-    :raises UnsafePrivatePathError: The opt-in environment.json is not a private,
-        unshared regular file.
     """
     opener_number, opener_attempt = opened_by or (trial_id, attempt_id)
     run_name = prepared_input.run_name
@@ -719,13 +716,10 @@ def launch_trial(
         env.pop("PHASESWEEP_OBJECTIVE_PATH", None)
 
     if gpu_id is not None:
-        visible_devices = str(gpu_id)
-        env["CUDA_VISIBLE_DEVICES"] = visible_devices
-        if any(token.strip().isdigit() for token in visible_devices.split(",")):
-            # Numeric GPU tokens must use the PCI ordering of the host lock inventory.
-            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        else:
-            env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+        env["CUDA_VISIBLE_DEVICES"] = gpu_id
+        # Leased indices are nvidia-smi's, which number GPUs in PCI bus order, and the host
+        # lock is named by that index; any other order would bind a card the lease does not hold.
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         log.debug("[%s/trial_%d] GPU assigned: %s", phase_name, trial_id, gpu_id)
 
     ambient_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -774,7 +768,7 @@ def launch_trial(
             attempt_id=attempt_id,
             wallclock_deadline=wallclock_deadline,
             cwd=None if trainer_cwd is None else str(trainer_cwd),
-            gpu_lease_fds=gpu_lease_fds,
+            held_lock_fds=(*gpu_lease_fds, *held_sweep_marker_fds()),
         )
     for notice in proc_result.notices:
         log.warning(PhaseWarning(phase_name, notice, trial=trial_id))

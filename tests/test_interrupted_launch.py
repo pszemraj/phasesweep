@@ -17,6 +17,7 @@ from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    LEFT_NOTHING_TO_SCORE_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     TRIAL_DIR_ATTR,
@@ -24,6 +25,7 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
 )
 from phasesweep.errors import ProcessCleanupUncertainError
+from phasesweep.evidence.evaluation import NothingToScoreError
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime.process import (
     ATTEMPT_LIFECYCLE_FILE,
@@ -262,10 +264,11 @@ def test_a_new_reading_reruns_an_adopted_trial_whose_payload_never_crossed(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("scored", [True, False], ids=["scored", "unscored"])
 def test_recover_run_preview_names_a_withheld_payload_and_changes_nothing(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scored: bool
 ) -> None:
-    """``mcp recover-run`` without --confirm reports the withheld payload and writes nothing."""
+    """Recovery previews the evidence read without writing, then counts only a recorded result."""
     experiment, config, launches = _strand_launch(tmp_path, slot="evidence", point="before-spawn")
     (stranded,) = phase_trials(experiment)
     stranded_attempt_dir = _trial_attempt_dir(stranded)
@@ -283,14 +286,28 @@ def test_recover_run_preview_names_a_withheld_payload_and_changes_nothing(
     (unchanged,) = phase_trials(experiment)
     assert unchanged.state == optuna.trial.TrialState.RUNNING
 
+    if not scored:
+
+        def nothing_to_score(*args: object, **kwargs: object) -> float:
+            raise NothingToScoreError("No objective value was reported")
+
+        monkeypatch.setattr("phasesweep.engine.trial.run_extractor", nothing_to_score)
+
     confirmed = recover_run_cli(registry.state_dir, _GENERATION, confirm=True)
 
     assert confirmed.exit_code == 0, confirmed.output
-    assert "kept 1 completed trial result(s)" in confirmed.output
     (settled,) = phase_trials(experiment)
-    assert settled.state == optuna.trial.TrialState.COMPLETE
-    assert settled.value == 0.25
+    if scored:
+        assert settled.state == optuna.trial.TrialState.COMPLETE
+        assert settled.value == 0.25
+    else:
+        assert settled.state == optuna.trial.TrialState.FAIL
+        assert settled.value is None
+        assert settled.user_attrs[LEFT_NOTHING_TO_SCORE_ATTR] is True
+        assert settled.user_attrs[TRIAL_OUTCOME_ATTR]["outcome"] == "interrupted"
     assert launches.read_text() == "launch\n"
+    assert f"kept {int(scored)} completed trial result(s)" in confirmed.output
+    assert "read results from 1 finished trainer(s)" in preview.output
 
 
 @pytest.mark.parametrize("identity", ["empty", "malformed", "partial", "foreign"])

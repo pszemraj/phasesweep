@@ -348,8 +348,7 @@ def test_directory_fsync_failure_after_pointer_rename_still_publishes(
     assert set(winners) == {"p"}
     assert committed_pointers == [pointer.read_bytes()]
     assert any(
-        record.name == "phasesweep.runtime.files"
-        and "Directory fsync failed after an atomic write" in record.message
+        record.name == "phasesweep.runtime.files" and "Directory fsync failed" in record.message
         for record in caplog.records
     )
     generation_id = published_generation_id(experiment)

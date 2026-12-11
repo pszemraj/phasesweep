@@ -24,23 +24,27 @@ import phasesweep.mcp.tools as mcp_tools
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Phase
 from phasesweep.config.search import FloatParam, IntParam, Sampler
+from phasesweep.engine.locking import _experiment_lock, sweep_marker
 from phasesweep.engine.paths import (
+    _artifact_root_identity,
     _last_successful_generation_path,
     _phase_dir,
 )
 from phasesweep.engine.run import run_experiment
-from phasesweep.mcp.audit import AuditLogger
 from phasesweep.mcp.errors import (
+    ExperimentBusyError,
     McpToolError,
     PermissionDeniedError,
     ResumeNotReadyError,
     ResumePublicationUnusableError,
-    RunCapacityUnknownError,
     RunnerExitedBeforeReceiptError,
+    RunStateUnknownError,
+    SweepsRunningError,
 )
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
 from phasesweep.mcp.runs import RunStore, UnreadableRecord
+from phasesweep.mcp.tool_names import TOOL_LAUNCH_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.reaper import (
@@ -58,6 +62,7 @@ from tests.conftest import (
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     PopenCapture,
+    call_mcp_tool,
     drift_experiment,
     make_mcp_app,
     make_run_handle,
@@ -166,6 +171,82 @@ def test_launch_permission_denied_before_spawn(
 
     with pytest.raises(PermissionDeniedError, match=f"action '{action}' is not permitted"):
         app.launch("srv", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    ["held_lock", "unusable_lock_dir", pytest.param("unwritable_root", marks=requires_nonroot)],
+)
+def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str
+) -> None:
+    """A lock another process holds, or a lock directory or artifact root the runner cannot write, refuses the launch.
+
+    Both would otherwise be reported ``running`` and fail the runner at its preflight.
+    """
+    _config, app, registry, store = side_effect_app(tmp_path)
+    monkeypatch.setattr(mcp_tools.subprocess, "Popen", _fail_popen)
+    with contextlib.ExitStack() as stack:
+        if blocker == "held_lock":
+            stack.enter_context(_experiment_lock(registry.get("srv").experiment))
+            expected: type[McpToolError] = ExperimentBusyError
+            message = "Another process holds this experiment's lock.*get_latest_run"
+        elif blocker == "unwritable_root":
+            root = Path(_artifact_root_identity(registry.get("srv").experiment))
+            root.mkdir(parents=True, mode=0o500)
+            stack.callback(root.chmod, 0o700)
+            expected, message = McpToolError, "cannot write under the experiment's `workdir`"
+        else:
+            monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(tmp_path / "missing-locks"))
+            expected, message = McpToolError, "lock directory is missing or not writable"
+        with pytest.raises(expected, match=message) as refusal:
+            app.launch("srv")
+
+    assert str(tmp_path) not in str(refusal.value)
+    assert store.launch_inventory()[0] == []
+
+
+def test_launch_refuses_beside_another_sweep_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another sweep's marker refuses the launch before a spawn, path-free, with both ways out."""
+    _config, app, registry, store = side_effect_app(tmp_path)
+    monkeypatch.setattr(mcp_tools.subprocess, "Popen", _fail_popen)
+    other = registry.get("srv").experiment.model_copy(
+        update={"experiment": "other", "workdir": str(tmp_path / "other")}
+    )
+
+    with sweep_marker(other, generation_id=None), pytest.raises(SweepsRunningError) as refusal:
+        app.launch("srv")
+
+    message = str(refusal.value)
+    assert message.startswith("Another sweep is running on this machine: experiment 'other';")
+    assert "ask the operator to set `allow_concurrent_sweeps: true`" in message
+    assert "never edit the config yourself" in message
+    assert str(tmp_path) not in message
+    assert store.launch_inventory()[0] == []
+
+
+@pytest.mark.parametrize("on_host", [True, False], ids=["host", "sandbox"])
+def test_launch_result_warns_that_a_sandboxed_run_ends_with_the_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_host: bool
+) -> None:
+    """A served launch from outside the host's initial PID namespace carries the warning in its result."""
+    _config, app, _registry, _store = side_effect_app(tmp_path)
+    monkeypatch.setattr(mcp_tools, "in_initial_pid_namespace", lambda: on_host)
+    patch_popen_capture(monkeypatch)
+
+    result = call_mcp_tool(app, TOOL_LAUNCH_RUN, {"experiment_id": "srv"})
+
+    assert not result.isError
+    assert result.structuredContent is not None
+    warning = result.structuredContent["warning"]
+    if on_host:
+        assert warning is None
+    else:
+        assert isinstance(warning, str)
+        assert "the run ends when the sandbox does" in warning
+        assert "serves MCP on the host" in warning
 
 
 @pytest.mark.parametrize(
@@ -290,19 +371,18 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
         store.status_path("srv-dangling").symlink_to("missing-status.json")
         store.log_path("srv-directory").mkdir()
         (state_dir / "logs" / "srv-transition.transition.lock").write_text("")
-        store.heartbeat_path("srv-heartbeat").write_text("")
         handles, unreadable_records = store.launch_inventory()
         assert {handle.run_id for handle in handles} == valid_ids
-        kinds = ("broken", "orphan", "dangling", "directory", "transition", "heartbeat")
+        kinds = ("broken", "orphan", "dangling", "directory", "transition")
         unreadable_ids = {f"srv-{kind}" for kind in kinds}
         assert unreadable_records == {UnreadableRecord(name, name) for name in unreadable_ids}
         return
 
-    with pytest.raises(RunCapacityUnknownError) as refused:
+    with pytest.raises(RunStateUnknownError) as refused:
         app.launch("srv")
 
     message = str(refused.value)
-    assert "cannot prove launch capacity: the MCP state has 1 unreadable or orphaned" in message
+    assert "cannot tell which runs are live: the MCP state has 1 unreadable or orphaned" in message
     assert f"Unreadable or orphaned: {listed}." in message
     # A trial carries the run id in its arguments only when its command uses {trial_dir}, and
     # the listing by environment prints PIDs alone, never the environment it matched.
@@ -561,7 +641,7 @@ def test_restarted_server_reaps_abandoned_transaction_before_retry(
         result = restarted.launch("srv")
 
     assert result["run_id"] == "srv-retry"
-    assert set(result) == {"experiment_id", "run_id", "state"}
+    assert set(result) == {"experiment_id", "run_id", "state", "warning"}
     assert (
         "phasesweep.mcp.server",
         logging.INFO,
@@ -687,7 +767,7 @@ def test_runner_that_exits_before_its_receipt_names_its_exit_code(
     assert terminal["error_class"] == "RunnerExitedBeforeReceiptError"
 
 
-def test_launch_artifacts_and_audit_are_private_under_permissive_umask(
+def test_launch_artifacts_are_private_under_permissive_umask(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -695,8 +775,7 @@ def test_launch_artifacts_and_audit_are_private_under_permissive_umask(
     catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     registry = Registry.load(catalog)
     store = RunStore(registry.state_dir)
-    audit_path = registry.state_dir / "audit.jsonl"
-    app = PhaseSweepMCP(registry, store, audit=AuditLogger(audit_path))
+    app = PhaseSweepMCP(registry, store)
     captured = patch_popen_capture(monkeypatch)
 
     old_umask = os.umask(0)
@@ -714,4 +793,3 @@ def test_launch_artifacts_and_audit_are_private_under_permissive_umask(
     assert file_mode(registry.state_dir / "runs" / f"{run_id}.json") == 0o600
     assert file_mode(store.log_path(run_id)) == 0o600
     assert file_mode(store.config_snapshot_path(run_id)) == 0o600
-    assert file_mode(audit_path) == 0o600

@@ -145,12 +145,15 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
     as_sentence,
+    operator_step,
+    with_fix,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.run_report import phase_start, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     ShutdownCleanupReport,
@@ -647,7 +650,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             except (OSError, ValueError, RuntimeError) as exc:
                 _refuse_launch_during_shutdown()
                 reason = f"MLflow run preparation: {exc}"
-                log.warning(PhaseWarning(phase.name, reason, trial=trial.number))
+                step = operator_step(exc) if isinstance(exc, WorkerPreparationError) else None
+                log.warning(PhaseWarning(phase.name, with_fix(reason, step), trial=trial.number))
                 trial.set_user_attr(FAILURE_REASON_ATTR, reason)
                 if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
                     raise _InterruptedTrialError(reason, report_reason=False) from exc
@@ -662,6 +666,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 experiment,
                 phase,
                 trial,
+                trials,
                 gpu=gpu_assignment.visible_devices,
                 in_place=reusing_directory,
             )
@@ -755,6 +760,13 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         )
     except ShutdownLaunchRefusedError as exc:
         raise PhaseSweepShutdown(exc.signum, ShutdownCleanupReport(exc.signum, True, ())) from exc
+    except WorkerPreparationError as exc:
+        _warn_deferred_extraction(
+            attempt_id, phase.name, trial.number, persistent=experiment.persistent
+        )
+        left_running = _TrialLeftRunning(exc)
+        run.record_fatal(left_running)
+        raise left_running from exc
     check_shutdown_after_trainer_exit()
     verdict = result_verdict(result, can_wait=experiment.persistent)
     if verdict is None:
@@ -909,7 +921,7 @@ def _after_trial(
         finished = len(_finished_trials(trials))
         ordinal = run.finished_ordinals.get(trial.number, finished)
         target = _trial_target(phase, trials)
-        log_trial_line(experiment, phase, trial, ordinal, recovered=False, target=target)
+        log_trial_line(experiment, phase, trial, trials, ordinal, recovered=False, target=target)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
         if outcome is not None and outcome.abort is not None:
             log.info("phase=%s ABORTED: %s", phase.name, outcome.abort["cause"])
@@ -1145,7 +1157,7 @@ def _run_phase(
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     remaining = max(0, _trial_target(phase, trials) - finished)
-    reruns = _pending_rerun_count(study, phase)
+    reruns = _pending_rerun_count(study, phase, named=True)
     report.info(
         phase_start(
             experiment, phase, finished=finished, remaining=remaining, reruns=reruns, study=None

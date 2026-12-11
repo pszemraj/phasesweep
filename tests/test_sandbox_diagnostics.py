@@ -25,7 +25,10 @@ def test_mcp_lock_access_failure_has_operator_remediation() -> None:
     assert failure["stage"] == "preflight"
     assert failure["actor"] == "operator"
     assert failure["retryable"] is False
-    assert "point PHASESWEEP_LOCK_DIR at an existing writable directory" in failure["remediation"]
+    assert (
+        "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory"
+        in (failure["remediation"])
+    )
     assert "or run on the host" in failure["remediation"]
     assert "/private/host/locks" not in str(failure)
 
@@ -38,7 +41,7 @@ def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
     The deliberate CPU opt-out stays ``gpu_policy: none``, which this refusal no longer names.
     """
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
     with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs") as failure:
@@ -60,27 +63,24 @@ def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
 @pytest.mark.parametrize(
     ("phase_settings", "inventory", "driver_gpus", "opt_in", "host_shell"),
     [
-        ({}, {}, True, True, True),
-        ({"gpu_ids": [0]}, {}, True, False, True),
-        ({"n_jobs": 4}, {}, False, True, False),
-        ({"gpu_ids": [7]}, {"0": "GPU-a"}, True, False, False),
+        ({}, [], True, True, True),
+        ({"gpu_ids": [0]}, [], True, False, True),
+        ({"n_jobs": 4}, [], False, True, False),
+        ({"gpu_ids": [7]}, ["0"], True, False, False),
     ],
     ids=["blind-unconfigured", "blind-configured", "no-gpu-parallel", "absent-index"],
 )
 def test_mcp_gpu_refusal_offers_only_the_ways_out_its_raise_honors(
     monkeypatch: pytest.MonkeyPatch,
     phase_settings: dict[str, object],
-    inventory: dict[str, str],
+    inventory: list[str],
     driver_gpus: bool,
     opt_in: bool,
     host_shell: bool,
 ) -> None:
     """``allow_no_gpu_isolation`` is offered only where the pool consults it, and a server that cannot see the GPUs is sent to a host shell; explicit devices are fixed in config."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory",
-        lambda: ([int(index) for index in inventory], dict(inventory)),
-    )
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: inventory)
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: driver_gpus)
 
     with pytest.raises(GpuConfigurationError) as refused:

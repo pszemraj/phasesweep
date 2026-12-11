@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.runtime.terminal import display_path, path_lines, terminal_width
+from phasesweep.runtime.terminal import display_path, path_lines, terminal_width, wrap
 
 
 @pytest.fixture(autouse=True)
@@ -59,6 +59,39 @@ def test_a_refusal_without_a_label_keeps_its_own_line_breaks() -> None:
         "  Phase 'a' waits.",
         "    phasesweep status --trials",
         "  fix: Rerun.",
+    ]
+
+
+def test_wrap_keeps_a_backticked_command_whole_and_gives_one_line_without_a_width() -> None:
+    """Keep a quoted command and its whitespace intact at any output width."""
+    command = "`mkdir -p -m 700 '/scratch/a  long\tlock dir/locks'`,"
+    step = f"  Create\tit with {command} then retry.  "
+
+    for width in (40, 60):
+        assert wrap(step, width, indent="fix: ", subsequent_indent="     ") == [
+            "fix: Create it with",
+            f"     {command}",
+            "     then retry.",
+        ]
+    assert wrap(step, 80, indent="fix: ", subsequent_indent="     ") == [
+        f"fix: Create it with {command} then",
+        "     retry.",
+    ]
+    assert wrap(step, None, indent="  ") == [f"  Create it with {command} then retry."]
+    assert wrap("  ", None) == []
+
+
+def test_the_stop_sentence_stays_on_one_line_when_stderr_is_redirected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redirected, the sentence a stopped command prints is one line whatever ``COLUMNS`` says."""
+    from phasesweep.next_steps import stopped_text
+
+    monkeypatch.setenv("COLUMNS", "40")
+
+    assert stopped_text("phasesweep run cfg.yaml", step="resume").splitlines() == [
+        "phasesweep: stopped. Rerun the same command to resume:",
+        "phasesweep run cfg.yaml",
     ]
 
 

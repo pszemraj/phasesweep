@@ -1,4 +1,4 @@
-"""A run's log shapes: the report and its warnings on stderr, and the file line format."""
+"""A run's log shapes: the report and its warnings on stderr, a dry run's plan on stdout, and the file line format."""
 
 from __future__ import annotations
 
@@ -32,13 +32,18 @@ _PACKAGE_LOGGER = "phasesweep"
 class ConsoleHandler(logging.Handler):
     """Print a run's report lines and its warnings on stderr, and drop every other record.
 
+    A dry run's plan is its output, so a handler built with ``dry_run=True`` prints that one block
+    on stdout, sized and styled for it. Warnings, diagnostics and everything a real run prints
+    stay on stderr.
+
     Each record is one write under the handler's lock, so parallel trials never interleave lines.
     """
 
     def __init__(self, *, dry_run: bool = False) -> None:
-        """Choose whether lines carry a clock stamp.
+        """Choose whether lines carry a clock stamp and where the plan goes.
 
-        :param bool dry_run: Print without the stamp, since a dry run's report is a plan, not a log.
+        :param bool dry_run: Print without the stamp, since a dry run's report is a plan, not a
+            log, and print the plan on stdout.
         """
         super().__init__()
         self._dry_run = dry_run
@@ -47,16 +52,18 @@ class ConsoleHandler(logging.Handler):
         self.phase_width = 0
 
     def emit(self, record: logging.LogRecord) -> None:
-        """Write one record to stderr if the console shows it.
+        """Write one record to stderr, or a dry run's plan to stdout, if the console shows it.
 
         :param logging.LogRecord record: The record being handled, under the handler's lock.
+        :raises OSError: The dry run's plan could not be written to stdout.
         """
         report_line = record.name == REPORT_LOGGER
         # Report lines, warnings and errors always print.
         if not (report_line or record.levelno >= logging.WARNING):
             return
+        is_plan = self._dry_run and isinstance(record.msg, ReportBlock) and record.msg.is_output
         try:
-            stream = sys.stderr
+            stream = sys.stdout if is_plan else sys.stderr
             color = use_color(stream)
             stamp = (
                 ""
@@ -77,7 +84,9 @@ class ConsoleHandler(logging.Handler):
                 body[0] = paint_word(body[0], f"{style}:", style, color=color)
             stream.write("\n".join(line.rstrip() for line in hang(stamp, body)) + "\n")
             stream.flush()
-        except Exception:
+        except Exception as exc:
+            if is_plan and isinstance(exc, OSError):
+                raise
             self.handleError(record)
 
 

@@ -28,9 +28,8 @@ def apple_silicon(monkeypatch: pytest.MonkeyPatch) -> None:
     def refuse_cuda_probe() -> None:
         pytest.fail("macOS GPU discovery must not invoke nvidia-smi")
 
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", refuse_cuda_probe)
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", refuse_cuda_probe)
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", refuse_cuda_probe)
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_mig_uuid_set", refuse_cuda_probe)
 
 
 @pytest.mark.parametrize("policy", ["single_per_trial", "whole_node"])
@@ -43,10 +42,11 @@ def test_mps_policies_share_a_host_lease_without_cuda_visibility(
     first = GpuPool.for_phase(make_experiment(gpu_policy=policy).phases[0])
     second = GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])
 
-    assert [device.visible_token for device in first._devices] == ["mps"]
+    assert first._devices == ["mps"]
     with first.acquire() as assignment:
         assert assignment.visible_devices is None
         assert len(assignment.lease_fds) == 1
+        assert [path.name for path in tmp_path.glob("gpu_*.lock")] == ["gpu_mps.lock"]
         with (
             pytest.raises(GpuLeaseTimeoutError, match="Wallclock deadline"),
             second.acquire(deadline=time.monotonic() + 0.02),
@@ -58,16 +58,10 @@ def test_mps_policies_share_a_host_lease_without_cuda_visibility(
 
 
 def test_macos_refuses_explicit_cuda_device_lists() -> None:
-    """macOS device leases always come from discovery, never CUDA tokens."""
-    with pytest.raises(GpuConfigurationError, match="unavailable on macOS") as ids_refused:
+    """macOS device leases always come from discovery, never CUDA indices."""
+    with pytest.raises(GpuConfigurationError, match="unavailable on macOS") as refused:
         GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
-    with pytest.raises(GpuConfigurationError, match="unavailable on macOS") as devices_refused:
-        GpuPool.for_phase(make_experiment(gpu_devices=["GPU-example"]).phases[0])
-    assert (
-        operator_step(ids_refused.value)
-        == operator_step(devices_refused.value)
-        == "Remove gpu_ids and gpu_devices from the phase."
-    )
+    assert operator_step(refused.value) == "Remove gpu_ids from the phase."
 
 
 def test_intel_mac_has_no_gpu_pool(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -89,13 +83,7 @@ def test_intel_mac_has_no_gpu_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     ("policy", "n_jobs", "gpu_options", "slots"),
     [
         pytest.param("single_per_trial", 2, {"gpu_ids": [0, 1]}, [["0"], ["1"]], id="per-trial"),
-        pytest.param(
-            "whole_node",
-            1,
-            {"gpu_devices": ["GPU-one", "GPU-two"]},
-            [["GPU-one", "GPU-two"]],
-            id="whole-node",
-        ),
+        pytest.param("whole_node", 1, {"gpu_ids": [0, 1]}, [["0", "1"]], id="whole-node"),
     ],
 )
 def test_macos_preview_uses_configured_devices(
@@ -114,22 +102,7 @@ def test_macos_preview_uses_configured_devices(
         GpuPool.for_phase(phase)
 
     pool = GpuPool.for_phase(phase, preview=True)
-    assert [[device.visible_token for device in slot] for slot in pool._available] == slots
-
-
-@pytest.mark.parametrize(
-    ("tokens", "message"),
-    [
-        pytest.param(["MIG-one", "GPU-two"], "whole_node.*MIG tokens", id="mig"),
-        pytest.param(["GPU-abc", "gpu-ABC"], "same physical GPU", id="uuid-case"),
-    ],
-)
-def test_macos_preview_refuses_invalid_whole_node_devices(tokens: list[str], message: str) -> None:
-    """Preview refuses whole-node assignments the CUDA tokens alone show are invalid."""
-    phase = make_experiment(gpu_policy="whole_node", gpu_devices=tokens).phases[0]
-
-    with pytest.raises(GpuConfigurationError, match=message):
-        GpuPool.for_phase(phase, preview=True)
+    assert [list(slot) for slot in pool._available] == slots
 
 
 def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sweep(
@@ -149,19 +122,24 @@ def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sw
         GpuPool.for_phase(load_experiment(config).phases[0])
 
 
-@pytest.mark.parametrize("command", ["validate", "run"])
-def test_macos_preview_rejects_invalid_cuda_token_syntax(tmp_path: Path, command: str) -> None:
-    """Both Mac preview commands reject malformed device tokens without host discovery."""
+@pytest.mark.parametrize(
+    ("mask", "message"),
+    [
+        ("GPU-unresolved", "are not GPU indices"),
+        ("0,-1", "cannot be mixed with visible device tokens"),
+        (",,,", "or a comma-separated device list"),
+    ],
+)
+def test_macos_previews_check_configured_cuda_mask_syntax(
+    tmp_path: Path, mask: str, message: str
+) -> None:
+    """Mac previews give the Linux syntax refusal for a configured CUDA mask without GPU probes."""
     config = write_experiment(
         tmp_path / "experiment.yaml",
         workdir=str(tmp_path / "runs"),
-        phases=[phase_payload(name="train", gpu_policy="whole_node", gpu_devices=["typo"])],
+        env={"CUDA_VISIBLE_DEVICES": mask},
     )
-    args = [command, str(config)]
-    if command == "run":
-        args.append("--dry-run")
-
-    result = CliRunner().invoke(cli, args)
-
-    assert isinstance(result.exception, GpuConfigurationError)
-    assert "CUDA device token 'typo' is not a numeric index" in str(result.exception)
+    for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        result = CliRunner().invoke(cli, command)
+        assert isinstance(result.exception, GpuConfigurationError), result.output
+        assert message in str(result.exception)

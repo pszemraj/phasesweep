@@ -41,7 +41,6 @@ from phasesweep.engine.state import (
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.formats import MCP_STATE_FORMAT_VERSION
 from phasesweep.mcp.errors import (
-    NEW_RUN_RESUMES,
     ExperimentBusyError,
     RunLaunchUnsettledError,
 )
@@ -77,7 +76,6 @@ from tests.mcp_helpers import (
     side_effect_app,
     stage_dead_run,
     write_run_status,
-    write_runner_heartbeat,
     write_srv_catalog,
     write_srv_config,
     write_unsafe_cleanup_status,
@@ -269,12 +267,10 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
             app.cancel(run_id)
         log_path.write_bytes(log_bytes)
-        # The runner starts its heartbeat before it persists its process identity.
         artifacts.extend(
             [
                 store.launch_lease_path(run_id),
                 store._logs_dir / f"{run_id}.transition.lock",
-                write_runner_heartbeat(store, run_id),
                 log_path,
             ]
         )
@@ -370,6 +366,10 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
         in unavailable["run"]["failure"]["remediation"]
     )
     assert "settled its process cleanup" in unavailable["run"]["failure"]["remediation"]
+    assert (
+        "get_run_status or get_run_results with run_id 'srv', the experiment id, shows them."
+        in unavailable["run"]["failure"]["remediation"]
+    )
     # Recovery left the agent's own next run as the only step.
     assert unavailable["run"]["failure"]["actor"] == "agent"
     assert unavailable["run"]["failure"]["retryable"] is True
@@ -384,7 +384,7 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
 def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     tmp_path: Path,
 ) -> None:
-    """A rebooted no-status run frees capacity without borrowing later results."""
+    """A rebooted no-status run stops blocking launches without borrowing later results."""
     config, app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-earlier-boot-no-status"
@@ -415,7 +415,9 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
         "actor": "agent",
         "remediation": (
             "The runner ended with an earlier host boot, so no recover-run step is needed. "
-            f"This run recorded no results; {NEW_RUN_RESUMES}."
+            "The run ended before it published a result snapshot; the trials it finished are "
+            "kept, and a new run of this experiment resumes from them. get_run_status or "
+            "get_run_results with run_id 'srv', the experiment id, shows them."
         ),
     }
     for payload in (status, awaited):
@@ -663,8 +665,6 @@ def test_tracking_receipt_of_another_generation_is_evidence_only_when_reported(
         "extra_field",
         "missing_field",
         "not_json",
-        "shared_mode",
-        "symlink",
         "misfiled",
         "renamed",
     ],
@@ -695,18 +695,12 @@ def test_damaged_tracking_receipt_is_not_cleanup_evidence(
     }
     if damage in field_damage:
         text = json.dumps({**receipt, **field_damage[damage]}) + "\n"
-        private_atomic_write_text(path, text, require_private_dir=False)
+        private_atomic_write_text(path, text, private_dir=False)
     elif damage == "missing_field":
         del receipt["cleanup_confirmed"]
-        private_atomic_write_text(path, json.dumps(receipt) + "\n", require_private_dir=False)
+        private_atomic_write_text(path, json.dumps(receipt) + "\n", private_dir=False)
     elif damage == "not_json":
-        private_atomic_write_text(path, "{", require_private_dir=False)
-    elif damage == "shared_mode":
-        path.chmod(0o644)
-    elif damage == "symlink":
-        forged = tmp_path / "forged.json"
-        path.rename(forged)
-        path.symlink_to(forged)
+        private_atomic_write_text(path, "{", private_dir=False)
     elif damage == "misfiled":
         elsewhere = run.receipt_path("other-generation")
         elsewhere.parent.mkdir(parents=True)

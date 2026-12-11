@@ -42,6 +42,10 @@ ATTEMPT_LIFECYCLE_FILE = "attempt_lifecycle.json"
 # The controller cancels a trial at its per-trial timeout with this signal instead of
 # SIGTERM, so the guardian can record the timeout apart from a shutdown or a deadline cap.
 TIMEOUT_CANCEL_SIGNAL = signal.SIGUSR1
+# What a service manager or an ending session sends every process it stops. One that kills the
+# trainer root as the guardian's own cancellation arrives is that cancellation reaching the root
+# first, not the trainer ending by itself. SIGKILL is left out: an OOM kill is a failure.
+_SHUTDOWN_SIGNALS = frozenset({signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
 # The endings the guardian itself records as ``ended_by``, spelled as the package's
 # ``runtime.process.AttemptEnd`` spells them. Only ``trainer`` carries a return code.
 ENDED_BY_TRAINER = "trainer"
@@ -519,6 +523,24 @@ def _return_child_status(status: int) -> int:
     return 70
 
 
+def _killed_by_shutdown_signal(status: int) -> bool:
+    """Return whether the trainer root died of a signal a stopping service or session sends.
+
+    :param int status: Raw wait status returned for the trainer root.
+    :return bool: Whether the root was killed by SIGTERM, SIGINT or SIGHUP.
+    """
+    return os.WIFSIGNALED(status) and os.WTERMSIG(status) in _SHUTDOWN_SIGNALS
+
+
+def _cancelled_ending(signum: int | None) -> str:
+    """Return the ``ended_by`` a cancellation request records.
+
+    :param int | None signum: The first request's signal, as the guardian recorded it.
+    :return str: ``timed_out`` for the per-trial timeout's signal, else ``cancelled``.
+    """
+    return ENDED_BY_TIMED_OUT if signum == TIMEOUT_CANCEL_SIGNAL else ENDED_BY_CANCELLED
+
+
 def _wait_for_root(root: int) -> int:
     """Block until the trainer root exits, reaping every other child that exits first.
 
@@ -593,13 +615,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # cancel() reaps a root that had already exited and leaves its wait status here.
     reaped_root_status: int | None = None
+    # The first cancellation request, kept after the root exits for the verdict to weigh.
     cancel_signum: int | None = None
 
     def cancel(signum: int, _frame: FrameType | None) -> None:
-        """Interrupt supervision only while the trainer root still runs.
+        """Interrupt supervision while the trainer root still runs, and record the request.
 
-        A request after the root exited is not a cancellation: the root is reaped here, since
-        ``os.waitid`` is missing on macOS before Python 3.13, and ``main`` ends its wait.
+        A request that finds the root exited interrupts nothing: the root is reaped here, since
+        ``os.waitid`` is missing on macOS before Python 3.13, and ``main`` ends its wait and
+        decides from the root's status whether the request still ends the attempt.
 
         :param int signum: Cancellation request delivered to the guardian.
         :param FrameType | None _frame: Unused signal frame.
@@ -609,6 +633,7 @@ def main(argv: list[str] | None = None) -> int:
         nonlocal reaped_root_status, cancel_signum
         for cancel_signal in cancel_signals:
             signal.signal(cancel_signal, signal.SIG_IGN)
+        cancel_signum = signum
         try:
             reaped_pid, wait_status = os.waitpid(child_pid, os.WNOHANG)
         except ChildProcessError:
@@ -616,8 +641,17 @@ def main(argv: list[str] | None = None) -> int:
         if reaped_pid == child_pid:
             reaped_root_status = wait_status
             raise ChildProcessError(f"trainer root {child_pid} was reaped by cancel()")
-        cancel_signum = signum
         raise SystemExit(128 + signum)
+
+    def record_cancel(signum: int, _frame: FrameType | None) -> None:
+        """Record a cancellation request that arrives after a shutdown signal killed the root.
+
+        :param int signum: Cancellation request delivered to the guardian.
+        :param FrameType | None _frame: Unused signal frame.
+        """
+        nonlocal cancel_signum
+        if cancel_signum is None:
+            cancel_signum = signum
 
     for cancel_signal in cancel_signals:
         signal.signal(cancel_signal, cancel)
@@ -644,12 +678,16 @@ def main(argv: list[str] | None = None) -> int:
             root_exited = time.monotonic()
             # Once the root has exited, cancellation no longer applies: the settle
             # and the verdict below run to completion, keeping a finished result.
+            # A root killed by a shutdown signal has no result to keep. A service manager
+            # or an ending session signals every process at once, so the root can die before
+            # this guardian handles its own request; requests stay recorded until the verdict.
             for cancel_signal in cancel_signals:
-                signal.signal(cancel_signal, signal.SIG_IGN)
+                if _killed_by_shutdown_signal(status):
+                    signal.signal(cancel_signal, record_cancel)
+                else:
+                    signal.signal(cancel_signal, signal.SIG_IGN)
         except SystemExit:
-            cancelled_as = (
-                ENDED_BY_TIMED_OUT if cancel_signum == TIMEOUT_CANCEL_SIGNAL else ENDED_BY_CANCELLED
-            )
+            cancelled_as = _cancelled_ending(cancel_signum)
             try:
                 write_lifecycle_record(
                     lifecycle_path,
@@ -664,7 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             except OSError:
                 # Without durable intent, retain the lease and let the trainer finish; it
                 # then ends by itself, and the record says so.
-                cancelled_as = None
+                cancelled_as = cancel_signum = None
                 status = _wait_for_root(child_pid)
                 root_exited = time.monotonic()
                 _wait_for_group_exit(child_pid, None, adopts=adopts)
@@ -686,6 +724,16 @@ def main(argv: list[str] | None = None) -> int:
                 os.write(ready_fd, _DESCENDANTS_REAPED + survivors.encode("ascii", "replace"))
             # A closed pipe is expected after an orchestrator hard exit: there
             # is no parent left to consume the diagnostic, but cleanup continues.
+        if (
+            cancelled_as is None
+            and cancel_signum is not None
+            and _killed_by_shutdown_signal(status)
+        ):
+            # The request and the root's shutdown signal are one cancellation; the verdict is
+            # the one this guardian writes when its handler wins the race.
+            cancelled_as = _cancelled_ending(cancel_signum)
+            status = signal.SIGTERM
+            root_exited = None
         ended_by = cancelled_as
         return_code: int | None = None
         # A launch the controller aborted before delivering its payload is a launch

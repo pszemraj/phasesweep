@@ -339,6 +339,7 @@ def request_operation(
     :param float deadline: Absolute monotonic deadline.
     :raises TimeoutError: The worker did not finish by the deadline.
     :raises UnsafeProcessCleanupError: The worker's cleanup is uncertain, so it may still run.
+    :raises WorkerPreparationError: The local worker cache could not be prepared; nothing was sent.
     :raises OperationOutcomeUnknownError: The worker crashed, its response could not be read
         or trusted, or it reported that a creation may have taken effect.
     :raises OperationUnavailableError: The worker reported that the tracker gave no answer.

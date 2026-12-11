@@ -846,6 +846,26 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
 _UNUSABLE_PATH_ERRNOS = frozenset({errno.EEXIST, errno.ENOTDIR, errno.ENAMETOOLONG, errno.ELOOP})
 
 
+def ensure_ledger_directory(journal: Path) -> None:
+    """Create the directory a journal lives in, naming the setting to correct when it cannot be.
+
+    :param Path journal: The journal file, as :func:`journal_file_path` resolves it.
+    :raises PhaseSweepError: The directory could not be created.
+    """
+    directory = journal.parent
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        unusable_path = exc.errno in _UNUSABLE_PATH_ERRNOS
+        raise PhaseSweepError(
+            f"Storage ledger directory {directory} cannot be created: {exc}.",
+            action=OperatorAction.FIX_CONFIG if unusable_path else OperatorAction.RESTORE_TREE,
+            remediation="Correct `storage`, or `workdir` for `storage: auto`."
+            if unusable_path
+            else None,
+        ) from exc
+
+
 def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> ClaimedLedger:
     """Check every phase's studies and the publication, then bind the tree and empty studies.
 
@@ -897,18 +917,7 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
             action=OperatorAction.INSPECT_LOGS,
         )
     if ledger.storage_url is not None:
-        directory = journal_file_path(ledger.storage_url).parent
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            unusable_path = exc.errno in _UNUSABLE_PATH_ERRNOS
-            raise PhaseSweepError(
-                f"Storage ledger directory {directory} cannot be created: {exc}.",
-                action=OperatorAction.FIX_CONFIG if unusable_path else OperatorAction.RESTORE_TREE,
-                remediation="Correct `storage`, or `workdir` for `storage: auto`."
-                if unusable_path
-                else None,
-            ) from exc
+        ensure_ledger_directory(journal_file_path(ledger.storage_url))
     if binding_state == "unbound":
         _write_artifact_root_binding(experiment)
     for study in claimable:

@@ -219,6 +219,7 @@ def poll_wandb_summary(
     :raises WandbMissingKeysError: At the deadline the finished run's summary still lacked
         required keys.
     :raises ValueError: A requested scalar is invalid or a configured reduction has no retained row.
+    :raises WorkerPreparationError: The worker cache could not be prepared; nothing was sent.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
     """
     deadline = min(
@@ -342,7 +343,8 @@ def locate_wandb_position(
     :param Mapping[str, str] | None environment: Actual composed trainer environment.
     :param float | None deadline: Absolute phase/run deadline, if any.
     :return int | float | None: The position, or ``None`` when history never
-        settled, no row produced the value, or the read failed.
+        settled, no row produced the value, or the worker reported a failed read.
+    :raises WorkerPreparationError: The worker cache could not be prepared; nothing was sent.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
     """
     deadline = min(

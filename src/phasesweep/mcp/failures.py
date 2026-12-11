@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
+    ConcurrentSweepError,
     ExhaustedTarget,
     ExperimentLockBusyError,
     IncompleteJournalRecordError,
@@ -50,16 +51,20 @@ from phasesweep.errors import (
     new_configuration_step,
 )
 from phasesweep.mcp.errors import (
+    EXPERIMENT_LOCK_HELD,
     NEW_RUN_RESUMES,
     PUBLICATION_STEPS,
     recover_run_step,
     run_log_reference,
+    sweeps_running_text,
 )
-from phasesweep.mcp.runs import RunHandle, RunnerView, RunObservation, RunStore
+from phasesweep.mcp.runs import DamagedStateError, RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
-from phasesweep.runtime.files import UnsafeLockPathError, UnsafePrivatePathError
+from phasesweep.runtime.files import UnsafeLockPathError
 from phasesweep.runtime.json import JsonObject, json_object
-from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_name
+from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.session import SYNC_TRACKING_STEP
 
 FailureCode: TypeAlias = Literal[
@@ -90,6 +95,9 @@ FailureCode: TypeAlias = Literal[
 ]
 
 FailureStage: TypeAlias = Literal["preflight", "execution", "cleanup"]
+#: Where a sweep no MCP run describes stands: running, published, or stopped by a shutdown
+#: signal, by a recorded error, or with no outcome recorded.
+OutsideSweepOutcome: TypeAlias = Literal["running", "published", "signal", "error", "no_outcome"]
 FailureActor: TypeAlias = Literal["agent", "operator"]
 
 
@@ -158,24 +166,24 @@ def _cleanup_remediation(
     :param Sequence[OperatorAction] repairs: Steps that precede the cleanup failure's own, in order.
     :param str run_id: Run whose recover-run step and log the steps name.
     :param BaseException | None cleanup_error: The cleanup failure, whose action follows the
-        repairs; one in another PID namespace is provable only from a shell outside it, which
-        its outside-sandbox recover-run step names in place of its environment action.
+        repairs; one in another PID namespace is provable only from a host shell, which the
+        recover-run step names in place of its environment action.
     :return str: The remediation, pointing at the run's log when a repair needs its details.
     """
     last = OperatorAction.RUN_RECOVER_RUN
-    outside_sandbox = isinstance(cleanup_error, ForeignPidNamespaceError)
     actions = [*repairs]
-    # A foreign namespace's FIX_CONFIG means the shell recovery runs from, which the outside-sandbox
-    # recover-run step names; any other action, such as reading the log that lists the refusals
-    # collected beside it, still comes first.
+    # A foreign namespace's FIX_CONFIG means the shell recovery runs from, which the recover-run
+    # step names; any other action, such as reading the log that lists the refusals collected
+    # beside it, still comes first.
     if isinstance(cleanup_error, ProcessCleanupUncertainError) and not (
-        outside_sandbox and cleanup_error.action is OperatorAction.FIX_CONFIG
+        isinstance(cleanup_error, ForeignPidNamespaceError)
+        and cleanup_error.action is OperatorAction.FIX_CONFIG
     ):
         actions.append(cleanup_error.action)
     skipped = (OperatorAction.RETRY, last)
     steps = [*dict.fromkeys(a for a in actions if a not in skipped), last]
     phrases = [
-        recover_run_step(run_id, outside_sandbox=outside_sandbox)
+        recover_run_step(run_id)
         if step is OperatorAction.RUN_RECOVER_RUN
         else f"inspect {run_log_reference(run_id)}"
         if step is OperatorAction.INSPECT_LOGS
@@ -224,6 +232,23 @@ def _relaunch(step: str) -> str:
     :return str: One sentence.
     """
     return f"Ask the operator to {step}, then launch again."
+
+
+#: The way out of a lock directory a launch cannot use, which a run's preflight failure and a
+#: launch refused before its spawn both give.
+LOCK_DIR_UNUSABLE = "The host's PhaseSweep lock directory is missing or not writable. " + _relaunch(
+    OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]
+)
+#: The way out of an experiment lock file, beside the artifact tree or journal it guards, that a
+#: launch's probe cannot read.
+EXPERIMENT_LOCK_UNREADABLE = "This server cannot read the experiment's lock file. " + _relaunch(
+    "restore this server's access to the experiment's `workdir` and `storage` journal"
+)
+#: The way out of an artifact root or journal directory a launch could not create its locks in.
+EXPERIMENT_TREE_UNWRITABLE = (
+    "This server cannot write under the experiment's `workdir` or beside its `storage` journal. "
+    + _relaunch("restore this server's write access to both")
+)
 
 
 def _logged(run_id: str) -> str:
@@ -286,6 +311,17 @@ def _timeout_wording(error: BaseException, _run_id: str) -> str:
     )
 
 
+def _sweeps_running_wording(error: PhaseSweepError, _run_id: str) -> str:
+    """Name the sweeps the run would have competed with and the two ways out.
+
+    :param PhaseSweepError error: The guard's refusal, which names the running experiments.
+    :param str _run_id: Unused.
+    :return str: The remediation.
+    """
+    experiments = error.experiments if isinstance(error, ConcurrentSweepError) else ()
+    return sweeps_running_text([(None, name) for name in experiments])
+
+
 def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
     """Name the lock holder's end as the way out of a busy experiment.
 
@@ -293,11 +329,7 @@ def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
     :param str _run_id: Unused.
     :return str: The remediation.
     """
-    return (
-        "Another process holds this experiment's lock. Launch again once it ends: await_run "
-        "follows an MCP run of this experiment (get_latest_run finds it), and MCP cannot "
-        "cancel a CLI operation."
-    )
+    return EXPERIMENT_LOCK_HELD
 
 
 def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
@@ -387,24 +419,19 @@ def _published_study_wording(_error: PhaseSweepError, _run_id: str) -> str:
 
 
 def _storage_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Name the store each storage failure needs back: ledger, lock directory or private file.
+    """Name the store each storage failure needs back: ledger, lock directory or state directory.
 
     :param PhaseSweepError error: The storage failure; its type and action tell them apart.
-    :param str run_id: Run whose log names an unsafe file.
+    :param str run_id: Run whose log names the damaged path.
     :return str: The remediation.
     """
     if isinstance(error, StudyStorageUnavailableError) and error.action is OperatorAction.RETRY:
         return "The study ledger was busy or replaced while this run opened it. Launch again."
     if isinstance(error, UnsafeLockPathError):
-        return "The host's PhaseSweep lock directory is missing, unsafe or unreachable. " + (
-            _relaunch(
-                f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}, or make the directory "
-                "owner-only"
-            )
-        )
-    if isinstance(error, UnsafePrivatePathError):
-        return "A PhaseSweep private file or directory has an unsafe owner, mode or type. " + (
-            _relaunch(f"restore owner-only access to it {_logged(run_id)}")
+        return LOCK_DIR_UNUSABLE
+    if isinstance(error, DamagedStateError):
+        return "The MCP state directory is missing a part or its format marker is unreadable. " + (
+            _relaunch(f"restore the state directory {_logged(run_id)}")
         )
     if isinstance(error, ActiveAttemptPersistenceError):
         return "No trainer started: an attempt record could not be written. " + _relaunch(
@@ -540,6 +567,19 @@ def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
         f"{_logged(run_id)}; if this experiment's earlier runs were recorded in an MLflow "
         "experiment that another has since replaced, also set a new `experiment` name. "
         "Then launch again."
+    )
+
+
+def _worker_cache_wording(_error: PhaseSweepError, run_id: str) -> str:
+    """Point the operator at the unsent request's directory and its shared repair step.
+
+    :param PhaseSweepError _error: Unused; cache preparation has one repair step.
+    :param str run_id: Run whose log names the directory and OS error.
+    :return str: Path-free remediation.
+    """
+    return (
+        f"The tracker request was not sent; the worker cache directory is named {_logged(run_id)}. "
+        f"{WORKER_CACHE_STEP} Launch again after the operator fixes it."
     )
 
 
@@ -685,7 +725,7 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
     :return str: The remediation.
     """
     if isinstance(error, GpuConfigurationError):
-        devices = f"fix the phase's `gpu_ids` or `gpu_devices` or `CUDA_VISIBLE_DEVICES` {_logged(run_id)}"
+        devices = f"fix the phase's `gpu_ids` or `CUDA_VISIBLE_DEVICES` {_logged(run_id)}"
         # The pool consults the CPU-only opt-in only where nothing configures a device.
         opt_in = "set the phase's `allow_no_gpu_isolation: true` for a CPU-only sweep"
         if error.nvidia_smi_blind:
@@ -792,6 +832,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(UnsafeProcessCleanupError, "cleanup_uncertain", _cleanup_wording),
     _Route(ProcessCleanupUncertainError, "cleanup_uncertain", _cleanup_wording),
     _Route(ExperimentLockBusyError, "experiment_busy", _busy_wording),
+    _Route(ConcurrentSweepError, "experiment_busy", _sweeps_running_wording),
     _Route(ArtifactRootConflictError, "artifact_root_conflict", _artifact_root_wording),
     _Route(ResumeBoundsChangedError, "resume_refused", _resume_wording, _skipped_phase),
     _Route(ResumeWinnerMissingError, "resume_refused", _resume_wording, _skipped_phase),
@@ -801,7 +842,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(IncompleteJournalRecordError, "storage_unavailable", _storage_wording),
     _Route(StudyStorageUnavailableError, "storage_unavailable", _storage_wording),
     _Route(UnsafeLockPathError, "storage_unavailable", _storage_wording),
-    _Route(UnsafePrivatePathError, "storage_unavailable", _storage_wording),
+    _Route(DamagedStateError, "storage_unavailable", _storage_wording),
     _Route(ActiveAttemptPersistenceError, "storage_unavailable", _storage_wording),
     _Route(
         PublicationIntegrityError,
@@ -817,6 +858,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(WinnerIntegrityError, "winner_unusable", _winner_wording, _partial_skipped_winner),
     _Route(TrialEvidenceMissingError, "trial_evidence_missing", _evidence_wording),
     _Route(TrackingTargetUnavailableError, "tracking_unavailable", _tracking_wording),
+    _Route(WorkerPreparationError, "launch_environment_invalid", _worker_cache_wording),
     _Route(TrialTargetRefusedError, "trial_target_refused", _target_wording),
     _Route(PhaseAbortRefusedError, "trial_target_refused", _target_wording),
     _Route(LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),
@@ -826,6 +868,11 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _no_feasible_wording),
     _Route(PhaseSweepError, "run_stopped", _logged_action_wording),
 )
+
+
+#: What sends a detached runner each shutdown signal. It leads its own session, so no terminal
+#: hangs it up or interrupts it, and only SIGTERM has senders besides a kill.
+_SIGNAL_SENDERS = {"SIGTERM": "cancel_run, a logout, a host shutdown or a kill"}
 
 
 def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> JsonObject:
@@ -841,10 +888,13 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
     )
     if not isinstance(error, PhaseSweepError):
         if isinstance(error, PhaseSweepShutdown):
+            # cancel_run leaves no record of its own, so the signal is named, never its sender.
+            name = signal_name(error.signum)
+            senders = _SIGNAL_SENDERS.get(name, "a kill")
             return failure_payload(
                 "cancelled",
                 failure_stage,
-                f"The run was cancelled; {NEW_RUN_RESUMES}.",
+                f"The run was stopped by {name} ({senders}); {NEW_RUN_RESUMES}.",
                 agent_retries=True,
             )
         if isinstance(error, TimeoutError):
@@ -918,15 +968,13 @@ _CLEANUP_SETTLED_REMEDIATION = (
 )
 
 
-def stop_for_recovery(run_id: str, *, outside_sandbox: bool = False) -> str:
+def stop_for_recovery(run_id: str) -> str:
     """Tell the agent to stop and relay the operator's recover-run step for one run.
 
     :param str run_id: Run the operator recovers.
-    :param bool outside_sandbox: The runner is in another PID namespace.
     :return str: One sentence.
     """
-    step = recover_run_step(run_id, outside_sandbox=outside_sandbox)
-    return f"Stop monitoring and ask the operator to {step}."
+    return f"Stop monitoring and ask the operator to {recover_run_step(run_id)}."
 
 
 # A run's claim refuses either verdict, so the step precedes the next launch's preflight.
@@ -936,6 +984,52 @@ _PUBLICATION_FAILURES: dict[str, JsonObject] = {
         "publication_unreadable", "preflight", _publication_wording("permission_denied")
     ),
 }
+
+
+#: The operator's way back into a sweep started outside MCP: the same command resumes it.
+_RERUN_OUTSIDE_SWEEP = (
+    f"rerun the same `{command_line('run')}` command, which resumes it and keeps its finished "
+    "trials"
+)
+
+
+def outside_sweep_failure(
+    outcome: OutsideSweepOutcome, publication_integrity: McpPublicationState | None
+) -> JsonObject | None:
+    """Word how a sweep no MCP run describes, such as one started with ``phasesweep run``, stopped.
+
+    This server did not start that sweep and cannot restart it, so every way out is the
+    operator's command in their own shell.
+
+    :param OutsideSweepOutcome outcome: What its lock and current-generation pointer say.
+    :param McpPublicationState | None publication_integrity: The read's publication verdict,
+        which a published sweep reports when unusable, or ``None`` when the response has none.
+    :return JsonObject | None: The failure, or ``None`` when there is none.
+    """
+    if outcome == "running":
+        return None
+    if outcome == "signal":
+        return failure_payload(
+            "cancelled",
+            "execution",
+            "The sweep was stopped by a signal (Ctrl-C, SIGTERM or SIGHUP). Ask the operator to "
+            f"{_RERUN_OUTSIDE_SWEEP}.",
+        )
+    if outcome != "published":
+        how = (
+            "stopped on an error"
+            if outcome == "error"
+            else "ended without recording an outcome, as when its process is killed"
+        )
+        return failure_payload(
+            "run_stopped",
+            "execution",
+            f"The sweep {how}. Ask the operator to check `{command_line('status', 'CONFIG')}` "
+            f"and the sweep's own output, then {_RERUN_OUTSIDE_SWEEP}.",
+        )
+    return (
+        None if publication_integrity is None else _PUBLICATION_FAILURES.get(publication_integrity)
+    )
 
 
 def response_failure(
@@ -1067,20 +1161,21 @@ def diagnose(
         observation.terminal_status is None
         and handle.launch_state == "spawned"
         and observation.recovery_required
-        and not observation.runner_heartbeat_stale
         and not runs.runner_may_be_alive(handle, view=view)
     )
-    if runner_exited or runner_ended_with_boot or observation.runner_heartbeat_stale:
-        recovery_required = observation.agent_recovery_required
+    if runner_exited or runner_ended_with_boot:
+        recovery_required = observation.recovery_required
+        # The trials it finished are in the shared study; only its own result snapshot is missing,
+        # so a read of this run id shows none of them while the experiment id's read does.
+        unpublished = (
+            "The run ended before it published a result snapshot; the trials it finished are "
+            "kept, and a new run of this experiment resumes from them. get_run_status or "
+            f"get_run_results with run_id {handle.experiment_id!r}, the experiment id, shows them."
+        )
         if runner_ended_with_boot:
             remedy = (
                 "The runner ended with an earlier host boot, so no recover-run step is needed. "
-                f"This run recorded no results; {NEW_RUN_RESUMES}."
-            )
-        elif observation.runner_heartbeat_stale:
-            remedy = (
-                "The runner is in another PID namespace and its heartbeat is stale; it may "
-                f"have stopped. {stop_for_recovery(handle.run_id, outside_sandbox=True)}"
+                f"{unpublished}"
             )
         else:
             remedy = (
@@ -1088,15 +1183,14 @@ def diagnose(
                 f"still be alive. {stop_for_recovery(handle.run_id)}"
                 if recovery_required
                 else "The runner exited without writing a final status, and operator recovery "
-                f"settled its process cleanup. This run recorded no results; {NEW_RUN_RESUMES}."
+                f"settled its process cleanup. {unpublished}"
             )
         runner_failure = failure_payload(
             "cleanup_uncertain" if recovery_required else "result_snapshot_unavailable",
             "cleanup",
             remedy,
             # Without a recover-run step, the agent's new run is the way out.
-            agent_retries=runner_ended_with_boot
-            or not (observation.runner_heartbeat_stale or recovery_required),
+            agent_retries=runner_ended_with_boot or not recovery_required,
         )
         return Diagnosis(runner_failure, recorded, recovery_required)
     if force_snapshot_unavailable or (
@@ -1107,7 +1201,9 @@ def diagnose(
             "cleanup",
             "This run's results are unavailable and are not rebuilt from the shared study; "
             f"{run_log_reference(handle.run_id)} holds the cause. A new run of this experiment "
-            "keeps its finished trials and reports the winners it publishes.",
+            "keeps its finished trials and reports the winners it publishes; get_run_status or "
+            f"get_run_results with run_id {handle.experiment_id!r}, the experiment id, shows "
+            "what is on disk now.",
             agent_retries=True,
         )
         return Diagnosis(_with_cause(snapshot_unavailable, persisted), recorded, False)

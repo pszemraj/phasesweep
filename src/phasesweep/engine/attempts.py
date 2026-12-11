@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -39,6 +39,7 @@ from phasesweep.engine.state import (
     CLEANUP_RECOVERED_TRIALS_ATTR,
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
+    GATES_ATTR,
     GENERATION_ID_ATTR,
     OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
@@ -66,12 +67,8 @@ from phasesweep.errors import (
 )
 from phasesweep.formats import ATTEMPT_REGISTRY_SCHEMA_VERSION, TRACKING_RECEIPT_SCHEMA_VERSION
 from phasesweep.runtime.files import (
-    UnsafePrivatePathError,
     journal_file_path,
-    open_directory_fd,
     private_atomic_write_text,
-    read_private_text,
-    read_private_text_at,
     storage_locator,
 )
 from phasesweep.runtime.json import json_required, json_text, strict_json_loads, versioned_object
@@ -95,6 +92,8 @@ if TYPE_CHECKING:
     from phasesweep.engine.trial import TrialResult
     from phasesweep.engine.trial_dirs import DirectoryHistory
     from phasesweep.evidence.baseline import EvidenceBaseline
+    from phasesweep.evidence.evaluation import GateResult
+    from phasesweep.evidence.models import Gate
 
 log = logging.getLogger(__name__)
 
@@ -108,7 +107,10 @@ class _PreflightCleanupReport:
     recovered_attempt_generations: dict[str, str] = field(default_factory=dict)
     reaped_running_trials: int = 0
     cleanup_recovered_trials: int = 0
+    results_to_read: int = 0
+    """Finished trainers whose evidence a confirmed pass would read."""
     retained_results: int = 0
+    """Stale trials settled with a recorded measurement in a confirmed pass."""
     uncertain_attempt_ids: set[str] = field(default_factory=set)
     unreceipted_attempt_ids: set[str] = field(default_factory=set)
     """Recovered tracking operations whose cleanup receipt could not be written."""
@@ -268,11 +270,11 @@ def _tracking_cleanup_receipts(experiment: Experiment) -> dict[str, str]:
     for path in sorted(tracking_root(experiment).glob(f"*/{_TRACKING_RECEIPTS_DIR}/*.json")):
         try:
             payload = versioned_object(
-                strict_json_loads(read_private_text(path, require_private_dir=False)),
+                strict_json_loads(path.read_text(encoding="utf-8")),
                 record="the receipt",
                 version=TRACKING_RECEIPT_SCHEMA_VERSION,
             )
-        except (OSError, UnsafePrivatePathError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             log.warning("Ignoring unreadable tracking cleanup receipt %s: %s", path, exc)
             continue
         generation_id = path.parent.parent.name
@@ -328,7 +330,7 @@ def _register_active_attempt(
             "generation_id": generation_id,
         }
         private_atomic_write_text(entry_path, json_text(entry))
-    except (OSError, UnsafePrivatePathError) as exc:
+    except OSError as exc:
         raise _active_attempt_persistence_error(
             "register", f"attempt {attempt_id} for phase {phase_name!r}", entry_path, exc
         ) from exc
@@ -340,52 +342,28 @@ def _retire_active_attempt(experiment: Experiment, attempt_id: str) -> None:
     :param Experiment experiment: Experiment supplying the registry root.
     :param str attempt_id: Attempt whose trial reached a terminal state.
     """
-    with (
-        contextlib.suppress(OSError, ProcessCleanupUncertainError),
-        _open_attempt_registry(experiment) as (directory_fd, _entry_paths),
-    ):
-        if directory_fd is not None:
-            os.unlink(f"{attempt_id}.json", dir_fd=directory_fd)
+    with contextlib.suppress(OSError):
+        (_attempts_dir(experiment) / f"{attempt_id}.json").unlink()
 
 
-@contextlib.contextmanager
-def _open_attempt_registry(
-    experiment: Experiment,
-) -> Iterator[tuple[int | None, list[Path]]]:
-    """Open and enumerate the private attempt registry without following links.
+def _attempt_registry_entries(experiment: Experiment) -> list[Path]:
+    """List the attempt registry's entries in name order.
 
     :param Experiment experiment: Experiment whose registry is inspected.
-    :return Iterator[tuple[int | None, list[Path]]]: Stable directory descriptor
-        and sorted JSON display paths; ``(None, [])`` when no registry exists.
-    :raises ProcessCleanupUncertainError: The registry path or permissions are unsafe.
+    :return list[Path]: Sorted JSON entry paths; empty when no registry exists.
+    :raises ProcessCleanupUncertainError: The registry exists and cannot be listed.
     """
     attempts_dir = _attempts_dir(experiment)
     try:
-        directory_fd = open_directory_fd(
-            attempts_dir,
-            create=False,
-            private_final=True,
-        )
+        names = sorted(name for name in os.listdir(attempts_dir) if name.endswith(".json"))
     except FileNotFoundError:
-        yield None, []
-        return
-    except (OSError, UnsafePrivatePathError) as exc:
+        return []
+    except OSError as exc:
         raise ProcessCleanupUncertainError(
-            f"Attempt registry {attempts_dir} is not a real owner-only directory (mode 0700): "
-            f"{exc}",
+            f"Attempt registry {attempts_dir} cannot be listed: {exc}",
             action=OperatorAction.RESTORE_TREE,
         ) from exc
-    try:
-        try:
-            names = sorted(name for name in os.listdir(directory_fd) if name.endswith(".json"))
-        except OSError as exc:
-            raise ProcessCleanupUncertainError(
-                f"Attempt registry {attempts_dir} cannot be enumerated safely.",
-                action=OperatorAction.RESTORE_TREE,
-            ) from exc
-        yield directory_fd, [attempts_dir / name for name in names]
-    finally:
-        os.close(directory_fd)
+    return [attempts_dir / name for name in names]
 
 
 def _unusable_entry_error(
@@ -417,21 +395,20 @@ class _RegisteredAttempt(NamedTuple):
     storage_url: str | None = None
 
 
-def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> _RegisteredAttempt:
+def _load_attempt_entry(entry_path: Path) -> _RegisteredAttempt:
     """Validate registry data once and return the typed recovery inputs.
 
     :param Path entry_path: Registry entry file to parse.
-    :param int directory_fd: Open descriptor for the entry's validated parent directory.
     :return _RegisteredAttempt: Attempt and any owning study.
     :raises ProcessCleanupUncertainError: The entry cannot establish the process to inspect.
     """
     try:
         payload = versioned_object(
-            strict_json_loads(read_private_text_at(directory_fd, entry_path.name, entry_path)),
+            strict_json_loads(entry_path.read_text(encoding="utf-8")),
             record="the entry",
             version=ATTEMPT_REGISTRY_SCHEMA_VERSION,
         )
-    except (OSError, UnsafePrivatePathError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise _unusable_entry_error(entry_path, f"cannot be read: {exc}") from exc
     kind = payload.get("kind")
     identity = ("attempt_id", "phase", "attempt_dir", "generation_id")
@@ -669,6 +646,10 @@ def _settle_stale_attempt(
             trial.number,
             study.study_name,
         )
+    elif not terminal:
+        settlement = _read_stale_settlement(study, trial)[2]
+        if settlement.finished is not None:
+            report.results_to_read += 1
     if confirm:
         report.settled_studies[study.study_name] = study
     if terminal:
@@ -835,70 +816,67 @@ def _preflight_active_attempts(
     from phasesweep.tracking.session import tracking_root
 
     inspected: dict[str, str] = {}
-    with _open_attempt_registry(experiment) as (directory_fd, entry_paths):
-        if directory_fd is None:
-            return inspected
-        for entry_path in entry_paths:
-            entry = _load_attempt_entry(entry_path, directory_fd=directory_fd)
-            tracking = entry.study_name is None
-            if tracking_only and not tracking:
-                continue
-            entry_generation = entry.record.generation_id
-            assert entry_generation is not None
-            if generation_id is not None and entry_generation != generation_id:
-                continue
-            attempt_id = entry.record.attempt_id
-            inspected[attempt_id] = entry_generation
+    for entry_path in _attempt_registry_entries(experiment):
+        entry = _load_attempt_entry(entry_path)
+        tracking = entry.study_name is None
+        if tracking_only and not tracking:
+            continue
+        entry_generation = entry.record.generation_id
+        assert entry_generation is not None
+        if generation_id is not None and entry_generation != generation_id:
+            continue
+        attempt_id = entry.record.attempt_id
+        inspected[attempt_id] = entry_generation
+        try:
+            outcome = _registry_attempt_fail_stale_trial(
+                entry, entry_path, report, experiment, confirm=confirm
+            )
+        except ProcessCleanupUncertainError as exc:
+            report.uncertain_attempt_ids.add(attempt_id)
+            report.mark_uncertain(exc)
+            raise
+        if outcome == "inspected":
+            continue
+        if outcome in {"reaped", "recovered"}:
+            report.recovered_attempt_ids.add(attempt_id)
+            report.recovered_attempt_generations[attempt_id] = entry_generation
+        if tracking and outcome == "recovered":
+            # The entry is the operation's only cleanup evidence, so no pass
+            # may retire it before the originating generation holds a receipt.
+            receipt = {
+                "schema_version": TRACKING_RECEIPT_SCHEMA_VERSION,
+                "operation_id": attempt_id,
+                "generation_id": entry_generation,
+                "cleanup_confirmed": True,
+            }
             try:
-                outcome = _registry_attempt_fail_stale_trial(
-                    entry, entry_path, report, experiment, confirm=confirm
+                private_atomic_write_text(
+                    tracking_root(experiment)
+                    / entry_generation
+                    / _TRACKING_RECEIPTS_DIR
+                    / f"{attempt_id}.json",
+                    json_text(receipt),
+                    private_dir=False,
                 )
-            except ProcessCleanupUncertainError as exc:
-                report.uncertain_attempt_ids.add(attempt_id)
-                report.mark_uncertain(exc)
-                raise
-            if outcome == "inspected":
-                continue
-            if outcome in {"reaped", "recovered"}:
-                report.recovered_attempt_ids.add(attempt_id)
-                report.recovered_attempt_generations[attempt_id] = entry_generation
-            if tracking and outcome == "recovered":
-                # The entry is the operation's only cleanup evidence, so no pass
-                # may retire it before the originating generation holds a receipt.
-                receipt = {
-                    "schema_version": TRACKING_RECEIPT_SCHEMA_VERSION,
-                    "operation_id": attempt_id,
-                    "generation_id": entry_generation,
-                    "cleanup_confirmed": True,
-                }
-                try:
-                    private_atomic_write_text(
-                        tracking_root(experiment)
-                        / entry_generation
-                        / _TRACKING_RECEIPTS_DIR
-                        / f"{attempt_id}.json",
-                        json_text(receipt),
-                        require_private_dir=False,
+            except OSError as exc:
+                report.unreceipted_attempt_ids.add(attempt_id)
+                log.warning(
+                    PhaseWarning(
+                        entry.record.phase_name,
+                        f"Could not record the cleanup receipt for tracking operation "
+                        f"{attempt_id}: {exc}. Its registry entry is retained for a later "
+                        "pass.",
                     )
-                except (OSError, UnsafePrivatePathError) as exc:
-                    report.unreceipted_attempt_ids.add(attempt_id)
-                    log.warning(
-                        PhaseWarning(
-                            entry.record.phase_name,
-                            f"Could not record the cleanup receipt for tracking operation "
-                            f"{attempt_id}: {exc}. Its registry entry is retained for a later "
-                            "pass.",
-                        )
-                    )
-                else:
-                    report.unreceipted_attempt_ids.discard(attempt_id)
-            if (
-                outcome not in {"unreachable", "pending"}
-                and attempt_id not in report.unreceipted_attempt_ids
-                and not (retain_recovery_evidence and outcome in {"reaped", "recovered"})
-            ):
-                with contextlib.suppress(OSError):
-                    os.unlink(entry_path.name, dir_fd=directory_fd)
+                )
+            else:
+                report.unreceipted_attempt_ids.discard(attempt_id)
+        if (
+            outcome not in {"unreachable", "pending"}
+            and attempt_id not in report.unreceipted_attempt_ids
+            and not (retain_recovery_evidence and outcome in {"reaped", "recovered"})
+        ):
+            with contextlib.suppress(OSError):
+                entry_path.unlink()
     return inspected
 
 
@@ -1090,6 +1068,96 @@ def _resolve_attempt(
     return terminated
 
 
+class ArtifactGateVerdicts(NamedTuple):
+    """A reading's artifact gates for a finished attempt whose trial directory is gone."""
+
+    #: Gates the attempt's measurement judged under the same definition, with that verdict.
+    measured: tuple[tuple[Gate, GateResult], ...]
+    #: Gates the measurement never judged, which fail since the artifact they test is gone.
+    untested: tuple[Gate, ...]
+
+
+def _recorded_gate_results(trial: optuna.trial.FrozenTrial) -> list[GateResult] | None:
+    """Return the gate verdicts a trial's measurement recorded, in its gates' order.
+
+    :param optuna.trial.FrozenTrial trial: The row that recorded the measurement.
+    :return list[GateResult] | None: The verdicts, or ``None`` when none are recorded.
+    """
+    from phasesweep.evidence.evaluation import GateResult
+
+    raw = trial.user_attrs.get(GATES_ATTR)
+    if not isinstance(raw, str):
+        return None
+    try:
+        items = strict_json_loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(items, list):
+        return None
+    results = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        gate_type, passed, detail = item.get("type"), item.get("passed"), item.get("detail")
+        if (
+            not isinstance(gate_type, str)
+            or type(passed) is not bool
+            or not isinstance(detail, str)
+        ):
+            return None
+        results.append(GateResult(gate_type, passed is True, detail))
+    return results
+
+
+def artifact_gate_verdicts(
+    trial: optuna.trial.FrozenTrial,
+    record: _AttemptRecord,
+    *,
+    producing: Experiment,
+    reading: Experiment,
+) -> ArtifactGateVerdicts | None:
+    """Sort a reading's artifact gates by whether the attempt's measurement judged them.
+
+    An artifact gate's verdict was reached when the attempt was measured, with the artifact
+    present, and prune keeps no copy of the artifact. Once the trial directory is gone, that
+    verdict stands for each gate the producing configuration defined identically; any other
+    artifact gate has nothing left to test.
+
+    :param optuna.trial.FrozenTrial trial: The row that recorded the attempt's measurement.
+    :param _AttemptRecord record: The attempt, with its trial directory.
+    :param Experiment producing: The configuration that launched and measured the attempt.
+    :param Experiment reading: The configuration whose gates apply now.
+    :raises PhaseSweepError: The trial directory path could not be inspected.
+    :return ArtifactGateVerdicts | None: The artifact gates, or ``None`` while the trial
+        directory is available and every gate is tested there.
+    """
+    from phasesweep.engine.trial_dirs import _unavailable_trial_directory
+    from phasesweep.evidence.baseline import artifact_path
+
+    if record.trial_dir is None or _unavailable_trial_directory(record.trial_dir) is None:
+        return None
+    produced = producing.phase(record.phase_name).gates
+    recorded = _recorded_gate_results(trial)
+    judged = (
+        list(zip(produced, recorded, strict=True))
+        if recorded is not None and len(recorded) == len(produced)
+        else []
+    )
+    if any(gate.type != result.gate_type for gate, result in judged):
+        judged = []
+    measured: list[tuple[Gate, GateResult]] = []
+    untested: list[Gate] = []
+    for gate in reading.phase(record.phase_name).gates:
+        if artifact_path(gate) is None:
+            continue
+        verdict = next((result for source, result in judged if source == gate), None)
+        if verdict is None:
+            untested.append(gate)
+        else:
+            measured.append((gate, verdict))
+    return ArtifactGateVerdicts(tuple(measured), tuple(untested))
+
+
 def read_finished_attempt(
     history: DirectoryHistory,
     trial: optuna.trial.FrozenTrial,
@@ -1152,6 +1220,7 @@ def read_finished_attempt(
             f"Completed attempt {record.attempt_id} lacks its recorded trainer input or overrides."
         )
     gates = reading.phase(record.phase_name).gates
+    artifacts = artifact_gate_verdicts(trial, record, producing=producing, reading=reading)
     ctx = TrialContext(
         phase=record.phase_name,
         trial_id=trial.number,
@@ -1174,6 +1243,7 @@ def read_finished_attempt(
             else None
         ),
         earlier_attempts=history.earlier,
+        measured_gates=() if artifacts is None else artifacts.measured,
     )
     worker: contextlib.AbstractContextManager[tuple[str, Path] | None] = contextlib.nullcontext()
     if reader_generation_id is not None and (ctx.mlflow_query or ctx.wandb_query):
@@ -1282,8 +1352,8 @@ def _recover_completed_trial(
     :param _AttemptRecord record: The trial's attempt.
     :param Experiment current: Recovery invocation supplying the artifact root and MLflow
         polling controls.
-    :param _PreflightCleanupReport report: Collector for retained results and for evidence the
-        tracker gave no answer about.
+    :param _PreflightCleanupReport report: Collector for evidence the tracker gave no answer
+        about.
     :return bool: True once the trial is settled, False when shutdown or an unreadable tracker
         leaves extraction pending.
     :raises WinnerIntegrityError: The producing configuration snapshot is unavailable or invalid.
@@ -1392,7 +1462,7 @@ def _recover_completed_trial(
         raise
     except Exception as exc:
         raise _settlement_error(study, trial, "record its extracted result", exc) from exc
-    _tell_recovered_trial(study, trial, verdict.metric, report, (phase, experiment))
+    _tell_recovered_trial(study, trial, verdict.metric, (phase, experiment), report=report)
     return True
 
 
@@ -1416,17 +1486,18 @@ def _tell_recovered_trial(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
     metric: float | None,
-    report: _PreflightCleanupReport,
     line: tuple[Phase, Experiment] | None,
+    *,
+    report: _PreflightCleanupReport,
 ) -> None:
     """Make a stale trial whose outcome is durable terminal, and print its trial line.
 
     :param optuna.Study study: Owning study.
     :param optuna.trial.FrozenTrial trial: Trial to settle.
     :param float | None metric: Accepted objective, or None to mark the trial FAIL.
-    :param _PreflightCleanupReport report: Collector for newly retained measurements.
     :param tuple[Phase, Experiment] | None line: The phase and configuration the trial line is
         printed under and a measurement's feasibility is judged by, or None to print none.
+    :param _PreflightCleanupReport report: Collector for measurements committed by recovery.
     :raises StudyStorageUnavailableError: The cleanup record or terminal transition failed.
     """
     _record_cleanup_recovery(study, trial)
@@ -1440,12 +1511,11 @@ def _tell_recovered_trial(
                 for key, value in tpe_feasibility(*line, stored).items():
                     study._storage.set_trial_system_attr(trial._trial_id, key, value)
             study.tell(trial.number, metric)
+            report.retained_results += 1
     except Exception as exc:
         raise _settlement_error(
             study, trial, "make it terminal after its processes were confirmed gone", exc
         ) from exc
-    if metric is not None:
-        report.retained_results += 1
     if line is None:
         return
     phase, producing = line
@@ -1460,6 +1530,7 @@ def _tell_recovered_trial(
         producing,
         phase,
         settled,
+        trials,
         len(_finished_trials(trials)),
         recovered=True,
         target=_trial_target(phase, trials),
@@ -1480,11 +1551,9 @@ def _fail_stale_running_trial(
     :param optuna.trial.FrozenTrial trial: Stale RUNNING trial whose attempt
         can no longer leak a process.
     :param _AttemptRecord | None record: Attempt record for recovering completed evidence.
-    :param Experiment | None experiment: Recovery invocation supplying the artifact root and MLflow polling controls.
-    :param _PreflightCleanupReport | None report: Collector for newly recovered completed
-        results and for the generations whose trials were settled.
-    :return bool: Whether the trial became terminal; False retains completed training during
-        shutdown or while its tracker gives no answer.
+    :param Experiment experiment: Recovery invocation supplying the artifact root and MLflow polling controls.
+    :param _PreflightCleanupReport report: Collector for pending evidence and recorded measurements.
+    :return bool: True when recovery made the trial terminal, False while its evidence stays pending.
     :raises WinnerIntegrityError: Completed trainer evidence requires an unavailable or invalid producing snapshot.
     :raises TrialEvidenceMissingError: Evidence for a recorded measurement is missing or has changed.
     :raises TrackingTargetUnavailableError: The tracker gave no answer and no report collects it.
@@ -1492,16 +1561,7 @@ def _fail_stale_running_trial(
         the terminal state could not be recorded; the trial is left RUNNING
         rather than committed without its outcome.
     """
-    try:
-        trial = study._storage.get_trial(trial._trial_id)
-        outcome = _unique_trial_outcomes(study.study_name, study.get_trials(deepcopy=False)).get(
-            trial.number
-        )
-    except StudySchemaMismatchError:
-        raise
-    except Exception as exc:
-        raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
-    settlement = _stale_trial_settlement(trial, outcome)
+    trial, outcome, settlement = _read_stale_settlement(study, trial)
     if settlement.refused is not None:
         owner = _study_phase(study.study_name)
         log.warning(
@@ -1534,7 +1594,11 @@ def _fail_stale_running_trial(
                 exc, str(exc), remediation=f"{operator_step(exc).rstrip('.')}, or {FRESH_STUDY}."
             ) from exc
         _tell_recovered_trial(
-            study, trial, outcome.metric, report, (producing.phase(record.phase_name), producing)
+            study,
+            trial,
+            outcome.metric,
+            (producing.phase(record.phase_name), producing),
+            report=report,
         )
         return True
     if settlement.finished is not None:
@@ -1546,8 +1610,35 @@ def _fail_stale_running_trial(
     line = _record_unfinished_trial_outcome(
         study, trial, outcome, settlement, record=record, experiment=experiment
     )
-    _tell_recovered_trial(study, trial, None, report, line)
+    _tell_recovered_trial(study, trial, None, line, report=report)
     return True
+
+
+def _read_stale_settlement(
+    study: optuna.Study, trial: optuna.trial.FrozenTrial
+) -> tuple[optuna.trial.FrozenTrial, _ParsedTrialOutcome | None, _StaleSettlement]:
+    """Read a stale RUNNING trial's stored row and committed outcome, and decide how it settles.
+
+    Only reads, so an inspecting recovery pass reaches the decision a confirmed one acts on.
+
+    :param optuna.Study study: Study containing ``trial``.
+    :param optuna.trial.FrozenTrial trial: The stale trial.
+    :raises StudySchemaMismatchError: The study's recorded outcomes are invalid.
+    :raises StudyStorageUnavailableError: The row or its outcome could not be read.
+    :raises ProcessCleanupUncertainError: The trial's lifecycle record is unreadable.
+    :return tuple[optuna.trial.FrozenTrial, _ParsedTrialOutcome | None, _StaleSettlement]: The
+        stored trial, its committed outcome if any, and its settlement.
+    """
+    try:
+        stored = study._storage.get_trial(trial._trial_id)
+        outcome = _unique_trial_outcomes(study.study_name, study.get_trials(deepcopy=False)).get(
+            stored.number
+        )
+    except StudySchemaMismatchError:
+        raise
+    except Exception as exc:
+        raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
+    return stored, outcome, _stale_trial_settlement(stored, outcome)
 
 
 def _record_unfinished_trial_outcome(

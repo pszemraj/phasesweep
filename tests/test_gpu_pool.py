@@ -19,13 +19,13 @@ from types import SimpleNamespace
 import pytest
 
 from phasesweep.errors import GpuConfigurationError, operator_step
+from phasesweep.runtime import gpu
 from phasesweep.runtime.files import open_lock_file
 from phasesweep.runtime.gpu import (
-    GpuDevice,
     GpuLeaseCancelledError,
     GpuLeaseTimeoutError,
     GpuPool,
-    _detect_gpu_inventory,
+    _detect_gpu_indices,
     _try_host_gpu_lease,
 )
 from phasesweep.runtime.process import run_supervised
@@ -33,31 +33,37 @@ from phasesweep.runtime.shutdown import PhaseSweepShutdown, _shutdown_handler
 from tests.conftest import make_experiment, use_guardian_timing
 
 # Bound before any monkeypatching so live tests can restore the real probe.
-_real_detect_gpu_inventory = _detect_gpu_inventory
-_TEST_UUID_MAP = {str(index): f"GPU-test-{index}" for index in range(16)}
+_real_detect_gpu_indices = _detect_gpu_indices
+
+
+def test_gpu_module_describes_same_lock_directory_coordination() -> None:
+    """The GPU lease description stays within the supported single-user scope."""
+    assert gpu.__doc__ is not None
+    assert "coordinate only orchestrators sharing a lock directory." in gpu.__doc__
+    assert "cross-user" not in gpu.__doc__
 
 
 @pytest.fixture(autouse=True)
 def deterministic_gpu_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep autodetection CPU-only while explicit GPU indices resolve deterministically.
+    """List sixteen GPUs so explicit and ambient indices resolve deterministically.
 
     Tests that exercise inventory discovery replace this probe or restore the
     real one.
     """
     monkeypatch.setattr("phasesweep.config.models.sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory",
-        lambda: ([], dict(_TEST_UUID_MAP)),
+        "phasesweep.runtime.gpu._detect_gpu_indices", lambda: [str(index) for index in range(16)]
     )
 
 
 def test_gpu_pool_fails_on_missing_gpus_parallel(monkeypatch):
     """n_jobs > 1 with no GPUs and allow_no_gpu=False must raise, not silently degrade."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     with pytest.raises(GpuConfigurationError) as refused:
         GpuPool.for_phase(make_experiment(n_jobs=4).phases[0])
-    # Explicit gpu_ids resolve through the same empty inventory (see the unreadable-map test
-    # below), so the one way out is the opt-in.
+    # Explicit gpu_ids are checked against the same empty inventory, so the one way out is
+    # the opt-in.
     assert str(refused.value) == "n_jobs=4 but no GPUs detected."
     assert operator_step(refused.value) == (
         "Set allow_no_gpu_isolation: true for a CPU-only parallel sweep."
@@ -67,14 +73,14 @@ def test_gpu_pool_fails_on_missing_gpus_parallel(monkeypatch):
 def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeypatch) -> None:
     """An abort wakes a whole-node request after it releases partial leases."""
     monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
-    lock_path = tmp_path / f"gpu_{GpuDevice('1', _TEST_UUID_MAP['1']).lock_name}.lock"
+    lock_path = tmp_path / "gpu_1.lock"
     attempted_locked_device = threading.Event()
     result: list[BaseException] = []
     original_try_host_lease = _try_host_gpu_lease
 
-    def signal_locked_attempt(device: GpuDevice):
+    def signal_locked_attempt(device: str):
         lease = original_try_host_lease(device)
-        if device.visible_token == "1":
+        if device == "1":
             attempted_locked_device.set()
         return lease
 
@@ -156,7 +162,7 @@ def test_ambient_cuda_visibility_fails_when_nvidia_smi_is_broken_on_gpu_host(
         monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     else:
         monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ambient)
-        monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
     with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs.*no GPU locks"):
@@ -192,20 +198,43 @@ def test_single_job_pins_ambient_cuda_visibility(monkeypatch, ambient, visible) 
 def test_configured_cuda_visibility_overrides_ambient_for_pool(monkeypatch) -> None:
     """Pool locks follow the trainer's configured environment override."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {"0": "GPU-configured"})
-    )
 
-    pool = GpuPool.for_phase(make_experiment().phases[0], cuda_visible_devices="GPU-configured")
+    pool = GpuPool.for_phase(make_experiment().phases[0], cuda_visible_devices="3")
 
     with pool.acquire() as gid:
-        assert gid.visible_devices == "GPU-configured"
+        assert gid.visible_devices == "3"
+
+
+@pytest.mark.parametrize(
+    ("entry", "error"),
+    [
+        pytest.param("GPU-32ad40d6-019f-386a-321d-3901216c78ad", "are not GPU indices", id="uuid"),
+        pytest.param("03", "not in the nvidia-smi inventory", id="other-spelling"),
+        pytest.param("16", "not in the nvidia-smi inventory", id="absent"),
+    ],
+)
+def test_cuda_entries_must_be_listed_indices(
+    tmp_path, monkeypatch, caplog: pytest.LogCaptureFixture, entry: str, error: str
+) -> None:
+    """Visibility must spell an index as nvidia-smi lists it, so one card has one lock name: a configured entry that does not is refused, an ambient one is warned about and disabled."""
+    monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
+    with pytest.raises(GpuConfigurationError, match=error):
+        GpuPool.for_phase(make_experiment().phases[0], cuda_visible_devices=entry)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", entry)
+    with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
+        pool = GpuPool.for_phase(make_experiment().phases[0])
+    with pool.acquire() as assignment:
+        assert assignment.visible_devices == ""
+        assert assignment.lease_fds == ()
+    assert "Ambient CUDA_VISIBLE_DEVICES" in caplog.text
+    assert list(tmp_path.glob("gpu_*.lock")) == []
 
 
 def test_gpu_pool_skips_host_locked_gpu(tmp_path, monkeypatch) -> None:
-    """A second phasesweep process must not double-book a host-locked GPU."""
+    """A second phasesweep process must not double-book a host-locked GPU, whose lock the index names."""
     monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
-    lock_path = tmp_path / f"gpu_{GpuDevice('3', _TEST_UUID_MAP['3']).lock_name}.lock"
+    lock_path = tmp_path / "gpu_3.lock"
     holder_marker = "holder-pid\n"
     with open_lock_file(lock_path) as held:
         held.write(holder_marker)
@@ -259,7 +288,7 @@ def test_gpu_lease_survives_orchestrator_hard_exit(tmp_path, monkeypatch) -> Non
                     timeout=10.0,
                     attempt_dir=attempt_dir,
                     attempt_id="hard-exit-attempt",
-                    gpu_lease_fds=assignment.lease_fds,
+                    held_lock_fds=assignment.lease_fds,
                 )
         except BaseException:
             os._exit(1)
@@ -372,7 +401,7 @@ def test_trainer_inherits_no_lease_descriptor_and_closing_does_not_walk_the_limi
                     timeout=30.0,
                     attempt_dir=tmp_path,
                     attempt_id="fd-scrub",
-                    gpu_lease_fds=(high_fd,),
+                    held_lock_fds=(high_fd,),
                 )
         finally:
             os.close(high_fd)
@@ -382,128 +411,14 @@ def test_trainer_inherits_no_lease_descriptor_and_closing_does_not_walk_the_limi
     assert walks.exists() is not listing
 
 
-@pytest.mark.parametrize(
-    ("uuid", "ambient"),
-    [
-        ("GPU-32ad40d6-019f-386a-321d-3901216c78ad", False),
-        ("GPU-deadbeef", True),
-    ],
-    ids=["configured-index-blocks-explicit-uuid", "ambient-uuid-blocks-configured-index"],
-)
-def test_index_and_uuid_share_one_host_lock(tmp_path, monkeypatch, uuid, ambient) -> None:
-    """Configured indices and explicit or ambient UUIDs contend in both ownership directions."""
-    monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {"0": uuid}))
-    if ambient:
-        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", uuid)
-        by_uuid = GpuPool.for_phase(make_experiment().phases[0])
-    else:
-        by_uuid = GpuPool.for_phase(make_experiment(gpu_devices=[uuid]).phases[0])
-
-    by_index = GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
-    owner, waiter = (by_uuid, by_index) if ambient else (by_index, by_uuid)
-
-    with owner.acquire() as gid:
-        # The trainer still sees the token the operator configured.
-        assert gid.visible_devices == (uuid if ambient else "0")
-        with (
-            pytest.raises(TimeoutError, match="Wallclock deadline"),
-            waiter.acquire(deadline=time.monotonic() + 0.02),
-        ):
-            pass
-        assert len(list(tmp_path.glob("gpu_*.lock"))) == 1
-
-
-def test_mig_token_locks_on_the_mig_instance(tmp_path, monkeypatch) -> None:
-    """MIG instances lock on themselves; parent-GPU binding is a documented gap."""
-    monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
-    uuid = "GPU-deadbeef"
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {"0": uuid}))
-    mig_token = "MIG-GPU-deadbeef/3/0"
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_mig_uuid_set", lambda: {mig_token})
-
-    mig = GpuPool.for_phase(make_experiment(gpu_devices=[mig_token]).phases[0])
-    parent = GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
-
-    assert mig._devices[0].lock_identity == mig_token
-    with mig.acquire() as mig_gid, parent.acquire() as parent_gid:
-        assert mig_gid.visible_devices == mig_token
-        assert parent_gid.visible_devices == "0"
-
-
-@pytest.mark.parametrize(
-    ("uuid", "tokens", "error_match"),
-    [
-        pytest.param(
-            "GPU-2b234567-89ab-cdef-0123-456789abcdef",
-            [
-                "GPU-2b234567-89ab-cdef-0123-456789abcdef",
-                "gpu-2b234567-89ab-cdef-0123-456789abcdef",
-            ],
-            "resolve to 1 distinct physical GPU",
-            id="case-only-uuid-alias",
-        ),
-        pytest.param(
-            "GPU-32ad40d6-019f-386a-321d-3901216c78ad",
-            ["0", "GPU-32ad40d6-019f-386a-321d-3901216c78ad"],
-            "whole_node.*2 CUDA device token",
-            id="index-and-uuid-alias",
-        ),
-    ],
-)
-def test_whole_node_rejects_physical_gpu_aliases(
-    monkeypatch,
-    uuid: str,
-    tokens: list[str],
-    error_match: str,
-) -> None:
-    """Whole-node mode fails closed when tokens name one physical GPU."""
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {"0": uuid}))
-
-    with pytest.raises(RuntimeError, match=error_match):
-        GpuPool.for_phase(make_experiment(gpu_devices=tokens, gpu_policy="whole_node").phases[0])
-
-
 @pytest.mark.live
 @pytest.mark.skipif(shutil.which("nvidia-smi") is None, reason="nvidia-smi is not installed")
-def test_real_nvidia_smi_resolves_index_zero_to_a_uuid(monkeypatch) -> None:
-    """On real GPU hardware, index 0 locks under the UUID nvidia-smi reports for it."""
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory",
-        _real_detect_gpu_inventory,
-    )
-    uuid_map = _real_detect_gpu_inventory()[1]
-    if not uuid_map:
+def test_real_nvidia_smi_lists_index_zero(monkeypatch) -> None:
+    """On real GPU hardware, nvidia-smi lists index 0 in the spelling gpu_ids: [0] resolves to."""
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", _real_detect_gpu_indices)
+    indices = _real_detect_gpu_indices()
+    if not indices:
         pytest.skip("nvidia-smi is installed but reports no CUDA devices")
 
-    assert uuid_map["0"].startswith("GPU-")
-
-    pool = GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
-
-    assert pool._devices[0].visible_token == "0"
-    assert pool._devices[0].lock_identity == uuid_map["0"]
-    assert pool._devices[0].lock_identity == uuid_map["0"]
-
-
-@pytest.mark.parametrize(
-    "tokens",
-    [
-        ["MIG-aaa11111", "MIG-bbb22222"],
-        ["MIG-aaa11111", "GPU-bbb22222"],
-    ],
-)
-def test_whole_node_rejects_multi_device_worlds_containing_mig(
-    tokens: list[str], monkeypatch
-) -> None:
-    """MIG enumeration cannot guarantee that token count equals CUDA device count."""
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory",
-        lambda: ([], {"1": "GPU-bbb22222"}),
-    )
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_mig_uuid_set",
-        lambda: {"MIG-aaa11111", "MIG-bbb22222"},
-    )
-
-    with pytest.raises(RuntimeError, match="whole_node.*MIG tokens"):
-        GpuPool.for_phase(make_experiment(gpu_devices=tokens, gpu_policy="whole_node").phases[0])
+    assert indices[0] == "0"
+    assert GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])._devices == ["0"]

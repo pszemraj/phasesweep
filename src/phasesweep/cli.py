@@ -44,7 +44,7 @@ from phasesweep.config.run_overrides import (
 )
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.ledger import validate_ledger
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
+from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy, preview_busy
 from phasesweep.engine.paths import (
     _experiment_dir,
     _run_log_path,
@@ -105,7 +105,13 @@ from phasesweep.run_report import (
     phase_column,
 )
 from phasesweep.runtime.console import ConsoleHandler, held_warnings
-from phasesweep.runtime.files import atomic_create_text, entry_exists, private_atomic_write_text
+from phasesweep.runtime.files import (
+    LOCK_DIR_OVERRIDE_HIDES,
+    atomic_create_text,
+    entry_exists,
+    lock_dir_override,
+    private_atomic_write_text,
+)
 from phasesweep.runtime.json import (
     JsonObject,
     json_object,
@@ -116,11 +122,14 @@ from phasesweep.runtime.shutdown import (
     install_signal_handlers,
 )
 from phasesweep.runtime.terminal import (
+    INDENT,
     command_line,
     display_path,
+    fit_lines,
     paint,
     path_word,
     plural,
+    prose_width,
     terminal_width,
     use_color,
     wrap,
@@ -172,7 +181,8 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[Consol
     """Show a run's report and warnings on stderr, leave the rest to ``run.log``, restore on exit.
 
     :param bool verbose: Record ``DEBUG`` messages in ``run.log``; the console is unchanged.
-    :param bool dry_run: Print lines without the clock stamp, as the report of a plan has none.
+    :param bool dry_run: Print lines without the clock stamp, as the report of a plan has none,
+        and print the plan itself on stdout.
     :return Iterator[ConsoleHandler]: Context manager for the command's lifetime, yielding the
         handler so a command that loads an experiment can size the phase column.
     """
@@ -319,11 +329,15 @@ def _error_boundary() -> None:
         click.echo("Aborted.", err=True)
         sys.exit(_ABORT_EXIT)
     except ConfigError as exc:
-        click.echo(f"phasesweep: {exc}", err=True)
+        # Redirected output keeps each sentence on one line for the scripts that match on it.
+        width = prose_width(sys.stderr)
+        text = f"phasesweep: {exc}"
+        if width is not None:
+            text = "\n".join(fit_lines(str(exc), width, label="phasesweep:"))
+        click.echo(text, err=True)
         sys.exit(_USAGE_EXIT)
     except PhaseSweepError as exc:
-        # Redirected output keeps each sentence on one line for the scripts that match on it.
-        width = terminal_width(sys.stderr) if sys.stderr.isatty() else None
+        width = prose_width(sys.stderr)
         click.echo("\n".join(refusal_lines(exc, width, label="phasesweep:")), err=True)
         sys.exit(_RETRY_EXIT if exc.action is OperatorAction.RETRY else _FAILURE_EXIT)
     except OSError as exc:
@@ -425,9 +439,17 @@ def init(template: str, list_templates: bool, output: str) -> None:
     """
     if list_templates:
         names = _template_names()
-        width = max(len(name) for name in names)
+        column = max(len(name) for name in names)
+        room = prose_width(sys.stdout)
         for name in names:
-            click.echo(f"{name:<{width}}  {_template(name)[1]}")
+            lead = f"{name:<{column}}  "
+            purpose = _template(name)[1]
+            if room is None:
+                click.echo(lead + purpose)
+            else:
+                click.echo(
+                    "\n".join(wrap(purpose, room, indent=lead, subsequent_indent=" " * len(lead)))
+                )
         return
     expanded = Path(output).expanduser()
     if expanded.is_dir() or output.endswith(("/", os.sep)):
@@ -561,7 +583,6 @@ def report_objective_cmd(
 @click.option(
     "--dry-run",
     is_flag=True,
-    show_default=True,
     help=(
         "Print what a run would launch and one example command per phase, and refuse most of "
         "what a run would refuse over the recorded trials, without launching trials."
@@ -572,7 +593,6 @@ def report_objective_cmd(
     "-v",
     "--verbose",
     is_flag=True,
-    show_default=True,
     help="Record DEBUG messages in run.log; the console shows the same lines either way.",
 )
 def run(
@@ -697,6 +717,11 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
     created: list[CreatedKey] = []
 
     def assign(payload: dict[object, object]) -> None:
+        """Apply invocation settings and record any keys they create.
+
+        :param dict[object, object] payload: Parsed configuration edited before model validation.
+        :raises click.BadParameter: A setting cannot address a configuration value.
+        """
         for setting in settings:
             try:
                 new_key = apply_set(payload, setting)
@@ -747,6 +772,7 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
             validate_trial_targets(config)
             for phase, found in zip(config.phases, checked, strict=True):
                 check_gpus(config, phase, found)
+            preview_busy(config)
         unplaced: list[str] = []
         place_held_warnings(hold, checked, unplaced)
     width, color = terminal_width(sys.stdout), use_color(sys.stdout)
@@ -807,7 +833,7 @@ def explain(key: str | None, notes: bool) -> None:
         if key is not None:
             raise click.UsageError("--notes takes no KEY.")
         for line in reference_notes():
-            click.echo(line)
+            _echo_reference_line(line)
         return
     if key is None:
         _render_reference_index()
@@ -834,7 +860,23 @@ def explain(key: str | None, notes: bool) -> None:
             click.echo()
         click.echo(f"{entry.path}: {entry.signature}")
         for line in entry.comments:
-            click.echo(f"  {line}")
+            _echo_reference_line(line, indent=INDENT)
+
+
+def _echo_reference_line(line: str, *, indent: str = "") -> None:
+    """Print one line of reference prose, wrapped on a terminal and as written when redirected.
+
+    A wrapped line continues under itself, one indent step deeper. A line that holds a run of
+    spaces is an aligned table row, which keeps its natural width.
+
+    :param str line: One comment, rule or note, without its indent.
+    :param str indent: Prefix of the line, defaults to none.
+    """
+    width = prose_width(sys.stdout)
+    if width is None or "  " in line:
+        click.echo(indent + line)
+        return
+    click.echo("\n".join(fit_lines(line, width, indent=indent, hanging=INDENT)))
 
 
 def _render_rules(entries: Sequence[ReferenceEntry]) -> None:
@@ -845,7 +887,7 @@ def _render_rules(entries: Sequence[ReferenceEntry]) -> None:
     for rules in packaged_reference().rules_for(entries):
         click.echo(f"{rules.title}:")
         for line in rules.lines:
-            click.echo(f"  {line}")
+            _echo_reference_line(line, indent=INDENT)
         click.echo()
 
 
@@ -1458,6 +1500,17 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
     except CatalogError as exc:
         _refuse("mcp check", with_fix(exc, exc.suggestion))
     _echo_catalog_report(report)
+    override = lock_dir_override()
+    if override is not None:
+        click.echo("\nthis server's lock dir:")
+        click.echo(f"{INDENT}{override}")
+        for line in wrap(
+            LOCK_DIR_OVERRIDE_HIDES,
+            prose_width(sys.stdout),
+            indent=INDENT,
+            subsequent_indent=INDENT,
+        ):
+            click.echo(line)
     if not report.ok:
         ctx.exit(2)
 

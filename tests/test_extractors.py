@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import time
@@ -32,6 +33,56 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.runtime.json import canonical_json_sha256
 from tests.conftest import make_experiment, make_trial_context
+
+
+@pytest.mark.parametrize("reader", ["mlflow-summary", "wandb-summary", "wandb-position"])
+def test_tracker_cache_failure_keeps_its_directory_and_repair_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reader: str,
+) -> None:
+    """Summary reads preserve the unsent failure; advisory reads warn without losing the score."""
+    from phasesweep.errors import operator_step
+    from phasesweep.evidence.evaluation import _capture_mlflow, locate_objective_position
+    from phasesweep.runtime import remote_worker
+    from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
+    from tests.tracking_helpers import bind_mlflow_attempt
+
+    source = WandbExtractor(type="wandb", entity="e", project="p", metric_key="loss")
+    ctx = make_trial_context(tmp_path, wandb=source)
+    provenance = {}
+    if reader == "wandb-position":
+        monkeypatch.setattr(
+            "phasesweep.evidence.evaluation.poll_wandb_summary",
+            lambda **_: {"values": {"loss": 0.25}, "present_keys": [], "retrieved_at": "now"},
+        )
+        assert run_extractor(ctx, source, provenance=provenance) == 0.25
+    elif reader == "mlflow-summary":
+        _, ctx = bind_mlflow_attempt(tmp_path)
+
+    def full_disk(*_: object, **__: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(remote_worker, "private_atomic_write_text", full_disk)
+    if reader == "wandb-position":
+        locate_objective_position(ctx, source, provenance, 0.25, deadline=None)
+        message = caplog.text
+        assert provenance["source"]["evaluation"]["progress"]["value"] is None
+        assert "objective position not recorded" in message
+        assert WORKER_CACHE_STEP in message
+    else:
+        with pytest.raises(WorkerPreparationError) as caught:
+            if reader == "mlflow-summary":
+                _capture_mlflow(ctx, deadline=None)
+            else:
+                run_extractor(ctx, source)
+        message = str(caught.value)
+        assert operator_step(caught.value) == WORKER_CACHE_STEP
+    backend = reader.split("-", 1)[0]
+    assert str(remote_worker.worker_cache_directory(backend)) in message
+    assert "[Errno 28] No space left on device" in message
+    assert "Tracker request was not sent" in message
 
 
 def _wandb_poll(**kwargs):

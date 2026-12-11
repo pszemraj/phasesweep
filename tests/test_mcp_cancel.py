@@ -208,6 +208,22 @@ def test_cancel_decataloged_run_uses_launch_time_permission(
     assert not store.cleanup_uncertain_path(run_id).exists()
 
 
+def test_cancel_names_the_catalog_entry_that_failed_to_load(tmp_path: Path) -> None:
+    """Cancellation by a failed catalog ID gives the operator the catalog fix."""
+    config = write_srv_config(tmp_path, name="broken")
+    catalog = write_mcp_catalog(
+        tmp_path, {"broken": config}, cwd={"broken": tmp_path / "missing-cwd"}
+    )
+    app, _registry, _store = make_mcp_app(catalog)
+
+    result = call_mcp_tool(app, "cancel_run", {"run_id": "broken"})
+
+    assert result.isError
+    message = result.content[0].text
+    assert "experiment 'broken' failed to load from the catalog" in message
+    assert mcp_errors.CHECK_CATALOG_COMMAND in message
+
+
 @pytest.mark.parametrize(
     "declared_cancels",
     [

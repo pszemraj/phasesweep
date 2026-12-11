@@ -77,6 +77,9 @@ _STARTER_DRY_RUN_AT_80 = [
     "  artifact root TMP/runs/phasesweep_starter",
     "  storage TMP/runs/phasesweep_starter/study.journal",
     "  tracker        none",
+    "  lock dir TMP/phasesweep-locks",
+    f"{_PAD}PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock",
+    f"{_PAD}directory are not seen from here",
     "",
     "  phases",
     "    phase          trials  sampler  at a time  gpu   inherits",
@@ -122,7 +125,9 @@ def _paths_beside_labels(text: str, root: str) -> list[str]:
     :return list[str]: The lines.
     """
     plain = re.sub(r"\x1b\[[0-9;]*m", "", text).replace(root, "TMP")
-    return re.sub(r"(trainer cwd|artifact root|storage)\s+(?=TMP)", r"\1 ", plain).split("\n")
+    return re.sub(r"(trainer cwd|artifact root|storage|lock dir)\s+(?=TMP)", r"\1 ", plain).split(
+        "\n"
+    )
 
 
 def _refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> int:
@@ -188,13 +193,15 @@ def test_a_dry_run_wraps_its_lines_to_the_terminal_and_keeps_its_commands_whole(
 
     The example commands are meant to be copied, so they overrun the width on one line.
     """
+    # A path under HOME prints as ~/..., and the temp directory may sit under the invoking HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     config = tmp_path / "starter.yaml"
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
 
-    with terminal_stream("stderr", 80) as stderr:
+    with terminal_stream("stdout", 80) as stdout:
         assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
 
-    lines = _paths_beside_labels(stderr.text, str(tmp_path.resolve()))
+    lines = _paths_beside_labels(stdout.text, str(tmp_path.resolve()))
     starter = load_experiment(config)
     expected = [
         line.replace("{depth}", study_name(starter, "depth")) for line in _STARTER_DRY_RUN_AT_80
@@ -206,6 +213,8 @@ def test_validate_wraps_its_rows_under_their_labels_without_dict_syntax(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``validate`` prints the extractor as ``key value`` words and wraps each row under its label, a path whole."""
+    # A path under HOME prints as ~/..., and the temp directory may sit under the invoking HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     config = tmp_path / "starter.yaml"
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
 
@@ -237,6 +246,8 @@ def test_a_run_with_nothing_to_run_still_names_the_command_that_reads_the_result
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The replay's closing sentence is followed by the same ``Next:`` line a launching run prints."""
+    # The closing sentence is matched on one line, so the invoking terminal's width must not wrap it.
+    monkeypatch.setenv("COLUMNS", "500")
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=write_constant_trainer(tmp_path),
@@ -371,3 +382,88 @@ def test_a_printed_command_names_a_config_that_starts_with_a_dash_as_a_path(
     printed = capsys.readouterr().out.splitlines()[-1].removeprefix("Next: ")
     assert printed.startswith("phasesweep run ./-sweep.yaml --set")
     assert invoke_cli_boundary(shlex.split(printed)[1:], monkeypatch) == 0
+
+
+def _only_unbreakable_tokens_overflow(text: str, columns: int) -> bool:
+    """Whether every line wider than ``columns`` is a single token, such as a URL, that cannot break."""
+    return all(len(line.split()) <= 1 for line in text.split("\n") if len(line) > columns)
+
+
+@pytest.mark.parametrize(
+    ("args", "continuation"),
+    [(["explain", "trial_command"], "    "), (["explain", "--notes"], "  ")],
+)
+def test_explain_wraps_its_prose_under_itself_on_a_terminal_and_keeps_urls_whole(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    args: list[str],
+    continuation: str,
+) -> None:
+    """Comments, rules and notes wrap at 80 columns without losing a word, each continuation one step deeper."""
+    assert invoke_cli_boundary(args, monkeypatch) == 0
+    redirected = capsys.readouterr().out
+    assert max(map(len, redirected.split("\n"))) > 80
+
+    with terminal_stream("stdout", 80) as stdout:
+        assert invoke_cli_boundary(args, monkeypatch) == 0
+
+    assert _only_unbreakable_tokens_overflow(stdout.text, 80)
+    assert stdout.text.split() == redirected.split()
+    lines = stdout.text.split("\n")
+    assert len(lines) > len(redirected.split("\n"))
+    assert any(line.startswith(continuation) and line[len(continuation)] != " " for line in lines)
+
+
+def test_explain_keeps_an_aligned_table_row_at_its_natural_width_on_a_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A comment that aligns columns with runs of spaces is a table row, so wrapping it would scramble it."""
+    with terminal_stream("stdout", 60) as stdout:
+        assert invoke_cli_boundary(["explain", "override_format"], monkeypatch) == 0
+
+    assert any(
+        re.match(r"  hydra +\{overrides\} +flattened leaves", line)
+        for line in stdout.text.split("\n")
+    )
+
+
+def test_init_list_wraps_each_purpose_under_its_own_column_on_a_terminal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A purpose wider than the terminal continues under the purpose column; redirected, each template is one row."""
+    assert invoke_cli_boundary(["init", "--list"], monkeypatch) == 0
+    redirected = capsys.readouterr().out.splitlines()
+    assert max(map(len, redirected)) > 80
+
+    with terminal_stream("stdout", 80) as stdout:
+        assert invoke_cli_boundary(["init", "--list"], monkeypatch) == 0
+
+    lines = stdout.text.split("\n")
+    assert all(len(line) <= 80 for line in lines)
+    column = len("architectures") + 2
+    rows = [line for line in lines if line[:1] != " " and line]
+    assert [row.split()[0] for row in rows] == [row.split()[0] for row in redirected]
+    continuation = [line for line in lines if line.startswith(" ")]
+    assert continuation
+    assert all(line[:column].isspace() and not line[column].isspace() for line in continuation)
+    assert " ".join(stdout.text.split()) == " ".join(" ".join(redirected).split())
+
+
+def test_a_config_error_wraps_under_its_label_on_a_terminal_and_not_when_redirected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each line of the error wraps to stderr's width on a terminal; redirected, the message is as raised."""
+    monkeypatch.chdir(tmp_path)
+    Path("c.yaml").write_text("an_unknown_top_level_key_with_a_long_name: 1\n", encoding="utf-8")
+    assert invoke_cli_boundary(["validate", "c.yaml"], monkeypatch) == 2
+    redirected = capsys.readouterr().err
+    assert redirected.startswith("phasesweep: c.yaml: ")
+    assert max(map(len, redirected.split("\n"))) > 60
+
+    with terminal_stream("stderr", 60) as stderr:
+        assert invoke_cli_boundary(["validate", "c.yaml"], monkeypatch) == 2
+
+    assert _only_unbreakable_tokens_overflow(stderr.text, 60)
+    assert stderr.text.startswith("phasesweep: c.yaml: ")
+    assert stderr.text.split() == redirected.split()
+    assert any(line.startswith(" " * 12) for line in stderr.text.split("\n"))

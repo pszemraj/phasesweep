@@ -25,6 +25,7 @@ from phasesweep.engine.attempts import (
     _pending_evidence_refusal,
     _record_stale_trial_outcome,
     _trial_attempt,
+    artifact_gate_verdicts,
     read_finished_attempt,
 )
 from phasesweep.engine.errors import (
@@ -108,7 +109,8 @@ from phasesweep.engine.trial_dirs import (
     producing_attempts,
 )
 from phasesweep.errors import ProcessCleanupUncertainError
-from phasesweep.evidence.baseline import read_evidence_baseline
+from phasesweep.evidence.baseline import artifact_path, read_evidence_baseline
+from phasesweep.evidence.models import Gate
 from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
 
@@ -879,6 +881,49 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
     return read
 
 
+def _untested_artifact_gates(
+    experiment: Experiment, phase: Phase
+) -> Callable[[_Candidate], tuple[Gate, ...]]:
+    """Find the artifact gates a re-read cannot test, so a dry run and a run say so up front.
+
+    :param Experiment experiment: Current config, whose gates the re-read applies.
+    :param Phase phase: The phase.
+    :return Callable[[_Candidate], tuple[Gate, ...]]: Gives a kept attempt's artifact gates
+        that its measurement never judged, when it is read again and its directory is gone.
+    """
+    producing: dict[str, Experiment | None] = {}
+
+    def untested(candidate: _Candidate) -> tuple[Gate, ...]:
+        """Name the artifact gates the re-read of one kept attempt cannot test.
+
+        :param _Candidate candidate: The kept attempt filling a slot.
+        :return tuple[Gate, ...]: The gates, empty when it is not read again or none applies.
+        """
+        trial = candidate.owner.trial
+        if not candidate.rereads:
+            return ()
+        try:
+            record = _trial_attempt(trial, phase.name)
+        except ProcessCleanupUncertainError:
+            return ()
+        if record.generation_id is None:
+            return ()
+        if record.generation_id not in producing:
+            try:
+                producing[record.generation_id] = _load_generation_experiment(
+                    _experiment_dir(experiment), record.generation_id
+                )
+            except WinnerIntegrityError:
+                producing[record.generation_id] = None
+        launched = producing[record.generation_id]
+        if launched is None:
+            return ()
+        verdicts = artifact_gate_verdicts(trial, record, producing=launched, reading=experiment)
+        return () if verdicts is None else verdicts.untested
+
+    return untested
+
+
 def _evidence_reader(
     experiment: Experiment,
     phase: Phase,
@@ -1026,17 +1071,29 @@ class Adoption:
     interrupted: int = 0
     #: The distinct reading settings the adopted attempts' studies recorded.
     readings: list[object] = field(default_factory=list)
+    #: Re-reads with an artifact gate their measurement never judged and a trial directory gone.
+    untested: int = 0
+    #: Those gates, as ``<type> <path>``.
+    untested_gates: list[str] = field(default_factory=list)
 
     @property
     def total(self) -> int:
         """Return the number of rows appended."""
         return self.rereads + self.carried + self.failures + self.interrupted
 
-    def count(self, step: Adopt) -> None:
+    def count(self, step: Adopt, untested: Sequence[Gate] = ()) -> None:
         """Count one adopted row.
 
         :param Adopt step: The row and the attempt it came from.
+        :param Sequence[Gate] untested: Artifact gates the re-read cannot test, from
+            :func:`_untested_artifact_gates`, defaults to none.
         """
+        if untested:
+            self.untested += 1
+            for gate in untested:
+                label = f"{gate.type} {artifact_path(gate)}"
+                if label not in self.untested_gates:
+                    self.untested_gates.append(label)
         candidate = step.candidate
         study = candidate.owner.study if candidate.recorded is None else candidate.recorded[0]
         identity = _recorded_identity(study)
@@ -1074,9 +1131,20 @@ class Adoption:
         parts = []
         keep = "keep" if planned else "kept"
         if self.rereads:
+            notes = [] if planned else [f"{self.changed} changed outcome"]
+            if self.untested:
+                whose = (
+                    "its trial directory is"
+                    if self.untested == 1
+                    else "their trial directories are"
+                )
+                notes.append(
+                    f"{self.untested} {'cannot' if planned else 'could not'} pass "
+                    f"{', '.join(self.untested_gates)}: {whose} gone"
+                )
             parts.append(
                 f"re-read {plural(self.rereads, 'kept trial')} from other reading studies"
-                + ("" if planned else f" ({self.changed} changed outcome)")
+                + (f" ({'; '.join(notes)})" if notes else "")
             )
         if self.carried:
             parts.append(f"{keep} {plural(self.carried, 'finished trial')} as recorded")
@@ -1341,6 +1409,7 @@ def adopt_kept_attempts(
     if pool:
         mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
         read = _evidence_reader(experiment, phase, study, others, deadline, reader_generation_id)
+        untested = _untested_artifact_gates(experiment, phase)
         held: list[Adopt] = []
 
         def flush(launch_follows: bool) -> None:
@@ -1351,7 +1420,7 @@ def adopt_kept_attempts(
             if held:
                 row = held.pop()
                 _write_adopted(study, row, launch_follows=launch_follows)
-                adoption.count(row)
+                adoption.count(row, untested(row.candidate))
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
@@ -1526,6 +1595,7 @@ def plan_adoption(
         return None
     projections = []
     replay = None
+    untested = _untested_artifact_gates(experiment, phase)
     for assumed in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL):
         mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
         if not _compatible_studies(experiment, phase, mirror, others):
@@ -1547,7 +1617,7 @@ def plan_adoption(
                 if isinstance(step, Launch):
                     asked = step.asked
                 else:
-                    adoption.count(step)
+                    adoption.count(step, untested(step.candidate))
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
             partial = carry_partial_decision(left, replay)
             projections.append((left, adoption, 0, 0, partial))
@@ -1574,7 +1644,7 @@ def plan_adoption(
         ):
             if isinstance(step, Adopt):
                 if first is None:
-                    adoption.count(step)
+                    adoption.count(step, untested(step.candidate))
                     last = step
                 abort = step.abort
                 unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES

@@ -13,11 +13,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from phasesweep.config.common import ConfigInt, _validate_safe_name
+from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
 from phasesweep.config.io import (
     describe_validation_error,
     load_experiment_bytes,
@@ -25,40 +24,49 @@ from phasesweep.config.io import (
 )
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.locking import (
+    BUSY_PROBE_ERRORS,
+    BUSY_PROBE_FAILED,
+    probe_launch_locks,
+    unwritable_launch_directory,
+)
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.study_policy import _require_launch_target
-from phasesweep.errors import operator_step
+from phasesweep.errors import PhaseSweepError, operator_step
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
     CatalogEntryInvalidError,
     CatalogError,
-    RunCapacityUnknownError,
+    RunStateUnknownError,
     StateDirChangedError,
     UnknownExperimentError,
 )
 from phasesweep.mcp.runs import (
     _MAX_RUN_ID_LENGTH,
     FRESH_STATE_DIR_STEP,
+    DamagedStateError,
     RunStore,
     UnsupportedStateFormatError,
+    ends_like_minted_run_id,
 )
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
-    UnsafePrivatePathError,
     file_sha256,
     journal_file_path,
     require_supported_runtime,
     storage_locator,
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
-from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
+from phasesweep.runtime.reaper import (
+    READABLE_PID_NAMESPACE_STEP,
+    read_pid_namespace,
+    read_proc_starttime,
+)
 from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
-VisibleParamsPolicy: TypeAlias = Literal["none", "all"] | list[str]
-
-_STATE_DIR_STEP = "set state_dir to a writable directory path (owner-only; not a file or symlink)"
+_STATE_DIR_STEP = "set state_dir to a directory path this user can write, not a file"
 
 
 def require_supported_mcp_host() -> None:
@@ -81,7 +89,7 @@ def require_supported_mcp_host() -> None:
     if read_pid_namespace() is None:
         raise CatalogError(
             "the phasesweep MCP server cannot read its own PID namespace",
-            suggestion="run the MCP server where its own host PID namespace can be read",
+            suggestion=READABLE_PID_NAMESPACE_STEP,
         )
 
 
@@ -124,14 +132,20 @@ class _Entry(_CatalogModel):
 
         :param str value: Operator-authored catalog id.
         :return str: The validated id.
-        :raises ValueError: If the id is not ``[A-Za-z0-9_-]+`` or the run ids minted from it
-            would be longer than a run id may be.
+        :raises ValueError: If the id is not ``[A-Za-z0-9_-]+``, the run ids minted from it
+            would be longer than a run id may be, or it ends like a minted run id.
         """
         limit = _MAX_RUN_ID_LENGTH - len(RunStore.new_run_id(""))
         if len(_validate_safe_name("catalog id", value)) > limit:
             raise ValueError(
                 f"catalog id {value!r} has {len(value)} characters, but at most {limit} fit in "
                 "the run ids minted from it; shorten the id"
+            )
+        if ends_like_minted_run_id(value):
+            # Tools read a reference equal to a catalog id as that experiment's sweep on disk.
+            raise ValueError(
+                f"catalog id {value!r} ends in '-' and 32 hex digits, as the run ids minted "
+                "for every entry do, so a tool could not tell it from a run id; rename it"
             )
         return value
 
@@ -157,7 +171,6 @@ class _Catalog(_CatalogModel):
     """Top-level catalog file: a server state dir plus one or more entries."""
 
     state_dir: Path
-    max_concurrent_runs: ConfigInt = Field(default=1, ge=1)
     experiments: list[_Entry] = Field(min_length=1)
 
 
@@ -275,14 +288,14 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
                     if record.run_id is None or not store.is_pre_spawn_orphan(record.run_id)
                 }
             if blocking:
-                raise CatalogError(str(RunCapacityUnknownError(blocking)))
+                raise CatalogError(str(RunStateUnknownError(blocking)))
     except UnsupportedStateFormatError as exc:
         raise CatalogError(
             f"state_dir is not usable: {exc}", suggestion=FRESH_STATE_DIR_STEP
         ) from exc
     except ValueError as exc:
         raise CatalogError(f"state_dir is not usable: {resolved}: {exc}") from exc
-    except (UnsafeLockPathError, UnsafePrivatePathError) as exc:
+    except (UnsafeLockPathError, DamagedStateError) as exc:
         # These name their own path, and a damaged layout carries its restore step.
         raise CatalogError(
             f"state_dir is not usable: {exc}",
@@ -522,6 +535,21 @@ def _load_catalog_entries(
                         raise CatalogError(
                             f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
                         ) from exc
+                    # The same probe a dry run reports, since a launch would refuse on it.
+                    try:
+                        probe_launch_locks(registered.experiment)
+                    except BUSY_PROBE_ERRORS as exc:
+                        raise CatalogError(
+                            f"{entry.id!r}: {BUSY_PROBE_FAILED % exc}",
+                            suggestion=(
+                                operator_step(exc) if isinstance(exc, PhaseSweepError) else None
+                            ),
+                        ) from exc
+                    unwritable = unwritable_launch_directory(registered.experiment)
+                    if unwritable is not None:
+                        raise CatalogError(
+                            f"{entry.id!r}: {unwritable}", suggestion=operator_step(unwritable)
+                        )
                 # Last, so a refused entry leaves its namespaces to a later valid one.
                 _claim_catalog_entry_identity(registered, namespace_owners, storage_owners)
         except CatalogError as exc:
@@ -563,7 +591,6 @@ class Registry:
     """Loaded catalog, including failures retained for retry and cancellation."""
 
     state_dir: Path
-    max_concurrent_runs: int
     catalog_path: Path
     catalog_sha256: str
     failures: tuple[CatalogCheckEntry, ...]
@@ -631,7 +658,6 @@ class Registry:
         return cls(
             state_dir=state_dir,
             _items=items,
-            max_concurrent_runs=catalog.max_concurrent_runs,
             catalog_path=catalog_path.absolute(),
             catalog_sha256=catalog_sha256,
             failures=failures,

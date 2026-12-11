@@ -14,15 +14,55 @@ from phasesweep.mcp.runs import UnreadableRecord
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 from phasesweep.runtime.terminal import command_line, plural
 
-_MAX_CAPACITY_BLOCKING_RUN_IDS = 5
 _MAX_LISTED_UNREADABLE_RECORDS = 5
 
 CatalogReloadRefusal: TypeAlias = Literal["invalid", "state_dir_changed"]
 
 #: What the next launch does with an experiment whose run ended early, for a run that stopped.
 NEW_RUN_RESUMES = "a new run of this experiment keeps its finished trials"
+
+
+def sweeps_running_text(
+    blockers: Sequence[tuple[str | None, str]], *, recovery_required: Collection[str] = ()
+) -> str:
+    """Name the sweeps a launch would compete with and the two ways out, for the agent.
+
+    :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if it is
+        one of this state's runs, and its experiment.
+    :param Collection[str] recovery_required: Run ids among the blockers whose runner died
+        before its cleanup was confirmed, which only operator recovery ends.
+    :return str: The refusal.
+    """
+    named = ", ".join(
+        f"experiment {experiment!r}" if run_id is None else f"run_id {run_id!r} ({experiment!r})"
+        for run_id, experiment in blockers
+    )
+    one = len(blockers) <= 1
+    follow = " await_run follows a run_id." if any(run_id for run_id, _ in blockers) else ""
+    recover = ", ".join(repr(run_id) for run_id, _ in blockers if run_id in recovery_required)
+    if recover:
+        follow += (
+            f" For a run that needs recovery ({recover}), ask the operator to "
+            f"{recover_run_step('RUN_ID')}."
+        )
+    return (
+        f"Another sweep is running on this machine{f': {named}' if named else ''}; two sweeps "
+        f"compete for the same GPUs and memory. Launch again once "
+        f"{'it ends' if one else 'they end'}.{follow} Or ask the operator to set "
+        "`allow_concurrent_sweeps: true` in this experiment's config and give each sweep its "
+        "own `gpu_ids`; never edit the config yourself."
+    )
+
+
 #: The operator-side refusal when the launch lock is held: ``mcp check`` and recover-run.
 LAUNCH_LOCK_BUSY = "another MCP launch or recovery holds the launch lock"
+#: The agent's way out of an experiment lock another process holds, which the launch's probe and
+#: the runner's own acquisition both report.
+EXPERIMENT_LOCK_HELD = (
+    "Another process holds this experiment's lock. Launch again once it ends: get_latest_run "
+    "finds it, whether an MCP run or a sweep started outside MCP, and await_run follows it; MCP "
+    "cannot cancel a CLI operation."
+)
 
 #: The operator's step for a published result an agent cannot use, by ``publication_integrity``
 #: verdict, after "ask the operator to".
@@ -40,16 +80,19 @@ CHECK_CATALOG_COMMAND = (
 )
 
 
-def recover_run_step(run_id: str, *, outside_sandbox: bool = False) -> str:
+def recover_run_step(run_id: str) -> str:
     """Return the operator's whole ``recover-run`` step for one run, to follow "ask the operator to".
 
+    A host shell outside any sandbox settles a run wherever it was launched: it observes a
+    host-launched runner and alone can prove a sandbox-launched run's processes gone.
+
     :param str run_id: Run to recover, or the placeholder ``RUN_ID`` for several.
-    :param bool outside_sandbox: The run's processes are in another PID namespace, which only
-        a shell outside every sandbox can prove gone.
     :return str: A lower-case clause ending without a full stop.
     """
-    where = "on the server host, outside any sandbox" if outside_sandbox else "on the server host"
-    return f"run {recover_run_command(run_id)} {where}, then repeat it with `--confirm`"
+    return (
+        f"run {recover_run_command(run_id)} on the server host, outside any sandbox, then "
+        "repeat it with `--confirm`"
+    )
 
 
 def run_log_reference(run_id: str) -> str:
@@ -85,6 +128,21 @@ def live_runner_step(pid: int | None, pgid: int | None, run_id: str) -> str:
     )
 
 
+def _runner_stop_clause(run_id: str, pid: int | None) -> str:
+    """Name the host command that signals a run's runner, by PID only where that number holds.
+
+    :param str run_id: Run id to verify in the runner's command line.
+    :param int | None pid: Recorded runner PID, if observable in this namespace.
+    :return str: A lower-case clause naming the operator and the command.
+    """
+    runner = f"runner.py --run-id {run_id}"
+    if pid is not None and in_initial_pid_namespace():
+        step = f"check that `ps -p {pid} -o args=` shows `{runner}`, then run `kill -TERM {pid}`"
+    else:
+        step = f"find the PID of `{runner}` in `ps -A -o pid=,args=` and run `kill -TERM PID`"
+    return f"the operator can {step} from a host shell"
+
+
 def runner_stop_step(run_id: str, pid: int | None) -> str:
     """Give the operator a host command that signals the runner handling cancellation.
 
@@ -92,12 +150,22 @@ def runner_stop_step(run_id: str, pid: int | None) -> str:
     :param int | None pid: Recorded runner PID, if observable in this namespace.
     :return str: The operator's stop instruction.
     """
-    runner = f"runner.py --run-id {run_id}"
-    if pid is not None and in_initial_pid_namespace():
-        step = f"check that `ps -p {pid} -o args=` shows `{runner}`, then run `kill -TERM {pid}`"
-    else:
-        step = f"find the PID of `{runner}` in `ps -A -o pid=,args=` and run `kill -TERM PID`"
-    return f"To stop this run, the operator can {step} from a host shell."
+    return f"To stop this run, {_runner_stop_clause(run_id, pid)}."
+
+
+def foreign_runner_step(run_id: str) -> str:
+    """Refuse to signal a live runner started in another sandbox, naming the operator's way to stop it.
+
+    Its recorded PID is numbered in that sandbox, so nothing here may signal it. Cancel, a
+    refused cancel's stop step and recover-run all give this sentence for such a runner.
+
+    :param str run_id: Run whose runner holds its lease in another PID namespace.
+    :return str: One sentence.
+    """
+    return (
+        f"Run {run_id!r} was started in another sandbox, so its runner cannot be signalled from "
+        f"here; to stop it, {_runner_stop_clause(run_id, None)}."
+    )
 
 
 class CatalogError(Exception):
@@ -167,6 +235,51 @@ class UnknownRunError(McpToolError):
         )
 
 
+class OutsideSweepCancelRefusedError(McpToolError):
+    """Raised when cancellation names an experiment's sweep on disk, which no MCP run started."""
+
+    def __init__(self, experiment_id: str) -> None:
+        """Refuse to stop a sweep this server did not start.
+
+        :param str experiment_id: Catalog id passed as the run id.
+        """
+        super().__init__(
+            f"{experiment_id!r} names the experiment's sweep on disk, which this server did not "
+            "start and cannot stop. Nothing was signalled; do not retry. The operator stops it "
+            "with Ctrl-C in the shell that runs it, or SIGTERM to its `phasesweep run` process."
+        )
+
+
+class NeverRunError(McpToolError):
+    """Raised when a read names an experiment whose sweep never ran, by MCP or outside it."""
+
+    def __init__(self, experiment_id: str) -> None:
+        """Say there is nothing to read.
+
+        :param str experiment_id: Catalog id passed as the run id.
+        """
+        super().__init__(
+            f"experiment {experiment_id!r} has never run: it has no MCP run and no sweep on "
+            "disk. Report that; launch it only at the user's request."
+        )
+
+
+class LockProbeUnavailableError(McpToolError):
+    """Raised when a read cannot probe whether a sweep outside MCP holds an experiment's lock."""
+
+    def __init__(self, experiment_id: str) -> None:
+        """Name the access the server needs to the experiment's lock file.
+
+        :param str experiment_id: Catalog id whose lock could not be probed.
+        """
+        super().__init__(
+            f"cannot tell whether experiment {experiment_id!r} has a sweep running outside MCP: "
+            "this server cannot read the experiment's lock file. Ask the operator to restore "
+            "this server's access to the experiment's `workdir` and `storage` journal; do not "
+            "retry until they do."
+        )
+
+
 class InvalidPhaseError(McpToolError):
     """Raised when a ``from_phase`` is not a declared phase of the experiment."""
 
@@ -191,8 +304,8 @@ class PermissionDeniedError(McpToolError):
         :param str action: Forbidden action name.
         :param str experiment_id: Catalog id whose permissions denied the action.
         :param str | None stop_step: For a refused cancel of a running run, the operator's
-            route to stop it from :func:`runner_stop_step`, or the run's recovery step when
-            its runner is gone.
+            route to stop it from :func:`runner_stop_step` or :func:`foreign_runner_step`, or
+            the run's recovery step when its runner is gone.
         """
         # Launch-time permission caps cancellation, so a later catalog grant cannot reach
         # a run launched without it. An edit is read only from a catalog whose every entry
@@ -295,97 +408,62 @@ class RunPersistentStateUnavailableError(McpToolError):
 
 
 class ExperimentBusyError(McpToolError):
-    """Raised when a second launch is attempted while a run is already live."""
+    """Raised when a launch is attempted while a run is live or another process holds the lock."""
 
     def __init__(
         self,
         experiment_id: str,
-        run_id: str,
+        run_id: str | None,
         *,
         recovery_required: bool = False,
-        runner_observable: bool = True,
     ) -> None:
         """Create an experiment-busy tool error.
 
         :param str experiment_id: Catalog id that already has a live run.
-        :param str run_id: Existing live run id blocking a new launch.
-        :param bool recovery_required: Whether the blocker requires operator recovery,
-            including an unobservable runner whose heartbeat is stale.
-        :param bool runner_observable: Whether this server can verify runner liveness.
+        :param str | None run_id: Existing live MCP run id blocking a new launch, or ``None``
+            when no MCP run of this server holds the experiment's lock, such as a CLI sweep.
+        :param bool recovery_required: Whether the blocker requires operator recovery.
         """
-        step = recover_run_step(run_id, outside_sandbox=not runner_observable)
+        if run_id is None:
+            super().__init__(f"experiment {experiment_id!r} is busy. {EXPERIMENT_LOCK_HELD}")
+            return
         if recovery_required:
-            advice = f" that needs operator recovery: ask the operator to {step}."
+            advice = (
+                f" that needs operator recovery: ask the operator to {recover_run_step(run_id)}."
+            )
         else:
             advice = (
                 ". If you just launched and lost the response, this is likely that run; "
                 "monitor it with await_run."
             )
-            if not runner_observable:
-                advice += (
-                    " This server cannot verify its runner (another PID namespace); if "
-                    f"progress stops, ask the operator to {step}."
-                )
         super().__init__(
             f"experiment {experiment_id!r} already has a running sweep (run_id {run_id!r}){advice}"
         )
 
 
-class ConcurrencyLimitError(McpToolError):
-    """Raised when launching would exceed the server's max concurrent runs."""
+class SweepsRunningError(McpToolError):
+    """Raised when a launch would start beside another sweep and its config does not opt in."""
 
     def __init__(
-        self,
-        running: int,
-        limit: int,
-        blocking_run_ids: Sequence[str],
-        *,
-        recovery_required_run_ids: Sequence[str] = (),
-        unobservable_run_ids: Sequence[str] = (),
+        self, blockers: Sequence[tuple[str | None, str]], *, recovery_required: Collection[str] = ()
     ) -> None:
-        """Create a concurrency-limit tool error.
+        """Name the running sweeps and the two ways out.
 
-        :param int running: Number of currently live runs.
-        :param int limit: Configured maximum number of concurrent runs.
-        :param Sequence[str] blocking_run_ids: Live run ids the agent can await.
-        :param Sequence[str] recovery_required_run_ids: Blockers requiring operator
-            recovery, including unobservable runners whose heartbeat is stale.
-        :param Sequence[str] unobservable_run_ids: Blockers with unverifiable runner liveness.
+        :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if
+            it is one of this state's runs, and its experiment.
+        :param Collection[str] recovery_required: Blocking run ids that need operator recovery.
         """
-        recovery_ids = set(recovery_required_run_ids)
-        ordered = sorted(
-            dict.fromkeys(blocking_run_ids), key=lambda run_id: run_id not in recovery_ids
-        )
-        shown = ordered[:_MAX_CAPACITY_BLOCKING_RUN_IDS]
-        blockers = ", ".join(repr(run_id) for run_id in shown)
-        omitted = max(0, running - len(shown))
-        omitted_note = f" ({omitted} more active)" if omitted else ""
-        unobservable_ids = set(unobservable_run_ids)
-        if recovery_ids:
-            needs_recovery = ", ".join(repr(run_id) for run_id in shown if run_id in recovery_ids)
-            step = recover_run_step("RUN_ID", outside_sandbox=bool(unobservable_ids & recovery_ids))
-            advice = (
-                f"Ask the operator to {step} for each run that needs recovery: {needs_recovery}."
-            )
-        else:
-            advice = "Call await_run on one, and launch again once it is terminal."
-        if unobservable_ids - recovery_ids:
-            step = recover_run_step("RUN_ID", outside_sandbox=True)
-            advice += (
-                " This server cannot verify blockers in another PID namespace; if one stops "
-                f"making progress, ask the operator to {step}."
-            )
-        super().__init__(
-            f"concurrency limit reached (max_concurrent_runs={limit}); blocking run_ids: "
-            f"{blockers}{omitted_note}. {advice}"
-        )
+        super().__init__(sweeps_running_text(blockers, recovery_required=recovery_required))
 
 
-class RunCapacityUnknownError(McpToolError):
-    """Raised when persisted run records cannot prove launch capacity."""
+class RunStateUnknownError(McpToolError):
+    """Raised when persisted run records cannot show which runs are live."""
 
     def __init__(self, unreadable: Collection[UnreadableRecord]) -> None:
-        """Create a fail-closed capacity error without exposing state paths.
+        """Create a fail-closed launch refusal without exposing state paths.
+
+        An unreadable record may belong to a dead runner whose trials still run, which neither
+        the experiment lock nor a sweep marker shows, so no launch may start beside it.
 
         :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records
             that are not abandoned launch preparations.
@@ -415,7 +493,7 @@ class RunCapacityUnknownError(McpToolError):
                 f"state directory{file_note}."
             )
         super().__init__(
-            "cannot prove launch capacity: the MCP state has "
+            "cannot tell which runs are live: the MCP state has "
             f"{plural(len(unreadable), 'unreadable or orphaned run record')}.{remaining} "
             "Do not retry."
         )
@@ -461,19 +539,16 @@ class RunLaunchUnsettledError(McpToolError):
 
 
 class RunNamespaceMismatchError(McpToolError):
-    """Raised when cancellation targets a runner recorded in another PID namespace."""
+    """Raised when cancellation targets a live runner started in another sandbox."""
 
     def __init__(self, run_id: str) -> None:
-        """Create a PID-namespace cancellation error.
+        """Create the cancellation refusal for a runner this server cannot signal.
 
-        :param str run_id: Run id whose runner this server cannot signal.
+        :param str run_id: Run id whose runner holds its lease in another PID namespace.
         """
-        step = recover_run_step(run_id, outside_sandbox=True)
         super().__init__(
-            f"run {run_id!r} was launched in another PID namespace, so nothing was signalled. "
-            "Do not retry cancellation. If get_run_status reports recovery_required, stop "
-            f"monitoring and ask the operator to {step}; otherwise keep monitoring with "
-            "await_run: only the operator can cancel it, from the environment that launched it."
+            f"{foreign_runner_step(run_id)} Nothing was signalled; do not retry cancellation, "
+            "and keep monitoring it with await_run."
         )
 
 

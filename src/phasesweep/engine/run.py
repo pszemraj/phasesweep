@@ -24,7 +24,7 @@ import phasesweep.engine.paths as path_ops
 import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
-from phasesweep.config.common import _validate_safe_name
+from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
 from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload, plan_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
@@ -72,7 +72,8 @@ from phasesweep.run_report import (
     winner_line,
 )
 from phasesweep.runtime.console import WarningHold, held_warnings
-from phasesweep.runtime.files import ensure_artifact_dir, require_supported_runtime
+from phasesweep.runtime.files import lock_dir_override_notice, require_supported_runtime
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     service_pending_shutdown,
@@ -145,6 +146,7 @@ def run_experiment(
     publication_hook: PublicationHook | None = None,
     generation_id: str | None = None,
     config_file: Path | None = None,
+    visible_params_at_launch: VisibleParamsPolicy | None = None,
 ) -> dict[str, Winner]:
     """Run the ordered phases and return their winners.
 
@@ -155,6 +157,8 @@ def run_experiment(
     :param PublicationHook | None publication_hook: Sidecar around the publication commit.
     :param str | None generation_id: Invocation identity, generated if omitted.
     :param Path | None config_file: Sweep config file, left out of the trainer code revision.
+    :param VisibleParamsPolicy | None visible_params_at_launch: MCP launch policy recorded
+        with a claimed generation, or ``None`` for an invocation without one.
     :return dict[str, Winner]: Winners in declaration order; a dry run may return placeholders.
     :raises NoFeasibleTrialError: A phase exhausted its failure limit or has no feasible trial.
     :raises UnsafeProcessCleanupError: A trial's process group may still be alive.
@@ -163,6 +167,8 @@ def run_experiment(
     :raises PhaseSweepShutdown: A shutdown arrived during the run or its MLflow mirroring.
     :raises TrialEvidenceMissingError: A candidate's evidence or objective source changed.
     :raises RunRequestError: The supplied generation id already exists.
+    :raises ConcurrentSweepError: Another sweep runs on this machine and the config does not
+        set ``allow_concurrent_sweeps``.
     :raises PhaseSweepError: Preflight, storage, publication, or recovery refused the run.
     :raises RuntimeError: An engine invariant failed.
     :raises ValueError: The generation ID is unsafe or too long for MLflow, or the resume
@@ -199,9 +205,12 @@ def run_experiment(
         raise ValueError(
             f"MLflow generation IDs can have at most {MLFLOW_GENERATION_ID_MAX_LENGTH} characters."
         )
+    # The experiment lock comes first, so a second run of the same experiment is refused as
+    # busy before the sweep guard could name the experiment as the sweep it competes with.
     with (
         signal_handler_scope(),
         locking_ops._experiment_lock(experiment),
+        locking_ops.sweep_marker(experiment, generation_id=requested_generation_id),
         contextlib.ExitStack() as run_stack,
     ):
         try:
@@ -226,7 +235,6 @@ def run_experiment(
                 claimed.studies,
                 from_phase=from_phase,
             )
-        ensure_artifact_dir(path_ops._experiment_dir(experiment))
         run_stack.enter_context(artifact_io._file_log_handler(path_ops._run_log_path(experiment)))
         # The line carries no command line or ``--set`` value, which can hold credentials.
         run_started = time.monotonic()
@@ -236,11 +244,15 @@ def run_experiment(
             os.getpid(),
             "" if from_phase is None else f", from phase {from_phase}",
         )
+        override = lock_dir_override_notice()
+        if override is not None:
+            log.info("Run uses %s", override)
         generation = generation_ops.InvocationGeneration(
             experiment,
             requested_id=requested_generation_id,
             from_phase=from_phase,
             config_file=config_file,
+            visible_params_at_launch=visible_params_at_launch,
         )
         generation_id = generation.generation_id
         terminal_error: BaseException | None = None
@@ -295,7 +307,9 @@ def run_experiment(
             control_error: BaseException | None = None
             if generation.claimed:
                 reconciliation = attempt_ops._PreflightCleanupReport()
-                if isinstance(exc, (TrackingTargetUnavailableError, PhaseTimeoutError)):
+                if isinstance(
+                    exc, (TrackingTargetUnavailableError, PhaseTimeoutError, WorkerPreparationError)
+                ):
                     reconciliation.unreadable_tracker = str(exc)
                 try:
                     guard_ops._preflight_existing_studies(
@@ -564,11 +578,7 @@ def _run_experiment_inner(
     preview_context = ""
 
     if dry_run:
-        try:
-            busy = locking_ops.experiment_is_busy(experiment)
-        except locking_ops.BUSY_PROBE_ERRORS as exc:
-            log.warning("could not check whether the experiment is active: %s", exc)
-            busy = None
+        busy = locking_ops.preview_busy(experiment)
         if busy is not False:
             preview_context = "as a hypothetical restart, "
         if busy:

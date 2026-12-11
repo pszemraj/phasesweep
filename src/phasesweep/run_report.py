@@ -329,8 +329,6 @@ def _phase_plans(experiment: Experiment, room: int) -> list[str]:
         gpu = f"gpu {phase.gpu_policy}"
         if phase.gpu_ids is not None:
             gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
-        elif phase.gpu_devices is not None:
-            gpu += f" devices {','.join(phase.gpu_devices)}"
         gpus.append(gpu)
     trials = [
         f"{phase.n_trials:>{trials_width},} {'trial' if phase.n_trials == 1 else 'trials'}"
@@ -470,7 +468,6 @@ def summary(
     counts: Mapping[str, PhaseCounts],
     winners: Mapping[str, Winner],
     from_phase: str | None,
-    written_root: str,
     written: Sequence[str],
     next_command: str,
     show_winners_command: str,
@@ -489,8 +486,7 @@ def summary(
         summary, which draws no phase block, still ends with the ways-out line when any carried one.
     :param str | None from_phase: The phase ``--from-phase`` started at; earlier phases are
         reported as skipped.
-    :param str written_root: The directory the written files are under, as shown.
-    :param Sequence[str] written: The files this run wrote, relative to ``written_root``.
+    :param Sequence[str] written: The files this run wrote, each as :func:`display_path` spells it.
     :param str next_command: The command that reads the result.
     :param str show_winners_command: The ``show-winners`` command a flagged winner and the
         closing ways-out line point to.
@@ -584,11 +580,9 @@ def summary(
                 pad + paint(display_path(path), "path", color=color) for path in counted.winner_dirs
             )
     if written:
-        heading = paint("Written under", "label", color=color) + " "
-        root = path_lines(
-            heading, written_root, width, visible=len("Written under "), under=INDENT, color=color
-        )
-        lines.extend(["", *root, *(INDENT + paint(path, "path", color=color) for path in written)])
+        # Each path is a line of its own, never wrapped, so a person or agent can copy it.
+        lines.extend(["", paint("Written", "label", color=color)])
+        lines.extend(INDENT + paint(path, "path", color=color) for path in written)
     return [*lines, "", next_line, *ways_out]
 
 

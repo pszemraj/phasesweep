@@ -407,14 +407,12 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
     )
     warnings.extend(_baseline_warnings(experiment))
     explicit_devices = [
-        repr(phase.name)
-        for phase in experiment.phases
-        if phase.gpu_ids is not None or phase.gpu_devices is not None
+        repr(phase.name) for phase in experiment.phases if phase.gpu_ids is not None
     ]
     if sys.platform == "darwin" and explicit_devices:
         warnings.append(
             f"CUDA inventory check for phases {', '.join(explicit_devices)} is deferred on macOS. "
-            "Validate and dry runs check the listed gpu_ids/gpu_devices without probing NVIDIA. "
+            "Validate and dry runs size the pool from the listed gpu_ids without probing NVIDIA. "
             "The Linux host checks its inventory, and a run on macOS refuses the list."
         )
     listed = experiment.execution.inherit_env
@@ -608,7 +606,7 @@ class Observation(_NamedExtractor):
 GpuPolicy = Literal["single_per_trial", "whole_node", "none"]
 
 _RESERVED_PHASE_NAMES = frozenset({"attempts", "generations", "tracking"})
-#: The storage lock file is ``<experiment>__storage__<24 hex>.lock``, which must fit 255 bytes.
+#: The lock beside a journal is ``.phasesweep-<experiment>-<22 hex>.lock``, which must fit 255 bytes.
 _EXPERIMENT_NAME_MAX = 215
 
 
@@ -661,8 +659,8 @@ class Phase(_Frozen):
         default=1,
         ge=1,
         description=(
-            "Parallel trials within this phase. When gpu_ids or gpu_devices is "
-            "also set, each trial gets exclusive access to one CUDA-visible device."
+            "Parallel trials within this phase. When gpu_ids is also set, each trial "
+            "gets exclusive access to one CUDA-visible device."
         ),
     )
     gpu_policy: GpuPolicy = Field(
@@ -678,17 +676,9 @@ class Phase(_Frozen):
         default=None,
         min_length=1,
         description=(
-            "Explicit list of CUDA device indices to partition across parallel trials. "
-            "When None, phasesweep auto-detects numeric CUDA_VISIBLE_DEVICES or "
+            "Explicit list of nvidia-smi GPU indices to partition across parallel trials. "
+            "When None, phasesweep auto-detects CUDA_VISIBLE_DEVICES indices or "
             "nvidia-smi output, including for n_jobs == 1."
-        ),
-    )
-    gpu_devices: list[str] | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Explicit CUDA_VISIBLE_DEVICES tokens to partition across parallel trials. "
-            "Use this for GPU UUIDs or MIG instance IDs; mutually exclusive with gpu_ids."
         ),
     )
     max_consecutive_failures: ConfigInt = Field(
@@ -751,55 +741,29 @@ class Phase(_Frozen):
             )
         return v
 
-    @field_validator("gpu_devices")
-    @classmethod
-    def _gpu_devices_are_tokens(cls, value: list[str] | None) -> list[str] | None:
-        """Strip CUDA device tokens and refuse ones ``CUDA_VISIBLE_DEVICES`` cannot carry.
-
-        :param list[str] | None value: Configured device tokens.
-        :raises ValueError: A stripped token is empty, holds a comma, or is ``-1``.
-        :return list[str] | None: The stripped tokens.
-        """
-        if value is None:
-            return None
-        normalized = [token.strip() for token in value]
-        bad = [token for token in normalized if not token or "," in token or token == "-1"]
-        if bad:
-            raise ValueError(
-                f"entries {bad} are not CUDA_VISIBLE_DEVICES tokens; use nonempty tokens "
-                "without commas or -1."
-            )
-        return normalized
-
     @model_validator(mode="after")
     def _validate_gpu_isolation_config(self) -> Phase:
         """Refuse ambiguous GPU isolation settings.
 
-        :raises ValueError: The device lists, ``gpu_policy``, ``n_jobs`` and ``allow_no_gpu_isolation`` contradict each other.
+        Distinct indices are distinct GPUs, so refusing a repeat keeps a whole-node world size true.
+
+        :raises ValueError: ``gpu_ids``, ``gpu_policy``, ``n_jobs`` and ``allow_no_gpu_isolation`` contradict each other.
         :return Phase: Self, unchanged.
         """
-        if self.gpu_ids is not None and self.gpu_devices is not None:
-            raise ValueError("gpu_ids and gpu_devices cannot be combined; keep one.")
-        declared = self.gpu_ids if self.gpu_ids is not None else self.gpu_devices
         if self.gpu_policy == "whole_node":
             if self.n_jobs != 1:
                 raise ValueError(f"gpu_policy whole_node needs n_jobs 1; got n_jobs={self.n_jobs}.")
-            if declared is None and sys.platform != "darwin":
-                raise ValueError(
-                    "gpu_policy whole_node needs gpu_ids or gpu_devices; list the devices."
-                )
-            tokens = [str(token) for token in declared or []]
-            duplicates = sorted({token for token in tokens if tokens.count(token) > 1})
+            if self.gpu_ids is None and sys.platform != "darwin":
+                raise ValueError("gpu_policy whole_node needs gpu_ids; list the devices.")
+            indices = self.gpu_ids or []
+            duplicates = sorted({index for index in indices if indices.count(index) > 1})
             if duplicates:
-                field = "gpu_ids" if self.gpu_ids is not None else "gpu_devices"
                 raise ValueError(
-                    f"gpu_policy whole_node needs each device once; {field} repeats {duplicates}."
+                    f"gpu_policy whole_node needs each device once; gpu_ids repeats {duplicates}."
                 )
         if self.gpu_policy == "none":
-            if declared is not None:
-                raise ValueError(
-                    "gpu_policy none cannot be combined with gpu_ids or gpu_devices; remove them."
-                )
+            if self.gpu_ids is not None:
+                raise ValueError("gpu_policy none cannot be combined with gpu_ids; remove it.")
             if self.n_jobs > 1 and not self.allow_no_gpu_isolation:
                 raise ValueError(
                     f"gpu_policy none with n_jobs={self.n_jobs} needs allow_no_gpu_isolation: true."
@@ -1091,6 +1055,15 @@ class Experiment(_Frozen):
         ),
     )
     timeout_seconds_per_run: ConfigFloat | None = Field(default=None, gt=0)
+    allow_concurrent_sweeps: bool = Field(
+        default=False,
+        description=(
+            "By default, a run refuses to start while another sweep runs on this machine, "
+            "because two sweeps compete for the same GPUs and memory. Set true to start "
+            "beside them, and give each sweep its own gpu_ids. Only the starting sweep's "
+            "setting counts, and it is outside the study fingerprint."
+        ),
+    )
 
     @property
     def resolved_storage(self) -> str | None:
@@ -1273,6 +1246,13 @@ class Experiment(_Frozen):
             return self
 
         def render_value(path: str, value: object) -> str:
+            """Render a trainer value, naming its config path in a refusal.
+
+            :param str path: Configuration key or choice position to identify in an error.
+            :param object value: Trainer value to render under the configured override format.
+            :raises ValueError: The value has no representation in that format.
+            :return str: Rendered value passed to the trainer.
+            """
             try:
                 return _render_override_value(value, fmt)
             except _OverrideValueError as exc:

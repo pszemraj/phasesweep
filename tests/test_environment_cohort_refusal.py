@@ -19,7 +19,7 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import StudyFingerprintMismatchError
+from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
 from phasesweep.engine.study_policy import (
@@ -31,6 +31,7 @@ from phasesweep.engine.trial import (
     _environment_identity,
 )
 from phasesweep.errors import OperatorAction
+from phasesweep.runtime.terminal import shell_word
 from tests.conftest import (
     addressed_phase_study,
     cli_refusal_text,
@@ -178,19 +179,33 @@ def test_environment_mutation_names_each_difference(
 def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A changed variable is run with its recorded value, and an added one is run without."""
+    """A changed variable is run with its recorded value as a pasteable prefix, and an added one is run without.
+
+    A search path's difference names only the entries that differ, so the prefix is where the
+    recorded value appears whole.
+    """
     experiment = make_experiment(execution=ExecutionContext(inherit_env=["PS_COHORT_ADDED"]))
     study = study_with_stamped_environment(_identity(experiment))
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
     changed = _refused(study, _identity(experiment))
     monkeypatch.setenv("TZ", _AMBIENT["TZ"])
+    monkeypatch.setenv("PATH", "/usr/bin")
+    path = _refused(study, _identity(experiment))
+    monkeypatch.setenv("PATH", _AMBIENT["PATH"])
     monkeypatch.setenv("PS_COHORT_ADDED", "new")
     added = _refused(study, _identity(experiment))
 
     assert changed.remediation is not None
     assert changed.remediation.startswith(
-        "Run with the recorded `TZ` to continue this study, or set a new `experiment` name"
+        "Run with the recorded `TZ` to continue this study (prefix the command with "
+        "`TZ=Europe/Berlin`), or set a new `experiment` name"
+    )
+    assert "PATH: only recorded: /opt/first/bin." in str(path)
+    assert path.remediation is not None
+    assert path.remediation.startswith(
+        "Run with the recorded `PATH` to continue this study (prefix the command with "
+        f"`PATH={_AMBIENT['PATH']}`), or set a new `experiment` name"
     )
     assert added.remediation is not None
     assert added.remediation.startswith(
@@ -348,7 +363,7 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
 
     refusal = caught.value
     assert str(refusal).count('TZ "Europe/Berlin" -> "Asia/Tokyo"') == 2
-    assert refusal.remediation == _environment_cohort_remediation(["TZ"], [])
+    assert refusal.remediation == _environment_cohort_remediation({"TZ": "Europe/Berlin"}, [])
     assert cli_refusal_text(refusal).endswith(f"\nfix: {refusal.remediation}")
 
 
@@ -366,4 +381,59 @@ def test_a_path_in_another_order_is_refused_with_the_recorded_value(
     assert (
         "PATH: the same entries in another order "
         '(recorded "/opt/a/bin:/usr/bin:/opt/b/bin").' in message
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("path_source", ["shell", "config"])
+def test_missing_program_refusal_points_to_the_source_of_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_source: str
+) -> None:
+    """The shell prefix can restore a missing trainer only when the config leaves PATH to the shell."""
+    bin_dir = tmp_path / "venv-bin"
+    bin_dir.mkdir()
+    program = bin_dir / "ps-probe-train"
+    program.write_text("#!/bin/sh\necho x=0.25\n", encoding="utf-8")
+    program.chmod(0o755)
+    phases = [
+        Phase(
+            name=name,
+            n_trials=1,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={f"{name}_x": IntParam(type="int", low=0, high=10)},
+        )
+        for name in ("a", "b")
+    ]
+    experiment = make_experiment(
+        persistent=tmp_path, trial_command="ps-probe-train {overrides}", phases=phases
+    )
+    # A fixed base, since the refusal prints the recorded PATH with repeated entries removed
+    # and the invoking shell's PATH may repeat one.
+    base = os.pathsep.join(("/usr/bin", "/bin"))
+    recorded = f"{bin_dir}{os.pathsep}{base}"
+    monkeypatch.setenv("PATH", recorded)
+    run_experiment(experiment.model_copy(update={"phases": phases[:1]}))
+    if path_source == "config":
+        experiment = experiment.model_copy(update={"env": {"PATH": base}})
+    else:
+        monkeypatch.setenv("PATH", base)
+
+    with pytest.raises(LaunchEnvironmentError) as caught:
+        run_experiment(experiment)
+
+    if path_source == "config":
+        assert "'ps-probe-train' is not on the trainer's PATH" in str(caught.value)
+        assert (
+            caught.value.remediation == "Put 'ps-probe-train' on the PATH the config's `env` sets."
+        )
+        return
+
+    assert "'ps-probe-train' is not on the trainer's PATH, but is on the `PATH`" in str(
+        caught.value
+    )
+    assert caught.value.remediation == (
+        "Run with the recorded `PATH` to continue this experiment (prefix the command with "
+        f"`PATH={shell_word(recorded)}`), or put 'ps-probe-train' on the PATH PhaseSweep is "
+        "launched with."
     )

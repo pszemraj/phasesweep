@@ -23,6 +23,7 @@ from phasesweep.errors import (
 )
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, json_object, json_path
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
 from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportText, plural
 from phasesweep.tracking.projections import (
@@ -504,7 +505,10 @@ def publish_trial(
         {binding["attempt_id"]: _AttemptTrial(trial, cleanup_confirmed=True)},
         ended=None,
     )
-    _send(experiment, paths, environment, worker_generation=None, tally=DeliveryTally())
+    try:
+        _send(experiment, paths, environment, worker_generation=None, tally=DeliveryTally())
+    except WorkerPreparationError as exc:
+        log.warning("%s %s", exc, operator_step(exc))
 
 
 def _unrecorded_attempts(
@@ -1434,7 +1438,13 @@ def deliver_closeout(
     tally.sending = error is None or (
         checked
         and not isinstance(
-            error, (TrackingTargetUnavailableError, PhaseSweepShutdown, KeyboardInterrupt)
+            error,
+            (
+                TrackingTargetUnavailableError,
+                WorkerPreparationError,
+                PhaseSweepShutdown,
+                KeyboardInterrupt,
+            ),
         )
     )
     try:

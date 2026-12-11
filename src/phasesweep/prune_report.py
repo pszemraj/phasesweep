@@ -1,6 +1,6 @@
 """Plain-text report of ``phasesweep prune``: each phase's trial directories, deleted or kept.
 
-One row per directory names the action, the trial that opened it and its size, then the
+One row per directory names the action, the directory by its ``trial_NNNNN`` name and its size, then the
 measured state and params of a deleted trial or the reason a directory is kept. A deleted
 directory's path follows on a line of its own, whole, so it can be copied. Prose wraps to the
 terminal; rows wrap only their last column.
@@ -26,7 +26,7 @@ from phasesweep.runtime.terminal import (
     display_path,
     paint,
     param_facts,
-    terminal_width,
+    prose_width,
     use_color,
     wrap,
 )
@@ -36,9 +36,10 @@ _ACTION_WIDTH = len("delete")
 
 #: What every deleted trial keeps, after the one thing a deletion cannot undo.
 _KEEPS = (
-    "Each deleted trial keeps its recorded value, rank and attempt records, and a copy of the files its "
-    "metric, constraints, observations and JSON gates read, so a changed reading setting can "
-    "re-read it."
+    "Each deleted trial keeps its recorded value, rank and attempt records, including stdout.log and stderr.log. "
+    "A later reading can test those logs and re-read copies of the files its metric, constraints, "
+    "observations and JSON gates read. Its gates on other trainer files keep the verdict they reached when it was "
+    "measured; such a gate added or changed later cannot be applied to it and fails it."
 )
 
 
@@ -73,7 +74,7 @@ def _render_prune_plan(
     command: str,
     confirm: bool,
     busy: bool | None,
-    width: int,
+    width: int | None,
     color: bool,
 ) -> str:
     """Render the plan, and in report mode the size to delete and the command that deletes it.
@@ -84,7 +85,7 @@ def _render_prune_plan(
     :param bool confirm: Whether the plan is being carried out rather than reported.
     :param bool | None busy: Whether another operation holds the experiment lock; ``None``
         when the probe could not run.
-    :param int width: Terminal width prose wraps to.
+    :param int | None width: Terminal width prose wraps to, or None for one line per statement.
     :param bool color: Whether to style the text.
     :return str: The report.
     """
@@ -100,7 +101,10 @@ def _render_prune_plan(
             action, label = "delete", " ".join([entry.state, *param_facts(entry.params)]).strip()
             if entry.kept is not None:
                 action, label, shown = "keep", entry.kept, None
-            rows.append((action, f"trial {entry.trial}", _size_text(entry.size), label, shown))
+            # The directory's own name, as `status` shows a winner's: a rerun that scored in a
+            # directory another trial opened has a number of its own.
+            directory = entry.path.name.partition("__")[0]
+            rows.append((action, directory, _size_text(entry.size), label, shown))
         deleted = sum(entry.kept is None for entry in phase.entries)
         heading = f"{phase.phase.name}: no trial directories"
         if phase.entries:
@@ -160,7 +164,7 @@ def prune_command(
     :param bool confirm: Delete the directories instead of only reporting them.
     :raises ExperimentLockBusyError: With ``confirm``, another operation holds the lock.
     """
-    width, color = terminal_width(sys.stdout), use_color(sys.stdout)
+    width, color = prose_width(sys.stdout), use_color(sys.stdout)
 
     def show(plan: PrunePlan) -> None:
         """Print the plan.

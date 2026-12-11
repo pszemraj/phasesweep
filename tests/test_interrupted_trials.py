@@ -57,17 +57,20 @@ from phasesweep.engine.state import (
     OBJECTIVE_PROVENANCE_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
+    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
     _trial_attempt_dir,
     _trial_interrupted,
 )
-from phasesweep.errors import OperatorAction
+from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import read_attempt_lifecycle
 from phasesweep.runtime.reaper import read_boot_id
+from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from phasesweep.runtime.terminal import REPORT_LOGGER
 from tests.conftest import (
     add_synthetic_trial,
     make_experiment,
@@ -78,7 +81,12 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.recovery_helpers import write_trial_identity
-from tests.tracking_helpers import SwitchableWandb, switchable_wandb, wandb_objective_experiment
+from tests.tracking_helpers import (
+    SwitchableWandb,
+    remote_mlflow_example,
+    switchable_wandb,
+    wandb_objective_experiment,
+)
 
 
 def _abort(sequence: int) -> JsonObject:
@@ -328,7 +336,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
         guardian, pgid, ack_write, status_read = process._spawn_blocked_supervisor(
             stdout=output,
             stderr=output,
-            gpu_lease_fds=(held.fileno(),),
+            held_lock_fds=(held.fileno(),),
             lifecycle_args=(str(tmp_path), "held-lease", str(time.monotonic())),
             label="trial",
         )
@@ -614,6 +622,63 @@ def test_unreadable_tracker_leaves_finished_training_pending_until_it_answers(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("backend", ["wandb", "mlflow"])
+def test_unsent_tracker_read_keeps_finished_training(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    wandb_worker_sdk: Callable[[str], None],
+    backend: str,
+) -> None:
+    """Fixing the cache lets the next run extract the same trainer's result."""
+    from phasesweep.tracking import mlflow
+
+    real_request = mlflow.request_operation
+    if backend == "wandb":
+        switchable_wandb(wandb_worker_sdk, tmp_path)
+        experiment, launches = wandb_objective_experiment(tmp_path, n_trials=1)
+    else:
+        config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+        launches = tmp_path / "launches"
+        trainer = write_trainer(
+            tmp_path / "trainer.py",
+            f"""
+            from pathlib import Path
+            with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
+                log.write("launch\\n")
+            """,
+        )
+        config["trial_command"] = f"{shlex.quote(str(trainer))} {{config_path}}"
+        config["storage"] = f"journal:///{tmp_path}/study.journal"
+        config["phases"] = config["phases"][:1]
+        config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+        experiment = Experiment.model_validate(config)
+    phase = experiment.phases[0].name
+    cache = tmp_path / "tracker-cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    worker_cache = cache / "phasesweep" / backend / "workers"
+    worker_cache.parent.mkdir(parents=True)
+    worker_cache.touch()
+    with monkeypatch.context() as fault:
+        if backend == "mlflow":
+            # Keep resolve, create and publish local. Only evidence capture tries the cache.
+            fault.setattr(mlflow, "request_operation", real_request)
+        with pytest.raises(WorkerPreparationError, match="request was not sent") as refused:
+            run_experiment(experiment)
+    assert str(worker_cache) in str(refused.value)
+    assert operator_step(refused.value) == WORKER_CACHE_STEP
+    assert "failed to reconcile all existing studies" not in caplog.text
+    [pending] = phase_trials(experiment, phase)
+    _assert_evidence_pending(experiment, pending)
+    worker_cache.unlink()
+    assert run_experiment(experiment)[phase].metric == 1.0
+    [finished] = phase_trials(experiment, phase)
+    assert finished.state.name == "COMPLETE"
+    assert finished.user_attrs[ATTEMPT_ID_ATTR] == pending.user_attrs[ATTEMPT_ID_ATTR]
+    assert launches.read_text(encoding="utf-8").splitlines() == ["launch"]
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "failure_stage",
     ["before-outcome", "after-gate-outcome", "partial-before-failure"],
@@ -840,15 +905,19 @@ def test_unconfirmed_cleanup_outranks_a_parallel_trial_left_running(
     experiment = make_experiment(persistent=tmp_path, n_trials=3, n_jobs=2)
     cleanup_recorded = threading.Event()
     left_running_raised = threading.Event()
+    parallel_started = threading.Event()
 
     def stubbed_objective(run: phase_module._PhaseExecution, trial: optuna.Trial) -> float:
         if trial.number == 0:
+            # Both workers are in flight before either stops the run.
+            assert parallel_started.wait(10)
             if first == "cleanup":
                 assert cleanup_recorded.wait(10)
             left_running = phase_module._TrialLeftRunning(tracker_unreadable("tracker down"))
             run.record_fatal(left_running)
             left_running_raised.set()
             raise left_running
+        parallel_started.set()
         cleanup_error = UnsafeProcessCleanupError("trainer group may still be alive")
         if first == "cleanup":
             # The launch path records unconfirmed cleanup before it releases the lease.
@@ -1072,3 +1141,30 @@ def test_recovery_preview_names_trial_group_liveness(
             confirm=True,
         )
     assert signalled == ([12345] if should_signal else [])
+
+
+def test_a_trial_stopped_before_launch_is_replaced_not_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A Ctrl-C before a trial launches leaves nothing to rerun: the trial that takes its slot reads as an ordinary trial and counts as no rerun, and the stopped row names it."""
+    experiment = make_experiment(persistent=tmp_path, n_trials=1)
+    shutdowns = iter([signal.SIGINT])
+    with monkeypatch.context() as patch:
+        patch.setattr(phase_module, "servicing_shutdown_signal", lambda: next(shutdowns, None))
+        with pytest.raises(PhaseSweepError, match="interrupted trial left to rerun"):
+            run_experiment(experiment)
+    (stopped,) = phase_trials(experiment)
+    assert TRIAL_DIR_ATTR not in stopped.user_attrs
+
+    with caplog.at_level(logging.INFO, logger=REPORT_LOGGER):
+        run_experiment(experiment)
+
+    _, replacement = phase_trials(experiment)
+    assert replacement.user_attrs[RERUN_OF_ATTR] == stopped.number
+    assert "RERUN" not in caplog.text and "rerun of" not in caplog.text
+    (table,) = read_trial_tables(experiment).phases
+    assert "rerun_of" not in table.columns
+    assert table.reruns.reruns == 0
+    assert table.rows[0]["reason"] == (
+        "orchestrator interrupted by SIGINT; never launched, replaced by trial 1"
+    )

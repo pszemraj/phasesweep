@@ -38,10 +38,19 @@ INITIAL_PID_NAMESPACE_LINK = "pid:[4026531836]"
 #: time. The pair distinguishes namespace-inode reuse within one boot.
 _PID_NAMESPACE_PATTERN = re.compile(r"pid:\[[1-9][0-9]*\]@(?:0|[1-9][0-9]*)")
 _PROC = Path("/proc")
-#: The step that clears a foreign-namespace refusal: either namespace can settle the attempt.
+#: The step that clears a foreign-namespace refusal. The sandbox that recorded the attempt has
+#: usually ended with its processes, so a host shell is the way out.
 FOREIGN_NAMESPACE_STEP = (
-    "Run the same command from the host's initial PID namespace or the container that recorded "
-    "the attempt, after any host process the error names has exited."
+    "Run the same command from a host shell outside any sandbox (or from the sandbox that "
+    "recorded the attempt, if it is still running), after any host process the error names "
+    "has exited."
+)
+#: Where :func:`read_pid_namespace` succeeds: ``/proc`` is this process's own and PID 1 is
+#: readable, which a sandbox sharing the host's ``/proc`` or a ``hidepid`` mount prevents.
+READABLE_PID_NAMESPACE_STEP = (
+    "Run PhaseSweep from a host shell, or from a sandbox that mounts its own `/proc` "
+    "(bubblewrap: `--proc /proc`); where `/proc` uses `hidepid`, exempt the operator through "
+    "its `gid=` option."
 )
 
 
@@ -169,34 +178,36 @@ def group_members_command(pgid: str) -> str:
 def recorded_process_check(identity_location: str, entry: str = "the entry file") -> str:
     """Word the manual check of a recorded trial process and the deletion it makes safe.
 
-    The recorded group number means something only where the sweep ran, so the step names
-    where to run the command.
+    The recorded group number means something only in the PID namespace the sweep ran in, so
+    a host shell's listing answers for a sandbox-recorded group only once that sandbox ended.
 
     :param str identity_location: Path or description of where ``process_identity.json`` is.
     :param str entry: The registry entry to delete, as a path or ``the entry file``.
     :return str: The step to read the group, list its members and then delete the entry.
     """
     return (
-        f"Read pgid from {identity_location} and run {group_members_command('<pgid>')} on the "
-        f"host or in the container the sweep ran in; once it lists none, delete {entry}."
+        f"Read pgid from {identity_location} and run {group_members_command('<pgid>')} where "
+        "the sweep ran, in a host shell or inside its sandbox; a sandbox that has ended left no "
+        f"process. Once it lists none, delete {entry}."
     )
 
 
 def recorded_process_blocker(
-    pid_namespace: str, *, pids: Collection[int], pgids: Collection[int]
+    pid_namespace: str, *, processes: Mapping[int, int | None], pgids: Collection[int]
 ) -> str | None:
     """Explain why recorded processes in another PID namespace cannot be proven gone.
 
-    Only the host's initial PID namespace can make this proof, and start times are not
-    compared across time namespaces. Processes that escaped their recorded group stay unseen.
+    Only the host's initial PID namespace can make this proof. A candidate whose namespace
+    link is hidden, as a browser sandbox's is, is told apart from a recorded process by its
+    start time; one that matches only a recorded group has none to compare and still blocks.
+    Processes that escaped their recorded group stay unseen.
 
     :param str pid_namespace: Namespace the processes were recorded in.
-    :param Collection[int] pids: Recorded PIDs, numbered in that namespace.
+    :param Mapping[int, int | None] processes: Recorded PIDs, numbered in that namespace, each
+        with its recorded start time, or ``None`` when none was recorded.
     :param Collection[int] pgids: Recorded process groups, numbered in that namespace.
     :return str | None: ``None`` when no candidate remains, else a clause naming the blocker.
     """
-    if read_pid_namespace() == "darwin":
-        return "macOS cannot inspect processes recorded in a Linux PID namespace"
     if not in_initial_pid_namespace():
         return "only the host's initial PID namespace can see another namespace's processes"
     link = _pid_namespace_link(pid_namespace)
@@ -211,7 +222,7 @@ def recorded_process_blocker(
     blockers = [
         entry.name
         for entry in entries
-        if entry.name.isdigit() and _may_be_recorded_process(entry, link, pids, pgids)
+        if entry.name.isdigit() and _may_be_recorded_process(entry, link, processes, pgids)
     ]
     if not blockers:
         return None
@@ -223,15 +234,17 @@ def recorded_process_blocker(
 
 
 def _may_be_recorded_process(
-    entry: Path, link: str, pids: Collection[int], pgids: Collection[int]
+    entry: Path, link: str, processes: Mapping[int, int | None], pgids: Collection[int]
 ) -> bool:
     """Return whether one ``/proc`` entry may be a recorded process of another namespace.
 
     :param Path entry: ``/proc/<pid>`` directory of the initial namespace's procfs.
     :param str link: ``ns/pid`` link text of the recorded namespace.
-    :param Collection[int] pids: Recorded PIDs, numbered in that namespace.
+    :param Mapping[int, int | None] processes: Recorded PIDs, numbered in that namespace, with
+        their recorded start times.
     :param Collection[int] pgids: Recorded process groups, numbered in that namespace.
-    :return bool: Whether the entry is a candidate its namespace link cannot rule out.
+    :return bool: Whether the entry is a candidate neither its start time nor its namespace
+        link rules out.
     """
     try:
         status = (entry / "status").read_text(encoding="utf-8", errors="replace")
@@ -239,24 +252,22 @@ def _may_be_recorded_process(
         return False
     except OSError:
         return True
-    levels: dict[str, tuple[int, ...]] = {}
-    for line in status.splitlines():
-        key, _, value = line.partition(":")
-        if key in {"NSpid", "NSpgid", "NSsid"}:
-            try:
-                levels[key] = tuple(int(number) for number in value.split())
-            except ValueError:
-                return True
-    nspid, nspgid, nssid = (levels.get(key, ()) for key in ("NSpid", "NSpgid", "NSsid"))
-    if not nspid or not len(nspid) == len(nspgid) == len(nssid):
-        # Without these lines (Linux before 4.1) nesting cannot be read.
-        return True
-    leads_recorded_group = [
-        nspgid[level] in pgids and nssid[level] == nspgid[level] for level in range(len(nspid))
-    ]
-    if any(leads_recorded_group[1:-1]):
-        return True
-    if len(nspid) < 2 or not (nspid[-1] in pids or leads_recorded_group[-1]):
+    levels = {
+        key: [int(number) for number in value.split()]
+        for key, _, value in (line.partition(":") for line in status.splitlines())
+        if key in {"NSpid", "NSpgid"}
+    }
+    nspid, nspgid = levels.get("NSpid", []), levels.get("NSpgid", [])
+    if len(nspid) < 2:
+        return False
+    # The innermost level numbers the process as its own namespace does, as the record does.
+    number, group = nspid[-1], nspgid[-1]
+    # A recorded start time tells a process that only shares the recorded number apart; a
+    # recorded group has no start time to compare, so a member of that number still blocks.
+    same_process = number in processes and (
+        processes[number] is None or _entry_starttime(entry) in (None, processes[number])
+    )
+    if not (same_process or group in pgids):
         return False
     try:
         return os.readlink(entry / "ns" / "pid") == link
@@ -264,6 +275,19 @@ def _may_be_recorded_process(
         return entry.exists()
     except OSError:
         return True
+
+
+def _entry_starttime(entry: Path) -> int | None:
+    """Read one ``/proc`` entry's start time, which ``stat`` shows even for a hidden namespace.
+
+    :param Path entry: ``/proc/<pid>`` directory of the initial namespace's procfs.
+    :return int | None: Clock ticks since boot, or ``None`` when unreadable.
+    """
+    try:
+        data = (entry / "stat").read_bytes()
+        return int(data[data.rfind(b")") + 2 :].split()[19])
+    except (IndexError, OSError, ValueError):
+        return None
 
 
 def foreign_pid_namespace_reason(pid_namespace: str, blocker: str) -> str:
@@ -442,7 +466,10 @@ def stale_trial_process_decision(identity: StaleProcessIdentity) -> StaleProcess
     if not same_pid_namespace(identity.pid_namespace):
         blocker = recorded_process_blocker(
             identity.pid_namespace,
-            pids=(identity.pid, identity.guardian_pid),
+            processes={
+                identity.pid: identity.proc_starttime,
+                identity.guardian_pid: identity.guardian_starttime,
+            },
             pgids=(identity.pgid, identity.guardian_pid),
         )
         if blocker is None:
@@ -557,7 +584,8 @@ def _stop_stale_guardian(identity: StaleProcessIdentity) -> bool:
         if pidfd is not None:
             os.close(pidfd)
     deadline = time.monotonic() + guardian_exit_timeout()
-    while (state := _stale_guardian_state(identity)) == "alive" and time.monotonic() < deadline:
+    # On macOS, an exiting guardian's snapshot can vanish before its PID is reaped.
+    while (state := _stale_guardian_state(identity)) != "gone" and time.monotonic() < deadline:
         time.sleep(0.05)
     return state == "gone"
 
@@ -587,8 +615,8 @@ def _apply_stale_process_decision(
 def guardian_exit_timeout() -> float:
     """Return how long the controller waits for a guardian whose trainer root has exited.
 
-    Such a guardian ignores cancellation, waits out its helper settle, then gives survivors
-    its SIGTERM grace.
+    A cancellation does not cut such a guardian's helper settle short; it waits out the settle,
+    then gives survivors its SIGTERM grace.
 
     :return float: The helper settle plus the SIGTERM grace plus the margin, in seconds.
     """
@@ -700,8 +728,8 @@ def _terminate_process_groups(
     survivors = [
         pgid for pgid in pending if guardian_alive(pgid) or signal_group(pgid, signal.SIGKILL)
     ]
-    # A guardian whose root exited as the request arrived ignores it and finishes its own
-    # settle and grace first.
+    # A guardian whose root exited as the request arrived does not cut its own settle and
+    # grace short for it.
     kill_window = 2.0
     if any(pgid in guarded for pgid in survivors):
         kill_window = max(kill_window, guardian_exit_timeout() - grace_seconds)

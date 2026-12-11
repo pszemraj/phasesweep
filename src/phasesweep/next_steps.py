@@ -30,7 +30,7 @@ from phasesweep.runtime.terminal import (
     fit_lines,
     path_word,
     plural,
-    terminal_width,
+    prose_width,
     wrap,
 )
 
@@ -89,10 +89,11 @@ def stopped_text(command: str, *, step: str, done: str = "") -> str:
     :param str command: The shell-quoted command that repeats the stopped one.
     :param str step: What rerunning it does, such as ``resume``.
     :param str done: What the stop left, appended to ``stopped``, defaults to nothing.
-    :return str: The sentence wrapped to stderr's width, then the command whole on its own line.
+    :return str: The sentence, wrapped when stderr is a terminal, then the command whole on its
+        own line.
     """
     sentence = f"phasesweep: stopped{done}. Rerun the same command to {step}:"
-    return "\n".join([*wrap(sentence, terminal_width(sys.stderr)), command])
+    return "\n".join([*wrap(sentence, prose_width(sys.stderr)), command])
 
 
 #: A file's inode, size, modification time and change time, which a rewrite changes.
@@ -155,14 +156,12 @@ def closing_block(
     :return list[str]: The summary lines.
     """
     next_command = config_command("status", config_path, settings, "--trials")
-    written_root = ""
     written: list[str] = []
     if outcome.replayed_generation_id is None:
         root = _experiment_dir(config)
-        written_root = display_path(root)
         candidates = [_generation_summary_path(config, outcome.generation_id), *before]
         written = [
-            path.relative_to(root).as_posix()
+            display_path(path)
             for path in candidates
             if path.is_relative_to(root)
             and (stamp := _output_stamp(path)) is not None
@@ -174,7 +173,6 @@ def closing_block(
         counts=outcome.phase_counts,
         winners=outcome.winners or {},
         from_phase=from_phase,
-        written_root=written_root,
         written=written,
         next_command=next_command,
         show_winners_command=config_command("show-winners", config_path, settings),

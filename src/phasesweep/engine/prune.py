@@ -21,17 +21,19 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
 
 import optuna
+from pydantic import ValidationError
 
-from phasesweep.config.io import load_experiment_bytes
+from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import read_yaml_or_none
+from phasesweep.engine.errors import PublicationIntegrityError
 from phasesweep.engine.evidence import (
     _preserve_shared_measurements,
     _shared_measurements,
@@ -52,7 +54,11 @@ from phasesweep.engine.paths import (
     _winner_paths,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.publication import _read_pointer_target, _validate_generation
+from phasesweep.engine.publication import (
+    _read_pointer_target,
+    _validate_generation,
+    winner_trial_dirs,
+)
 from phasesweep.engine.selection import rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -163,16 +169,19 @@ def _refuse_unlisted(error: OSError) -> None:
 def _tree_size(path: Path, links: set[Path] | None = None) -> int:
     """Sum the allocated sizes of a directory tree's entries, without following symlinks.
 
+    A file hard-linked under several names in the tree occupies its blocks once, so it counts once.
+
     :param Path path: The directory, or a leftover entry of any kind.
     :param set[Path] | None links: Collect symlinks in a kept entry during the same walk.
     :raises PruneRefusedError: A directory in the tree could not be listed.
-    :return int: Allocated bytes of the tree's entries; a vanished entry counts nothing.
+    :return int: Allocated bytes of the tree's distinct inodes; a vanished entry counts nothing.
     """
     try:
         status = path.lstat()
     except FileNotFoundError:
         return 0
     total = status.st_blocks * 512
+    seen = {(status.st_dev, status.st_ino)}
     # ``os.walk`` follows a link given as its top, whatever ``followlinks`` says.
     if not S_ISDIR(status.st_mode):
         if links is not None and S_ISLNK(status.st_mode):
@@ -185,7 +194,9 @@ def _tree_size(path: Path, links: set[Path] | None = None) -> int:
                 status = child.lstat()
             except FileNotFoundError:
                 continue
-            total += status.st_blocks * 512
+            if (status.st_dev, status.st_ino) not in seen:
+                seen.add((status.st_dev, status.st_ino))
+                total += status.st_blocks * 512
             if links is not None and S_ISLNK(status.st_mode):
                 links.add(child)
     return total
@@ -198,9 +209,11 @@ def _recorded_winner_directories(
 
     :param Experiment experiment: Config locating the generations.
     :param dict[str, set[ReadPath]] artifact_paths: Collect paths tested by published file and directory gates, by phase.
-    :raises PruneRefusedError: The winner scan is incomplete or a record cannot be read.
+    :raises PruneRefusedError: The winner scan is incomplete, a record cannot be read, an earlier
+        generation with a summary or published state fails validation, or a generation's config
+        snapshot does not validate as this version's config.
     :raises PublicationAccessError: Publication records are unreadable as this user.
-    :raises PublicationIntegrityError: A generation with a summary or published state fails validation.
+    :raises PublicationIntegrityError: The last-success pointer's generation fails validation.
     :return dict[str, str]: The generation of the first record naming each directory, by name.
     """
     generations = _generations_dir(_experiment_dir(experiment))
@@ -221,10 +234,35 @@ def _recorded_winner_directories(
                 or _recorded_generation(_generation_record_path(experiment, generation)).state
                 == "published"
             ):
-                published = _validate_generation(experiment, generation, anchor=anchor)
-                config = load_experiment_bytes(
-                    published.config_snapshot, config_dir=generations / generation
-                )
+                try:
+                    published = _validate_generation(experiment, generation, anchor=anchor)
+                except PublicationIntegrityError as exc:
+                    if anchor is not None:
+                        raise
+                    # Re-reads of the trials this generation ran load its config snapshot and
+                    # reproducibility record; only its publication records name winners.
+                    raise PruneRefusedError(
+                        str(exc),
+                        remediation=(
+                            "Restore it, or move summary.yaml, generation.yaml and phases/ out of "
+                            f"{generations / generation}, keeping config.snapshot.yaml and "
+                            "reproducibility.json, and rerun prune; trial directories only its "
+                            "winners named become deletable."
+                        ),
+                    ) from exc
+                try:
+                    config = load_experiment_bytes(
+                        published.config_snapshot, config_dir=generations / generation
+                    )
+                except ValidationError as exc:
+                    raise PruneRefusedError(
+                        f"Generation {generation!r} config snapshot does not load as this "
+                        f"phasesweep's config:\n{describe_validation_error(exc, hints=False)}",
+                        remediation=(
+                            "Run prune with the phasesweep version recorded in "
+                            f"{_generation_record_path(experiment, generation)}."
+                        ),
+                    ) from exc
                 for phase in config.phases:
                     artifact_paths.setdefault(phase.name, set()).update(
                         path
@@ -239,21 +277,18 @@ def _recorded_winner_directories(
     named: dict[str, str] = {}
     for generation, phase_name, path in paths:
         artifact_paths.setdefault(phase_name, set())
-        record = read_yaml_or_none(path)
-        repeats = record.get("repeats") if isinstance(record, dict) else None
-        members = repeats.get("members") if isinstance(repeats, dict) else []
-        directories = [
-            item.get("trial_dir") if isinstance(item, dict) else None
-            for item in (record, *(members if isinstance(members, list) else [None]))
-        ]
-        if not all(isinstance(name, str) for name in directories):
+        try:
+            directories = winner_trial_dirs(read_yaml_or_none(path))
+        except ValueError as exc:
             raise PruneRefusedError(
                 f"Winner record {path} cannot be read, so prune cannot tell which trial "
-                "directory it names.",
-                remediation=f"Restore {path}, then rerun prune.",
-            )
+                f"directory it names ({exc}).",
+                remediation=(
+                    "Restore it, or move it out of the experiment directory and rerun prune; "
+                    "trial directories only it named become deletable."
+                ),
+            ) from exc
         for name in directories:
-            assert isinstance(name, str)
             named.setdefault(name, generation)
     return named
 
@@ -478,7 +513,8 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
 
     :param Experiment experiment: Current config.
     :raises PruneRefusedError: The experiment keeps no ledger, the historical winner scan cannot
-        complete, or a phase's ``.pruning`` is not a directory.
+        complete, a phase's ``.pruning`` is not a directory, a kept link depends on a stopped
+        prune's leftover, or a deletion holds the study journal.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: Every phase's entries and leftovers.
     """
@@ -502,12 +538,11 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     }
     winners = _recorded_winner_directories(experiment, artifact_paths)
     kept_links: set[Path] = set()
-    plan = PrunePlan(
-        tuple(
-            _phase_plan(experiment, phase, studies[phase.name], winners, kept_links)
-            for phase in experiment.phases
-        )
+    phases = tuple(
+        _phase_plan(experiment, phase, studies[phase.name], winners, kept_links)
+        for phase in experiment.phases
     )
+    plan = PrunePlan(_keep_linked_directories(experiment, phases, artifact_paths, kept_links))
     journal = resolved_ledger_path(experiment)
     removed = {entry.path.resolve() for entry in plan.deletions}
     removed.update(path.resolve() for phase in plan.phases for path, _ in phase.leftovers)
@@ -516,45 +551,88 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             f"Prune would remove the study journal {journal}.",
             remediation="Keep the journal outside directories that prune removes.",
         )
-    if not removed:
-        return plan
+    return plan
+
+
+def _gate_links(
+    directory: Path, readers: Iterable[ReadPath], links: set[Path], inspected_trees: set[Path]
+) -> None:
+    """Collect the paths a kept directory's artifact gates test, and the file links of a gate tree it reaches elsewhere.
+
+    :param Path directory: A kept trial directory.
+    :param Iterable[ReadPath] readers: Its phase's ``artifact`` and ``tree`` gate paths.
+    :param set[Path] links: Collects the gate paths and the file links found.
+    :param set[Path] inspected_trees: Gate trees already walked, shared across directories.
+    """
+    for reader in readers:
+        path = directory / reader.relative
+        links.add(path)
+        if reader.kind != "tree" or not path.is_dir():
+            continue
+        tree = path.resolve()
+        # The size scan skips linked directories. Only visit an externally reached
+        # gate tree, and use the gate's own rule for which file links contribute.
+        if tree in inspected_trees or (
+            not directory.is_symlink() and tree == directory.resolve() / reader.relative
+        ):
+            continue
+        walk_directory(tree, file_links=links)
+        inspected_trees.add(tree)
+
+
+def _keep_linked_directories(
+    experiment: Experiment,
+    phases: tuple[PhasePrune, ...],
+    artifact_paths: dict[str, set[ReadPath]],
+    kept_links: set[Path],
+) -> tuple[PhasePrune, ...]:
+    """Keep each directory a kept link points into, until no kept link reaches a deletion.
+
+    A directory kept for a link has links and gate paths of its own, which count in turn. Each link
+    is followed through every symlink on its path without walking a linked directory, since an
+    intermediate link can sit inside a deletion even when the final checkpoint is elsewhere.
+
+    :param Experiment experiment: Current config.
+    :param tuple[PhasePrune, ...] phases: Every configured phase's judged entries and leftovers.
+    :param dict[str, set[ReadPath]] artifact_paths: Gate paths by phase; each phase directory on
+        disk is added, since a phase removed from the config keeps its trial directories.
+    :param set[Path] kept_links: Links found in kept directories while their sizes were measured.
+    :raises PruneRefusedError: A kept link depends on a stopped prune's leftover, which cannot
+        be kept, or a directory could not be listed.
+    :return tuple[PhasePrune, ...]: The phases, each linked-into directory kept with the link
+        that reaches it.
+    """
+    deletions = {
+        entry.path.resolve(): (phase.phase.name, entry)
+        for phase in phases
+        for entry in phase.entries
+        if entry.kept is None
+    }
+    leftovers = {path.resolve() for phase in phases for path, _ in phase.leftovers}
+    if not deletions and not leftovers:
+        return phases
+    experiment_dir = _experiment_dir(experiment)
     kept = {
         phase.phase.name: [entry.path for entry in phase.entries if entry.kept is not None]
-        for phase in plan.phases
+        for phase in phases
     }
-    # A phase no config or winner record names any more, such as one removed before it
-    # published, still has its trial directories on disk.
     with contextlib.suppress(FileNotFoundError):
-        for entry in _experiment_dir(experiment).iterdir():
+        for entry in experiment_dir.iterdir():
             if entry.is_dir() and not entry.is_symlink():
                 artifact_paths.setdefault(entry.name, set())
     inspected_trees: set[Path] = set()
     for phase_name, readers in artifact_paths.items():
         if phase_name not in kept:
-            # Removing a phase from the config leaves its trial directories on disk.
             kept[phase_name] = [
                 path for path, _ in _trial_directories(_phase_dir(experiment, phase_name))
             ]
             for directory in kept[phase_name]:
                 _tree_size(directory, kept_links)
         for directory in kept[phase_name]:
-            for reader in readers:
-                path = directory / reader.relative
-                kept_links.add(path)
-                if reader.kind != "tree" or path.is_symlink() or not path.is_dir():
-                    continue
-                tree = path.resolve()
-                # The size scan skips linked directories. Only visit an externally reached
-                # gate tree, and use the gate's own rule for which file links contribute.
-                if tree in inspected_trees or (
-                    not directory.is_symlink() and tree == directory.resolve() / reader.relative
-                ):
-                    continue
-                walk_directory(tree, file_links=kept_links)
-                inspected_trees.add(tree)
-    # An intermediate symlink can itself be inside a deletion, even when the final
-    # checkpoint is elsewhere. Inspect the links, without walking any linked directory.
-    pending = {path: path for path in kept_links}
+            _gate_links(directory, readers, kept_links, inspected_trees)
+    reasons: dict[Path, str] = {}
+    # In path order, so that the same tree always reports the same link as the reason.
+    pending = {path: path for path in sorted(kept_links)}
     inspected: set[Path] = set()
     while pending:
         target, origin = pending.popitem()
@@ -563,14 +641,38 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
         inspected.add(target)
         for component in (target, *target.parents):
             location = component.parent.resolve() / component.name
-            if location in removed:
+            if location in leftovers:
                 raise PruneRefusedError(
-                    f"A kept symlink used by {origin} depends on {location}, which prune would remove.",
-                    remediation="Move the linked artifact outside the deletion and update the link.",
+                    f"A kept link at {origin} depends on {location}, which a stopped prune moved "
+                    f"into {PRUNING_DIR}/ to remove.",
+                    remediation=f"Move the linked file out of {location} and update the link.",
                 )
+            if location in deletions:
+                phase_name, linked = deletions.pop(location)
+                shown = (
+                    origin.relative_to(experiment_dir)
+                    if origin.is_relative_to(experiment_dir)
+                    else origin
+                )
+                reasons[linked.path] = f"{shown} links into it"
+                links: set[Path] = set()
+                _tree_size(linked.path, links)
+                _gate_links(linked.path, artifact_paths.get(phase_name, ()), links, inspected_trees)
+                pending.update((link, link) for link in sorted(links) if link not in pending)
             if location.is_symlink():
                 pending.setdefault(location.parent / location.readlink(), origin)
-    return plan
+    return tuple(
+        replace(
+            phase,
+            entries=tuple(
+                PruneEntry(entry.path, entry.trial, entry.size, reasons[entry.path])
+                if entry.path in reasons
+                else entry
+                for entry in phase.entries
+            ),
+        )
+        for phase in phases
+    )
 
 
 def _remove_tree(path: Path) -> None:

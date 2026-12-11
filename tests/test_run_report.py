@@ -120,7 +120,7 @@ def trial_block(
     return logged_line(
         caplog,
         lambda: log_trial_line(
-            experiment, phase, trial, finished, recovered=recovered, target=phase.n_trials
+            experiment, phase, trial, [trial], finished, recovered=recovered, target=phase.n_trials
         ),
     )
 
@@ -462,7 +462,6 @@ def _closing(
         counts={"depth": PhaseCounts(complete=4), "learning_rate": PhaseCounts(complete=4)},
         winners={"depth": first, "learning_rate": second},
         from_phase=None,
-        written_root="",
         written=[],
         next_command="phasesweep status c.yaml --trials",
         show_winners_command="phasesweep show-winners c.yaml",
@@ -563,14 +562,18 @@ def test_the_replay_only_summary_has_no_phase_block_but_the_ways_out_line(
     )
 
 
-def test_the_summary_prints_a_winner_directory_and_the_written_root_whole(
+def test_the_summary_prints_a_winner_directory_and_each_written_file_whole(
     experiment: Experiment,
 ) -> None:
     """A path wider than the terminal runs past it on a line of its own instead of breaking."""
     trial_dir = (
         "/srv/sweeps/phasesweep_starter/runs/phasesweep_starter/depth/trial_00004__" + "f" * 32
     )
-    root = "/srv/sweeps/phasesweep_starter/runs/phasesweep_starter"
+    summary_file = (
+        "/srv/sweeps/phasesweep_starter/runs/phasesweep_starter/generations/"
+        + "a" * 32
+        + "/summary.yaml"
+    )
     winner = Winner(trial_number=4, params={}, effective_overrides={}, metric=0.3)
     lines = summary(
         experiment,
@@ -578,16 +581,14 @@ def test_the_summary_prints_a_winner_directory_and_the_written_root_whole(
         counts={"depth": PhaseCounts(complete=4, winner_dirs=(Path(trial_dir),))},
         winners={"depth": winner},
         from_phase=None,
-        written_root=root,
-        written=["generations/summary.yaml"],
+        written=[summary_file],
         next_command="phasesweep status c.yaml --trials",
         show_winners_command="phasesweep show-winners c.yaml",
         width=60,
         color=False,
     )
     assert any(line.strip() == trial_dir for line in lines)
-    assert "Written under" in lines
-    assert f"  {root}" in lines
+    assert lines[lines.index("Written") + 1] == f"  {summary_file}"
 
 
 def _run_config(tmp_path: Path, name: str) -> Path:
@@ -603,18 +604,18 @@ def _run_config(tmp_path: Path, name: str) -> Path:
     return write_experiment_config(tmp_path / f"{name}.yaml", experiment)
 
 
-def test_a_dry_run_prints_its_lines_on_stderr_alone(
+def test_a_dry_run_prints_its_plan_on_stdout_alone(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A dry run prints its plan with no time prefix, and prints nothing on stdout."""
+    """A dry run prints its plan with no time prefix on stdout, and prints nothing on stderr."""
     monkeypatch.setenv("COLUMNS", "500")
     config = _run_config(tmp_path, "dry")
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
     captured = capsys.readouterr()
-    assert captured.out == ""
-    lines = captured.err.splitlines()
+    assert captured.err == ""
+    lines = captured.out.splitlines()
     study = study_name(load_experiment(config))
     assert lines[0] == "phasesweep run --dry-run  t"
     assert "    p  would launch 2 trials" in lines
@@ -648,7 +649,7 @@ def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
     )
     config = write_experiment_config(tmp_path / "multiline.yaml", experiment)
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
-    lines = capsys.readouterr().err.splitlines()
+    lines = capsys.readouterr().out.splitlines()
     command = lines[lines.index("  example commands") + 2]
     assert command.strip().startswith("echo $'--note=first\\'s\\n    two  \\\\words' --x=")
 
@@ -686,7 +687,7 @@ def test_a_dry_run_prints_an_engine_warning_in_its_plan_and_nowhere_above_it(
     monkeypatch.setenv("TZ", "Asia/Tokyo")
     dry = ["run", str(config), "--from-phase", "b", "--dry-run"]
     assert invoke_cli_boundary(dry, monkeypatch) == 0
-    lines = capsys.readouterr().err.splitlines()
+    lines = capsys.readouterr().out.splitlines()
     warned = [i for i, line in enumerate(lines) if "different trainer environment" in line]
     assert len(warned) == 1
     assert warned[0] > lines.index("  plan")
@@ -700,9 +701,7 @@ def test_a_dry_run_prints_a_gpu_pool_warning_under_its_phase_in_the_plan(
     """The GPU pool names the phase it resolved, so the plan shows its warning there and nowhere above."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("COLUMNS", "500")
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([0], {"0": "GPU-a"})
-    )
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: ["0"])
     phase = Phase(
         name="a",
         n_trials=2,
@@ -716,7 +715,7 @@ def test_a_dry_run_prints_a_gpu_pool_warning_under_its_phase_in_the_plan(
     )
     config = write_experiment_config(tmp_path / "gpu.yaml", experiment)
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
-    lines = capsys.readouterr().err.splitlines()
+    lines = capsys.readouterr().out.splitlines()
     warned = [i for i, line in enumerate(lines) if "Excess trials will queue" in line]
     assert len(warned) == 1
     assert warned[0] > lines.index("  plan")
@@ -972,6 +971,8 @@ def test_a_repeats_run_summary_lists_each_winning_member_by_its_whole_path(
 ) -> None:
     """A real repeats phase names every member of its winning group, in trial order, by its whole path."""
     monkeypatch.setenv("COLUMNS", "500")
+    # A path under HOME prints as ~/..., and the temp directory may sit under the invoking HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=write_param_echo_trainer(tmp_path),
@@ -996,7 +997,7 @@ def test_a_repeats_run_summary_lists_each_winning_member_by_its_whole_path(
         if row["winner"] == "*"
     )
     assert len(members) == 2
-    written = next(i for i, line in enumerate(lines) if line.startswith("Written under"))
+    written = lines.index("Written")
     summary_lines = lines[lines.index("  p  4 complete") : written - 1]
     parent = re.escape(str(_phase_dir(experiment, "p")))
     shown = [
@@ -1011,6 +1012,8 @@ def test_a_live_run_opens_with_the_banner_and_closes_with_summary_then_log(
     """A real two-trial sweep prints the banner, its progress, the summary and the log path."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("COLUMNS", "500")
+    # A path under HOME prints as ~/..., and the temp directory may sit under the invoking HOME.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     config = _run_config(tmp_path, "first")
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
     captured = capsys.readouterr()
@@ -1021,9 +1024,13 @@ def test_a_live_run_opens_with_the_banner_and_closes_with_summary_then_log(
     assert "##:##:##  p  2 trials to run, 1 at a time" in shape
     headline = next(line for line in lines if line.startswith("Finished in "))
     assert re.fullmatch(r"Finished in \d+\.\ds: 1 phase, 2 trials, 0 from a previous run", headline)
-    after = lines[next(i for i, line in enumerate(lines) if line.startswith("Written under")) + 1 :]
+    after = lines[lines.index("Written") + 1 :]
     written = after[: after.index("")]
-    assert [line.split("/")[-1].strip() for line in written] == ["summary.yaml", "trials.csv"]
+    root = tmp_path / "first" / "runs" / "t"
+    summary_file = Path(written[0].strip())
+    assert summary_file.parent.parent == root / "generations"
+    assert summary_file.name == "summary.yaml"
+    assert [line.strip() for line in written[1:]] == [str(root / "p" / "trials.csv")]
     assert lines[-2] == f"Next: phasesweep status {config} --trials"
     assert lines[-1] == f"log: {tmp_path / 'first' / 'runs' / 't' / 'run.log'}"
     # The banner and the summary are written to stderr only; run.log holds the progress lines.
@@ -1031,13 +1038,13 @@ def test_a_live_run_opens_with_the_banner_and_closes_with_summary_then_log(
     assert "phasesweep.report p  trial 0  COMPLETE" in run_log
     assert "phasesweep run" not in run_log
     assert "Finished in" not in run_log
-    assert "Written under" not in run_log
+    assert "Written" not in run_log
 
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
     replay = capsys.readouterr().err
     assert "nothing to run, 2 trials already finished" in replay
     assert "already publishes these winners" in replay
-    assert "Written under" not in replay
+    assert "Written" not in replay
 
 
 @pytest.mark.integration

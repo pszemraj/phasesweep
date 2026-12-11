@@ -234,6 +234,56 @@ class ExperimentLockBusyError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
 
 
+#: Why one sweep at a time is the default, which every refusal of a second sweep states.
+CONCURRENT_SWEEPS_COMPETE = "two sweeps compete for the same GPUs and memory"
+#: The config change that lets a sweep start beside others, after "set".
+CONCURRENT_SWEEPS_OPT_IN = (
+    "`allow_concurrent_sweeps: true` in this config and give each sweep its own `gpu_ids`"
+)
+
+
+class ConcurrentSweepError(PhaseSweepError):
+    """Another sweep holds its marker on this machine, and this config does not opt in."""
+
+    default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        experiments: tuple[str, ...] = (),
+    ) -> None:
+        """Create the refusal with the running experiments its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param tuple[str, ...] experiments: Experiment of each running sweep, as its marker
+            names it.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.experiments = experiments
+
+    @classmethod
+    def naming(cls, experiments: tuple[str, ...]) -> ConcurrentSweepError:
+        """Name the running sweeps and the two ways out.
+
+        :param tuple[str, ...] experiments: Experiment of each running sweep.
+        :return ConcurrentSweepError: The refusal.
+        """
+        named = ", ".join(repr(name) for name in experiments)
+        one = len(experiments) == 1
+        return cls(
+            f"Another sweep is running on this machine "
+            f"({'experiment' if one else 'experiments'} {named}); {CONCURRENT_SWEEPS_COMPETE}.",
+            remediation=(
+                f"Wait for {'it' if one else 'them'} to finish, or set {CONCURRENT_SWEEPS_OPT_IN}."
+            ),
+            experiments=experiments,
+        )
+
+
 TimeoutBudgetKey: TypeAlias = Literal["timeout_seconds_per_run", "timeout_seconds_per_phase"]
 
 

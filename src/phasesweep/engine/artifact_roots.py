@@ -182,6 +182,23 @@ def _artifact_path_mode(path: Path) -> int:
         raise _artifact_access_refusal(exc, path) from exc
 
 
+def _read_artifact_root_binding(path: Path, *, record: str) -> JsonObject:
+    """Read the binding's format before interpreting any fields or generation pointers.
+
+    :param Path path: The binding file.
+    :param str record: Operator- or agent-visible name for the artifact root.
+    :raises OSError: The binding cannot be read.
+    :raises RecordFormatError: The root uses another format.
+    :raises ValueError: The binding is malformed.
+    :return JsonObject: The binding in the supported format.
+    """
+    return versioned_object(
+        strict_json_loads(path.read_text(encoding="utf-8")),
+        record=record,
+        version=ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
+    )
+
+
 def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
     """Classify a tree's experiment and ledger ownership without reading the ledger.
 
@@ -194,10 +211,8 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
     path = _artifact_root_binding_path(experiment)
     expected = _artifact_root_binding_payload(experiment)
     try:
-        raw = versioned_object(
-            strict_json_loads(path.read_text(encoding="utf-8")),
-            record=f"Artifact root {expected['artifact_root']!r}",
-            version=ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
+        raw = _read_artifact_root_binding(
+            path, record=f"Artifact root {expected['artifact_root']!r}"
         )
     except FileNotFoundError:
         durable_entry = _root_durable_state_entry(experiment)

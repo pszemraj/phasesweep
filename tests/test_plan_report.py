@@ -78,9 +78,10 @@ def test_validate_and_the_dry_run_show_the_gpu_pool_s_messages_under_each_phase(
         assert lines[row + 1 : end].count(warning) == 1
 
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
-    dry = capsys.readouterr().err
-    assert dry.count(note) == 2
-    assert dry.count(warning) == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out.count(note) == 2
+    assert captured.out.count(warning) == 2
 
 
 def test_a_validate_refusal_prints_the_warnings_held_before_it_in_the_phase_column(
@@ -89,9 +90,7 @@ def test_a_validate_refusal_prints_the_warnings_held_before_it_in_the_phase_colu
     """No report comes, so the warning of the phase checked first prints ahead of the refusal."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("COLUMNS", "200")
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([0], {"0": "GPU-a"})
-    )
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: ["0"])
     config = write_experiment(
         tmp_path / "experiment.yaml",
         workdir=str(tmp_path / "runs"),

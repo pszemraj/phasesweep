@@ -17,6 +17,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import experiment_status
 from phasesweep.engine.run import run_experiment
+from phasesweep.mcp.runs import RunStore
 from phasesweep.runtime.files import (
     atomic_text_writer,
     atomic_write_text,
@@ -24,6 +25,7 @@ from phasesweep.runtime.files import (
 )
 from tests.conftest import make_experiment, temporary_umask, write_constant_trainer
 from tests.ledger_fixtures import published_generation_id
+from tests.mcp_helpers import make_run_handle
 
 
 @pytest.mark.parametrize(
@@ -128,7 +130,7 @@ def test_private_file_in_shared_tree_creates_umask_governed_parents(tmp_path: Pa
     path = tmp_path / "artifact-root" / "generation" / "config.snapshot.yaml"
 
     with temporary_umask(0o022):
-        private_atomic_write_text(path, "secret\n", require_private_dir=False)
+        private_atomic_write_text(path, "secret\n", private_dir=False)
 
     assert stat.S_IMODE((tmp_path / "artifact-root").stat().st_mode) == 0o755
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755
@@ -170,3 +172,47 @@ def test_atomic_text_writer_leaves_no_temporary_files(tmp_path: Path) -> None:
 
     assert not failed.exists()
     assert sorted(p.name for p in artifacts.iterdir()) == ["trials.csv"]
+
+
+def test_private_records_with_shared_mode_or_a_second_link_still_read(tmp_path: Path) -> None:
+    """A copied, restored or hard-linked private record is the user's own state and still reads."""
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir)
+    handle = make_run_handle(run_id="kept-run", launch_state="launching")
+    store.create(handle)
+    record = state_dir / "runs" / "kept-run.json"
+    marker = state_dir / ".phasesweep-format.json"
+    for path in (record, marker):
+        path.chmod(0o644)
+        path.with_name(f"{path.name}.snapshot").hardlink_to(path)
+
+    reopened = RunStore(state_dir, existing=True)
+
+    assert reopened.get("kept-run") == handle
+    assert record.stat().st_nlink == marker.stat().st_nlink == 2
+
+
+def test_stage_left_by_an_interrupted_exclusive_create_blocks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kill between publishing a record and removing its stage leaves a complete record that reads."""
+    state_dir = tmp_path / "state"
+    real_unlink = Path.unlink
+
+    def killed_before_stage_removal(self: Path, missing_ok: bool = False) -> None:
+        if self.name.startswith(".phasesweep-") and self.name.endswith(".tmp"):
+            raise KeyboardInterrupt
+        real_unlink(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", killed_before_stage_removal)
+        with pytest.raises(KeyboardInterrupt):
+            RunStore(state_dir)
+
+    marker = state_dir / ".phasesweep-format.json"
+    (stage,) = state_dir.glob(".phasesweep-*.tmp")
+    assert marker.stat().st_nlink == 2
+    assert stage.read_text() == marker.read_text()
+    store = RunStore(state_dir, existing=True)
+    store.create(make_run_handle(run_id="next-run", launch_state="launching"))
+    assert store.get("next-run") is not None

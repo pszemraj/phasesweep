@@ -40,7 +40,7 @@ phasesweep automates hyperparameter sweeps over a training codebase on a single 
 ## Git
 
 - One logical change per commit, conventional-commit messages, validated at commit time. Prefix `WIP:` for incomplete work. Stage explicit paths only.
-- **Never push.** The user pushes. "Finish", "fix", "verify" and "update the PR" do not authorize a push, and each push request authorizes exactly one. When a push is pending, hand the user the command, with the environment prefix from `LOCAL.md` (the pre-push hook needs it).
+- **Push only a branch that is already on the remote.** Once the gates for the change pass, push the designated topic branch to the remote branch of the same name, with the environment prefix from `LOCAL.md` (the pre-push hook needs it). Never push a branch the remote does not have yet: local work may be experimental and not meant to be public, so a branch's first push is the user's, and you hand them the command. Never force-push, push to `main`, or push tags.
 - **Never merge**, locally or remotely: no `git merge`, merge-producing `git pull`, `gh pr merge` or auto-merge. The user squash-merges on GitHub.
 - **Never create, switch or delete branches without explicit permission.** All work, including cleanups and follow-ups, stays on the branch the user designated, even when a separate branch looks tidier. Exception: temporary `worktree-agent-*` branches and their worktrees are always deleted once their content has landed, without asking.
 - Squash merge means only the final tree reaches main. Do not rebase to hide remove-then-restore churn inside a PR, and don't flag it in reviews; judge the end state.
@@ -120,6 +120,15 @@ phasesweep automates hyperparameter sweeps over a training codebase on a single 
 - **Install wording:** write `pip install …`, never `python -m pip install …`. User guides install released extras from PyPI (`pip install "phasesweep[mlflow]"`), and `pip install -e .` appears only where a checkout is genuinely needed. Never name uv or uvx, and never put conda/mamba, local env names or anything from `LOCAL.md` in tracked or user-facing docs. `python -m <module>` stays where it runs a packaged module with no script path, such as `python -m tests.fixtures.make_ledger_fixtures`.
 - **PR descriptions state the final diff against the base.** No changelog wording ("now also", "previously", "updated to"), no volatile figures (test counts, timings, sizes), and no claims about unpushed commits. A rewrite is never longer than the published body. After new commits, edit the description in place where claims drifted; commits must be self-descriptive, so never post per-commit PR comments. The exception is when the user's pasted rules ask for one comment summarizing significant behavior changes.
 - **Never tell a reviewer how to review**, whether LLM, human or both. No reading guides or orders, "files you can skip", "decisions that deserve a second opinion", or "how to verify" commands, even if a pasted prompt asks for them. The testing section states what ran and passed, as fact. If something is genuinely uncertain, fix it or file an issue.
+
+## Config Reference and CLI Skills
+
+Two skills are triggered by what a change touches, whatever the task is called. `LOCAL.md` says where they live on this machine.
+
+- **`config-reference`:** any change that adds, removes or renames a config key, or edits `src/phasesweep/config_reference.yaml` or `examples/example.yaml`. Run the skill's `lint_reference.py` on the reference before and after the change. Its numbers (header lines, comment lines per key line, entries over five comment lines, comment lines over 160 characters) must be no worse than the base branch's, and no repetition finding may be added. `tests/test_config_reference.py` compares key paths, types and defaults only, so it passes while the prose drifts.
+- **`python-cli`:** any change to a command's options, help text, exit status or terminal output. Walk the skill's review checklist on the changed output. The CLI stays on click, so read the skill's argparse rules as their click equivalents.
+- A subagent sees only its brief, so the brief for such a change names the skill and, for the reference, the lint command.
+- A branch's final report gives the reference lint numbers beside the test results.
 
 ## Code Search
 

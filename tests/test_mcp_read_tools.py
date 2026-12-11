@@ -9,34 +9,50 @@ import json
 import shutil
 import sys
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import IntParam, Sampler
+from phasesweep.engine.errors import ExperimentLockBusyError
 from phasesweep.engine.fingerprints import _recorded_config_matches
+from phasesweep.engine.generation import InvocationGeneration, _write_generation_state
+from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
+    _artifact_root_binding_path,
     _experiment_dir,
     _generation_config_snapshot_path,
     _generation_summary_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.read import PhaseWinnerView, StatusCapture, read_result
+from phasesweep.engine.read import (
+    GenerationSelection,
+    PhaseWinnerView,
+    StatusCapture,
+    _read_generation_selection,
+    read_result,
+)
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
 )
-from phasesweep.formats import STUDY_SCHEMA_VERSION
+from phasesweep.errors import FRESH_FORMAT_STUDY
+from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
-    McpToolError,
+    CatalogError,
+    NeverRunError,
+    OutsideSweepCancelRefusedError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
 )
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus
+from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus, ends_like_minted_run_id
 from phasesweep.mcp.server import (
     AwaitRunResult,
+    GetLatestRunResult,
     GetRunResultsResult,
     GetRunStatusResult,
 )
@@ -53,10 +69,15 @@ from tests.conftest import (
 )
 from tests.ledger_fixtures import readonly_tree
 from tests.mcp_helpers import (
+    ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
     drift_experiment,
+    earlier_boot_id,
     make_mcp_app,
     make_run_handle,
+    patch_popen_capture,
+    runner_argv,
+    runner_main,
     side_effect_app,
     stage_dead_run,
     stage_live_run,
@@ -744,10 +765,15 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
             assert payload["reason"] == "recovery_required"
 
 
+@pytest.mark.parametrize("reference", ["run", "experiment"])
+@pytest.mark.parametrize("change", ["restrict", "remove"])
 def test_in_flight_winners_apply_a_reloaded_visibility_policy(
-    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch
+    published_run: PublishedRunTerminal,
+    monkeypatch: pytest.MonkeyPatch,
+    reference: str,
+    change: str,
 ) -> None:
-    """A catalog revocation during a frozen result read redacts the response."""
+    """A catalog revocation during either result read redacts the response."""
     app, registry, store, handle, complete = published_run
     config = Path(handle.config_path)
     catalog_dir = registry.catalog_path.parent
@@ -761,22 +787,34 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
         result_snapshot_state="complete",
         result_snapshot=complete["result_snapshot"],
     )
-    before = GetRunResultsResult.model_validate(app.winners(run_id))
+    queried_id = run_id if reference == "run" else handle.experiment_id
+    before = GetRunResultsResult.model_validate(app.winners(queried_id))
     assert before.phases[0].params["lr"] != "<redacted>"
 
     def revoke_during_comparison(
         experiment: Experiment, fingerprint: str | None, *, phase_count: int
     ) -> bool | None:
-        write_srv_catalog(catalog_dir, config, visible_params="none")
+        if change == "restrict":
+            write_srv_catalog(catalog_dir, config, visible_params="none")
+        else:
+            write_mcp_catalog(
+                catalog_dir,
+                {"other": config},
+                filename=registry.catalog_path.name,
+                visible_params={"other": "all"},
+            )
         listed = app.list_experiments()
         assert listed["catalog_status"]["stale"] is False
         return _recorded_config_matches(experiment, fingerprint, phase_count=phase_count)
 
-    monkeypatch.setattr("phasesweep.mcp.tools._recorded_config_matches", revoke_during_comparison)
+    module = "phasesweep.mcp.tools" if reference == "run" else "phasesweep.engine.read"
+    monkeypatch.setattr(f"{module}._recorded_config_matches", revoke_during_comparison)
 
-    results = GetRunResultsResult.model_validate(app.winners(run_id))
+    results = GetRunResultsResult.model_validate(app.winners(queried_id))
 
-    assert results.result_source == "frozen_run_snapshot"
+    assert results.result_source == (
+        "frozen_run_snapshot" if reference == "run" else "current_shared_study"
+    )
     assert results.phases[0].params == {"lr": "<redacted>"}
 
 
@@ -808,12 +846,13 @@ def test_published_winner_survives_a_catalog_phase_rename(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize(
-    ("launch_policy", "current_policy", "visible"),
+    ("launch_policy", "current_policy", "visible", "visible_in_fresh_state"),
     [
-        pytest.param("none", "all", False, id="later-loosening-cannot-reveal"),
-        pytest.param("all", "none", False, id="later-tightening-redacts"),
-        pytest.param(["lr"], "all", True, id="launch-allowlist-remains-visible"),
-        pytest.param("all", ["lr"], True, id="current-allowlist-restricts"),
+        pytest.param("none", "all", (), (), id="later-loosening-cannot-reveal"),
+        pytest.param([], "all", (), (), id="empty-launch-allowlist-remains-empty"),
+        pytest.param("all", "none", (), ("lr", "depth"), id="later-tightening-redacts"),
+        pytest.param(["lr"], "all", ("lr",), ("lr",), id="launch-allowlist-remains-visible"),
+        pytest.param("all", ["lr"], ("lr",), ("lr", "depth"), id="current-allowlist-restricts"),
     ],
 )
 @pytest.mark.integration
@@ -821,50 +860,84 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     tmp_path: Path,
     launch_policy: object,
     current_policy: object,
-    visible: bool,
+    visible: tuple[str, ...],
+    visible_in_fresh_state: tuple[str, ...],
 ) -> None:
+    """Experiment-ID reads keep the publication's cap while run-ID reads use each run's policy."""
     trainer = write_constant_trainer(tmp_path)
-    experiment = drift_experiment(tmp_path, trainer)
+    phase = Phase(
+        name="p",
+        n_trials=1,
+        sampler=Sampler(type="random", seed=0),
+        search_space={
+            "lr": IntParam(type="int", low=1, high=2),
+            "depth": IntParam(type="int", low=3, high=4),
+        },
+    )
+    experiment = drift_experiment(tmp_path, trainer, phases=[phase])
     config = tmp_path / "srv.yaml"
     write_experiment_config(config, experiment)
     catalog = write_srv_catalog(tmp_path, config, visible_params=launch_policy)
     launch_registry = Registry.load(catalog)
     store = RunStore(launch_registry.state_dir)
     reg = launch_registry.get("srv")
-    run_id = "srv-historical"
+    run_id = store.new_run_id(reg.id)
     stage_live_run(store, run_id, config, reg.id, visible_params_at_launch=reg.visible_params)
-    run_experiment(experiment, generation_id=run_id)
+    assert runner_main(runner_argv(store, run_id), cwd=tmp_path) == 0
     (published,) = read_result(experiment)[1]
-    expected = published.params["lr"] if visible else "<redacted>"
+    assert set(published.params) == {"lr", "depth"}
+    expected = {
+        name: value if name in visible else "<redacted>" for name, value in published.params.items()
+    }
 
     write_srv_catalog(tmp_path, config, visible_params=current_policy)
     restarted = PhaseSweepMCP(Registry.load(catalog), store)
 
-    assert restarted.winners(run_id=run_id)["phases"][0]["params"]["lr"] == expected
+    assert restarted.winners(run_id=run_id)["phases"][0]["params"] == expected
+    # The same generation read by the experiment ID is held to the launch policy too.
+    assert restarted.winners(run_id="srv")["phases"][0]["params"] == expected
+
+    new_catalog_dir = tmp_path / "fresh-catalog"
+    new_catalog_dir.mkdir()
+    fresh, fresh_registry, fresh_store = make_mcp_app(
+        write_srv_catalog(new_catalog_dir, config, visible_params="all")
+    )
+    assert fresh_store.get(run_id) is None
+    expected_fresh = {
+        name: value if name in visible_in_fresh_state else "<redacted>"
+        for name, value in published.params.items()
+    }
+    assert fresh.winners(run_id="srv")["phases"][0]["params"] == expected_fresh
+
+    # A replay writes a frozen MCP snapshot but does not publish a new generation.
+    replay_id = fresh_store.new_run_id(reg.id)
+    stage_live_run(
+        fresh_store,
+        replay_id,
+        config,
+        reg.id,
+        visible_params_at_launch=fresh_registry.get(reg.id).visible_params,
+    )
+    assert runner_main(runner_argv(fresh_store, replay_id), cwd=tmp_path) == 0
+    replay = GetRunResultsResult.model_validate(fresh.winners(run_id=replay_id))
+    assert replay.result_source == "frozen_run_snapshot"
+    assert replay.represented_generation_id == run_id
+    assert replay.run_wrote_generation is False
+    assert replay.phases[0].params == published.params
+    assert fresh.winners(run_id="srv")["phases"][0]["params"] == expected_fresh
 
 
-def test_list_experiments_pages_catalog(tmp_path: Path) -> None:
+def test_list_experiments_returns_the_whole_catalog_and_takes_no_arguments(tmp_path: Path) -> None:
     configs = {f"srv{i}": write_srv_config(tmp_path, name=f"srv{i}") for i in range(3)}
     registry = Registry.load(write_mcp_catalog(tmp_path, configs))
     store = RunStore(registry.state_dir)
     app = PhaseSweepMCP(registry, store)
 
-    first = app.list_experiments(limit=2)
-    assert [item["id"] for item in first["experiments"]] == ["srv0", "srv1"]
-    assert first["total_count"] == 3
-    assert first["next_cursor"] == "2"
+    result = app.list_experiments()
 
-    second = app.list_experiments(limit=2, cursor=first["next_cursor"])
-    assert [item["id"] for item in second["experiments"]] == ["srv2"]
-    assert second["total_count"] == 3
-    assert second["next_cursor"] is None
-
-    with pytest.raises(McpToolError, match="invalid cursor"):
-        app.list_experiments(cursor="not-a-cursor")
-    with pytest.raises(McpToolError, match="invalid cursor"):
-        app.list_experiments(cursor="-1")
-    refused = call_mcp_tool(app, TOOL_LIST_EXPERIMENTS, {"limit": 0})
-    assert refused.isError
+    assert [item["id"] for item in result["experiments"]] == ["srv0", "srv1", "srv2"]
+    assert set(result) == {"experiments", "catalog_status"}
+    assert call_mcp_tool(app, TOOL_LIST_EXPERIMENTS, {"limit": 1}).isError
 
 
 def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
@@ -883,3 +956,269 @@ def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
     missing = app.explain_config("inherit_env")
     assert not missing["found"]
     assert missing["closest"] == ["execution.inherit_env"]
+
+
+def _cli_sweep(tmp_path: Path, **changes: object) -> tuple[PhaseSweepMCP, Experiment]:
+    """Publish ``srv`` as ``phasesweep run`` does, with no MCP run record, and serve its catalog.
+
+    :param Path tmp_path: Directory receiving the trainer, config, ledger and state.
+    :param object changes: Fields the sweep ran with that the cataloged config lacks.
+    :return tuple[PhaseSweepMCP, Experiment]: The server and the cataloged experiment.
+    """
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path))
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    run_experiment(experiment.model_copy(update=changes))
+    app, _registry, _store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+    return app, experiment
+
+
+def test_a_published_cli_sweep_reads_as_its_experiment_ids_run(tmp_path: Path) -> None:
+    """The newest activity is a CLI sweep, so its experiment id is the run id, and it reads as published."""
+    app, experiment = _cli_sweep(tmp_path)
+
+    latest = app.latest_run("srv")
+    status = GetRunStatusResult.model_validate(app.status(run_id="srv"))
+    results = GetRunResultsResult.model_validate(app.winners(run_id="srv"))
+
+    assert latest["found"] is True
+    assert latest["run"] == {
+        "run_id": "srv",
+        "state": "succeeded",
+        "started_at": None,
+        "recovery_required": False,
+        "failure": None,
+    }
+    assert (status.run.state, status.run_wrote_generation, status.is_published) == (
+        "succeeded",
+        True,
+        True,
+    )
+    assert status.phases[0].finished_trials_total == 1
+    assert results.all_phases_have_winners and results.published_config_matches_current is True
+    assert results.failure is None
+
+    wider, _registry, _store = make_mcp_app(
+        write_srv_catalog(tmp_path, tmp_path / "srv.yaml", visible_params="all")
+    )
+    (published,) = read_result(experiment)[1]
+    assert wider.winners(run_id="srv")["phases"][0]["params"] == published.params
+
+
+def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path) -> None:
+    """Every experiment-ID read refuses an unsupported tree before reading its published generation."""
+    app, experiment = _cli_sweep(tmp_path)
+    binding_path = _artifact_root_binding_path(experiment)
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    version = ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
+    binding["schema_version"] = version - 1
+    binding_path.write_text(json.dumps(binding) + "\n", encoding="utf-8")
+
+    for tool, id_key in (
+        ("get_latest_run", "experiment_id"),
+        ("get_run_status", "run_id"),
+        ("get_run_results", "run_id"),
+        ("await_run", "run_id"),
+    ):
+        response = call_mcp_tool(app, tool, {id_key: "srv"})
+        assert response.isError, tool
+        message = str(response.content)
+        assert f"uses format {version - 1}; this PhaseSweep reads format {version}" in message
+        assert FRESH_FORMAT_STUDY in message
+        assert str(tmp_path) not in message
+
+
+def test_a_running_cli_sweep_reads_as_running_and_await_run_follows_it(tmp_path: Path) -> None:
+    """A held experiment lock is a running sweep, as CLI status reads it."""
+    app, experiment = _cli_sweep(tmp_path)
+
+    with _experiment_lock(experiment):
+        latest = app.latest_run("srv")
+        waited = AwaitRunResult.model_validate(asyncio.run(app.await_run("srv", timeout_seconds=0)))
+
+    assert latest["run"]["run_id"] == "srv" and latest["run"]["state"] == "running"
+    assert (waited.run.state, waited.reason, waited.run.failure) == ("running", "timeout", None)
+
+
+def test_await_run_observes_a_cli_sweep_that_starts_during_the_pointer_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new generation under its writer's lock is running; releasing the lock exposes its stop."""
+    app, experiment = _cli_sweep(tmp_path)
+    generation = InvocationGeneration(
+        experiment, requested_id=None, from_phase=None, config_file=None
+    )
+    with contextlib.ExitStack() as writer, monkeypatch.context() as patch:
+
+        def start_during_pointer_read(config: Experiment) -> GenerationSelection:
+            writer.enter_context(_experiment_lock(experiment))
+            generation.claim()
+            return _read_generation_selection(config)
+
+        patch.setattr(
+            "phasesweep.mcp.outside_sweeps._read_generation_selection", start_during_pointer_read
+        )
+        active = AwaitRunResult.model_validate(asyncio.run(app.await_run("srv", timeout_seconds=0)))
+
+    assert active.current_generation_id == generation.generation_id
+    assert (active.run.state, active.reason, active.run.failure) == ("running", "timeout", None)
+    stopped = AwaitRunResult.model_validate(asyncio.run(app.await_run("srv", timeout_seconds=0)))
+    assert (stopped.run.state, stopped.reason) == ("failed", "terminal")
+
+
+@pytest.mark.parametrize(
+    ("pointer_state", "error_class", "run_state", "code", "step"),
+    [
+        ("failed", "PhaseSweepShutdown", "cancelled", "cancelled", "phasesweep run"),
+        ("failed", "PhaseTrialsFailedError", "failed", "run_stopped", "phasesweep status CONFIG"),
+        ("running", None, "failed", "run_stopped", "phasesweep status CONFIG"),
+    ],
+    ids=["signal", "error", "killed"],
+)
+def test_a_stopped_cli_sweep_names_the_operators_rerun(
+    tmp_path: Path,
+    pointer_state: str,
+    error_class: str | None,
+    run_state: str,
+    code: str,
+    step: str,
+) -> None:
+    """A signal reads cancelled, any other stop or a kill reads failed, and each names the rerun."""
+    app, experiment = _cli_sweep(tmp_path)
+    generation_id = app.status(run_id="srv")["current_generation_id"]
+    assert isinstance(generation_id, str)
+    _write_generation_state(
+        experiment,
+        generation_id=generation_id,
+        state=pointer_state,
+        from_phase=None,
+        publish_current=True,
+        error_class=error_class,
+        write_record=False,
+    )
+
+    run = GetRunStatusResult.model_validate(app.status(run_id="srv")).run
+
+    assert run.state == run_state and run.failure is not None
+    assert (run.failure.code, run.failure.actor, run.failure.retryable) == (code, "operator", False)
+    assert step in run.failure.remediation
+    assert "same `phasesweep run` command" in run.failure.remediation
+    assert "lock directory" not in run.failure.remediation
+
+
+def test_a_cli_sweep_with_overrides_reports_its_own_results_as_historical(tmp_path: Path) -> None:
+    """A sweep run with a setting the catalog lacks reads its own study, labeled as not matching."""
+    app, _experiment = _cli_sweep(tmp_path, env={"EXTRA": "1"})
+
+    results = GetRunResultsResult.model_validate(app.winners(run_id="srv"))
+
+    assert results.all_phases_have_winners
+    assert results.published_config_matches_current is False
+
+
+def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Once a CLI sweep claims a generation after an MCP run ended, the experiment id is the newest."""
+    run_id, trainer, _config, catalog = _record_published_run_snapshot(tmp_path)
+    more = drift_experiment(tmp_path, trainer)
+    run_experiment(
+        more.model_copy(update={"phases": [more.phases[0].model_copy(update={"n_trials": 2})]})
+    )
+    app, _registry, _store = make_mcp_app(catalog)
+
+    assert app.latest_run("srv")["run"]["run_id"] == "srv"
+    assert app.status(run_id=run_id)["result_source"] == "frozen_run_snapshot"
+
+
+def _launch_after_cli_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[PhaseSweepMCP, Experiment, RunStore, RunHandle]:
+    """Publish ``srv`` with a CLI sweep, then launch it through the server with a stub spawn.
+
+    :param Path tmp_path: Directory receiving the trainer, config, ledger and state.
+    :param pytest.MonkeyPatch monkeypatch: Replaces the runner spawn for the launch alone.
+    :return tuple[PhaseSweepMCP, Experiment, RunStore, RunHandle]: The server, the cataloged
+        experiment, the run store and the launched run's handle.
+    """
+    app, experiment = _cli_sweep(tmp_path)
+    cli_generation = app.status(run_id="srv")["current_generation_id"]
+    store = RunStore(tmp_path / "state")
+    with monkeypatch.context() as spawn:
+        patch_popen_capture(spawn)
+        run_id = app.launch("srv")["run_id"]
+    assert isinstance(run_id, str)
+    handle = store.get(run_id)
+    assert handle is not None and handle.prior_generation_id == cli_generation
+    return app, experiment, store, handle
+
+
+def test_an_mcp_launch_refused_before_a_generation_stays_newer_than_the_cli_sweep_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A launch the runner refuses before claiming a generation is the newest activity over the CLI sweep it followed, until a later CLI sweep claims one."""
+    app, experiment, store, handle = _launch_after_cli_sweep(tmp_path, monkeypatch)
+    with _experiment_lock(experiment), pytest.raises(ExperimentLockBusyError):
+        runner_main(runner_argv(store, handle.run_id), cwd=tmp_path)
+
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None and latest.failure is not None
+    assert (latest.run_id, latest.state, latest.failure.code) == (
+        handle.run_id,
+        "failed",
+        "experiment_busy",
+    )
+
+    more = experiment.model_copy(
+        update={"phases": [experiment.phases[0].model_copy(update={"n_trials": 2})]}
+    )
+    run_experiment(more)
+    assert app.latest_run("srv")["run"]["run_id"] == "srv"
+
+
+def test_an_mcp_run_lost_with_no_status_stays_newer_than_the_cli_sweep_before_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run whose host rebooted before it wrote a terminal status is the newest activity over the CLI sweep it followed."""
+    app, _experiment, store, handle = _launch_after_cli_sweep(tmp_path, monkeypatch)
+    store.update(replace(handle, boot_id=earlier_boot_id()))
+
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None
+    assert (latest.run_id, latest.state) == (handle.run_id, "failed")
+
+
+def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: Path) -> None:
+    """With no MCP run, no held lock and no generation, latest finds nothing and a read or cancel refuses.
+
+    An artifact root that holds only the experiment's released lock reads the same.
+    """
+    app, registry, _store = make_mcp_app(write_srv_catalog(tmp_path, write_srv_config(tmp_path)))
+
+    for lock_left in (False, True):
+        if lock_left:
+            with _experiment_lock(registry.get("srv").experiment):
+                pass
+        assert app.latest_run("srv")["found"] is False
+        with pytest.raises(NeverRunError, match="has never run"):
+            app.status(run_id="srv")
+        with pytest.raises(NeverRunError, match="has never run"):
+            app.cancel("srv")
+
+
+def test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id(
+    tmp_path: Path,
+) -> None:
+    """The server cannot stop a sweep it did not start, and no catalog id can equal a minted run id."""
+    app, _experiment = _cli_sweep(tmp_path)
+
+    with pytest.raises(OutsideSweepCancelRefusedError, match="did not start and cannot stop") as no:
+        app.cancel("srv")
+    assert "Ctrl-C in the shell that runs it" in str(no.value)
+    assert ends_like_minted_run_id(RunStore.new_run_id("srv"))
+    lookalike = write_mcp_catalog(
+        tmp_path, {f"srv-{'0' * 32}": tmp_path / "srv.yaml"}, filename="lookalike.yaml"
+    )
+    with pytest.raises(CatalogError, match="32 hex digits"):
+        Registry.load(lookalike)

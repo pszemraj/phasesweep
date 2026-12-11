@@ -401,6 +401,7 @@ def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
         state=optuna.trial.TrialState.FAIL,
         params={"x": 1},
         distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+        allocated=True,
         user_attrs={
             FAILURE_REASON_ATTR: specific,
             TRIAL_OUTCOME_ATTR: trial_outcome(
