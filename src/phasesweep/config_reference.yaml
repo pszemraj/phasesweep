@@ -509,7 +509,7 @@ timeout_seconds_per_run: float | null = null
 
 # Let this sweep start while another sweep runs on the machine. Only the starting sweep's setting counts.
 # false refuses a real run, CLI or MCP, while another sweep holds its marker in the host lock directory, since both compete for the same GPUs and memory.
-# Recommended: with true, give each sweep its own gpu_ids.
+# Recommended: with true, give Linux sweeps using GPU isolation separate gpu_ids.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#storage-and-locks
 allow_concurrent_sweeps: bool = false
 

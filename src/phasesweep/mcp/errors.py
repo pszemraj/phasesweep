@@ -50,8 +50,7 @@ def sweeps_running_text(
         f"Another sweep is running on this machine{f': {named}' if named else ''}; two sweeps "
         f"compete for the same GPUs and memory. Launch again once "
         f"{'it ends' if one else 'they end'}.{follow} Or ask the operator to set "
-        "`allow_concurrent_sweeps: true` in this experiment's config and give each sweep its "
-        "own `gpu_ids`; never edit the config yourself."
+        "`allow_concurrent_sweeps: true` in this experiment's config; never edit the config yourself."
     )
 
 

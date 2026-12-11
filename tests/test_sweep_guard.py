@@ -55,8 +55,7 @@ def test_a_second_sweep_is_refused_by_default_and_names_the_running_experiment(
         "for the same GPUs and memory."
     )
     assert refused.value.remediation == (
-        "Wait for it to finish, or set `allow_concurrent_sweeps: true` in this config and give "
-        "each sweep its own `gpu_ids`."
+        "Wait for it to finish, or set `allow_concurrent_sweeps: true` in this config."
     )
     err = " ".join(capsys.readouterr().err.split())
     assert "Another sweep is running on this machine (experiment 'running')" in err

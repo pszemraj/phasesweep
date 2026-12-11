@@ -237,9 +237,7 @@ class ExperimentLockBusyError(PhaseSweepError):
 #: Why one sweep at a time is the default, which every refusal of a second sweep states.
 CONCURRENT_SWEEPS_COMPETE = "two sweeps compete for the same GPUs and memory"
 #: The config change that lets a sweep start beside others, after "set".
-CONCURRENT_SWEEPS_OPT_IN = (
-    "`allow_concurrent_sweeps: true` in this config and give each sweep its own `gpu_ids`"
-)
+CONCURRENT_SWEEPS_OPT_IN = "`allow_concurrent_sweeps: true` in this config"
 
 
 class ConcurrentSweepError(PhaseSweepError):

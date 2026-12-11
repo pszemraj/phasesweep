@@ -1060,7 +1060,7 @@ class Experiment(_Frozen):
         description=(
             "By default, a run refuses to start while another sweep runs on this machine, "
             "because two sweeps compete for the same GPUs and memory. Set true to start "
-            "beside them, and give each sweep its own gpu_ids. Only the starting sweep's "
+            "beside them. Only the starting sweep's "
             "setting counts, and it is outside the study fingerprint."
         ),
     )
