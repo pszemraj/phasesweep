@@ -694,6 +694,17 @@ class PhaseSweepMCP:
             log.info("invalid config snapshot for run=%s: %s", handle.run_id, exc)
             raise RunSnapshotUnavailableError(handle.run_id) from None
 
+    def _current_visible_params(self, experiment_id: str) -> VisibleParamsPolicy:
+        """Read the latest loaded catalog policy, withholding values for a removed entry.
+
+        :param str experiment_id: Entry whose sampled values the response may expose.
+        :return VisibleParamsPolicy: Current policy, or ``none`` for an absent entry.
+        """
+        try:
+            return self._registry.get(experiment_id).visible_params
+        except UnknownExperimentError:
+            return "none"
+
     def winners(self, run_id: str) -> JsonObject:
         """Return a run's phase winners under its parameter visibility policy.
 
@@ -702,18 +713,13 @@ class PhaseSweepMCP:
         """
         registry, refusal = self._refresh_registry()
         if (entry := outside_sweep_entry(registry, run_id)) is not None:
-            result = outside_winners(entry)
+            result = outside_winners(entry, lambda: self._current_visible_params(entry.id))
             result["catalog_status"] = self._catalog_status(refusal)
             return result
         read = self._read_result(run_id, registry, refusal)
         status = read.status
         # A concurrent catalog reload can tighten the policy while the result is being read.
-        try:
-            current_policy: VisibleParamsPolicy = self._registry.get(
-                read.handle.experiment_id
-            ).visible_params
-        except UnknownExperimentError:
-            current_policy = "none"
+        current_policy = self._current_visible_params(read.handle.experiment_id)
         result = winners_payload(
             read.handle.experiment_id,
             status,

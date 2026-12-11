@@ -10,7 +10,7 @@ generation the pointer names and with that generation's own recorded config.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from phasesweep.config.common import VisibleParamsPolicy
@@ -280,13 +280,16 @@ def outside_status(entry: RegisteredExperiment) -> JsonObject:
     )
 
 
-def outside_winners(entry: RegisteredExperiment) -> JsonObject:
+def outside_winners(
+    entry: RegisteredExperiment, current_policy: Callable[[], VisibleParamsPolicy]
+) -> JsonObject:
     """Build the ``get_run_results`` payload of an experiment's sweep on disk.
 
     An MCP generation's provenance keeps its launch policy even when the server's run state
     has been replaced. A plain CLI generation has no launch policy to restrict the catalog's.
 
-    :param RegisteredExperiment entry: The experiment, whose current policy sets visibility.
+    :param RegisteredExperiment entry: The experiment to read.
+    :param Callable[[], VisibleParamsPolicy] current_policy: Policy getter evaluated after the result read.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
@@ -294,6 +297,7 @@ def outside_winners(entry: RegisteredExperiment) -> JsonObject:
     """
     read = _read_outside_sweep(entry)
     current = read.sweep.selection.current_id
+    visible_params = current_policy()
     result = winners_payload(
         entry.id,
         read.status,
@@ -301,9 +305,9 @@ def outside_winners(entry: RegisteredExperiment) -> JsonObject:
         result_source="current_shared_study",
         run_id=entry.id,
         visible_params=(
-            entry.visible_params
+            visible_params
             if read.visible_params_at_launch is None
-            else intersect_visible_params(read.visible_params_at_launch, entry.visible_params)
+            else intersect_visible_params(read.visible_params_at_launch, visible_params)
         ),
         run_generation=current,
     )

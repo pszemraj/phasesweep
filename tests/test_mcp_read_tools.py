@@ -757,10 +757,15 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
             assert payload["reason"] == "recovery_required"
 
 
+@pytest.mark.parametrize("reference", ["run", "experiment"])
+@pytest.mark.parametrize("change", ["restrict", "remove"])
 def test_in_flight_winners_apply_a_reloaded_visibility_policy(
-    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch
+    published_run: PublishedRunTerminal,
+    monkeypatch: pytest.MonkeyPatch,
+    reference: str,
+    change: str,
 ) -> None:
-    """A catalog revocation during a frozen result read redacts the response."""
+    """A catalog revocation during either result read redacts the response."""
     app, registry, store, handle, complete = published_run
     config = Path(handle.config_path)
     catalog_dir = registry.catalog_path.parent
@@ -774,22 +779,34 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
         result_snapshot_state="complete",
         result_snapshot=complete["result_snapshot"],
     )
-    before = GetRunResultsResult.model_validate(app.winners(run_id))
+    queried_id = run_id if reference == "run" else handle.experiment_id
+    before = GetRunResultsResult.model_validate(app.winners(queried_id))
     assert before.phases[0].params["lr"] != "<redacted>"
 
     def revoke_during_comparison(
         experiment: Experiment, fingerprint: str | None, *, phase_count: int
     ) -> bool | None:
-        write_srv_catalog(catalog_dir, config, visible_params="none")
+        if change == "restrict":
+            write_srv_catalog(catalog_dir, config, visible_params="none")
+        else:
+            write_mcp_catalog(
+                catalog_dir,
+                {"other": config},
+                filename=registry.catalog_path.name,
+                visible_params={"other": "all"},
+            )
         listed = app.list_experiments()
         assert listed["catalog_status"]["stale"] is False
         return _recorded_config_matches(experiment, fingerprint, phase_count=phase_count)
 
-    monkeypatch.setattr("phasesweep.mcp.tools._recorded_config_matches", revoke_during_comparison)
+    module = "phasesweep.mcp.tools" if reference == "run" else "phasesweep.engine.read"
+    monkeypatch.setattr(f"{module}._recorded_config_matches", revoke_during_comparison)
 
-    results = GetRunResultsResult.model_validate(app.winners(run_id))
+    results = GetRunResultsResult.model_validate(app.winners(queried_id))
 
-    assert results.result_source == "frozen_run_snapshot"
+    assert results.result_source == (
+        "frozen_run_snapshot" if reference == "run" else "current_shared_study"
+    )
     assert results.phases[0].params == {"lr": "<redacted>"}
 
 
