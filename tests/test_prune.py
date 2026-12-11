@@ -602,6 +602,45 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
         run_experiment(bounded)
 
 
+def test_pruned_trials_reread_gates_on_captured_streams(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A gate added after prune can still measure each attempt's captured stdout and stderr."""
+    experiment = _experiment(tmp_path, n_trials=2)
+    (loser,) = _losers(experiment)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == 0
+    report = " ".join(capsys.readouterr().out.split())
+    _prune(experiment)
+    assert not _directory(loser).exists()
+
+    gated = _experiment(
+        tmp_path,
+        n_trials=2,
+        gates=[
+            ArtifactSizeGate(type="artifact_size", source="file", path="stdout.log", min_bytes=1),
+            RequiredFileGate(type="required_file", path="stderr.log"),
+        ],
+    )
+    caplog.set_level(logging.INFO)
+    run_experiment(gated, dry_run=True)
+    reread = "re-read 2 kept trials from other reading studies"
+    assert any(
+        line.endswith(f"would {reread}; no kept trial would retrain") for line in plan_lines(caplog)
+    )
+    run_experiment(gated)
+    assert any(
+        line.endswith(f"{reread} (0 changed outcome); no kept trial was retrained.")
+        for line in caplog.messages
+    )
+    assert [trial.value for trial in _rows(gated)] == [trial.value for trial in _rows(experiment)]
+    assert not _directory(loser).exists()
+    assert "stdout.log and stderr.log" in report
+
+
 def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -> None:
     """A later reading can still read the producing config's JSON gate and observation."""
     write_trainer(

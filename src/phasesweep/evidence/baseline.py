@@ -183,17 +183,18 @@ def _read_path(reader: ObjectiveExtractor | Gate) -> ReadPath | None:
 
 
 def artifact_path(gate: Gate) -> str | None:
-    """Return the trial path a gate tests without reading a value from it.
+    """Return the trainer artifact a gate tests that is lost with the trial directory.
 
-    Prune keeps no copy of such a path, so once the trial directory is gone only the verdict
-    its measurement recorded remains.
+    Prune retains captured streams in the attempt directory, so a later gate can test them.
 
     :param Gate gate: A configured phase gate.
     :return str | None: The path of a presence, size, directory size or digest gate, else
         ``None``.
     """
     path = _read_path(gate)
-    return None if path is None or path.kind == "value" else path.relative
+    if path is None or path.kind == "value" or is_captured_stream(path.relative):
+        return None
+    return path.relative
 
 
 def read_paths(experiment: Experiment, phase: Phase) -> set[ReadPath]:
