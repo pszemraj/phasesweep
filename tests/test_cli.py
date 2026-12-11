@@ -600,16 +600,28 @@ def test_config_error_appends_explain_hint(
     config_path = tmp_path / "bad_sampler.yaml"
     config_path.write_text(_example_config_text(bad_sampler))
 
-    exit_code = invoke_cli_boundary(["validate", str(config_path)], monkeypatch)
-
-    err = capsys.readouterr().err
-    assert exit_code == 2
-    assert str(config_path) in err
-    assert "Traceback" not in err
-    hint = "see: phasesweep explain 'phases[].sampler.type'"
-    assert err.rstrip().splitlines()[-1] == hint
+    hint = "see: `phasesweep explain 'phases[].sampler.type'`"
+    for width in (60, 80):
+        monkeypatch.setenv("COLUMNS", str(width))
+        for tty in (False, True):
+            monkeypatch.setattr(sys.stderr, "isatty", lambda tty=tty: tty)
+            for no_color in (None, "", "0"):
+                if no_color is None:
+                    monkeypatch.delenv("NO_COLOR", raising=False)
+                else:
+                    monkeypatch.setenv("NO_COLOR", no_color)
+                exit_code = invoke_cli_boundary(["validate", str(config_path)], monkeypatch)
+                captured = capsys.readouterr()
+                assert exit_code == 2
+                assert captured.out == ""
+                assert str(config_path) in captured.err
+                assert "Traceback" not in captured.err
+                lines = captured.err.rstrip().splitlines()
+                assert lines[-1].strip() in {hint, hint.removeprefix("see: ")}
+                if lines[-1].strip() != hint:
+                    assert lines[-2].strip() == "see:"
     # The hint is a command the operator can paste.
-    explained = invoke_cli(shlex.split(hint.removeprefix("see: phasesweep ")))
+    explained = invoke_cli(shlex.split(hint.removeprefix("see: `phasesweep ").removesuffix("`")))
     assert explained.output.startswith("Section Phases:\n")
     assert "\n\nphases[].sampler.type: " in explained.output
 

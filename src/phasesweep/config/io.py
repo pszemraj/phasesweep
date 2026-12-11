@@ -136,7 +136,7 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
     """Render one ``location: message`` line per error, without library URLs.
 
     :param ValidationError exc: Model validation failure.
-    :param bool hints: Append ``see: phasesweep explain KEY`` for the first three distinct documented config keys; only an :class:`Experiment` failure has such keys.
+    :param bool hints: Append a backticked ``phasesweep explain KEY`` command for the first three distinct documented config keys; only an :class:`Experiment` failure has such keys.
     :return str: The error lines, then any hint lines.
     """
     lines: list[str] = []
@@ -150,7 +150,7 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
         path = loc_to_path(error["loc"]) if hints else None
         if path is not None and path not in paths:
             paths.append(path)
-    return "\n".join([*lines, *(f"see: {command_line('explain', path)}" for path in paths[:3])])
+    return "\n".join([*lines, *(f"see: `{command_line('explain', path)}`" for path in paths[:3])])
 
 
 def load_experiment_bytes(
