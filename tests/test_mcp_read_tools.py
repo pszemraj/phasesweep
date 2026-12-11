@@ -22,6 +22,7 @@ from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.generation import _write_generation_state
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
+    _artifact_root_binding_path,
     _experiment_dir,
     _generation_config_snapshot_path,
     _generation_summary_path,
@@ -32,7 +33,8 @@ from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
 )
-from phasesweep.formats import STUDY_SCHEMA_VERSION
+from phasesweep.errors import FRESH_FORMAT_STUDY
+from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
     CatalogError,
     NeverRunError,
@@ -996,6 +998,29 @@ def test_a_published_cli_sweep_reads_as_its_experiment_ids_run(tmp_path: Path) -
     )
     (published,) = read_result(experiment)[1]
     assert wider.winners(run_id="srv")["phases"][0]["params"] == published.params
+
+
+def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path) -> None:
+    """Every experiment-ID read refuses an unsupported tree before reading its published generation."""
+    app, experiment = _cli_sweep(tmp_path)
+    binding_path = _artifact_root_binding_path(experiment)
+    binding = json.loads(binding_path.read_text(encoding="utf-8"))
+    version = ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
+    binding["schema_version"] = version - 1
+    binding_path.write_text(json.dumps(binding) + "\n", encoding="utf-8")
+
+    for tool, id_key in (
+        ("get_latest_run", "experiment_id"),
+        ("get_run_status", "run_id"),
+        ("get_run_results", "run_id"),
+        ("await_run", "run_id"),
+    ):
+        response = call_mcp_tool(app, tool, {id_key: "srv"})
+        assert response.isError, tool
+        message = str(response.content)
+        assert f"uses format {version - 1}; this PhaseSweep reads format {version}" in message
+        assert FRESH_FORMAT_STUDY in message
+        assert str(tmp_path) not in message
 
 
 def test_a_running_cli_sweep_reads_as_running_and_await_run_follows_it(tmp_path: Path) -> None:

@@ -14,6 +14,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from phasesweep.config.common import VisibleParamsPolicy
+from phasesweep.engine.artifact_roots import _read_artifact_root_binding
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     StudySchemaMismatchError,
@@ -25,12 +26,14 @@ from phasesweep.engine.fingerprints import (
     _recorded_config_matches,
 )
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
-from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.paths import _artifact_root_binding_path, _experiment_dir
 from phasesweep.engine.provenance import _load_generation_provenance
 from phasesweep.engine.read import GenerationSelection, _read_generation_selection, read_result
+from phasesweep.errors import FRESH_FORMAT_STUDY
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
     LockProbeUnavailableError,
+    McpToolError,
     NeverRunError,
     RunPersistentStateUnavailableError,
     UnknownExperimentError,
@@ -47,7 +50,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
     run_result_snapshot,
 )
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, RecordFormatError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 
 log = logging.getLogger("phasesweep.mcp.server")
@@ -146,6 +149,8 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed, so a running
         sweep would read as stopped.
+    :raises McpToolError: The artifact root uses another format.
+    :raises RunPersistentStateUnavailableError: The binding is unreadable or malformed.
     :return OutsideSweep: The probe and the pointer.
     """
     try:
@@ -153,6 +158,19 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     except BUSY_PROBE_ERRORS as exc:
         log.info("lock probe failed for experiment=%s: %s", entry.id, exc)
         raise LockProbeUnavailableError(entry.id) from None
+    # The catalog locates the tree. Only the generation's own config can validate its ledger.
+    try:
+        _read_artifact_root_binding(
+            _artifact_root_binding_path(entry.experiment),
+            record=f"Artifact root for experiment {entry.id!r}",
+        )
+    except FileNotFoundError:
+        pass
+    except RecordFormatError as exc:
+        raise McpToolError(f"{exc}. Ask the operator to {FRESH_FORMAT_STUDY}.") from None
+    except (OSError, ValueError) as exc:
+        log.info("artifact-root binding read failed for experiment=%s: %s", entry.id, exc)
+        raise RunPersistentStateUnavailableError(entry.id) from None
     return OutsideSweep(entry, busy, _read_generation_selection(entry.experiment))
 
 
