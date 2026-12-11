@@ -1023,6 +1023,8 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 )
             if phase.record is not None:
                 click.echo(f"# full record: {phase.record}")
+            if phase.trial_dir is not None and winner.repeats is None:
+                click.echo(f"# trial_dir: {phase.trial_dir}")
             payload: JsonObject = {
                 "trial_number": winner.trial_number,
                 "metric": {phase.metric_name: winner.metric},

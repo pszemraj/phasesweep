@@ -800,6 +800,8 @@ class WinnersPhase:
     carried_revision: RevisionRead | None
     #: Directory a repeat member's ``trial_dir`` is relative to.
     phase_dir: Path
+    #: The winning trial's training directory, if a winner names one.
+    trial_dir: Path | None
 
 
 @dataclass(frozen=True)
@@ -887,6 +889,9 @@ def read_winners(experiment: Experiment) -> WinnersRead:
         if published is not None:
             comment = next(phase.comment for phase in published.phase_plan if phase.name == name)
         source = None if view is None else view.source
+        selected = winner_records.get(name)
+        if selected is None and published is not None:
+            selected = published.winners.get(name)
         phases.append(
             WinnersPhase(
                 name=name,
@@ -908,6 +913,11 @@ def read_winners(experiment: Experiment) -> WinnersRead:
                     else None
                 ),
                 phase_dir=_phase_dir(experiment, name),
+                trial_dir=(
+                    None
+                    if selected is None or selected.trial_dir is None
+                    else _phase_dir(experiment, name) / selected.trial_dir
+                ),
             )
         )
     return WinnersRead(

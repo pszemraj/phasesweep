@@ -65,6 +65,22 @@ def _assert_full_record(experiment: Experiment, phase: str, saved: bytes, output
     assert path.read_bytes() == saved
 
 
+def test_show_winners_names_the_single_trials_directory(tmp_path: Path) -> None:
+    """A scalar winner exposes its checkpoint directory beside its full record."""
+    experiment = make_experiment(
+        persistent=tmp_path, trial_command="echo x=0.5 {overrides}", n_trials=1
+    )
+    winners = run_experiment(experiment)
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    result = invoke_cli(["show-winners", str(config)])
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    record_line = next(i for i, line in enumerate(lines) if line.startswith("# full record:"))
+    directory = _phase_dir(experiment, "p") / str(winners["p"].trial_dir)
+    assert lines[record_line + 1] == f"# trial_dir: {directory}"
+    assert directory.is_dir()
+
+
 def _assert_repeat_summary(saved: bytes, output: str) -> None:
     full = yaml.safe_load(saved)
     compact = yaml.safe_load(output)
