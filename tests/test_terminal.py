@@ -63,15 +63,21 @@ def test_a_refusal_without_a_label_keeps_its_own_line_breaks() -> None:
 
 
 def test_wrap_keeps_a_backticked_command_whole_and_gives_one_line_without_a_width() -> None:
-    """A command quoted in backticks never splits across lines, and no width means one line."""
-    step = "Create it with `mkdir -p -m 700 /scratch/a-long-lock-directory-name/locks`, then retry."
+    """Keep a quoted command and its whitespace intact at any output width."""
+    command = "`mkdir -p -m 700 '/scratch/a  long\tlock dir/locks'`,"
+    step = f"  Create\tit with {command} then retry.  "
 
-    assert wrap(step, 40, indent="fix: ", subsequent_indent="     ") == [
-        "fix: Create it with",
-        "     `mkdir -p -m 700 /scratch/a-long-lock-directory-name/locks`,",
-        "     then retry.",
+    for width in (40, 60):
+        assert wrap(step, width, indent="fix: ", subsequent_indent="     ") == [
+            "fix: Create it with",
+            f"     {command}",
+            "     then retry.",
+        ]
+    assert wrap(step, 80, indent="fix: ", subsequent_indent="     ") == [
+        f"fix: Create it with {command} then",
+        "     retry.",
     ]
-    assert wrap(step, None, indent="  ") == ["  " + step]
+    assert wrap(step, None, indent="  ") == [f"  Create it with {command} then retry."]
     assert wrap("  ", None) == []
 
 

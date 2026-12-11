@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import textwrap
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -39,10 +38,8 @@ _DEFAULT_WIDTH = 80
 #: Columns kept for text after an indent, so a very narrow terminal wraps instead of failing.
 MIN_TEXT_WIDTH = 20
 
-#: A backticked span of prose, which wrapping keeps on one line.
-_CODE_SPAN = re.compile(r"`[^`]+`")
-#: Stands in for a space inside a backticked span while the prose around it wraps.
-_HELD_SPACE = "\x00"
+#: A word can contain a backticked span, including its whitespace and adjacent punctuation.
+_PROSE_WORD = re.compile(r"(?:`[^`]+`|\S)+")
 
 
 def use_color(stream: TextIO) -> bool:
@@ -119,7 +116,7 @@ def wrap(
     """Wrap prose to ``width`` columns at spaces, never cutting a word or a backticked span.
 
     A word wider than the line, such as a path, stays whole so a person can copy it, and so
-    does a command quoted in backticks, whose pasted halves would run as two commands.
+    does a command quoted in backticks. The command's whitespace is part of the copied text.
 
     :param str text: Prose to wrap.
     :param int | None width: Maximum visible width of each line, indent included, or None for
@@ -128,20 +125,11 @@ def wrap(
     :param str subsequent_indent: Prefix of every later line, the hanging indent.
     :return list[str]: The wrapped lines, empty when ``text`` has no words.
     """
-    words = " ".join(text.split())
+    words = _PROSE_WORD.findall(text)
     if width is None:
-        return [indent + words] if words else []
+        return [indent + " ".join(words)] if words else []
     limit = max(width, len(indent) + MIN_TEXT_WIDTH, len(subsequent_indent) + MIN_TEXT_WIDTH)
-    held = _CODE_SPAN.sub(lambda span: span.group().replace(" ", _HELD_SPACE), words)
-    lines = textwrap.wrap(
-        held,
-        limit,
-        initial_indent=indent,
-        subsequent_indent=subsequent_indent,
-        break_long_words=False,
-        break_on_hyphens=False,
-    )
-    return [line.replace(_HELD_SPACE, " ") for line in lines]
+    return pack(words, limit, indent=indent, subsequent_indent=subsequent_indent, separator=" ")
 
 
 def fit_lines(
