@@ -141,14 +141,14 @@ def _trainer(tmp_path: Path, body: str) -> tuple[Path, Path]:
 
 
 def _supervise(
-    attempt_dir: Path, argv: list[str], *, timeout: float, gpu_lease_fds: tuple[int, ...] = ()
+    attempt_dir: Path, argv: list[str], *, timeout: float, held_lock_fds: tuple[int, ...] = ()
 ) -> ProcessResult:
     """Run ``argv`` as a supervised trial in ``attempt_dir``.
 
     :param Path attempt_dir: Attempt directory, created here.
     :param list[str] argv: Trainer command, run through ``exec`` so it is the group root.
     :param float timeout: Trial wallclock budget.
-    :param tuple[int, ...] gpu_lease_fds: Descriptors the guardian inherits as its leases.
+    :param tuple[int, ...] held_lock_fds: Descriptors the guardian inherits as its leases.
     :return ProcessResult: The supervision result.
     """
     attempt_dir.mkdir()
@@ -161,7 +161,7 @@ def _supervise(
             timeout=timeout,
             attempt_dir=attempt_dir,
             attempt_id=attempt_dir.name,
-            gpu_lease_fds=gpu_lease_fds,
+            held_lock_fds=held_lock_fds,
         )
 
 
@@ -340,7 +340,7 @@ def test_a_killed_launchers_session_escaped_child_holds_the_lease_until_terminat
             attempt_dir,
             [sys.executable, str(trainer), str(marks)],
             timeout=30.0,
-            gpu_lease_fds=(lease_write,),
+            held_lock_fds=(lease_write,),
         )
     finally:
         os.close(lease_write)

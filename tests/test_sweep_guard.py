@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import os
+import signal
+import time
 from pathlib import Path
 
 import pytest
 
 from phasesweep import run_experiment
+from phasesweep.config.models import Phase
+from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.errors import ConcurrentSweepError
 from phasesweep.engine.locking import running_sweeps, sweep_marker
 from phasesweep.engine.state import GENERATION_ID_ATTR
@@ -21,6 +25,7 @@ from tests.conftest import (
     write_experiment_config,
 )
 from tests.mcp_helpers import write_srv_catalog, write_srv_config
+from tests.recovery_helpers import RerunHarness
 
 
 def _markers() -> list[Path]:
@@ -70,7 +75,7 @@ def test_a_config_that_opts_in_starts_beside_a_running_sweep(tmp_path: Path) -> 
 
     with sweep_marker(running, generation_id=None):
         winners = run_experiment(second)
-        assert [sweep.experiment for sweep in running_sweeps()] == ["running"]
+        assert [sweep.experiment for sweep in running_sweeps(second)] == ["running"]
 
     assert winners["p"].trial_number == 0
     assert _markers() == []
@@ -113,16 +118,44 @@ def test_probers_never_take_each_other_for_a_sweep_and_a_dead_sweeps_marker_is_s
     directory = runtime_files.lock_dir()
     probed = directory / "sweep-0000000000000000.lock"
     probed.write_text('{"experiment": "gone", "generation_id": null}\n')
+    starting = make_experiment(workdir=str(tmp_path / "runs"))
     with probed.open() as other_prober:
         assert runtime_files.try_flock(other_prober, shared=True)
-        assert running_sweeps() == []
+        assert running_sweeps(starting) == []
     assert probed.exists()
 
-    with sweep_marker(make_experiment(workdir=str(tmp_path / "runs")), generation_id="gen"):
+    with sweep_marker(starting, generation_id="gen"):
         assert not probed.exists()
         (marker,) = _markers()
         assert '"generation_id": "gen"' in marker.read_text()
     assert _markers() == []
+
+
+@pytest.mark.integration
+def test_a_killed_sweeps_trainer_holds_the_marker_until_it_ends(harness: RerunHarness) -> None:
+    """A trainer that outlives its killed sweep refuses another experiment, and never its own experiment's rerun."""
+    phase = Phase(
+        name="p",
+        n_trials=1,
+        gpu_policy="none",
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"model.n_layers": CategoricalParam(type="categorical", choices=[4])},
+    )
+    killed = harness.experiment("killed", phase)
+    other = make_experiment(experiment="other", workdir=str(harness.root / "other"))
+
+    harness.interrupt(harness.config(killed), 0, signal.SIGKILL)
+
+    assert [sweep.experiment for sweep in running_sweeps(other)] == [killed.experiment]
+    assert running_sweeps(killed) == []
+    with pytest.raises(ConcurrentSweepError), sweep_marker(other, generation_id=None):
+        pass
+
+    harness.release()
+    deadline = time.monotonic() + 30.0
+    while running_sweeps(other):
+        assert time.monotonic() < deadline, "the finished trainer's marker is still held"
+        time.sleep(0.05)
 
 
 def test_a_relocated_lock_directory_is_named_with_what_it_hides(

@@ -115,7 +115,7 @@ def _capture_launch_env(
         attempt_id: str,
         wallclock_deadline: float | None = None,
         cwd: str | None = None,
-        gpu_lease_fds: tuple[int, ...] = (),
+        held_lock_fds: tuple[int, ...] = (),
     ) -> ProcessResult:
         captured.update(env)
         captured["process_env"] = dict(env)
@@ -123,7 +123,7 @@ def _capture_launch_env(
         captured["run_supervised_attempt_id"] = attempt_id
         if cwd is not None:
             captured["run_supervised_cwd"] = cwd
-        captured["gpu_lease_fds"] = gpu_lease_fds
+        captured["gpu_lease_fds"] = held_lock_fds
         return ProcessResult(
             return_code=0,
             timed_out=False,

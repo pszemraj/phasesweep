@@ -26,6 +26,7 @@ from optuna.trial import FrozenTrial
 
 from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
 from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.locking import held_sweep_marker_fds
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
     CONSTRAINT_PREFIX,
@@ -767,7 +768,7 @@ def launch_trial(
             attempt_id=attempt_id,
             wallclock_deadline=wallclock_deadline,
             cwd=None if trainer_cwd is None else str(trainer_cwd),
-            gpu_lease_fds=gpu_lease_fds,
+            held_lock_fds=(*gpu_lease_fds, *held_sweep_marker_fds()),
         )
     for notice in proc_result.notices:
         log.warning(PhaseWarning(phase_name, notice, trial=trial_id))

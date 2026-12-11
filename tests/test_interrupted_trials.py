@@ -336,7 +336,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
         guardian, pgid, ack_write, status_read = process._spawn_blocked_supervisor(
             stdout=output,
             stderr=output,
-            gpu_lease_fds=(held.fileno(),),
+            held_lock_fds=(held.fileno(),),
             lifecycle_args=(str(tmp_path), "held-lease", str(time.monotonic())),
             label="trial",
         )

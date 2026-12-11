@@ -764,8 +764,8 @@ class PhaseSweepMCP:
         """Refuse, before a spawn, a launch the sweep guard would refuse in the runner.
 
         This state's live runs count as well as the markers: a runner spawned a moment ago has
-        not taken its marker yet, and a dead runner awaiting recovery may still have trials
-        on the GPUs after its marker is gone.
+        not taken its marker yet, and a dead runner blocks until recovery settles its trials,
+        which is after their trainers exit and free its marker.
 
         :param RegisteredExperiment reg: The experiment to launch; only its config's setting counts.
         :param Sequence[RunHandle] live: This state's runs observed running.
@@ -777,7 +777,7 @@ class PhaseSweepMCP:
         if reg.experiment.allow_concurrent_sweeps:
             return None
         try:
-            sweeps = running_sweeps()
+            sweeps = running_sweeps(reg.experiment)
         except BUSY_PROBE_ERRORS as exc:
             log.info("sweep marker probe failed for experiment=%s: %s", reg.id, exc)
             raise McpToolError(LOCK_DIR_UNUSABLE) from None

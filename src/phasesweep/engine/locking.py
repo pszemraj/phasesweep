@@ -211,6 +211,8 @@ class RunningSweep:
     experiment: str
     #: The generation the sweep asked for, which an MCP run sets to its run id.
     generation_id: str | None
+    #: The sweep's resolved artifact root, or ``None`` when the marker records none.
+    artifact_root: str | None
 
 
 def _read_marker(handle: IO[str]) -> RunningSweep:
@@ -224,17 +226,30 @@ def _read_marker(handle: IO[str]) -> RunningSweep:
         record = strict_json_loads(handle.read())
     if isinstance(record, dict):
         experiment, generation = record.get("experiment"), record.get("generation_id")
+        root = record.get("artifact_root")
         if isinstance(experiment, str):
-            return RunningSweep(experiment, generation if isinstance(generation, str) else None)
-    return RunningSweep("<unnamed>", None)
+            return RunningSweep(
+                experiment,
+                generation if isinstance(generation, str) else None,
+                root if isinstance(root, str) else None,
+            )
+    return RunningSweep("<unnamed>", None, None)
 
 
-def running_sweeps(*, own: Path | None = None, remove_stale: bool = False) -> list[RunningSweep]:
-    """List the sweeps that hold their markers in the lock directory, creating nothing.
+def running_sweeps(
+    launching: Experiment, *, own: Path | None = None, remove_stale: bool = False
+) -> list[RunningSweep]:
+    """List the held sweep markers a launch of ``launching`` competes with, creating nothing.
 
     Each marker is probed with a shared lock, which only its sweep's exclusive lock refuses,
     so two probers never take each other for a sweep.
 
+    A held marker of the launching experiment's own artifact root is left out. A live sweep
+    there holds the experiment lock, which refuses the launch before the guard; with that lock
+    free, the marker is held by the trainer of a run that was killed, and the launch's own
+    recovery stops that trainer.
+
+    :param Experiment launching: The experiment to launch.
     :param Path | None own: The caller's own marker, left out.
     :param bool remove_stale: Remove markers no process holds, which only a sweep that died
         without removing its own leaves; reads leave them for the next sweep.
@@ -244,6 +259,7 @@ def running_sweeps(*, own: Path | None = None, remove_stale: bool = False) -> li
     """
     found: list[RunningSweep] = []
     directory = lock_dir(create=False)
+    root = _artifact_root_identity(launching)
     for path in sorted(directory.glob(f"{_SWEEP_MARKER_PREFIX}*{_SWEEP_MARKER_SUFFIX}")):
         if path == own:
             continue
@@ -253,7 +269,9 @@ def running_sweeps(*, own: Path | None = None, remove_stale: bool = False) -> li
             continue
         with handle:
             if not try_flock(handle, shared=True):
-                found.append(_read_marker(handle))
+                sweep = _read_marker(handle)
+                if sweep.artifact_root != root:
+                    found.append(sweep)
             elif remove_stale:
                 path.unlink(missing_ok=True)
     return found
@@ -273,10 +291,26 @@ def concurrent_sweep_refusal(
     """
     if experiment.allow_concurrent_sweeps:
         return None
-    sweeps = running_sweeps(own=own, remove_stale=remove_stale)
+    sweeps = running_sweeps(experiment, own=own, remove_stale=remove_stale)
     if not sweeps:
         return None
     return ConcurrentSweepError.naming(tuple(dict.fromkeys(sweep.experiment for sweep in sweeps)))
+
+
+#: Descriptors of the markers this process holds, which each trainer's guardian inherits.
+_held_marker_fds: set[int] = set()
+
+
+def held_sweep_marker_fds() -> tuple[int, ...]:
+    """Return the descriptors of the sweep markers this process holds.
+
+    A trainer's guardian inherits them with its GPU leases, so the marker stays held for as
+    long as a trainer runs: after its sweep is killed, a second sweep is still refused until
+    the trainer ends.
+
+    :return tuple[int, ...]: The descriptors, empty outside a sweep.
+    """
+    return tuple(sorted(_held_marker_fds))
 
 
 @contextlib.contextmanager
@@ -287,6 +321,9 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
     reads a half-written one or mistakes it for a stale one. It is taken before the other
     markers are probed, so two sweeps starting in the same instant may both refuse, and never
     both start.
+
+    The sweep's trainers hold the marker too (:func:`held_sweep_marker_fds`), so it outlives a
+    sweep that is killed while a trainer runs.
 
     :param Experiment experiment: The experiment the sweep runs.
     :param str | None generation_id: The generation the sweep asked for, if any.
@@ -305,14 +342,24 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
         raise UnsafeLockPathError(f"Sweep marker {staged} is held by another process.")
     try:
         handle.write(
-            json_text({"experiment": experiment.experiment, "generation_id": generation_id})
+            json_text(
+                {
+                    "experiment": experiment.experiment,
+                    "generation_id": generation_id,
+                    "artifact_root": _artifact_root_identity(experiment),
+                }
+            )
         )
         handle.flush()
         staged.rename(marker)
         refusal = concurrent_sweep_refusal(experiment, own=marker, remove_stale=True)
         if refusal is not None:
             raise refusal
-        yield
+        _held_marker_fds.add(handle.fileno())
+        try:
+            yield
+        finally:
+            _held_marker_fds.discard(handle.fileno())
     finally:
         # Removed before it is released, so a visible marker that is free is always stale.
         staged.unlink(missing_ok=True)

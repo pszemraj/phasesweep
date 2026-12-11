@@ -288,7 +288,7 @@ def test_gpu_lease_survives_orchestrator_hard_exit(tmp_path, monkeypatch) -> Non
                     timeout=10.0,
                     attempt_dir=attempt_dir,
                     attempt_id="hard-exit-attempt",
-                    gpu_lease_fds=assignment.lease_fds,
+                    held_lock_fds=assignment.lease_fds,
                 )
         except BaseException:
             os._exit(1)
@@ -401,7 +401,7 @@ def test_trainer_inherits_no_lease_descriptor_and_closing_does_not_walk_the_limi
                     timeout=30.0,
                     attempt_dir=tmp_path,
                     attempt_id="fd-scrub",
-                    gpu_lease_fds=(high_fd,),
+                    held_lock_fds=(high_fd,),
                 )
         finally:
             os.close(high_fd)
