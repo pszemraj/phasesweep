@@ -905,15 +905,19 @@ def test_unconfirmed_cleanup_outranks_a_parallel_trial_left_running(
     experiment = make_experiment(persistent=tmp_path, n_trials=3, n_jobs=2)
     cleanup_recorded = threading.Event()
     left_running_raised = threading.Event()
+    parallel_started = threading.Event()
 
     def stubbed_objective(run: phase_module._PhaseExecution, trial: optuna.Trial) -> float:
         if trial.number == 0:
+            # Both workers are in flight before either stops the run.
+            assert parallel_started.wait(10)
             if first == "cleanup":
                 assert cleanup_recorded.wait(10)
             left_running = phase_module._TrialLeftRunning(tracker_unreadable("tracker down"))
             run.record_fatal(left_running)
             left_running_raised.set()
             raise left_running
+        parallel_started.set()
         cleanup_error = UnsafeProcessCleanupError("trainer group may still be alive")
         if first == "cleanup":
             # The launch path records unconfirmed cleanup before it releases the lease.
