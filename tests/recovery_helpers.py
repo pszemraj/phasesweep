@@ -168,7 +168,13 @@ def stale_trial_rerun_config(tmp_path: Path, *, name: str = "t") -> tuple[Experi
     )
     stale = fabricate_stale_trial(experiment, "p", attempt_id="killed-attempt")
     _stamp_identity(stale.study, fresh_identity(experiment, experiment.phases[0], {}))
-    write_attempt_lifecycle(stale.attempt_dir, attempt_id="killed-attempt", state="allocated")
+    write_attempt_lifecycle(
+        stale.attempt_dir,
+        attempt_id="killed-attempt",
+        state="exited",
+        ended_by="cancelled",
+        cleanup_confirmed=True,
+    )
     return experiment, write_experiment_config(tmp_path / "experiment.yaml", experiment)
 
 
