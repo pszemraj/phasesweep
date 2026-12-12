@@ -254,6 +254,25 @@ def _read_marker(handle: IO[str]) -> RunningSweep:
     return RunningSweep("<unnamed>", None, None)
 
 
+def _probe_sweep_marker(path: Path, *, remove_stale: bool) -> RunningSweep | None:
+    """Read a held marker, or optionally remove it once no sweep or guardian holds it.
+
+    :param Path path: Marker to probe through a separate open file description.
+    :param bool remove_stale: Whether to remove a marker whose exclusive lock has cleared.
+    :return RunningSweep | None: The sweep holding the marker, if any.
+    """
+    try:
+        handle = path.open(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    with handle:
+        if not try_flock(handle, shared=True):
+            return _read_marker(handle)
+        if remove_stale:
+            path.unlink(missing_ok=True)
+    return None
+
+
 def running_sweeps(
     launching: Experiment, *, own: Path | None = None, remove_stale: bool = False
 ) -> list[RunningSweep]:
@@ -264,13 +283,13 @@ def running_sweeps(
 
     A held marker of the launching experiment's own artifact root is left out. A live sweep
     there holds the experiment lock, which refuses the launch before the guard; with that lock
-    free, the marker is held by the trainer of a run that was killed, and the launch's own
-    recovery stops that trainer.
+    free, the marker is held by the guardian of a trainer that outlived the run, and the
+    launch's own recovery stops that trainer.
 
     :param Experiment launching: The experiment to launch.
     :param Path | None own: The caller's own marker, left out.
-    :param bool remove_stale: Remove markers no process holds, which only a sweep that died
-        without removing its own leaves; reads leave them for the next sweep.
+    :param bool remove_stale: Remove markers no sweep or guardian holds; reads leave them for
+        the next sweep.
     :raises UnsafeLockPathError: The lock directory is unusable.
     :raises OSError: The lock directory or a marker cannot be read.
     :return list[RunningSweep]: The running sweeps, in marker-name order.
@@ -281,17 +300,9 @@ def running_sweeps(
     for path in sorted(directory.glob(f"{_SWEEP_MARKER_PREFIX}*{_SWEEP_MARKER_SUFFIX}")):
         if path == own:
             continue
-        try:
-            handle = path.open(encoding="utf-8")
-        except FileNotFoundError:
-            continue
-        with handle:
-            if not try_flock(handle, shared=True):
-                sweep = _read_marker(handle)
-                if sweep.artifact_root != root:
-                    found.append(sweep)
-            elif remove_stale:
-                path.unlink(missing_ok=True)
+        sweep = _probe_sweep_marker(path, remove_stale=remove_stale)
+        if sweep is not None and sweep.artifact_root != root:
+            found.append(sweep)
     return found
 
 
@@ -323,8 +334,8 @@ def held_sweep_marker_fds() -> tuple[int, ...]:
     """Return the descriptors of the sweep markers this process holds.
 
     A trainer's guardian inherits them with its GPU leases, so the marker stays held for as
-    long as a trainer runs: after its sweep is killed, a second sweep is still refused until
-    the trainer ends.
+    long as a trainer runs: if the sweep exits while its guardian is still cleaning up, a
+    second sweep is still refused until the trainer ends.
 
     :return tuple[int, ...]: The descriptors, empty outside a sweep.
     """
@@ -379,10 +390,11 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
         finally:
             _held_marker_fds.discard(handle.fileno())
     finally:
-        # Removed before it is released, so a visible marker that is free is always stale.
+        # Close only our copy: LOCK_UN would release the guardian's lock too.
+        with contextlib.suppress(OSError):
+            handle.close()
         staged.unlink(missing_ok=True)
-        marker.unlink(missing_ok=True)
-        unlock_file(handle)
+        _probe_sweep_marker(marker, remove_stale=True)
 
 
 def _take_lock_file(path: Path, root: Path) -> IO[str] | None:

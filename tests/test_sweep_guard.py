@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import time
@@ -13,7 +14,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Phase
 from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.errors import ConcurrentSweepError
-from phasesweep.engine.locking import running_sweeps, sweep_marker
+from phasesweep.engine.locking import held_sweep_marker_fds, running_sweeps, sweep_marker
 from phasesweep.engine.state import GENERATION_ID_ATTR
 from phasesweep.runtime import files as runtime_files
 from tests.conftest import (
@@ -127,6 +128,32 @@ def test_probers_never_take_each_other_for_a_sweep_and_a_dead_sweeps_marker_is_s
         assert not probed.exists()
         (marker,) = _markers()
         assert '"generation_id": "gen"' in marker.read_text()
+    assert _markers() == []
+
+
+def test_a_marker_remains_held_after_the_controller_closes_its_copy(tmp_path: Path) -> None:
+    """An inherited marker refuses another sweep until the guardian closes its copy."""
+    first = make_experiment(experiment="first", workdir=tmp_path / "first")
+    other = make_experiment(experiment="other", workdir=tmp_path / "other")
+
+    with contextlib.ExitStack() as guardian:
+        with sweep_marker(first, generation_id=None):
+            (marker,) = _markers()
+            (marker_fd,) = held_sweep_marker_fds()
+            guardian.callback(os.close, os.dup(marker_fd))
+
+        assert [sweep.experiment for sweep in running_sweeps(other)] == ["first"]
+        with (
+            pytest.raises(ConcurrentSweepError, match="first"),
+            sweep_marker(other, generation_id=None),
+        ):
+            pass
+        assert _markers() == [marker]
+
+    assert running_sweeps(other) == []
+    assert _markers() == [marker]
+    with sweep_marker(other, generation_id=None):
+        assert not marker.exists()
     assert _markers() == []
 
 
