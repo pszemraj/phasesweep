@@ -132,17 +132,22 @@ def test_probers_never_take_each_other_for_a_sweep_and_a_dead_sweeps_marker_is_s
 
 
 def test_a_marker_remains_held_after_the_controller_closes_its_copy(tmp_path: Path) -> None:
-    """An inherited marker refuses another sweep until the guardian closes its copy."""
+    """A guardian keeps its own sweep's marker and leaves an overlapping sweep's marker alone."""
     first = make_experiment(experiment="first", workdir=tmp_path / "first")
     other = make_experiment(experiment="other", workdir=tmp_path / "other")
+    overlapping = other.model_copy(update={"allow_concurrent_sweeps": True})
 
     with contextlib.ExitStack() as guardian:
         with sweep_marker(first, generation_id=None):
             (marker,) = _markers()
-            (marker_fd,) = held_sweep_marker_fds()
-            guardian.callback(os.close, os.dup(marker_fd))
+            with sweep_marker(overlapping, generation_id=None):
+                assert [sweep.experiment for sweep in running_sweeps(first)] == ["other"]
+                (marker_fd,) = held_sweep_marker_fds(first)
+                guardian.callback(os.close, os.dup(marker_fd))
 
         assert [sweep.experiment for sweep in running_sweeps(other)] == ["first"]
+        with sweep_marker(first, generation_id=None):
+            assert running_sweeps(first) == []
         with (
             pytest.raises(ConcurrentSweepError, match="first"),
             sweep_marker(other, generation_id=None),

@@ -326,20 +326,21 @@ def concurrent_sweep_refusal(
     return ConcurrentSweepError.naming(tuple(dict.fromkeys(sweep.experiment for sweep in sweeps)))
 
 
-#: Descriptors of the markers this process holds, which each trainer's guardian inherits.
-_held_marker_fds: set[int] = set()
+#: The process's held markers by artifact root, whose experiment locks serialize ownership.
+_held_marker_fds: dict[str, int] = {}
 
 
-def held_sweep_marker_fds() -> tuple[int, ...]:
-    """Return the descriptors of the sweep markers this process holds.
+def held_sweep_marker_fds(experiment: Experiment) -> tuple[int, ...]:
+    """Return the descriptor of this sweep's marker, if held by the controller.
 
-    A trainer's guardian inherits them with its GPU leases, so the marker stays held for as
-    long as a trainer runs: if the sweep exits while its guardian is still cleaning up, a
-    second sweep is still refused until the trainer ends.
+    A trainer's guardian inherits its own sweep's marker with its GPU leases, so another
+    sweep is still refused if this controller exits before the trainer ends.
 
-    :return tuple[int, ...]: The descriptors, empty outside a sweep.
+    :param Experiment experiment: The sweep launching the trainer.
+    :return tuple[int, ...]: The marker descriptor, empty outside that sweep.
     """
-    return tuple(sorted(_held_marker_fds))
+    fd = _held_marker_fds.get(_artifact_root_identity(experiment))
+    return () if fd is None else (fd,)
 
 
 @contextlib.contextmanager
@@ -370,12 +371,13 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
     if handle is None:
         raise UnsafeLockPathError(f"Sweep marker {staged} is held by another process.")
     try:
+        root = _artifact_root_identity(experiment)
         handle.write(
             json_text(
                 {
                     "experiment": experiment.experiment,
                     "generation_id": generation_id,
-                    "artifact_root": _artifact_root_identity(experiment),
+                    "artifact_root": root,
                 }
             )
         )
@@ -384,11 +386,11 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
         refusal = concurrent_sweep_refusal(experiment, own=marker, remove_stale=True)
         if refusal is not None:
             raise refusal
-        _held_marker_fds.add(handle.fileno())
+        _held_marker_fds[root] = handle.fileno()
         try:
             yield
         finally:
-            _held_marker_fds.discard(handle.fileno())
+            del _held_marker_fds[root]
     finally:
         # Close only our copy: LOCK_UN would release the guardian's lock too.
         with contextlib.suppress(OSError):
