@@ -177,6 +177,7 @@ class PhaseWinnerView:
     effective_overrides: JsonObject
     gates_passed: bool | None  # None when the phase declared no gates
     incomplete: bool  # True when a wallclock timeout produced a partial winner
+    trial_dir: str | None  # Directory name relative to the phase, as for repeat members.
     source: WinnerSource | None = None
     study_name: str | None = None
     # Path-free projection of the winner's confound block.
@@ -592,6 +593,7 @@ def phase_winner_view(
             all(bool(gate.get("passed")) for gate in winner.gates) if winner.gates else None
         ),
         incomplete=bool(winner.completion.get("incomplete", False)),
+        trial_dir=winner.trial_dir,
         source=winner.source,
         study_name=winner.study_name,
         confound=_confound_summary(
@@ -794,10 +796,8 @@ class WinnersPhase:
     record: Path | None
     #: The code revision of a winner trial carried from another generation, else ``None``.
     carried_revision: RevisionRead | None
-    #: Directory a repeat member's ``trial_dir`` is relative to.
+    #: Directory the winner's and repeat members' ``trial_dir`` names are relative to.
     phase_dir: Path
-    #: The winning trial's training directory, if a winner names one.
-    trial_dir: Path | None
 
 
 @dataclass(frozen=True)
@@ -885,9 +885,6 @@ def read_winners(experiment: Experiment) -> WinnersRead:
         if published is not None:
             comment = next(phase.comment for phase in published.phase_plan if phase.name == name)
         source = None if view is None else view.source
-        selected = winner_records.get(name)
-        if selected is None and published is not None:
-            selected = published.winners.get(name)
         phases.append(
             WinnersPhase(
                 name=name,
@@ -909,11 +906,6 @@ def read_winners(experiment: Experiment) -> WinnersRead:
                     else None
                 ),
                 phase_dir=_phase_dir(experiment, name),
-                trial_dir=(
-                    None
-                    if selected is None or selected.trial_dir is None
-                    else _phase_dir(experiment, name) / selected.trial_dir
-                ),
             )
         )
     return WinnersRead(
