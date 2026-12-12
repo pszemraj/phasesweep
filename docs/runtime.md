@@ -72,7 +72,7 @@ When a phase has multiple readings, prune ranks the requested one under its curr
 A pruned trial keeps its recorded score, rank and attempt records. A [re-read](#correct-a-reading-setting) can use the following evidence.
 
 - Captured `stdout.log` and `stderr.log` remain available to readers and gates.
-- Prune retains value files and files checked by completed JSON gates. This includes files measured only by another reading of the same attempt, even if the file changed before pruning. Presence, size and digest gates on those paths check the retained bytes, even for new or changed gates.
+- Prune retains value files and files checked by completed JSON gates. This includes files measured only by another reading of the same attempt, even if the file changed before pruning. Presence, size and digest gates on those paths check the retained bytes, even for new or changed gates. A metric, constraint or observation moved to a file no earlier reading read has no copy, so it fails each pruned trial with that reason.
 - A directory size gate or a file gate without a retained copy needs a verdict for that exact gate on the same attempt. The original verdict takes precedence. If there is none, a pass from another reading counts. For example, a checkpoint verified after training still counts when you prune and then change the metric. A different directory gate needs its own evidence. Both the dry run and the re-read report how many trials lack it.
 
 If the new winner needs a pruned directory, the run and dry run refuse and name the path. Restore a moved directory, revert the selection bounds if they still apply, or rename the phase to retrain it.

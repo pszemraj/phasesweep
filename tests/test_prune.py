@@ -920,6 +920,54 @@ def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, ch
     assert len(_prune(original).deletions) == 1
 
 
+def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(tmp_path: Path) -> None:
+    """A metric moved to a file no earlier reading read fails a pruned trial for that reason.
+
+    The trainer did write the file, so the reason names the missing directory and what prune
+    keeps, and the winner, whose directory stays, is still scored.
+    """
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        ap.add_argument("--x", type=int, default=0)
+        args, _ = ap.parse_known_args()
+        out = Path(args.out)
+        out.write_text(json.dumps({"loss": float(args.x)}))
+        (out.parent / "other.json").write_text(json.dumps({"loss": float(args.x)}))
+        """,
+    )
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=0, high=2)},
+        "sampler": Sampler(type="grid", seed=0),
+        "n_trials": 3,
+    }
+    experiment = _experiment(tmp_path, **grid)
+    winner = run_experiment(experiment)["p"].trial_number
+    losers = {trial.number for trial in _losers(experiment)}
+    assert len(_prune(experiment).deletions) == 2
+    moved = experiment.model_copy(
+        update={
+            "metric": Metric(extractor=JsonExtractor(type="json", path="other.json", key="loss"))
+        }
+    )
+
+    assert run_experiment(moved)["p"].trial_number == winner
+
+    failed = {
+        trial.number: str(trial.user_attrs[FAILURE_REASON_ATTR])
+        for trial in _rows(moved)
+        if trial.state == optuna.trial.TrialState.FAIL
+    }
+    assert set(failed) == losers
+    for reason in failed.values():
+        assert "the trial directory is gone" in reason
+        assert "the trainer must write" not in reason
+
+
 def test_prune_preserves_the_trial_an_edited_config_will_select(tmp_path: Path) -> None:
     """Pruning with an edited config before its first run keeps the trial that run selects.
 

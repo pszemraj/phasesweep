@@ -524,6 +524,12 @@ def _trial_json_read_errors(
             if noun == "JSON"
             else f"{noun} not found: {target}"
         )
+        if not ctx.trial_dir.is_dir():
+            # After a prune only the files an earlier reading read remain, as retained copies.
+            trainer_step = (
+                "the trial directory is gone, and `phasesweep prune` keeps copies only of the "
+                "files an earlier reading read"
+            )
         raise _read_failure(ctx, relative, exc)(f"{missing} ({trainer_step})") from exc
     except UnicodeError as exc:
         raise _read_failure(ctx, relative, exc)(
