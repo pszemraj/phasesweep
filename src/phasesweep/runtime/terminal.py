@@ -192,14 +192,15 @@ def display_path(path: Path) -> str:
 def shell_word(word: str) -> str:
     """Quote one word for a command the operator pastes, keeping it on one line.
 
-    A word with a control character takes ANSI-C quoting, since a printed newline would be wrapped.
+    ANSI-C quoting keeps control characters and literal backticks from splitting a command
+    when the surrounding prose wraps.
 
     :param str word: One argument, exactly as the program should receive it.
     :return str: The word quoted for a shell, without a line break.
     """
-    if not any(ord(char) < 32 or ord(char) == 127 for char in word):
+    if not any(ord(char) < 32 or ord(char) == 127 or char == "`" for char in word):
         return shlex.quote(word)
-    escapes = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+    escapes = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\t": "\\t", "\r": "\\r", "`": "\\x60"}
     body = "".join(
         escapes.get(char) or (f"\\x{ord(char):02x}" if ord(char) < 32 or ord(char) == 127 else char)
         for char in word

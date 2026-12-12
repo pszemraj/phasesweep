@@ -31,7 +31,7 @@ from phasesweep.engine.trial import (
     _environment_identity,
 )
 from phasesweep.errors import OperatorAction
-from phasesweep.runtime.terminal import shell_word
+from phasesweep.runtime.terminal import shell_word, wrap
 from tests.conftest import (
     addressed_phase_study,
     cli_refusal_text,
@@ -201,13 +201,13 @@ def test_remediation_prefix_restores_values_and_unsets_added_names(
     assert changed.remediation is not None
     assert changed.remediation.startswith(
         "Run with the recorded `TZ` to continue this study (prefix the command with "
-        "`TZ=Europe/Berlin`), or set a new `experiment` name"
+        "`env TZ=Europe/Berlin`), or set a new `experiment` name"
     )
     assert "PATH: only recorded: /opt/first/bin." in str(path)
     assert path.remediation is not None
     assert path.remediation.startswith(
         "Run with the recorded `PATH` to continue this study (prefix the command with "
-        f"`PATH={_AMBIENT['PATH']}`), or set a new `experiment` name"
+        f"`env PATH={_AMBIENT['PATH']}`), or set a new `experiment` name"
     )
     assert added.remediation is not None
     assert added.remediation.startswith(
@@ -220,6 +220,13 @@ def test_remediation_prefix_restores_values_and_unsets_added_names(
         "(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`), "
         "or set a new `experiment` name"
     )
+
+
+def test_recorded_prefix_preserves_non_shell_names_and_literal_backticks() -> None:
+    """A recorded assignment stays one argument and one copyable span at narrow widths."""
+    step = _environment_cohort_remediation({"TRAIN.MODE": "a`b    c"}, [])
+    for width in (None, 60, 80):
+        assert any(r"`env $'TRAIN.MODE=a\x60b    c'`" in line for line in wrap(step, width))
 
 
 @pytest.mark.parametrize(
@@ -443,6 +450,6 @@ def test_missing_program_refusal_points_to_the_source_of_path(
     )
     assert caught.value.remediation == (
         "Run with the recorded `PATH` to continue this experiment (prefix the command with "
-        f"`PATH={shell_word(recorded)}`), or put 'ps-probe-train' on the PATH PhaseSweep is "
+        f"`env {shell_word('PATH=' + recorded)}`), or put 'ps-probe-train' on the PATH PhaseSweep is "
         "launched with."
     )

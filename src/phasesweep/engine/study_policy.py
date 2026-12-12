@@ -1226,7 +1226,7 @@ def _recorded_environment_step(
     :param Sequence[str] unset: Variables the recorded environment lacks.
     :param str purpose: What that run achieves, such as ``to continue this study``.
     :return str: Such as ``Run with the recorded `PATH` to continue this study (prefix the
-        command with `PATH=/opt/venv/bin:/usr/bin`)``.
+        command with `env PATH=/opt/venv/bin:/usr/bin`)``.
     """
     parts = []
     if restore:
@@ -1234,13 +1234,14 @@ def _recorded_environment_step(
     if unset:
         parts.append("without " + ", ".join(f"`{name}`" for name in unset))
     step = f"Run {' and '.join(parts)} {purpose}"
-    prefix = ["env"] if unset else []
+    # The process environment permits names such as TRAIN.MODE that a shell cannot assign.
+    prefix = ["env"]
     for name in unset:
         prefix.extend(("-u", shell_word(name)))
-    prefix.extend(f"{shell_word(name)}={shell_word(value)}" for name, value in restore.items())
-    if prefix:
-        step += f" (prefix the command with `{' '.join(prefix)}`)"
-    return step
+    if any(name.startswith("-") for name in restore):
+        prefix.append("--")
+    prefix.extend(shell_word(f"{name}={value}") for name, value in restore.items())
+    return f"{step} (prefix the command with `{' '.join(prefix)}`)"
 
 
 def _environment_cohort_remediation(restore: Mapping[str, str], unset: Sequence[str]) -> str:
