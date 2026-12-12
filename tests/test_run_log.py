@@ -414,7 +414,7 @@ def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
     add_synthetic_trial(study, state=optuna.trial.TrialState.WAITING, user_attrs={RERUN_OF_ATTR: 0})
     caplog.set_level(logging.INFO)
 
-    progress._log_reruns(experiment, experiment.phases[0], study, [(0, 1)])
+    progress._log_reruns(experiment, experiment.phases[0], study, [1])
 
     (line,) = (r.getMessage() for r in caplog.records if "RERUN of trial 0" in r.getMessage())
     assert specific in line

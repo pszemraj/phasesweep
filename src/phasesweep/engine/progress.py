@@ -181,7 +181,7 @@ def _log_reruns(
     experiment: Experiment,
     phase: Phase,
     study: optuna.Study,
-    reruns: Sequence[tuple[int, int]],
+    reruns: Sequence[int],
     *,
     explain: bool = True,
 ) -> None:
@@ -193,14 +193,14 @@ def _log_reruns(
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase whose study scheduled the reruns.
     :param optuna.Study study: That study.
-    :param Sequence[tuple[int, int]] reruns: ``(source, rerun)`` trial numbers, as
+    :param Sequence[int] reruns: Newly queued trial numbers, as
         :func:`~phasesweep.engine.study_policy._record_reruns` returns them.
     :param bool explain: Whether to print the source's cause on the rerun line.
     """
     if not reruns:
         return
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
-    for _, rerun in reruns:
+    for rerun in reruns:
         source = _rerun_source(trials, trials[rerun])
         if source is None:
             continue
@@ -217,9 +217,7 @@ def _log_reruns(
     from phasesweep.engine.paths import _phase_dir
     from phasesweep.engine.trial_dirs import rerun_directory_reuse
 
-    overwriting, continuing = rerun_directory_reuse(
-        phase_studies_for(study), trials, [rerun for _, rerun in reruns]
-    )
+    overwriting, continuing = rerun_directory_reuse(phase_studies_for(study), trials, reruns)
     if len(overwriting) == 1:
         number, name = overwriting[0]
         log.warning(

@@ -1087,14 +1087,16 @@ def _recovery_advice(
     )
 
 
-def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[tuple[int, int]]:
+def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     """Queue WAITING reruns for interrupted trials and the grid retries a raised target permits.
 
     :param optuna.Study study: Study about to allocate work.
     :param Phase | None phase: Phase whose target above grid cardinality may retry failed cells.
-    :return list[tuple[int, int]]: ``(source, rerun)`` trial numbers, interrupted sources first.
+    :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
-    sources = _scheduled_reruns(study.get_trials(deepcopy=False), phase)
+    trials = study.get_trials(deepcopy=False)
+    sources = _scheduled_reruns(trials, phase)
+    first = len(trials)
     for source in sources:
         study.add_trial(
             optuna.trial.create_trial(
@@ -1107,12 +1109,7 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[tuple[int, 
         )
     if not sources:
         return []
-    reruns = {
-        trial.user_attrs[RERUN_OF_ATTR]: trial.number
-        for trial in study.get_trials(deepcopy=False)
-        if RERUN_OF_ATTR in trial.user_attrs
-    }
-    return [(source.number, reruns[source.number]) for source in sources]
+    return [trial.number for trial in study.get_trials(deepcopy=False)[first:]]
 
 
 def _trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> str | None:
