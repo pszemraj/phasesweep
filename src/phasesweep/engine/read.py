@@ -668,8 +668,8 @@ class GenerationSelection(typing.NamedTuple):
     current_id: str | None
     #: The current generation if its namespace exists and publication is usable, else published.
     latest_id: str | None
-    #: The pinned generation, else the latest for a latest read, else the published one.
-    represented_id: str | None
+    #: The validated publication's generation, if any.
+    published_id: str | None
     publication: PublicationPointer
     #: The current generation's lifecycle state, with a validated publication taking precedence.
     current_state: str | None
@@ -677,16 +677,11 @@ class GenerationSelection(typing.NamedTuple):
     current_error_class: str | None
 
 
-def _read_generation_selection(
-    experiment: Experiment, *, generation_id: str | None = None, latest: bool = False
-) -> GenerationSelection:
-    """Read both pointers and choose the represented generation.
+def _read_generation_selection(experiment: Experiment) -> GenerationSelection:
+    """Resolve the current and published generations together.
 
     :param Experiment experiment: Experiment whose pointers are read.
-    :param str | None generation_id: Generation to pin, or ``None``.
-    :param bool latest: Represent the latest generation instead of the published one.
-    :raises ValueError: ``generation_id`` is not a safe name.
-    :return GenerationSelection: The pointers and the chosen generations.
+    :return GenerationSelection: The pointers and the generations they address.
     """
     pointer = read_yaml_or_none(_generation_path(experiment))
     fields: Mapping[object, object] = pointer if isinstance(pointer, Mapping) else {}
@@ -707,14 +702,10 @@ def _read_generation_selection(
         and _generation_dir(_experiment_dir(experiment), current_id).is_dir()
         else published_id
     )
-    if generation_id is not None:
-        represented_id: str | None = _validate_safe_name("generation", generation_id)
-    else:
-        represented_id = latest_id if latest else published_id
     return GenerationSelection(
         current_id,
         latest_id,
-        represented_id,
+        published_id,
         publication,
         current_state if isinstance(current_state, str) else None,
         current_error_class if isinstance(current_error_class, str) else None,
@@ -753,6 +744,7 @@ def read_result(
     generation_id: str | None = None,
     comparison_experiment: Experiment | None = None,
     ledger: ValidatedLedger | None = None,
+    selection: GenerationSelection | None = None,
 ) -> tuple[StatusCapture, list[PhaseWinnerView]]:
     """Read status and the represented generation's winners from one pointer resolution.
 
@@ -760,6 +752,7 @@ def read_result(
     :param str | None generation_id: Generation to represent.
     :param Experiment | None comparison_experiment: Current config for the drift verdicts.
     :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
+    :param GenerationSelection | None selection: Reuse the pointers that identified this result, or read them here.
     :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
     :raises ValueError: ``generation_id`` is not a safe name.
@@ -773,6 +766,7 @@ def read_result(
         trial_generation_id=None,
         comparison_experiment=comparison_experiment,
         ledger=ledger,
+        selection=selection,
     )
     winners = _represented_winners(
         experiment,
@@ -835,8 +829,8 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     """
     require_study(experiment)
     ledger = validate_ledger(experiment)
-    selection = _read_generation_selection(experiment, latest=True)
-    generation_id, publication = selection.represented_id, selection.publication
+    selection = _read_generation_selection(experiment)
+    generation_id, publication = selection.latest_id, selection.publication
     root = _experiment_dir(experiment)
     raise_for_unusable_publication(
         experiment.experiment, publication.state, publication.error, root
@@ -962,6 +956,7 @@ def _read_status(
     comparison_experiment: Experiment | None,
     latest: bool = False,
     ledger: ValidatedLedger | None = None,
+    selection: GenerationSelection | None = None,
 ) -> StatusCapture:
     """Capture the status :func:`read_status` projects, with the resolution behind it.
 
@@ -971,16 +966,20 @@ def _read_status(
     :param Experiment | None comparison_experiment: Current config for the drift verdicts.
     :param bool latest: Represent the current generation when its namespace exists.
     :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
+    :param GenerationSelection | None selection: Reuse the caller's pointer resolution, or read both here.
     :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
     :raises ValueError: ``generation_id`` or ``trial_generation_id`` is not a safe name.
     :return StatusCapture: The status, its pointer resolution and the captured studies.
     """
     ledger = validate_ledger(experiment) if ledger is None else ledger
-    selection = _read_generation_selection(experiment, generation_id=generation_id, latest=latest)
+    if selection is None:
+        selection = _read_generation_selection(experiment)
     current_generation_id = selection.current_id
-    represented_generation_id = selection.represented_id
     publication = selection.publication
-    published_generation_id = publication.generation_id if publication.state == "ok" else None
+    published_generation_id = selection.published_id
+    represented_generation_id = selection.latest_id if latest else published_generation_id
+    if generation_id is not None:
+        represented_generation_id = _validate_safe_name("generation", generation_id)
 
     trial_scope_generation_id = (
         represented_generation_id if generation_id is not None or latest else current_generation_id
@@ -1655,12 +1654,10 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     :return TrialTables: One table per configured phase, in declaration order.
     """
     ledger = validate_ledger(experiment)
-    selection = _read_generation_selection(experiment, latest=latest)
+    selection = _read_generation_selection(experiment)
     publication = selection.publication
-    published_generation_id = publication.generation_id if publication.state == "ok" else None
-    represented_generation_id = (
-        selection.represented_id if publication.state in {"ok", "absent"} else None
-    )
+    published_generation_id = selection.published_id
+    represented_generation_id = selection.latest_id if latest else published_generation_id
     tables: list[TrialTable] = []
     unreadable: StudyStorageUnavailableError | None = None
     names = [phase.name for phase in experiment.phases]

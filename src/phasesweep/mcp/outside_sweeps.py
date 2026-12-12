@@ -257,7 +257,10 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
                 _experiment_dir(catalog_experiment), current
             )
             live_status, views = read_result(
-                experiment, generation_id=current, comparison_experiment=catalog_experiment
+                experiment,
+                generation_id=current,
+                comparison_experiment=catalog_experiment,
+                selection=sweep.selection,
             )
         except (
             ArtifactRootConflictError,

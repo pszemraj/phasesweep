@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
@@ -1080,6 +1081,37 @@ def test_await_run_observes_a_cli_sweep_that_starts_during_the_pointer_read(
     assert (active.run.state, active.reason, active.run.failure) == ("running", "timeout", None)
     stopped = AwaitRunResult.model_validate(asyncio.run(app.await_run("srv", timeout_seconds=0)))
     assert (stopped.run.state, stopped.reason) == ("failed", "terminal")
+
+
+def test_cli_sweep_read_keeps_one_generation_when_another_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Status reports the generation observed under the lock probes throughout the read."""
+    from phasesweep.mcp import outside_sweeps
+
+    app, experiment = _cli_sweep(tmp_path)
+    published = _read_generation_selection(experiment).current_id
+    generation = InvocationGeneration(
+        experiment, requested_id=None, from_phase=None, config_file=None
+    )
+    load = outside_sweeps._load_generation_provenance
+    with contextlib.ExitStack() as writer:
+
+        def start_after_probe(
+            root: Path, generation_id: str
+        ) -> tuple[Experiment, VisibleParamsPolicy | None]:
+            writer.enter_context(_experiment_lock(experiment))
+            generation.claim()
+            return load(root, generation_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(outside_sweeps, "_load_generation_provenance", start_after_probe)
+            status = GetRunStatusResult.model_validate(app.status("srv"))
+        assert status.run.state == "succeeded"
+        assert status.current_generation_id == status.represented_generation_id == published
+        following = GetRunStatusResult.model_validate(app.status("srv"))
+        assert following.current_generation_id == generation.generation_id
+        assert following.run.state == "running"
 
 
 def test_committed_cli_sweep_survives_a_stale_running_pointer(tmp_path: Path) -> None:
