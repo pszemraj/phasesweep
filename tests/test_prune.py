@@ -834,6 +834,9 @@ def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, ch
         changed = original.model_copy(
             update={"metric": original.metric.model_copy(update={"goal": "maximize"})}
         )
+        original = original.model_copy(
+            update={"metric": original.metric.model_copy(update={"max": 2})}
+        )
     elif change == "remove-constraint":
         original, changed = changed, original
     first = run_experiment(original)["p"]
@@ -847,11 +850,15 @@ def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, ch
     selected = next(row for row in _rows(changed) if row.value == expected)
     assert first.metric != expected
     plan = _prune(original)
-    assert len(plan.deletions) == (0 if change == "add-constraint" else 1)
+    assert not plan.deletions
+    assert any(
+        entry.path == _directory(selected)
+        and entry.kept == "an interrupted reading has no saved bounds"
+        for entry in plan.phases[0].entries
+    )
     assert _directory(selected).is_dir()
     assert run_experiment(changed)["p"].metric == expected
-    if change == "add-constraint":
-        assert len(_prune(original).deletions) == 1
+    assert len(_prune(original).deletions) == 1
 
 
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:
@@ -881,7 +888,7 @@ def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: 
     gate = JsonEqualsGate(type="json_equals", path="eligible.json", key="ok", value=True)
     checked = _experiment(tmp_path, n_trials=2, gates=[gate], **grid)
     with (
-        patch.object(InvocationGeneration, "save_winner", side_effect=KeyboardInterrupt),
+        patch("phasesweep.engine.generation._publish_generation", side_effect=KeyboardInterrupt),
         pytest.raises(KeyboardInterrupt),
     ):
         run_experiment(checked)

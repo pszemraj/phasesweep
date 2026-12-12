@@ -40,12 +40,7 @@ from phasesweep.engine.evidence import (
     _shared_measurements,
     _SharedMeasurement,
 )
-from phasesweep.engine.fingerprints import (
-    _recorded_goal,
-    reading_settings,
-    recorded_gates,
-    recorded_reading,
-)
+from phasesweep.engine.fingerprints import reading_settings, recorded_gates, recorded_reading
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import read_every_phase_study, resolved_ledger_path, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
@@ -91,7 +86,7 @@ from phasesweep.evidence.evaluation import (
     trial_file,
 )
 from phasesweep.runtime.files import entry_exists, file_sha256, fsync_directory
-from phasesweep.runtime.json import JsonObject, json_text
+from phasesweep.runtime.json import json_text
 
 #: Where a confirmed prune moves a trial directory before removing it, inside its phase directory.
 PRUNING_DIR = ".pruning"
@@ -355,36 +350,6 @@ class _PhaseRows:
             self.kept.setdefault(name, reason)
 
 
-def _selection_configs(
-    experiment: Experiment,
-    study: optuna.Study,
-    current: JsonObject,
-    reading: JsonObject | None,
-    siblings: Mapping[str, dict[str, Experiment]],
-) -> Sequence[Experiment]:
-    """Find which bounds and optimization direction apply to one study's scores.
-
-    :param Experiment experiment: The prune config, whose bounds apply to its own reading.
-    :param optuna.Study study: The study being ranked.
-    :param JsonObject current: Reading settings of the prune config.
-    :param JsonObject | None reading: Reading settings of the study.
-    :param Mapping siblings: Generation configs by reading and bounds.
-    :return Sequence[Experiment]: Configs to rank with, empty when the bounds are unknown.
-    """
-    if reading is None or reading == current:
-        return (experiment,)
-    if selections := siblings.get(json_text(reading)):
-        return tuple(selections.values())
-    # A re-read may commit rows before it claims a generation. Its ledger has
-    # the goal and constraint names, but no thresholds for newly added constraints.
-    if reading["constraints"] and reading["constraints"] != current["constraints"]:
-        return ()
-    goal = _recorded_goal(study) or experiment.metric.goal
-    metric = experiment.metric.model_copy(update={"goal": goal})
-    constraints = experiment.constraints if reading["constraints"] else []
-    return (experiment.model_copy(update={"metric": metric, "constraints": constraints}),)
-
-
 def _read_rows(
     experiment: Experiment,
     phase: Phase,
@@ -404,16 +369,19 @@ def _read_rows(
     # A study records its reading, but viability bounds belong to a generation. The
     # operator's bounds apply to the requested reading. A sibling may measure an
     # entirely different quantity, so protect its selections under its own bounds.
-    current = reading_settings(experiment, phase)
+    current = json_text(reading_settings(experiment, phase))
     siblings: dict[str, dict[str, Experiment]] = {}
     for config in configs:
-        settings = reading_settings(config, config.phase(phase.name))
+        settings = json_text(reading_settings(config, config.phase(phase.name)))
         if settings != current:
-            bounds = selection_bounds(config.metric, config.constraints)
-            siblings.setdefault(json_text(settings), {})[json_text(bounds)] = config
+            bounds = json_text(selection_bounds(config.metric, config.constraints))
+            siblings.setdefault(settings, {})[bounds] = config
     for study in studies:
         reading = recorded_reading(study)
-        rank_with = _selection_configs(experiment, study, current, reading, siblings)
+        key = current if reading is None else json_text(reading)
+        # An interrupted re-read can commit rows before claiming a generation.
+        # No matching config means neither metric nor constraint bounds are known.
+        rank_with = (experiment,) if key == current else siblings.get(key, {}).values()
         trials = study.get_trials(deepcopy=False)
         paths = trial_read_paths(recorded_gates(reading))
         values = {path.relative for path in paths if path.kind == "value"}
@@ -429,9 +397,7 @@ def _read_rows(
                 names[trial.number] = recorded.name
                 found.rows.setdefault(recorded.name, []).append(trial)
                 if not rank_with and trial.state == optuna.trial.TrialState.COMPLETE:
-                    found.keep(
-                        recorded.name, "an interrupted reading has no saved constraint bounds"
-                    )
+                    found.keep(recorded.name, "an interrupted reading has no saved bounds")
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if (
                 values
