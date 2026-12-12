@@ -761,6 +761,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         )
     except ShutdownLaunchRefusedError as exc:
         raise PhaseSweepShutdown(exc.signum, ShutdownCleanupReport(exc.signum, True, ())) from exc
+    except ProcessCleanupUncertainError as exc:
+        run.record_fatal(exc)
+        raise _TrialLeftRunning(exc) from exc
     except WorkerPreparationError as exc:
         _warn_deferred_extraction(
             attempt_id, phase.name, trial.number, persistent=experiment.persistent

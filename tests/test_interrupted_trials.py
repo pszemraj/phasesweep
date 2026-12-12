@@ -667,6 +667,46 @@ def test_wandb_worker_io_failure_keeps_finished_training(
 
 
 @pytest.mark.integration
+def test_uncertain_evidence_worker_cleanup_keeps_finished_training(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    wandb_worker_sdk: Callable[[str], None],
+) -> None:
+    """An unconfirmed worker stops the sweep until cleanup permits scoring the original trainer."""
+    from phasesweep.errors import ProcessCleanupUncertainError
+    from phasesweep.runtime import process
+
+    tracker = switchable_wandb(wandb_worker_sdk, tmp_path)
+    experiment, launches = wandb_objective_experiment(tmp_path, n_trials=1)
+    supervise = process.run_supervised
+
+    def stall_cleanup(*args, **kwargs) -> process.ProcessResult:
+        result = supervise(*args, **kwargs)
+        if kwargs.get("label") == "W&B request":
+            process.write_attempt_lifecycle(
+                kwargs["attempt_dir"],
+                attempt_id=kwargs["attempt_id"],
+                state="terminating",
+                ended_by="cancelled",
+                cleanup_confirmed=False,
+            )
+            result.cleanup_confirmed = False
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(process, "run_supervised", stall_cleanup)
+        fault.setattr(attempts_module, "cleanup_stale_trial_process", lambda *a, **kw: False)
+        with pytest.raises(ProcessCleanupUncertainError, match="cleanup"):
+            run_experiment(experiment)
+        [trial] = phase_trials(experiment)
+        _assert_evidence_pending(experiment, trial)
+        with pytest.raises(ProcessCleanupUncertainError, match="cleanup"):
+            run_experiment(experiment)
+    _assert_restored_tracker_keeps_training(experiment, tracker, launches, caplog)
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("backend", ["wandb", "mlflow"])
 def test_unsent_tracker_read_keeps_finished_training(
     tmp_path: Path,
