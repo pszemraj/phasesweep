@@ -22,10 +22,11 @@ import pytest
 import yaml
 
 import phasesweep.engine.ledger as engine_ledger
+from phasesweep.config.io import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.paths import _generation_summary_path
+from phasesweep.engine.paths import _artifact_root_identity, _generation_summary_path
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.registry import Registry, VisibleParamsPolicy
@@ -300,7 +301,7 @@ def make_run_handle(
     run_id: str,
     experiment_id: str = "exp",
     config_sha256: str = "0" * 64,
-    config_path: str = "/exp.yaml",
+    config_path: str | None = None,
     pid: int | None = None,
     starttime: int | None = None,
     launch_state: RunLaunchState = "spawned",
@@ -315,8 +316,8 @@ def make_run_handle(
     :param str run_id: Run identifier.
     :param str experiment_id: Catalog experiment identifier.
     :param str config_sha256: Configuration digest the handle pins.
-    :param str config_path: Absolute cataloged config file, whose directory the snapshot's
-        relative paths resolve against.
+    :param str | None config_path: Cataloged file naming the artifact root, or None for
+        an isolated handle with no backing config.
     :param int | None pid: Runner PID, or this process when ``None``.
     :param int | None starttime: Runner start time, or the one read from ``/proc`` when ``None``.
     :param RunLaunchState launch_state: ``launching`` records no process identity at all.
@@ -347,7 +348,10 @@ def make_run_handle(
         run_id=run_id,
         experiment_id=experiment_id,
         config_sha256=config_sha256,
-        config_path=config_path,
+        config_path=config_path or "/exp.yaml",
+        artifact_root=(
+            _artifact_root_identity(load_experiment(config_path)) if config_path else "/runs/exp"
+        ),
         pid=process_id,
         pgid=process_group_id,
         pid_starttime=process_starttime,

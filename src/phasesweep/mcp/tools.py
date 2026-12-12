@@ -444,7 +444,8 @@ class PhaseSweepMCP:
         entry: RegisteredExperiment | None = None
         with contextlib.suppress(CatalogEntryInvalidError):
             entry = registry.get(experiment_id)
-        handle = self._runs.latest_run_for(experiment_id)
+        root = None if entry is None else _artifact_root_identity(entry.experiment)
+        handle = self._runs.latest_run_for(experiment_id, root)
         outside = None if entry is None else newest_outside_sweep(self._runs, handle, entry)
         run: JsonObject | None
         if outside is not None:
@@ -622,7 +623,10 @@ class PhaseSweepMCP:
         handle = self._require_run_handle(run_id)
         view = self._runs.runner_view(handle)
         try:
-            comparison: Experiment | None = registry.get(handle.experiment_id).experiment
+            current = registry.get(handle.experiment_id).experiment
+            comparison = (
+                current if _artifact_root_identity(current) == handle.artifact_root else None
+            )
         except UnknownExperimentError:
             comparison = None
         experiment: Experiment | None = None
@@ -723,9 +727,7 @@ class PhaseSweepMCP:
         status = read.status
         # A concurrent catalog reload can tighten the policy while the result is being read.
         current_policy: VisibleParamsPolicy = (
-            self._current_visible_params(
-                read.handle.experiment_id, _artifact_root_identity(read.experiment)
-            )
+            self._current_visible_params(read.handle.experiment_id, read.handle.artifact_root)
             if read.experiment is not None
             else "none"
         )
@@ -917,6 +919,7 @@ class PhaseSweepMCP:
                 experiment_id=reg.id,
                 config_sha256=reg.config_sha256,
                 config_path=str(reg.config_path),
+                artifact_root=_artifact_root_identity(reg.experiment),
                 pid=None,
                 pgid=None,
                 pid_starttime=None,

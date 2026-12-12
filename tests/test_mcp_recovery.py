@@ -205,6 +205,7 @@ def _stage_stale_running_recovery_scaffold(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
         allow_cancel=allow_cancel,
         boot_id=recorded_boot_id,
     )
@@ -251,6 +252,7 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
         launch_state="launching",
         allow_cancel=with_lease,
     )
@@ -392,6 +394,7 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
         boot_id=earlier_boot_id(),
     )
     store.create(handle)
@@ -911,6 +914,7 @@ def test_operator_recovery_refuses_unverifiable_run(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
     )
     store.create(handle)
     if snapshot_suffix is not None:

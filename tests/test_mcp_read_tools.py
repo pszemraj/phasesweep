@@ -18,7 +18,7 @@ from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import ExperimentLockBusyError
+from phasesweep.engine.errors import ExperimentLockBusyError, PhaseTrialsFailedError
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.generation import InvocationGeneration, _write_generation_state
 from phasesweep.engine.locking import _experiment_lock
@@ -829,6 +829,49 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
         assert frozen.phases[0].params == {"lr": "<redacted>"}
 
 
+@pytest.mark.parametrize("repoint_link", [False, True])
+def test_latest_run_and_visibility_follow_the_launch_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repoint_link: bool
+) -> None:
+    """Reassigning a catalog ID cannot transfer a frozen winner to a fresh experiment."""
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path)).model_copy(
+        update={"storage": "auto"}
+    )
+    root = _experiment_dir(experiment)
+    original = tmp_path / "original"
+    if repoint_link:
+        original.mkdir()
+        root.parent.mkdir()
+        root.symlink_to(original, target_is_directory=True)
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    catalog = write_srv_catalog(tmp_path, config, allow={"launch": True}, visible_params="all")
+    app, _, store = make_mcp_app(catalog)
+    with monkeypatch.context() as spawn:
+        patch_popen_capture(spawn)
+        run_id = app.launch("srv")["run_id"]
+    assert isinstance(run_id, str)
+    assert runner_main(runner_argv(store, run_id), cwd=tmp_path) == 0
+    assert app.latest_run("srv")["run"]["run_id"] == run_id
+    assert app.winners(run_id)["phases"][0]["params"]["lr"] != "<redacted>"
+
+    if repoint_link:
+        replacement = tmp_path / "replacement"
+        replacement.mkdir()
+        root.unlink()
+        root.symlink_to(replacement, target_is_directory=True)
+    else:
+        write_experiment_config(
+            config, experiment.model_copy(update={"workdir": str(tmp_path / "elsewhere")})
+        )
+    restarted, _, _ = make_mcp_app(catalog)
+    assert restarted.latest_run("srv")["found"] is False
+    with pytest.raises(NeverRunError):
+        restarted.status("srv")
+    result = GetRunResultsResult.model_validate(restarted.winners(run_id))
+    assert result.phases[0].params == {"lr": "<redacted>"}
+    assert result.published_config_matches_current is None
+
+
 @pytest.mark.integration
 def test_published_winner_survives_a_catalog_phase_rename(tmp_path: Path) -> None:
     """Renaming a phase must not delete the published result from the payload."""
@@ -1250,6 +1293,80 @@ def test_an_mcp_run_lost_with_no_status_stays_newer_than_the_cli_sweep_before_it
     latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
     assert latest is not None
     assert (latest.run_id, latest.state) == (handle.run_id, "failed")
+
+
+def test_a_later_cli_generation_supersedes_an_mcp_run_awaiting_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Report newer CLI work while retaining the dead MCP runner's reservation on its own ID."""
+    app, experiment, store, handle = _launch_after_cli_sweep(tmp_path, monkeypatch)
+    assert handle.pid_starttime is not None
+    store.update(replace(handle, pid_starttime=handle.pid_starttime + 1))
+    generation = InvocationGeneration(
+        experiment, requested_id=handle.run_id, from_phase=None, config_file=None
+    )
+    generation.claim()
+
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None
+    assert (latest.run_id, latest.state, latest.recovery_required) == (
+        handle.run_id,
+        "running",
+        True,
+    )
+
+    # A replay back to the launch-time pointer gives no ordering evidence without closeout.
+    run_experiment(experiment)
+    assert app.latest_run("srv")["run"]["run_id"] == handle.run_id
+
+    more = experiment.model_copy(
+        update={"phases": [experiment.phases[0].model_copy(update={"n_trials": 2})]}
+    )
+    run_experiment(more)
+
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None
+    assert (latest.run_id, latest.state, latest.recovery_required) == ("srv", "succeeded", False)
+    awaiting_cleanup = GetRunStatusResult.model_validate(app.status(handle.run_id)).run
+    assert (awaiting_cleanup.state, awaiting_cleanup.recovery_required) == ("running", True)
+
+
+def test_a_cli_replay_that_restores_an_earlier_mcp_publication_is_the_latest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restored publication supersedes the failed run that replaced its current pointer."""
+    published_id, _trainer, config, _catalog = _record_published_run_snapshot(tmp_path)
+    original = load_experiment(config)
+    broken = original.model_copy(
+        update={
+            "trial_command": f'{sys.executable} -c "raise SystemExit(17)" {{overrides}}',
+            "phases": [original.phases[0].model_copy(update={"name": "other_phase"})],
+        }
+    )
+    write_experiment_config(config, broken)
+    app, _registry, store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+    with monkeypatch.context() as spawn:
+        patch_popen_capture(spawn)
+        failed_id = app.launch("srv")["run_id"]
+    assert isinstance(failed_id, str)
+    handle = store.get(failed_id)
+    assert handle is not None and handle.prior_generation_id == published_id
+
+    with pytest.raises(PhaseTrialsFailedError):
+        runner_main(runner_argv(store, failed_id), cwd=tmp_path)
+    assert app.latest_run("srv")["run"]["run_id"] == failed_id
+    assert app.status("srv")["current_generation_id"] == failed_id
+
+    write_experiment_config(config, original)
+    run_experiment(original)
+
+    assert app.status("srv")["current_generation_id"] == published_id
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None
+    assert (latest.run_id, latest.state) == ("srv", "succeeded")
+    assert GetRunStatusResult.model_validate(app.status(failed_id)).run.state == "failed"
 
 
 def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: Path) -> None:

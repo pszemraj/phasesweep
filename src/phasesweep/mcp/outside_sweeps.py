@@ -190,11 +190,11 @@ def newest_outside_sweep(
 ) -> OutsideSweep | None:
     """Return the experiment's sweep on disk when it, not the newest MCP run, is the newest activity.
 
-    A running MCP run is the newest. Otherwise the sweep on disk is when its lock is held, or
-    when its pointer names a generation that no MCP run wrote and that the newest MCP run saw
-    neither at its launch nor at its end. A run that stopped before claiming a generation, or
-    left no terminal status, saw at its end nothing to compare, so the generation it saw at
-    launch keeps an older sweep from reading as newer than it.
+    An MCP launch in progress or a live runner is the newest. A run that remains reserved for
+    recovery can be older than a sweep on disk. The sweep on disk is newer when its lock is
+    held or its pointer has moved away from the latest MCP run's generation at closeout, even
+    if a replay restored an earlier MCP publication. Without closeout evidence, compare with
+    the generation seen at launch, and keep the MCP run if it still owns the current generation.
 
     :param RunStore runs: The server's run store.
     :param RunHandle | None handle: The experiment's newest MCP run, if any.
@@ -202,20 +202,25 @@ def newest_outside_sweep(
     :raises LockProbeUnavailableError: The answer needs a lock probe that cannot run.
     :return OutsideSweep | None: The sweep, or ``None`` to report the MCP run or nothing.
     """
-    if handle is not None and runs.observe(handle).state == "running":
-        return None
+    terminal = None
+    if handle is not None:
+        observation = runs.observe(handle)
+        if observation.runner_awaiting_terminal_status or (
+            handle.launch_state == "launching" and observation.state == "running"
+        ):
+            return None
+        terminal = observation.terminal_status
     sweep = probe_outside_sweep(entry)
     if not sweep.found:
         return None
     if handle is None or sweep.busy:
         return sweep
     current = sweep.selection.current_id
-    if current is None or runs.get(current) is not None:
+    if current is None or current == handle.run_id:
         return None
-    terminal = runs.recorded_terminal_status(handle)
     snapshot = None if terminal is None else parse_result_snapshot(terminal)
     seen = None if snapshot is None else snapshot.status.current_generation_id
-    return None if current in (seen, handle.prior_generation_id) else sweep
+    return None if current == (seen or handle.prior_generation_id) else sweep
 
 
 @dataclass(frozen=True)

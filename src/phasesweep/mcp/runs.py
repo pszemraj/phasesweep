@@ -30,6 +30,7 @@ from typing_extensions import TypedDict
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
 from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
+from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
 from phasesweep.runtime.files import (
@@ -288,6 +289,8 @@ class RunHandle:
     # file's directory, never the snapshot's own location, and the recorded
     # trainer code revision leaves this file out.
     config_path: StrictStr
+    # The resolved root at launch. Reopening the same config can follow a repointed link.
+    artifact_root: StrictStr
     pid: StrictInt | None
     pgid: StrictInt | None
     # Native process start time; None only before spawn.
@@ -532,15 +535,18 @@ class RunStore:
 
         :param RunHandle handle: Run whose snapshot and digest are read.
         :raises OSError: If the snapshot cannot be read.
-        :raises ValueError: If the snapshot is not a valid experiment or its digest differs.
+        :raises ValueError: If the snapshot is invalid, its digest differs or its root changed.
         :return Experiment: Parsed experiment from the verified snapshot bytes.
         """
-        return load_experiment_snapshot(
+        experiment = load_experiment_snapshot(
             self.config_snapshot_path(handle.run_id),
             handle.config_sha256,
             source=f"run snapshot {handle.run_id}",
             config_dir=Path(handle.config_path).parent,
         )
+        if _artifact_root_identity(experiment) != handle.artifact_root:
+            raise ValueError("the run's config no longer resolves to its launch artifact root")
+        return experiment
 
     def cleanup_uncertain_path(self, run_id: str) -> Path:
         """Return the operator-only unconfirmed-cleanup marker path.
@@ -1065,13 +1071,14 @@ class RunStore:
             os.close(fd)
         return False
 
-    def latest_run_for(self, experiment_id: str) -> RunHandle | None:
+    def latest_run_for(self, experiment_id: str, artifact_root: str | None) -> RunHandle | None:
         """Return the newest persisted handle for an experiment deterministically.
 
         The result is computed from validated durable launch timestamps, with
         ``run_id`` as a stable tie-breaker.
 
         :param str experiment_id: Catalog id whose latest run should be found.
+        :param str | None artifact_root: Resolved catalog root, or None for an unloadable entry.
         :return RunHandle | None: Newest persisted handle, or ``None`` when the
             experiment has no recorded MCP runs.
         """
@@ -1080,6 +1087,7 @@ class RunStore:
                 handle
                 for handle in self.launch_inventory()[0]
                 if handle.experiment_id == experiment_id
+                and (artifact_root is None or handle.artifact_root == artifact_root)
             ),
             key=lambda handle: (datetime.fromisoformat(handle.started_at), handle.run_id),
             default=None,
