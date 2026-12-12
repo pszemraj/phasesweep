@@ -652,16 +652,32 @@ def _trial_interrupted(trial: FrozenTrial) -> bool:
     return parsed is not None and parsed.outcome == "interrupted"
 
 
-def _stopped_before_launch(trial: FrozenTrial) -> bool:
-    """Return whether an interrupted trial stopped before it recorded a trial directory.
-
-    Launch records the directory before any process can start, so such a trial trained nothing,
-    and the trial queued in its place reruns nothing.
+def _trainer_never_started(trial: FrozenTrial) -> bool:
+    """Check whether the trial records rule out a trainer launch.
 
     :param FrozenTrial trial: Trial to classify.
-    :return bool: Whether the trial is interrupted and records no trial directory.
+    :return bool: Whether allocation or supervisor setup stopped before the trainer started.
     """
-    return _trial_interrupted(trial) and TRIAL_DIR_ATTR not in trial.user_attrs
+    if TRIAL_DIR_ATTR not in trial.user_attrs:
+        return True
+    if type(trial.user_attrs.get(RETURN_CODE_ATTR)) is int and not _trial_interrupted(trial):
+        return False
+    try:
+        lifecycle = _trial_lifecycle(trial)
+    except ValueError:
+        return False
+    return lifecycle is not None and (
+        lifecycle.state == "allocated" or lifecycle.ended_by == "not_started"
+    )
+
+
+def _stopped_before_launch(trial: FrozenTrial) -> bool:
+    """Identify interrupted draws whose replacement has no trainer to rerun.
+
+    :param FrozenTrial trial: Trial to classify.
+    :return bool: Whether the interrupted trial trained nothing.
+    """
+    return _trial_interrupted(trial) and _trainer_never_started(trial)
 
 
 def _rerun_source(trials: Mapping[int, FrozenTrial], trial: FrozenTrial) -> int | None:
@@ -746,7 +762,7 @@ def _interrupted_reruns(
         trial
         for trial in results
         if any(
-            _trial_interrupted(source) and not _stopped_before_launch(source)
+            _trial_interrupted(source) and not _trainer_never_started(source)
             for source in islice(_rerun_chain(by_number, trial, attempts=producers), 1, None)
         )
     ]

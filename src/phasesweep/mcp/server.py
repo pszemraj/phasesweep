@@ -625,7 +625,7 @@ class WinnerPhasePayload(_ToolPayload):
     )
     interrupted_reruns: int = Field(
         ge=0,
-        description="The phase's finished trials that rerun an interrupted trial; 0 when the trials cannot be read.",
+        description="Finished trials that rerun an interrupted trial whose trainer launched; 0 when the trials cannot be read.",
     )
     interrupted_reruns_earlier_attempt: int = Field(
         ge=0,

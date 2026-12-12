@@ -29,12 +29,11 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     RERUN_OF_ATTR,
-    RETURN_CODE_ATTR,
     TRIAL_DIR_ATTR,
     _recorded_identity,
     _recorded_trial_dir,
     _required_trial_dir,
-    _trial_lifecycle,
+    _trainer_never_started,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
@@ -172,16 +171,7 @@ def directory_launches(
             continue
         if path is None or not isinstance(gen, str) or (directory and path.name != directory.name):
             continue
-        may_have_started = True
-        if type(row.user_attrs.get(RETURN_CODE_ATTR)) is not int:
-            try:
-                lifecycle = _trial_lifecycle(row)
-            except ValueError:
-                lifecycle = None
-            if lifecycle is not None and (
-                lifecycle.state == "allocated" or lifecycle.ended_by == "not_started"
-            ):
-                may_have_started = False
+        may_have_started = not _trainer_never_started(row)
         if identity == opener:
             opener_epoch = float("-inf")
             launches[path.name].append(
@@ -289,7 +279,7 @@ def rerun_directory_reuse(
         except PhaseSweepError:
             # Its launch refuses the unresolved directory.
             continue
-        if sources:
+        if any(not _trainer_never_started(source) for source in sources):
             continuing.append(number)
         if name is None:
             continue

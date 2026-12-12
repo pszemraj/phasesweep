@@ -1188,18 +1188,22 @@ def test_recovery_preview_names_trial_group_liveness(
     assert signalled == ([12345] if should_signal else [])
 
 
+@pytest.mark.parametrize("allocated", [False, True])
 def test_a_trial_stopped_before_launch_is_replaced_not_rerun(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    allocated: bool,
 ) -> None:
     """A Ctrl-C before a trial launches leaves nothing to rerun: the trial that takes its slot reads as an ordinary trial and counts as no rerun, and the stopped row names it."""
     experiment = make_experiment(persistent=tmp_path, n_trials=1)
-    shutdowns = iter([signal.SIGINT])
+    shutdowns = iter([None, signal.SIGINT] if allocated else [signal.SIGINT])
     with monkeypatch.context() as patch:
         patch.setattr(phase_module, "servicing_shutdown_signal", lambda: next(shutdowns, None))
         with pytest.raises(PhaseSweepError, match="interrupted trial left to rerun"):
             run_experiment(experiment)
     (stopped,) = phase_trials(experiment)
-    assert TRIAL_DIR_ATTR not in stopped.user_attrs
+    assert (TRIAL_DIR_ATTR in stopped.user_attrs) == allocated
 
     with caplog.at_level(logging.INFO, logger=REPORT_LOGGER):
         run_experiment(experiment)
@@ -1207,6 +1211,7 @@ def test_a_trial_stopped_before_launch_is_replaced_not_rerun(
     _, replacement = phase_trials(experiment)
     assert replacement.user_attrs[RERUN_OF_ATTR] == stopped.number
     assert "RERUN" not in caplog.text and "rerun of" not in caplog.text
+    assert "resumes trial" not in caplog.text
     (table,) = read_trial_tables(experiment).phases
     assert "rerun_of" not in table.columns
     assert table.reruns.reruns == 0
