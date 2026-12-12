@@ -61,7 +61,7 @@ To opt out of telemetry in the trainer with `inherit_env: none`, set `MLFLOW_DIS
 
 Controller workers run outside GPU leases. `mlflow.timeout_seconds` covers one SDK operation, including retries. An unconfirmed creation and its immediate lookup share that budget. [Phase and run deadlines](runtime.md#timeouts-cleanup-and-continuation) also cap target resolution, creation, evidence capture and delivery before the first trial. Closeout uploads can follow the deadline.
 
-For a target timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. A missing experiment requires a configuration or server fix. A [local worker preparation failure](runtime.md#trial-execution-and-evidence) sends no request and leaves no creation intent. If the worker launched but its response is unreadable, [reconcile the unconfirmed creation](#result-delivery-and-recovery).
+For a target timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. A missing experiment requires a configuration or server fix. A [local worker preparation failure](runtime.md#trial-execution-and-evidence) sends no request and leaves no new creation intent. If a worker started a run creation but returned no readable response, [reconcile the unconfirmed creation](#result-delivery-and-recovery).
 
 ## Choose run ownership
 
@@ -106,7 +106,9 @@ With [repeats](config.md#repeats), each member has its own trial and bound MLflo
 | `max` | Highest value; ties use earliest step then earliest timestamp |
 | `step` | Latest timestamp at the required exact `step` |
 
-`metric_key` is the trainer's native name. `select: step` requires a target such as `step: 100` and reports available steps when it is missing. Other selectors reject `step`. Conflicting values at the same step and timestamp or metric history scoped to a model or dataset fail the trial. The selected value must be finite, and `min` and `max` reject any non-finite history. The [evaluation-position check](runtime.md#confound-verdicts) uses the selected step for `last` and `step`. For `min` and `max`, the step marks the best value rather than how far training ran.
+`metric_key` is the trainer's native name. `select: step` requires a target such as `step: 100` and reports available steps when it is missing. Other selectors reject `step`. See [training-length comparison](config.md#training-length-comparison) for how the selector affects the evaluation-position check.
+
+At the same step and timestamp, identical observations count once, including repeated NaNs. The trial fails if those values conflict or MLflow scopes the metric to a model or dataset. `last` and `step` require a finite selected value, so an earlier NaN can coexist with a valid final score. `min` and `max` reject any non-finite value in the history.
 
 The controller shares one capture across the objective, MLflow constraints, and the phase's MLflow gates. Each distinct metric's complete history serves every selector requesting that key. A presence gate separates namespaces:
 
