@@ -72,11 +72,6 @@ _OUTCOME_STATES: dict[OutsideSweepOutcome, RunState] = {
     "no_outcome": "failed",
 }
 
-#: Verdicts under which a read withholds every winner, as for an MCP run.
-_UNUSABLE_PUBLICATIONS: frozenset[McpPublicationState] = frozenset(
-    {"failed", "permission_denied", "unknown"}
-)
-
 
 def outside_sweep_entry(registry: Registry, reference: str) -> RegisteredExperiment | None:
     """Resolve a tool's run reference: a catalog experiment id names that experiment's sweep on disk.
@@ -231,7 +226,7 @@ def newest_outside_sweep(
 
 @dataclass(frozen=True)
 class _OutsideRead:
-    """One read of a sweep on disk: its probe, status and usable winners."""
+    """One read of a sweep on disk: its probe, status and winners."""
 
     sweep: OutsideSweep
     status: StatusSnapshot
@@ -299,9 +294,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
                     )
                 }
             )
-    status = snapshot.status
-    usable = status.publication_integrity not in _UNUSABLE_PUBLICATIONS
-    return _OutsideRead(sweep, status, snapshot.winners if usable else [], visible_params_at_launch)
+    return _OutsideRead(sweep, snapshot.status, snapshot.winners, visible_params_at_launch)
 
 
 def outside_status(entry: RegisteredExperiment) -> JsonObject:

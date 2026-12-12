@@ -677,9 +677,9 @@ class PhaseSweepMCP:
                 else None
             )
             status = status.model_copy(update={"published_config_matches_current": matches})
-        usable = status.publication_integrity not in {"failed", "permission_denied", "unknown"}
-        winners = snapshot.winners if usable else []
-        return _RunRead(handle, view, observation, experiment, status, winners, source, refusal)
+        return _RunRead(
+            handle, view, observation, experiment, status, snapshot.winners, source, refusal
+        )
 
     def _load_run_experiment(self, handle: RunHandle) -> Experiment:
         """Load the config snapshot a run was launched with.

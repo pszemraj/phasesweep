@@ -117,6 +117,8 @@ def winners_payload(
         not ``run_id``, as for an experiment's sweep that no MCP run describes, defaults to None.
     :return JsonObject: MCP-safe winners payload.
     """
+    if status.publication_integrity in {"failed", "permission_denied", "unknown"}:
+        views = ()
     represented_generation_id = status.represented_generation_id
     declared_phases = status.result_phase_plan
     winner_phases = {view.phase for view in views}
