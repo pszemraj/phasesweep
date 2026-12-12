@@ -384,8 +384,21 @@ def _read_rows(
             saved_targets[settings] = max(saved_targets.get(settings, 0), saved_phase.n_trials)
             bounds = json_text(selection_bounds(config.metric, config.constraints))
             siblings.setdefault(settings, {})[bounds] = config
-    for study in studies:
-        reading = recorded_reading(study)
+    readings = [recorded_reading(study) for study in studies]
+    # Several measured studies share the current reading once an inherited value has changed,
+    # and only one of them is the current one, so each winner is named by its study instead.
+    one_current = (
+        sum(
+            (reading is None or json_text(reading) == current)
+            and any(
+                trial.state == optuna.trial.TrialState.COMPLETE
+                for trial in study.get_trials(deepcopy=False)
+            )
+            for study, reading in zip(studies, readings, strict=True)
+        )
+        <= 1
+    )
+    for study, reading in zip(studies, readings, strict=True):
         key = current if reading is None else json_text(reading)
         # An interrupted re-read can commit rows before claiming a generation.
         # A shorter snapshot cannot supply the bounds for an interrupted extension.
@@ -424,7 +437,7 @@ def _read_rows(
             if ranking.groups is not None:
                 label = "member of the winning repeat group"
             elif key == current:
-                label = "current winner"
+                label = "current winner" if one_current else f"winner of study {study.study_name}"
             elif config is experiment:
                 label = "winner under the current config"
             else:

@@ -264,6 +264,36 @@ def _added(
     return study.get_trials(deepcopy=False)[-1]
 
 
+def test_two_measured_studies_of_one_reading_name_their_winners_by_study(tmp_path: Path) -> None:
+    """A phase whose inherited value changed holds two studies of the current reading.
+
+    Only one of them is the current one, so the report names each winner's study, which the
+    dry run's ``study:`` line tells apart, instead of calling both the current winner.
+    """
+    experiment = _experiment(tmp_path)
+    winner = run_experiment(experiment)["p"].trial_number
+    real = {trial.number: trial for trial in _rows(experiment)}
+    loser = next(trial for number, trial in sorted(real.items()) if number != winner)
+    current = optuna.create_study(study_name="t::p::current", direction="minimize")
+    for trial in real.values():
+        current.add_trial(trial)
+    earlier = optuna.create_study(study_name="t::p::earlier", direction="minimize")
+    earlier.add_trial(loser)
+
+    plan = prune_ops._phase_plan(
+        experiment,
+        experiment.phases[0],
+        [current, earlier],
+        prune_ops._recorded_winner_directories(experiment, []),
+        set(),
+        [],
+    )
+
+    kept = {entry.path.name: entry.kept for entry in plan.entries}
+    assert kept[_directory(real[winner]).name] == "winner of study t::p::current"
+    assert kept[_directory(loser).name] == "winner of study t::p::earlier"
+
+
 def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     """Each protected case keeps its directory with its reason; only finished losers go.
 
