@@ -79,7 +79,7 @@ A relative `--catalog` resolves against the server's working directory, and a ba
 
 `ssh -T HOST printenv PATH LANG` shows these values in the SSH session's environment. To set `PATH` for the server, use `ssh -T HOST env PATH=/absolute/path/to/env/bin:/usr/bin:/bin /absolute/path/to/phasesweep-mcp --catalog /absolute/path/to/catalog.yaml`. If you will also run the study from a shell, pin values such as `PATH` and `LANG` under the experiment's `env` before the first trial and make sure the remaining [tracked environment](config.md#trainer-contract) matches across both launch contexts.
 
-To verify, use the absolute `phasesweep` path and the same `env PATH=…` prefix if you set one for the server. Start the dry run from the [catalog entry's `cwd`](mcp.md#the-catalog).
+To verify, use the absolute `phasesweep` path and the same `env PATH=...` prefix if you set one for the server. Start the dry run from the [catalog entry's `cwd`](mcp.md#the-catalog).
 
 ```bash
 ssh -T HOST /absolute/path/to/phasesweep mcp check --catalog /absolute/path/to/catalog.yaml
@@ -94,7 +94,7 @@ After disconnecting, use the [reconnection workflow](mcp.md#tool-workflow). Run 
 
 ### 4. Verify the connection
 
-Restart or reconnect the client as required. Ask the agent to use PhaseSweep to list the approved experiments and permitted actions without launching anything. Name PhaseSweep because the server tells agents to wait for an explicit request to use it. Check the returned catalog entries and any `catalog_status` remedy.
+Restart or reconnect the client as required. Ask the agent to use PhaseSweep to list the approved experiments and permitted actions. Check the returned catalog entries and any `catalog_status` remedy. A launch needs a separately authorized request. See the [tool workflow](mcp.md#tool-workflow).
 
 To check the same operation without a client, run it from a shell:
 
@@ -102,7 +102,7 @@ To check the same operation without a client, run it from a shell:
 phasesweep mcp call list_experiments --catalog /absolute/path/to/catalog.yaml
 ```
 
-See [shell calls](mcp.md#calling-a-tool-from-a-shell) for arguments, exit codes and monitoring. For an explicitly authorized run, follow the [tool workflow](mcp.md#tool-workflow) and [response shapes](mcp.md#reading-status-responses).
+See [shell calls](mcp.md#calling-a-tool-from-a-shell) for arguments, exit codes and monitoring.
 
 ## Maintenance and troubleshooting
 
