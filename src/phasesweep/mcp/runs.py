@@ -545,8 +545,13 @@ class RunStore:
             source=f"run snapshot {handle.run_id}",
             config_dir=Path(handle.config_path).parent,
         )
-        if _artifact_root_identity(experiment) != handle.artifact_root:
-            raise ValueError("the run's config no longer resolves to its launch artifact root")
+        root = _artifact_root_identity(experiment)
+        if root != handle.artifact_root:
+            raise ValueError(
+                f"the run's config resolves to {root} instead of its launch artifact root "
+                f"{handle.artifact_root}. Restore the original workdir or experiment symlink "
+                "before recovery"
+            )
         return experiment
 
     def cleanup_uncertain_path(self, run_id: str) -> Path:

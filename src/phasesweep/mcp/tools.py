@@ -43,7 +43,6 @@ from phasesweep.engine.locking import (
     running_sweeps,
     unwritable_launch_directory,
 )
-from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.read import _read_generation_selection, read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.errors import (
@@ -444,7 +443,7 @@ class PhaseSweepMCP:
         entry: RegisteredExperiment | None = None
         with contextlib.suppress(CatalogEntryInvalidError):
             entry = registry.get(experiment_id)
-        root = None if entry is None else _artifact_root_identity(entry.experiment)
+        root = None if entry is None else entry.artifact_root
         handle = self._runs.latest_run_for(experiment_id, root)
         outside = None if entry is None else newest_outside_sweep(self._runs, handle, entry)
         run: JsonObject | None
@@ -623,10 +622,8 @@ class PhaseSweepMCP:
         handle = self._require_run_handle(run_id)
         view = self._runs.runner_view(handle)
         try:
-            current = registry.get(handle.experiment_id).experiment
-            comparison = (
-                current if _artifact_root_identity(current) == handle.artifact_root else None
-            )
+            entry = registry.get(handle.experiment_id)
+            comparison = entry.experiment if entry.artifact_root == handle.artifact_root else None
         except UnknownExperimentError:
             comparison = None
         experiment: Experiment | None = None
@@ -709,7 +706,7 @@ class PhaseSweepMCP:
             entry = self._registry.get(experiment_id)
         except UnknownExperimentError:
             return "none"
-        return entry.visible_params if _artifact_root_identity(entry.experiment) == root else "none"
+        return entry.visible_params if entry.artifact_root == root else "none"
 
     def winners(self, run_id: str) -> JsonObject:
         """Return a run's phase winners under its parameter visibility policy.
@@ -719,8 +716,9 @@ class PhaseSweepMCP:
         """
         registry, refusal = self._refresh_registry()
         if (entry := outside_sweep_entry(registry, run_id)) is not None:
-            root = _artifact_root_identity(entry.experiment)
-            result = outside_winners(entry, lambda: self._current_visible_params(entry.id, root))
+            result = outside_winners(
+                entry, lambda: self._current_visible_params(entry.id, entry.artifact_root)
+            )
             result["catalog_status"] = self._catalog_status(refusal)
             return result
         read = self._read_result(run_id, registry, refusal)
@@ -919,7 +917,7 @@ class PhaseSweepMCP:
                 experiment_id=reg.id,
                 config_sha256=reg.config_sha256,
                 config_path=str(reg.config_path),
-                artifact_root=_artifact_root_identity(reg.experiment),
+                artifact_root=reg.artifact_root,
                 pid=None,
                 pgid=None,
                 pid_starttime=None,

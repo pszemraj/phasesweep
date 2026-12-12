@@ -187,11 +187,22 @@ class RegisteredExperiment:
     cwd: Path  # absolute, frozen at load
     config_sha256: str
     experiment: Experiment
+    artifact_root: str  # Resolved when checking for catalog aliases.
     description: str
     allow_launch: bool
     allow_cancel: bool
     allow_from_phase: bool
     visible_params: VisibleParamsPolicy
+
+    def root_unchanged(self) -> bool:
+        """Check that this entry still points at the tree that passed the alias check.
+
+        :return bool: False if the root moved or can no longer be resolved.
+        """
+        try:
+            return _artifact_root_identity(self.experiment) == self.artifact_root
+        except (OSError, RuntimeError):
+            return False
 
     @property
     def phase_names(self) -> list[str]:
@@ -398,6 +409,7 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
         cwd=cwd,
         config_sha256=config_sha256,
         experiment=config,
+        artifact_root=_artifact_root_identity(config),
         description=entry.description,
         allow_launch=entry.allow.launch,
         allow_cancel=entry.allow.cancel,
@@ -439,7 +451,7 @@ def _claim_catalog_entry_identity(
     :param dict[str, str] storage_owners: Catalog ids keyed by Optuna study namespace.
     :raises CatalogError: If another catalog id already governs either namespace.
     """
-    namespace = _artifact_root_identity(loaded.experiment)
+    namespace = loaded.artifact_root
     other = namespace_owners.get(namespace)
     if other is not None:
         raise _alias_refusal(other, loaded.id, "experiment output", namespace)
@@ -669,19 +681,19 @@ class Registry:
         )
 
     def unchanged_on_disk(self) -> bool:
-        """Whether the catalog file and every config it lists still hold the loaded bytes.
+        """Whether catalog bytes, config bytes and the roots checked for aliases still match.
 
         A registry with failed entries is never unchanged, so a fix that changes no file,
         such as creating a missing ``cwd``, is still noticed.
 
-        :return bool: True when every entry loaded and no current digest differs from the
-            one recorded at load.
+        :return bool: True when every entry loaded and its digests and root still match.
         """
         if self.failures:
             return False
         try:
             return file_sha256(self.catalog_path) == self.catalog_sha256 and all(
-                file_sha256(item.config_path) == item.config_sha256 for item in self._items.values()
+                file_sha256(item.config_path) == item.config_sha256 and item.root_unchanged()
+                for item in self._items.values()
             )
         except OSError:
             return False
@@ -691,16 +703,20 @@ class Registry:
 
         :param str experiment_id: Agent-visible catalog id.
         :return RegisteredExperiment: Validated registry entry for the id.
-        :raises CatalogEntryInvalidError: If the catalog has an entry with that id that failed
-            to load.
+        :raises CatalogEntryInvalidError: If the entry failed to load or its root moved.
         :raises UnknownExperimentError: If no catalog entry has that id.
         """
         if any(failure.experiment_id == experiment_id for failure in self.failures):
             raise CatalogEntryInvalidError(experiment_id)
         try:
-            return self._items[experiment_id]
+            entry = self._items[experiment_id]
         except KeyError:
             raise UnknownExperimentError(experiment_id) from None
+        # A refused reload still serves the previous registry. Its permissions apply
+        # only to the root that passed the alias check.
+        if not entry.root_unchanged():
+            raise CatalogEntryInvalidError(experiment_id)
+        return entry
 
     def failed_entry_allows_cancel(self, experiment_id: str) -> bool:
         """Return whether every catalog entry with this failed id still declares ``allow.cancel``.

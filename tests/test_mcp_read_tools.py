@@ -43,6 +43,7 @@ from phasesweep.engine.state import (
 from phasesweep.errors import FRESH_FORMAT_STUDY
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
+    CatalogEntryInvalidError,
     CatalogError,
     NeverRunError,
     OutsideSweepCancelRefusedError,
@@ -859,6 +860,11 @@ def test_latest_run_and_visibility_follow_the_launch_root(
         replacement.mkdir()
         root.unlink()
         root.symlink_to(replacement, target_is_directory=True)
+        handle = store.get(run_id)
+        assert handle is not None
+        with pytest.raises(ValueError, match="Restore the original workdir") as refused:
+            store.load_config_snapshot(handle)
+        assert str(original) in str(refused.value) and str(replacement) in str(refused.value)
     else:
         write_experiment_config(
             config, experiment.model_copy(update={"workdir": str(tmp_path / "elsewhere")})
@@ -873,6 +879,39 @@ def test_latest_run_and_visibility_follow_the_launch_root(
 
 
 @pytest.mark.integration
+def test_repointed_workdir_cannot_borrow_another_id_visibility(tmp_path: Path) -> None:
+    """A running server rechecks root aliases even when neither YAML file changed."""
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path)).model_copy(
+        update={"storage": "auto"}
+    )
+    run_experiment(experiment)
+    link = tmp_path / "other"
+    target = tmp_path / "fresh"
+    target.mkdir()
+    link.symlink_to(target, target_is_directory=True)
+    other = experiment.model_copy(update={"workdir": str(link)})
+    catalog = write_mcp_catalog(
+        tmp_path,
+        {
+            "private": write_experiment_config(tmp_path / "private.yaml", experiment),
+            "public": write_experiment_config(tmp_path / "public.yaml", other),
+        },
+        visible_params={"private": "none", "public": "all"},
+    )
+    app, _, _ = make_mcp_app(catalog)
+    assert app.latest_run("public")["found"] is False
+    link.unlink()
+    link.symlink_to(_experiment_dir(experiment).parent, target_is_directory=True)
+    with pytest.raises(CatalogEntryInvalidError):
+        app.winners("public")
+    private = app.winners("private")
+    assert private["catalog_status"]["stale"] is True
+    assert private["phases"][0]["params"] == {"lr": "<redacted>"}
+    link.unlink()
+    link.symlink_to(target, target_is_directory=True)
+    assert app.latest_run("public")["catalog_status"]["stale"] is False
+
+
 def test_published_winner_survives_a_catalog_phase_rename(tmp_path: Path) -> None:
     """Renaming a phase must not delete the published result from the payload."""
     run_id, trainer, config, catalog = _record_published_run_snapshot(tmp_path)
