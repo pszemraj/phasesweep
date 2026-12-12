@@ -67,7 +67,7 @@ To free disk space, run `phasesweep prune CONFIG` with the run's `--set` overrid
 
 Prune keeps saved and current winners, incomplete repeat groups and any work that could resume. It leaves symlinks, directories missing from the ledger and all trials of removed phases in place. When a recorded trial directory moves behind a symlink, prune still checks the links inside it. [Links and artifact gates](invariants.md#37-a-finished-trials-value-outlives-its-directory-only-a-winner-needs-one) can protect additional directories even if the reading never published. An unreadable directory or winner record blocks pruning. If an interruption leaves directories under `<phase>/.pruning/`, run `prune --confirm` again to finish removing them.
 
-When a phase has multiple readings, prune ranks the requested one under its current bounds and the others under their own goals and saved bounds. If an interrupted re-read has no matching config snapshot covering its accepted trial target, prune keeps those candidates until you finish the reading or prune with its config.
+When a phase has multiple readings, prune ranks the requested one under its current bounds and the others under their own goals and saved bounds. It also ranks the others under the current bounds, so pruning with an edited config before its first run keeps the trial that run would select. If an interrupted re-read has no matching config snapshot covering its accepted trial target, prune keeps those candidates until you finish the reading or prune with its config.
 
 A pruned trial keeps its recorded score, rank and attempt records. A [re-read](#correct-a-reading-setting) can use the following evidence.
 

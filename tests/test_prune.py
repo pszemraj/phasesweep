@@ -920,6 +920,37 @@ def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, ch
     assert len(_prune(original).deletions) == 1
 
 
+def test_prune_preserves_the_trial_an_edited_config_will_select(tmp_path: Path) -> None:
+    """Pruning with an edited config before its first run keeps the trial that run selects.
+
+    The added gate makes the edited config a new reading with no study yet, so the finished
+    study is another reading's; its rows are still the ones the tightened bound will rank.
+    """
+    space = {"x": IntParam(type="int", low=1, high=3)}
+    grid = Sampler(type="grid", seed=1)
+    double = JsonExtractor(type="json", path="r.json", key="aux.double")
+    original = _experiment(tmp_path, n_trials=3, search_space=space, sampler=grid).model_copy(
+        update={"constraints": [Constraint(name="size", min=1, extractor=double)]}
+    )
+    edited = _experiment(
+        tmp_path,
+        n_trials=3,
+        search_space=space,
+        sampler=grid,
+        gates=[RequiredFileGate(type="required_file", path="r.json")],
+    ).model_copy(update={"constraints": [Constraint(name="size", min=3, extractor=double)]})
+    assert run_experiment(original)["p"].metric == 1
+    selected = next(row for row in _rows(original) if row.value == 2)
+
+    plan = _prune(edited)
+
+    assert len(plan.deletions) == 1
+    kept = {entry.kept for phase in plan.phases for entry in phase.entries if entry.kept}
+    assert kept == {"winner under the current config", "winner of another reading"}
+    assert _directory(selected).is_dir()
+    assert run_experiment(edited)["p"].metric == 2
+
+
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:
     """A later metric correction can select a pruned trial that passed a sibling's JSON gate."""
     write_trainer(

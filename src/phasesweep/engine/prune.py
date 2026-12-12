@@ -371,7 +371,9 @@ def _read_rows(
     found = _PhaseRows(producing_attempts(studies))
     # A study records its reading, but viability bounds belong to a generation. The
     # operator's bounds apply to the requested reading. A sibling may measure an
-    # entirely different quantity, so protect its selections under its own bounds.
+    # entirely different quantity, so protect its selections under its own bounds. Its rows
+    # are also what the requested reading starts from before its first run, so the current
+    # bounds rank them too.
     current = json_text(reading_settings(experiment, phase))
     siblings: dict[str, dict[str, Experiment]] = {}
     saved_targets: dict[str, int] = {}
@@ -391,7 +393,7 @@ def _read_rows(
         if key == current:
             rank_with = (experiment,)
         elif key in siblings and saved_targets[key] >= _accepted_trial_target(study):
-            rank_with = tuple(siblings[key].values())
+            rank_with = (experiment, *siblings[key].values())
         else:
             rank_with = ()
         trials = study.get_trials(deepcopy=False)
@@ -419,9 +421,14 @@ def _read_rows(
                 found.gate_values.setdefault(attempt_id, set()).update(values)
         for config in rank_with:
             ranking = rank_study(study, config, phase)
-            label = (
-                "current winner" if ranking.groups is None else "member of the winning repeat group"
-            )
+            if ranking.groups is not None:
+                label = "member of the winning repeat group"
+            elif key == current:
+                label = "current winner"
+            elif config is experiment:
+                label = "winner under the current config"
+            else:
+                label = "winner of another reading"
             for member, _ in ranking.members:
                 found.keep(names.get(member.number), label)
             for number in () if ranking.groups is None else ranking.groups.incomplete_group:
