@@ -22,7 +22,7 @@ experiments:
 
 The server validates the catalog and experiment files at startup. Both reject unknown fields and duplicate keys. An invalid catalog or unusable `state_dir` prevents startup and exits 2. If an entry fails, the server reports its ID and remedy on stderr, serves the valid entries, and refuses all launches and inspection of the failed entry. When `cancel_run` receives the failed catalog ID, it names the entry and directs the operator to `mcp check`. Saved-run reads and lookup still work, and cancellation by a saved run ID follows the permissions below.
 
-Catalog-backed tools check for edits and changes to resolved artifact roots on every call. A valid change takes effect on that call. An entry whose root changed stays unavailable if the server refuses the reload. A refused reload keeps the previous cancellation and visibility policies, blocks inspection of entries whose config changed, and blocks all launches. Run `phasesweep mcp check --catalog CATALOG` for the diagnostic. Its lock-directory notice wraps to the terminal width and stays on one line when redirected. A changed `state_dir` also requires a server restart.
+Catalog-backed tools check for edits and changes to resolved paths on every call, including symlink targets for configs, working directories and artifact roots. A valid change takes effect on that call. An entry whose root changed stays unavailable if the server refuses the reload. A refused reload keeps the previous cancellation and visibility policies, blocks inspection of entries whose config changed, and blocks all launches. Run `phasesweep mcp check --catalog CATALOG` for the diagnostic. Its lock-directory notice wraps to the terminal width and stays on one line when redirected. A changed `state_dir` also requires a server restart.
 
 Catalog-backed reads expose `catalog_status.stale`, `reload_refusal` (`invalid` or `state_dir_changed`) and a path-free `remediation` naming affected IDs. While stale, `list_experiments` reports `capabilities.launch: false` for every entry. A successful reload clears the flag. The server logs accepted and refused reloads on stderr.
 
@@ -236,8 +236,8 @@ An experiment-ID read has the following limits.
 
 - Nothing records when such a sweep started, so `started_at` and `elapsed_seconds` are null, and there is no elapsed time to base a finish estimate on. `tracking_delivery` is null too; `phasesweep status CONFIG` reports its unsent MLflow records.
 - `sync-tracking` and confirmed `prune` also hold the experiment lock, so status can report `running` during maintenance.
-- Overrides that move the output root, such as `--set workdir=...`, put the sweep where the catalog entry cannot see it.
-- A server that cannot read the experiment's lock file refuses these reads and asks the operator to restore its access to the experiment's `workdir` and journal.
+- Overrides that move the output root, such as `--set workdir=...`, put the sweep where the catalog entry cannot see it. A shared journal lock still blocks conflicting launches. If the generation's recorded workdir points elsewhere, restore it to the published root before reading results.
+- A server that cannot read the artifact root's lock file refuses these reads and asks the operator to restore access.
 
 ### PID namespaces
 

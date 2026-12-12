@@ -185,6 +185,8 @@ class RegisteredExperiment:
     id: str
     config_path: Path  # absolute, frozen at load
     cwd: Path  # absolute, frozen at load
+    _config_source: Path
+    _cwd_source: Path
     config_sha256: str
     experiment: Experiment
     artifact_root: str  # Resolved when checking for catalog aliases.
@@ -193,6 +195,16 @@ class RegisteredExperiment:
     allow_cancel: bool
     allow_from_phase: bool
     visible_params: VisibleParamsPolicy
+
+    def paths_unchanged(self) -> bool:
+        """Check the catalog's paths even when a link's new target has identical bytes.
+
+        :return bool: Whether both paths still name the loaded locations.
+        """
+        return (
+            self._config_source.resolve() == self.config_path
+            and self._cwd_source.resolve() == self.cwd
+        )
 
     def root_unchanged(self) -> bool:
         """Check that this entry still points at the tree that passed the alias check.
@@ -353,7 +365,8 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
         config cannot be parsed, its storage is not persistent, or the ID would mint an
         MLflow generation ID too long to publish.
     """
-    cfg_path = _resolve_catalog_relative_path(base, entry.config, label=f"{entry.id!r}: config")
+    config_source = base / entry.config.expanduser()
+    cfg_path = config_source.resolve()
     if not cfg_path.is_file():
         raise CatalogError(
             f"{entry.id!r}: config not found: {cfg_path}",
@@ -362,9 +375,8 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
                 "resolves against the catalog's directory"
             ),
         )
-    cwd = _resolve_catalog_relative_path(
-        base, entry.cwd if entry.cwd is not None else cfg_path.parent, label=f"{entry.id!r}: cwd"
-    )
+    cwd_source = base / entry.cwd.expanduser() if entry.cwd is not None else cfg_path.parent
+    cwd = cwd_source.resolve()
     if not cwd.is_dir():
         raise CatalogError(
             f"{entry.id!r}: cwd is not an existing directory: {cwd}",
@@ -407,6 +419,8 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
         id=entry.id,
         config_path=cfg_path,
         cwd=cwd,
+        _config_source=config_source,
+        _cwd_source=cwd_source,
         config_sha256=config_sha256,
         experiment=config,
         artifact_root=_artifact_root_identity(config),
@@ -609,6 +623,8 @@ class Registry:
     state_dir: Path
     catalog_path: Path
     catalog_sha256: str
+    _catalog_base: Path
+    _state_dir_source: Path
     failures: tuple[CatalogCheckEntry, ...]
     _cancellable_failed_ids: frozenset[str]
     _items: dict[str, RegisteredExperiment]
@@ -676,6 +692,8 @@ class Registry:
             _items=items,
             catalog_path=catalog_path.absolute(),
             catalog_sha256=catalog_sha256,
+            _catalog_base=base,
+            _state_dir_source=base / catalog.state_dir.expanduser(),
             failures=failures,
             _cancellable_failed_ids=frozenset(failed_ids - deny_cancel),
         )
@@ -691,11 +709,19 @@ class Registry:
         if self.failures:
             return False
         try:
-            return file_sha256(self.catalog_path) == self.catalog_sha256 and all(
-                file_sha256(item.config_path) == item.config_sha256 and item.root_unchanged()
+            if (
+                self.catalog_path.resolve().parent != self._catalog_base
+                or self._state_dir_source.resolve() != self.state_dir
+                or file_sha256(self.catalog_path) != self.catalog_sha256
+            ):
+                return False
+            return all(
+                item.paths_unchanged()
+                and file_sha256(item.config_path) == item.config_sha256
+                and item.root_unchanged()
                 for item in self._items.values()
             )
-        except OSError:
+        except (OSError, RuntimeError):
             return False
 
     def get(self, experiment_id: str) -> RegisteredExperiment:

@@ -830,9 +830,9 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
         assert frozen.phases[0].params == {"lr": "<redacted>"}
 
 
-@pytest.mark.parametrize("repoint_link", [False, True])
+@pytest.mark.parametrize("change", ["edit", "root_link", "config_link"])
 def test_latest_run_and_visibility_follow_the_launch_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repoint_link: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     """Reassigning a catalog ID cannot transfer a frozen winner to a fresh experiment."""
     experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path)).model_copy(
@@ -840,11 +840,14 @@ def test_latest_run_and_visibility_follow_the_launch_root(
     )
     root = _experiment_dir(experiment)
     original = tmp_path / "original"
-    if repoint_link:
+    if change == "root_link":
         original.mkdir()
         root.parent.mkdir()
         root.symlink_to(original, target_is_directory=True)
     config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    if change == "config_link":
+        target = config.rename(tmp_path / "original.yaml")
+        config.symlink_to(target)
     catalog = write_srv_catalog(tmp_path, config, allow={"launch": True}, visible_params="all")
     app, _, store = make_mcp_app(catalog)
     with monkeypatch.context() as spawn:
@@ -855,7 +858,7 @@ def test_latest_run_and_visibility_follow_the_launch_root(
     assert app.latest_run("srv")["run"]["run_id"] == run_id
     assert app.winners(run_id)["phases"][0]["params"]["lr"] != "<redacted>"
 
-    if repoint_link:
+    if change == "root_link":
         replacement = tmp_path / "replacement"
         replacement.mkdir()
         root.unlink()
@@ -866,16 +869,20 @@ def test_latest_run_and_visibility_follow_the_launch_root(
             store.load_config_snapshot(handle)
         assert str(original) in str(refused.value) and str(replacement) in str(refused.value)
     else:
-        write_experiment_config(
-            config, experiment.model_copy(update={"workdir": str(tmp_path / "elsewhere")})
-        )
+        changed = experiment.model_copy(update={"workdir": str(tmp_path / "elsewhere")})
+        if change == "config_link":
+            config.unlink()
+            config.symlink_to(write_experiment_config(tmp_path / "replacement.yaml", changed))
+        else:
+            write_experiment_config(config, changed)
     restarted, _, _ = make_mcp_app(catalog)
-    assert restarted.latest_run("srv")["found"] is False
-    with pytest.raises(NeverRunError):
-        restarted.status("srv")
-    result = GetRunResultsResult.model_validate(restarted.winners(run_id))
-    assert result.phases[0].params == {"lr": "<redacted>"}
-    assert result.published_config_matches_current is None
+    for server in (app, restarted):
+        assert server.latest_run("srv")["found"] is False
+        with pytest.raises(NeverRunError):
+            server.status("srv")
+        result = GetRunResultsResult.model_validate(server.winners(run_id))
+        assert result.phases[0].params == {"lr": "<redacted>"}
+        assert result.published_config_matches_current is None
 
 
 @pytest.mark.integration
@@ -1104,6 +1111,28 @@ def test_a_published_cli_sweep_reads_as_its_experiment_ids_run(tmp_path: Path) -
     assert wider.winners(run_id="srv")["phases"][0]["params"] == published.params
 
 
+def test_experiment_id_cannot_read_a_redirected_generation_journal(tmp_path: Path) -> None:
+    """The generation's saved workdir must still address the selected artifact root."""
+    active = tmp_path / "active"
+    original = tmp_path / "runs"
+    original.mkdir()
+    active.symlink_to(original, target_is_directory=True)
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path)).model_copy(
+        update={"storage": "auto"}
+    )
+    linked = experiment.model_copy(update={"workdir": str(active)})
+    run_experiment(linked)
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    app, _, _ = make_mcp_app(write_srv_catalog(tmp_path, config))
+    assert app.winners("srv")["phases"]
+    active.unlink()
+    active.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    active.resolve().mkdir()
+    run_experiment(linked)
+    with pytest.raises(RunPersistentStateUnavailableError):
+        app.winners("srv")
+
+
 def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path) -> None:
     """Every experiment-ID read refuses an unsupported tree before reading its published generation."""
     app, experiment = _cli_sweep(tmp_path)
@@ -1125,6 +1154,17 @@ def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path)
         assert f"uses format {version - 1}; this PhaseSweep reads format {version}" in message
         assert FRESH_FORMAT_STUDY in message
         assert str(tmp_path) not in message
+
+
+def test_another_roots_journal_lock_does_not_identify_a_cli_sweep(tmp_path: Path) -> None:
+    """A shared journal blocks a launch without attributing another root's work to this ID."""
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path))
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    app, _, _ = make_mcp_app(write_srv_catalog(tmp_path, config))
+    with _experiment_lock(experiment.model_copy(update={"workdir": str(tmp_path / "elsewhere")})):
+        assert app.latest_run("srv")["found"] is False
+        with pytest.raises(NeverRunError):
+            app.status("srv")
 
 
 def test_a_running_cli_sweep_reads_as_running_and_await_run_follows_it(tmp_path: Path) -> None:

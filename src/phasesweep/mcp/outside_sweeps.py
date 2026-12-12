@@ -26,7 +26,11 @@ from phasesweep.engine.fingerprints import (
     _recorded_config_matches,
 )
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
-from phasesweep.engine.paths import _artifact_root_binding_path, _experiment_dir
+from phasesweep.engine.paths import (
+    _artifact_root_binding_path,
+    _artifact_root_identity,
+    _experiment_dir,
+)
 from phasesweep.engine.provenance import _load_generation_provenance
 from phasesweep.engine.read import GenerationSelection, _read_generation_selection, read_result
 from phasesweep.errors import FRESH_FORMAT_STUDY
@@ -148,7 +152,7 @@ def _outside_sweep_is_busy(entry: RegisteredExperiment) -> bool:
     :return bool: Whether the lock is held.
     """
     try:
-        return experiment_is_busy(entry.experiment)
+        return experiment_is_busy(entry.experiment, root_only=True)
     except BUSY_PROBE_ERRORS as exc:
         log.info("lock probe failed for experiment=%s: %s", entry.id, exc)
         raise LockProbeUnavailableError(entry.id) from None
@@ -263,6 +267,8 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             experiment, visible_params_at_launch = _load_generation_provenance(
                 _experiment_dir(catalog_experiment), current
             )
+            if _artifact_root_identity(experiment) != entry.artifact_root:
+                raise WinnerIntegrityError("The recorded workdir points to another artifact root")
             live_status, views = read_result(
                 experiment,
                 generation_id=current,

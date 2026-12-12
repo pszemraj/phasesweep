@@ -50,8 +50,9 @@ def _messages(caplog: pytest.LogCaptureFixture, needle: str) -> list[str]:
     return [record.getMessage() for record in caplog.records if needle in record.getMessage()]
 
 
+@pytest.mark.parametrize("repoint", [False, True])
 def test_launch_refuses_a_config_edited_after_its_reread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repoint: bool
 ) -> None:
     """An edit between the call's reread and the spawn refuses that launch; the next call loads it."""
     config, app, registry, store = side_effect_app(tmp_path)
@@ -61,6 +62,10 @@ def test_launch_refuses_a_config_edited_after_its_reread(
     original_inventory = store.launch_inventory
 
     def edit_during_launch() -> tuple[list[RunHandle], set[str]]:
+        if repoint:
+            target = config.rename(tmp_path / "copy.yaml")
+            config.symlink_to(target)
+            return original_inventory()
         config.write_text(edited)
         return original_inventory()
 
@@ -68,9 +73,11 @@ def test_launch_refuses_a_config_edited_after_its_reread(
     with pytest.raises(ConfigChangedError, match="changed on disk during this call; retry once"):
         app.launch("srv")
     assert "cmd" not in captured
-    assert store.launch_inventory()[0] == []
+    assert original_inventory()[0] == []
 
     monkeypatch.setattr(store, "launch_inventory", original_inventory)
+    if repoint:
+        config.write_text(edited)
     assert app.validate("srv")["phases"][0]["n_trials"] == 3
     handle = store.get(str(app.launch("srv")["run_id"]))
     assert handle is not None

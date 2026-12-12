@@ -1143,8 +1143,8 @@ class PhaseSweepMCP:
         :return bytes: The config bytes.
         """
         try:
-            data: bytes | None = reg.config_path.read_bytes()
-        except OSError as exc:
+            data = reg.config_path.read_bytes() if reg.paths_unchanged() else None
+        except (OSError, RuntimeError) as exc:
             log.info("cannot read cataloged config for experiment=%s: %s", reg.id, exc)
             data = None
         if data is None or hashlib.sha256(data).hexdigest() != reg.config_sha256:

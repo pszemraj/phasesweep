@@ -74,7 +74,7 @@ def _journal_lock_path(experiment: Experiment, journal: Path) -> Path:
     return journal.parent / f".phasesweep-{name}-{digest}.lock"
 
 
-def _run_lock_paths(experiment: Experiment) -> list[Path]:
+def _run_lock_paths(experiment: Experiment, *, root_only: bool = False) -> list[Path]:
     """Return the experiment's lock in its artifact root and, with a journal, its lock beside the journal.
 
     The locks live with the state they guard, so every process that addresses that state meets
@@ -84,6 +84,7 @@ def _run_lock_paths(experiment: Experiment) -> list[Path]:
     the two have in common.
 
     :param Experiment experiment: Experiment whose locks are named.
+    :param bool root_only: Omit the journal lock when identifying the active root, defaults to False.
     :return list[Path]: The lock files, sorted by path.
     """
     # Single-node assumption: a flock beside the state excludes only processes on this kernel;
@@ -91,7 +92,7 @@ def _run_lock_paths(experiment: Experiment) -> list[Path]:
     # docs/development.md.
     root = Path(_artifact_root_identity(experiment))
     paths = [root / EXPERIMENT_LOCK_FILENAME]
-    storage = experiment.resolved_storage
+    storage = None if root_only else experiment.resolved_storage
     if storage is not None:
         paths.append(_journal_lock_path(experiment, journal_file_path(storage)))
     return sorted(paths, key=str)
@@ -108,16 +109,18 @@ BUSY_PROBE_ERRORS: tuple[type[Exception], ...] = (
 BUSY_PROBE_FAILED = "could not check whether the experiment is active: %s"
 
 
-def experiment_is_busy(experiment: Experiment) -> bool:
+def experiment_is_busy(experiment: Experiment, *, root_only: bool = False) -> bool:
     """Probe an experiment's existing locks with a shared lock, creating nothing.
 
     A missing lock file or experiment directory means nothing holds the lock.
 
     :param Experiment experiment: Experiment whose locks are probed.
+    :param bool root_only: Identify activity under this root alone, ignoring conflicts
+        with other roots using the same journal, defaults to False.
     :raises OSError: A lock file cannot be read.
-    :return bool: Whether either lock is held exclusively.
+    :return bool: Whether a probed lock is held exclusively.
     """
-    for path in _run_lock_paths(experiment):
+    for path in _run_lock_paths(experiment, root_only=root_only):
         try:
             with path.open() as handle:
                 if not try_flock(handle, shared=True):
