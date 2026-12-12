@@ -349,12 +349,18 @@ class _PhaseRows:
             self.kept.setdefault(name, reason)
 
 
-def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study]) -> _PhaseRows:
+def _read_rows(
+    experiment: Experiment,
+    phase: Phase,
+    studies: Sequence[optuna.Study],
+    gate_values: Mapping[str, set[str]],
+) -> _PhaseRows:
     """Collect which directories each study's rows name, owe work in, or select.
 
     :param Experiment experiment: Current config, whose phase target and bounds apply.
     :param Phase phase: The phase.
     :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
+    :param Mapping[str, set[str]] gate_values: JSON gate inputs by study name.
     :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
     """
@@ -362,8 +368,7 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
     for study in studies:
         ranking = rank_study(study, experiment, phase)
         trials = ranking.trials
-        gate_paths = trial_read_paths(recorded_gates(recorded_reading(study)))
-        gate_values = {path.relative for path in gate_paths if path.kind == "value"}
+        values = gate_values.get(study.study_name)
         numbered = {trial.number: trial for trial in trials}
         names: dict[int, str] = {}
         for trial in trials:
@@ -377,11 +382,11 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
                 found.rows.setdefault(recorded.name, []).append(trial)
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if (
-                gate_values
+                values
                 and trial.state == optuna.trial.TrialState.COMPLETE
                 and isinstance(attempt_id, str)
             ):
-                found.gate_values.setdefault(attempt_id, set()).update(gate_values)
+                found.gate_values.setdefault(attempt_id, set()).update(values)
         label = "current winner" if ranking.groups is None else "member of the winning repeat group"
         for member, _ in ranking.members:
             found.keep(names.get(member.number), label)
@@ -428,6 +433,7 @@ def _phase_plan(
     studies: Sequence[optuna.Study],
     winners: Mapping[str, str],
     kept_links: set[Path],
+    gate_values: Mapping[str, set[str]],
 ) -> PhasePrune:
     """Judge each trial directory of one phase.
 
@@ -436,10 +442,11 @@ def _phase_plan(
     :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
     :param Mapping[str, str] winners: Generation of a winner record naming each directory.
     :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
+    :param Mapping[str, set[str]] gate_values: JSON gate inputs by study name.
     :return PhasePrune: The phase's entries and leftovers.
     """
     phase_dir = _phase_dir(experiment, phase.name)
-    found = _read_rows(experiment, phase, studies)
+    found = _read_rows(experiment, phase, studies, gate_values)
     measurements = _shared_measurements(studies)
     launches_by_directory = directory_launches(found.attempts)
     entries: list[PruneEntry] = []
@@ -477,7 +484,7 @@ def _phase_plan(
         last = launches[-1] if launches else None
         measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
         last_measured = last if last is not None and last.attempt_id in measured else None
-        gate_values = (
+        recorded_values = (
             () if last_measured is None else found.gate_values.get(last_measured.attempt_id, ())
         )
         entries.append(
@@ -494,7 +501,7 @@ def _phase_plan(
                     )
                 ),
                 last_measured=last_measured,
-                recorded_gate_values=frozenset(gate_values),
+                recorded_gate_values=frozenset(recorded_values),
             )
         )
     pruning = phase_dir / PRUNING_DIR
@@ -548,7 +555,6 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             ),
         )
     ledger = validate_ledger(experiment)
-    studies = read_every_phase_study(ledger, [phase.name for phase in experiment.phases])
     artifact_paths = {
         phase.name: {
             path for path in read_paths(experiment, phase) if path.kind in {"artifact", "tree"}
@@ -556,9 +562,24 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
         for phase in experiment.phases
     }
     winners = _recorded_winner_directories(experiment, artifact_paths)
+    # A phase may have measured a checkpoint before a later phase stopped publication.
+    # Even a phase removed from the config keeps its directories and their dependencies.
+    with contextlib.suppress(FileNotFoundError):
+        for entry in _experiment_dir(experiment).iterdir():
+            if entry.is_dir():
+                artifact_paths.setdefault(entry.name, set())
+    studies = read_every_phase_study(ledger, artifact_paths)
+    gate_values: dict[str, set[str]] = {}
+    for phase_name, siblings in studies.items():
+        for study in siblings:
+            for path in trial_read_paths(recorded_gates(recorded_reading(study))):
+                if path.kind in {"artifact", "tree"}:
+                    artifact_paths[phase_name].add(path)
+                elif path.kind == "value":
+                    gate_values.setdefault(study.study_name, set()).add(path.relative)
     kept_links: set[Path] = set()
     phases = tuple(
-        _phase_plan(experiment, phase, studies[phase.name], winners, kept_links)
+        _phase_plan(experiment, phase, studies[phase.name], winners, kept_links, gate_values)
         for phase in experiment.phases
     )
     plan = PrunePlan(_keep_linked_directories(experiment, phases, artifact_paths, kept_links))
@@ -613,8 +634,7 @@ def _keep_linked_directories(
 
     :param Experiment experiment: Current config.
     :param tuple[PhasePrune, ...] phases: Every configured phase's judged entries and leftovers.
-    :param dict[str, set[ReadPath]] artifact_paths: Gate paths by phase; each phase directory on
-        disk is added, since a phase removed from the config keeps its trial directories.
+    :param dict[str, set[ReadPath]] artifact_paths: Gate paths by phase, including removed phases.
     :param set[Path] kept_links: Links found in kept directories while their sizes were measured.
     :raises PruneRefusedError: A kept link depends on a stopped prune's leftover, which cannot
         be kept, or a directory could not be listed.
@@ -635,10 +655,6 @@ def _keep_linked_directories(
         phase.phase.name: [entry.path for entry in phase.entries if entry.kept is not None]
         for phase in phases
     }
-    with contextlib.suppress(FileNotFoundError):
-        for entry in experiment_dir.iterdir():
-            if entry.is_dir():
-                artifact_paths.setdefault(entry.name, set())
     inspected_trees: set[Path] = set()
     for phase_name, readers in artifact_paths.items():
         if phase_name not in kept:

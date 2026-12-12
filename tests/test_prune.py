@@ -19,7 +19,11 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
-from phasesweep.engine.errors import TrialEvidenceMissingError, TrialTargetRefusedError
+from phasesweep.engine.errors import (
+    PhaseTrialsFailedError,
+    TrialEvidenceMissingError,
+    TrialTargetRefusedError,
+)
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
@@ -315,6 +319,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
         [study, sibling],
         prune_ops._recorded_winner_directories(experiment, {}),
         set(),
+        {},
     )
 
     kept = {entry.path.name: entry.kept for entry in plan.entries}
@@ -889,14 +894,19 @@ def test_prune_keeps_the_directories_a_winners_checkpoint_link_reaches(
     assert (_directory(winner) / "ckpt.bin").read_bytes() == b"w" * 8192
 
 
-def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(tmp_path: Path) -> None:
-    """A file link counted by a winner's directory-size gate keeps its target trial on disk."""
+@pytest.mark.parametrize("partial", [False, True], ids=["published", "downstream-failed"])
+def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(
+    tmp_path: Path, partial: bool
+) -> None:
+    """A winner's gate protects linked files even when a downstream failure stops publication."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
         import os
         from pathlib import Path
         trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        if trial.parent.name == "q":
+            raise SystemExit(1)
         number = int(os.environ["PHASESWEEP_TRIAL_ID"])
         checkpoint = trial / "checkpoint"
         if number == 0:
@@ -914,9 +924,18 @@ def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(tmp_path:
     gate = ArtifactSizeGate(
         type="artifact_size", path="checkpoint", source="directory", min_bytes=5
     )
-    experiment = make_experiment(persistent=tmp_path, trainer=trainer, gates=[gate])
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, gates=[] if partial else [gate]
+    )
     assert run_experiment(experiment)["p"].trial_number == 1
     loser, winner = [_directory(row) for row in _rows(experiment)]
+    if partial:
+        p = experiment.phases[0].model_copy(update={"gates": [gate]})
+        q = experiment.phases[0].model_copy(update={"name": "q", "max_consecutive_failures": 1})
+        checked = experiment.model_copy(update={"phases": [p, q]})
+        with pytest.raises(PhaseTrialsFailedError):
+            run_experiment(checked)
+        assert [row.value for row in _rows(checked)] == [1.0, 0.0]
 
     plan = _prune(experiment)
 
@@ -925,9 +944,11 @@ def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(tmp_path:
     assert (winner / "checkpoint" / "weights").read_bytes() == b"model"
 
 
-@pytest.mark.parametrize("relocate_phase", [False, True])
+@pytest.mark.parametrize(
+    ("relocate_phase", "shared"), [(False, False), (True, False), (True, True)]
+)
 def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_published(
-    tmp_path: Path, relocate_phase: bool
+    tmp_path: Path, relocate_phase: bool, shared: bool
 ) -> None:
     """A removed phase's checkpoint links still protect their targets through a symlinked phase directory."""
     trainer = write_trainer(
@@ -941,7 +962,12 @@ def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_publis
             (trial_dir / "weights").write_bytes(b"model")
         elif number == 0:
             source = next((trial_dir.parent.parent / "p").glob("trial_00000__*/weights"))
-            (trial_dir / "checkpoint").symlink_to(source)
+            shared = Path(__file__).parent / "shared"
+            if shared.is_dir():
+                (shared / "weights").symlink_to(source)
+                (trial_dir / "checkpoint").symlink_to(shared, target_is_directory=True)
+            else:
+                (trial_dir / "checkpoint").symlink_to(source)
         else:
             os.kill(os.getpid(), signal.SIGKILL)
         print("x=" + str(1 - number))
@@ -955,6 +981,12 @@ def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_publis
         search_space={"x": IntParam(type="int", low=0, high=1)},
     )
     q = p.model_copy(update={"name": "q", "max_consecutive_failures": 1})
+    if shared:
+        (tmp_path / "shared").mkdir()
+        gate = ArtifactSizeGate(
+            type="artifact_size", path="checkpoint", source="directory", min_bytes=5
+        )
+        q = q.model_copy(update={"gates": [gate]})
     experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[p, q])
     with pytest.raises(PhaseSweepError):
         run_experiment(experiment)
@@ -964,16 +996,20 @@ def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_publis
         phase_dir.rename(relocated)
         phase_dir.symlink_to(relocated, target_is_directory=True)
     checkpoint = next(phase_dir.glob("trial_00000__*/checkpoint"))
-    assert checkpoint.read_bytes() == b"model"
+    weights = checkpoint / "weights" if shared else checkpoint
+    assert weights.read_bytes() == b"model"
 
     plan = _prune(experiment.model_copy(update={"phases": [p]}))
 
     kept = {entry.path: entry.kept for entry in plan.phases[0].entries}
-    assert kept[checkpoint.resolve().parent] == (
-        f"q/{checkpoint.parent.name}/checkpoint links into it"
+    link = (
+        tmp_path / "shared" / "weights"
+        if shared
+        else Path("q") / checkpoint.parent.name / "checkpoint"
     )
+    assert kept[weights.resolve().parent] == f"{link} links into it"
     assert plan.deletions == []
-    assert checkpoint.read_bytes() == b"model"
+    assert weights.read_bytes() == b"model"
 
 
 def test_confirm_refuses_while_another_holder_has_the_lock(
