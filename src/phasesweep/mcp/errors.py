@@ -267,17 +267,17 @@ class NeverRunError(McpToolError):
 class RunsUnderAnotherRootError(McpToolError):
     """Raised when an experiment has nothing at its current root but MCP runs under another."""
 
-    def __init__(self, experiment_id: str) -> None:
-        """Say the ID's earlier runs wrote somewhere else, and how to reach them.
+    def __init__(self, experiment_id: str, newest_run_id: str) -> None:
+        """Say the ID's earlier runs wrote somewhere else, and name the newest to read.
 
         :param str experiment_id: Catalog id whose earlier runs used another artifact root.
+        :param str newest_run_id: The newest of those runs.
         """
         super().__init__(
             f"experiment {experiment_id!r} has no run at the output location its catalog entry "
-            "names now, but earlier MCP runs under this ID wrote to another one. Each stays "
-            "readable by its run ID. If the experiment's outputs were moved or its `workdir` "
-            "changed by mistake, ask the operator to restore it; launch only at the user's "
-            "request."
+            f"names now; its MCP runs, newest {newest_run_id!r}, wrote to another one and stay "
+            "readable by run ID. If that location changed by mistake, the operator restores the "
+            "experiment's `workdir`."
         )
 
 

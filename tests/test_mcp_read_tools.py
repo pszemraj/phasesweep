@@ -880,8 +880,9 @@ def test_latest_run_and_visibility_follow_the_launch_root(
     for server in (app, restarted):
         # The ID has run, so neither read calls it never run; each says where its runs are.
         for read in (server.latest_run, server.status, server.winners, server.cancel):
-            with pytest.raises(RunsUnderAnotherRootError, match="readable by its run ID") as moved:
+            with pytest.raises(RunsUnderAnotherRootError, match="readable by run ID") as moved:
                 read("srv")
+            assert repr(run_id) in str(moved.value)
             assert str(tmp_path) not in str(moved.value)
         result = GetRunResultsResult.model_validate(server.winners(run_id))
         assert result.phases[0].params == {"lr": "<redacted>"}

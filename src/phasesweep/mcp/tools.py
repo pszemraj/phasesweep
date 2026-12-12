@@ -452,13 +452,11 @@ class PhaseSweepMCP:
             run = outside.run_payload(None)
         else:
             run = self._run_payload(handle) if handle is not None else None
-        if (
-            run is None
-            and root is not None
-            and self._runs.latest_run_for(experiment_id, None) is not None
-        ):
-            # "Not found" would deny runs the ID has under the root its entry named before.
-            raise RunsUnderAnotherRootError(experiment_id)
+        if run is None and root is not None:
+            newest = self._runs.latest_run_for(experiment_id, None)
+            if newest is not None:
+                # "Not found" would deny runs the ID has under the root its entry named before.
+                raise RunsUnderAnotherRootError(experiment_id, newest.run_id)
         return {
             "experiment_id": experiment_id,
             "found": run is not None,
@@ -731,9 +729,10 @@ class PhaseSweepMCP:
         try:
             yield
         except NeverRunError:
-            if self._runs.latest_run_for(experiment_id, None) is None:
+            newest = self._runs.latest_run_for(experiment_id, None)
+            if newest is None:
                 raise
-            raise RunsUnderAnotherRootError(experiment_id) from None
+            raise RunsUnderAnotherRootError(experiment_id, newest.run_id) from None
 
     def winners(self, run_id: str) -> JsonObject:
         """Return a run's phase winners under its parameter visibility policy.
