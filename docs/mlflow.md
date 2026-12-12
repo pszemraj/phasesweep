@@ -156,7 +156,7 @@ Run with the original config and `--set` overrides. `sync-tracking` delivers onl
 
 Once the server answers or the [worker cache is writable](runtime.md#trial-execution-and-evidence), retry the printed command with its original arguments. If MLflow refuses a record, fix the named cause, such as a deleted run or experiment. Other valid records can still be delivered.
 
-Creation searches generation and attempt identity tags before sending a request. With an unconfirmed creation, wait for worker cleanup and keep the original `mlflow.timeout_seconds` when syncing. A matching run is bound. A miss retires the intent only when the lookup began after the creation window. Until then, retry at the time in the diagnostic. An unreadable intent stays pending with its path reported. Databricks' SDK retries can leave an extra unbound run after a lost reply.
+Creation searches generation and attempt identity tags before sending a request. With an unconfirmed creation, wait for worker cleanup and keep the original `mlflow.timeout_seconds` when syncing. A matching run is bound. A miss retires the intent only when the lookup began after the creation window. Until then, retry at the time in the diagnostic. If a published generation still needs a summary run after an expired miss, the same sync creates it and sends the records. An unreadable intent stays pending with its path reported. Databricks' SDK retries can leave an extra unbound run after a lost reply.
 
 A rebuilt delivery retains the generation's original timestamp and cannot replace a newer reading's shared state. See [how PhaseSweep reconstructs published and interrupted runs](invariants.md#30-managed-run-status-follows-the-retained-attempt-outcome).
 

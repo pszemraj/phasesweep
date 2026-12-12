@@ -1255,9 +1255,8 @@ def _deliver_outstanding(
             own = _pending_records(experiment, skip)
         creations = pending_creation_records(experiment, scope, skip=skip)
         # A closing run that published without launching has its summary run created here too.
-        unbound = _unbound_summaries(
-            experiment, [*generations, *([skip] if skip is not None and own is not None else [])]
-        )
+        summaries = [*generations, *([skip] if skip is not None and own is not None else [])]
+        unbound = [] if creations else _unbound_summaries(experiment, summaries)
         own_pending = [path for path in own or [] if not _read_delivery(path).delivered]
         pending = _pending_records(experiment, scope, skip=skip, shared=True)
         if not tally.sending or not (creations or unbound or pending or own_pending):
@@ -1286,10 +1285,12 @@ def _deliver_outstanding(
                 tally=tally,
                 deadline=deadline,
             )
+            # An expired miss can leave a published generation needing a new summary run.
+            unbound = _unbound_summaries(experiment, summaries)
         if unbound:
             _bind_summaries(
                 experiment,
-                _unbound_summaries(experiment, unbound),
+                unbound,
                 environment,
                 experiment_id=experiment_id,
                 worker_generation=worker_generation,

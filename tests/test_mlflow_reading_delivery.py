@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -211,14 +212,36 @@ def test_the_winner_tag_moves_with_the_newest_reading(
 
 
 @pytest.mark.integration
-def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True])
+def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monkeypatch, expired):
     """A reread sends its objective, its winner tag and its own summary run without a launch."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
     uploads.clear()
     reports: list[TerminalReport] = []
     experiment = Experiment.model_validate(config)
+    respond = session.request_operation
+    actions: list[str] = []
+
+    def timeout_then_miss(request: JsonObject, **kwargs: object) -> JsonObject:
+        if request["action"] in ("create", "find"):
+            actions.append(str(request["action"]))
+            if actions == ["create"]:
+                raise TimeoutError("summary creation timed out")
+            if request["action"] == "find":
+                return {"found": False}
+        return respond(request, **kwargs)
+
+    if expired:
+        monkeypatch.setattr(session, "request_operation", timeout_then_miss)
     assert run_experiment(experiment, terminal_callback=reports.append)["depth"].metric == 3.0
     generation = reports[0].generation_id
+    if expired:
+        [intent] = session.pending_creation_records(experiment, generation)
+        os.utime(intent, (0, 0))
+        assert publication.sync_tracking(experiment, generation)["pending"] == 0
+        assert not intent.exists()
+        assert actions.count("create") == 2
+        assert actions[-2:] == ["find", "create"]
 
     sent = {upload["name"]: upload for upload in uploads}
     assert sent[f"attempt-{attempt}"]["projection"]["metrics"]["phasesweep.objective"] == 3.0
