@@ -306,6 +306,17 @@ def trackers_text(experiment: Experiment) -> str:
     return ", ".join(names) or "none"
 
 
+def gpu_text(phase: Phase) -> str:
+    """Name a phase's GPU policy with the device list the config sets, if any.
+
+    :param Phase phase: The phase.
+    :return str: For example ``none`` or ``whole_node ids 0,1``.
+    """
+    if phase.gpu_ids is not None:
+        return f"{phase.gpu_policy} ids {','.join(str(index) for index in phase.gpu_ids)}"
+    return phase.gpu_policy
+
+
 def _phase_plans(experiment: Experiment, room: int) -> list[str]:
     """Draw one line per phase, its columns sized from the displayed data.
 
@@ -321,15 +332,8 @@ def _phase_plans(experiment: Experiment, room: int) -> list[str]:
     name_width = max(len(phase.name) for phase in phases)
     trials_width = max(len(f"{phase.n_trials:,}") for phase in phases)
     jobs_width = max(len(f"{phase.n_jobs:,}") for phase in phases)
-    sampling: list[str] = []
-    gpus: list[str] = []
-    for phase in phases:
-        sampling.append(phase.sampler.type if phase_draws(phase) else "fixed")
-        # The GPU policy with the device list the config sets, if any.
-        gpu = f"gpu {phase.gpu_policy}"
-        if phase.gpu_ids is not None:
-            gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
-        gpus.append(gpu)
+    sampling = [phase.sampler.type if phase_draws(phase) else "fixed" for phase in phases]
+    gpus = [f"gpu {gpu_text(phase)}" for phase in phases]
     trials = [
         f"{phase.n_trials:>{trials_width},} {'trial' if phase.n_trials == 1 else 'trials'}"
         for phase in phases

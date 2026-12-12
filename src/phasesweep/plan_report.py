@@ -17,7 +17,7 @@ from phasesweep.config.models import (
     plan_warnings,
 )
 from phasesweep.config.search import phase_capability, phase_draws
-from phasesweep.run_report import storage_text, trackers_text
+from phasesweep.run_report import gpu_text, storage_text, trackers_text
 from phasesweep.runtime.files import LOCK_DIR_OVERRIDE_HIDES, lock_dir_override
 from phasesweep.runtime.terminal import (
     GAP,
@@ -76,17 +76,6 @@ class DryRunOutlook:
     #: Config warnings and preview warnings that name no phase.
     warnings: Sequence[str]
     total: str
-
-
-def _gpu_text(phase: Phase) -> str:
-    """Name a phase's GPU policy with the device list the config sets, if any.
-
-    :param Phase phase: The phase.
-    :return str: For example ``none`` or ``whole_node ids 0,1``.
-    """
-    if phase.gpu_ids is not None:
-        return f"{phase.gpu_policy} ids {','.join(str(index) for index in phase.gpu_ids)}"
-    return phase.gpu_policy
 
 
 def _sampler_text(phase: Phase) -> str:
@@ -177,7 +166,7 @@ def _phase_lines(
             f"{phase.n_trials:,}",
             _sampler_text(phase),
             str(phase.n_jobs),
-            _gpu_text(phase),
+            gpu_text(phase),
             ", ".join(phase.inherits),
         ]
         for phase in phases
