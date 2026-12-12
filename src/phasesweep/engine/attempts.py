@@ -1068,6 +1068,14 @@ def _resolve_attempt(
     return terminated
 
 
+class GateMeasurement(NamedTuple):
+    """A trial's gate verdicts belong to the definitions of the study that recorded them."""
+
+    trial: optuna.trial.FrozenTrial
+    definitions: Sequence[object]
+    original: bool
+
+
 class ArtifactGateVerdicts(NamedTuple):
     """A reading's artifact gates for a finished attempt whose trial directory is gone."""
 
@@ -1110,23 +1118,19 @@ def _recorded_gate_results(trial: optuna.trial.FrozenTrial) -> list[GateResult] 
 
 
 def artifact_gate_verdicts(
-    trial: optuna.trial.FrozenTrial,
     record: _AttemptRecord,
     *,
-    producing: Experiment,
-    reading: Experiment,
+    gates: Sequence[Gate],
+    measurements: Sequence[GateMeasurement],
 ) -> ArtifactGateVerdicts | None:
-    """Sort a reading's artifact gates by whether the attempt's measurement judged them.
+    """Find the verdicts that survive removal of an attempt's trial directory.
 
-    An artifact gate's verdict was reached when the attempt was measured, with the artifact
-    present, and prune keeps no copy of the artifact. Once the trial directory is gone, that
-    verdict stands for each gate the producing configuration defined identically; any other
-    artifact gate has nothing left to test.
+    The original measurement stands. A later reading can supply a missing pass, but a failed
+    re-read may itself have run after pruning and says nothing about the original artifact.
 
-    :param optuna.trial.FrozenTrial trial: The row that recorded the attempt's measurement.
     :param _AttemptRecord record: The attempt, with its trial directory.
-    :param Experiment producing: The configuration that launched and measured the attempt.
-    :param Experiment reading: The configuration whose gates apply now.
+    :param Sequence[Gate] gates: The gates of the current reading.
+    :param Sequence[GateMeasurement] measurements: Rows for this physical attempt.
     :raises PhaseSweepError: The trial directory path could not be inspected.
     :return ArtifactGateVerdicts | None: The artifact gates, or ``None`` while the trial
         directory is available and every gate is tested there.
@@ -1134,23 +1138,28 @@ def artifact_gate_verdicts(
     from phasesweep.engine.trial_dirs import _unavailable_trial_directory
     from phasesweep.evidence.baseline import artifact_path
 
-    if record.trial_dir is None or _unavailable_trial_directory(record.trial_dir) is None:
+    artifacts = [gate for gate in gates if artifact_path(gate) is not None]
+    if not artifacts or record.trial_dir is None:
         return None
-    produced = producing.phase(record.phase_name).gates
-    recorded = _recorded_gate_results(trial)
-    judged = (
-        list(zip(produced, recorded, strict=True))
-        if recorded is not None and len(recorded) == len(produced)
-        else []
-    )
-    if any(gate.type != result.gate_type for gate, result in judged):
-        judged = []
+    if _unavailable_trial_directory(record.trial_dir) is None:
+        return None
+    judged: list[tuple[object, GateResult]] = []
+    for row in sorted(measurements, key=lambda row: not row.original):
+        recorded = _recorded_gate_results(row.trial)
+        if recorded is None or len(recorded) != len(row.definitions):
+            continue
+        pairs = list(zip(row.definitions, recorded, strict=True))
+        if any(
+            not isinstance(gate, dict) or gate.get("type") != result.gate_type
+            for gate, result in pairs
+        ):
+            continue
+        judged.extend((gate, result) for gate, result in pairs if row.original or result.passed)
     measured: list[tuple[Gate, GateResult]] = []
     untested: list[Gate] = []
-    for gate in reading.phase(record.phase_name).gates:
-        if artifact_path(gate) is None:
-            continue
-        verdict = next((result for source, result in judged if source == gate), None)
+    for gate in artifacts:
+        definition = gate.model_dump(mode="json")
+        verdict = next((result for source, result in judged if source == definition), None)
         if verdict is None:
             untested.append(gate)
         else:
@@ -1168,6 +1177,7 @@ def read_finished_attempt(
     current: Experiment,
     trainer_duration: float,
     baseline: EvidenceBaseline,
+    measurements: Sequence[GateMeasurement] | None = None,
     deadline: float | None = None,
     reader_generation_id: str | None = None,
 ) -> TrialResult:
@@ -1183,6 +1193,8 @@ def read_finished_attempt(
     :param Experiment current: The invocation's configuration, for its MLflow polling controls.
     :param float trainer_duration: The trainer's recorded wall-clock seconds.
     :param EvidenceBaseline baseline: The attempt's evidence baseline.
+    :param Sequence[GateMeasurement] | None measurements: Recorded gate readings, or only the
+        launching row when settling a running trial.
     :param float | None deadline: Absolute deadline for evidence extraction, defaults to None.
     :param str | None reader_generation_id: Generation re-reading a terminal trial, which
         registers its own remote reader. Recovery of a RUNNING trial already owns the attempt slot.
@@ -1220,7 +1232,10 @@ def read_finished_attempt(
             f"Completed attempt {record.attempt_id} lacks its recorded trainer input or overrides."
         )
     gates = reading.phase(record.phase_name).gates
-    artifacts = artifact_gate_verdicts(trial, record, producing=producing, reading=reading)
+    if measurements is None:
+        original = producing.phase(record.phase_name).gates
+        measurements = [GateMeasurement(trial, [g.model_dump(mode="json") for g in original], True)]
+    artifacts = artifact_gate_verdicts(record, gates=gates, measurements=measurements)
     ctx = TrialContext(
         phase=record.phase_name,
         trial_id=trial.number,

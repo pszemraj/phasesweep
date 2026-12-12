@@ -644,6 +644,46 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
         run_experiment(bounded)
 
 
+def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A gate verified between training and prune still counts when the metric changes."""
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=1, high=3)},
+        "sampler": Sampler(type="grid", seed=1),
+        "allow_partial_grid": True,
+        "n_trials": 3,
+    }
+    original = _experiment(tmp_path, **grid)
+    losers = _losers(original)
+    checkpoint = ArtifactSizeGate(type="artifact_size", source="file", path="ckpt.bin", min_bytes=1)
+    checked = _experiment(tmp_path, gates=[checkpoint], **{**grid, "n_trials": 2})
+    run_experiment(checked)
+    expected = {row.user_attrs[ATTEMPT_ID_ATTR]: 2 * row.params["x"] for row in _rows(checked)}
+    _prune(original)
+    assert all(not _directory(trial).exists() for trial in losers)
+    (unchecked,) = [row for row in losers if row.user_attrs[ATTEMPT_ID_ATTR] not in expected]
+    expected[unchecked.user_attrs[ATTEMPT_ID_ATTR]] = None
+    rekeyed = _experiment(tmp_path, key="aux.double", gates=[checkpoint], **grid)
+    caplog.set_level(logging.INFO)
+    run_experiment(rekeyed, dry_run=True)
+    assert any("1 cannot pass artifact_size ckpt.bin" in line for line in plan_lines(caplog))
+    run_experiment(rekeyed)
+    assert {row.user_attrs[ATTEMPT_ID_ATTR]: row.value for row in _rows(rekeyed)} == expected
+    maximize = rekeyed.model_copy(
+        update={"metric": rekeyed.metric.model_copy(update={"goal": "maximize"})}
+    )
+    best = max(losers, key=lambda row: row.params["x"])
+    with pytest.raises(TrialEvidenceMissingError, match=re.escape(str(_directory(best)))):
+        run_experiment(maximize)
+    stricter = checkpoint.model_copy(update={"min_bytes": 2})
+    changed = _experiment(tmp_path, key="aux.double", gates=[stricter], **grid)
+    run_experiment(changed)
+    assert [row.number for row in _rows(changed) if row.value is None] == [
+        row.number for row in losers
+    ]
+
+
 def test_pruned_trials_reread_gates_on_captured_streams(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

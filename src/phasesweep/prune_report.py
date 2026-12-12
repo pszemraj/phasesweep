@@ -39,8 +39,9 @@ _ACTION_WIDTH = len("delete")
 _KEEPS = (
     "Each deleted trial keeps its recorded value, rank and attempt records, including stdout.log and stderr.log. "
     "A later reading can test those logs and re-read copies of the files its metric, constraints, "
-    "observations and JSON gates read. Its gates on other trainer files keep the verdict they reached when it was "
-    "measured; such a gate added or changed later cannot be applied to it and fails it."
+    "observations and JSON gates read. For gates on other trainer files, the original verdict "
+    "stands. A later reading can supply a missing pass for the same attempt and identical gate. "
+    "Without either record, the missing artifact fails the gate."
 )
 
 

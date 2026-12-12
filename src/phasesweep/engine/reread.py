@@ -22,6 +22,7 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import conditional_member_retries, phase_draws, sampler_search_space
 from phasesweep.engine.attempts import (
+    GateMeasurement,
     _pending_evidence_refusal,
     _record_stale_trial_outcome,
     _trial_attempt,
@@ -230,6 +231,8 @@ class _Candidate(NamedTuple):
     draw: str | None
     #: The study and row recording its result under the current extraction, or ``None``.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
+    #: Gate verdicts from the studies that measured this physical attempt.
+    measurements: Sequence[GateMeasurement]
 
     @property
     def content(self) -> optuna.trial.FrozenTrial:
@@ -366,24 +369,34 @@ def kept_attempts(
     # extraction matches holds the attempt's current result whether it launched, re-read or
     # carried it. Two such studies hold the same measurement, so taking the newest is right.
     recorded: dict[str, tuple[optuna.Study, optuna.trial.FrozenTrial]] = {}
-    for other in compatible:
-        identity = _recorded_identity(other)
-        reading = None if identity is None else identity["payload"].get(READING_KEY)
-        if isinstance(reading, dict) and _same_value(extracted_reading(reading), extraction):
-            for trial in other.get_trials(deepcopy=False):
-                outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-                if isinstance(attempt_id, str) and outcome and outcome.outcome in _REREAD_OUTCOMES:
-                    recorded[attempt_id] = other, trial
+    measurements: dict[str, list[GateMeasurement]] = {}
+    has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
     positions: dict[str, dict[int, int]] = {}
     pool = []
     owners = producing_attempts((study, *compatible))
     for other in (*compatible, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
+        identity = _recorded_identity(other)
+        reading = None if identity is None else identity["payload"].get(READING_KEY)
+        matches = isinstance(reading, dict) and _same_value(extracted_reading(reading), extraction)
+        gates = reading.get("gates") if has_artifacts and isinstance(reading, dict) else None
         for trial in rows.values():
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-            if isinstance(attempt_id, str) and attempt_id not in owners:
+            if not isinstance(attempt_id, str):
+                continue
+            if attempt_id not in owners:
                 owners[attempt_id] = ProducingAttempt(other, trial, rows)
+            if attempt_id in present:
+                continue
+            if matches:
+                outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+                if outcome and outcome.outcome in _REREAD_OUTCOMES:
+                    recorded[attempt_id] = other, trial
+            if isinstance(gates, list) and gates and trial.state.is_finished():
+                original = owners[attempt_id].study.study_name == other.study_name
+                measurements.setdefault(attempt_id, []).append(
+                    GateMeasurement(trial, gates, original)
+                )
     # An adaptive draw is identified by the earliest physical attempt along its rerun chain.
     draws: dict[str, str] = {}
     if phase.sampler.type in _ADAPTIVE_SAMPLERS:
@@ -420,6 +433,7 @@ def kept_attempts(
                 outcome.outcome != "interrupted",
                 draws.get(attempt_id),
                 kept,
+                measurements.get(attempt_id, ()),
             )
         )
     return _allocation_order(pool), draws
@@ -881,47 +895,23 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
     return read
 
 
-def _untested_artifact_gates(
-    experiment: Experiment, phase: Phase
-) -> Callable[[_Candidate], tuple[Gate, ...]]:
-    """Find the artifact gates a re-read cannot test, so a dry run and a run say so up front.
+def _untested_artifact_gates(candidate: _Candidate, phase: Phase) -> tuple[Gate, ...]:
+    """Name the artifact gates a re-read cannot test after pruning.
 
-    :param Experiment experiment: Current config, whose gates the re-read applies.
-    :param Phase phase: The phase.
-    :return Callable[[_Candidate], tuple[Gate, ...]]: Gives a kept attempt's artifact gates
-        that its measurement never judged, when it is read again and its directory is gone.
+    :param _Candidate candidate: A kept attempt filling a slot.
+    :param Phase phase: The phase under the current reading.
+    :return tuple[Gate, ...]: The gates with no verdict and no artifact to test.
     """
-    producing: dict[str, Experiment | None] = {}
-
-    def untested(candidate: _Candidate) -> tuple[Gate, ...]:
-        """Name the artifact gates the re-read of one kept attempt cannot test.
-
-        :param _Candidate candidate: The kept attempt filling a slot.
-        :return tuple[Gate, ...]: The gates, empty when it is not read again or none applies.
-        """
-        trial = candidate.owner.trial
-        if not candidate.rereads:
-            return ()
-        try:
-            record = _trial_attempt(trial, phase.name)
-        except ProcessCleanupUncertainError:
-            return ()
-        if record.generation_id is None:
-            return ()
-        if record.generation_id not in producing:
-            try:
-                producing[record.generation_id] = _load_generation_experiment(
-                    _experiment_dir(experiment), record.generation_id
-                )
-            except WinnerIntegrityError:
-                producing[record.generation_id] = None
-        launched = producing[record.generation_id]
-        if launched is None:
-            return ()
-        verdicts = artifact_gate_verdicts(trial, record, producing=launched, reading=experiment)
-        return () if verdicts is None else verdicts.untested
-
-    return untested
+    if not candidate.rereads:
+        return ()
+    try:
+        record = _trial_attempt(candidate.owner.trial, phase.name)
+    except ProcessCleanupUncertainError:
+        return ()
+    verdicts = artifact_gate_verdicts(
+        record, gates=phase.gates, measurements=candidate.measurements
+    )
+    return () if verdicts is None else verdicts.untested
 
 
 def _evidence_reader(
@@ -1015,6 +1005,7 @@ def _evidence_reader(
                 current=experiment,
                 trainer_duration=seconds,
                 baseline=baseline,
+                measurements=candidate.measurements,
                 deadline=None if deadline is None else deadline.at,
                 reader_generation_id=reader_generation_id,
             )
@@ -1081,13 +1072,13 @@ class Adoption:
         """Return the number of rows appended."""
         return self.rereads + self.carried + self.failures + self.interrupted
 
-    def count(self, step: Adopt, untested: Sequence[Gate] = ()) -> None:
+    def count(self, step: Adopt, phase: Phase) -> None:
         """Count one adopted row.
 
         :param Adopt step: The row and the attempt it came from.
-        :param Sequence[Gate] untested: Artifact gates the re-read cannot test, from
-            :func:`_untested_artifact_gates`, defaults to none.
+        :param Phase phase: The phase whose gates apply to this reading.
         """
+        untested = _untested_artifact_gates(step.candidate, phase)
         if untested:
             self.untested += 1
             for gate in untested:
@@ -1409,7 +1400,6 @@ def adopt_kept_attempts(
     if pool:
         mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
         read = _evidence_reader(experiment, phase, study, others, deadline, reader_generation_id)
-        untested = _untested_artifact_gates(experiment, phase)
         held: list[Adopt] = []
 
         def flush(launch_follows: bool) -> None:
@@ -1420,7 +1410,7 @@ def adopt_kept_attempts(
             if held:
                 row = held.pop()
                 _write_adopted(study, row, launch_follows=launch_follows)
-                adoption.count(row, untested(row.candidate))
+                adoption.count(row, phase)
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
@@ -1595,7 +1585,6 @@ def plan_adoption(
         return None
     projections = []
     replay = None
-    untested = _untested_artifact_gates(experiment, phase)
     for assumed in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL):
         mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
         if not _compatible_studies(experiment, phase, mirror, others):
@@ -1617,7 +1606,7 @@ def plan_adoption(
                 if isinstance(step, Launch):
                     asked = step.asked
                 else:
-                    adoption.count(step, untested(step.candidate))
+                    adoption.count(step, phase)
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
             partial = carry_partial_decision(left, replay)
             projections.append((left, adoption, 0, 0, partial))
@@ -1644,7 +1633,7 @@ def plan_adoption(
         ):
             if isinstance(step, Adopt):
                 if first is None:
-                    adoption.count(step, untested(step.candidate))
+                    adoption.count(step, phase)
                     last = step
                 abort = step.abort
                 unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
