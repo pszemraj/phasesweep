@@ -26,7 +26,7 @@ phasesweep mcp init-catalog --from ./starter.yaml
 
 The scaffold validates and writes `catalog.yaml`, provisions its [private state](mcp.md#fresh-mcp-state), and prints each trainer's working directory. Repeat `--from` to add experiments or pass `-o` for another filename. The command refuses to overwrite an existing catalog. Each config filename supplies an entry ID. The entries are read-only with `visible_params: none` until you edit their [permissions](mcp.md#the-catalog).
 
-For a config beneath the catalog directory, the scaffold writes a relative path and `cwd: "."`. Other configs get absolute paths and inherit their own directory as `cwd`. A configured `execution.cwd` takes precedence for the trainer.
+For a config beneath the catalog directory, the scaffold writes a relative path and `cwd: "."`. Other configs get absolute paths and use their own directory as `cwd`. See the [catalog fields](mcp.md#the-catalog) for how `cwd` and `execution.cwd` interact.
 
 The scaffold writes an absolute `state_dir` under `PHASESWEEP_HOME/mcp/<catalog-digest>` or, when unset, `${XDG_STATE_HOME:-~/.local/state}/phasesweep/mcp/<catalog-digest>`. It creates a missing absolute `PHASESWEEP_HOME`, and any missing parent, with mode 0700 and refuses a relative path. A `PHASESWEEP_HOME` that is or sits beneath a symlink works, and an existing directory keeps its mode. Later environment changes leave the recorded path in place. To move state, edit `state_dir` and restart the server. Use the same catalog for the server and shell calls, and pass its state path to recovery. Each participating shell needs write access.
 
@@ -79,7 +79,7 @@ A relative `--catalog` resolves against the server's working directory, and a ba
 
 `ssh -T HOST printenv PATH LANG` shows these values in the SSH session's environment. To set `PATH` for the server, use `ssh -T HOST env PATH=/absolute/path/to/env/bin:/usr/bin:/bin /absolute/path/to/phasesweep-mcp --catalog /absolute/path/to/catalog.yaml`. If you will also run the study from a shell, pin values such as `PATH` and `LANG` under the experiment's `env` before the first trial and make sure the remaining [tracked environment](config.md#trainer-contract) matches across both launch contexts.
 
-To verify, use the absolute `phasesweep` path and the same `env PATH=…` prefix if you set one for the server. Start the dry run from the catalog entry's `cwd`, which defaults to the experiment file's directory. An explicit `execution.cwd` still controls the trainer's directory.
+To verify, use the absolute `phasesweep` path and the same `env PATH=…` prefix if you set one for the server. Start the dry run from the [catalog entry's `cwd`](mcp.md#the-catalog).
 
 ```bash
 ssh -T HOST /absolute/path/to/phasesweep mcp check --catalog /absolute/path/to/catalog.yaml
@@ -106,12 +106,11 @@ See [shell calls](mcp.md#calling-a-tool-from-a-shell) for arguments, exit codes 
 
 ## Maintenance and troubleshooting
 
-Use the [catalog check](#2-create-and-review-the-catalog) after edits or to diagnose startup. If you replace the environment that supplies `phasesweep-mcp`, update the absolute executable path in the client entry or SSH command.
+Use the [catalog check](#2-create-and-review-the-catalog) after edits. If you replace the environment that supplies `phasesweep-mcp`, update the absolute executable path in the client entry or SSH command.
 
 - `MCP support is not installed`: install the MCP extra in the environment that supplies `phasesweep-mcp`.
 - The client cannot start the server: verify the paths in its [stdio entry](#3-configure-your-client) or [SSH command](#over-ssh), then run [the catalog check](#2-create-and-review-the-catalog).
 - Permission refusals and catalog path or storage errors point to the [catalog rules](mcp.md#the-catalog). For `catalog_status.stale: true`, run the catalog check and read the server's stderr.
-- `another launch is in progress` means a launch holds the lock for this `state_dir`. Retry once that launch finishes. For a lock-directory access failure, point `PHASESWEEP_LOCK_DIR` at a directory the server can write. See [storage and locks](runtime.md#storage-and-locks).
 - For a missing trainer program, check the [client](#3-configure-your-client) or [SSH](#over-ssh) environment. For a changed cohort, see [the environment remedy](runtime.md#resolve-a-changed-study-or-trainer-environment).
 
-For busy runs, unreadable or orphaned run records, a runner that exited before startup, or any required recovery, use the [operator recovery guide](mcp.md#run-state-and-recovery). [PID namespace guidance](mcp.md#pid-namespaces) applies to a run launched from a sandboxed shell. Follow `failure.remediation` when a [terminal snapshot is unavailable](mcp.md#reading-status-responses).
+For launch and lock refusals, unreadable or orphaned run records, a runner that exited before startup, or any required recovery, use the [operator recovery guide](mcp.md#run-state-and-recovery). [PID namespace guidance](mcp.md#pid-namespaces) applies to a run launched from a sandboxed shell. Follow `failure.remediation` when a [terminal snapshot is unavailable](mcp.md#reading-status-responses).

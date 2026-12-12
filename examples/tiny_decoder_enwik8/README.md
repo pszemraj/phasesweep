@@ -4,7 +4,7 @@ This example tunes learning rate, weight decay, then gradient clipping for a fix
 
 ## Setup
 
-From the PhaseSweep repo root, [install PhaseSweep](../../README.md#install-and-try-it), then prepare the pinned trainer:
+Run the commands below from the PhaseSweep repository root. [Install PhaseSweep](../../README.md#install-and-try-it), then prepare the pinned trainer.
 
 ```bash
 git submodule update --init examples/tiny_decoder_enwik8/upstream
@@ -17,7 +17,7 @@ For MCP runs, install the [MCP extra](../../docs/mcp_setup.md#1-install-the-mcp-
 
 See the pinned trainer's [requirements](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/README.md#requirements) and [device and precision support](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/README.md#device-selection--precision) before extending this example. Make trainer changes upstream, then update the submodule pointer here.
 
-Run the commands below from the PhaseSweep repo root. If you copy a config elsewhere, set [`execution.cwd`](../../docs/config.md#trainer-contract) to the repo root so the command can find `run_trial.py`. For [GPU validation, dry runs and training](../../docs/runtime.md#gpu-isolation) on Linux, use a shell that can see the host GPUs.
+If you copy a config elsewhere, set [`execution.cwd`](../../docs/config.md#trainer-contract) to the repository root so the command can find `run_trial.py`. See [GPU isolation](../../docs/runtime.md#gpu-isolation) for device discovery.
 
 ## CLI smoke sweep
 
@@ -61,7 +61,7 @@ phasesweep run examples/tiny_decoder_enwik8/repeats.yaml
 
 The nine trials run sequentially on CUDA device `0`, with 80 optimizer updates, batch size 4, and sequence length 128 each. Each learning rate is ranked by its mean step-80 loss over three seeds, using eight validation batches per checkpoint. Read the per-seed scores, means, and sample standard deviations with [`status --trials`](../../docs/runtime.md#repeat-groups).
 
-The last command replays a completed study without training again. Artifacts and the journal stay under `/tmp/phasesweep-tiny-decoder-enwik8-repeats`. See [continuation](../../docs/runtime.md#timeouts-cleanup-and-continuation) for interruption recovery, failure aborts and retry budgets.
+The last command replays the finished study under `/tmp/phasesweep-tiny-decoder-enwik8-repeats`. See [continuation](../../docs/runtime.md#timeouts-cleanup-and-continuation) for interruption recovery, failure aborts and retry budgets.
 
 ## Continue one checkpoint
 
@@ -112,7 +112,7 @@ phasesweep status examples/tiny_decoder_enwik8/mlflow_gpu_smoke.yaml
 
 The smoke uses [managed run ownership](../../docs/mlflow.md#choose-run-ownership). To exercise trainer ownership, copy the config, set `mlflow.run_mode: trainer`, and choose a fresh local `experiment` and `workdir`. You can keep the existing remote `mlflow.experiment_name`. Open `http://127.0.0.1:5000` to inspect the native metrics and `phasesweep.*` results.
 
-The MLflow smoke uses persistent storage. Rerunning the same configuration reuses completed trials. To use another server, [configure its existing source experiment](../../docs/mlflow.md#configure-the-source-experiment).
+The smoke [reuses completed trials](../../docs/runtime.md#timeouts-cleanup-and-continuation). To change servers, [configure the source experiment](../../docs/mlflow.md#configure-the-source-experiment).
 
 ## MCP smoke
 
@@ -151,6 +151,6 @@ Run the full sweep through [`catalog.yaml`](catalog.yaml), which registers [`mcp
 phasesweep mcp check --catalog examples/tiny_decoder_enwik8/catalog.yaml
 ```
 
-[Configure your MCP client](../../docs/mcp_setup.md#3-configure-your-client) with this catalog's absolute path and [verify the connection](../../docs/mcp_setup.md#4-verify-the-connection).
+[Connect and verify your client](../../docs/mcp_setup.md#3-configure-your-client) with the catalog's absolute path.
 
 The full MCP example keeps its artifacts, journal, and server state under `/tmp/phasesweep-mcp-tiny-decoder-enwik8`. Reuse that directory to resume. If the server refuses an existing state directory, follow the [state-format instructions](../../docs/mcp.md#fresh-mcp-state).

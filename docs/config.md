@@ -1,6 +1,6 @@
 # Configuration guide
 
-A configuration is one YAML file with the trainer's base inputs, an objective metric, and an ordered list of phases. Check it with `phasesweep validate CONFIG`. Use `phasesweep run CONFIG --dry-run` to compare it with a recorded study and preview launches. The loader rejects duplicate keys and unknown fields before creating run artifacts. See [inspection commands](runtime.md#inspection-commands).
+A configuration is one YAML file with the trainer's base inputs, an objective metric, and an ordered list of phases. The loader rejects duplicate keys and unknown fields before creating run artifacts. Use [`phasesweep validate CONFIG` and `phasesweep run CONFIG --dry-run`](runtime.md#validate-and-preview) to check a config and preview its launches.
 
 Field types, defaults and validation constraints are in [config_reference.yaml](../src/phasesweep/config_reference.yaml) and available through [`phasesweep explain`](#reference-lookups). For runnable YAML, start with a [template](#templates) or [example.yaml](../examples/example.yaml) for one local CPU toy-trainer attempt. Relative config paths resolve against the YAML file's directory in the CLI and MCP. An `Experiment` built in Python resolves them against the process working directory. See [run-time overrides](#run-time-overrides) for `--set` and the [MCP operator guide](mcp.md#the-catalog) for separate catalog paths.
 
@@ -20,7 +20,7 @@ The reference links to development docs. `phasesweep explain`, MCP `explain_conf
 | --- | --- | --- |
 | `starter` | Two chained phases, depth then learning rate, on the toy trainer. The default. | `phasesweep init --template starter` |
 | `argparse` | A trainer that takes `--key=value` flags: `override_format: argparse`, `trainer_config` as the base, a seeded random learning-rate search. | `phasesweep init --template argparse` |
-| `architectures` | One phase per architecture, none inheriting another, each fixing its model keys and running a small learning-rate grid, so the winners are compared by hand; [handing the best on](#comparing-options-and-handing-the-best-on) needs one categorical key in a single phase. | `phasesweep init --template architectures` |
+| `architectures` | Independent phases that fix each architecture's model keys and run a small learning-rate grid. See [comparing options](#comparing-options-and-handing-the-best-on). | `phasesweep init --template architectures` |
 | `chained` | A seeded random learning-rate search, then a phase that inherits it and searches a key the first phase only fixed. | `phasesweep init --template chained` |
 | `mlflow` | Native MLflow metrics, managed run ownership and two chained CPU phases. | `phasesweep init --template mlflow` |
 | `noisy` | A noisy objective: a grid of eight log-spaced learning rates with one trial each, so neighbors show the trend and the scatter around it, a `metric.max` viability bound and an `observe` entry; [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) explains each. | `phasesweep init --template noisy` |
@@ -66,7 +66,7 @@ Use `storage: auto` to keep a local journal at `<workdir>/<experiment>/study.jou
 
 Persistent storage requires a nonempty `provenance` mapping. Update it whenever an input outside the YAML changes, such as the dataset revision or a dependency version. The generation records the trainer's [git commit](runtime.md#output-layout). The study compares `provenance` on continuation. See [storage and locks](runtime.md#storage-and-locks) for starting a fresh study and the [`code_revision` verdict](runtime.md#confound-verdicts) for comparisons across commits.
 
-One sweep runs on a machine at a time: a run refuses to start while another sweep runs, because two sweeps compete for the same GPUs and memory. Set `allow_concurrent_sweeps: true` in a config that should start beside a running sweep. For Linux sweeps using GPU isolation, configure separate `gpu_ids` pools. Only the starting sweep's setting counts, and changing it keeps the study. See [storage and locks](runtime.md#storage-and-locks) for what the guard covers.
+Set `allow_concurrent_sweeps: true` in a config that should start beside a running sweep. The setting applies to the starting sweep and can change within a study. See [storage and locks](runtime.md#storage-and-locks) for the host guard and GPU pool setup.
 
 ## Phase composition
 
@@ -126,7 +126,7 @@ To pass the winning option to a child, put the options in one categorical search
 
 ### Stopping between stages
 
-Keep only the first stage's phases in the config when you want to decide how to proceed after seeing its winners. Use the [staged-run workflow](runtime.md#run-in-stages) to append later phases and reuse the finished stages.
+Use the [staged-run workflow](runtime.md#run-in-stages) to review winners before appending later phases without rerunning the finished stages.
 
 ### Run-time overrides
 
@@ -173,7 +173,7 @@ A phase whose `search_space` only gains values keeps its study under the same `n
 
 Every recorded draw keeps its value, and a failed grid cell keeps its retry. A refusal names the values a change would drop. An added or removed key, choices that are strings, booleans or mixed types, any choices under `random` or `tpe`, `repeats.values` and any change under `cmaes` cannot change in place: Optuna fixes a categorical's choices for the life of a study, a new repeat count regroups every recorded trial, and CMA-ES samples a changed range at random.
 
-An inheriting phase may not search a key that phase sampled, so for new choices add a phase with no `inherits` that sets this phase's other values in its own `fixed_overrides` and searches only the added choices; for CMA-ES, such a phase uses a seeded `random` or `tpe` sampler over the wider range. This reruns nothing, but nothing selects across the two phases either: compare the new phase's winner with the original's by reading both phases' results. Persistent grids can [retry failed cells by raising their target](runtime.md#retry-fixed-configurations-and-grids).
+For new choices that require a separate phase, use the [inheritance rules](#phase-composition). Add an independent phase that puts the original phase's other values in `fixed_overrides` and searches only the added choices. For CMA-ES, use seeded `random` or `tpe` over the wider range in the new phase. Compare the two phases' winners by reading both results.
 
 Persistent stochastic searches need `sampler.seed`; [Interrupted trials rerun](runtime.md#interrupted-trials-rerun) explains draw positions and reproducibility. See the [numeric-edge advisory](runtime.md#retry-fixed-configurations-and-grids) and [survivorship check](runtime.md#confound-verdicts) for gaps in coverage.
 
@@ -236,9 +236,9 @@ Add a value while the promising region, its slope or curvature, or an interactio
 
   Use a dense log-spaced `grid` or a seeded `random` search over a `log: true` range. `phasesweep status CONFIG --trials` sorts by parameters, and `trials.csv` keeps trial order. PhaseSweep publishes the best measured trial without smoothing. Inspect whether neighboring values support that winner.
 
-- **Replicate when noise limits the decision.** Use [repeats](#repeats) to compare close discrete finalists or measure a chosen configuration's spread. Repeats spend trials that could go to new values. The standard error of a mean is `sd / sqrt(R)` for `R` independent repeats.
+- **Replicate to compare close discrete finalists or measure spread.** Use [repeats](#repeats). The standard error of a mean is `sd / sqrt(R)` for `R` independent repeats.
 
-  The [tie check](runtime.md#confound-verdicts) pools spread across configurations and uses a Student-t multiplier. With pooled standard deviation 0.012 and a gap of 0.005, it takes about 46 seeds per configuration to clear the band. Three seeds resolve gaps near 0.027 with two configurations or 0.022 with five.
+  For the [tie check](runtime.md#confound-verdicts), with pooled standard deviation 0.012 and a gap of 0.005, it takes about 46 seeds per configuration to clear the band. Three seeds resolve gaps near 0.027 with two configurations or 0.022 with five.
 
   Similar noise levels make pooling informative. A noisier configuration gets too narrow a band, and quieter ones get too wide a band. Near divergence, inspect the individual spreads before treating the tie verdict as decisive.
 
@@ -278,7 +278,7 @@ PhaseSweep applies inherited, fixed, sampled, and repeat overrides to `trainer_c
 
 ### Hugging Face argparse recipe
 
-Use the pinned [Transformers v4.57.3 example](https://github.com/huggingface/transformers/blob/v4.57.3/examples/pytorch/text-classification/run_glue.py) with its matching library and [example dependencies](https://github.com/huggingface/transformers/blob/v4.57.3/examples/pytorch/text-classification/requirements.txt). Set `execution.cwd` to your checkout and follow [source-checkout preflight](#source-checkout-preflight). The script takes valueless `--do_train` and `--do_eval` flags and scalar `--key=value` settings.
+Use the pinned Transformers v4.57.3 example with its matching library. Follow [source-checkout preflight](#source-checkout-preflight). The script takes valueless `--do_train` and `--do_eval` flags and scalar `--key=value` settings. [Example script](https://github.com/huggingface/transformers/blob/v4.57.3/examples/pytorch/text-classification/run_glue.py) · [Example dependencies](https://github.com/huggingface/transformers/blob/v4.57.3/examples/pytorch/text-classification/requirements.txt)
 
 With `inherit_env: none`, set cache paths such as `HF_HOME` and `TORCH_HOME` in top-level `env`, or replace `none` with a list of the cache variables to inherit from your shell. Export any needed `HF_TOKEN` and `WANDB_API_KEY` in the launching shell and list their names in `execution.passthrough_env` to keep their values out of the study ledger. Leave `execution.record_env` off to keep credentials out of `environment.json`. See the [trainer contract](#trainer-contract).
 
@@ -343,15 +343,15 @@ The metric is a finite scalar extracted after the trainer exits successfully. Us
 
 All local evidence paths are relative to the trial directory and stored normalized, so `./stdout.log` is `stdout.log`. An absolute path or one with a `..` part fails config load. The names `stdout.log` and `stderr.log` always refer to the attempt's captured streams in `<phase>/attempts/<attempt-id>/`. A `json` metric at `stdout.log` can read one JSON document the trainer printed. A `json_envelope` needs a path the trainer can write.
 
-Write local result files only when their values are final. A checkpoint retry may exit 0 and be scored from an earlier attempt's file in the reused directory. If a file parses but lacks the requested key, the trial fails and a corrected key can re-read it. A retry that exits 0 in the reused directory leaves nothing to score when its value file is missing, an earlier attempt's value file does not parse, or its own `stdout.log` or `stderr.log` has no `log_regex` match; it is then interrupted, not failed. See [retry evidence and missing results](runtime.md#interrupted-trials-rerun).
+Write local result files only when their values are final. A successful checkpoint retry in a reused directory has no score when its value file is missing, an earlier attempt's value file does not parse, or its captured stream has no `log_regex` match. See [what happens when a retry has no score](runtime.md#interrupted-trials-rerun). A file that parses but lacks the requested key fails the trial. A corrected key can [re-read that file](runtime.md#correct-a-reading-setting).
 
-PhaseSweep uses each launch's evidence baseline to attribute shared files and measured directories. A change in size or modification time marks a file as new, and so does a change in its inode change time (ctime) while its hard-link count is unchanged. See [evidence in a reused directory](runtime.md#correct-a-reading-setting) for re-reads. A log appended across attempts is scored from every line. Truncate it when starting over. Captured streams always belong to their own attempt.
+PhaseSweep uses each launch's [evidence baseline](runtime.md#correct-a-reading-setting) to attribute shared files and measured directories. A change in size or modification time marks a file as new, as does a change in inode change time (ctime) while its hard-link count is unchanged. Truncate a shared log when starting over because the reader scores every line across attempts.
 
 Value files and `sha256` inputs must resolve inside their owning directory. A link such as `latest -> checkpoint-500` can point inside the trial directory. Readers and gates name a broken or wrong-kind link and its target. Presence and size gates follow links, including out of the trial directory. File and directory gates can test artifacts an earlier attempt left in the trial directory.
 
 `metric.goal` ranks the scalar each trial's extractor selected.
 
-For envelope and W&B objectives, `evaluation_axis` names the training-progress axis used by the [`evaluation_point` check](runtime.md#confound-verdicts). Changing it, `checkpoint` or `expected_step` addresses a different reading study and can [re-read kept evidence](runtime.md#correct-a-reading-setting). Constraint extractors may not set `evaluation_axis`. For `json_envelope`, it defaults to the envelope's `step`. Report any other axis in `evaluation.progress` using `report_objective(..., progress={...})`. For W&B, it defaults to the run's history `_step`.
+For envelope and W&B objectives, `evaluation_axis` names the training-progress axis used by the [`evaluation_point` check](runtime.md#confound-verdicts). Changing it, `checkpoint` or `expected_step` can [re-read kept evidence](runtime.md#correct-a-reading-setting). Constraint extractors may not set `evaluation_axis`. For `json_envelope`, it defaults to the envelope's `step`. Report any other axis in `evaluation.progress` using `report_objective(..., progress={...})`. See [W&B evidence](#wb-evidence) for the tracker default and how to log another axis.
 
 For a fixed-token batch-size sweep, compare `evaluation_axis: tokens` instead of optimizer steps. For a trainer that scores its best or a reloaded checkpoint, report how far it trained on a declared axis, such as `progress={"trained_steps": total_steps}` with `evaluation_axis: trained_steps`. The [evaluation-position check](runtime.md#confound-verdicts) documents its tolerance and when the position is unavailable.
 
@@ -408,7 +408,7 @@ With the `wandb` reader, keep that reader and set `metric.extractor.evaluation_a
 
 With [MLflow's history selector](mlflow.md#select-metrics-and-require-evidence), the evaluation axis is the selected observation's integer `step`. Log the objective under a separate metric key, such as `objective_schedule_fraction`, at `step=int(10000 * actual_steps / planned_steps)`, and set `metric.extractor` to `{type: mlflow, metric_key: objective_schedule_fraction, select: last}`. Keep native-step history under its original metric key so a native step above 10000 cannot displace the relative-completion observation. Retain lower positions for early stops.
 
-Changing `evaluation_axis` or `metric_key` selects the study for that reading. PhaseSweep [re-reads eligible finished trials](runtime.md#correct-a-reading-setting) from their recorded tracker runs as needed to fill the target.
+After changing a tracker axis or key, PhaseSweep can [re-read eligible finished trials](runtime.md#correct-a-reading-setting) from their recorded runs.
 
 ### W&B evidence
 
@@ -447,13 +447,13 @@ A first attempt uses its own run. An attempt whose own run ends `failed`, `crash
 - **The retry logged nothing.** A missing run or settled run without rows or user summary keys can use the newest earlier run with data. That run must be closed (`finished`, `failed`, `killed` or `preempted`) and its settled summary must hold the objective. An inconsistent closed run leaves the read pending. Invalid or missing evidence in that earlier run leaves nothing to score.
 - **The retry logged data without the objective.** Its settled run leaves nothing to score, even if an older run has the key. A first attempt missing the objective fails.
 
-A checkpoint retry with nothing to score [reruns once in a fresh directory](runtime.md#interrupted-trials-rerun). See [polling and deadline rules](runtime.md#trial-execution-and-evidence).
+See [how a retry with no score recovers](runtime.md#interrupted-trials-rerun) and the [polling and deadline rules](runtime.md#trial-execution-and-evidence).
 
 A trainer axis can reflect a checkpoint rollback because W&B resets `_step` per run. Summary reduction can include values beyond the checkpoint. Even with an axis, a gap before the retry's first evaluation can retain old values. To use a trainer-computed checkpoint-consistent scalar, read its summary key without merging.
 
 Lightning's default `WandbLogger()` honors this environment contract unchanged.
 
-The reader uses the [trainer's composed environment](#trainer-contract). Put rotating credentials and proxies in `execution.passthrough_env`. SDK account credentials also work. The worker request contains no credentials, and previews do not authenticate.
+Use the [trainer environment](#trainer-contract) to pass rotating credentials and proxies to the reader. SDK account credentials also work. The worker request contains no credentials, and previews do not authenticate.
 
 ## Trainer contract
 
@@ -463,7 +463,7 @@ PhaseSweep shell-quotes substituted paths and names and each `{overrides}` argum
 
 PhaseSweep sets `PHASESWEEP_TRIAL_DIR`, `PHASESWEEP_TRIAL_ID`, `PHASESWEEP_PHASE`, `PHASESWEEP_RUN_NAME`, `PHASESWEEP_GENERATION_ID`, `PHASESWEEP_ATTEMPT_ID`, `PHASESWEEP_OVERRIDES_SHA256`, the managed objective path when applicable, and leased GPU variables. These per-attempt PhaseSweep names cannot be set in `env`. The generation ID is the MCP run ID for a detached run. In-place retries retain the trial directory and its original trial ID and receive a new attempt ID. Write evidence and any resumable checkpoint in the trial directory.
 
-The trainer must exit 0 for PhaseSweep to score it. Follow the [result file rules](#objective-evidence-constraints-and-gates) before exiting. Wait for every child, including data loaders and helpers. A helper still running 10 seconds after the trainer root exits is terminated, and the trial fails even if the root exited 0. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation).
+Before the trainer exits, follow the [result file rules](#objective-evidence-constraints-and-gates) and wait for every child, including data loaders and helpers. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation) for the grace period and failure rules.
 
 The plan shows the trainer directory and environment contract. [Inspection commands](runtime.md#inspection-commands) describes when PhaseSweep checks trainer executables. A replay that only reads retained results needs no trainer.
 
@@ -566,7 +566,7 @@ phases:
 - `gpu_policy: whole_node` leases the listed GPUs together and exposes them as local devices 0 to N-1. Match `--nproc_per_node` to the list. See [GPU isolation](runtime.md#gpu-isolation) for validation and continuation.
 - PhaseSweep sets nothing rank-specific: no `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR` or `MASTER_PORT`. The launcher sets them for each rank.
 - The launcher is the trial's root process. PhaseSweep waits for it and takes its exit status as the trainer's, so it must wait for its ranks and exit nonzero when one fails; `torchrun` and `accelerate launch` both do.
-- Every rank sees the same objective path and tracker run ID. Report the objective after gathering on rank 0, and log tracker metrics from that rank only. Each `report_objective` call replaces the envelope.
+- Every rank sees the same objective path and tracker run ID. Gather on rank 0 and use only that rank to [write the result envelope](#reporting-an-objective) or log tracker metrics.
 - `torchrun` ranks run in their own sessions. On Linux the guardian adopts survivors if the launcher is killed. See [interrupted trials](runtime.md#interrupted-trials-rerun) for cleanup and recorded causes.
 
 ### Check the trainer contract with one trial

@@ -8,7 +8,7 @@ ledger/study.journal   journal ledger
 artifact_root/t/...    the artifact tree that claimed that ledger
 ```
 
-Use `golden_publication` from [`ledger_fixtures.py`](../../ledger_fixtures.py) for a temporary copy of the published tree and its generation ID. The [read-path matrix](../../test_ledger_read_paths.py) uses `materialize` from the same module to configure each mode, relocate bindings in `tree` mode, and snapshot bytes before the read.
+Use `golden_publication` for a temporary copy of the published tree and its generation ID, or `materialize` to configure a read mode and snapshot bytes before the read. Both helpers are in [`ledger_fixtures.py`](../../ledger_fixtures.py). See the [read-path matrix](../../test_ledger_read_paths.py).
 
 ## Inventory
 
@@ -30,9 +30,9 @@ python -m tests.fixtures.make_ledger_fixtures
 
 `--out DIR` selects the output directory, `--notes TEXT` replaces the manifest notes, and `-v` raises log verbosity. Generation fails if the produced files give any unexpected read verdict.
 
-The first change on a branch to a persisted format moves `STUDY_SCHEMA_VERSION` or `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` in [`formats.py`](../../../src/phasesweep/formats.py) to one above `main`'s ([persisted-format rules](../../../AGENTS.md#compatibility-and-persisted-formats)). Then match `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to them and update the schema columns in the inventory. Later layout changes on the same branch keep those numbers; regenerate the fixture after each one.
+When the front-door stamps change under the [persisted-format rules](../../../AGENTS.md#compatibility-and-persisted-formats), match `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to `STUDY_SCHEMA_VERSION` and `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` in [`formats.py`](../../../src/phasesweep/formats.py). Update the inventory's schema columns and regenerate the fixture after every layout change, even when the stamps stay the same.
 
 The generator keeps the trainer environment and its checksum independent of the generating host.
 
-- `execution.inherit_env: none` uses the pinned `FIXTURE_ENVIRONMENT` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py), with `PATH=/usr/bin:/bin`, `HOME=/home/phasesweep`, `USER=LOGNAME=phasesweep`, `LANG=C.UTF-8`, `TZ=UTC`, and `LC_ALL` unset. The ledger stores those values under the [trainer contract](../../../docs/config.md#trainer-contract). The trainer uses the shell's `printf` builtin.
+- The generator applies the pinned `FIXTURE_ENVIRONMENT` and runs a trainer that uses the shell's `printf` builtin. With `execution.inherit_env: none`, the ledger still records the base environment shown in the [trainer contract](../../../docs/config.md#trainer-contract). See the [generator](../make_ledger_fixtures.py) for the exact values.
 - `execution.cwd: /` keeps the experiment fingerprints independent of the generating checkout and invocation directory.

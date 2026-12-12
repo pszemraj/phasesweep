@@ -34,7 +34,7 @@ These are all accepted catalog fields. Entry paths expand `~`; relative `state_d
 | `experiments` | Nonempty list of objects; required | Use one catalog entry per engine output and study namespace. Aliases are rejected. |
 | `experiments[].id` | String; required | Unique case-sensitive agent-visible identifier matching `[A-Za-z0-9_-]+`, such as `tiny_lm`, of at most 199 characters so the run IDs minted from it fit in a filename. It may not end in `-` and 32 lowercase hex digits, the ending of every minted run ID, because a run ID equal to an experiment ID names that experiment's [sweep on disk](#sweeps-started-outside-mcp). For an MLflow-backed experiment, the limit is 188 so the run ID fits in its MLflow winner tag. It need not equal the experiment YAML's `experiment` name. |
 | `experiments[].config` | Path; required | Existing experiment YAML file, kept operator-only. Its configuration must satisfy the detached-run storage/path rules below. |
-| `experiments[].cwd` | Path or `null`; `null` | Detached-run working directory. Unset/null uses the resolved experiment file's parent directory. See the [trainer contract](config.md#trainer-contract) for precedence with `execution.cwd`. A missing detached-run directory fails entry validation at startup or on reload. Its disappearance alone does not trigger a reload. A startup failure leaves historical results readable by run ID with sampled parameters redacted. An entry can still load and serve saved results after its separate `execution.cwd` disappears. |
+| `experiments[].cwd` | Path or `null`; `null` | Detached-run working directory. Unset/null uses the resolved experiment file's parent directory. When set, `execution.cwd` takes precedence for the trainer under the [trainer contract](config.md#trainer-contract). A missing detached-run directory fails entry validation at startup or on reload. Its disappearance alone does not trigger a reload. A startup failure leaves historical results readable by run ID with sampled parameters redacted. An entry can still load and serve saved results after its separate `execution.cwd` disappears. |
 | `experiments[].description` | String, at most 500 characters; `""` | Purpose shown to the agent during catalog discovery; paths and secrets do not belong here. |
 | `experiments[].allow` | Object; `{}` | Permission block with all child permissions false by default; omitting it leaves the entry read-only. |
 | `experiments[].allow.launch` | Boolean; `false` | Permit detached launches for this entry; the sweep guard and experiment-busy checks still apply. |
@@ -44,7 +44,7 @@ These are all accepted catalog fields. Entry paths expand `~`; relative `state_d
 
 MCP experiments need persistent storage, `auto` or a `journal:///` URL; the catalog rejects `storage: null`, whose in-memory study cannot be monitored or resumed across processes. Relative `workdir`, journal and `execution.cwd` paths resolve against the experiment file's directory, as they do for the CLI, so the server, the detached runner and a CLI operator address the same artifact tree. Each run records that directory at launch and resolves its configuration snapshot against it. The trainer's working directory is part of the study fingerprint, so a CLI run shares the MCP runs' study only when started from the entry's `cwd`, unless the experiment sets `execution.cwd`.
 
-The detached runner uses the server's interpreter and strips `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` and `PYTHONEXECUTABLE` from the environment of the server or `phasesweep mcp call` process. It records its identity before entering the project directory. See the [launch invariant](invariants.md#9-nothing-runs-before-its-process-identity-is-durable) for interpreter isolation. Use `env.PYTHONPATH` when the trainer needs it, following the [trainer contract](config.md#trainer-contract). Choose the server's `PATH` in [client setup](mcp_setup.md#3-configure-your-client).
+Install PhaseSweep for the interpreter that runs the server or `phasesweep mcp call`. The detached runner uses that interpreter and strips `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` and `PYTHONEXECUTABLE` from the calling process's environment. It records its identity before entering the project directory. See the [launch invariant](invariants.md#9-nothing-runs-before-its-process-identity-is-durable) for interpreter isolation. Use `env.PYTHONPATH` when the trainer needs it, following the [trainer contract](config.md#trainer-contract). Choose the server's `PATH` in [client setup](mcp_setup.md#3-configure-your-client).
 
 ## Fresh MCP state
 
@@ -82,14 +82,11 @@ Use `explain_config(key?)` for [configuration help](config.md#reference-lookups)
 
 `cancel_run` sends SIGTERM to the runner's process group and allows up to 40 seconds for [trial cleanup](runtime.md#timeouts-cleanup-and-continuation) before escalating to SIGKILL. A successful response includes `state`, `cleanup_confirmed` (null when the run already ended) and `recovery_required`. A refusal or unconfirmed cleanup gives the operator's next step. Cancellation needs a saved runner identity in the server's own PID namespace to signal it; a runner started in another sandbox is [refused](#pid-namespaces) without signalling.
 
-`get_run_results` is pinned to the requested run.
-
 ### Calling a tool from a shell
 
-`phasesweep mcp call` runs one tool of a catalog in the calling process, without an MCP client, for scripting or debugging a tool call:
+`phasesweep mcp call` runs one catalog tool in the calling process for scripting or debugging. See [connection verification](mcp_setup.md#4-verify-the-connection) for a shell call that lists the catalog. To inspect a specific experiment, pass its ID as a tool argument.
 
 ```bash
-phasesweep mcp call list_experiments --catalog /absolute/path/to/catalog.yaml
 phasesweep mcp call inspect_experiment --catalog /absolute/path/to/catalog.yaml '{"experiment_id": "tiny_lm"}'
 ```
 
@@ -145,9 +142,11 @@ Use `failure.actor` to decide who acts, then follow the path-free `remediation`:
 | --- | --- |
 | `ok` | The publication passed validation for this view. |
 | `absent` | No publication was recorded in this view. |
-| `failed` | A recorded publication failed validation. A stopped run with no failure of its own reports `publication_corrupt`, which asks the operator to inspect and restore it; until then a new run of the experiment fails before its first trial. A run still running reports no failure for it. |
-| `permission_denied` | The server process could not read the publishing tree for validation. A stopped run with no failure of its own reports `publication_unreadable`, which asks the operator to read it as the publishing user or restore read permission; until then a new run of the experiment fails before its first trial. A run still running reports no failure for it. |
+| `failed` | Validation failed. For `publication_corrupt`, inspect and restore the publication. |
+| `permission_denied` | The server could not read the publishing tree. For `publication_unreadable`, read it as the publishing user or restore read permission. |
 | `unknown` | The available snapshot cannot establish validation. Follow the run's `failure.remediation` for cleanup or an unfinished or missing snapshot. |
+
+A stopped run with no failure of its own reports the corresponding publication failure. An active run does not. Either problem blocks a new run before its first trial.
 
 Every winner carries [confound verdicts](runtime.md#confound-verdicts) with counts and remedies. The `tie_groups` details include each overlapping repeat group's representative trial, gap, combined standard error and threshold, with parameters subject to `visible_params`. Null means the details were unavailable. `incomplete: true` marks a [partial selection after a timeout](runtime.md#timeouts-cleanup-and-continuation).
 
@@ -161,13 +160,13 @@ Both status and results count `interrupted_reruns`, the finished reruns of inter
 
 Frozen scientific reads need no tracking SDK, credentials, or remote access.
 
-For MLflow, `get_run_status` and `await_run` count delivery records and run creations owned by the queried run, plus an older pending attempt upload the run shares and, for a run whose runner died before saving its outcomes, its summary run's record, as the scoped `sync-tracking` they name counts and sends it. `get_run_results` omits delivery counts. Once a run with pending records has ended, `tracking_delivery.remedy` counts pending records and unconfirmed run creations separately and names `phasesweep sync-tracking CONFIG --generation RUN_ID` with the run's original config. The active run holds the experiment lock that command needs. `tracking_delivery` is null when the launch config has no `mlflow` block or can no longer be read. See [result delivery and recovery](mlflow.md#result-delivery-and-recovery) for what counts as pending, how a later run sends it, and what to do when MLflow refuses a record.
+For MLflow, `get_run_status` and `await_run` count the same records as [delivery scoped to this generation](mlflow.md#result-delivery-and-recovery). `get_run_results` omits the counts. Once the run releases the experiment lock, `tracking_delivery.remedy` lists pending records and unconfirmed creations separately and gives the `sync-tracking` command for the original config. `tracking_delivery` is null when the launch config has no `mlflow` block or can no longer be read.
 
 ## Run state and recovery
 
 Each run has a UUID-bearing handle in `state_dir/runs/` and its runner log, saved config, status, lease and recovery files in `state_dir/logs/`. The runner log is separate from the experiment's [trainer and engine logs](runtime.md#following-a-run).
 
-Inspect the current study with `phasesweep status CONFIG --trials` from the catalog entry's `cwd`. For a historical run's attempts, open a copy of the ledger and filter the producing studies on `phasesweep_generation_id` equal to the run ID. [CLI inspection](runtime.md#inspection-commands) identifies the workdir, ledger and trial tables. These files can expose catalog-hidden values and require separate authorization for agent access.
+[CLI inspection](runtime.md#inspection-commands) shows the current study. For historical attempts, follow the [agent prompt's ledger instructions](../src/phasesweep/mcp/agent_prompt.md). Both can expose catalog-hidden values and require separate authorization for agent access.
 
 A run's reported `state` and `recovery_required` follow that durable evidence. Within one host boot, a run moves like this:
 
@@ -184,13 +183,15 @@ flowchart TD
 
 A run awaiting recovery may still have trials running, so it blocks another launch of that experiment, and of any experiment whose config does not set `allow_concurrent_sweeps: true`. Status, results and cancellation errors give the operator's cleanup remedy and retain the underlying failure. Once recovery settles the run, reads keep its failure diagnosis and identify any missing results. A successful run with uncertain MLflow worker cleanup can still expose its published winners. Follow its remedy to sync tracking and confirm recovery.
 
-An operator can inspect or remove an abandoned launch with `recover-run`. A later launch can remove it automatically if the launch lease proves no runner can still start. Removal saves any runner log as `state_dir/logs/<run-id>.log.recovered`. If the runner exits before its startup receipt, the launch fails and reports the exit code when available. Read `state_dir/logs/<run-id>.log`. A runner cannot import PhaseSweep through the server's `PYTHONPATH`, so install PhaseSweep for the server's interpreter.
+An operator can inspect or remove an abandoned launch with `recover-run`. A later launch can remove it automatically if the launch lease proves no runner can still start. Removal saves any runner log as `state_dir/logs/<run-id>.log.recovered`. If the runner exits before its startup receipt, the launch fails and reports the exit code when available. Read `state_dir/logs/<run-id>.log`.
 
 Nothing restarts a detached run. It survives a client disconnect and server restart while its host session remains alive. If the runner dies without a status within one boot, it keeps blocking launches until recovery. After a reboot, a run with no status reads `failed` because the boot ID proves the processes are gone. A pending result snapshot or unconfirmed cleanup can still require recovery. Check `run.recovery_required` before launching again. The next launch reruns interrupted trials first.
 
 For automatic restart use a [service-managed CLI run](runtime.md#leaving-a-sweep-unattended) with the entry's config and working directory. A CLI run and an MCP run cannot hold the same experiment lock. `launch_run` probes that lock before it starts a runner: it refuses while another process, such as a CLI run, holds it, refuses a lock file it cannot read, refuses a lock directory the runner could not use with the operator's `PHASESWEEP_LOCK_DIR` step, and refuses a `workdir` or journal directory the runner could not write. If a file occupies a required directory path, the refusal names that file as a config error. It also refuses while another sweep runs on the machine, CLI or MCP, or another of this state's runs is live or awaits recovery, unless the experiment's config sets `allow_concurrent_sweeps: true` ([one sweep at a time](runtime.md#storage-and-locks)); the refusal names the running experiments, this state's runs by `run_id` for `await_run`, and the recovery step for a run that needs it. A runner that still meets a held lock or another sweep, after that probe, reports `experiment_busy`, and the CLI exits 75 for either. Match the [trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment) before switching launch methods. After a CLI run publishes, an authorized MCP launch can replay the publication and report its winners if the same config still matches.
 
-If `mcp check` or `launch_run` reports unreadable or orphaned records, the server cannot tell which runs are live and refuses every launch. Run the following on the server host as the server user, substituting the affected run ID:
+The error `another launch is in progress` means a launch holds the lock for this `state_dir`. Retry once that launch finishes. For a lock-directory access failure, point `PHASESWEEP_LOCK_DIR` at a directory the server can write. See [storage and locks](runtime.md#storage-and-locks).
+
+If `mcp check` or `launch_run` reports unreadable or orphaned records, the server cannot tell which runs are live and refuses every launch. Run the following on the server host as the server user, substituting the affected run ID.
 
 ```bash
 run_id=tiny_lm-0123456789abcdef0123456789abcdef

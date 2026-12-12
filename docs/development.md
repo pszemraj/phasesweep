@@ -8,7 +8,7 @@ cd phasesweep
 pip install -e ".[dev,wandb,mlflow]"
 ```
 
-The development extra includes MCP and Hydra for integration checks, pytest-xdist for local parallel tests, and setuptools-scm for the release-version regression; the optional W&B and MLflow extras exercise the installed SDKs. The MLflow server tests in `tests/test_mlflow_integration.py` (marked `integration`) start a local tracking server and need full `mlflow` at the client's version, as in the [MLflow example](mlflow.md#run-the-cpu-example-locally); they skip without it. Run Python-dependent commands in the environment where you installed the project.
+The development extra includes MCP and Hydra for integration checks, pytest-xdist for local parallel tests, and setuptools-scm for the release-version regression. The optional W&B and MLflow extras exercise the installed SDKs. Tests that start a local MLflow server need full `mlflow` at the client's version and skip without it. Run Python-dependent commands in the environment where you installed the project. See the [MLflow example](mlflow.md#run-the-cpu-example-locally) for server setup.
 
 To install unreleased `main` without an editable checkout:
 
@@ -69,7 +69,7 @@ The audit scans every source docstring (including attribute documentation) and c
 
 ### Test tiers
 
-Complete non-live qualification runs the parallel lane, including integration tests, followed by the serial self-signalling lane. Use a bounded worker count, for example:
+Start complete non-live qualification with the parallel lane, including integration tests. This command uses two workers and reports slow tests.
 
 ```bash
 pytest -n 2 --dist worksteal -m "not live and not reference_trainers and not signals_own_pid" \
@@ -86,9 +86,9 @@ Run only the complementary self-signalling lane serially, after this checkout's 
 pytest -m "not live and signals_own_pid"
 ```
 
-Both lanes run on Linux and macOS. Tests that require real Linux procfs or PID namespaces skip on macOS; native macOS identity tests require a macOS host. Synthetic providers exercise parsing and routing across hosts, while native identity and MPS lease tests cover macOS host paths. Together these lanes cover the same cases as plain `pytest`, so qualification needs no duplicate full serial pass. Only tests that signal their own runner require the serial lane within this checkout.
+Both lanes run on Linux and macOS. Tests that require real Linux procfs or PID namespaces skip on macOS. Synthetic providers exercise parsing and routing across hosts, while native identity and MPS lease tests cover macOS host paths. Together these lanes cover the same cases as plain `pytest`.
 
-If tests fail under contention, wait for an idle machine and rerun only the failing node IDs serially. Do not rerun the whole suite. Add the duration-report options shown above to either lane to inspect its runtime.
+If tests fail under contention, wait for an idle machine and rerun only the failing node IDs serially. The duration-report options work in both lanes.
 
 > [!NOTE]
 > A command-line `-m` replaces the `-m 'not live and not reference_trainers'` in `addopts`. Include both exclusions when using a broad marker expression for ordinary testing.
@@ -110,7 +110,7 @@ Mark a cross-module contract test with `@pytest.mark.contract`, or set `pytestma
 
 An autouse fixture, `guard_runner_signals` in `tests/conftest.py`, fails any test whose code would send a real signal to pytest, its parent, or either one's process group; a signal-0 liveness probe passes. A test that signals its own PID on purpose, to drive a shutdown handler, carries `@pytest.mark.signals_own_pid`, which lifts only that one target.
 
-GitHub Actions runs one Linux job on pull requests: Ruff linting, Ruff format checking, mypy, the module-size check, and the contract tests (`pytest -m "contract and not live"`, which also collects the whole suite), with the tests importing from `src/` and no package build. That test step runs on one Python version and stays within about 20 seconds; the full suite stays local to control CI cost. Live tests are opt-in.
+GitHub Actions runs the [quality gates](#quality-gates) on pull requests in one Linux job using one Python version. The test step collects the whole suite, imports from `src/` without a package build, and has a budget of about 20 seconds. The full suite stays local to control CI cost.
 
 The supported Optuna range is `>=4.6,<4.10`. PhaseSweep relies on its local storage and sampler internals for read-only inspection and position-seeded draws. `tests/test_draw_positions.py::test_model_samplers_resume_exactly_as_an_uninterrupted_run` exercises TPE and CMA-ES after reopening the study. Validate those behaviors before widening the range.
 
@@ -154,7 +154,7 @@ Versions already uploaded to PyPI cannot be replaced; duplicate uploads fail vis
 
 - `phasesweep.config`: Pydantic Experiment models, strict YAML loading, and shared config `--set` path edits (`run_overrides`).
 - `phasesweep.engine`: phase orchestration, fingerprints, local persistence, immutable generation publication, and read-only status.
-- `phasesweep.evidence`: JSON, envelope, log, W&B, and MLflow extraction and gates, and the baseline (`evidence/baseline.py`) of the stamps of every path the readers and gates read before an attempt runs, which lets a rerun in its trial's directory tell its own results from earlier ones, and a re-read tell an earlier attempt's files from a later one's.
+- `phasesweep.evidence` implements JSON, envelope, log, W&B and MLflow extraction and gates. `evidence/baseline.py` records the pre-launch file stamps for [rerun and re-read attribution](invariants.md#33-a-trials-rerun-continues-in-its-directory-alone-and-the-files-there-are-the-trials-result).
 - `phasesweep.reporting`: trainer-side JSON-envelope objective writer.
 - `phasesweep.tracking`: MLflow run bindings, supervised controller operations, result delivery, and upload retries.
 - `phasesweep.runtime`: subprocess supervision, GPU leases, locks, local storage URLs, override rendering, and the terminal primitives of human-readable output (`runtime/terminal.py`: the colour decision, terminal width, prose wrapping, display paths). Keep `runtime/supervisor.py` stdlib-only; see the [launch ordering](invariants.md#9-nothing-runs-before-its-process-identity-is-durable).
@@ -200,8 +200,6 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 | Why a recorded phase refuses a run or waits, as `status` reports it | `status_refusals` |
 
 `mcp.recovery.recover_run` implements [operator recovery](mcp.md#run-state-and-recovery); the CLI owns its arguments and rendering.
-
-See [durability invariants](invariants.md) for storage, publication, and process ordering.
 
 The ordinary control flow is:
 
@@ -263,22 +261,22 @@ The pins in `dev-trainers` and `dev-trainers-titan` are exact and frozen. A pin 
 
 Other training stacks join the list only once they have actually been run under PhaseSweep: modded-nanogpt, Levanter in the Marin monorepo, Lightning, verl, and Megatron or NeMo. Some are covered by an entry already: Axolotl, Unsloth and LLaMA-Factory by the Hugging Face and TRL entries, and MaxText by the Optax entry. torchtune and torchforge are inactive.
 
-The `hf_trainer` MLflow cases score the run logged by Transformers' callback and use the same local server dependency as the [MLflow integration tests](#source-checkout). They skip without the server package. W&B service behavior has its own [live tests](#test-tiers).
+The `hf_trainer` MLflow cases use the [same server dependency](#source-checkout) as the other MLflow integration tests. W&B service behavior has its own [live tests](#test-tiers).
 
 ## Single-node assumptions
 
-PhaseSweep coordinates the processes on one machine through `flock` on local files, in three places, each marked in the code with a `Single-node assumption:` comment:
+PhaseSweep coordinates processes on one machine through `flock` on local files. The implementation marks three sites with `Single-node assumption:` comments. See [storage and locks](runtime.md#storage-and-locks) and [GPU isolation](runtime.md#gpu-isolation) for their operator-facing behavior.
 
-- The experiment lock, `.phasesweep.lock` in the artifact root plus one beside the journal (`engine.locking._run_lock_paths`), keeps a second run, a prune or a recovery off an experiment that is in use. It lives with the experiment, so it does not depend on the lock directory.
-- The sweep marker, `sweep-<token>.lock` in the lock directory (`engine.locking.sweep_marker`), refuses a second sweep on the machine unless its config sets `allow_concurrent_sweeps` ([one sweep at a time](runtime.md#storage-and-locks)).
-- The GPU leases, `gpu_<index>.lock` in the lock directory (`runtime.gpu._try_host_gpu_lease`), give each trial its own device.
+- `engine.locking._run_lock_paths` locates the experiment locks with the artifact root and journal.
+- `engine.locking.sweep_marker` applies the host sweep guard through `sweep-<token>.lock`.
+- `runtime.gpu._try_host_gpu_lease` takes device leases in the host lock directory.
 
-`flock` assumes one kernel and local disks: two hosts mounting the same tree over a network filesystem do not exclude each other. The sweep guard and the GPU leases are also only as wide as the lock directory. `PHASESWEEP_LOCK_DIR` is how tests and sandboxes isolate themselves, and setting it opts the process out of machine-wide coordination, which `validate`, `run --dry-run` and `mcp check` state while it is set; the experiment lock does not depend on it. Closing that gap is a [tracked TODO](#tracked-todos). A multi-node extension must replace all three mechanisms.
+`flock` assumes one kernel and local disks. Two hosts mounting the same tree over a network filesystem cannot rely on mutual exclusion, and a multi-node extension would need to replace all three mechanisms. Tests and sandboxes isolate their sweep markers and GPU leases with `PHASESWEEP_LOCK_DIR`. Those locks coordinate only processes using the same lock directory, which is a [tracked TODO](#tracked-todos).
 
 ## Tracked TODOs
 
 - TODO(mcp): Replace the private FastMCP strict-schema patch when the SDK exposes a tested public closed-input-schema API; keep behavior-level request validation as the safety net until then.
-- TODO(locking): Coordinate a process that relocates the lock directory with sweeps under the default. The sweep guard and GPU leases are only as wide as the lock directory, so a process that sets `PHASESWEEP_LOCK_DIR`, such as a sandboxed agent, neither sees nor is seen by sweeps under the default ([single-node assumptions](#single-node-assumptions)). The maintainer wants this closed. It needs a larger change because tests and sandboxes relocate the directory with the same variable, so the program cannot tell isolation from a forced relocation: the fix needs different mechanisms for those two cases, or a coordination point that is not on a relocatable path.
+- TODO(locking): Coordinate sweeps using an alternate lock directory with sweeps using the default. Tests and sandboxes use the same setting for intentional isolation and forced relocation, so the fix needs separate mechanisms or a fixed coordination point. See [single-node assumptions](#single-node-assumptions).
 - TODO(runtime): Design an explicit completion-budget mode only if its attempt accounting, failure cap, and timeout semantics are specified separately.
 - TODO(engine): An order check for a finished chain. Each phase sweeps one field and every later phase inherits the settled value ([phase composition](config.md#phase-composition)), which automates the case where the fields are mostly independent and the order to sweep them in is predictable. They are never fully independent, so a finished chain leaves one question open: was that order right? The check sweeps an early phase's field again with every later winner fixed, for example the learning rate once depth and regularization are settled, and reports whether the value the chain settled on still wins. It is a sanity check for the operator's own judgment, not a new winner: it changes no inherited value and starts no further round, because repeating it could go on forever. The configuration at the settled value is already measured, by the last phase's winning trial. Not designed yet: how the check is requested, where its trials live and what it prints. Until then config load refuses a phase that searches a key an inherited phase sampled, and that refusal is the design, not a gap. Tracked in [#40](https://github.com/pszemraj/phasesweep/issues/40).
 
@@ -286,13 +284,13 @@ PhaseSweep coordinates the processes on one machine through `flock` on local fil
 
 These have been requested and declined. Check this list before proposing one again, and reopen an item only with a reason its entry does not already answer.
 
-- **Refusing symlinked, shared or hard-linked state, and a lock directory shared by several users.** PhaseSweep serves one user on one machine. Its state directories, `PHASESWEEP_HOME` and lock directory follow symlinks so they can live on another disk, an existing record is read whatever its mode or link count, and only creation modes are set. Defending one account's state against another local account, including a root-owned group lock directory for several accounts, is outside single-node scope. See the [trust boundary](runtime.md#trust-boundary).
+- **Refusing symlinked, shared or hard-linked state, and a lock directory shared by several users.** Symlinks support state on another disk, and hard links remain readable after a backup. Defending one account's state against another local account, including through a root-owned group lock directory, is outside single-node scope. See the [trust boundary](runtime.md#trust-boundary).
 - **Rejecting a touched result file on a retry.** A trainer can legitimately rewrite identical bytes in place. See the [trial-directory result rule](invariants.md#33-a-trials-rerun-continues-in-its-directory-alone-and-the-files-there-are-the-trials-result).
 - **Rejecting an earlier attempt's result file when its ctime and link count both change.** Hard-linking the file for backup changes both without changing the bytes. The [evidence checks](invariants.md#32-a-trial-is-scored-only-from-files-inside-its-trainer-directory-or-its-producing-attempts-records) protect reproducibility. Replacing content while preserving size and mtime requires a deliberate edit.
 - **Waiting for writes to an earlier tracker run during capture.** The trainer's process group has exited before capture starts, so a rerun that bound no run uses the earlier run as the tracker holds it. A change in run status triggers a repeat capture to keep the status and points from one reading.
 - **Following links through directories prune does not walk.** Prune checks links inside every kept trial directory and follows artifact gate paths from the current config, published configs and recorded studies, including removed phases. Recursively walking arbitrary directories reached through other links could scan an entire external dataset. A link inside such a directory is protected only when a gate reads it.
 - **Reporting a recorded abort in `status` while a finished trainer's evidence is still unread.** The reading can change the step the phase needs, so status names the rerun that settles the trial, and that run reports the abort.
-- **Scoring an older tracker run when a newer run trained without the objective.** The older point may be a mid-training value, so the attempt has nothing to score and reruns once ([invariant 39](invariants.md#39-a-run-that-trained-without-reporting-the-objective-is-never-scored-from-an-older-run)), whether the newer run is the attempt's own or the one standing in for a rerun that bound none.
+- **Scoring an older tracker run when a newer run trained without the objective.** The older point may have been logged mid-training. The rule also covers a trainer-owned rerun that bound no run of its own. See [invariant 39](invariants.md#39-a-run-that-trained-without-reporting-the-objective-is-never-scored-from-an-older-run) for which attempt reruns.
 
 - **Extending pooled noise calculations to objectives near `1e155`.** These values fall outside the numerical range targeted for sweep advice.
 - **Distinguishing integers past `2**53` in numeric edge advice.** Sweep reporting does not require that precision for integer hyperparameters.
@@ -318,7 +316,7 @@ These have been requested and declined. Check this list before proposing one aga
 - **Restricting `record_env` to `true` and `false`.** It is a plain boolean, and every boolean key accepts the same YAML forms.
 - **Treating a key that overrides a `<<:` merge as a duplicate key.** Keys written in a mapping win over merged ones under standard YAML merge semantics. A key written twice in one mapping, or a second `<<`, is still rejected.
 - **Dropping the experiment-level `trainer_config` check because each phase's composition check repeats it.** The experiment-level check names the `trainer_config` key the override format cannot carry; the phase check only reports that composition failed for that phase.
-- **A separate `slow` test marker with a counted budget.** `integration` is the slow tier: a test whose call phase takes at least one second carries it, and fast focused runs leave it out.
+- **A separate `slow` test marker with a counted budget.** The `integration` tier already classifies slow tests and can be excluded from focused runs. See [test tiers](#test-tiers).
 - **One shared failure boundary for the `json_equals`, `json_scalar_bound` and JSON `artifact_size` gates.** Each handler's read-and-report block is four lines and converts a different value. A shared boundary needs a new exception type or a union return, which adds more indirection than the three copies cost.
 - **A shutdown wait for a trainer that has reported an objective but not exited.** Only the envelope extractor could know that an objective was reported before the trainer exits, a Ctrl-C asks the run to stop, and an interrupted trial resumes from its checkpoint in its own trial directory, so the stop costs only the steps since that checkpoint.
 - **Running tracker SDK calls in the controller instead of a supervised worker.** A blocked SDK call cannot be cancelled in-process, so only a process the supervisor can kill keeps the one deadline over SDK construction, requests and retries.
@@ -352,7 +350,7 @@ These have been requested and declined. Check this list before proposing one aga
 - **Sharing phase trial reads across generations within an MLflow delivery pass.** A pass costs about 0.6 seconds at 5 generations of 20 trials and 1.8 seconds at 10.
 - **Rewording `require_study` and `ORIGINAL_TARGET_STEP` for MCP agents.** Neither reaches an MCP result: `require_study` runs only under the CLI's `status`, `show-winners` and `sync-tracking`, and `ORIGINAL_TARGET_STEP` reaches an MCP run only as a run-log warning.
 - **An MLflow status gate on the earlier run a trainer-owned rerun is scored from.** PhaseSweep cannot see a trainer's end of training, so a rerun that exits 0 without logging is taken at its word; the selected point existing in the trial's runs is the guard. See [MLflow](mlflow.md).
-- **Leaving the banner and the closing `log:` line off a run that is refused before it starts.** The banner states what was asked for, which is what a refusal is read against, and the engine can refuse only after it has printed. The `log:` path is where the experiment's earlier runs are recorded.
+- **Delaying or omitting the run banner and closing `log:` line on refusal.** The CLI prints the requested run before the engine takes the locks and opens the log, so a refusal has context. The path may hold earlier runs or, on first refusal, name a file that does not exist yet. Moving the banner into the engine would change its entry point for one line above a refusal that already gives the next step. Revisit if that path misleads someone in practice.
 - **Dates in the run report's timestamps.** The console line stays short; `run.log` records every line with its date.
 - **Printing prose whole when a run's output is redirected and `COLUMNS` is unset.** The report has one width rule (`COLUMNS`, then the terminal's size, then 80 columns) that prose wraps to. A path is never split: one that does not fit after its label goes whole on its own line and runs past the width. Set `COLUMNS` to widen redirected output. A refusal's `phasesweep:` and `fix:` lines are the exception: they stay one line each off a terminal, because scripts match on them.
 - **Reflowing the trial line and the summary for very long phase and parameter names.** Layout at natural width is best effort: tables and facts are never cut, and a long name can push a line past the terminal's width.
@@ -380,7 +378,7 @@ These have been requested and declined. Check this list before proposing one aga
 - **An automatic rerun for a trainer killed by the out-of-memory killer.** Memory use rarely varies from trial to trial, so a rerun fails the same way. The first such failure is the signal to lower the batch size and run again.
 - **Binding process ownership to a host identity, for recovery run from another machine.** One machine runs a sweep and recovers it. Records read from a second host over a shared filesystem are outside single-node scope.
 - **Several GPUs per trial with `n_jobs` above 1, and a rendezvous port per trial.** `single_per_trial` gives each trial one GPU and `whole_node` gives one trial all of them. Splitting a node into multi-GPU slots is left to whoever extends the tool past one GPU per trial.
-- **Keeping the ambient `CUDA_VISIBLE_DEVICES` under `gpu_policy: none`.** That policy assigns no binding, and the trainer's environment is what `inherit_env`, `passthrough_env` and `env` say it is; [GPU isolation](runtime.md#gpu-isolation) says to carry the ambient value through one of them.
+- **Automatically keeping the ambient `CUDA_VISIBLE_DEVICES` under `gpu_policy: none`.** The trainer gets the visibility specified by `inherit_env`, `passthrough_env` and `env`. See [GPU isolation](runtime.md#gpu-isolation).
 - **A warning when the lock directory or the journal is on a network filesystem.** A sweep's state lives on the local disk of the one machine that runs it.
 - **Delivering later generations to MLflow past a corrupt published one, and leaving a re-read pending when the producing config snapshot is damaged.** Both records are written atomically, so only a file damaged from outside is unreadable, and the refusal names it.
 - **A trainer-written receipt before an earlier attempt's result is scored.** PhaseSweep cannot observe a trainer's own end of training. The [trial-directory result rule](invariants.md#33-a-trials-rerun-continues-in-its-directory-alone-and-the-files-there-are-the-trials-result) lets the rerun report the trial's existing value file.
@@ -399,7 +397,6 @@ These have been requested and declined. Check this list before proposing one aga
 - **Shared helpers for an exact-integer check, a finite-scalar check, a phase lookup by name, a monotonic deadline type, the baseline target path and an atomic JSON writer, and one delivery inventory per MLflow pass.** Each was measured and made the source larger. The existing spellings are one-line expressions (`type(x) is int`, a `next(...)` scan, `time.monotonic() + budget`), the scalar checks raise differently worded refusals, the JSON record writers split between the private and the ordinary atomic writer and share one serializer (`runtime.json.json_text`), and passing delivery records down a pass changes five signatures to save re-reads of small files.
 - **Exit status 1 after a broken pipe.** A write to a pipe whose reader exited, or to a terminal that hung up, is dropped and the command keeps its own status (`cli._StandardStreamFile`). A dropped SSH session must not fail a run, and `phasesweep status CONFIG | grep -q …` under `pipefail` must not fail because `grep` stopped reading.
 - **An `error:` word in the refusal prefix.** A refusal prints as `phasesweep: MESSAGE` with its `fix:` line, the ordinary form for a command-line tool. Scripts and tests match these lines.
-- **Printing the run banner only once `run.log` exists.** The CLI prints the banner, with the path the log will have, before the engine takes the locks and opens the log, so a run refused at that point names a file that was never created. Moving the banner into the engine changes its entry point for one line above a refusal that already states the next step. Revisit if a refused run's banner misleads someone in practice.
 - **Moving `REPRODUCIBILITY_SCHEMA_VERSION` when a config key is added or removed.** The constant versions `reproducibility.json`, whose layout a config key does not change; the record holds the config snapshot's path and SHA-256, not its fields, and no fingerprint reads `allow_concurrent_sweeps` or a GPU device list. `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` is the snapshot's guard and refuses a tree written under another set of keys before any snapshot is parsed.
 - **A refusal for a regular file where the default lock directory belongs.** Nothing on one machine puts a file at `~/.cache/phasesweep/locks`. A symlink on that path that leads nowhere, as when a disk is not mounted, is named by every preview and by the run.
 - **Checking the sweep guard before the experiment lock creates the experiment directory.** A run refused with exit status 75 because another sweep is running leaves `<workdir>/<experiment>` holding its `.gitignore`, `.ignore` and lock file. The experiment lock comes first so that a second run of the same experiment is refused as busy rather than named as the sweep it competes with; the directory is the one the rerun uses, and every reader treats it as an experiment that never ran.

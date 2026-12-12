@@ -57,11 +57,11 @@ Changing `tracking_uri`, `experiment_id`, `experiment_name`, or `run_mode` requi
 
 Give the `mlflow` block precedence by leaving `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_ID`, and `MLFLOW_EXPERIMENT_NAME` out of `env`. If present, they must match the block, including its choice of experiment selector. HTTP(S) comparison ignores scheme and host case and trailing slashes. Leave `MLFLOW_RUN_ID` to PhaseSweep.
 
-The controller copies `MLFLOW_DISABLE_TELEMETRY` and `DO_NOT_TRACK` to its workers when `phasesweep` runs with them set. Under `inherit_env: none`, opt the trainer out separately with `env` or `execution.passthrough_env`. Choose before the first run because the configured names affect study identity. See [tracked environment values](config.md#trainer-contract).
+To opt out of telemetry in the trainer with `inherit_env: none`, set `MLFLOW_DISABLE_TELEMETRY` or `DO_NOT_TRACK` in `env` or `execution.passthrough_env` before the first run. See [worker inheritance](runtime.md#trial-execution-and-evidence) and [tracked environment values](config.md#trainer-contract).
 
-Controller workers run outside GPU leases. `timeout_seconds` bounds SDK operations including retries. An unconfirmed creation and its immediate lookup share that budget. Phase and run deadlines also cap target resolution, run creation, evidence capture, and the prior-generation delivery pass before the first trial. The phase clock starts before that pass and before re-reading kept evidence. Closeout uploads can follow the deadline. See [phase budgets and cleanup](runtime.md#timeouts-cleanup-and-continuation).
+Controller workers run outside GPU leases. `mlflow.timeout_seconds` covers one SDK operation, including retries. An unconfirmed creation and its immediate lookup share that budget. [Phase and run deadlines](runtime.md#timeouts-cleanup-and-continuation) also cap target resolution, creation, evidence capture and delivery before the first trial. Closeout uploads can follow the deadline.
 
-An unanswered target check names the configured target and, on timeout, `timeout_seconds`. Start the server or correct `tracking_uri` and retry. An answered refusal, such as a missing experiment, needs a configuration or server fix. If local worker preparation fails, the request was not sent: the error names the worker cache directory and OS error, with the step to make that directory writable or point `XDG_CACHE_HOME` at a writable directory, then run again. A creation that was not sent leaves no pending creation intent; an unreadable response after launch still leaves its outcome unconfirmed. After allocation, preparation errors normally spend a trial; a local worker-cache preparation failure stops the phase and leaves the draw interrupted for a rerun. An expired phase or run deadline also interrupts the draw, and uncertain worker cleanup blocks further launches. See [tracker evidence recovery](runtime.md#trial-execution-and-evidence).
+For a target timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. A missing experiment requires a configuration or server fix. A [local worker preparation failure](runtime.md#trial-execution-and-evidence) sends no request and leaves no creation intent. If the worker launched but its response is unreadable, [reconcile the unconfirmed creation](#result-delivery-and-recovery).
 
 ## Choose run ownership
 
@@ -78,7 +78,7 @@ Lightning's `MLFlowLogger` needs the supplied run ID passed as its `run_id`; rea
 
 Transformers' MLflow callback ends its run at the end of training, so call `mlflow.start_run()` before constructing the Trainer to keep its final evaluation in the same active run.
 
-Each [checkpoint retry](runtime.md#interrupted-trials-rerun) gets a new managed run and retains the display name when it reuses the training directory. PhaseSweep finishes a managed run the trainer left open, then reads it. A run the trainer itself ended `FAILED` or `KILLED` fails its own capture. A corrected reader can recover a run PhaseSweep ended after a read failure. Publishing that reading finishes the run and drops `phasesweep.outcome` and `phasesweep.status_before_delivery`.
+Each [checkpoint retry](runtime.md#interrupted-trials-rerun) gets a new managed run. PhaseSweep finishes a run the trainer left open before reading it. A run the trainer ended `FAILED` or `KILLED` fails capture. A corrected reader can recover a run PhaseSweep ended after a read failure. Publishing that reading finishes the run and drops `phasesweep.outcome` and `phasesweep.status_before_delivery`.
 
 In **trainer** mode, your existing logger creates and finishes the run. The trainer receives `MLFLOW_TRACKING_URI` and the resolved `MLFLOW_EXPERIMENT_ID`, so a plain `mlflow.start_run()` opens it in the configured experiment. Bind that exact run once it exists:
 
@@ -126,7 +126,7 @@ A checkpoint retry's first step for each metric replaces earlier history at and 
 - A bound retry that logged other metrics but omitted the objective has nothing to score. An empty retry also has nothing to score if the earlier history lacks the selected point.
 - A trainer-owned retry that exits successfully without binding uses its earlier runs. The newest one with trainer metrics must have the objective, regardless of its native status. No new run receives that retry's outcome.
 
-Without a score, PhaseSweep retries once from step 0 in a fresh directory. See [rerun evidence](invariants.md#33-a-trials-rerun-continues-in-its-directory-alone-and-the-files-there-are-the-trials-result) and [the rule against borrowing a missing objective](invariants.md#39-a-run-that-trained-without-reporting-the-objective-is-never-scored-from-an-older-run).
+See [when an empty retry starts fresh](runtime.md#interrupted-trials-rerun) and [why a run that trained must report its own objective](invariants.md#39-a-run-that-trained-without-reporting-the-objective-is-never-scored-from-an-older-run).
 
 ## Result delivery and recovery
 
@@ -152,11 +152,11 @@ phasesweep sync-tracking mlflow.yaml
 
 Run with the original config and `--set` overrides. `sync-tracking` delivers only to the target in `source.json`, checks the [experiment lock and stored formats](runtime.md#storage-and-locks), and confirms tracking-worker cleanup across generations. Add `--generation GENERATION_ID` to scope delivery to one generation, using the MCP run ID for a detached run. An equivalent pending upload from an older generation can satisfy a shared attempt reading and is counted once. A known generation with no work succeeds. A scope with no tracking activity or no `mlflow` block is refused. See [exit statuses](runtime.md#following-a-run).
 
-Retry the printed command once the reported blocker is resolved: repair the named worker cache directory for a local preparation failure, or wait for the server to answer for an unanswered request. If MLflow refuses a record, fix the named cause, such as a deleted run or experiment. Other valid records can still be delivered after an answered refusal. Keep any `--set` and `--generation` arguments.
+Once the server answers or the [worker cache is writable](runtime.md#trial-execution-and-evidence), retry the printed command with its original arguments. If MLflow refuses a record, fix the named cause, such as a deleted run or experiment. Other valid records can still be delivered.
 
 Creation searches generation and attempt identity tags before sending a request. With an unconfirmed creation, wait for worker cleanup and keep the original `mlflow.timeout_seconds` when syncing. A matching run is bound. A miss retires the intent only when the lookup began after the creation window. Until then, retry at the time in the diagnostic. An unreadable intent stays pending with its path reported. Databricks' SDK retries can leave an extra unbound run after a lost reply.
 
-Delivery rebuilds records from the generation that owns them. A publication uses its frozen config bounds, outcomes through selection, and committed winner artifacts. An unpublished generation uses its own launched attempts and terminal record. A missing terminal record means `KILLED`. Rebuilt records keep their generation's timestamp and cannot replace a newer reading's shared state. See the [MLflow durability invariant](invariants.md#30-managed-run-status-follows-the-retained-attempt-outcome) for the staging, precedence, and recovery rules.
+A rebuilt delivery retains the generation's original timestamp and cannot replace a newer reading's shared state. See [how PhaseSweep reconstructs published and interrupted runs](invariants.md#30-managed-run-status-follows-the-retained-attempt-outcome).
 
 Restore a malformed delivery record before retrying its outcome. It stops a run's batch before the first request. Training and individual attempt uploads can continue. `sync-tracking --generation` reads the attempt records in scope and sends valid ones before reporting a refusal. See the [tracking output layout](runtime.md#output-layout) for records and cleanup receipts.
 
