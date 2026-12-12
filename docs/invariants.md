@@ -460,7 +460,9 @@ MLflow history and opt-in W&B reductions merge each metric at its progress bound
 
 **Held by:** `engine.trial_dirs._trial_dir_for_attempt` establishes directory reuse through `engine.attempts._attempt_process_resolution`, and `engine.trial_dirs._rerun_directory_sources` walks back to the opener, skipping an attempt with no directory. `engine.trial_dirs.overwritable_results` picks the finished results both checkpoint warnings name. `engine.trial_dirs.directory_history`, `evidence.baseline.read_paths` and `evidence.evaluation._require_before_next_launch` establish evidence attribution, and `evidence.evaluation._extract_json_envelope` binds an envelope. `engine.attempts.read_finished_attempt` shares the reading with recovery, `engine.trial.extract_trial_result` decides whether the live trainer left anything to score, and `engine.study_policy._settled_trial_count` counts it as progress. `engine.trial.launch_trial` binds the W&B run, and `engine.evidence._verify_trial_evidence_dir` verifies both trackers' captures.
 
-**Tests:** `tests/test_resume_in_place.py::test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run`
+When a result file is retained before directory reuse or pruning, `engine.evidence._preserve_shared_measurements` uses the same `evidence.evaluation.written_before_launch` check as a live read. The `.earlier` suffix on a retained file records that an earlier attempt wrote it. A re-read uses that attribution because the copy has its own timestamps.
+
+**Tests:** `tests/test_resume_in_place.py::test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run`, `tests/test_resume_in_place.py::test_pruning_preserves_the_earlier_writer_of_a_reread_file`
 
 #### 34. A search space only grows, and growth never moves a recorded draw
 

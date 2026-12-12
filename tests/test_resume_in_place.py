@@ -508,6 +508,42 @@ run_experiment(load_experiment(sys.argv[1]))
 
 
 @pytest.mark.integration
+def test_pruning_preserves_the_earlier_writer_of_a_reread_file(tmp_path: Path) -> None:
+    """Changing keys in a retained result keeps its attribution without affecting other files."""
+    first = '    (trial / "r.json").write_text(json.dumps({"loss": 2, "aux": 3}))'
+    later = """
+if not (trial / "r.json").exists():
+    (trial / "r.json").write_text(json.dumps({"loss": 1, "aux": 1}))
+(trial / "fresh.json").write_text(json.dumps({"aux": 1 if not (trial / "ckpt.txt").exists() else 3}))
+"""
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        _trainer(tmp_path, _CHECKPOINTING + first, later),
+        _JSON_METRIC,
+        observe=[
+            Observation(
+                name="fresh", extractor=JsonExtractor(type="json", path="fresh.json", key="aux")
+            )
+        ],
+    )
+    phase = experiment.phases[0].model_copy(update={"n_trials": 2})
+    experiment = experiment.model_copy(update={"phases": [phase]})
+    assert run_experiment(experiment)["p"].metric == 1
+    _, resumed, _ = phase_trials(experiment)
+    assert resumed.user_attrs[EARLIER_ATTEMPT_RESULT_ATTR] is True
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    invoke_cli(["prune", str(config), "--confirm"])
+    assert not Path(resumed.user_attrs[TRIAL_DIR_ATTR]).exists()
+    for path in ("r.json", "fresh.json"):
+        metric = Metric(extractor=JsonExtractor(type="json", path=path, key="aux"))
+        reading = experiment.model_copy(update={"metric": metric})
+        assert run_experiment(reading)["p"].metric == 1
+        rows = addressed_phase_study(reading).get_trials(deepcopy=False)
+        scored = next(row for row in rows if row.value == 3)
+        assert bool(scored.user_attrs.get(EARLIER_ATTEMPT_RESULT_ATTR)) == (path == "r.json")
+
+
+@pytest.mark.integration
 def test_log_regex_reads_only_the_reruns_own_stdout(tmp_path: Path) -> None:
     """A rerun's ``log_regex`` metric reads its own captured stdout, never what the interrupted attempt printed."""
     body = _trainer(tmp_path, '    print("x=0.1", flush=True)', 'print("x=0.7")')

@@ -48,12 +48,14 @@ from phasesweep.errors import (
 )
 from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.evidence.evaluation import (
+    EARLIER_FILE_SUFFIX,
     TrialPathError,
     extractor_config_fingerprint,
     resolve_evidence_file,
     retained_evidence_dir,
     retained_evidence_files,
     trial_file,
+    written_before_launch,
 )
 from phasesweep.evidence.mlflow import compile_query as compile_mlflow_query
 from phasesweep.evidence.models import (
@@ -193,6 +195,7 @@ def _preserve_shared_measurements(
 
     :param Path trial_dir: Directory the trainer will reuse.
     :param Collection[_SharedMeasurement] measurements: Measurements at risk from writes here.
+    :raises TrialEvidenceMissingError: The launch baseline needed for attribution is unreadable.
     :raises OSError: A source could not be inspected, or matching bytes could not be retained.
     """
     for measurement in measurements:
@@ -211,10 +214,17 @@ def _preserve_shared_measurements(
         staged = None
         with source:
             directory = retained_evidence_dir(attempt_dir, measurement.path)
+            try:
+                baseline = read_evidence_baseline(attempt_dir)
+            except ValueError as exc:
+                raise TrialEvidenceMissingError(str(exc)) from exc
+            name = measurement.digest
+            if written_before_launch(trial_dir, attempt_dir, baseline, measurement.path, original):
+                name += EARLIER_FILE_SUFFIX
             destination = trial_file(
                 attempt_dir,
                 attempt_dir,
-                (directory / measurement.digest).relative_to(attempt_dir),
+                (retained or directory / name).relative_to(attempt_dir),
             )
             directory.mkdir(parents=True, exist_ok=True)
             prefix = f".capture-{measurement.digest}-"

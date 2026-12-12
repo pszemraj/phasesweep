@@ -167,12 +167,15 @@ def trial_file(
     return path
 
 
+EARLIER_FILE_SUFFIX = ".earlier"
+
+
 def retained_evidence_dir(attempt_dir: Path, relative: str) -> Path:
     """Locate this attempt's saved measurement bytes for a configured file path.
 
     :param Path attempt_dir: Producing attempt's audit directory.
     :param str relative: Configured path, relative to the trial directory.
-    :return Path: Directory whose filenames are the original file digests.
+    :return Path: Directory of files named by digest, with a suffix for an earlier writer.
     """
     path_key = hashlib.sha256(Path(relative).as_posix().encode()).hexdigest()
     return attempt_dir / f"retained-evidence-v{RETAINED_EVIDENCE_SCHEMA_VERSION}" / path_key
@@ -188,14 +191,18 @@ def retained_evidence_files(attempt_dir: Path, relative: str) -> dict[str, Path]
     """
     directory = retained_evidence_dir(attempt_dir, relative)
     try:
-        candidates = [entry for entry in directory.iterdir() if is_sha256_hex(entry.name)]
+        candidates = {
+            digest: entry
+            for entry in directory.iterdir()
+            if is_sha256_hex(digest := entry.name.removesuffix(EARLIER_FILE_SUFFIX))
+        }
     except FileNotFoundError:
         return {}
-    for path in candidates:
+    for path in candidates.values():
         trial_file(attempt_dir, attempt_dir, path.relative_to(attempt_dir))
         if not path.is_file():
             raise TrialPathError(f"Retained evidence at {path} is not a regular file.")
-    return {path.name: path for path in candidates}
+    return candidates
 
 
 def resolve_evidence_file(
@@ -283,13 +290,21 @@ def _require_before_next_launch(
         )
 
 
-def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bool:
+def written_before_launch(
+    trial_dir: Path,
+    attempt_dir: Path,
+    baseline: EvidenceBaseline | None,
+    relative: str,
+    target: Path,
+) -> bool:
     """Say whether a value file an attempt reads was written by an earlier attempt of its trial.
 
     A stamped file is compared with its stamp; any other target with the baseline file's
     write time, which assumes the trial and attempt directories share a clock.
 
-    :param TrialContext ctx: Attempt whose launch baseline identifies earlier writes.
+    :param Path trial_dir: Directory containing the trainer's files.
+    :param Path attempt_dir: Directory containing the launch baseline.
+    :param EvidenceBaseline | None baseline: The attempt's stamps before launch.
     :param str relative: Configured trial-relative path.
     :param Path target: Current location of evidence after containment checks.
     :raises OSError: The current file or the baseline record could not be inspected.
@@ -297,18 +312,17 @@ def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bo
     """
     if is_captured_stream(relative):
         return False
-    baseline = ctx.baseline
     if baseline is None or not baseline.reused:
         return False
     info = target.stat()
-    current = target.resolve().relative_to(ctx.trial_dir.resolve()).as_posix()
+    current = target.resolve().relative_to(trial_dir.resolve()).as_posix()
     recorded = baseline.files.values()
     prior = next((s for s in recorded if isinstance(s, FileStamp) and s.path == current), None)
     if prior is not None:
         return prior.unchanged(info)
     if current == baseline.files.get(relative) or current in recorded:
         return False
-    launch_stamp = (ctx.attempt_dir / EVIDENCE_BASELINE_FILE).stat().st_mtime_ns
+    launch_stamp = (attempt_dir / EVIDENCE_BASELINE_FILE).stat().st_mtime_ns
     return not (info.st_mtime_ns > launch_stamp or info.st_ctime_ns >= launch_stamp)
 
 
@@ -327,11 +341,16 @@ def _evidence_file(ctx: TrialContext, relative: str, *, stale_check: bool = True
     target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative)
     if not target.is_file():
         raise FileNotFoundError(target)
-    if not retained:
+    if retained:
+        earlier = target.suffix == EARLIER_FILE_SUFFIX
+    else:
         if stale_check:
             _require_before_next_launch(ctx, relative, target)
-        if _written_before_launch(ctx, relative, target):
-            ctx.earlier_files.append(relative)
+        earlier = written_before_launch(
+            ctx.trial_dir, ctx.attempt_dir, ctx.baseline, relative, target
+        )
+    if earlier:
+        ctx.earlier_files.append(relative)
     return target
 
 
