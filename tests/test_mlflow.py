@@ -95,6 +95,23 @@ def test_ordering(selection, kwargs, expected):
     assert select_observation(history, spec(selection, **kwargs))["value"] == expected
 
 
+def test_duplicate_nan_in_mlflow_history():
+    """A repeated NaN counts as a single non-finite observation."""
+    history = [
+        {"value": float("nan"), "step": 1, "timestamp": 1},
+        {"value": float("nan"), "step": 1, "timestamp": 1},
+        {"value": 0.25, "step": 2, "timestamp": 2},
+    ]
+    assert select_observation(history, spec("last"))["value"] == 0.25
+    with pytest.raises(ValueError, match="Selected MLflow observation is non-finite"):
+        select_observation(history, spec("step", step=1))
+    with pytest.raises(ValueError, match="min/max history contains non-finite"):
+        select_observation(history, spec("min"))
+    history[1]["value"] = 0.5
+    with pytest.raises(ValueError, match="conflicting values"):
+        select_observation(history, spec("last"))
+
+
 @pytest.mark.parametrize("selection", ["min", "max"])
 def test_tie_earliest_position(selection):
     history = [
