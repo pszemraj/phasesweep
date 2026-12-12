@@ -20,6 +20,7 @@ from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import TrialEvidenceMissingError, TrialTargetRefusedError
+from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
 from phasesweep.engine.paths import (
@@ -684,6 +685,50 @@ def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
     ]
 
 
+def test_pruned_trial_file_gates_use_the_retained_bytes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A changed result retained at prune is checked by both existing and new file gates."""
+    from phasesweep.evidence.models import Sha256Gate
+    from phasesweep.runtime.files import file_sha256
+
+    limit = ArtifactSizeGate(type="artifact_size", source="file", path="r.json", max_bytes=50)
+    experiment = _experiment(tmp_path, n_trials=2, gates=[limit])
+    (loser,) = _losers(experiment)
+    (winner,) = [row for row in _rows(experiment) if row.number != loser.number]
+    expected_digest = file_sha256(_directory(winner) / "r.json")
+    result = _directory(loser) / "r.json"
+    data = json.loads(result.read_text())
+    data["notes"] = "x" * 128
+    result.write_text(json.dumps(data))
+    size, digest = result.stat().st_size, file_sha256(result)
+
+    _prune(experiment)
+    assert not _directory(loser).exists()
+    rekeyed = _experiment(
+        tmp_path,
+        key="aux.double",
+        n_trials=2,
+        gates=[
+            limit,
+            RequiredFileGate(type="required_file", path="r.json"),
+            Sha256Gate(type="sha256", path="r.json", sha256=expected_digest),
+        ],
+    )
+    caplog.set_level(logging.INFO)
+    run_experiment(rekeyed, dry_run=True)
+    notice = "would re-read 2 kept trials from other reading studies; no kept trial would retrain"
+    assert any(line.endswith(notice) for line in plan_lines(caplog))
+
+    assert run_experiment(rekeyed)["p"].trial_number == winner.number
+    (failed,) = [row for row in _rows(rekeyed) if row.state == optuna.trial.TrialState.FAIL]
+    assert failed.user_attrs[ATTEMPT_ID_ATTR] == loser.user_attrs[ATTEMPT_ID_ATTR]
+    assert failed.user_attrs[FAILURE_REASON_ATTR] == (
+        f"evidence gates failed: r.json file size {size} > max 50; "
+        f"r.json sha256 {digest} != {expected_digest}"
+    )
+
+
 def test_pruned_trials_reread_gates_on_captured_streams(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -765,6 +810,49 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.state == optuna.trial.TrialState.COMPLETE
     assert reread.value == 2 * loser.params["x"]
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
+
+
+def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:
+    """A later metric correction can select a pruned trial that passed a sibling's JSON gate."""
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path, required=True)
+        parser.add_argument("--x", type=int, required=True)
+        args = parser.parse_args()
+        args.out.write_text(json.dumps({"loss": args.x, "corrected": -args.x}))
+        (args.out.parent / "eligible.json").write_text(json.dumps({"ok": args.x != 2}))
+        """,
+    )
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=1, high=3)},
+        "sampler": Sampler(type="grid", seed=1),
+        "allow_partial_grid": True,
+    }
+    original = _experiment(tmp_path, n_trials=3, **grid)
+    run_experiment(original)
+    loser = next(row for row in _rows(original) if row.params["x"] == 3)
+    gate = JsonEqualsGate(type="json_equals", path="eligible.json", key="ok", value=True)
+    checked = _experiment(tmp_path, n_trials=2, gates=[gate], **grid)
+    with (
+        patch.object(InvocationGeneration, "save_winner", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_experiment(checked)
+    assert {row.params["x"]: row.value for row in _rows(checked)} == {1: 1.0, 3: 3.0}
+
+    plan = _prune(original)
+    assert _directory(loser) in {entry.path for entry in plan.deletions}
+    assert not _directory(loser).exists()
+
+    corrected = _experiment(tmp_path, key="corrected", n_trials=3, gates=[gate], **grid)
+    with pytest.raises(TrialEvidenceMissingError, match=re.escape(str(_directory(loser)))):
+        run_experiment(corrected)
+    assert {row.params["x"]: row.value for row in _rows(corrected)} == {1: -1.0, 2: None, 3: -3.0}
 
 
 def test_prune_keeps_the_directories_a_winners_checkpoint_link_reaches(

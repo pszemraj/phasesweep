@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 import optuna
+from pydantic import TypeAdapter
 from pydantic.main import IncEx
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS
@@ -34,7 +35,7 @@ from phasesweep.errors import (
     restore_or_new_study,
     short_digest,
 )
-from phasesweep.evidence.models import WANDB_DESTINATION_ENV, compile_wandb_query
+from phasesweep.evidence.models import WANDB_DESTINATION_ENV, Gate, compile_wandb_query
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
     FINGERPRINT_SCHEMA_VERSION,
@@ -65,6 +66,7 @@ _RUN_CONTROL_KEYS = frozenset(
 _PHASE_READ_CONTROLS = {"gates": {"__all__": set(TRACKER_READ_CONTROLS)}}
 #: Key of the reading settings in a phase identity payload.
 READING_KEY = "reading"
+_STUDY_GATES: TypeAdapter[list[Gate]] = TypeAdapter(list[Gate])
 #: Viability bounds of the metric and each constraint; in the experiment fingerprint only.
 _BOUND_KEYS = frozenset({"min", "max"})
 
@@ -302,15 +304,34 @@ def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[st
     return f"{namespace}::{digest[:_ADDRESS_DIGEST_CHARS]}"
 
 
+def recorded_reading(study: optuna.Study) -> JsonObject | None:
+    """Return the reading settings under which a study measured its trials.
+
+    :param optuna.Study study: A phase's study.
+    :return JsonObject | None: Recorded settings, or None if unrecorded.
+    """
+    record = _recorded_identity(study)
+    reading = None if record is None else record["payload"].get(READING_KEY)
+    return reading if isinstance(reading, dict) else None
+
+
+def recorded_gates(reading: JsonObject | None) -> list[Gate]:
+    """Read a study's gates in the order of its recorded verdicts.
+
+    :param JsonObject | None reading: The study's recorded reading settings.
+    :return list[Gate]: Configured gates, empty for a study without a reading.
+    """
+    return [] if reading is None else _STUDY_GATES.validate_python(reading["gates"])
+
+
 def _recorded_goal(study: optuna.Study) -> Literal["minimize", "maximize"] | None:
     """Read the metric goal a study's identity records among its reading settings.
 
     :param optuna.Study study: A phase's study.
     :return Literal["minimize", "maximize"] | None: The recorded goal, or ``None`` if unrecorded.
     """
-    record = _recorded_identity(study)
-    reading = None if record is None else record["payload"].get(READING_KEY)
-    metric = reading.get("metric") if isinstance(reading, dict) else None
+    reading = recorded_reading(study)
+    metric = None if reading is None else reading.get("metric")
     goal = metric.get("goal") if isinstance(metric, dict) else None
     if goal == "minimize":
         return "minimize"

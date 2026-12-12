@@ -39,6 +39,7 @@ from phasesweep.engine.evidence import (
     _shared_measurements,
     _SharedMeasurement,
 )
+from phasesweep.engine.fingerprints import recorded_gates, recorded_reading
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import read_every_phase_study, resolved_ledger_path, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
@@ -75,7 +76,7 @@ from phasesweep.engine.trial_dirs import (
     started_launches,
 )
 from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseSweepError
-from phasesweep.evidence.baseline import ReadPath, read_paths, walk_directory
+from phasesweep.evidence.baseline import ReadPath, read_paths, trial_read_paths, walk_directory
 from phasesweep.evidence.evaluation import (
     TrialPathError,
     resolve_evidence_file,
@@ -110,8 +111,10 @@ class PruneEntry:
     params: Mapping[str, object] = field(default_factory=dict)
     #: Measured files the ledger records for attempts that trained here.
     recorded: tuple[_SharedMeasurement, ...] = ()
-    #: The last launch here if measured, whose current and producing value files are copied.
+    #: The last launch here if measured, whose value files are copied.
     last_measured: DirectoryLaunch | None = None
+    #: Additional files the last measured launch passed gates on in sibling studies.
+    recorded_gate_values: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -331,6 +334,8 @@ class _PhaseRows:
     kept: dict[str, str] = field(default_factory=dict)
     #: The rows that name each directory, by name.
     rows: dict[str, list[optuna.trial.FrozenTrial]] = field(default_factory=dict)
+    #: Value paths read by gates that a completed attempt passed, by attempt ID.
+    gate_values: dict[str, set[str]] = field(default_factory=dict)
     #: Why no directory of the phase can be judged, if a row's directory record is unusable.
     unresolved: str | None = None
 
@@ -357,6 +362,8 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
     for study in studies:
         ranking = rank_study(study, experiment, phase)
         trials = ranking.trials
+        gate_paths = trial_read_paths(recorded_gates(recorded_reading(study)))
+        gate_values = {path.relative for path in gate_paths if path.kind == "value"}
         numbered = {trial.number: trial for trial in trials}
         names: dict[int, str] = {}
         for trial in trials:
@@ -368,6 +375,13 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
             if recorded is not None:
                 names[trial.number] = recorded.name
                 found.rows.setdefault(recorded.name, []).append(trial)
+            attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
+            if (
+                gate_values
+                and trial.state == optuna.trial.TrialState.COMPLETE
+                and isinstance(attempt_id, str)
+            ):
+                found.gate_values.setdefault(attempt_id, set()).update(gate_values)
         label = "current winner" if ranking.groups is None else "member of the winning repeat group"
         for member, _ in ranking.members:
             found.keep(names.get(member.number), label)
@@ -462,6 +476,10 @@ def _phase_plan(
         launches = started_launches(launches_by_directory.get(name, ()))
         last = launches[-1] if launches else None
         measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
+        last_measured = last if last is not None and last.attempt_id in measured else None
+        gate_values = (
+            () if last_measured is None else found.gate_values.get(last_measured.attempt_id, ())
+        )
         entries.append(
             PruneEntry(
                 path,
@@ -475,7 +493,8 @@ def _phase_plan(
                         measurements.get(name, ()), key=lambda item: (item.attempt_id, item.path)
                     )
                 ),
-                last_measured=last if last is not None and last.attempt_id in measured else None,
+                last_measured=last_measured,
+                recorded_gate_values=frozenset(gate_values),
             )
         )
     pruning = phase_dir / PRUNING_DIR
@@ -707,7 +726,7 @@ def _retain_results(
     attempt_dir = _attempt_dir(entry.path.parent, launch.attempt_id)
     # Gates that test artifacts without reading a value from them stay with the directory.
     paths = read_paths(experiment, phase) | read_paths(producing, producing.phase(phase.name))
-    values = {path.relative for path in paths if path.kind == "value"}
+    values = entry.recorded_gate_values | {path.relative for path in paths if path.kind == "value"}
     for relative in sorted(values):
         try:
             source = trial_file(entry.path, attempt_dir, relative)

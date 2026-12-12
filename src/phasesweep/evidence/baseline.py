@@ -8,7 +8,7 @@ import json
 import os
 import stat
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
@@ -197,6 +197,16 @@ def artifact_path(gate: Gate) -> str | None:
     return path.relative
 
 
+def trial_read_paths(readers: Iterable[ObjectiveExtractor | Gate]) -> set[ReadPath]:
+    """Collect the paths read from the trial directory, excluding captured attempt logs.
+
+    :param Iterable[ObjectiveExtractor | Gate] readers: The extractors or gates to inspect.
+    :return set[ReadPath]: Trial paths with the way each is read.
+    """
+    paths = (_read_path(reader) for reader in readers)
+    return {path for path in paths if path is not None and not is_captured_stream(path.relative)}
+
+
 def read_paths(experiment: Experiment, phase: Phase) -> set[ReadPath]:
     """Collect every trial-directory path the configured readers and the phase's gates read.
 
@@ -207,14 +217,13 @@ def read_paths(experiment: Experiment, phase: Phase) -> set[ReadPath]:
     :return set[ReadPath]: The distinct paths with how each is read; a path two readers read
         differently appears once per kind.
     """
-    readers = [
+    readers: list[ObjectiveExtractor | Gate] = [
         experiment.metric.extractor,
         *(constraint.extractor for constraint in experiment.constraints),
         *(observation.extractor for observation in experiment.observe),
         *phase.gates,
     ]
-    paths = (_read_path(reader) for reader in readers)
-    return {path for path in paths if path is not None and not is_captured_stream(path.relative)}
+    return trial_read_paths(readers)
 
 
 def write_evidence_baseline(

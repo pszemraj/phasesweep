@@ -199,7 +199,12 @@ def retained_evidence_files(attempt_dir: Path, relative: str) -> dict[str, Path]
 
 
 def resolve_evidence_file(
-    trial_dir: Path, attempt_dir: Path, relative: str, *, digest: str | None = None
+    trial_dir: Path,
+    attempt_dir: Path,
+    relative: str,
+    *,
+    digest: str | None = None,
+    check: Literal["contained", "links"] = "contained",
 ) -> tuple[Path, bool]:
     """Locate the file supplying a measurement, preferring the attempt's retained copy.
 
@@ -208,6 +213,7 @@ def resolve_evidence_file(
     :param str relative: Configured path of the measured file.
     :param str | None digest: Recorded digest when verifying a frozen measurement; only the
         copy with that digest is used.
+    :param str check: The link check for the original path when no retained copy is used.
     :raises TrialPathError: The retained copy or configured path cannot be used.
     :return tuple[Path, bool]: The path to read and whether it is a retained copy.
     """
@@ -215,7 +221,7 @@ def resolve_evidence_file(
     if digest is not None and digest in held:
         return held[digest], True
     if digest is not None or not held:
-        return trial_file(trial_dir, attempt_dir, relative), False
+        return trial_file(trial_dir, attempt_dir, relative, check=check), False
     if len(held) != 1:
         raise TrialPathError(f"Several retained files claim {relative!r} in {attempt_dir}.")
     name, retained = next(iter(held.items()))
@@ -1420,8 +1426,8 @@ def _file_gate(
 ) -> GateResult:
     """Check the presence, digest or size of a file or directory the trainer left.
 
-    Presence and size gates follow links out of the trial; a digest gate reads only a file
-    inside it.
+    A file gate uses retained evidence when available. On the original path, presence and size
+    gates follow links out of the trial while a digest gate requires containment.
 
     :param TrialContext ctx: The attempt being read.
     :param RequiredFileGate | Sha256Gate | ArtifactSizeGate gate: A gate that reads no value.
@@ -1430,20 +1436,26 @@ def _file_gate(
     directory = isinstance(gate, ArtifactSizeGate) and gate.source == "directory"
     kind = "directory" if directory else "file"
     try:
-        path = trial_file(
-            ctx.trial_dir,
-            ctx.attempt_dir,
-            gate.path,
-            check="contained" if isinstance(gate, Sha256Gate) else "links",
-            directory=directory,
-        )
+        if directory:
+            path = trial_file(
+                ctx.trial_dir, ctx.attempt_dir, gate.path, check="links", directory=True
+            )
+            retained = False
+        else:
+            path, retained = resolve_evidence_file(
+                ctx.trial_dir,
+                ctx.attempt_dir,
+                gate.path,
+                check="contained" if isinstance(gate, Sha256Gate) else "links",
+            )
         info = path.stat()
         if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
             return GateResult(gate.type, False, f"{gate.path} is not a {kind}")
         walk = walk_directory(path) if directory else None
-        _require_before_next_launch(
-            ctx, gate.path, path, tree_sha256=None if walk is None else walk.sha256
-        )
+        if not retained:
+            _require_before_next_launch(
+                ctx, gate.path, path, tree_sha256=None if walk is None else walk.sha256
+            )
         digest = file_sha256(path) if isinstance(gate, Sha256Gate) else None
     except (TrialPathError, StaleEvidenceError) as exc:
         return GateResult(gate.type, False, str(exc))

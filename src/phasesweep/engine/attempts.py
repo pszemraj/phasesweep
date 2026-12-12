@@ -1072,7 +1072,7 @@ class GateMeasurement(NamedTuple):
     """A trial's gate verdicts belong to the definitions of the study that recorded them."""
 
     trial: optuna.trial.FrozenTrial
-    definitions: Sequence[object]
+    definitions: Sequence[Gate]
     original: bool
 
 
@@ -1125,41 +1125,44 @@ def artifact_gate_verdicts(
 ) -> ArtifactGateVerdicts | None:
     """Find the verdicts that survive removal of an attempt's trial directory.
 
-    The original measurement stands. A later reading can supply a missing pass, but a failed
-    re-read may itself have run after pruning and says nothing about the original artifact.
+    Gates with retained files are read again. Otherwise the original measurement stands. A
+    later reading can supply a missing pass, but a failed re-read may itself have run after
+    pruning and says nothing about the original artifact.
 
     :param _AttemptRecord record: The attempt, with its trial directory.
     :param Sequence[Gate] gates: The gates of the current reading.
     :param Sequence[GateMeasurement] measurements: Rows for this physical attempt.
     :raises PhaseSweepError: The trial directory path could not be inspected.
-    :return ArtifactGateVerdicts | None: The artifact gates, or ``None`` while the trial
-        directory is available and every gate is tested there.
+    :raises OSError: The attempt's retained copies could not be inspected.
+    :return ArtifactGateVerdicts | None: Gates relying on the missing directory, or ``None``
+        when the trial directory is available or no gate tests a trainer artifact.
     """
     from phasesweep.engine.trial_dirs import _unavailable_trial_directory
     from phasesweep.evidence.baseline import artifact_path
+    from phasesweep.evidence.evaluation import retained_evidence_files
+    from phasesweep.evidence.models import ArtifactSizeGate
 
-    artifacts = [gate for gate in gates if artifact_path(gate) is not None]
+    artifacts = [(gate, path) for gate in gates if (path := artifact_path(gate)) is not None]
     if not artifacts or record.trial_dir is None:
         return None
     if _unavailable_trial_directory(record.trial_dir) is None:
         return None
-    judged: list[tuple[object, GateResult]] = []
+    judged: list[tuple[Gate, GateResult]] = []
     for row in sorted(measurements, key=lambda row: not row.original):
         recorded = _recorded_gate_results(row.trial)
         if recorded is None or len(recorded) != len(row.definitions):
             continue
         pairs = list(zip(row.definitions, recorded, strict=True))
-        if any(
-            not isinstance(gate, dict) or gate.get("type") != result.gate_type
-            for gate, result in pairs
-        ):
+        if any(gate.type != result.gate_type for gate, result in pairs):
             continue
         judged.extend((gate, result) for gate, result in pairs if row.original or result.passed)
     measured: list[tuple[Gate, GateResult]] = []
     untested: list[Gate] = []
-    for gate in artifacts:
-        definition = gate.model_dump(mode="json")
-        verdict = next((result for source, result in judged if source == definition), None)
+    for gate, path in artifacts:
+        directory = isinstance(gate, ArtifactSizeGate) and gate.source == "directory"
+        if not directory and retained_evidence_files(record.attempt_dir, path):
+            continue
+        verdict = next((result for source, result in judged if source == gate), None)
         if verdict is None:
             untested.append(gate)
         else:
@@ -1233,8 +1236,7 @@ def read_finished_attempt(
         )
     gates = reading.phase(record.phase_name).gates
     if measurements is None:
-        original = producing.phase(record.phase_name).gates
-        measurements = [GateMeasurement(trial, [g.model_dump(mode="json") for g in original], True)]
+        measurements = [GateMeasurement(trial, producing.phase(record.phase_name).gates, True)]
     artifacts = artifact_gate_verdicts(record, gates=gates, measurements=measurements)
     ctx = TrialContext(
         phase=record.phase_name,

@@ -52,6 +52,8 @@ from phasesweep.engine.fingerprints import (
     format_changed_keys,
     phase_study_name,
     reading_settings,
+    recorded_gates,
+    recorded_reading,
 )
 from phasesweep.engine.optuna import (
     _counted_outcome,
@@ -376,10 +378,9 @@ def kept_attempts(
     owners = producing_attempts((study, *compatible))
     for other in (*compatible, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
-        identity = _recorded_identity(other)
-        reading = None if identity is None else identity["payload"].get(READING_KEY)
-        matches = isinstance(reading, dict) and _same_value(extracted_reading(reading), extraction)
-        gates = reading.get("gates") if has_artifacts and isinstance(reading, dict) else None
+        reading = recorded_reading(other)
+        matches = reading is not None and _same_value(extracted_reading(reading), extraction)
+        gates = recorded_gates(reading) if has_artifacts else []
         for trial in rows.values():
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if not isinstance(attempt_id, str):
@@ -392,7 +393,7 @@ def kept_attempts(
                 outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
                 if outcome and outcome.outcome in _REREAD_OUTCOMES:
                     recorded[attempt_id] = other, trial
-            if isinstance(gates, list) and gates and trial.state.is_finished():
+            if gates and trial.state.is_finished():
                 original = owners[attempt_id].study.study_name == other.study_name
                 measurements.setdefault(attempt_id, []).append(
                     GateMeasurement(trial, gates, original)
@@ -1087,8 +1088,7 @@ class Adoption:
                     self.untested_gates.append(label)
         candidate = step.candidate
         study = candidate.owner.study if candidate.recorded is None else candidate.recorded[0]
-        identity = _recorded_identity(study)
-        reading = None if identity is None else identity["payload"].get(READING_KEY)
+        reading = recorded_reading(study)
         if reading not in self.readings:
             self.readings.append(reading)
         if step.candidate.rereads:
