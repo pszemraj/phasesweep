@@ -19,10 +19,9 @@ from phasesweep.formats import (
 )
 from phasesweep.runtime.json import (
     JsonObject,
-    finite_nonnegative,
-    float_or_none,
     json_float,
     json_object,
+    number_or_none,
     versioned_object,
 )
 
@@ -524,7 +523,7 @@ def _parsed_trial_outcome(value: object) -> _ParsedTrialOutcome | None:
         )
     ):
         return None
-    number = None if metric is None else float_or_none(metric)
+    number = number_or_none(metric)
     if metric is not None and (number is None or not math.isfinite(number)):
         return None
     return _ParsedTrialOutcome(
@@ -604,7 +603,7 @@ def _completed_trainer_duration(
     )
     if type(return_code) is not int or return_code != 0:
         return None
-    seconds = finite_nonnegative(duration)
+    seconds = number_or_none(duration, nonnegative=True)
     return None if seconds is None else float(seconds)
 
 

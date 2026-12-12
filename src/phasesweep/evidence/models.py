@@ -26,7 +26,7 @@ from phasesweep.config.common import (
     _normalize_http_endpoint,
     check_bounds,
 )
-from phasesweep.runtime.json import canonical_json_sha256, float_or_none
+from phasesweep.runtime.json import canonical_json_sha256, number_or_none
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -612,7 +612,7 @@ def validate_wandb_capture(capture: object) -> None:
     ):
         raise ValueError("invalid remote summary subset")
     for key, value in values.items():
-        number = float_or_none(value)
+        number = number_or_none(value)
         if not isinstance(key, str) or not key or number is None or not math.isfinite(number):
             raise ValueError("invalid remote numeric evidence")
 

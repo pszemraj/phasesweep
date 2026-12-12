@@ -28,7 +28,7 @@ from phasesweep.evidence.models import (
     no_position_reason,
 )
 from phasesweep.formats import CONFOUND_SCHEMA_VERSION
-from phasesweep.runtime.json import finite_nonnegative, json_path, versioned_object
+from phasesweep.runtime.json import json_path, number_or_none, versioned_object
 from phasesweep.runtime.terminal import objective_text, param_facts, param_text, plural
 
 ConfoundVerdict = Literal["ok", "heterogeneous", "n/a"]
@@ -281,7 +281,7 @@ def _evaluation_point(
     by_value: dict[int | float, list[int]] = {}
     unknown: list[str] = []
     for number, record in progress.items():
-        value = finite_nonnegative(json_path(record, "value"))
+        value = number_or_none(json_path(record, "value"), nonnegative=True)
         if value is None:
             unknown.append(str(number))
         else:
@@ -642,7 +642,7 @@ def _validate_evaluation_detail(detail: object) -> EvaluationDetail:
     for group in groups:
         if not isinstance(group, Mapping) or set(group) != {"value", "trials"}:
             raise ValueError("confound evaluation_point value group is malformed")
-        value = finite_nonnegative(group["value"])
+        value = number_or_none(group["value"], nonnegative=True)
         trials = _trial_numbers(group["trials"], label="evaluation_point trials")
         if value is None or not trials:
             raise ValueError("confound evaluation_point value group is malformed")
@@ -698,7 +698,7 @@ def _validate_tie_detail(detail: object) -> TieDetail:
     if not isinstance(detail, Mapping) or set(detail) != fields:
         raise ValueError(f"confound tie evidence must hold {', '.join(sorted(fields))}")
     noisy, pooled_sd, df = detail["within_noise"], detail["pooled_sd"], detail["df"]
-    sd = finite_nonnegative(pooled_sd)
+    sd = number_or_none(pooled_sd, nonnegative=True)
     if pooled_sd is not None and sd is None:
         raise ValueError("confound tie pooled_sd is not a finite non-negative number")
     if df is not None and (type(df) is not int or df < 1):

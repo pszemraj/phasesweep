@@ -22,7 +22,7 @@ from phasesweep.engine.state import (
     _stopped_before_launch,
     constraint_attr,
 )
-from phasesweep.runtime.json import JsonObject, float_or_none
+from phasesweep.runtime.json import JsonObject, number_or_none
 
 
 def selection_bounds(metric: Metric, constraints: Iterable[Constraint]) -> JsonObject:
@@ -99,7 +99,7 @@ def recorded_constraints(
     return {
         constraint.name: value
         for constraint in experiment.constraints
-        if (value := float_or_none(trial.user_attrs.get(constraint_attr(constraint.name))))
+        if (value := number_or_none(trial.user_attrs.get(constraint_attr(constraint.name))))
         is not None
     }
 

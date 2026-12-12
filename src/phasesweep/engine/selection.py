@@ -99,7 +99,7 @@ from phasesweep.errors import (
 )
 from phasesweep.evidence.models import MlflowExtractor
 from phasesweep.runtime.commands import compose_trainer_input, trial_substitutions
-from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_map
+from phasesweep.runtime.json import JsonObject, JsonValue, json_map, number_or_none
 from phasesweep.runtime.terminal import (
     PhaseWarning,
     display_path,
@@ -496,7 +496,7 @@ def _configured_end(param: SearchParam, value: float, *, upper: bool) -> tuple[f
         non-numeric categorical choices.
     """
     if isinstance(param, CategoricalParam):
-        choices = [float_or_none(choice) for choice in param.choices]
+        choices = [number_or_none(choice) for choice in param.choices]
         numbers = [choice for choice in choices if choice is not None]
         if len(numbers) != len(choices):
             return None
@@ -529,12 +529,12 @@ def _edge_advisory(
     clauses: list[str] = []
     remedies: dict[str, None] = {}
     for name, param in phase.search_space.items():
-        value = float_or_none(params.get(name))
+        value = number_or_none(params.get(name))
         tried = sorted(
             {
                 number
                 for trial in finished
-                if (number := float_or_none(trial.params.get(name))) is not None
+                if (number := number_or_none(trial.params.get(name))) is not None
             }
         )
         if value is None or len(tried) < 3 or value not in (tried[0], tried[-1]):

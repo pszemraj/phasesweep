@@ -26,9 +26,9 @@ from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
-    float_or_none,
     json_object,
     json_required,
+    number_or_none,
 )
 from phasesweep.runtime.terminal import (
     GAP,
@@ -62,7 +62,7 @@ def _number_text(value: JsonValue) -> str:
     :param JsonValue value: The row's value, ``None`` when no number was recorded.
     :return str: Terminal text for the cell.
     """
-    number = float_or_none(value)
+    number = number_or_none(value)
     return "-" if number is None else objective_text(number)
 
 
@@ -112,7 +112,7 @@ def _by_params(
             elif isinstance(param, CategoricalParam):
                 choice = next((i for i, item in enumerate(param.choices) if item == value), None)
                 ordered.append((1, 0.0, "") if choice is None else (0, float(choice), ""))
-            elif (number := float_or_none(value)) is not None:
+            elif (number := number_or_none(value)) is not None:
                 ordered.append((0, number, ""))
             else:
                 ordered.append((0, 0.0, str(value)))
@@ -123,7 +123,7 @@ def _by_params(
     for key in keys:
         present = [params[index][key] for index in order if key in params[index]]
         cells = (param_text(params[i][key]) if key in params[i] else "-" for i in order)
-        numeric = bool(present) and all(float_or_none(value) is not None for value in present)
+        numeric = bool(present) and all(number_or_none(value) is not None for value in present)
         columns.append(_Column(key, tuple(cells), numeric))
     return order, columns
 
@@ -208,7 +208,7 @@ def _trial_lines(
         if name.startswith(OBSERVED_PREFIX)
     )
     columns.append(_Column("state", tuple(str(row["state"]) for row in rows), numeric=False))
-    times = [float_or_none(row["duration_s"]) for row in rows]
+    times = [number_or_none(row["duration_s"]) for row in rows]
     cells = tuple("-" if time is None else duration_text(time) for time in times)
     columns.append(_Column("time", cells, numeric=True))
     if _RERUN_OF_COLUMN in table.columns:

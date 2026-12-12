@@ -12,13 +12,7 @@ from pathlib import Path
 from typing import NamedTuple, Protocol, TypedDict
 
 from phasesweep.evidence.history import merge_attempt_histories
-from phasesweep.runtime.json import (
-    JsonObject,
-    finite_nonnegative,
-    float_or_none,
-    json_list,
-    json_required,
-)
+from phasesweep.runtime.json import JsonObject, json_list, json_required, number_or_none
 from phasesweep.runtime.remote_worker import (
     error_chain,
     http_status,
@@ -273,7 +267,7 @@ def poll_wandb_summary(
         raise WandbRunMissingError(run_id)
     if response.get("status") == "nothing_to_score":
         raise WandbNothingToScoreError(run_id, json_required(response["cause"], str, label="cause"))
-    waited = finite_nonnegative(response.get("waited_seconds"))
+    waited = number_or_none(response.get("waited_seconds"), nonnegative=True)
     if response.get("status") == "missing_keys":
         missing = json_list(response.get("missing"), str)
         available = json_list(response.get("available"), str)
@@ -375,7 +369,7 @@ def locate_wandb_position(
     )
     if result.timed_out or response.get("status") != "position":
         return None
-    return finite_nonnegative(response.get("value"))
+    return number_or_none(response.get("value"), nonnegative=True)
 
 
 def _history_position(
@@ -406,7 +400,7 @@ def _history_position(
         summary = run.summary_metrics
         if not summary:
             return False, None
-        last_step = finite_nonnegative(summary.get("_step"))
+        last_step = number_or_none(summary.get("_step"), nonnegative=True)
         if last_step is None:
             return True, None
         indexed = _last_history_step(run)
@@ -450,10 +444,10 @@ def _history_position(
         final_position: int | float | None = None
         for row in rows:
             if series != metric_key:
-                position = finite_nonnegative(row.get(axis))
+                position = number_or_none(row.get(axis), nonnegative=True)
                 continue
             final_value = None
-            final_position = finite_nonnegative(row.get(axis))
+            final_position = number_or_none(row.get(axis), nonnegative=True)
             logged = _metric_number(row[series])
             if logged is None or not math.isfinite(logged):
                 continue
@@ -563,7 +557,7 @@ def _metric_number(value: object) -> float | None:
     """
     if isinstance(value, str) and value in {"NaN", "Infinity", "-Infinity"}:
         return float(value)
-    return float_or_none(value)
+    return number_or_none(value)
 
 
 def _attempt_series(
@@ -579,11 +573,16 @@ def _attempt_series(
     """
     # Before a trainer first logs its axis, its measurements belong to that first position.
     progress = next(
-        (value for row in rows if (value := finite_nonnegative(row.get(axis))) is not None), None
+        (
+            value
+            for row in rows
+            if (value := number_or_none(row.get(axis), nonnegative=True)) is not None
+        ),
+        None,
     )
     points = []
     for row in rows:
-        if (value := finite_nonnegative(row.get(axis))) is not None:
+        if (value := number_or_none(row.get(axis), nonnegative=True)) is not None:
             progress = value
         if series not in row or (metric := _metric_number(row[series])) is None:
             continue
@@ -658,7 +657,7 @@ def _read_history(run: _Run, *, fields: set[str], deadline: float) -> list[dict[
             raise TimeoutError("W&B history read expired.")
         served += 1
         last_step = row.get("_step")
-        if fields and finite_nonnegative(last_step) is not None:
+        if fields and number_or_none(last_step, nonnegative=True) is not None:
             kept = {key: row[key] for key in fields if row.get(key) is not None}
             if kept:
                 rows.append(kept)
@@ -885,7 +884,7 @@ def _poll_wandb_summary(
         """
         summary = run.summary_metrics
         indexed = _last_history_step(run)
-        if not summary or finite_nonnegative(summary.get("_step")) != indexed:
+        if not summary or number_or_none(summary.get("_step"), nonnegative=True) != indexed:
             return False
         count = _row_count(run)
         if count is None:
@@ -1134,7 +1133,7 @@ def _last_history_step(run: object) -> int | float | None:
     keys = index.get("keys")
     if not isinstance(keys, Mapping) or not keys:
         return None
-    return finite_nonnegative(index.get("lastStep"))
+    return number_or_none(index.get("lastStep"), nonnegative=True)
 
 
 def _row_count(run: object) -> int | None:

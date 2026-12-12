@@ -130,9 +130,9 @@ from phasesweep.evidence.models import EXTRACTOR_KINDS
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
-    float_or_none,
     json_object,
     json_required,
+    number_or_none,
 )
 
 log = logging.getLogger(__name__)
@@ -1441,7 +1441,7 @@ _CORE_TRIAL_COLUMNS: tuple[
     ("state", _trial_count_state),
     ("value", lambda trial, _: trial.value),
     ("params", lambda trial, _: dict(trial.params)),
-    ("duration_s", lambda trial, _: float_or_none(trial.user_attrs.get(DURATION_ATTR))),
+    ("duration_s", lambda trial, _: number_or_none(trial.user_attrs.get(DURATION_ATTR))),
     (
         "trial_dir",
         lambda trial, _: None if (path := _recorded_trial_dir(trial)) is None else str(path),
@@ -1543,7 +1543,7 @@ def _trial_table(
         if reruns:
             row[_RERUN_OF_COLUMN] = sources[trial.number]
         for name in observed:
-            row[name] = float_or_none(trial.user_attrs.get(name))
+            row[name] = number_or_none(trial.user_attrs.get(name))
         if has_reason:
             row["reason"] = reasons[trial.number]
         row[_WINNER_COLUMN] = "*" if _stands_under_winner(trial, standing) else ""
@@ -1607,7 +1607,7 @@ def _repeat_group_views(
             if trial.state != optuna.trial.TrialState.COMPLETE:
                 continue
             for name, raw in trial.user_attrs.items():
-                value = float_or_none(raw)
+                value = number_or_none(raw)
                 if name.startswith(OBSERVED_PREFIX) and value is not None and math.isfinite(value):
                     observations.setdefault(name[len(OBSERVED_PREFIX) :], []).append(value)
         group = eligible.get(label)

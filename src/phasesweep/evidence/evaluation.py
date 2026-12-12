@@ -64,10 +64,10 @@ from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
     canonical_json_sha256,
-    finite_nonnegative,
     json_float,
     json_object,
     json_path,
+    number_or_none,
     strict_json_loads,
     versioned_object,
 )
@@ -742,8 +742,9 @@ def _extract_json_envelope(
         position: int | float | None = step
     else:
         reported = evaluation.get("progress")
-        position = finite_nonnegative(
-            reported.get(cfg.evaluation_axis) if isinstance(reported, dict) else None
+        position = number_or_none(
+            reported.get(cfg.evaluation_axis) if isinstance(reported, dict) else None,
+            nonnegative=True,
         )
         if position is None:
             raise ExtractorError(

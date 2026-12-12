@@ -21,12 +21,7 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, UnsafeProcessClea
 from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import supervisor as _supervisor
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import (
-    finite_nonnegative,
-    json_text,
-    strict_json_loads,
-    versioned_object,
-)
+from phasesweep.runtime.json import json_text, number_or_none, strict_json_loads, versioned_object
 from phasesweep.runtime.reaper import (
     _KILL_GRACE_SECONDS,
     PROCESS_IDENTITY_FILE,
@@ -294,7 +289,7 @@ def read_attempt_lifecycle(
     if cleanup_confirmed is not None and not isinstance(cleanup_confirmed, bool):
         raise ValueError(f"Attempt lifecycle field 'cleanup_confirmed' is invalid at {path}.")
     recorded_duration = payload.get("duration_seconds")
-    duration = None if recorded_duration is None else finite_nonnegative(recorded_duration)
+    duration = number_or_none(recorded_duration, nonnegative=True)
     if recorded_duration is not None and duration is None:
         raise ValueError(f"Attempt lifecycle field 'duration_seconds' is invalid at {path}.")
     return AttemptLifecycle(

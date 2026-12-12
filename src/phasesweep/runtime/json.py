@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import numbers
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypeVar
 
@@ -88,32 +89,28 @@ def strict_json_loads(text: str) -> JsonValue:
     return json_value(decoded)
 
 
-def finite_nonnegative(value: object) -> int | float | None:
-    """Return a finite, nonnegative JSON number or None, excluding booleans.
+def number_or_none(
+    value: object, *, nonnegative: bool = False, real_scalar: bool = False
+) -> int | float | None:
+    """Read a non-boolean number from JSON or a trainer's real scalar.
 
-    Integers stay exact because evaluation-axis grouping relies on it.
-
-    :param object value: Candidate number, such as an evaluation position or a duration.
-    :return int | float | None: The number unchanged, or None for an unsupported value.
+    :param object value: Candidate number.
+    :param bool nonnegative: Require finite, nonnegative quantities and keep exact counts.
+    :param bool real_scalar: Accept Python and NumPy real scalars, preserving integral values.
+    :return int | float | None: A float by default, an integer where preserved, or None on failure.
     """
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, int | float) and not (real_scalar and isinstance(value, numbers.Real)):
         return None
     try:
-        return value if math.isfinite(value) and value >= 0 else None
-    except OverflowError:
-        return None
-
-
-def float_or_none(value: object) -> float | None:
-    """Return a non-boolean number as a float, or None when it is not one.
-
-    :param object value: A recorded param, a configured choice or a trial user attr.
-    :return float | None: The value as a float, or None for a non-number or an overflowing int.
-    """
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    try:
-        return float(value)
+        if (real_scalar or nonnegative) and isinstance(value, numbers.Integral):
+            number: int | float = int(value)
+        else:
+            number = float(value)
+        if nonnegative and (not math.isfinite(number) or number < 0):
+            return None
+        return number
     except OverflowError:
         return None
 
@@ -127,7 +124,7 @@ def json_float(value: object, *, label: str, finite: bool = False) -> float:
     :raises ValueError: The value is not a representable number or fails the finiteness check.
     :return float: The value as a float.
     """
-    number = float_or_none(value)
+    number = number_or_none(value)
     if finite and (number is None or not math.isfinite(number)):
         raise ValueError(f"{label} is not a finite number")
     if number is None:

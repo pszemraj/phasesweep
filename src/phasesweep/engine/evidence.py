@@ -71,12 +71,7 @@ from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
 )
-from phasesweep.runtime.json import (
-    JsonObject,
-    RecordFormatError,
-    finite_nonnegative,
-    versioned_object,
-)
+from phasesweep.runtime.json import JsonObject, RecordFormatError, number_or_none, versioned_object
 from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )
@@ -372,7 +367,7 @@ def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mappi
         return False
     if record["value"] is None:
         return nullable
-    return finite_nonnegative(record["value"]) is not None
+    return number_or_none(record["value"], nonnegative=True) is not None
 
 
 def _verify_objective_source_evidence(
