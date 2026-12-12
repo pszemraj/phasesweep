@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -67,6 +67,7 @@ from phasesweep.mcp.errors import (
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
     RunStateUnknownError,
+    RunsUnderAnotherRootError,
     StateDirChangedError,
     SweepsRunningError,
     UnknownExperimentError,
@@ -451,6 +452,13 @@ class PhaseSweepMCP:
             run = outside.run_payload(None)
         else:
             run = self._run_payload(handle) if handle is not None else None
+        if (
+            run is None
+            and root is not None
+            and self._runs.latest_run_for(experiment_id, None) is not None
+        ):
+            # "Not found" would deny runs the ID has under the root its entry named before.
+            raise RunsUnderAnotherRootError(experiment_id)
         return {
             "experiment_id": experiment_id,
             "found": run is not None,
@@ -501,7 +509,8 @@ class PhaseSweepMCP:
         """
         registry, refusal = self._refresh_registry()
         if (entry := outside_sweep_entry(registry, run_id)) is not None:
-            result = outside_status(entry)
+            with self._naming_runs_elsewhere(entry.id):
+                result = outside_status(entry)
             result["catalog_status"] = self._catalog_status(refusal)
             return result
         read = self._read_result(run_id, registry, refusal)
@@ -708,6 +717,24 @@ class PhaseSweepMCP:
             return "none"
         return entry.visible_params if entry.artifact_root == root else "none"
 
+    @contextlib.contextmanager
+    def _naming_runs_elsewhere(self, experiment_id: str) -> Iterator[None]:
+        """Replace "never run" for an ID whose MCP runs wrote to another artifact root.
+
+        The entry's root changes when its ``workdir`` is edited or a symlink is repointed. Its
+        earlier runs then belong to the other root, and the ID has still run.
+
+        :param str experiment_id: Catalog id passed as the run id.
+        :raises RunsUnderAnotherRootError: Nothing ran at the current root, but MCP runs exist.
+        :return Iterator[None]: Context covering a read that can find nothing.
+        """
+        try:
+            yield
+        except NeverRunError:
+            if self._runs.latest_run_for(experiment_id, None) is None:
+                raise
+            raise RunsUnderAnotherRootError(experiment_id) from None
+
     def winners(self, run_id: str) -> JsonObject:
         """Return a run's phase winners under its parameter visibility policy.
 
@@ -716,9 +743,10 @@ class PhaseSweepMCP:
         """
         registry, refusal = self._refresh_registry()
         if (entry := outside_sweep_entry(registry, run_id)) is not None:
-            result = outside_winners(
-                entry, lambda: self._current_visible_params(entry.id, entry.artifact_root)
-            )
+            with self._naming_runs_elsewhere(entry.id):
+                result = outside_winners(
+                    entry, lambda: self._current_visible_params(entry.id, entry.artifact_root)
+                )
             result["catalog_status"] = self._catalog_status(refusal)
             return result
         read = self._read_result(run_id, registry, refusal)
@@ -968,8 +996,9 @@ class PhaseSweepMCP:
         registry, _refusal = self._refresh_registry()
         if (entry := outside_sweep_entry(registry, run_id)) is not None:
             # As the reads do, so an experiment that never ran is not called a sweep on disk.
-            if not probe_outside_sweep(entry).found:
-                raise NeverRunError(run_id)
+            with self._naming_runs_elsewhere(entry.id):
+                if not probe_outside_sweep(entry).found:
+                    raise NeverRunError(run_id)
             raise OutsideSweepCancelRefusedError(run_id)
         handle = self._require_run_handle(run_id)
         # A decataloged run keeps its launch-time permission; an entry that failed to load

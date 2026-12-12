@@ -49,6 +49,7 @@ from phasesweep.mcp.errors import (
     OutsideSweepCancelRefusedError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
+    RunsUnderAnotherRootError,
 )
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus, ends_like_minted_run_id
@@ -877,9 +878,11 @@ def test_latest_run_and_visibility_follow_the_launch_root(
             write_experiment_config(config, changed)
     restarted, _, _ = make_mcp_app(catalog)
     for server in (app, restarted):
-        assert server.latest_run("srv")["found"] is False
-        with pytest.raises(NeverRunError):
-            server.status("srv")
+        # The ID has run, so neither read calls it never run; each says where its runs are.
+        for read in (server.latest_run, server.status, server.winners, server.cancel):
+            with pytest.raises(RunsUnderAnotherRootError, match="readable by its run ID") as moved:
+                read("srv")
+            assert str(tmp_path) not in str(moved.value)
         result = GetRunResultsResult.model_validate(server.winners(run_id))
         assert result.phases[0].params == {"lr": "<redacted>"}
         assert result.published_config_matches_current is None
