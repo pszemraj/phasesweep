@@ -340,7 +340,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
         "FAIL: a retry or a corrected reading continues there"
     )
     assert kept["trial_00098__orphan"] == "no trial in the ledger names it"
-    assert kept["trial_00099__link"] == "a symlink, which prune never follows"
+    assert kept["trial_00099__link"] == "a symlink, which prune never deletes"
 
     (tmp_path / "repeats").mkdir()
     repeated = _experiment(
@@ -963,8 +963,12 @@ def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: 
     assert {row.params["x"]: row.value for row in _rows(corrected)} == {1: -1.0, 2: None, 3: -3.0}
 
 
+@pytest.mark.parametrize("relocated", [False, True])
 def test_prune_keeps_the_directories_a_winners_checkpoint_link_reaches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    relocated: bool,
 ) -> None:
     """A loser a kept link points into is kept, and so is the loser a link of the kept loser
     points into; the report names each link, and the remaining loser is deleted."""
@@ -977,7 +981,12 @@ def test_prune_keeps_the_directories_a_winners_checkpoint_link_reaches(
     ]
     checkpoint = _directory(winner) / "ckpt.bin"
     checkpoint.unlink()
-    checkpoint.symlink_to(Path("..") / _directory(linked).name / "ckpt.bin")
+    if relocated:
+        checkpoint.symlink_to(_directory(linked) / "ckpt.bin")
+        target = _directory(winner).rename(tmp_path / "ssd")
+        _directory(winner).symlink_to(target, target_is_directory=True)
+    else:
+        checkpoint.symlink_to(Path("..") / _directory(linked).name / "ckpt.bin")
     (_directory(linked) / "base.bin").symlink_to(Path("..") / _directory(chained).name / "ckpt.bin")
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     capsys.readouterr()

@@ -172,13 +172,15 @@ def _refuse_unlisted(error: OSError) -> None:
     ) from error
 
 
-def _tree_size(path: Path, links: set[Path] | None = None) -> int:
-    """Sum the allocated sizes of a directory tree's entries, without following symlinks.
+def _tree_size(path: Path, links: set[Path] | None = None, *, trial_root: bool = False) -> int:
+    """Sum the allocated sizes of a directory tree's entries, skipping nested symlinks.
 
     A file hard-linked under several names in the tree occupies its blocks once, so it counts once.
 
     :param Path path: The directory, or a leftover entry of any kind.
     :param set[Path] | None links: Collect symlinks in a kept entry during the same walk.
+    :param bool trial_root: Inspect a ledger-owned directory even if its root was moved
+        behind a symlink, defaults to False.
     :raises PruneRefusedError: A directory in the tree could not be listed.
     :return int: Allocated bytes of the tree's distinct inodes; a vanished entry counts nothing.
     """
@@ -188,11 +190,12 @@ def _tree_size(path: Path, links: set[Path] | None = None) -> int:
         return 0
     total = status.st_blocks * 512
     seen = {(status.st_dev, status.st_ino)}
-    # ``os.walk`` follows a link given as its top, whatever ``followlinks`` says.
     if not S_ISDIR(status.st_mode):
         if links is not None and S_ISLNK(status.st_mode):
             links.add(path)
-        return total
+        # os.walk follows the top link regardless of followlinks.
+        if not (trial_root and S_ISLNK(status.st_mode) and path.is_dir()):
+            return total
     for root, directories, files in os.walk(path, followlinks=False, onerror=_refuse_unlisted):
         for name in (*directories, *files):
             try:
@@ -490,7 +493,7 @@ def _phase_plan(
             continue
         rows = found.rows.get(name, [])
         if S_ISLNK(mode):
-            kept: str | None = "a symlink, which prune never follows"
+            kept: str | None = "a symlink, which prune never deletes"
         elif name in found.kept:
             kept = found.kept[name]
         elif name in winners:
@@ -503,7 +506,7 @@ def _phase_plan(
             kept = "not a directory"
         else:
             kept = None
-        size = _tree_size(path, kept_links if kept is not None else None)
+        size = _tree_size(path, kept_links if kept is not None else None, trial_root=bool(rows))
         if kept is not None:
             entries.append(PruneEntry(path, opener, size, kept))
             continue
