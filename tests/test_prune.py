@@ -817,6 +817,41 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
+def test_prune_keeps_changed_files_measured_only_by_a_sibling(tmp_path: Path) -> None:
+    """A corrected sibling metric must still see the loser that would win the new reading."""
+    experiment = _experiment(
+        tmp_path,
+        n_trials=2,
+        search_space={"x": IntParam(type="int", low=1, high=2)},
+        sampler=Sampler(type="grid", seed=1),
+    )
+    (loser,) = _losers(experiment)
+    for row in _rows(experiment):
+        loss = row.params["x"]
+        (_directory(row) / "eval.json").write_text(json.dumps({"loss": loss, "corrected": -loss}))
+    sibling = experiment.model_copy(
+        update={
+            "metric": Metric(extractor=JsonExtractor(type="json", path="eval.json", key="loss"))
+        }
+    )
+    assert run_experiment(sibling)["p"].metric == 1
+    result = _directory(loser) / "eval.json"
+    result.write_text(json.dumps({**json.loads(result.read_text()), "notes": "checked"}))
+    _prune(experiment)
+    assert not _directory(loser).exists()
+    corrected = experiment.model_copy(
+        update={
+            "metric": Metric(
+                extractor=JsonExtractor(type="json", path="eval.json", key="corrected")
+            )
+        }
+    )
+    with pytest.raises(
+        TrialEvidenceMissingError, match="would select trial .*whose directory .* is gone"
+    ):
+        run_experiment(corrected)
+
+
 def test_prune_keeps_an_interrupted_extension_beyond_the_saved_target(tmp_path: Path) -> None:
     """A shorter reading's bounds cannot establish the winner of an interrupted extension."""
     grid = {

@@ -775,7 +775,9 @@ def _retain_results(
     attempt_dir = _attempt_dir(entry.path.parent, launch.attempt_id)
     # Gates that test artifacts without reading a value from them stay with the directory.
     paths = read_paths(experiment, phase) | read_paths(producing, producing.phase(phase.name))
-    values = entry.recorded_gate_values | {path.relative for path in paths if path.kind == "value"}
+    values = {path.relative for path in paths if path.kind == "value"}
+    values.update(entry.recorded_gate_values)
+    values.update(item.path for item in entry.recorded if item.attempt_id == launch.attempt_id)
     for relative in sorted(values):
         try:
             source = trial_file(entry.path, attempt_dir, relative)
