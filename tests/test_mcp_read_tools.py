@@ -886,8 +886,9 @@ def test_latest_run_and_visibility_follow_the_launch_root(
 
 
 @pytest.mark.integration
-def test_repointed_workdir_cannot_borrow_another_id_visibility(tmp_path: Path) -> None:
-    """A running server rechecks root aliases even when neither YAML file changed."""
+@pytest.mark.parametrize("alias", ["workdir", "journal"])
+def test_repointed_workdir_cannot_borrow_another_id_visibility(tmp_path: Path, alias: str) -> None:
+    """A running server rechecks both namespaces even when neither YAML file changed."""
     experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path)).model_copy(
         update={"storage": "auto"}
     )
@@ -907,15 +908,21 @@ def test_repointed_workdir_cannot_borrow_another_id_visibility(tmp_path: Path) -
     )
     app, _, _ = make_mcp_app(catalog)
     assert app.latest_run("public")["found"] is False
-    link.unlink()
-    link.symlink_to(_experiment_dir(experiment).parent, target_is_directory=True)
+    if alias == "journal":
+        link = _experiment_dir(other) / "study.journal"
+        link.parent.mkdir(exist_ok=True)
+        link.symlink_to(_experiment_dir(experiment) / "study.journal")
+    else:
+        link.unlink()
+        link.symlink_to(_experiment_dir(experiment).parent, target_is_directory=True)
     with pytest.raises(CatalogEntryInvalidError):
         app.winners("public")
     private = app.winners("private")
     assert private["catalog_status"]["stale"] is True
     assert private["phases"][0]["params"] == {"lr": "<redacted>"}
     link.unlink()
-    link.symlink_to(target, target_is_directory=True)
+    if alias == "workdir":
+        link.symlink_to(target, target_is_directory=True)
     assert app.latest_run("public")["catalog_status"]["stale"] is False
 
 

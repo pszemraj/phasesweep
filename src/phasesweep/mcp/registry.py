@@ -56,7 +56,6 @@ from phasesweep.runtime.files import (
     file_sha256,
     journal_file_path,
     require_supported_runtime,
-    storage_locator,
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.reaper import (
@@ -190,6 +189,7 @@ class RegisteredExperiment:
     config_sha256: str
     experiment: Experiment
     artifact_root: str  # Resolved when checking for catalog aliases.
+    journal: Path
     description: str
     allow_launch: bool
     allow_cancel: bool
@@ -206,13 +206,18 @@ class RegisteredExperiment:
             and self._cwd_source.resolve() == self.cwd
         )
 
-    def root_unchanged(self) -> bool:
-        """Check that this entry still points at the tree that passed the alias check.
+    def namespaces_unchanged(self) -> bool:
+        """Check that this entry still addresses the tree and study checked for aliases.
 
-        :return bool: False if the root moved or can no longer be resolved.
+        :return bool: False if either path moved or can no longer be resolved.
         """
         try:
-            return _artifact_root_identity(self.experiment) == self.artifact_root
+            storage = self.experiment.resolved_storage
+            return (
+                _artifact_root_identity(self.experiment) == self.artifact_root
+                and storage is not None
+                and journal_file_path(storage) == self.journal
+            )
         except (OSError, RuntimeError):
             return False
 
@@ -397,7 +402,8 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
         raise CatalogError(
             f"{entry.id!r}: invalid config {cfg_path}: {exc}", suggestion=invalid_config_fix
         ) from exc
-    if not config.persistent:
+    storage = config.resolved_storage
+    if storage is None:
         raise CatalogError(
             f"{entry.id!r}: storage must be persistent",
             suggestion="set storage: auto (a ledger at <workdir>/<experiment>/study.journal)",
@@ -424,6 +430,7 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
         config_sha256=config_sha256,
         experiment=config,
         artifact_root=_artifact_root_identity(config),
+        journal=journal_file_path(storage),
         description=entry.description,
         allow_launch=entry.allow.launch,
         allow_cancel=entry.allow.cancel,
@@ -454,7 +461,7 @@ def _alias_refusal(other: str, entry_id: str, kind: str, namespace: str) -> Cata
 def _claim_catalog_entry_identity(
     loaded: RegisteredExperiment,
     namespace_owners: dict[str, str],
-    storage_owners: dict[str, str],
+    storage_owners: dict[tuple[Path, str], str],
 ) -> None:
     """Claim one entry's engine namespaces, rejecting aliases across catalog ids.
 
@@ -462,7 +469,7 @@ def _claim_catalog_entry_identity(
 
     :param RegisteredExperiment loaded: Validated catalog entry to claim.
     :param dict[str, str] namespace_owners: Catalog ids keyed by output namespace.
-    :param dict[str, str] storage_owners: Catalog ids keyed by Optuna study namespace.
+    :param dict[tuple[Path, str], str] storage_owners: Catalog ids keyed by Optuna study namespace.
     :raises CatalogError: If another catalog id already governs either namespace.
     """
     namespace = loaded.artifact_root
@@ -470,14 +477,12 @@ def _claim_catalog_entry_identity(
     if other is not None:
         raise _alias_refusal(other, loaded.id, "experiment output", namespace)
 
-    storage = loaded.experiment.resolved_storage
-    if storage is not None:
-        storage_key = f"{storage_locator(storage)}::{loaded.experiment.experiment}"
-        other = storage_owners.get(storage_key)
-        if other is not None:
-            study = f"{loaded.experiment.experiment!r} on {journal_file_path(storage)}"
-            raise _alias_refusal(other, loaded.id, "study", study)
-        storage_owners[storage_key] = loaded.id
+    storage_key = (loaded.journal, loaded.experiment.experiment)
+    other = storage_owners.get(storage_key)
+    if other is not None:
+        study = f"{loaded.experiment.experiment!r} on {loaded.journal}"
+        raise _alias_refusal(other, loaded.id, "study", study)
+    storage_owners[storage_key] = loaded.id
     namespace_owners[namespace] = loaded.id
 
 
@@ -536,7 +541,7 @@ def _load_catalog_entries(
     seen: set[str] = set()
     # Catalog IDs cannot share an engine namespace or storage identity.
     namespace_owners: dict[str, str] = {}
-    storage_owners: dict[str, str] = {}
+    storage_owners: dict[tuple[Path, str], str] = {}
     for entry in catalog.experiments:
         allow = entry.allow
         granted = (
@@ -718,7 +723,7 @@ class Registry:
             return all(
                 item.paths_unchanged()
                 and file_sha256(item.config_path) == item.config_sha256
-                and item.root_unchanged()
+                and item.namespaces_unchanged()
                 for item in self._items.values()
             )
         except (OSError, RuntimeError):
@@ -729,7 +734,7 @@ class Registry:
 
         :param str experiment_id: Agent-visible catalog id.
         :return RegisteredExperiment: Validated registry entry for the id.
-        :raises CatalogEntryInvalidError: If the entry failed to load or its root moved.
+        :raises CatalogEntryInvalidError: If the entry failed to load or its root or journal moved.
         :raises UnknownExperimentError: If no catalog entry has that id.
         """
         if any(failure.experiment_id == experiment_id for failure in self.failures):
@@ -739,8 +744,8 @@ class Registry:
         except KeyError:
             raise UnknownExperimentError(experiment_id) from None
         # A refused reload still serves the previous registry. Its permissions apply
-        # only to the root that passed the alias check.
-        if not entry.root_unchanged():
+        # only to the namespaces that passed the alias check.
+        if not entry.namespaces_unchanged():
             raise CatalogEntryInvalidError(experiment_id)
         return entry
 
