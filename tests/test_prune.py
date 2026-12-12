@@ -797,10 +797,11 @@ def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(tmp_path:
     assert (winner / "checkpoint" / "weights").read_bytes() == b"model"
 
 
+@pytest.mark.parametrize("relocate_phase", [False, True])
 def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_published(
-    tmp_path: Path,
+    tmp_path: Path, relocate_phase: bool
 ) -> None:
-    """A phase removed from the config before it published keeps its trial directories on disk, so the directory a checkpoint link from one of them points into is kept."""
+    """A removed phase's checkpoint links still protect their targets through a symlinked phase directory."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -829,7 +830,12 @@ def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_publis
     experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[p, q])
     with pytest.raises(PhaseSweepError):
         run_experiment(experiment)
-    checkpoint = next(tmp_path.glob("runs/t/q/trial_00000__*/checkpoint"))
+    phase_dir = _phase_dir(experiment, q.name)
+    if relocate_phase:
+        relocated = tmp_path / "relocated-phase"
+        phase_dir.rename(relocated)
+        phase_dir.symlink_to(relocated, target_is_directory=True)
+    checkpoint = next(phase_dir.glob("trial_00000__*/checkpoint"))
     assert checkpoint.read_bytes() == b"model"
 
     plan = _prune(experiment.model_copy(update={"phases": [p]}))

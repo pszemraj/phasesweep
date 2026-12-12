@@ -618,7 +618,7 @@ def _keep_linked_directories(
     }
     with contextlib.suppress(FileNotFoundError):
         for entry in experiment_dir.iterdir():
-            if entry.is_dir() and not entry.is_symlink():
+            if entry.is_dir():
                 artifact_paths.setdefault(entry.name, set())
     inspected_trees: set[Path] = set()
     for phase_name, readers in artifact_paths.items():
