@@ -179,6 +179,9 @@ def test_cuda_discovery_fails_when_nvidia_smi_is_broken_on_gpu_host(
         pytest.param("GPU-unresolved", ["0"], id="uuid"),
         pytest.param("0,-1", ["0"], id="mixed-sentinel"),
         pytest.param(",,,", ["0"], id="no-tokens"),
+        pytest.param(",0", ["0"], id="leading-empty"),
+        pytest.param("0, ,1", ["0", "1"], id="empty-between-indices"),
+        pytest.param("0,", ["0"], id="trailing-empty"),
         pytest.param("0", [], id="missing-inventory"),
     ],
 )
@@ -195,15 +198,17 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
 
     assert f"Ambient CUDA_VISIBLE_DEVICES={ambient!r}" in str(refused.value)
     assert ("nvidia-smi reported no GPU indices" in str(refused.value)) is (not inventory)
-    assert operator_step(refused.value) == (
-        "Unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices."
-    )
     failure = terminal_failure_payload(
         refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    assert (
-        "unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices" in failure["remediation"]
+    step = (
+        "unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices"
+        if inventory
+        else "host shell with GPU access"
     )
+    assert step.casefold() in operator_step(refused.value).casefold()
+    assert step in failure["remediation"]
+    assert "allow_no_gpu_isolation" not in failure["remediation"]
     assert repr(ambient) not in failure["remediation"]
 
 
@@ -241,6 +246,8 @@ def test_configured_cuda_visibility_overrides_ambient_for_pool(monkeypatch) -> N
         pytest.param("03", "are not GPU indices", id="other-spelling"),
         pytest.param("\u0660", "are not GPU indices", id="non-ascii-digit"),
         pytest.param("16", "not in the nvidia-smi inventory", id="absent"),
+        pytest.param(",0", "empty", id="leading-empty"),
+        pytest.param("0,,1", "empty", id="empty-between-indices"),
     ],
 )
 def test_cuda_entries_must_be_listed_indices(
@@ -259,6 +266,19 @@ def test_cuda_entries_must_be_listed_indices(
         assert assignment.lease_fds == ()
     assert "Ambient CUDA_VISIBLE_DEVICES" in caplog.text
     assert list(tmp_path.glob("gpu_*.lock")) == []
+
+
+def test_unresolved_ambient_mask_is_not_an_explicit_cpu_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale shell setting cannot authorize parallel CPU trials without isolation."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(gpu, "_detect_gpu_indices", lambda: [])
+    with pytest.raises(GpuConfigurationError, match="n_jobs=2 but no GPUs detected"):
+        GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])
+    pool = GpuPool.for_phase(make_experiment(n_jobs=2, allow_no_gpu_isolation=True).phases[0])
+    with pool.acquire() as assignment:
+        assert assignment.visible_devices == ""
 
 
 def test_gpu_pool_skips_host_locked_gpu(tmp_path, monkeypatch) -> None:

@@ -190,7 +190,7 @@ phases: list[object] (required)
     allow_partial_grid: bool = false
 
     # ---------- Phase GPU placement ----------
-    # whole_node needs n_jobs 1 and, on Linux, explicit gpu_ids.
+    # whole_node needs n_jobs 1 and explicit gpu_ids for CUDA, including a macOS preview of a Linux device pool.
     # none forbids gpu_ids, and with n_jobs above 1 it needs allow_no_gpu_isolation true.
     # macOS previews use gpu_ids or env.CUDA_VISIBLE_DEVICES without inventory checks. Launches refuse gpu_ids and discover MPS on Apple silicon, none on Intel.
     # On Linux, without gpu_ids the pool is discovered from env.CUDA_VISIBLE_DEVICES, else the controller's ambient CUDA_VISIBLE_DEVICES, else nvidia-smi.

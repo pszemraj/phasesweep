@@ -159,6 +159,15 @@ def _check_indices(tokens: list[str], *, check_inventory: bool = True) -> None:
     :param bool check_inventory: Check these indices against the GPUs ``nvidia-smi`` lists.
     :raises GpuConfigurationError: A token is not an index, ``nvidia-smi`` lists no GPU, or the index is absent.
     """
+    if "" in tokens:
+        raise GpuConfigurationError(
+            "CUDA_VISIBLE_DEVICES must be the empty string, '-1', or a comma-separated "
+            "device list without empty entries."
+        )
+    if "-1" in tokens:
+        raise GpuConfigurationError(
+            "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens."
+        )
     malformed = [token for token in tokens if not _CUDA_INDEX.fullmatch(token)]
     if malformed:
         raise GpuConfigurationError(
@@ -166,6 +175,7 @@ def _check_indices(tokens: list[str], *, check_inventory: bool = True) -> None:
             remediation="Name each GPU by its nvidia-smi index in gpu_ids or CUDA_VISIBLE_DEVICES.",
         )
     if not check_inventory:
+        log.info("CUDA inventory check is deferred to the Linux host.")
         return
     indices = _detect_gpu_indices()
     if not indices:
@@ -277,58 +287,11 @@ class GpuPool:
             # Phase validation refuses a repeat under whole_node, so its world size holds.
             devices = _lease_once([str(index) for index in phase.gpu_ids], phase.name)
             # A macOS preview checks a config for the Linux host, which checks its own inventory.
-            if not macos:
-                _check_indices(devices)
+            _check_indices(devices, check_inventory=not macos)
             _log_pool_size(phase.name, n_jobs, devices, "configured")
             return cls(devices=devices, whole_node=policy == "whole_node")
 
-        user_cvd = cuda_visible_devices
-        if macos and not preview:
-            user_cvd = None
-        elif not macos and user_cvd is None:
-            user_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-        ambient_cvd = cuda_visible_devices is None and user_cvd is not None
-        if user_cvd is not None:
-            tokens = [token.strip() for token in user_cvd.split(",") if token.strip()]
-            if "-1" in tokens and tokens != ["-1"]:
-                if not ambient_cvd:
-                    raise GpuConfigurationError(
-                        "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens."
-                    )
-                _reject_or_warn_ambient_cvd(
-                    phase.name, user_cvd, "mixes the '-1' disable sentinel with device tokens"
-                )
-                tokens = []
-                user_cvd = ""
-            # A value of only commas names nothing. Only empty and '-1' disable CUDA.
-            elif user_cvd.strip() and not tokens:
-                if not ambient_cvd:
-                    raise GpuConfigurationError(
-                        f"Configured CUDA_VISIBLE_DEVICES value {user_cvd!r} is not the empty "
-                        "string, '-1', or a comma-separated device list."
-                    )
-                _reject_or_warn_ambient_cvd(
-                    phase.name, user_cvd, "does not name a device or a supported disable sentinel"
-                )
-                user_cvd = ""
-            visible_tokens = [token for token in tokens if token != "-1"]
-            if visible_tokens:
-                try:
-                    _check_indices(visible_tokens, check_inventory=not macos)
-                except GpuConfigurationError as exc:
-                    if not ambient_cvd:
-                        raise
-                    reason = str(exc).removesuffix(".")
-                    _reject_or_warn_ambient_cvd(
-                        phase.name,
-                        user_cvd,
-                        f"cannot be resolved against the local GPU inventory: {reason}",
-                    )
-                    visible_tokens = []
-                    user_cvd = ""
-        else:
-            visible_tokens = [] if macos else _detect_gpu_indices()
-        if macos and user_cvd is None:
+        if macos and (not preview or cuda_visible_devices is None):
             if platform.machine().lower() in {"arm64", "aarch64"}:
                 devices = ["mps"]
                 _log_pool_size(phase.name, n_jobs, devices, "discovered")
@@ -338,19 +301,55 @@ class GpuPool:
                 return cls(devices=[])
             raise _no_gpus_parallel(n_jobs, host=" on this Intel Mac")
 
+        # Only a macOS preview of a Linux CUDA mask can reach this point without the
+        # explicit indices that define a whole-node trainer's world size.
+        if policy == "whole_node":
+            raise GpuConfigurationError("gpu_policy whole_node needs gpu_ids; list the devices.")
+        user_cvd = cuda_visible_devices
+        if user_cvd is None:
+            user_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        if user_cvd is None:
+            visible_tokens = _detect_gpu_indices()
+        elif user_cvd in ("", "-1"):
+            visible_tokens = []
+        else:
+            # An empty field ends CUDA enumeration. Dropping it could expose a hidden GPU.
+            visible_tokens = [token.strip() for token in user_cvd.split(",")]
+            try:
+                _check_indices(visible_tokens, check_inventory=not macos)
+            except GpuConfigurationError as exc:
+                if cuda_visible_devices is not None:
+                    raise
+                fact = f"Ambient CUDA_VISIBLE_DEVICES={user_cvd!r} cannot be resolved: {exc}"
+                if _nvidia_driver_reports_gpus():
+                    step = UNSET_CUDA_VISIBILITY_STEP
+                    raise AmbientCudaVisibilityError(
+                        fact,
+                        remediation=(
+                            f"Fix nvidia-smi. {_GPU_HOST_ACCESS_HINT}"
+                            if exc.nvidia_smi_blind
+                            else f"{step[0].upper()}{step[1:]}."
+                        ),
+                        nvidia_smi_blind=exc.nvidia_smi_blind,
+                    ) from exc
+                if n_jobs > 1 and not allow_no_gpu:
+                    raise _no_gpus_parallel(n_jobs) from exc
+                log.warning(PhaseWarning(phase.name, f"{fact} Trials get CUDA_VISIBLE_DEVICES=''."))
+                user_cvd = ""
+                visible_tokens = []
+
         devices = _lease_once(visible_tokens, phase.name)
         if not devices:
             # A configured or ambient sentinel ("" / "-1") is a decision, not
             # an absence: pin it so trial environments actually receive the
             # disable even when a narrowed inherit_env drops the ambient value.
-            pinned = user_cvd.strip() if user_cvd is not None else None
-            if pinned is not None:
+            if user_cvd is not None:
                 log.info(
                     "CUDA_VISIBLE_DEVICES exposes no devices; phase will pin "
                     "CUDA_VISIBLE_DEVICES=%r in trial environments without GPU host locks.",
-                    pinned,
+                    user_cvd,
                 )
-                return cls(devices=[], pinned_visible_devices=pinned)
+                return cls(devices=[], pinned_visible_devices=user_cvd)
             if _nvidia_driver_reports_gpus():
                 if not allow_no_gpu:
                     raise GpuConfigurationError(
@@ -381,7 +380,7 @@ class GpuPool:
                 return cls(devices=[])
             raise _no_gpus_parallel(n_jobs)
         _log_pool_size(phase.name, n_jobs, devices, "available")
-        return cls(devices=devices, whole_node=policy == "whole_node")
+        return cls(devices=devices)
 
     def _remaining_seconds(self, deadline: float | None) -> float | None:
         """Return seconds until ``deadline``, or raise when it has expired.
@@ -519,21 +518,6 @@ def _wake_live_pools() -> None:
 
 
 register_shutdown_waker(_wake_live_pools)
-
-
-def _reject_or_warn_ambient_cvd(phase: str, value: str, reason: str) -> None:
-    """Refuse an unusable CUDA mask on a GPU host or warn before pinning an empty one.
-
-    :param str phase: The phase the warning names.
-    :param str value: The ambient value.
-    :param str reason: Why it cannot be used, as a clause that follows the value.
-    :raises AmbientCudaVisibilityError: The NVIDIA driver reports GPUs.
-    """
-    fact = f"Ambient CUDA_VISIBLE_DEVICES={value!r} {reason}"
-    if _nvidia_driver_reports_gpus():
-        step = UNSET_CUDA_VISIBILITY_STEP
-        raise AmbientCudaVisibilityError(f"{fact}.", remediation=f"{step[0].upper()}{step[1:]}.")
-    log.warning(PhaseWarning(phase, f"{fact}; trials get CUDA_VISIBLE_DEVICES=''."))
 
 
 def _log_pool_size(phase: str, n_jobs: int, devices: list[str], source: str) -> None:

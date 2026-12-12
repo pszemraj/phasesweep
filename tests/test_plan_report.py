@@ -59,8 +59,9 @@ def test_validate_and_the_dry_run_show_the_gpu_pool_s_messages_under_each_phase(
         phases=[phase_payload(name="a"), phase_payload(name="b")],
     )
     warning = (
-        "warning: Ambient CUDA_VISIBLE_DEVICES='0,-1' mixes the '-1' disable sentinel with "
-        "device tokens; trials get CUDA_VISIBLE_DEVICES=''."
+        "warning: Ambient CUDA_VISIBLE_DEVICES='0,-1' cannot be resolved: "
+        "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens. "
+        "Trials get CUDA_VISIBLE_DEVICES=''."
     )
     note = (
         "CUDA_VISIBLE_DEVICES exposes no devices; phase will pin CUDA_VISIBLE_DEVICES='' in "

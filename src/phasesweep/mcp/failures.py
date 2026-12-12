@@ -726,7 +726,7 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
     :param str run_id: Run whose log names the unusable setting.
     :return str: The remediation.
     """
-    if isinstance(error, AmbientCudaVisibilityError):
+    if isinstance(error, AmbientCudaVisibilityError) and not error.nvidia_smi_blind:
         return f"The ambient CUDA mask cannot be resolved {_logged(run_id)}. " + _relaunch(
             UNSET_CUDA_VISIBILITY_STEP
         )
@@ -736,13 +736,12 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
         opt_in = "set the phase's `allow_no_gpu_isolation: true` for a CPU-only sweep"
         if error.nvidia_smi_blind:
             # A runner sees the GPUs its server sees; a sandbox around the server hides them.
+            remedy = "run the MCP server from a host shell with GPU access or fix nvidia-smi"
+            if not isinstance(error, AmbientCudaVisibilityError):
+                remedy += " or " + (opt_in if error.opt_in_cures else devices)
             return (
                 "nvidia-smi could not list this host's GPUs, as when the MCP server runs inside "
-                "a sandbox. "
-                + _relaunch(
-                    "run the MCP server from a host shell with GPU access, fix nvidia-smi, or "
-                    + (opt_in if error.opt_in_cures else devices)
-                )
+                "a sandbox. " + _relaunch(remedy)
             )
         if error.opt_in_cures:
             return "A parallel phase found no GPU on this host. " + _relaunch(opt_in)

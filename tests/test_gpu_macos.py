@@ -114,7 +114,7 @@ def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sw
         workdir=str(tmp_path / "runs"),
         phases=[phase_payload(name="train", gpu_policy="whole_node", gpu_ids=[0])],
     )
-    note = "CUDA inventory check for phases 'train' is deferred on macOS."
+    note = "CUDA inventory check is deferred"
 
     assert note in invoke_cli(["validate", str(config)]).output
     run_experiment(load_experiment(config), dry_run=True)
@@ -145,7 +145,22 @@ def test_macos_previews_use_the_configured_cuda_mask(
     for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
         output = invoke_cli(command, env={"COLUMNS": "200"}).output
         assert note in output
+        assert ("CUDA inventory check is deferred" in output) is (mask == "2,0")
         assert "Intel Mac" not in output
+
+
+def test_macos_whole_node_cuda_preview_needs_explicit_gpu_ids(tmp_path: Path) -> None:
+    """An environment mask alone cannot specify a Linux whole-node world size."""
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        env={"CUDA_VISIBLE_DEVICES": "0,1"},
+        phases=[phase_payload(gpu_policy="whole_node")],
+    )
+    for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        result = CliRunner().invoke(cli, command)
+        assert isinstance(result.exception, GpuConfigurationError), result.output
+        assert "whole_node needs gpu_ids" in str(result.exception)
 
 
 @pytest.mark.parametrize(
@@ -156,6 +171,7 @@ def test_macos_previews_use_the_configured_cuda_mask(
         ("\u0660", "are not GPU indices"),
         ("0,-1", "cannot be mixed with visible device tokens"),
         (",,,", "or a comma-separated device list"),
+        ("0,,1", "or a comma-separated device list"),
     ],
 )
 def test_macos_previews_check_configured_cuda_mask_syntax(

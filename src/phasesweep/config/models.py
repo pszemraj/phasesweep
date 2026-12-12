@@ -406,15 +406,6 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
         if bounded and phase.sampler.type == "cmaes" and phase_draws(phase)
     )
     warnings.extend(_baseline_warnings(experiment))
-    explicit_devices = [
-        repr(phase.name) for phase in experiment.phases if phase.gpu_ids is not None
-    ]
-    if sys.platform == "darwin" and explicit_devices:
-        warnings.append(
-            f"CUDA inventory check for phases {', '.join(explicit_devices)} is deferred on macOS. "
-            "Validate and dry runs size the pool from the listed gpu_ids without probing NVIDIA. "
-            "The Linux host checks its inventory, and a run on macOS refuses the list."
-        )
     listed = experiment.execution.inherit_env
     credentials = sorted(
         name
