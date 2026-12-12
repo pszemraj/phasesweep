@@ -498,6 +498,24 @@ def _non_finite_text(constant: str) -> str:
     return f"holds {constant}, which is not a finite number; a diverged run writes it"
 
 
+def _missing_file_step(ctx: TrialContext, trainer_step: str) -> str:
+    """Choose what a missing-file diagnostic says would have made the file exist.
+
+    After a prune only the files an earlier reading read remain, as retained copies, so a
+    missing trial directory explains the missing file and the trainer does not.
+
+    :param TrialContext ctx: The attempt being read.
+    :param str trainer_step: What the trainer must do for the file to exist.
+    :return str: The trainer's step, or the prune rule when the trial directory is gone.
+    """
+    if ctx.trial_dir.is_dir():
+        return trainer_step
+    return (
+        "the trial directory is gone, and `phasesweep prune` keeps copies only of the files "
+        "an earlier reading read"
+    )
+
+
 @contextmanager
 def _trial_json_read_errors(
     ctx: TrialContext, relative: str, target: Path, *, noun: str, trainer_step: str
@@ -524,13 +542,8 @@ def _trial_json_read_errors(
             if noun == "JSON"
             else f"{noun} not found: {target}"
         )
-        if not ctx.trial_dir.is_dir():
-            # After a prune only the files an earlier reading read remain, as retained copies.
-            trainer_step = (
-                "the trial directory is gone, and `phasesweep prune` keeps copies only of the "
-                "files an earlier reading read"
-            )
-        raise _read_failure(ctx, relative, exc)(f"{missing} ({trainer_step})") from exc
+        step = _missing_file_step(ctx, trainer_step)
+        raise _read_failure(ctx, relative, exc)(f"{missing} ({step})") from exc
     except UnicodeError as exc:
         raise _read_failure(ctx, relative, exc)(
             f"{noun} at {target} is not valid UTF-8: {exc}"
@@ -825,9 +838,13 @@ def _extract_log_regex(
     except (TrialPathError, StaleEvidenceError) as exc:
         raise ExtractorError(str(exc)) from exc
     except FileNotFoundError as exc:
+        step = _missing_file_step(
+            ctx,
+            f"the trainer must write `{cfg.file}` under PHASESWEEP_TRIAL_DIR; `stdout.log` and "
+            "`stderr.log` are written automatically",
+        )
         raise _read_failure(ctx, cfg.file, exc)(
-            f"Log file not found: {exc.args[0]} (the trainer must write `{cfg.file}` under "
-            "PHASESWEEP_TRIAL_DIR; `stdout.log` and `stderr.log` are written automatically)"
+            f"Log file not found: {exc.args[0]} ({step})"
         ) from exc
     except OSError as exc:
         raise ExtractorError(f"Could not read log file {cfg.file!r}: {exc}") from exc

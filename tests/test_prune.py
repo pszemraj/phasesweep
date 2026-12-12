@@ -45,6 +45,7 @@ from phasesweep.evidence.models import (
     ArtifactSizeGate,
     JsonEqualsGate,
     JsonExtractor,
+    LogRegexExtractor,
     RequiredFileGate,
 )
 from phasesweep.prune_report import _render_prune_plan
@@ -920,7 +921,17 @@ def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, ch
     assert len(_prune(original).deletions) == 1
 
 
-def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "extractor",
+    [
+        JsonExtractor(type="json", path="other.json", key="loss"),
+        LogRegexExtractor(type="log_regex", file="other.log", pattern=r"loss=(?P<value>\S+)"),
+    ],
+    ids=["json", "log"],
+)
+def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(
+    tmp_path: Path, extractor: JsonExtractor | LogRegexExtractor
+) -> None:
     """A metric moved to a file no earlier reading read fails a pruned trial for that reason.
 
     The trainer did write the file, so the reason names the missing directory and what prune
@@ -938,6 +949,7 @@ def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(tmp_p
         out = Path(args.out)
         out.write_text(json.dumps({"loss": float(args.x)}))
         (out.parent / "other.json").write_text(json.dumps({"loss": float(args.x)}))
+        (out.parent / "other.log").write_text(f"loss={float(args.x)}\\n")
         """,
     )
     grid = {
@@ -949,11 +961,7 @@ def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(tmp_p
     winner = run_experiment(experiment)["p"].trial_number
     losers = {trial.number for trial in _losers(experiment)}
     assert len(_prune(experiment).deletions) == 2
-    moved = experiment.model_copy(
-        update={
-            "metric": Metric(extractor=JsonExtractor(type="json", path="other.json", key="loss"))
-        }
-    )
+    moved = experiment.model_copy(update={"metric": Metric(extractor=extractor)})
 
     assert run_experiment(moved)["p"].trial_number == winner
 
