@@ -817,6 +817,30 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
+def test_prune_keeps_an_interrupted_extension_beyond_the_saved_target(tmp_path: Path) -> None:
+    """A shorter reading's bounds cannot establish the winner of an interrupted extension."""
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=1, high=3)},
+        "sampler": Sampler(type="grid", seed=1),
+        "allow_partial_grid": True,
+    }
+    short = _experiment(tmp_path, key="aux.double", n_trials=1, **grid)
+    assert run_experiment(short)["p"].metric == 2
+    original = _experiment(tmp_path, n_trials=3, **grid)
+    assert run_experiment(original)["p"].metric == 1
+    extended = _experiment(tmp_path, key="aux.double", n_trials=3, **grid)
+    extended = extended.model_copy(update={"metric": extended.metric.model_copy(update={"min": 4})})
+    with (
+        patch.object(InvocationGeneration, "save_winner", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_experiment(extended)
+    assert len(_rows(extended)) == 3
+    assert not _prune(original).deletions
+    assert run_experiment(extended)["p"].metric == 4
+    assert len(_prune(original).deletions) == 1
+
+
 @pytest.mark.parametrize("change", ["goal", "add-constraint", "remove-constraint"])
 def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, change: str) -> None:
     """Pruning with the original config cannot delete a different reading's selected trial."""

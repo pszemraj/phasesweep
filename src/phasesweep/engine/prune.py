@@ -68,7 +68,7 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _unreplaced_attempts,
 )
-from phasesweep.engine.study_policy import _scheduled_reruns
+from phasesweep.engine.study_policy import _accepted_trial_target, _scheduled_reruns
 from phasesweep.engine.trial_dirs import (
     DirectoryLaunch,
     ProducingAttempt,
@@ -371,17 +371,26 @@ def _read_rows(
     # entirely different quantity, so protect its selections under its own bounds.
     current = json_text(reading_settings(experiment, phase))
     siblings: dict[str, dict[str, Experiment]] = {}
+    saved_targets: dict[str, int] = {}
     for config in configs:
-        settings = json_text(reading_settings(config, config.phase(phase.name)))
+        saved_phase = config.phase(phase.name)
+        settings = json_text(reading_settings(config, saved_phase))
         if settings != current:
+            saved_targets[settings] = max(saved_targets.get(settings, 0), saved_phase.n_trials)
             bounds = json_text(selection_bounds(config.metric, config.constraints))
             siblings.setdefault(settings, {})[bounds] = config
     for study in studies:
         reading = recorded_reading(study)
         key = current if reading is None else json_text(reading)
         # An interrupted re-read can commit rows before claiming a generation.
-        # No matching config means neither metric nor constraint bounds are known.
-        rank_with = (experiment,) if key == current else siblings.get(key, {}).values()
+        # A shorter snapshot cannot supply the bounds for an interrupted extension.
+        rank_with: tuple[Experiment, ...]
+        if key == current:
+            rank_with = (experiment,)
+        elif key in siblings and saved_targets[key] >= _accepted_trial_target(study):
+            rank_with = tuple(siblings[key].values())
+        else:
+            rank_with = ()
         trials = study.get_trials(deepcopy=False)
         paths = trial_read_paths(recorded_gates(reading))
         values = {path.relative for path in paths if path.kind == "value"}
