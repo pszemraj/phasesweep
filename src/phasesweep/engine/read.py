@@ -671,8 +671,7 @@ class GenerationSelection(typing.NamedTuple):
     #: The pinned generation, else the latest for a latest read, else the published one.
     represented_id: str | None
     publication: PublicationPointer
-    #: The current pointer's lifecycle state (``running``, ``published``, ``publication_failed``
-    #: or ``failed``), ``None`` with no readable one.
+    #: The current generation's lifecycle state, with a validated publication taking precedence.
     current_state: str | None
     #: The exception class the current pointer records for a failed state, else ``None``.
     current_error_class: str | None
@@ -698,6 +697,9 @@ def _read_generation_selection(
     current_error_class = fields.get("error_class") if current_id is not None else None
     publication = _resolve_publication_pointer(experiment)
     published_id = publication.generation_id if publication.state == "ok" else None
+    # Publication commits before the best-effort refresh of the current pointer.
+    if current_id is not None and current_id == published_id:
+        current_state, current_error_class = "published", None
     latest_id = (
         current_id
         if publication.state in {"ok", "absent"}

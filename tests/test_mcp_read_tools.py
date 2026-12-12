@@ -1067,18 +1067,39 @@ def test_await_run_observes_a_cli_sweep_that_starts_during_the_pointer_read(
     assert (stopped.run.state, stopped.reason) == ("failed", "terminal")
 
 
+def test_committed_cli_sweep_survives_a_stale_running_pointer(tmp_path: Path) -> None:
+    """A missed lifecycle refresh after commit cannot turn a published sweep into a failure."""
+    app, experiment = _cli_sweep(tmp_path)
+    generation_id = app.status(run_id="srv")["current_generation_id"]
+    assert isinstance(generation_id, str)
+    _write_generation_state(
+        experiment,
+        generation_id=generation_id,
+        state="running",
+        from_phase=None,
+        publish_current=True,
+        write_record=False,
+    )
+
+    assert app.latest_run("srv")["run"]["state"] == "succeeded"
+    status = GetRunStatusResult.model_validate(app.status(run_id="srv"))
+    assert status.is_published and status.run.state == "succeeded"
+    assert app.winners(run_id="srv")["failure"] is None
+    waited = AwaitRunResult.model_validate(asyncio.run(app.await_run("srv", timeout_seconds=0)))
+    assert (waited.run.state, waited.reason) == ("succeeded", "terminal")
+
+
 @pytest.mark.parametrize(
-    ("pointer_state", "error_class", "run_state", "code", "step"),
+    ("error_class", "run_state", "code", "step"),
     [
-        ("failed", "PhaseSweepShutdown", "cancelled", "cancelled", "phasesweep run"),
-        ("failed", "PhaseTrialsFailedError", "failed", "run_stopped", "phasesweep status CONFIG"),
-        ("running", None, "failed", "run_stopped", "phasesweep status CONFIG"),
+        ("PhaseSweepShutdown", "cancelled", "cancelled", "phasesweep run"),
+        ("PhaseTrialsFailedError", "failed", "run_stopped", "phasesweep status CONFIG"),
+        (None, "failed", "run_stopped", "phasesweep status CONFIG"),
     ],
     ids=["signal", "error", "killed"],
 )
 def test_a_stopped_cli_sweep_names_the_operators_rerun(
     tmp_path: Path,
-    pointer_state: str,
     error_class: str | None,
     run_state: str,
     code: str,
@@ -1086,17 +1107,12 @@ def test_a_stopped_cli_sweep_names_the_operators_rerun(
 ) -> None:
     """A signal reads cancelled, any other stop or a kill reads failed, and each names the rerun."""
     app, experiment = _cli_sweep(tmp_path)
-    generation_id = app.status(run_id="srv")["current_generation_id"]
-    assert isinstance(generation_id, str)
-    _write_generation_state(
-        experiment,
-        generation_id=generation_id,
-        state=pointer_state,
-        from_phase=None,
-        publish_current=True,
-        error_class=error_class,
-        write_record=False,
+    generation = InvocationGeneration(
+        experiment, requested_id=None, from_phase=None, config_file=None
     )
+    generation.claim()
+    if error_class is not None:
+        generation.record_failure(error_class)
 
     run = GetRunStatusResult.model_validate(app.status(run_id="srv")).run
 
