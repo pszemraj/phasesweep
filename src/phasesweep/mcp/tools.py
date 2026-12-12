@@ -43,6 +43,7 @@ from phasesweep.engine.locking import (
     running_sweeps,
     unwritable_launch_directory,
 )
+from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.read import _read_generation_selection, read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.errors import (
@@ -508,11 +509,6 @@ class PhaseSweepMCP:
         # The observation that chose the result source also gives the run's state.
         run = self._run_payload(handle, read)
         experiment = read.experiment
-        if experiment is None:
-            try:
-                experiment = self._load_run_experiment(handle)
-            except RunSnapshotUnavailableError:
-                experiment = None
         delivery: DeliveryCounts | None = None
         if experiment is not None and experiment.mlflow is not None:
             from phasesweep.tracking.publication import delivery_counts
@@ -663,6 +659,11 @@ class PhaseSweepMCP:
                     )
             if snapshot is None:
                 snapshot = capture_pre_generation_result_snapshot(experiment)
+        else:
+            # A frozen result survives a missing config, but delivery and visibility still
+            # need the config to identify the experiment it belongs to.
+            with contextlib.suppress(RunSnapshotUnavailableError):
+                experiment = self._load_run_experiment(handle)
         status = snapshot.status
         if source != "current_shared_study":
             matches = (
@@ -693,16 +694,18 @@ class PhaseSweepMCP:
             log.info("invalid config snapshot for run=%s: %s", handle.run_id, exc)
             raise RunSnapshotUnavailableError(handle.run_id) from None
 
-    def _current_visible_params(self, experiment_id: str) -> VisibleParamsPolicy:
-        """Read the latest loaded catalog policy, withholding values for a removed entry.
+    def _current_visible_params(self, experiment_id: str, root: str) -> VisibleParamsPolicy:
+        """Read the latest loaded policy for the experiment that supplied the results.
 
         :param str experiment_id: Entry whose sampled values the response may expose.
-        :return VisibleParamsPolicy: Current policy, or ``none`` for an absent entry.
+        :param str root: Artifact root of the result being read.
+        :return VisibleParamsPolicy: Current policy, or ``none`` for a removed or reassigned entry.
         """
         try:
-            return self._registry.get(experiment_id).visible_params
+            entry = self._registry.get(experiment_id)
         except UnknownExperimentError:
             return "none"
+        return entry.visible_params if _artifact_root_identity(entry.experiment) == root else "none"
 
     def winners(self, run_id: str) -> JsonObject:
         """Return a run's phase winners under its parameter visibility policy.
@@ -712,13 +715,20 @@ class PhaseSweepMCP:
         """
         registry, refusal = self._refresh_registry()
         if (entry := outside_sweep_entry(registry, run_id)) is not None:
-            result = outside_winners(entry, lambda: self._current_visible_params(entry.id))
+            root = _artifact_root_identity(entry.experiment)
+            result = outside_winners(entry, lambda: self._current_visible_params(entry.id, root))
             result["catalog_status"] = self._catalog_status(refusal)
             return result
         read = self._read_result(run_id, registry, refusal)
         status = read.status
         # A concurrent catalog reload can tighten the policy while the result is being read.
-        current_policy = self._current_visible_params(read.handle.experiment_id)
+        current_policy: VisibleParamsPolicy = (
+            self._current_visible_params(
+                read.handle.experiment_id, _artifact_root_identity(read.experiment)
+            )
+            if read.experiment is not None
+            else "none"
+        )
         result = winners_payload(
             read.handle.experiment_id,
             status,

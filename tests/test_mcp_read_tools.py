@@ -766,7 +766,7 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
 
 
 @pytest.mark.parametrize("reference", ["run", "experiment"])
-@pytest.mark.parametrize("change", ["restrict", "remove"])
+@pytest.mark.parametrize("change", ["restrict", "remove", "retarget"])
 def test_in_flight_winners_apply_a_reloaded_visibility_policy(
     published_run: PublishedRunTerminal,
     monkeypatch: pytest.MonkeyPatch,
@@ -796,6 +796,12 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
     ) -> bool | None:
         if change == "restrict":
             write_srv_catalog(catalog_dir, config, visible_params="none")
+        elif change == "retarget":
+            replacement = load_experiment(config).model_copy(
+                update={"workdir": str(catalog_dir / "other-runs")}
+            )
+            other = write_experiment_config(catalog_dir / "other.yaml", replacement)
+            write_srv_catalog(catalog_dir, other, visible_params="all")
         else:
             write_mcp_catalog(
                 catalog_dir,
@@ -816,6 +822,10 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
         "frozen_run_snapshot" if reference == "run" else "current_shared_study"
     )
     assert results.phases[0].params == {"lr": "<redacted>"}
+    if change == "retarget":
+        # The old run's frozen snapshot is still readable after the ID has changed hands.
+        frozen = GetRunResultsResult.model_validate(app.winners(run_id))
+        assert frozen.phases[0].params == {"lr": "<redacted>"}
 
 
 @pytest.mark.integration
@@ -925,6 +935,11 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     assert replay.run_wrote_generation is False
     assert replay.phases[0].params == published.params
     assert fresh.winners(run_id="srv")["phases"][0]["params"] == expected_fresh
+
+    fresh_store.config_snapshot_path(replay_id).unlink()
+    unbound = GetRunResultsResult.model_validate(fresh.winners(run_id=replay_id))
+    assert unbound.result_source == "frozen_run_snapshot"
+    assert unbound.phases[0].params == dict.fromkeys(published.params, "<redacted>")
 
 
 def test_list_experiments_returns_the_whole_catalog_and_takes_no_arguments(tmp_path: Path) -> None:
