@@ -930,12 +930,13 @@ def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, ch
     ids=["json", "log"],
 )
 def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(
-    tmp_path: Path, extractor: JsonExtractor | LogRegexExtractor
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, extractor: JsonExtractor | LogRegexExtractor
 ) -> None:
     """A metric moved to a file no earlier reading read fails a pruned trial for that reason.
 
-    The trainer did write the file, so the reason names the missing directory and what prune
-    keeps, and the winner, whose directory stays, is still scored.
+    The dry run counts those trials before anything is read. The trainer did write the file,
+    so the reason names the missing directory and what prune keeps, and the winner, whose
+    directory stays, is still scored.
     """
     write_trainer(
         tmp_path / "trainer.py",
@@ -962,6 +963,14 @@ def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(
     losers = {trial.number for trial in _losers(experiment)}
     assert len(_prune(experiment).deletions) == 2
     moved = experiment.model_copy(update={"metric": Metric(extractor=extractor)})
+    name = extractor.path if isinstance(extractor, JsonExtractor) else extractor.file
+    caplog.set_level(logging.INFO)
+    run_experiment(moved, dry_run=True)
+    notice = (
+        f"would re-read 3 kept trials from other reading studies (2 cannot read {name}: "
+        "their trial directories are gone and prune kept no copy); no kept trial would retrain"
+    )
+    assert any(line.endswith(notice) for line in plan_lines(caplog))
 
     assert run_experiment(moved)["p"].trial_number == winner
 

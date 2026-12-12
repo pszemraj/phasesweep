@@ -28,6 +28,7 @@ from phasesweep.engine.attempts import (
     _trial_attempt,
     artifact_gate_verdicts,
     read_finished_attempt,
+    uncopied_value_files,
 )
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
@@ -915,6 +916,25 @@ def _untested_artifact_gates(candidate: _Candidate, phase: Phase) -> tuple[Gate,
     return () if verdicts is None else verdicts.untested
 
 
+def _uncopied_value_files(
+    candidate: _Candidate, experiment: Experiment, phase: Phase
+) -> tuple[str, ...]:
+    """Name the value files a re-read cannot read after pruning.
+
+    :param _Candidate candidate: A kept attempt filling a slot.
+    :param Experiment experiment: The config whose reading applies.
+    :param Phase phase: The phase under the current reading.
+    :return tuple[str, ...]: The files with no retained copy and no trial directory.
+    """
+    if not candidate.rereads:
+        return ()
+    try:
+        record = _trial_attempt(candidate.owner.trial, phase.name)
+    except ProcessCleanupUncertainError:
+        return ()
+    return uncopied_value_files(record, experiment, phase.gates)
+
+
 def _evidence_reader(
     experiment: Experiment,
     phase: Phase,
@@ -1067,16 +1087,22 @@ class Adoption:
     untested: int = 0
     #: Those gates, as ``<type> <path>``.
     untested_gates: list[str] = field(default_factory=list)
+    #: Re-reads of a value file that has no retained copy and whose trial directory is gone.
+    unread: int = 0
+    #: Those files, by configured path.
+    unread_files: list[str] = field(default_factory=list)
 
     @property
     def total(self) -> int:
         """Return the number of rows appended."""
         return self.rereads + self.carried + self.failures + self.interrupted
 
-    def count(self, step: Adopt, phase: Phase) -> None:
+    def count(self, step: Adopt, experiment: Experiment, phase: Phase) -> None:
         """Count one adopted row.
 
         :param Adopt step: The row and the attempt it came from.
+        :param Experiment experiment: The config whose metric, constraints and observations
+            apply to this reading.
         :param Phase phase: The phase whose gates apply to this reading.
         """
         untested = _untested_artifact_gates(step.candidate, phase)
@@ -1086,6 +1112,10 @@ class Adoption:
                 label = f"{gate.type} {artifact_path(gate)}"
                 if label not in self.untested_gates:
                     self.untested_gates.append(label)
+        unread = _uncopied_value_files(step.candidate, experiment, phase)
+        if unread:
+            self.unread += 1
+            self.unread_files.extend(path for path in unread if path not in self.unread_files)
         candidate = step.candidate
         study = candidate.owner.study if candidate.recorded is None else candidate.recorded[0]
         reading = recorded_reading(study)
@@ -1123,16 +1153,16 @@ class Adoption:
         keep = "keep" if planned else "kept"
         if self.rereads:
             notes = [] if planned else [f"{self.changed} changed outcome"]
-            if self.untested:
-                whose = (
-                    "its trial directory is"
-                    if self.untested == 1
-                    else "their trial directories are"
-                )
-                notes.append(
-                    f"{self.untested} {'cannot' if planned else 'could not'} pass "
-                    f"{', '.join(self.untested_gates)}: {whose} gone"
-                )
+            could = "cannot" if planned else "could not"
+            for count, verb, names, tail in (
+                (self.untested, "pass", self.untested_gates, "gone"),
+                (self.unread, "read", self.unread_files, "gone and prune kept no copy"),
+            ):
+                if count:
+                    whose = (
+                        "its trial directory is" if count == 1 else "their trial directories are"
+                    )
+                    notes.append(f"{count} {could} {verb} {', '.join(names)}: {whose} {tail}")
             parts.append(
                 f"re-read {plural(self.rereads, 'kept trial')} from other reading studies"
                 + (f" ({'; '.join(notes)})" if notes else "")
@@ -1410,7 +1440,7 @@ def adopt_kept_attempts(
             if held:
                 row = held.pop()
                 _write_adopted(study, row, launch_follows=launch_follows)
-                adoption.count(row, phase)
+                adoption.count(row, experiment, phase)
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
@@ -1606,7 +1636,7 @@ def plan_adoption(
                 if isinstance(step, Launch):
                     asked = step.asked
                 else:
-                    adoption.count(step, phase)
+                    adoption.count(step, experiment, phase)
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
             partial = carry_partial_decision(left, replay)
             projections.append((left, adoption, 0, 0, partial))
@@ -1633,7 +1663,7 @@ def plan_adoption(
         ):
             if isinstance(step, Adopt):
                 if first is None:
-                    adoption.count(step, phase)
+                    adoption.count(step, experiment, phase)
                     last = step
                 abort = step.abort
                 unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
