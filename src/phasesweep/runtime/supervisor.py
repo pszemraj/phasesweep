@@ -523,12 +523,17 @@ def _return_child_status(status: int) -> int:
     return 70
 
 
-def _killed_by_shutdown_signal(status: int) -> bool:
-    """Return whether the trainer root died of a signal a stopping service or session sends.
+def _reports_shutdown_signal(status: int) -> bool:
+    """Recognize a shutdown signal on the root or reported by its shell.
+
+    A shell can reap the command and exit with 128 plus the signal number before the
+    guardian handles the same stop. That code alone never establishes cancellation.
 
     :param int status: Raw wait status returned for the trainer root.
-    :return bool: Whether the root was killed by SIGTERM, SIGINT or SIGHUP.
+    :return bool: Whether the status indicates SIGTERM, SIGINT or SIGHUP.
     """
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status) - 128 in _SHUTDOWN_SIGNALS
     return os.WIFSIGNALED(status) and os.WTERMSIG(status) in _SHUTDOWN_SIGNALS
 
 
@@ -682,7 +687,7 @@ def main(argv: list[str] | None = None) -> int:
             # or an ending session signals every process at once, so the root can die before
             # this guardian handles its own request; requests stay recorded until the verdict.
             for cancel_signal in cancel_signals:
-                if _killed_by_shutdown_signal(status):
+                if _reports_shutdown_signal(status):
                     signal.signal(cancel_signal, record_cancel)
                 else:
                     signal.signal(cancel_signal, signal.SIG_IGN)
@@ -724,11 +729,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.write(ready_fd, _DESCENDANTS_REAPED + survivors.encode("ascii", "replace"))
             # A closed pipe is expected after an orchestrator hard exit: there
             # is no parent left to consume the diagnostic, but cleanup continues.
-        if (
-            cancelled_as is None
-            and cancel_signum is not None
-            and _killed_by_shutdown_signal(status)
-        ):
+        if cancelled_as is None and cancel_signum is not None and _reports_shutdown_signal(status):
             # The request and the root's shutdown signal are one cancellation; the verdict is
             # the one this guardian writes when its handler wins the race.
             cancelled_as = _cancelled_ending(cancel_signum)

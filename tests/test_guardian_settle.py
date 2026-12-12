@@ -586,6 +586,11 @@ _TIMEOUT = int(supervisor.TIMEOUT_CANCEL_SIGNAL)
         pytest.param("before-reap", _TERM, 3, "trainer", 3, id="exit-3-before-reap"),
         pytest.param("before-reap", _TERM, -9, "trainer", -9, id="sigkill-before-reap"),
         pytest.param("during-settle", _TERM, -9, "trainer", -9, id="sigkill-during-settle"),
+        pytest.param("during-settle", _TERM, 137, "trainer", 137, id="shell-sigkill"),
+        pytest.param("none", _TERM, 143, "trainer", 143, id="shell-sigterm-without-request"),
+        pytest.param("before-reap", _TERM, 130, "cancelled", None, id="shell-sigint"),
+        pytest.param("after-reap", _TERM, 129, "cancelled", None, id="shell-sighup"),
+        pytest.param("during-settle", _TERM, 143, "cancelled", None, id="shell-sigterm"),
         pytest.param("none", _TERM, -15, "trainer", -15, id="sigterm-without-request"),
         pytest.param("before-reap", _TERM, -15, "cancelled", None, id="sigterm-before-reap"),
         pytest.param("after-reap", _TERM, -15, "cancelled", None, id="sigterm-after-reap"),
@@ -608,7 +613,8 @@ def test_a_request_racing_the_roots_exit_cancels_only_a_root_a_shutdown_signal_k
 
     A root killed by SIGTERM, SIGINT or SIGHUP as the request lands is the request reaching
     it first, as when a service manager stops every process at once, so the attempt is the
-    cancellation in every order; without a request, that root stays the trainer's ending.
+    cancellation in every order. The same applies to a shell reporting the signal as 128
+    plus its number. Without a request, that root stays the trainer's ending.
     """
     use_guardian_timing(
         monkeypatch,
