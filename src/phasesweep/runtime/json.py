@@ -118,29 +118,18 @@ def float_or_none(value: object) -> float | None:
         return None
 
 
-def finite_number(value: object, *, label: str) -> float:
-    """Require a non-boolean number that is finite as a float.
-
-    :param object value: Candidate number.
-    :param str label: What the value is, for the message.
-    :raises ValueError: ``value`` is a boolean, not a number, non-finite or too large for a float.
-    :return float: The value as a float.
-    """
-    number = float_or_none(value)
-    if number is None or not math.isfinite(number):
-        raise ValueError(f"{label} is not a finite number")
-    return number
-
-
-def json_float(value: object, *, label: str) -> float:
-    """Require what :func:`float_or_none` reads as a number.
+def json_float(value: object, *, label: str, finite: bool = False) -> float:
+    """Read a required JSON number as a float.
 
     :param object value: JSON scalar value to coerce.
     :param str label: Key or metric the value came from, for the message.
-    :raises ValueError: ``value`` is a boolean, not a number, or an integer a float cannot hold.
+    :param bool finite: Reject NaN and infinities, defaults to False.
+    :raises ValueError: The value is not a representable number or fails the finiteness check.
     :return float: The value as a float.
     """
     number = float_or_none(value)
+    if finite and (number is None or not math.isfinite(number)):
+        raise ValueError(f"{label} is not a finite number")
     if number is None:
         raise ValueError(
             f"Value at {label!r} ({type(value).__name__}) is not a number a float can hold."

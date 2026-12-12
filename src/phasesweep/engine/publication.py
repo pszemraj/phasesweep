@@ -43,7 +43,7 @@ from phasesweep.runtime.files import file_sha256, read_bytes_below
 from phasesweep.runtime.json import (
     JsonObject,
     RecordFormatError,
-    finite_number,
+    json_float,
     json_map,
     json_object,
     json_required,
@@ -351,7 +351,7 @@ def _decode_winner(
             raise invalid("has no valid metric")
         metric_name = str(recorded[0])
     try:
-        metric = finite_number(block.get(metric_name), label="metric")
+        metric = json_float(block.get(metric_name), label="metric", finite=True)
     except ValueError as exc:
         raise invalid(f"has no valid metric ({exc})") from exc
     # Carried winners retain their original execution identities.

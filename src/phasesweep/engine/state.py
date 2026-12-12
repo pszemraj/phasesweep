@@ -20,8 +20,8 @@ from phasesweep.formats import (
 from phasesweep.runtime.json import (
     JsonObject,
     finite_nonnegative,
-    finite_number,
     float_or_none,
+    json_float,
     json_object,
     versioned_object,
 )
@@ -425,7 +425,7 @@ def _validate_observed_block(value: object) -> dict[str, float]:
     for name, number in value.items():
         if not isinstance(name, str) or not name:
             raise ValueError(f"observed name {name!r} must be a nonempty string")
-        observed[name] = finite_number(number, label=f"observed value for {name!r}")
+        observed[name] = json_float(number, label=f"observed value for {name!r}", finite=True)
     return observed
 
 

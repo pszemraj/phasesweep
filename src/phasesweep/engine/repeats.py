@@ -19,7 +19,7 @@ from phasesweep.engine.state import (
     _unreplaced_attempts,
     _validate_observed_block,
 )
-from phasesweep.runtime.json import JsonObject, finite_number, json_object, nonempty_text
+from phasesweep.runtime.json import JsonObject, json_float, json_object, nonempty_text
 
 if TYPE_CHECKING:
     from optuna import Study
@@ -501,15 +501,15 @@ def _validate_member(data: object) -> RepeatMember:
     return {
         "trial_number": number,
         "repeat": repeat,
-        "metric": finite_number(data["metric"], label="repeats member metric"),
+        "metric": json_float(data["metric"], label="repeats member metric", finite=True),
         "generation_id": nonempty_text(data["generation_id"], label="repeats member generation_id"),
         "attempt_id": nonempty_text(data["attempt_id"], label="repeats member attempt_id"),
         "trial_dir": _parse_trial_dir_name(data["trial_dir"], label="repeats member trial_dir")[0],
         "objective_provenance": provenance,
         "trainer_input": trainer_input,
         "constraints": {
-            nonempty_text(name, label="repeats member constraint name"): finite_number(
-                value, label="repeats member constraint value"
+            nonempty_text(name, label="repeats member constraint name"): json_float(
+                value, label="repeats member constraint value", finite=True
             )
             for name, value in constraints.items()
         },
