@@ -189,6 +189,7 @@ def run_worker(
 
     diagnostic_path: Path | None = None
     worker_cache = worker_cache_directory(backend)
+    backend_name = _BACKEND_NAMES.get(backend, backend)
     with ExitStack() as scratch:
         with ExitStack() as streams:
             try:
@@ -229,7 +230,7 @@ def run_worker(
                 wallclock_deadline=deadline,
                 attempt_dir=attempt_dir,
                 attempt_id=run_id,
-                label=f"{_BACKEND_NAMES.get(backend, backend)} request",
+                label=f"{backend_name} request",
             )
         for notice in result.notices:
             log.warning("%s", notice)
@@ -247,8 +248,12 @@ def run_worker(
             or result.failure_reason is not None
             or response.get("status") not in statuses
         ):
-            diagnostic = stderr_path.read_text(encoding="utf-8", errors="replace")
-            if diagnostic:
-                diagnostic_path = attempt_dir / f"{backend}-worker.stderr.log"
-                private_atomic_write_text(diagnostic_path, diagnostic, private_dir=False)
+            try:
+                diagnostic = stderr_path.read_text(encoding="utf-8", errors="replace")
+                if diagnostic:
+                    destination = attempt_dir / f"{backend}-worker.stderr.log"
+                    private_atomic_write_text(destination, diagnostic, private_dir=False)
+                    diagnostic_path = destination
+            except OSError as exc:
+                log.warning("Could not save %s worker diagnostics (%s).", backend_name, exc)
     return result, response, diagnostic_path

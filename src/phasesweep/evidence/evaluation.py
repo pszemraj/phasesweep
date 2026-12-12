@@ -1052,6 +1052,10 @@ def _capture_wandb(
             raise ExtractorError(f"Invalid W&B numeric evidence for {target}: {exc}") from exc
         except (ExtractorError, UnsafeProcessCleanupError, WorkerPreparationError):
             raise
+        except OSError as exc:
+            raise EvidenceUnreadableError(
+                f"Could not read W&B worker evidence for {target}: {exc}."
+            ) from exc
         except RuntimeError as exc:
             raise EvidenceUnreadableError(f"W&B evidence worker failed for {target}.") from exc
     except DeadlineExceededError:

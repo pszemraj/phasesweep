@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import fcntl
 import logging
 import os
@@ -619,6 +620,50 @@ def test_unreadable_tracker_leaves_finished_training_pending_until_it_answers(
     _assert_restored_tracker_keeps_training(experiment, tracker, launches, caplog)
     # Only a failed run reconciles.
     assert len(reconciliations) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failure", ["response", "diagnostic"])
+def test_wandb_worker_io_failure_keeps_finished_training(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    wandb_worker_sdk: Callable[[str], None],
+    failure: str,
+) -> None:
+    """A lost response or unsaved worker diagnostic leaves the trial pending for extraction."""
+    from phasesweep.runtime import remote_worker
+
+    caplog.set_level(logging.INFO)
+    experiment, launches = wandb_objective_experiment(tmp_path, n_trials=1)
+    read = Path.read_text
+    write = remote_worker.private_atomic_write_text
+
+    def read_response(path: Path, *args: str, **kwargs: str) -> str:
+        if path.name == "response.json":
+            raise OSError(errno.EIO, "Input/output error", path)
+        return read(path, *args, **kwargs)
+
+    def save_diagnostic(path: Path, text: str, *, private_dir: bool = True) -> None:
+        if path.name == "wandb-worker.stderr.log":
+            raise OSError(errno.ENOSPC, "No space left on device", path)
+        write(path, text, private_dir=private_dir)
+
+    with monkeypatch.context() as fault:
+        if failure == "response":
+            switchable_wandb(wandb_worker_sdk, tmp_path)
+            fault.setattr(Path, "read_text", read_response)
+        else:
+            wandb_worker_sdk("raise SystemExit('worker stopped')")
+            fault.setattr(remote_worker, "private_atomic_write_text", save_diagnostic)
+        with pytest.raises(TrackingTargetUnavailableError):
+            run_experiment(experiment)
+    expected = "Input/output error" if failure == "response" else "No space left on device"
+    assert expected in caplog.text
+    [trial] = phase_trials(experiment)
+    _assert_evidence_pending(experiment, trial)
+    tracker = switchable_wandb(wandb_worker_sdk, tmp_path)
+    _assert_restored_tracker_keeps_training(experiment, tracker, launches, caplog)
 
 
 @pytest.mark.integration
