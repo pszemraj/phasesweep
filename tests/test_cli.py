@@ -626,19 +626,27 @@ def test_config_error_appends_explain_hint(
     assert "\n\nphases[].sampler.type: " in explained.output
 
 
-def test_validate_reports_a_busy_experiment_with_the_dry_run_warning(tmp_path: Path) -> None:
-    """Both previews name a held experiment lock without creating study state."""
+def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
+    """Both previews name a held experiment lock without creating study state.
+
+    Only the dry run prints counts after the warning, so only it qualifies them.
+    """
     experiment = make_experiment(persistent=tmp_path)
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    warning = (
-        "another operation is active. Counts below assume a restart from this snapshot. "
-        "In-flight trials can still finish without a rerun."
-    )
+    warnings = {
+        "validate": "another operation is active. A run started now is refused until it ends.",
+        "run": (
+            "another operation is active. Counts below assume a restart from this snapshot. "
+            "In-flight trials can still finish without a rerun."
+        ),
+    }
     with _experiment_lock(experiment):
         for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
             result = invoke_cli(argv)
             assert result.exit_code == 0, result.output
-            assert " ".join(result.output.split()).count(warning) == 1
+            output = " ".join(result.output.split())
+            assert output.count(warnings[argv[0]]) == 1
+            assert output.count("another operation is active") == 1
     assert not (tmp_path / "studies.journal").exists()
 
 

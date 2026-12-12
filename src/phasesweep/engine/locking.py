@@ -187,7 +187,7 @@ def unwritable_launch_directory(
     return None
 
 
-def preview_busy(experiment: Experiment) -> bool | None:
+def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
     """Probe an experiment's locks and the sweep guard for a preview, warning instead of refusing.
 
     An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it
@@ -196,6 +196,8 @@ def preview_busy(experiment: Experiment) -> bool | None:
     same way.
 
     :param Experiment experiment: Experiment whose locks are probed.
+    :param bool counts: Whether the caller prints trial counts after the warning, as a dry run
+        does and ``validate`` does not.
     :raises ConfigError: A file occupies a required directory path.
     :return bool | None: Whether another process holds either lock, ``None`` when the probe
         could not run.
@@ -207,6 +209,8 @@ def preview_busy(experiment: Experiment) -> bool | None:
             log.warning(
                 "another operation is active. Counts below assume a restart from this "
                 "snapshot. In-flight trials can still finish without a rerun."
+                if counts
+                else "another operation is active. A run started now is refused until it ends."
             )
             return True
         refusal = refusal or concurrent_sweep_refusal(experiment)

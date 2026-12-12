@@ -768,7 +768,7 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
         # The report is the one place a warning of these checks appears; a refusal prints the
         # ones held before it.
         with held_warnings() as hold:
-            preview_busy(config)
+            preview_busy(config, counts=False)
             _require_launch_target(config)
             validate_trial_targets(config)
             for phase, found in zip(config.phases, checked, strict=True):

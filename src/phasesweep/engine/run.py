@@ -581,7 +581,7 @@ def _run_experiment_inner(
     preview_context = ""
 
     if dry_run:
-        busy = locking_ops.preview_busy(experiment)
+        busy = locking_ops.preview_busy(experiment, counts=True)
         if busy is not False:
             preview_context = "as a hypothetical restart, "
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
