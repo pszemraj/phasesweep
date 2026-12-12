@@ -614,7 +614,9 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
         )
         for phase in experiment.phases
     )
-    plan = PrunePlan(_keep_linked_directories(experiment, phases, artifact_paths, kept_links))
+    plan = PrunePlan(
+        _keep_linked_directories(experiment, phases, artifact_paths, kept_links, studies)
+    )
     journal = resolved_ledger_path(experiment)
     removed = {entry.path.resolve() for entry in plan.deletions}
     removed.update(path.resolve() for phase in plan.phases for path, _ in phase.leftovers)
@@ -657,6 +659,7 @@ def _keep_linked_directories(
     phases: tuple[PhasePrune, ...],
     artifact_paths: dict[str, set[ReadPath]],
     kept_links: set[Path],
+    studies: Mapping[str, Sequence[optuna.Study]],
 ) -> tuple[PhasePrune, ...]:
     """Keep each directory a kept link points into, until no kept link reaches a deletion.
 
@@ -668,6 +671,7 @@ def _keep_linked_directories(
     :param tuple[PhasePrune, ...] phases: Every configured phase's judged entries and leftovers.
     :param dict[str, set[ReadPath]] artifact_paths: Gate paths by phase, including removed phases.
     :param set[Path] kept_links: Links found in kept directories while their sizes were measured.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Ledger rows identifying removed phases' trial roots.
     :raises PruneRefusedError: A kept link depends on a stopped prune's leftover, which cannot
         be kept, or a directory could not be listed.
     :return tuple[PhasePrune, ...]: The phases, each linked-into directory kept with the link
@@ -694,11 +698,17 @@ def _keep_linked_directories(
                 artifact_paths.setdefault(entry.name, set())
     for phase_name, readers in artifact_paths.items():
         if phase_name not in kept:
+            recorded = {
+                path.name
+                for study in studies.get(phase_name, ())
+                for trial in study.get_trials(deepcopy=False)
+                if (path := _recorded_trial_dir(trial)) is not None
+            }
             kept[phase_name] = [
                 path for path, _ in _trial_directories(_phase_dir(experiment, phase_name))
             ]
             for directory in kept[phase_name]:
-                _tree_size(directory, kept_links)
+                _tree_size(directory, kept_links, trial_root=directory.name in recorded)
         for directory in kept[phase_name]:
             _gate_links(directory, readers, kept_links, inspected_trees)
     reasons: dict[Path, str] = {}
