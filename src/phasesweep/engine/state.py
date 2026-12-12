@@ -660,15 +660,25 @@ def _trainer_never_started(trial: FrozenTrial) -> bool:
     """
     if TRIAL_DIR_ATTR not in trial.user_attrs:
         return True
-    if type(trial.user_attrs.get(RETURN_CODE_ATTR)) is int and not _trial_interrupted(trial):
+    # A successful trainer can leave its process slot to a tracker worker.
+    code = trial.user_attrs.get(RETURN_CODE_ATTR)
+    if code == 0 or (type(code) is int and not _trial_interrupted(trial)):
         return False
     try:
         lifecycle = _trial_lifecycle(trial)
     except ValueError:
         return False
-    return lifecycle is not None and (
-        lifecycle.state == "allocated" or lifecycle.ended_by == "not_started"
-    )
+    if lifecycle is None:
+        return False
+    if lifecycle.ended_by == "not_started":
+        return True
+    from phasesweep.engine.attempts import _attempt_process_resolution
+
+    directory = _trial_attempt_dir(trial)
+    return directory is not None and _attempt_process_resolution(directory, lifecycle) in {
+        "allocated",
+        "payload_withheld",
+    }
 
 
 def _stopped_before_launch(trial: FrozenTrial) -> bool:

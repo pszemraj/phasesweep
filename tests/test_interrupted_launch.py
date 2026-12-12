@@ -15,6 +15,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.paths import _attempts_dir
+from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
@@ -238,6 +239,9 @@ def test_trainer_whose_payload_never_crossed_is_interrupted_and_rerun(
     assert rerun.state == optuna.trial.TrialState.COMPLETE
     assert rerun.user_attrs[RERUN_OF_ATTR] == 0
     assert launches.read_text() == "launch\n"
+    (table,) = read_trial_tables(experiment).phases
+    assert table.reruns.reruns == 0
+    assert "rerun_of" not in table.columns
 
 
 @pytest.mark.integration
