@@ -1331,6 +1331,39 @@ def test_a_later_cli_generation_supersedes_an_mcp_run_awaiting_recovery(
     assert (awaiting_cleanup.state, awaiting_cleanup.recovery_required) == ("running", True)
 
 
+def test_a_cli_sweep_supersedes_an_abandoned_launch(tmp_path: Path) -> None:
+    """An active preparation takes precedence only while the launcher holds its lease."""
+    app, experiment = _cli_sweep(tmp_path)
+    store = RunStore(tmp_path / "state")
+    config = tmp_path / "srv.yaml"
+    data = config.read_bytes()
+    pending = make_run_handle(
+        run_id=store.new_run_id("srv"),
+        experiment_id="srv",
+        config_path=str(config),
+        config_sha256=hashlib.sha256(data).hexdigest(),
+        launch_state="launching",
+    )
+    previous = app.status("srv")["current_generation_id"]
+    assert isinstance(previous, str)
+    pending = replace(pending, prior_generation_id=previous)
+    preparation = store.prepare_launch(pending, data)
+    try:
+        with _experiment_lock(experiment):
+            assert app.latest_run("srv")["run"]["run_id"] == pending.run_id
+    finally:
+        preparation.close()
+    assert app.latest_run("srv")["run"]["run_id"] == pending.run_id
+
+    more = experiment.model_copy(
+        update={"phases": [experiment.phases[0].model_copy(update={"n_trials": 2})]}
+    )
+    run_experiment(more)
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None and (latest.run_id, latest.state) == ("srv", "succeeded")
+    assert store.is_pre_spawn_orphan(pending.run_id)
+
+
 def test_a_cli_replay_that_restores_an_earlier_mcp_publication_is_the_latest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

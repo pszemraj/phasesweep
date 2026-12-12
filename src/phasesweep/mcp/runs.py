@@ -40,6 +40,7 @@ from phasesweep.runtime.files import (
     open_lock_file,
     private_atomic_create_text,
     private_atomic_write_text,
+    try_flock,
     try_lock_file,
     unlink_durably,
     unlock_file,
@@ -1041,35 +1042,23 @@ class RunStore:
         # never had a runner identity lacks both.
         if identity.pid is None or namespace is None or same_pid_namespace(namespace):
             return RunnerView("observable")
-        return RunnerView("unobservable" if self._lease_held(handle.run_id) else "absent")
+        return RunnerView("unobservable" if self.launch_lease_held(handle.run_id) else "absent")
 
-    def _lease_held(self, run_id: str) -> bool:
-        """Ask the kernel whether the run's runner still holds its lease, without waiting.
+    def launch_lease_held(self, run_id: str) -> bool | None:
+        """Check whether the server or its runner holds the launch lease, without waiting.
 
-        The runner holds the lease's exclusive lock from its spawn until it exits, however it
-        exits. This probe takes a shared lock on its own open file and drops it on close, so
-        it never blocks the runner, never conflicts with another reader's probe, and creates
-        or removes nothing. A launch's momentary orphan claim reads as held.
+        The launcher takes the exclusive lock before writing the handle and the runner
+        inherits it. Shared probes create nothing and do not conflict with each other.
+        A launch's momentary orphan claim reads as held.
 
         :param str run_id: Run whose lease is probed.
-        :return bool: Whether the lease is held; ``False`` when it is free or its file is
-            missing, which leaves the runner not provably alive.
+        :return bool | None: Whether the lease is held, or None if missing or unreadable.
         """
-        import fcntl
-
         try:
-            fd = os.open(self.launch_lease_path(run_id), os.O_RDONLY | os.O_CLOEXEC)
+            with self.launch_lease_path(run_id).open(encoding="utf-8") as lease:
+                return not try_flock(lease, shared=True)
         except OSError:
-            return False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        except OSError:
-            return False
-        finally:
-            os.close(fd)
-        return False
+            return None
 
     def latest_run_for(self, experiment_id: str, artifact_root: str | None) -> RunHandle | None:
         """Return the newest persisted handle for an experiment deterministically.

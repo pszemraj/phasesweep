@@ -206,7 +206,9 @@ def newest_outside_sweep(
     if handle is not None:
         observation = runs.observe(handle)
         if observation.runner_awaiting_terminal_status or (
-            handle.launch_state == "launching" and observation.state == "running"
+            handle.launch_state == "launching"
+            and observation.state == "running"
+            and runs.launch_lease_held(handle.run_id) is not False
         ):
             return None
         terminal = observation.terminal_status
