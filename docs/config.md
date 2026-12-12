@@ -236,7 +236,7 @@ Add a value while the promising region, its slope or curvature, or an interactio
 
   Use a dense log-spaced `grid` or a seeded `random` search over a `log: true` range. `phasesweep status CONFIG --trials` sorts by parameters, and `trials.csv` keeps trial order. PhaseSweep publishes the best measured trial without smoothing. Inspect whether neighboring values support that winner.
 
-- **Replicate to compare close discrete finalists or measure spread.** Use [repeats](#repeats). The standard error of a mean is `sd / sqrt(R)` for `R` independent repeats.
+- **Replicate when noise limits the decision.** Use [repeats](#repeats) to compare close discrete finalists or measure a chosen configuration's spread. Repeats spend trials that could go to new values. The standard error of a mean is `sd / sqrt(R)` for `R` independent repeats.
 
   For the [tie check](runtime.md#confound-verdicts), with pooled standard deviation 0.012 and a gap of 0.005, it takes about 46 seeds per configuration to clear the band. Three seeds resolve gaps near 0.027 with two configurations or 0.022 with five.
 

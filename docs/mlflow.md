@@ -78,7 +78,7 @@ Lightning's `MLFlowLogger` needs the supplied run ID passed as its `run_id`; rea
 
 Transformers' MLflow callback ends its run at the end of training, so call `mlflow.start_run()` before constructing the Trainer to keep its final evaluation in the same active run.
 
-Each [checkpoint retry](runtime.md#interrupted-trials-rerun) gets a new managed run. PhaseSweep finishes a run the trainer left open before reading it. A run the trainer ended `FAILED` or `KILLED` fails capture. A corrected reader can recover a run PhaseSweep ended after a read failure. Publishing that reading finishes the run and drops `phasesweep.outcome` and `phasesweep.status_before_delivery`.
+Each [checkpoint retry](runtime.md#interrupted-trials-rerun) gets a new managed run and retains the display name when it reuses the training directory. PhaseSweep finishes a run the trainer left open before reading it. A run the trainer ended `FAILED` or `KILLED` fails capture. A corrected reader can recover a run PhaseSweep ended after a read failure. Publishing that reading finishes the run and drops `phasesweep.outcome` and `phasesweep.status_before_delivery`.
 
 In **trainer** mode, your existing logger creates and finishes the run. The trainer receives `MLFLOW_TRACKING_URI` and the resolved `MLFLOW_EXPERIMENT_ID`, so a plain `mlflow.start_run()` opens it in the configured experiment. Bind that exact run once it exists:
 
@@ -146,7 +146,7 @@ A bound attempt gets an immediate upload after its terminal outcome and confirme
 
 An unanswered search or upload stops the batch pass. Individual attempt uploads have their own operation timeout and can still run. Uncertain worker cleanup blocks new launches. Interruptions and failed uploads keep records pending without changing accepted scores or winners, so MLflow can show a run as `RUNNING` until delivery succeeds.
 
-The console summarizes delivery and prints the retry command. CLI `status` counts `tracking_delivery` across generations and [MCP status](mcp.md#reading-status-responses) scopes it to one run. The count includes saved uploads, unconfirmed creations, and missing summary bindings or records. If publication preceded a crash, the next pass can rebuild missing records even after later publications.
+The console summarizes delivery and prints the retry command. CLI `status` counts `tracking_delivery` across generations and [MCP status](mcp.md#reading-status-responses) scopes it to one run. The count includes saved uploads, unconfirmed creations, and missing summary bindings or records. If publication preceded a crash, the next pass can rebuild missing records even after later publications. A rebuilt generation with no terminal record ends its runs `KILLED`.
 
 ```bash
 phasesweep sync-tracking mlflow.yaml

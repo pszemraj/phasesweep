@@ -94,7 +94,7 @@ After disconnecting, use the [reconnection workflow](mcp.md#tool-workflow). Run 
 
 ### 4. Verify the connection
 
-Restart or reconnect the client as required. Ask the agent to use PhaseSweep to list the approved experiments and permitted actions. Check the returned catalog entries and any `catalog_status` remedy. A launch needs a separately authorized request. See the [tool workflow](mcp.md#tool-workflow).
+Restart or reconnect the client as required. Ask the agent to use PhaseSweep to list the approved experiments and permitted actions. Name PhaseSweep because the server tells agents to wait for an explicit request to use it. Check the returned catalog entries and any `catalog_status` remedy. A launch needs a separately authorized request. See the [tool workflow](mcp.md#tool-workflow).
 
 To check the same operation without a client, run it from a shell:
 

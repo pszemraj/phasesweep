@@ -110,7 +110,7 @@ Mark a cross-module contract test with `@pytest.mark.contract`, or set `pytestma
 
 An autouse fixture, `guard_runner_signals` in `tests/conftest.py`, fails any test whose code would send a real signal to pytest, its parent, or either one's process group; a signal-0 liveness probe passes. A test that signals its own PID on purpose, to drive a shutdown handler, carries `@pytest.mark.signals_own_pid`, which lifts only that one target.
 
-GitHub Actions runs the [quality gates](#quality-gates) on pull requests in one Linux job using one Python version. The test step collects the whole suite, imports from `src/` without a package build, and has a budget of about 20 seconds. The full suite stays local to control CI cost.
+GitHub Actions runs the [quality gates](#quality-gates) on pull requests in one Linux job using one Python version. The test step collects the whole suite, imports from `src/` without a package build, and has a budget of about 20 seconds. The full suite stays local to control CI cost. Live tests are opt-in: run `pytest -m live` with the environment variables in [test tiers](#test-tiers).
 
 The supported Optuna range is `>=4.6,<4.10`. PhaseSweep relies on its local storage and sampler internals for read-only inspection and position-seeded draws. `tests/test_draw_positions.py::test_model_samplers_resume_exactly_as_an_uninterrupted_run` exercises TPE and CMA-ES after reopening the study. Validate those behaviors before widening the range.
 
