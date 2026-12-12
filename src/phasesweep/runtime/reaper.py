@@ -199,8 +199,9 @@ def recorded_process_blocker(
 
     Only the host's initial PID namespace can make this proof. A candidate whose namespace
     link is hidden, as a browser sandbox's is, is told apart from a recorded process by its
-    start time; one that matches only a recorded group has none to compare and still blocks.
-    Processes that escaped their recorded group stay unseen.
+    start time, which also settles the group it leads; a member that matches only a recorded
+    group has none to compare and still blocks. Processes that escaped their recorded group
+    stay unseen.
 
     :param str pid_namespace: Namespace the processes were recorded in.
     :param Mapping[int, int | None] processes: Recorded PIDs, numbered in that namespace, each
@@ -267,7 +268,10 @@ def _may_be_recorded_process(
     same_process = number in processes and (
         processes[number] is None or _entry_starttime(entry) in (None, processes[number])
     )
-    if not (same_process or group in pgids):
+    # A group leader carries its group's number, which the kernel reuses only once the group
+    # is empty, so a leader ruled out as the recorded process leads a different group.
+    same_group = group in pgids and (group != number or number not in processes)
+    if not (same_process or same_group):
         return False
     try:
         return os.readlink(entry / "ns" / "pid") == link

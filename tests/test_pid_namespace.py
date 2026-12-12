@@ -252,6 +252,27 @@ def test_a_hidden_candidate_born_at_another_time_never_blocks_the_proof(
     assert group_only is not None and "504" in group_only
 
 
+def test_a_hidden_group_leader_born_at_another_time_never_blocks_the_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandboxed process that leads its own group is judged by its start time, not its group.
+
+    A trainer root is recorded as both a process and the group it leads, so the group number
+    equals the process number; a leader born at another time leads a different group.
+    """
+    proc = _fake_proc(tmp_path, monkeypatch)
+    _write_process(proc, 503, nspid=[503, 7], namespace=None)
+    _hide_namespace(proc, 503)
+
+    # The fake entry started at tick 5 and leads group 7 in its namespace.
+    assert recorded_process_blocker(RECORDED, processes={7: 111}, pgids=(7,)) is None
+    same_birth = recorded_process_blocker(RECORDED, processes={7: 5}, pgids=(7,))
+    assert same_birth is not None and "503" in same_birth
+    # With no recorded process of that number, the group alone still blocks.
+    group_only = recorded_process_blocker(RECORDED, processes={8: 111}, pgids=(7,))
+    assert group_only is not None and "503" in group_only
+
+
 @pytest.mark.parametrize("case", ["unreadable_status", "missing_link"])
 def test_absence_proof_treats_an_uninspectable_candidate_as_blocking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
