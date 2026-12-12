@@ -88,23 +88,13 @@ def test_mcp_ssh_guide_checks_logind_user_overrides() -> None:
     } <= set(shlex.split(command))
 
 
-def test_readme_uses_relative_links_for_repository_files() -> None:
-    """README links and images resolve against the checked-out tree."""
+def test_readme_links_do_not_depend_on_a_checkout_path() -> None:
+    """Packaged README links and images retain their targets when rendered on PyPI."""
     readme = PYPROJECT_PATH.parent / _pyproject()["project"]["readme"]
     targets = re.findall(r"\]\(([^)]+)\)", readme.read_text(encoding="utf-8"))
     assert targets
     for target in targets:
-        url = urlsplit(target)
-        if url.netloc == "github.com":
-            assert not url.path.startswith(
-                ("/pszemraj/phasesweep/blob/", "/pszemraj/phasesweep/tree/")
-            ), target
-        elif url.netloc == "raw.githubusercontent.com":
-            assert not url.path.startswith("/pszemraj/phasesweep/"), target
-        elif not url.netloc and url.path:
-            path = (readme.parent / url.path).resolve()
-            assert not url.path.startswith("/") and path.is_relative_to(readme.parent), target
-            assert path.exists(), target
+        assert target.startswith("#") or urlsplit(target).scheme, target
 
 
 def test_mcp_state_guide_distinguishes_marker_damage_from_a_format_change() -> None:
