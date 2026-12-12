@@ -44,13 +44,7 @@ from phasesweep.config.run_overrides import (
 )
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.ledger import validate_ledger
-from phasesweep.engine.locking import (
-    BUSY_EXPERIMENT_PREVIEW,
-    BUSY_PROBE_ERRORS,
-    experiment_is_busy,
-    preview_busy,
-    require_launch_directories,
-)
+from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy, preview_busy
 from phasesweep.engine.paths import (
     _experiment_dir,
     _run_log_path,
@@ -769,18 +763,16 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     """
     with _console_logging(verbose=False, dry_run=True) as console:
         config = _command_config(config_path, settings=settings)
-        require_launch_directories(config)
         console.phase_width = phase_column(config)
         checked = [PhaseOutlook(phase.name) for phase in config.phases]
         # The report is the one place a warning of these checks appears; a refusal prints the
         # ones held before it.
         with held_warnings() as hold:
+            preview_busy(config)
             _require_launch_target(config)
             validate_trial_targets(config)
             for phase, found in zip(config.phases, checked, strict=True):
                 check_gpus(config, phase, found)
-            if preview_busy(config):
-                logging.getLogger(__name__).warning(BUSY_EXPERIMENT_PREVIEW)
         unplaced: list[str] = []
         place_held_warnings(hold, checked, unplaced)
     width, color = terminal_width(sys.stdout), use_color(sys.stdout)

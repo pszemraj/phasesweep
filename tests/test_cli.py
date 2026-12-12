@@ -638,7 +638,7 @@ def test_validate_reports_a_busy_experiment_with_the_dry_run_warning(tmp_path: P
         for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
             result = invoke_cli(argv)
             assert result.exit_code == 0, result.output
-            assert warning in " ".join(result.output.split())
+            assert " ".join(result.output.split()).count(warning) == 1
     assert not (tmp_path / "studies.journal").exists()
 
 

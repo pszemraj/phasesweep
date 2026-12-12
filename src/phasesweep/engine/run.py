@@ -177,7 +177,6 @@ def run_experiment(
     :raises ResumeWinnerMissingError: A skipped phase has no published winner.
     """
     experiment = Experiment.model_validate(experiment)
-    locking_ops.require_launch_directories(experiment)
     if from_phase is not None and from_phase not in {phase.name for phase in experiment.phases}:
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:
@@ -187,6 +186,8 @@ def run_experiment(
             return _run_experiment_inner(
                 experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
             )
+    # Refuse obstructed paths before reading the binding. The lock operation diagnoses access.
+    locking_ops.unwritable_launch_directory(experiment, check_access=False)
     binding_path = path_ops._artifact_root_binding_path(experiment)
     environments_preflighted = _artifact_path_mode(binding_path) == 0
     if environments_preflighted:
@@ -583,8 +584,6 @@ def _run_experiment_inner(
         busy = locking_ops.preview_busy(experiment)
         if busy is not False:
             preview_context = "as a hypothetical restart, "
-        if busy:
-            log.warning(locking_ops.BUSY_EXPERIMENT_PREVIEW)
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
         preloaded_winners = resume_ops._preflight_skipped_winners(
             experiment, from_phase=from_phase, run_deadline=None

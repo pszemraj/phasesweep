@@ -106,11 +106,6 @@ BUSY_PROBE_ERRORS: tuple[type[Exception], ...] = (
 )
 #: How a preview reports a lock probe that could not run, the lock directory's refusal after it.
 BUSY_PROBE_FAILED = "could not check whether the experiment is active: %s"
-#: The snapshot caveat shared by previews of a busy experiment.
-BUSY_EXPERIMENT_PREVIEW = (
-    "another operation is active. Counts below assume a restart from this "
-    "snapshot. In-flight trials can still finish without a rerun."
-)
 
 
 def experiment_is_busy(experiment: Experiment) -> bool:
@@ -189,15 +184,6 @@ def unwritable_launch_directory(
     return None
 
 
-def require_launch_directories(experiment: Experiment) -> None:
-    """Reject obstructed launch paths while leaving access failures to the lock operation.
-
-    :param Experiment experiment: Experiment about to launch or preview.
-    :raises ConfigError: A file occupies a required directory path.
-    """
-    unwritable_launch_directory(experiment, check_access=False)
-
-
 def preview_busy(experiment: Experiment) -> bool | None:
     """Probe an experiment's locks and the sweep guard for a preview, warning instead of refusing.
 
@@ -212,21 +198,22 @@ def preview_busy(experiment: Experiment) -> bool | None:
         could not run.
     """
     try:
-        busy = probe_launch_locks(experiment)
-        # A busy experiment's own refusal comes first, so the sweep guard is reported only
-        # for a launch that would reach it.
-        refusal = (
-            None
-            if busy
-            else unwritable_launch_directory(experiment) or concurrent_sweep_refusal(experiment)
-        )
+        # A file in a directory's place is a config error even if another launch check fails.
+        refusal = unwritable_launch_directory(experiment)
+        if probe_launch_locks(experiment):
+            log.warning(
+                "another operation is active. Counts below assume a restart from this "
+                "snapshot. In-flight trials can still finish without a rerun."
+            )
+            return True
+        refusal = refusal or concurrent_sweep_refusal(experiment)
     except BUSY_PROBE_ERRORS as exc:
         step = operator_step(exc) if isinstance(exc, PhaseSweepError) else None
         log.warning("%s", with_fix(BUSY_PROBE_FAILED % exc, step))
         return None
     if refusal is not None:
         log.warning("%s", with_fix(f"a launch would be refused: {refusal}", operator_step(refusal)))
-    return busy
+    return False
 
 
 #: A sweep's marker in the lock directory, named after a token no other sweep shares.
