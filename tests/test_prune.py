@@ -16,7 +16,7 @@ import pytest
 
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric, Observation, Phase
+from phasesweep.config.models import Constraint, Experiment, Metric, Observation, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import (
@@ -317,9 +317,9 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
         experiment,
         experiment.phases[0],
         [study, sibling],
-        prune_ops._recorded_winner_directories(experiment, {}),
+        prune_ops._recorded_winner_directories(experiment, []),
         set(),
-        {},
+        [],
     )
 
     kept = {entry.path.name: entry.kept for entry in plan.entries}
@@ -815,6 +815,43 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.state == optuna.trial.TrialState.COMPLETE
     assert reread.value == 2 * loser.params["x"]
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
+
+
+@pytest.mark.parametrize("change", ["goal", "add-constraint", "remove-constraint"])
+def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, change: str) -> None:
+    """Pruning with the original config cannot delete a different reading's selected trial."""
+    original = _experiment(
+        tmp_path,
+        n_trials=3,
+        search_space={"x": IntParam(type="int", low=1, high=3)},
+        sampler=Sampler(type="grid", seed=1),
+    )
+    limit = Constraint(
+        name="size", min=3, extractor=JsonExtractor(type="json", path="r.json", key="aux.double")
+    )
+    changed = original.model_copy(update={"constraints": [limit]})
+    if change == "goal":
+        changed = original.model_copy(
+            update={"metric": original.metric.model_copy(update={"goal": "maximize"})}
+        )
+    elif change == "remove-constraint":
+        original, changed = changed, original
+    first = run_experiment(original)["p"]
+    with (
+        patch.object(InvocationGeneration, "save_winner", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_experiment(changed)
+
+    expected = {"goal": 3, "add-constraint": 2, "remove-constraint": 1}[change]
+    selected = next(row for row in _rows(changed) if row.value == expected)
+    assert first.metric != expected
+    plan = _prune(original)
+    assert len(plan.deletions) == (0 if change == "add-constraint" else 1)
+    assert _directory(selected).is_dir()
+    assert run_experiment(changed)["p"].metric == expected
+    if change == "add-constraint":
+        assert len(_prune(original).deletions) == 1
 
 
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:
