@@ -733,8 +733,12 @@ def _inherited_advisory(
     name = experiment.metric.name
     further = _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
     # A winner at the inherited values is the parent's configuration measured again, so the
-    # parent's winner is no alternative to it.
-    same = all(params.get(key) == value for key, value in baselines.items())
+    # parent's winner is no alternative to it. The values are compared as the JSON the trainer
+    # is handed, in which a boolean and the integer 1 are different inputs.
+    same = all(
+        key in params and json.dumps(params[key]) == json.dumps(value)
+        for key, value in baselines.items()
+    )
     keep = f"or use `{parent}`'s measured winner"
     if experiment.phases_inheriting(phase.name):
         keep += (

@@ -679,16 +679,19 @@ def test_a_dependent_can_follow_the_measured_parent_winner_directly(tmp_path: Pa
 
 
 def _inherited_text(
-    child: dict[str, object], *, parent: dict[str, object] | None = None
+    child: dict[str, object],
+    *,
+    parent: dict[str, object] | None = None,
+    params: dict[str, object] | None = None,
 ) -> str | None:
-    """Judge a winner at 0.6 in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields."""
+    """Judge a winner at 0.6 and ``params`` in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields."""
     measuring = _grid("lr", [1, 2], **(parent or {}))
     phase = Phase.model_validate(
         {"name": "save", "inherits": ["lr"], "n_trials": 2, "gpu_policy": "none", **child}
     )
     experiment = make_experiment(
         storage="auto",
-        trainer_config={"lr": 1, "save_steps": 20, "tag": "a"},
+        trainer_config={"lr": 1, "save_steps": 20, "tag": "a", "resume": True},
         phases=[measuring, phase],
     )
     measured = Winner(
@@ -699,9 +702,24 @@ def _inherited_text(
         trainer_env_digest="a" * 64,
     )
     advisory = _inherited_advisory(
-        experiment, phase, 0.6, {}, {"lr": measured}, trainer_env_digest=measured.trainer_env_digest
+        experiment,
+        phase,
+        0.6,
+        params or {},
+        {"lr": measured},
+        trainer_env_digest=measured.trainer_env_digest,
     )
     return None if advisory is None else advisory.text
+
+
+def test_a_winner_at_1_is_not_the_boolean_configuration_it_inherited() -> None:
+    """A winner trained with the integer 1 where the phase inherited ``true`` is another configuration, so the parent's winner stays on offer; the inherited value itself is that configuration again."""
+    child = _save_grid(resume=[True, False])
+    other = _inherited_text(child, params={"resume": 1})
+    again = _inherited_text(child, params={"resume": True})
+    assert other is not None and again is not None
+    assert "measured again" not in other and "or use `lr`'s measured winner" in other
+    assert "measured again" in again and "or use" not in again
 
 
 def _save_grid(**space: list[JsonValue]) -> dict[str, object]:
