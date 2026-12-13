@@ -85,7 +85,7 @@ class InvocationGeneration:
         self.published_without_launch = False
         #: Trial counts of each phase this invocation ran, recorded as the phase ends.
         self.phase_counts: dict[str, PhaseCounts] = {}
-        #: Reads the trainer's code state for the generation record and each trial launch.
+        #: Reads the trainer's code state at each trial launch.
         self.code_state = CodeStateReader(experiment, config_file)
         self._caller_owned_id = requested_id is not None
         self._from_phase = from_phase
@@ -107,7 +107,6 @@ class InvocationGeneration:
                 self.experiment,
                 self.generation_id,
                 caller_owned_id=self._caller_owned_id,
-                code_revision=self.code_state.capture(),
                 visible_params_at_launch=self._visible_params_at_launch,
             )
             self.claimed = True

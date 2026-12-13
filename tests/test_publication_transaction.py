@@ -950,58 +950,6 @@ def test_generation_reproducibility_record_is_shareable_digests_only(tmp_path: P
             "config_snapshot artifact names a different experiment",
             id="snapshot-names-another-experiment",
         ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {
-                key: value for key, value in payload.items() if key != "code_revision"
-            },
-            "reproducibility artifact has a malformed code_revision (the member is missing)",
-            id="reproducibility-drops-the-code-revision",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {**payload, "code_revision": "a" * 40},
-            "reproducibility artifact has a malformed code_revision "
-            "(it must hold exactly commit, tree and diff)",
-            id="reproducibility-records-a-bare-commit",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {**payload, "code_revision": {"commit": "a" * 40, "tree": "1" * 64}},
-            "reproducibility artifact has a malformed code_revision "
-            "(it must hold exactly commit, tree and diff)",
-            id="reproducibility-omits-the-diff",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {
-                **payload,
-                "code_revision": {"commit": "abc123", "tree": "1" * 64, "diff": None},
-            },
-            "reproducibility artifact has a malformed code_revision "
-            "(commit must be a full lowercase hex git commit id)",
-            id="reproducibility-records-a-short-commit",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {
-                **payload,
-                "code_revision": {"commit": "a" * 40, "tree": "a" * 40, "diff": None},
-            },
-            "reproducibility artifact has a malformed code_revision "
-            "(tree must be a lowercase hex SHA-256 digest)",
-            id="reproducibility-records-a-git-tree-id-as-the-tree",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {
-                **payload,
-                "code_revision": {"commit": "a" * 40, "tree": "1" * 64, "diff": "no"},
-            },
-            "reproducibility artifact has a malformed code_revision "
-            "(diff must be null or a lowercase hex SHA-256 digest)",
-            id="reproducibility-records-a-diff-that-is-no-digest",
-        ),
     ],
 )
 def test_rehashed_provenance_edit_still_fails_the_manifest_cross_checks(

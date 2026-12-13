@@ -16,7 +16,6 @@ from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
 from phasesweep.config.models import Constraint, Experiment, Metric, _metric_semantics_payload
 from phasesweep.config.search import Repeats
 from phasesweep.engine.bounds import selection_bounds
-from phasesweep.engine.code_state import CodeState
 from phasesweep.engine.confound import ConfoundBlock, _validate_confound_block
 from phasesweep.engine.errors import (
     PublicationAccessError,
@@ -24,7 +23,6 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.optuna import _study_phase, _TrialRef
-from phasesweep.engine.provenance import _parse_code_revision
 from phasesweep.engine.repeats import RepeatsRecord, _check_repeats_axis, _validate_repeats_block
 from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
@@ -68,7 +66,6 @@ class GenerationProvenance(NamedTuple):
     inherits: Mapping[str, tuple[str, ...]]
     repeats: Mapping[str, Repeats | None]
     argparse_trainer_config: JsonObject | None
-    code_revision: CodeState | None
     config_snapshot: bytes
 
 
@@ -89,7 +86,6 @@ class ValidatedPublication:
     #: Every manifest-listed winner, decoded in full, keyed by the phase that exposes it.
     winners: Mapping[str, Winner]
     argparse_trainer_config: JsonObject | None
-    code_revision: CodeState | None
     config_snapshot: bytes
 
 
@@ -607,7 +603,6 @@ def _validate_generation(
         bounds=provenance.bounds,
         winners=winners,
         argparse_trainer_config=provenance.argparse_trainer_config,
-        code_revision=provenance.code_revision,
         config_snapshot=provenance.config_snapshot,
     )
 
@@ -685,10 +680,6 @@ def _validate_generation_provenance_files(
 
     if summary.get("config_fingerprint") != record.get("config_fingerprint"):
         raise fail("summary config fingerprint disagrees with the reproducibility artifact")
-    try:
-        code_revision = _parse_code_revision(record)
-    except ValueError as exc:
-        raise fail(f"reproducibility artifact has a malformed code_revision ({exc})") from exc
 
     snapshot_phases = snapshot.get("phases")
     if not isinstance(snapshot_phases, list) or any(
@@ -748,7 +739,6 @@ def _validate_generation_provenance_files(
         inherits=inherits,
         repeats=repeats,
         argparse_trainer_config=argparse_trainer_config,
-        code_revision=code_revision,
         config_snapshot=contents["config_snapshot"],
     )
 

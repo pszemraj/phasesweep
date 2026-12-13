@@ -22,6 +22,12 @@ from phasesweep.config.models import Experiment, Phase, _metric_semantics_payloa
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_reason
+from phasesweep.engine.code_state import (
+    CodeState,
+    CodeStateGroup,
+    study_code_states,
+    trial_code_state,
+)
 from phasesweep.engine.confound import _confound_summary
 from phasesweep.engine.errors import (
     PublicationAccessError,
@@ -62,11 +68,7 @@ from phasesweep.engine.paths import (
     _phase_dir,
 )
 from phasesweep.engine.preview import replay_study_names
-from phasesweep.engine.provenance import (
-    RevisionRead,
-    _load_generation_code_revision,
-    _load_generation_experiment,
-)
+from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication import (
     PublicationPointer,
     ValidatedPublication,
@@ -848,8 +850,9 @@ class WinnersPhase:
     metric_name: str
     #: The winner's full record, when it has a generation.
     record: Path | None
-    #: The code revision of a winner trial carried from another generation, else ``None``.
-    carried_revision: RevisionRead | None
+    #: The code state the winning trial recorded at launch, ``None`` when it recorded none or
+    #: its trial is not in the ledger.
+    code_state: CodeState | None
     #: Directory the winner's and repeat members' ``trial_dir`` names are relative to.
     phase_dir: Path
 
@@ -869,6 +872,30 @@ class WinnersRead:
     trainer_bases: dict[str | None, JsonObject]
     #: The represented plan, then any phases the current config appends to a matching one.
     phases: tuple[WinnersPhase, ...]
+
+
+def _winner_code_state(view: PhaseWinnerView, studies: Sequence[optuna.Study]) -> CodeState | None:
+    """Read the code state the trial that produced a winner recorded at launch.
+
+    :param PhaseWinnerView view: The winner.
+    :param Sequence[optuna.Study] studies: Every captured study of the winner's phase.
+    :return CodeState | None: The state, or ``None`` when the trial recorded none or is not in
+        the winner's study.
+    """
+    study = study_named(studies, view.study_name)
+    if study is None:
+        return None
+    number = view.trial_number if view.source is None else view.source.trial_number
+    standing = {number: None if view.source is None else view.source.attempt_id}
+    trial = next(
+        (
+            trial
+            for trial in study.get_trials(deepcopy=False)
+            if _stands_under_winner(trial, standing)
+        ),
+        None,
+    )
+    return None if trial is None else trial_code_state(trial)
 
 
 def read_winners(experiment: Experiment) -> WinnersRead:
@@ -900,6 +927,7 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     plan = [(phase.name, phase.comment) for phase in planned]
     names = [name for name, _ in plan]
     winner_records = _capture_winners(experiment, publication, generation_id, names)
+    captured = read_every_phase_study(ledger, names, failures={})
     views = {
         view.phase: view
         for view in _represented_winners(
@@ -909,7 +937,7 @@ def read_winners(experiment: Experiment) -> WinnersRead:
             names,
             winners=winner_records,
             ledger=ledger,
-            captured=read_every_phase_study(ledger, names, failures={}),
+            captured=captured,
             fallback_published=True,
         )
     }
@@ -940,7 +968,6 @@ def read_winners(experiment: Experiment) -> WinnersRead:
             bases[view.generation_id] = base
         if published is not None:
             comment = next(phase.comment for phase in published.phase_plan if phase.name == name)
-        source = None if view is None else view.source
         phases.append(
             WinnersPhase(
                 name=name,
@@ -954,12 +981,8 @@ def read_winners(experiment: Experiment) -> WinnersRead:
                     if view is None or view.generation_id is None
                     else _generation_winner_path(experiment, view.generation_id, name)
                 ),
-                carried_revision=(
-                    _load_generation_code_revision(root, source.generation_id)
-                    if view is not None
-                    and source is not None
-                    and source.generation_id != view.generation_id
-                    else None
+                code_state=(
+                    None if view is None else _winner_code_state(view, captured.get(name, ()))
                 ),
                 phase_dir=_phase_dir(experiment, name),
             )
@@ -1327,6 +1350,8 @@ class TrialTable:
     pruned: tuple[int, ...] = ()
     checkpoint_warnings: tuple[str, ...] = ()
     reruns: InterruptedReruns = InterruptedReruns()
+    #: The distinct code states the trials recorded at launch, empty unless there are two or more.
+    code_states: tuple[CodeStateGroup, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1635,6 +1660,7 @@ def _trial_table(
             row["reason"] = reasons[trial.number]
         row[_WINNER_COLUMN] = "*" if _stands_under_winner(trial, standing) else ""
         rows.append(row)
+    code_groups = study_code_states(trials)
     states = [_trial_run_state(trial) for trial in trials]
     states_counted = Counter(states)
     states_counted["INTERRUPTED"] = len(_unreplaced_attempts(trials, interrupted=True))
@@ -1658,6 +1684,7 @@ def _trial_table(
         reruns=_interrupted_reruns(
             trials, standing, producers=producing_attempts(studies, root=root), root=root
         ),
+        code_states=tuple(code_groups) if len(code_groups) > 1 else (),
     )
 
 

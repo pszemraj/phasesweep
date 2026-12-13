@@ -10,18 +10,23 @@ import subprocess
 import sys
 from pathlib import Path
 
+import optuna
 import pytest
 import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment
-from phasesweep.engine.code_state import PATCH_DIRNAME, CodeState, CodeStateReader
+from phasesweep.engine.code_state import (
+    PATCH_DIRNAME,
+    CodeState,
+    CodeStateReader,
+    trial_code_state,
+)
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_reproducibility_path,
 )
 from phasesweep.engine.state import CODE_STATE_ATTR, RERUN_OF_ATTR
-from phasesweep.formats import REPRODUCIBILITY_SCHEMA_VERSION
 from phasesweep.runtime.terminal import display_path
 from tests.conftest import (
     invoke_cli,
@@ -227,6 +232,22 @@ def test_code_state_ignores_a_repository_inherited_from_a_git_hook(
     assert _git_describe(tmp_path / "trainer") == expected_description
 
 
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        "a" * 40,
+        {"commit": "a" * 40, "tree": "1" * 64},
+        {"commit": "abc123", "tree": "1" * 64, "diff": None},
+        {"commit": "a" * 40, "tree": "a" * 40, "diff": None},
+        {"commit": "a" * 40, "tree": "1" * 64, "diff": "no"},
+    ],
+)
+def test_a_malformed_trial_code_state_reads_as_none(recorded: object) -> None:
+    """A code state attr that is not a full commit with SHA-256 digests is not compared, never raised."""
+    trial = optuna.trial.create_trial(value=0.5, user_attrs={CODE_STATE_ATTR: recorded})
+    assert trial_code_state(trial) is None
+
+
 @pytest.mark.integration
 def test_identical_uncommitted_code_across_reruns_warns_of_nothing(
     tmp_path: Path,
@@ -263,6 +284,12 @@ def test_identical_uncommitted_code_across_reruns_warns_of_nothing(
     assert patch.read_text().strip() == _git(repo, "diff", "HEAD")
     assert stat.S_IMODE(patch.stat().st_mode) == 0o600
     assert stat.S_IMODE(patch_dir.stat().st_mode) == 0o700
+    shown = invoke_cli(["show-winners", str(config), *top_up]).output
+    assert f"# winner code: commit {head} with uncommitted changes {display_path(patch)}\n" in shown
+    table = invoke_cli(["status", str(config), *top_up, "--trials"]).output.splitlines()
+    header = next(line for line in table if line.split()[:1] == ["trial"])
+    assert "code" not in header.split()
+    assert not any(line.startswith("  code c") for line in table)
 
 
 @pytest.mark.integration
@@ -313,6 +340,16 @@ def test_an_edit_between_two_trials_warns_at_launch_and_in_the_report_and_status
     assert f"code: trials ran under 2 code states: {states}; patches in" in err
     status = invoke_cli(["status", str(config)]).output
     assert f"# p: trials ran under 2 code states: {states}; patches in" in status
+    table = invoke_cli(["status", str(config), "--trials"]).output.splitlines()
+    header = next(line for line in table if line.split()[:1] == ["trial"])
+    assert header.split()[-1] == "code"
+    rows = {line.split()[-6]: line.split()[-1] for line in table if line.endswith(("c1", "c2"))}
+    assert rows == {"0": "c1", "1": "c2"}
+    legend = table.index(f"  code c1: commit {head[:12]}")
+    assert table[legend + 1 : legend + 3] == [
+        f"  code c2: commit {head[:12]} with uncommitted changes, saved in",
+        f"    {display_path(patch)}",
+    ]
 
 
 @pytest.mark.integration
@@ -363,6 +400,11 @@ def test_a_new_commit_between_runs_warns_and_flags_the_winner(
     )
     assert states in summary["remedy"]
     assert "patch" not in summary["remedy"]
+    # The winner is trial 0, whose code is the first commit, whichever commit the publishing
+    # generation started under.
+    assert f"# winner code: commit {first_head}\n" in shown.output
+    table = invoke_cli(["status", str(config), *top_up, "--trials"]).output
+    assert f"  code c1: commit {first_head[:12]}\n  code c2: commit {second_head[:12]}\n" in table
 
 
 @pytest.mark.integration
@@ -391,33 +433,30 @@ def test_outside_a_git_work_tree_nothing_is_recorded_or_flagged(
 
 
 @pytest.mark.integration
-def test_generation_records_the_trainer_code_state_without_comparing_it(
+def test_changed_code_never_refuses_a_resume_or_moves_the_fingerprint(
     tmp_path: Path, hermetic_git: None
 ) -> None:
-    """Each generation records the code state it was claimed under, and a changed one never refuses a resume."""
+    """A top-up under edited trainer code runs, keeps the config fingerprint and records the new state."""
     repo = tmp_path / "repo"
     first_head = _committed_repo(repo)
     experiment = _experiment_running_in(tmp_path, repo)
 
-    def published() -> dict[str, object]:
+    def fingerprint() -> object:
         generation_id = published_generation_id(experiment)
         assert generation_id is not None
         path = _generation_reproducibility_path(_experiment_dir(experiment), generation_id)
-        return json.loads(path.read_text())
+        return json.loads(path.read_text())["config_fingerprint"]
 
     run_experiment(experiment)
-    first = published()
-    assert first["code_revision"] == _state(experiment)
-    assert first["schema_version"] == REPRODUCIBILITY_SCHEMA_VERSION
-
+    first = fingerprint()
     (repo / "tracked.txt").write_text("v2\n")
     experiment = _grown(experiment, 2)
     run_experiment(experiment)
-    second = published()
-    state = _state(experiment)
-    assert second["code_revision"] == state and state is not None
-    assert state["commit"] == first_head and state["diff"] is not None
-    assert second["config_fingerprint"] == first["config_fingerprint"]
+    assert fingerprint() == first
+    before, after = _recorded_states(experiment)
+    assert isinstance(before, dict) and isinstance(after, dict)
+    assert (before["commit"], before["diff"]) == (first_head, None)
+    assert after == _state(experiment) and after["diff"] is not None
 
 
 @pytest.mark.integration

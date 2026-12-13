@@ -108,6 +108,25 @@ def _git_stdout(cwd: Path, *args: str) -> str | None:
     return completed.stdout if completed.returncode == 0 else None
 
 
+def patch_dir(experiment: Experiment) -> Path:
+    """Return the directory holding an experiment's saved patches.
+
+    :param Experiment experiment: The experiment.
+    :return Path: ``<artifact root>/code``.
+    """
+    return path_ops._experiment_dir(experiment) / PATCH_DIRNAME
+
+
+def patch_path(experiment: Experiment, digest: str) -> Path:
+    """Return where the patch of the uncommitted diff with this digest is saved.
+
+    :param Experiment experiment: The experiment.
+    :param str digest: The diff digest a code state recorded.
+    :return Path: ``<artifact root>/code/<digest>.patch``.
+    """
+    return patch_dir(experiment) / f"{digest}.patch"
+
+
 def _work_tree_top(cwd: Path) -> Path | None:
     """Return the top of the git work tree that contains ``cwd``.
 
@@ -146,7 +165,7 @@ class CodeStateReader:
         :param Path | None config_file: The sweep config left out of both digests, or ``None``.
         """
         self.cwd = fingerprint_ops.trainer_directory(experiment)
-        self.patch_dir = path_ops._experiment_dir(experiment) / PATCH_DIRNAME
+        self.experiment = experiment
         self._config_file = config_file
         # The work tree's top cannot move under a running invocation, so the first read that
         # finds it fixes the config's excluded path.
@@ -207,14 +226,6 @@ class CodeStateReader:
         digest = hashlib.sha256(diff.encode()).hexdigest() if diff else None
         return {"commit": commit, "tree": tree, "diff": digest}, diff
 
-    def patch_path(self, digest: str) -> Path:
-        """Return where the patch with this digest is saved.
-
-        :param str digest: The diff digest.
-        :return Path: ``<artifact root>/code/<digest>.patch``.
-        """
-        return self.patch_dir / f"{digest}.patch"
-
     def capture(self) -> CodeState | None:
         """Read the code state and save its diff once, owner-only, under its digest.
 
@@ -227,7 +238,10 @@ class CodeStateReader:
         if read is None:
             return None
         state, diff = read
-        if state["diff"] is not None and not (path := self.patch_path(state["diff"])).exists():
+        if (
+            state["diff"] is not None
+            and not (path := patch_path(self.experiment, state["diff"])).exists()
+        ):
             try:
                 private_atomic_create_text(path, diff)
             except FileExistsError:
@@ -320,16 +334,16 @@ def code_states_text(groups: Sequence[CodeStateGroup]) -> str:
     )
 
 
-def code_states_note(groups: Sequence[CodeStateGroup], patch_dir: Path) -> str:
+def code_states_note(groups: Sequence[CodeStateGroup], experiment: Experiment) -> str:
     """Say which trials ran under which code state, and where the patches are.
 
     :param Sequence[CodeStateGroup] groups: Two or more distinct states.
-    :param Path patch_dir: The experiment's patch directory.
+    :param Experiment experiment: The experiment whose patch directory is named.
     :return str: The note, without a final period.
     """
     note = f"trials ran under {plural(len(groups), 'code state')}: {code_states_text(groups)}"
     if any(group["diff"] is not None for group in groups):
-        note += f"; patches in {display_path(patch_dir)}"
+        note += f"; patches in {display_path(patch_dir(experiment))}"
     return note
 
 
@@ -379,7 +393,7 @@ def record_launch(
         changes.append(f"commit {previous['commit'][:_SHORT]} to {state['commit'][:_SHORT]}")
     if previous["diff"] != state["diff"]:
         before, after = (
-            None if digest is None else display_path(reader.patch_path(digest))
+            None if digest is None else display_path(patch_path(reader.experiment, digest))
             for digest in (previous["diff"], state["diff"])
         )
         if before is None:
@@ -407,7 +421,7 @@ def code_state_facts(experiment: Experiment) -> list[Fact]:
     top = _work_tree_top(fingerprint_ops.trainer_directory(experiment))
     if top is None:
         return [Fact("code state", "not recorded: the trainer cwd is not in a git work tree")]
-    patches = display_path(path_ops._experiment_dir(experiment) / PATCH_DIRNAME)
+    patches = display_path(patch_dir(experiment))
     return [
         Fact("code state", str(top), is_path=True),
         Fact(
