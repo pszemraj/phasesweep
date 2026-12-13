@@ -521,8 +521,8 @@ def compile_wandb_query(
     :param Experiment experiment: Primary objective and scalar constraints.
     :param list[Gate] gates: Current phase's gates.
     :param str gate_location: Configuration path of the gates, for conflict errors.
-    :raises ValueError: The readers disagree on target, polling or a key's merge_attempts.
-    :return WandbQuery | None: The agreed query, or None without a W&B reader.
+    :raises ValueError: The readers disagree on target or a key's merge_attempts.
+    :return WandbQuery | None: The agreed query, polling with the shortest ``poll_seconds`` and waiting the longest ``timeout_seconds`` among the readers, or None without a W&B reader.
     """
     consumers: list[tuple[str, _WandbSummarySource]] = []
     if isinstance(experiment.metric.extractor, WandbExtractor):
@@ -541,11 +541,20 @@ def compile_wandb_query(
         return None
     first_location, first = consumers[0]
     for location, source in consumers[1:]:
-        for field in ("base_url", "entity", "project", "poll_seconds", "timeout_seconds"):
+        for field in ("base_url", "entity", "project"):
             if getattr(source, field) != getattr(first, field):
                 raise ValueError(
-                    f"{location}.{field} conflicts with {first_location}.{field}; W&B consumers must share one target and polling policy."
+                    f"{location}.{field} conflicts with {first_location}.{field}; W&B consumers "
+                    "must read one run, so they share base_url, entity and project."
                 )
+    # Polling never changes what the one capture reads, so it waits as long and polls as often
+    # as the most patient and the most eager consumer ask.
+    shared = first.model_copy(
+        update={
+            "poll_seconds": min(source.poll_seconds for _, source in consumers),
+            "timeout_seconds": max(source.timeout_seconds for _, source in consumers),
+        }
+    )
     numeric: dict[str, bool] = {}
     for location, source in consumers:
         if not isinstance(source, WandbExtractor):
@@ -562,7 +571,7 @@ def compile_wandb_query(
         for key in source.keys
     }
     return WandbQuery(
-        first,
+        shared,
         tuple(sorted(numeric)),
         tuple(sorted(presence)),
         tuple(

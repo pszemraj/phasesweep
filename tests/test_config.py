@@ -17,7 +17,12 @@ from phasesweep.config.models import (
     Observation,
     Phase,
 )
-from phasesweep.evidence.models import JsonExtractor, WandbExtractor
+from phasesweep.evidence.models import (
+    JsonExtractor,
+    WandbExtractor,
+    WandbSummaryRequiredGate,
+    compile_wandb_query,
+)
 from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import make_experiment, write_yaml
 
@@ -59,6 +64,37 @@ def test_wandb_numeric_duplicates_must_agree_on_merging_attempts() -> None:
         make_experiment(
             metric=Metric(extractor=objective),
             constraints=[Constraint(name="loss", extractor=exact, max=1)],
+        )
+
+
+def test_wandb_readers_may_poll_differently_and_share_the_most_patient_capture() -> None:
+    """A phase's W&B readers must name one run, but the one capture takes the shortest poll and the longest timeout among them."""
+    objective = WandbExtractor(
+        type="wandb", entity="e", project="p", metric_key="eval/loss", timeout_seconds=1800
+    )
+    constraint = WandbExtractor(
+        type="wandb", entity="e", project="p", metric_key="eval/acc", poll_seconds=0.5
+    )
+    gate = WandbSummaryRequiredGate(
+        type="wandb_summary_required", entity="e", project="p", keys=["done"], poll_seconds=1
+    )
+    phase = Phase(name="lr", n_trials=1, gates=[gate])
+    experiment = make_experiment(
+        metric=Metric(extractor=objective),
+        constraints=[Constraint(name="acc", extractor=constraint, min=0)],
+        phases=[phase],
+    )
+
+    query = compile_wandb_query(experiment, phase.gates)
+    assert query is not None
+    assert (query.source.poll_seconds, query.source.timeout_seconds) == (0.5, 1800)
+    assert query.source.destination == objective.destination
+
+    elsewhere = WandbSummaryRequiredGate.model_validate({**gate.model_dump(), "project": "q"})
+    with pytest.raises(ValidationError, match=r"gates\[0\]\.project conflicts with"):
+        make_experiment(
+            metric=Metric(extractor=objective),
+            phases=[Phase(name="lr", n_trials=1, gates=[elsewhere])],
         )
 
 

@@ -436,7 +436,7 @@ metric:
 
 For plain keys, exact history matches take priority. With no exact match, the reader can use the final finite metric row when it differs from the summary by one binary64 step and no other neighboring value occurs. Larger or ambiguous differences leave the position unavailable.
 
-A phase's W&B readers and gates share one capture and must agree on endpoint, entity, project, polling interval, and timeout. Separate gate-only phases with local objectives and constraints may use different targets. Editing `timeout_seconds` or `poll_seconds` keeps the study.
+A phase's W&B readers and gates share one capture and must agree on endpoint, entity, and project. Their polling settings may differ: the capture polls at the shortest `poll_seconds` and waits the longest `timeout_seconds` among them. Separate gate-only phases with local objectives and constraints may use different targets. Editing `timeout_seconds` or `poll_seconds` keeps the study.
 
 PhaseSweep sets `WANDB_BASE_URL`, `WANDB_ENTITY`, and `WANDB_PROJECT` from the configured destination. Each run uses its attempt ID as `WANDB_RUN_ID` with `WANDB_RESUME=never`. Call `wandb.init()` without project, entity, ID, or resume arguments and call `wandb.finish()` after the last log. Conflicting configured identity settings, explicit `WANDB_RUN_ID` or `WANDB_RESUME`, and offline or disabled modes are refused before training. Each attempt stores its destination. Changing targets affects future attempts, while earlier runs are read at their recorded destinations.
 
