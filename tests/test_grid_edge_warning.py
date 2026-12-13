@@ -722,6 +722,14 @@ def test_a_winner_at_1_is_not_the_boolean_configuration_it_inherited() -> None:
     assert "measured again" in again and "or use" not in again
 
 
+def test_a_parent_at_the_trainers_own_default_is_the_inherited_configuration() -> None:
+    """A searched key no config layer sets ran at the trainer's default in the parent, so a winner no better than the parent's is reported with the key named and the parent's winner on offer."""
+    text = _inherited_text(_save_grid(warmup=[10, 20]), params={"warmup": 10})
+    assert text is not None
+    assert "measured 0.5 with warmup left to the trainer's defaults" in text
+    assert "measured again" not in text and "or use `lr`'s measured winner" in text
+
+
 def _save_grid(**space: list[JsonValue]) -> dict[str, object]:
     """Build a grid search space of categorical choices."""
     return {

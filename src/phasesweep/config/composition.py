@@ -73,14 +73,11 @@ def inherited_baselines(
     """
     if not phase.inherits:
         return {}
-    cli = experiment.override_format in ("argparse", "hydra")
-    base = flatten_trainer_config(experiment.trainer_config) if cli else experiment.trainer_config
     placeholders = trial_substitutions(Path(), 0, "", "")
     values: JsonObject = {}
     for key in phase.search_space:
-        path = (key,) if cli else key.split(".")
         try:
-            value = layer[key] if key in layer else json_path(base, *path)
+            value = _configured_value(experiment, layer, key)
         except (KeyError, TypeError):
             continue
         if key not in layer and isinstance(value, str) and any(p in value for p in placeholders):
@@ -88,6 +85,46 @@ def inherited_baselines(
         if value is None or isinstance(value, str | bool | int | float):
             values[key] = value
     return values
+
+
+def trainer_default_keys(
+    experiment: Experiment, phase: Phase, layer: Mapping[str, JsonValue]
+) -> list[str]:
+    """Name the searched keys no config layer sets, which the trainer runs at its own default when a phase does not search them.
+
+    :param Experiment experiment: Trainer base and wire format.
+    :param Phase phase: The phase.
+    :param Mapping[str, JsonValue] layer: The parent layer.
+    :return list[str]: Those keys in ``search_space`` order; empty for a phase with no parent.
+    """
+    if not phase.inherits:
+        return []
+    unset: list[str] = []
+    for key in phase.search_space:
+        try:
+            _configured_value(experiment, layer, key)
+        except KeyError:
+            unset.append(key)
+        except TypeError:
+            pass
+    return unset
+
+
+def _configured_value(experiment: Experiment, layer: Mapping[str, JsonValue], key: str) -> object:
+    """Return the value the config gives a trainer key: the parent layer's, else the trainer base's.
+
+    :param Experiment experiment: Trainer base and wire format.
+    :param Mapping[str, JsonValue] layer: The parent layer.
+    :param str key: A trainer key as a phase writes it.
+    :raises KeyError: Neither sets the key.
+    :raises TypeError: The key's path runs through a base value that is not a mapping.
+    :return object: The configured value.
+    """
+    if key in layer:
+        return layer[key]
+    if experiment.override_format in ("argparse", "hydra"):
+        return json_path(flatten_trainer_config(experiment.trainer_config), key)
+    return json_path(experiment.trainer_config, *key.split("."))
 
 
 def trial_overrides(phase: Phase, layer: Mapping[str, JsonValue], params: JsonObject) -> JsonObject:

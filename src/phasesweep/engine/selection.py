@@ -14,7 +14,11 @@ from pathlib import Path
 
 import optuna
 
-from phasesweep.config.composition import inherited_baselines, winner_overrides
+from phasesweep.config.composition import (
+    inherited_baselines,
+    trainer_default_keys,
+    winner_overrides,
+)
 from phasesweep.config.models import Experiment, Phase, _trial_command_fields
 from phasesweep.config.search import CategoricalParam, SearchParam, grid_cardinality
 from phasesweep.engine.artifacts import _warn_environment_drift
@@ -674,7 +678,7 @@ def _inherited_advisory(
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`) and under the same recorded trainer environment: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
+    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`) and under the same recorded trainer environment: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
@@ -695,7 +699,8 @@ def _inherited_advisory(
         baselines = inherited_baselines(experiment, phase, layer)
     except (TypeError, ValueError):
         return None
-    if len(baselines) != len(phase.search_space):
+    defaults = trainer_default_keys(experiment, phase, layer)
+    if len(baselines) + len(defaults) != len(phase.search_space):
         return None
     # Let trainer_config supply its own fallback so its runtime substitution still applies.
     started = winner_overrides(phase, layer, phase.fixed_overrides, {})
@@ -741,8 +746,9 @@ def _inherited_advisory(
     # A winner at the inherited values is the parent's configuration measured again, so the
     # parent's winner is no alternative to it. Values match by the canonical JSON that decides
     # whether a search space contains a baseline (`space_contains`), under which a boolean and
-    # the integer 1 differ as they do on the trainer's wire.
-    same = all(
+    # the integer 1 differ as they do on the trainer's wire. A trainer's own default is not
+    # known here, so a winner is never called the same configuration over one.
+    same = not defaults and all(
         key in params and canonical_json_sha256(params[key]) == canonical_json_sha256(value)
         for key, value in baselines.items()
     )
@@ -752,11 +758,15 @@ def _inherited_advisory(
             f" by pointing dependents' `inherits` at `{parent}` instead of `{phase.name}`"
             " and checking `run --dry-run` for new work"
         )
+    where = [
+        *([f"at {' '.join(param_facts(baselines))}"] if baselines else []),
+        *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
+    ]
     return Advisory(
         f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}"
         f"{' is that configuration measured again' if same else ''}, "
         f"{parent} winner trial {measured.trial_number} measured "
-        f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}",
+        f"{objective_text(measured.metric)} {', '.join(where)}",
         (further,) if same else (further, keep),
     )
 
