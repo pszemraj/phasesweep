@@ -61,7 +61,8 @@ LAUNCH_LOCK_BUSY = "another MCP launch or recovery holds the launch lock"
 EXPERIMENT_LOCK_HELD = (
     "Another process holds this experiment's lock. Launch again once it ends: get_latest_run "
     "finds it, whether an MCP run or a sweep started outside MCP, and await_run follows it; MCP "
-    "cannot cancel a CLI operation."
+    "cannot cancel a CLI operation. If get_latest_run finds nothing, a sweep in another "
+    "directory shares this experiment's storage journal: ask the operator to check."
 )
 
 #: The operator's step for a published result an agent cannot use, by ``publication_integrity``
