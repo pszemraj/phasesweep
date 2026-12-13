@@ -105,6 +105,54 @@ def load_yaml_document(text: str) -> object:
     return value
 
 
+def describe_yaml_error(exc: yaml.YAMLError, text: str) -> str:
+    """Describe a YAML parse failure by its problem and the line and column of each mark.
+
+    PyYAML's own text quotes the source lines around each mark, and a config line can hold a
+    credential, so the description is built from the problem and positions alone.
+
+    :param yaml.YAMLError exc: Failure raised by :func:`load_yaml_document`.
+    :param str text: The document that failed, which places an unprintable character.
+    :return str: ``context (line L, column C): problem (line L, column C)``, with quoting advice for an unquoted ``': '``; an unprintable character as its code and position; any other failure, which quotes no source line, keeps its own text.
+    """
+    if isinstance(exc, yaml.reader.ReaderError):
+        # PyYAML stores the offending code point as an int for text input.
+        position, code, reason = exc.position, exc.character, exc.reason
+        if isinstance(position, int) and isinstance(code, int) and isinstance(reason, str):
+            line = text.count("\n", 0, position)
+            column = position - text.rfind("\n", 0, position) - 1
+            return (
+                f"unacceptable character #x{code:04x}: {reason} "
+                f"(line {line + 1}, column {column + 1})"
+            )
+    if not isinstance(exc, yaml.MarkedYAMLError):
+        return str(exc)
+    problem_at = None if exc.problem_mark is None else _yaml_position(exc.problem_mark)
+    parts: list[str] = []
+    if exc.context:
+        context_at = None if exc.context_mark is None else _yaml_position(exc.context_mark)
+        # A context at the problem's own position is placed once, by the problem.
+        shown = context_at not in (None, problem_at)
+        parts.append(f"{exc.context} ({context_at})" if shown else exc.context)
+    if exc.problem:
+        parts.append(exc.problem if problem_at is None else f"{exc.problem} ({problem_at})")
+    hint = (
+        ". Quote text values containing ': ' with single or double quotes."
+        if exc.problem == "mapping values are not allowed here"
+        else ""
+    )
+    return ": ".join(parts) + hint
+
+
+def _yaml_position(mark: yaml.Mark) -> str:
+    """Name a YAML mark's one-based line and column.
+
+    :param yaml.Mark mark: Position PyYAML recorded for a parse failure.
+    :return str: ``line L, column C``.
+    """
+    return f"line {mark.line + 1}, column {mark.column + 1}"
+
+
 def load_yaml_mapping(text: str, source: str | Path) -> dict[object, object]:
     """Parse YAML text whose top level must be a mapping.
 
@@ -116,17 +164,8 @@ def load_yaml_mapping(text: str, source: str | Path) -> dict[object, object]:
     try:
         data = load_yaml_document(text)
     except yaml.YAMLError as exc:
-        if isinstance(exc, yaml.MarkedYAMLError):
-            for mark in (exc.context_mark, exc.problem_mark):
-                if mark is not None:
-                    mark.name = str(source)
-        hint = (
-            " Quote text values containing ': ' with single or double quotes."
-            if isinstance(exc, yaml.MarkedYAMLError)
-            and exc.problem == "mapping values are not allowed here"
-            else ""
-        )
-        raise ConfigError(f"{source}: {exc}{hint}") from exc
+        # The parser's own text is left off the chain too: it quotes the source lines.
+        raise ConfigError(f"{source}: {describe_yaml_error(exc, text)}") from None
     if not isinstance(data, dict):
         raise ConfigError(f"{source}: top level must be a mapping.")
     return data

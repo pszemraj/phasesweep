@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import yaml
 from pydantic import ValidationError
 
-from phasesweep.config.io import load_yaml_document
+from phasesweep.config.io import describe_yaml_error, load_yaml_document
 from phasesweep.config.reference import pin_documentation_links
 from phasesweep.runtime.json import json_value
 
@@ -69,15 +69,11 @@ def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
     segments, raw = _parse_key(setting)
     try:
         value = json_value(load_yaml_document(raw))
-    except yaml.MarkedYAMLError as exc:
-        # Its text quotes the offending line of the value, which may be a secret.
-        problem = ", ".join(part for part in (exc.context, exc.problem) if part)
-        mark = exc.problem_mark
-        where = "" if mark is None else f" at column {mark.column + 1} of the value"
+    except yaml.YAMLError as exc:
         raise SetPathError(
-            f"{_shown(setting)}: the value is not valid YAML: {problem}{where}"
+            f"{_shown(setting)}: the value is not valid YAML: {describe_yaml_error(exc, raw)}"
         ) from None
-    except (ValueError, yaml.YAMLError) as exc:
+    except ValueError as exc:
         raise SetPathError(f"{_shown(setting)}: the value is not valid YAML: {exc}") from exc
     key = setting[: segments[-1].end]
     container: object = payload
