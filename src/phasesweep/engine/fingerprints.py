@@ -156,7 +156,7 @@ def reading_settings(experiment: Experiment, phase: Phase) -> JsonObject:
     return {**_experiment_reading(experiment), **json_object(gates)}
 
 
-def extracted_reading(reading: JsonObject) -> JsonObject:
+def _extracted_reading(reading: JsonObject) -> JsonObject:
     """Return recorded reading settings without the metric's goal.
 
     :param JsonObject reading: The recorded reading settings.
@@ -166,6 +166,23 @@ def extracted_reading(reading: JsonObject) -> JsonObject:
     if not isinstance(metric, dict):
         return reading
     return {**reading, "metric": {key: value for key, value in metric.items() if key != "goal"}}
+
+
+def same_extraction(recorded: JsonObject | None, current: JsonObject) -> bool:
+    """Say whether scores recorded under one reading are the values another reading extracts.
+
+    The goal only orders values, so readings that differ in it alone carry each other's scores;
+    any other difference means the values must be read again.
+
+    :param JsonObject | None recorded: A study's recorded reading settings, or ``None`` if
+        unrecorded.
+    :param JsonObject current: The reading settings to compare against
+        (:func:`reading_settings`).
+    :return bool: Whether both extract the same values; ``False`` for an unrecorded reading.
+    """
+    return recorded is not None and _same_value(
+        _extracted_reading(recorded), _extracted_reading(current)
+    )
 
 
 def with_reading_of(

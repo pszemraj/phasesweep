@@ -178,17 +178,12 @@ def _refresh_recovered_trials_csv(
     :param Iterable[optuna.Study] settled: Studies the attempt registry settled a trial in,
         whichever phase they belong to, defaults to none.
     """
-    from phasesweep.engine.preview import replay_study_names
-    from phasesweep.engine.read import _latest_parent_overrides, _read_generation_selection
+    from phasesweep.engine.read import addressed_study_names
 
     projected: dict[str, optuna.Study] = {}
     if studies:
         try:
-            selection = _read_generation_selection(experiment)
-            latest = _latest_parent_overrides(
-                experiment, selection.publication, selection.latest_id
-            )
-            addressed, _ = replay_study_names(experiment, studies, latest)
+            addressed = addressed_study_names(experiment, studies)
         except Exception as exc:
             log.warning("Could not address recovered studies for trials.csv: %s", exc)
         else:

@@ -34,13 +34,19 @@ from phasesweep.config.io import describe_validation_error, load_experiment_byte
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import selection_bounds
-from phasesweep.engine.errors import PublicationIntegrityError
+from phasesweep.engine.errors import PublicationIntegrityError, StudyFingerprintMismatchError
 from phasesweep.engine.evidence import (
     _preserve_shared_measurements,
     _shared_measurements,
     _SharedMeasurement,
 )
-from phasesweep.engine.fingerprints import reading_settings, recorded_gates, recorded_reading
+from phasesweep.engine.fingerprints import (
+    format_changed_keys,
+    reading_settings,
+    recorded_gates,
+    recorded_reading,
+    same_extraction,
+)
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import read_every_phase_study, resolved_ledger_path, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
@@ -62,6 +68,8 @@ from phasesweep.engine.publication import (
     _validate_generation,
     winner_trial_dirs,
 )
+from phasesweep.engine.read import addressed_study_names
+from phasesweep.engine.reread import addressed_adoption
 from phasesweep.engine.selection import rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -87,6 +95,7 @@ from phasesweep.evidence.evaluation import (
 )
 from phasesweep.runtime.files import entry_exists, file_sha256, fsync_directory
 from phasesweep.runtime.json import json_text
+from phasesweep.runtime.terminal import plural
 
 #: Where a confirmed prune moves a trial directory before removing it, inside its phase directory.
 PRUNING_DIR = ".pruning"
@@ -96,6 +105,13 @@ class PruneRefusedError(PhaseSweepError):
     """The experiment's records do not say which trial directories a later run needs."""
 
     default_action = OperatorAction.RESTORE_TREE
+
+
+class PruneReadingChangedError(PruneRefusedError):
+    """The config reads finished trials differently from the reading that scored them.
+
+    Its step is to run the config first, so the CLI follows it with the exact run command.
+    """
 
 
 @dataclass(frozen=True)
@@ -118,8 +134,10 @@ class PruneEntry:
     recorded: tuple[_SharedMeasurement, ...] = ()
     #: The last launch here if measured, whose value files are copied.
     last_measured: DirectoryLaunch | None = None
-    #: Additional files the last measured launch passed gates on in sibling studies.
-    recorded_gate_values: frozenset[str] = frozenset()
+    #: Value files a reading of the phase reads: those of every saved config, whose observations
+    #: no ledger record names, and those of the JSON gates the last measured launch passed in
+    #: recorded studies.
+    read_values: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -375,10 +393,13 @@ def _read_rows(
     found = _PhaseRows(producing_attempts(studies))
     # A study records its reading, but viability bounds belong to a generation. The
     # operator's bounds apply to the requested reading. A sibling may measure an
-    # entirely different quantity, so protect its selections under its own bounds. Its rows
-    # are also what the requested reading starts from before its first run, so the current
-    # bounds rank them too.
-    current = json_text(reading_settings(experiment, phase))
+    # entirely different quantity, so protect its selections under its own bounds. A sibling
+    # that extracts the same values, differing at most in the goal, holds scores the requested
+    # reading carries as recorded before its first run, so the current config ranks it too.
+    # Any other sibling's scores are ones the requested reading re-reads, and plan_prune
+    # refuses until a run has.
+    settings_now = reading_settings(experiment, phase)
+    current = json_text(settings_now)
     siblings: dict[str, dict[str, Experiment]] = {}
     saved_targets: dict[str, int] = {}
     for config in configs:
@@ -410,7 +431,8 @@ def _read_rows(
         if key == current:
             rank_with = (experiment,)
         elif key in siblings and saved_targets[key] >= _accepted_trial_target(study):
-            rank_with = (experiment, *siblings[key].values())
+            carried = same_extraction(reading, settings_now)
+            rank_with = (*((experiment,) if carried else ()), *siblings[key].values())
         else:
             rank_with = ()
         trials = study.get_trials(deepcopy=False)
@@ -507,6 +529,12 @@ def _phase_plan(
     found = _read_rows(experiment, phase, studies, configs)
     measurements = _shared_measurements(studies)
     launches_by_directory = directory_launches(found.attempts)
+    saved_values = {
+        path.relative
+        for config in (experiment, *configs)
+        for path in read_paths(config, config.phase(phase.name))
+        if path.kind == "value"
+    }
     entries: list[PruneEntry] = []
     for path, opener in _trial_directories(phase_dir):
         name = path.name
@@ -542,7 +570,7 @@ def _phase_plan(
         last = launches[-1] if launches else None
         measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
         last_measured = last if last is not None and last.attempt_id in measured else None
-        recorded_values = (
+        gate_values = (
             () if last_measured is None else found.gate_values.get(last_measured.attempt_id, ())
         )
         entries.append(
@@ -560,7 +588,7 @@ def _phase_plan(
                     )
                 ),
                 last_measured=last_measured,
-                recorded_gate_values=frozenset(recorded_values),
+                read_values=frozenset(saved_values.union(gate_values)),
             )
         )
     pruning = phase_dir / PRUNING_DIR
@@ -593,6 +621,41 @@ def _phase_plan(
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
 
 
+def _refuse_unscored_reading(
+    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
+) -> None:
+    """Refuse while the next run of this config would re-read finished trials before selecting.
+
+    Prune ranks recorded scores. A trial the run re-reads has no score under this config yet,
+    so any plan made before that re-read can delete the trial the run then selects.
+
+    :param Experiment experiment: Current config.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase from the
+        prune's ledger capture.
+    :raises PruneReadingChangedError: A configured phase would re-read finished trials.
+    """
+    names = addressed_study_names(experiment, studies)
+    for phase in experiment.phases:
+        name = names.get(phase.name)
+        if name is None:
+            continue
+        try:
+            projected = addressed_adoption(experiment, phase, name, studies.get(phase.name, ()))
+        except StudyFingerprintMismatchError:
+            # The run refuses this config's training identity, so it re-reads nothing.
+            continue
+        if projected is None or not projected.plan.adoption.rereads:
+            continue
+        rereads = projected.plan.adoption.rereads
+        changes = format_changed_keys(projected.changes) or "reading settings"
+        raise PruneReadingChangedError(
+            f"The reading settings of phase {phase.name!r} changed since "
+            f"{plural(rereads, 'finished trial')} {'was' if rereads == 1 else 'were'} scored "
+            f"({changes}), so prune cannot tell which trial the next run selects.",
+            remediation="Run this config first, which re-reads them without retraining, then prune.",
+        )
+
+
 def plan_prune(experiment: Experiment) -> PrunePlan:
     """Judge every trial directory of every configured phase from one lock-free ledger capture, writing nothing.
 
@@ -600,6 +663,7 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     :raises PruneRefusedError: The experiment keeps no ledger, the historical winner scan cannot
         complete, a phase's ``.pruning`` is not a directory, a kept link depends on a stopped
         prune's leftover, or a deletion holds the study journal.
+    :raises PruneReadingChangedError: The next run of this config re-reads finished trials.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: Every phase's entries and leftovers.
     """
@@ -626,6 +690,7 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             )
     # An interrupted re-read may have only a ledger, including its gate paths.
     studies = read_every_phase_study(ledger, by_phase)
+    _refuse_unscored_reading(experiment, studies)
     for phase_name, readings in studies.items():
         for study in readings:
             paths = trial_read_paths(recorded_gates(recorded_reading(study)))
@@ -790,16 +855,14 @@ def _remove_tree(path: Path) -> None:
 
 
 def _retain_results(
-    experiment: Experiment,
     phase: Phase,
     entry: PruneEntry,
     producing_config: Callable[[str], Experiment],
 ) -> None:
     """Copy into the attempts' retained evidence what a later reading reads from a directory.
 
-    :param Experiment experiment: Current config, whose readers name the files.
-    :param Phase phase: The phase, whose gates name files too.
-    :param PruneEntry entry: A directory to delete.
+    :param Phase phase: The phase, whose name locates it in the producing config.
+    :param PruneEntry entry: A directory to delete, with the value files its phase's readings read.
     :param Callable[[str], Experiment] producing_config: This prune's cached loader of a
         generation's config.
     :raises PhaseSweepError: A file the last attempt's reading reads could not be kept.
@@ -812,9 +875,9 @@ def _retain_results(
     producing = producing_config(launch.generation)
     attempt_dir = _attempt_dir(entry.path.parent, launch.attempt_id)
     # Gates that test artifacts without reading a value from them stay with the directory.
-    paths = read_paths(experiment, phase) | read_paths(producing, producing.phase(phase.name))
+    paths = read_paths(producing, producing.phase(phase.name))
     values = {path.relative for path in paths if path.kind == "value"}
-    values.update(entry.recorded_gate_values)
+    values.update(entry.read_values)
     values.update(item.path for item in entry.recorded if item.attempt_id == launch.attempt_id)
     for relative in sorted(values):
         try:
@@ -868,7 +931,7 @@ def prune_trial_directories(
             for entry in phase.entries:
                 if entry.kept is not None:
                     continue
-                _retain_results(experiment, phase.phase, entry, producing_config)
+                _retain_results(phase.phase, entry, producing_config)
                 pruning.mkdir(exist_ok=True)
                 moved = pruning / entry.path.name
                 entry.path.rename(moved)

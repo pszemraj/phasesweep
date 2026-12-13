@@ -920,6 +920,21 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     )
 
 
+def addressed_study_names(
+    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
+) -> dict[str, str]:
+    """Name the study each phase's next run addresses, from the latest winners' parent values.
+
+    :param Experiment experiment: Config the next run would use.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Phase studies from one journal capture.
+    :return dict[str, str]: Study names by phase, for the phases whose address resolves.
+    """
+    selection = _read_generation_selection(experiment)
+    latest = _latest_parent_overrides(experiment, selection.publication, selection.latest_id)
+    names, _ = replay_study_names(experiment, studies, latest)
+    return names
+
+
 def _addressed_phase_studies(
     experiment: Experiment,
     studies: Mapping[str, Sequence[optuna.Study]],

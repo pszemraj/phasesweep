@@ -51,7 +51,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _validate_objective_provenance
 from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _attempts_dir
-from phasesweep.engine.prune import PruneRefusedError
+from phasesweep.engine.prune import PruneReadingChangedError, PruneRefusedError
 from phasesweep.errors import (
     FRESH_FORMAT_STUDY,
     ForeignPidNamespaceError,
@@ -189,6 +189,7 @@ def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) ->
 _UNREACHABLE_FROM_MCP: dict[type[PhaseSweepError], str] = {
     NoFeasibleTrialError: "never raised itself; its three subclasses are",
     PlatformCapabilityError: "the MCP server refuses to start on such a host",
+    PruneReadingChangedError: "raised only by the `prune` command",
     PruneRefusedError: "raised only by the `prune` command",
     RunRecoveryError: "raised only by the `mcp recover-run` command",
     RunRequestError: "a generation id collision, and each MCP run id is freshly minted",

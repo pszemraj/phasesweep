@@ -43,6 +43,7 @@ from phasesweep.engine.state import (
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
+    JsonEnvelopeExtractor,
     JsonEqualsGate,
     JsonExtractor,
     LogRegexExtractor,
@@ -867,6 +868,7 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     attempt = loser.user_attrs[ATTEMPT_ID_ATTR]
     current_gate = JsonEqualsGate(type="json_equals", path="current.json", key="ok", value=True)
     current = _experiment(tmp_path, n_trials=2, gates=[current_gate])
+    run_experiment(current)
 
     plan = _prune(current)
 
@@ -883,6 +885,43 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.state == optuna.trial.TrialState.COMPLETE
     assert reread.value == 2 * loser.params["x"]
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
+
+
+def test_prune_keeps_a_file_only_another_readings_observation_read(tmp_path: Path) -> None:
+    """A file read only by another saved reading's observation is retained, so a later metric reads it."""
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", type=Path, required=True)
+        ap.add_argument("--x", type=int, required=True)
+        args = ap.parse_args()
+        args.out.write_text(json.dumps({"loss": args.x, "aux": {"double": 2 * args.x}}))
+        (args.out.parent / "eval.json").write_text(json.dumps({"score": -args.x}))
+        """,
+    )
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=1, high=2)},
+        "sampler": Sampler(type="grid", seed=1),
+        "n_trials": 2,
+    }
+    original = _experiment(tmp_path, **grid)
+    (loser,) = _losers(original)
+    score = JsonExtractor(type="json", path="eval.json", key="score")
+    observed = _experiment(tmp_path, key="aux.double", **grid).model_copy(
+        update={"observe": [Observation(name="score", extractor=score)]}
+    )
+    run_experiment(observed)
+
+    _prune(original)
+
+    assert not _directory(loser).exists()
+    scored = original.model_copy(update={"metric": Metric(goal="maximize", extractor=score)})
+    run_experiment(scored)
+    assert {row.params["x"]: row.value for row in _rows(scored)} == {1: -1.0, 2: -2.0}
 
 
 def test_prune_keeps_changed_files_measured_only_by_a_sibling(tmp_path: Path) -> None:
@@ -1052,35 +1091,106 @@ def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(
         assert "the trainer must write" not in reason
 
 
-def test_prune_preserves_the_trial_an_edited_config_will_select(tmp_path: Path) -> None:
-    """Pruning with an edited config before its first run keeps the trial that run selects.
+def test_a_dry_run_counts_pruned_trials_whose_envelope_constraint_file_was_not_kept(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A constraint envelope at its own path is read from the trial directory, unlike the objective's.
 
-    The added gate makes the edited config a new reading with no study yet, so the finished
-    study is another reading's; its rows are still the ones the tightened bound will rank.
+    Prune kept no copy of a file no earlier reading read, so the dry run counts the pruned
+    trials that cannot read it, as it does for a JSON file.
     """
-    space = {"x": IntParam(type="int", low=1, high=3)}
-    grid = Sampler(type="grid", seed=1)
-    double = JsonExtractor(type="json", path="r.json", key="aux.double")
-    original = _experiment(tmp_path, n_trials=3, search_space=space, sampler=grid).model_copy(
-        update={"constraints": [Constraint(name="size", min=1, extractor=double)]}
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from phasesweep import report_objective
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        ap.add_argument("--x", type=int, default=0)
+        args, _ = ap.parse_known_args()
+        path = report_objective(
+            float(args.x), name="loss", split="test", policy="final", checkpoint="last", step=1
+        )
+        envelope = json.loads(path.read_text())
+        envelope["objective"]["value"] = 10.0 * args.x
+        path.with_name("constraint.json").write_text(json.dumps(envelope))
+        """,
     )
-    edited = _experiment(
-        tmp_path,
-        n_trials=3,
-        search_space=space,
-        sampler=grid,
-        gates=[RequiredFileGate(type="required_file", path="r.json")],
-    ).model_copy(update={"constraints": [Constraint(name="size", min=3, extractor=double)]})
+    envelope = JsonEnvelopeExtractor(
+        type="json_envelope",
+        path="result.json",
+        objective_name="loss",
+        split="test",
+        policy="final",
+    )
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=0, high=2)},
+        "sampler": Sampler(type="grid", seed=0),
+        "n_trials": 3,
+    }
+    experiment = _experiment(tmp_path, **grid).model_copy(
+        update={"metric": Metric(extractor=envelope)}
+    )
+    run_experiment(experiment)
+    assert len(_prune(experiment).deletions) == 2
+    limit = Constraint(
+        name="size", max=100, extractor=envelope.model_copy(update={"path": "constraint.json"})
+    )
+    constrained = experiment.model_copy(update={"constraints": [limit]})
+    caplog.set_level(logging.INFO)
+    run_experiment(constrained, dry_run=True)
+    notice = (
+        "would re-read 3 kept trials from other reading studies (2 cannot read constraint.json: "
+        "their trial directories are gone and prune kept no copy); no kept trial would retrain"
+    )
+    assert any(line.endswith(notice) for line in plan_lines(caplog))
+
+
+def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(tmp_path: Path) -> None:
+    """Recorded scores of another reading cannot say which trial a changed reading selects.
+
+    The edited metric reverses the ranking, so prune and its preview refuse, deleting nothing,
+    until a run re-reads the trials; then prune keeps the trial that run selected.
+    """
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", type=Path, required=True)
+        ap.add_argument("--x", type=int, required=True)
+        args = ap.parse_args()
+        args.out.write_text(json.dumps({"loss": args.x, "corrected": -args.x}))
+        """,
+    )
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=1, high=3)},
+        "sampler": Sampler(type="grid", seed=1),
+        "n_trials": 3,
+    }
+    original = _experiment(tmp_path, **grid)
     assert run_experiment(original)["p"].metric == 1
-    selected = next(row for row in _rows(original) if row.value == 2)
+    directories = {row.params["x"]: _directory(row) for row in _rows(original)}
+    edited = _experiment(tmp_path, key="corrected", **grid)
 
+    refusal = (
+        "The reading settings of phase 'p' changed since 3 finished trials were scored "
+        '(metric.extractor.key: "loss" -> "corrected"), so prune cannot tell which trial the '
+        "next run selects."
+    )
+    for attempt in (prune_ops.plan_prune, _prune):
+        with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+            attempt(edited)
+        assert str(refused.value) == refusal
+    assert all(directory.is_dir() for directory in directories.values())
+
+    assert run_experiment(edited)["p"].metric == -3
     plan = _prune(edited)
-
-    assert len(plan.deletions) == 1
-    kept = {entry.kept for phase in plan.phases for entry in phase.entries if entry.kept}
-    assert kept == {"winner under the current config", "winner of another reading"}
-    assert _directory(selected).is_dir()
-    assert run_experiment(edited)["p"].metric == 2
+    assert [entry.path for entry in plan.deletions] == [directories[2]]
+    assert directories[3].is_dir()
+    assert run_experiment(edited)["p"].metric == -3
 
 
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:

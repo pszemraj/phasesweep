@@ -207,18 +207,29 @@ def trial_read_paths(readers: Iterable[ObjectiveExtractor | Gate]) -> set[ReadPa
     return {path for path in paths if path is not None and not is_captured_stream(path.relative)}
 
 
-def read_paths(experiment: Experiment, phase: Phase) -> set[ReadPath]:
+def read_paths(
+    experiment: Experiment, phase: Phase, *, objective_envelope: bool = True
+) -> set[ReadPath]:
     """Collect every trial-directory path the configured readers and the phase's gates read.
 
     Captured streams are left out, since they live in the attempt directory.
 
     :param Experiment experiment: Metric, constraints and observations.
     :param Phase phase: Gates of the phase the attempt runs in.
+    :param bool objective_envelope: Include a ``json_envelope`` metric's path, defaults to True.
+        A re-read takes the objective's envelope from where the producing config's
+        ``report_objective`` wrote it, whatever path this config names; a constraint or
+        observation envelope is read at its own path.
     :return set[ReadPath]: The distinct paths with how each is read; a path two readers read
         differently appears once per kind.
     """
+    metric = experiment.metric.extractor
     readers: list[ObjectiveExtractor | Gate] = [
-        experiment.metric.extractor,
+        *(
+            ()
+            if isinstance(metric, JsonEnvelopeExtractor) and not objective_envelope
+            else (metric,)
+        ),
         *(constraint.extractor for constraint in experiment.constraints),
         *(observation.extractor for observation in experiment.observe),
         *phase.gates,

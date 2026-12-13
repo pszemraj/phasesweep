@@ -1171,46 +1171,33 @@ def artifact_gate_verdicts(
 
 
 def uncopied_value_files(
-    record: _AttemptRecord, reading: Experiment, gates: Sequence[Gate]
+    record: _AttemptRecord, reading: Experiment, phase: Phase
 ) -> tuple[str, ...]:
     """Name the value files a reading reads that went with an attempt's trial directory.
 
     Prune keeps a copy of each file an earlier reading read, so a reading moved to another
-    file has nothing left to read. An envelope is read where the trainer wrote it, whatever
-    the reading names, so its file is never among them.
+    file has nothing left to read. The objective's envelope is read where the producing
+    config's ``report_objective`` wrote it, which prune always keeps, so its file is never
+    among them.
 
     :param _AttemptRecord record: The attempt, with its trial directory.
     :param Experiment reading: The configuration whose metric, constraints and observations
         are read.
-    :param Sequence[Gate] gates: The reading's gates, whose JSON files are values too.
+    :param Phase phase: The phase under that reading, whose JSON gate files are values too.
     :raises PhaseSweepError: The trial directory path could not be inspected.
     :raises OSError: The attempt's retained copies could not be inspected.
     :return tuple[str, ...]: The files with no copy, sorted; empty while the directory exists.
     """
     from phasesweep.engine.trial_dirs import _unavailable_trial_directory
-    from phasesweep.evidence.baseline import trial_read_paths
+    from phasesweep.evidence.baseline import read_paths
     from phasesweep.evidence.evaluation import retained_evidence_files
-    from phasesweep.evidence.models import JsonEnvelopeExtractor
 
     if record.trial_dir is None or _unavailable_trial_directory(record.trial_dir) is None:
         return ()
-    extractors = [
-        reading.metric.extractor,
-        *(constraint.extractor for constraint in reading.constraints),
-        *(observation.extractor for observation in reading.observe),
-    ]
-    readers = [
-        *(
-            extractor
-            for extractor in extractors
-            if not isinstance(extractor, JsonEnvelopeExtractor)
-        ),
-        *gates,
-    ]
     return tuple(
         sorted(
             path.relative
-            for path in trial_read_paths(readers)
+            for path in read_paths(reading, phase, objective_envelope=False)
             if path.kind == "value"
             and not retained_evidence_files(record.attempt_dir, path.relative)
         )

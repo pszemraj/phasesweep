@@ -1230,6 +1230,7 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
         config,
         str(config_path),
         command=config_command("prune", config_path, settings, "--confirm"),
+        rerun=config_command("run", config_path, settings),
         busy=None if confirm else _status_run_is_active(config),
         confirm=confirm,
     )

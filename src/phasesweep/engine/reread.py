@@ -49,12 +49,12 @@ from phasesweep.engine.fingerprints import (
     _same_value,
     _stamp_identity,
     _with_search_space,
-    extracted_reading,
     format_changed_keys,
     phase_study_name,
     reading_settings,
     recorded_gates,
     recorded_reading,
+    same_extraction,
 )
 from phasesweep.engine.optuna import (
     _counted_outcome,
@@ -367,7 +367,7 @@ def kept_attempts(
     names = {other.study_name for other in compatible}
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in study.get_trials(deepcopy=False)}
     domain = _domain(phase)
-    extraction = extracted_reading(reading_settings(experiment, phase))
+    current = reading_settings(experiment, phase)
     # A row's values were read under its own study's reading (its address), so a study whose
     # extraction matches holds the attempt's current result whether it launched, re-read or
     # carried it. Two such studies hold the same measurement, so taking the newest is right.
@@ -380,7 +380,7 @@ def kept_attempts(
     for other in (*compatible, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
         reading = recorded_reading(other)
-        matches = reading is not None and _same_value(extracted_reading(reading), extraction)
+        matches = same_extraction(reading, current)
         gates = recorded_gates(reading) if has_artifacts else []
         for trial in rows.values():
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
@@ -932,7 +932,7 @@ def _uncopied_value_files(
         record = _trial_attempt(candidate.owner.trial, phase.name)
     except ProcessCleanupUncertainError:
         return ()
-    return uncopied_value_files(record, experiment, phase.gates)
+    return uncopied_value_files(record, experiment, phase)
 
 
 def _evidence_reader(
@@ -1813,6 +1813,51 @@ def pending_reread(
     addressed = study_named(studies, study_name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
         return None
+    projected = addressed_adoption(experiment, phase, study_name, studies)
+    if projected is None or not projected.plan.adoption.total:
+        return None
+    plan = projected.plan
+    if not plan.adoption.rereads and not unsettled:
+        # Every score is recorded, so the run selects from the carried rows and refuses as
+        # ``run --dry-run`` does when the winner's evidence is gone or changed.
+        try:
+            _selection_evidence(experiment, phase, plan.failed)
+        except TrialEvidenceMissingError as exc:
+            return exc
+    return _pending_notice(
+        plan.adoption.rereads + plan.adoption.carried,
+        tuple(projected.changes),
+        phase.name,
+        unsettled,
+    )
+
+
+class AddressedAdoption(NamedTuple):
+    """What a run adopts into the study it addresses, and how its reading differs from theirs."""
+
+    plan: AdoptionPlan
+    #: Each reading setting changed since the source study scored its trials, with its recorded
+    #: and current value.
+    changes: list[tuple[str, object, object]]
+
+
+def addressed_adoption(
+    experiment: Experiment, phase: Phase, study_name: str, studies: Sequence[optuna.Study]
+) -> AddressedAdoption | None:
+    """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
+
+    The newest other study holding the addressed study's inherited values is the source whose
+    reading settings the changes are named against.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param str study_name: The study the run addresses (:func:`phase_study_name`).
+    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
+    :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
+    :return AddressedAdoption | None: The projection, or ``None`` when no other study holds
+        those inherited values or none is compatible.
+    """
+    addressed = study_named(studies, study_name)
     for study in reversed(studies):
         record = _recorded_identity(study)
         if study is addressed or record is None:
@@ -1823,20 +1868,11 @@ def pending_reread(
         plan = plan_adoption(
             experiment, phase, inherited, addressed, studies, study_name=study_name
         )
-        if plan is None or not plan.adoption.total:
+        if plan is None:
             return None
-        if not plan.adoption.rereads and not unsettled:
-            # Every score is recorded, so the run selects from the carried rows and refuses as
-            # ``run --dry-run`` does when the winner's evidence is gone or changed.
-            try:
-                _selection_evidence(experiment, phase, plan.failed)
-            except TrialEvidenceMissingError as exc:
-                return exc
         recorded = record["payload"].get(READING_KEY)
         changes = _changed_payload_keys(
             recorded if isinstance(recorded, dict) else {}, reading_settings(experiment, phase)
         )
-        return _pending_notice(
-            plan.adoption.rereads + plan.adoption.carried, tuple(changes), phase.name, unsettled
-        )
+        return AddressedAdoption(plan, changes)
     return None

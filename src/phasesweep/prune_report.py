@@ -18,9 +18,11 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.prune import (
     PRUNING_DIR,
     PrunePlan,
+    PruneReadingChangedError,
     plan_prune,
     prune_trial_directories,
 )
+from phasesweep.errors import operator_step
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -160,16 +162,25 @@ def _render_prune_plan(
 
 
 def prune_command(
-    experiment: Experiment, config: str, *, command: str, busy: bool | None, confirm: bool
+    experiment: Experiment,
+    config: str,
+    *,
+    command: str,
+    rerun: str,
+    busy: bool | None,
+    confirm: bool,
 ) -> None:
     """Print the plan on stdout, and with ``confirm`` carry it out, a line per removed directory.
 
     :param Experiment experiment: The config as the command resolved it.
     :param str config: The config path as typed.
     :param str command: The shell-quoted ``prune ... --confirm`` command.
+    :param str rerun: The shell-quoted ``run`` command for the same config.
     :param bool | None busy: Whether a run holds the experiment's lock, for the report.
     :param bool confirm: Delete the directories instead of only reporting them.
     :raises ExperimentLockBusyError: With ``confirm``, another operation holds the lock.
+    :raises PruneReadingChangedError: The next run of this config re-reads finished trials; the
+        step ends with ``rerun`` on its own line.
     """
     width, color = prose_width(sys.stdout), use_color(sys.stdout)
 
@@ -193,10 +204,16 @@ def prune_command(
         shown = paint(display_path(path), "path", color=color)
         click.echo(f"deleted{GAP}{_size_text(size)}{GAP}{shown}")
 
-    if not confirm:
-        show(plan_prune(experiment))
-        return
-    plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
+    try:
+        if not confirm:
+            show(plan_prune(experiment))
+            return
+        plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
+    except PruneReadingChangedError as exc:
+        # The engine knows the step but not the command line that names this config.
+        raise PruneReadingChangedError(
+            str(exc), remediation=f"{operator_step(exc)}\n{rerun}"
+        ) from exc
     count = len(plan.deletions) + sum(len(phase.leftovers) for phase in plan.phases)
     if count:
         text = (
