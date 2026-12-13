@@ -98,7 +98,7 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.commands import compose_trainer_input, trial_substitutions
+from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import JsonObject, JsonValue, json_map, number_or_none
 from phasesweep.runtime.terminal import (
     PhaseWarning,
@@ -619,23 +619,31 @@ def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
     return phase.gpu_policy, _semantic_phase_dump(phase).get("whole_node_device_count")
 
 
+_TRIAL_NUMBER_BINDING = "{trial_id}"
+
+
 def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject) -> str | None:
-    """Render the input with its known phase binding and require it to be stable across attempts.
+    """Render the input with its known phase binding and require it to be the same for every trial.
+
+    A trial's directory and run name say where it writes, so they stay as written: an output
+    path under ``{trial_dir}`` is how a config hands the trainer its directory. A trial number
+    can seed the trainer, so an input that depends on it is not comparable.
 
     :param Experiment experiment: Config supplying the trainer base and override format.
     :param str phase: Phase name to substitute.
     :param JsonObject overrides: Override layer for the compared trainer input.
-    :return str | None: Comparable input, or None if it can depend on the attempt's identity.
+    :return str | None: Comparable input, or None if it can depend on the trial's number.
     """
-    bindings = trial_substitutions(Path(), 0, phase, "")
     compose = functools.partial(
         compose_trainer_input, experiment.trainer_config, overrides, experiment.override_format
     )
-    wire = json.dumps(compose(substitutions={"{phase}": phase}), sort_keys=True)
+    known = {"{phase}": phase}
+    wire = json.dumps(compose(substitutions=known), sort_keys=True)
     # Overrides and mapping keys can contain literal placeholder text.
+    numbered = {**known, _TRIAL_NUMBER_BINDING: "0"}
     if (
-        any(placeholder in wire for placeholder in bindings if placeholder != "{phase}")
-        and json.dumps(compose(substitutions=bindings), sort_keys=True) != wire
+        _TRIAL_NUMBER_BINDING in wire
+        and json.dumps(compose(substitutions=numbered), sort_keys=True) != wire
     ):
         return None
     return wire
@@ -679,9 +687,8 @@ def _inherited_advisory(
     gates = sorted(gate.model_dump_json() for gate in phase.gates)
     devices = _trial_devices(phase)
     try:
-        bindings = trial_substitutions(Path(), 0, phase.name, "")
         fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
-        if any(placeholder[1:-1] in fields for placeholder in bindings):
+        if "phase" in fields or _TRIAL_NUMBER_BINDING[1:-1] in fields:
             # The command might use the changing value to choose a training input.
             return None
         wanted = _comparison_input(experiment, phase.name, started)

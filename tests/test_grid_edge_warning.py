@@ -559,10 +559,11 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
     [
         ("trainer_config", "{phase}", False),
         ("trainer_config", "{trial_id}", False),
-        ("trainer_config", "{trial_dir}", False),
-        ("trainer_config", "{run_name}", False),
+        ("trainer_config", "{trial_dir}", True),
+        ("trainer_config", "{run_name}", True),
         ("trial_command", "{phase}", False),
-        ("trial_command", "{trial_dir}", False),
+        ("trial_command", "{trial_id}", False),
+        ("trial_command", "{trial_dir}", True),
         ("fixed_overrides", "{trial_dir}", True),
         ("trainer_config_key", "{trial_dir}", True),
     ],
@@ -570,7 +571,7 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
 def test_inherited_advice_requires_matching_resolved_training_input(
     tmp_path: Path, source: str, placeholder: str, advises: bool
 ) -> None:
-    """Runtime bindings can change the input, while literal placeholder text is comparable."""
+    """A phase name or trial number can change the input; a trial's directory and run name cannot."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
