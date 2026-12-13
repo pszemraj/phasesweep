@@ -549,6 +549,9 @@ def _edge_advisory(
             if at_end
             else f"configured range extends to {param_text(end)}"
         )
+        if at_end and not upper and value == 0:
+            # Weight decay, dropout and the like stop at 0, which only the operator knows.
+            place += "; ignore if no value below 0 is valid"
         clauses.append(
             f"{'above' if upper else 'below'} the winner's {name}={param_text(params.get(name))} "
             f"(tried {param_text(tried[0])}..{param_text(tried[-1])}, {place})"

@@ -59,7 +59,7 @@ The server instructs agents to use these tools only when the user asks for Phase
 3. Get explicit authorization to launch the chosen experiment. Then call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`. Relay its `warning` when present. It means the server or the shell running `phasesweep mcp call` is outside the host's initial PID namespace, and the runner ends when that namespace does. Use a host shell or host server for runs that must outlast a sandbox. See [PID namespaces](#pid-namespaces).
 4. Follow that ID with `await_run`. Use `get_run_status(run_id)` for a single status check and `get_run_results(run_id)` for terminal results. Call `cancel_run(run_id)` only at the user's request and when permitted.
 
-Use `get_latest_run(experiment_id)` when reconnecting without the run ID, or to find a sweep the operator started with `phasesweep run`, whose `run.run_id` is then the experiment ID (see [sweeps started outside MCP](#sweeps-started-outside-mcp)). Resume monitoring with `run.run_id` if found. If it returns `found: false` and `run: null`, stop. A missing handle gives no permission to launch a replacement.
+Use `get_latest_run(experiment_id)` when reconnecting without the run ID, or to find a sweep the operator started with `phasesweep run`, whose `run.run_id` is then the experiment ID (see [sweeps started outside MCP](#sweeps-started-outside-mcp)). Resume monitoring with `run.run_id` if found. It returns only the newest run; no tool lists older ones, which stay readable by the IDs a client kept. If it returns `found: false` and `run: null`, stop. A missing handle gives no permission to launch a replacement.
 
 ```json
 {

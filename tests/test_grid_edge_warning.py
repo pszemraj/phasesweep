@@ -121,6 +121,18 @@ def _edge_warnings(
     return [record.getMessage() for record in caplog.records if "no trial ran" in record.message]
 
 
+def test_an_edge_at_zero_says_it_may_be_the_lowest_valid_value(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A winner at a lower bound of 0 may sit at the parameter's own limit, which only the operator knows."""
+    param = CategoricalParam(type="categorical", choices=[0, 1, 2])
+    rows: list[Row] = [({"x": x}, 0.1 if x == 0 else 0.5) for x in (0, 1, 2)]
+    (warning,) = _edge_warnings(caplog, {"x": param}, rows, sampler_type="grid", persistent=True)
+    assert "(tried 0..2, at the configured lower bound; ignore if no value below 0 is valid)" in (
+        warning
+    )
+
+
 @pytest.mark.parametrize(
     ("choices", "sampler_type", "persistent", "remedy"),
     [
