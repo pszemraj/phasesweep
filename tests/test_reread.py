@@ -18,7 +18,7 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Constraint, Experiment, Metric, Phase
+from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine import preview as preview_ops
 from phasesweep.engine import reread as reread_ops
@@ -857,12 +857,17 @@ def test_preview_checks_the_inherited_fills_trainer_cohort(
     trainer, _ = _counting_trainer(tmp_path)
     parent, child = _phases(child=True)
     short = child.model_copy(update={"n_trials": 1, "allow_partial_grid": True})
+    listed = ExecutionContext(inherit_env=["TZ"])
     monkeypatch.setenv("TZ", "UTC")
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[parent, short]))
+    run_experiment(
+        _experiment(tmp_path, trainer, _metric("loss"), phases=[parent, short], execution=listed)
+    )
     gated = child.model_copy(
         update={"gates": [RequiredFileGate(type="required_file", path="r.json")]}
     )
-    changed = _experiment(tmp_path, trainer, _metric("loss"), phases=[parent, gated])
+    changed = _experiment(
+        tmp_path, trainer, _metric("loss"), phases=[parent, gated], execution=listed
+    )
     monkeypatch.setenv("TZ", "US/Pacific")
 
     with pytest.raises(StudyFingerprintMismatchError, match='TZ "UTC" -> "US/Pacific"'):

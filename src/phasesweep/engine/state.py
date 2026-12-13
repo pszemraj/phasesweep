@@ -265,11 +265,12 @@ TRAINER_INPUT_ATTR = "phasesweep_trainer_input"
 # allocation context and the drift warning compare one string. It is a checksum of that
 # mapping, not a secrecy measure. Written at allocation, so failed trials carry it too.
 TRAINER_ENV_DIGEST_ATTR = "phasesweep_trainer_env_digest"
-# The tracked trainer environment in plain text, as a name -> value mapping: the base
-# names, the ``inherit_env`` list names, the ``env`` entries and the keys PhaseSweep composes
-# from config, without the pass-through names (built-in ``TMPDIR`` and
-# ``execution.passthrough_env``). It lets a cohort refusal show both values of a differing
-# variable. Ledger provenance only: trials.csv and every other export leave it out.
+# The tracked trainer environment in plain text, as a name -> value mapping: only what the
+# config names, that is the ``inherit_env`` list names, the ``env`` entries and the keys
+# PhaseSweep composes from config, without the pass-through names (built-in ``TMPDIR`` and
+# ``execution.passthrough_env``). The base inherited names are left out unless listed. It lets
+# a cohort refusal show both values of a differing variable. Ledger provenance only:
+# trials.csv and every other export leave it out.
 TRAINER_ENV_ATTR = "phasesweep_trainer_env"
 RETURN_CODE_ATTR = "phasesweep_return_code"
 DURATION_ATTR = "phasesweep_duration_s"

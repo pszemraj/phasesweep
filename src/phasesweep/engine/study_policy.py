@@ -1396,7 +1396,7 @@ def _require_launch_target(
     :param EnvironmentIdentity | None current: The trainer environment, whose ``PATH`` a plain
         program is looked up on, or ``None`` to judge only a program written with a ``/``.
     :param Sequence[optuna.Study] recorded: This experiment's existing studies, whose trials'
-        recorded environment can remedy a missing program when PATH comes from the shell.
+        recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
     :raises LaunchEnvironmentError: The trainer directory or plain program is known unavailable.
     """
     try:
@@ -1485,8 +1485,9 @@ def _trial_program_refusal(
     """Judge whether the shell that runs a trial command can find its program.
 
     Commands with substitution, assignments or other control flow are left to the shell. When
-    PATH comes from the launching shell and the recorded PATH has the missing program, offer
-    the recorded environment as the first remedy.
+    PATH comes from the launching shell and the trials recorded a PATH, which they do only when
+    ``execution.inherit_env`` lists it, and that PATH has the missing program, offer the
+    recorded environment as the first remedy.
 
     :param str command: The trial command template.
     :param str | None path: ``PATH`` the trainer receives, or ``None`` to judge only a program
@@ -1552,7 +1553,7 @@ def _launch_preflight(
     :param str phase_name: Phase about to allocate trials.
     :param optuna.Study | None study: The phase's existing study, or ``None`` when it has none.
     :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
-        recorded environment can remedy a missing program when PATH comes from the shell.
+        recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
     :return EnvironmentIdentity: The trainer environment the phase launches with.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: The study's trials ran under another environment.

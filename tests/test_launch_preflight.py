@@ -47,8 +47,11 @@ def _with_target(experiment: Experiment, n_trials: int) -> Experiment:
 
 
 def test_cohort_refusal_comes_before_the_program_check(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A changed PATH reads as a cohort change naming both entries, not as a missing program."""
-    experiment = make_experiment(trial_command=f"{_MISSING} {{overrides}}")
+    """A changed listed PATH reads as a cohort change naming both entries, not as a missing program."""
+    experiment = make_experiment(
+        trial_command=f"{_MISSING} {{overrides}}",
+        execution=ExecutionContext(inherit_env=["PATH"]),
+    )
     monkeypatch.setenv("PATH", "/opt/old/bin")
     study = study_with_stamped_environment(_environment_identity(experiment, "p"))
     monkeypatch.setenv("PATH", "/opt/new/bin")

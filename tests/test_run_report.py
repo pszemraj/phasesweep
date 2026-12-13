@@ -655,7 +655,7 @@ def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
 
 
 def _two_phase_config(tmp_path: Path) -> Path:
-    """Write a config of two persistent phases, ``a`` then ``b``, whose trials succeed."""
+    """Write a config of two persistent phases, ``a`` then ``b``, whose trials succeed and record ``TZ``."""
     phases = [
         Phase(
             name=name,
@@ -667,7 +667,10 @@ def _two_phase_config(tmp_path: Path) -> Path:
         for name in ("a", "b")
     ]
     experiment = make_experiment(
-        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), phases=phases
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        phases=phases,
+        execution=ExecutionContext(inherit_env=["TZ"]),
     )
     return write_experiment_config(tmp_path / "two.yaml", experiment)
 

@@ -163,12 +163,13 @@ def test_validate_and_dry_run_explain_scoring_without_sdk(
     assert not (tmp_path / "runs").exists()
 
 
-_BASE_ENV_NAMES_WITHOUT_TMPDIR = "PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ"
+_BASE_LINE = "base: PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ (inherited when set, not digested)"
 _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {},
         [
-            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "inherit_env: none (digested: none)",
+            _BASE_LINE,
             "env keys: none",
             "passthrough_env: TMPDIR (built in, not digested)",
         ],
@@ -176,12 +177,15 @@ _ENVIRONMENT_CONTRACT_CASES = [
     ),
     pytest.param(
         {
-            "execution": ExecutionContext(inherit_env=["HF_HOME"], passthrough_env=["HF_TOKEN"]),
+            "execution": ExecutionContext(
+                inherit_env=["PATH", "HF_HOME"], passthrough_env=["HF_TOKEN"]
+            ),
             "env": {"B_FLAG": "1", "A_FLAG": "2"},
             "persistent": True,
         },
         [
-            f"inherit_env: [HF_HOME] (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}, HF_HOME)",
+            "inherit_env: [PATH, HF_HOME] (digested: PATH, HF_HOME)",
+            "base: HOME, LANG, LC_ALL, USER, LOGNAME, TZ (inherited when set, not digested)",
             "env keys: A_FLAG, B_FLAG",
             "passthrough_env: HF_TOKEN and built-in TMPDIR (not digested)",
         ],
@@ -190,8 +194,7 @@ _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {"execution": ExecutionContext(inherit_env="all")},
         [
-            f"inherit_env: all (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}; "
-            "other ambient variables are not compared)",
+            "inherit_env: all (every ambient variable inherited, none digested)",
             "env keys: none",
             "passthrough_env: TMPDIR (built in, not digested)",
         ],
@@ -200,7 +203,8 @@ _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["TMPDIR"])},
         [
-            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "inherit_env: none (digested: none)",
+            _BASE_LINE,
             "env keys: none",
             "passthrough_env: TMPDIR (built in, not digested)",
         ],
@@ -209,7 +213,8 @@ _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {"env": {"TMPDIR": "/scratch"}},
         [
-            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "inherit_env: none (digested: none)",
+            _BASE_LINE,
             "env keys: TMPDIR",
             "passthrough_env: none (TMPDIR set under env, so the configured value is digested)",
         ],
@@ -218,7 +223,8 @@ _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["HF_TOKEN"]), "env": {"TMPDIR": "/s"}},
         [
-            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "inherit_env: none (digested: none)",
+            _BASE_LINE,
             "env keys: TMPDIR",
             "passthrough_env: HF_TOKEN (not digested) "
             "(TMPDIR set under env, so the configured value is digested)",
@@ -269,14 +275,14 @@ def test_dry_run_logs_environment_contract(
         env.setenv("PHASESWEEP_TEST_AMBIENT_SECRET", "leak")
         config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
         output = invoke_cli(["validate", str(config)]).output
-    assert _row_lines(output, "environment", 3) == expected
+    assert _row_lines(output, "environment", len(expected)) == expected
     assert "leak" not in output
     assert "PHASESWEEP_TEST_AMBIENT_SECRET" not in output
 
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
 
-    assert _row_lines(plan_text(caplog), "environment", 3) == expected
+    assert _row_lines(plan_text(caplog), "environment", len(expected)) == expected
 
 
 @pytest.mark.parametrize("configured", [False, True])

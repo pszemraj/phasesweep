@@ -36,5 +36,5 @@ When the front-door stamps change under the [persisted-format rules](../../../AG
 
 The generator keeps the trainer environment and its checksum independent of the generating host.
 
-- The generator applies the pinned `FIXTURE_ENVIRONMENT` and runs a trainer that uses the shell's `printf` builtin. With `execution.inherit_env: none`, the ledger still records the base environment shown in the [trainer contract](../../../docs/config.md#trainer-contract). See the [generator](../make_ledger_fixtures.py) for the exact values.
+- The trainer uses the shell's `printf` builtin, and with `execution.inherit_env: none` and no `env` the ledger records no ambient value, as the [trainer contract](../../../docs/config.md#trainer-contract) describes.
 - `execution.cwd: /` keeps the experiment fingerprints independent of the generating checkout and invocation directory.

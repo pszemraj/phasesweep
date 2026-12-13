@@ -486,7 +486,7 @@ def _environment_facts(experiment: Experiment) -> list[Fact]:
     """Describe the trainer environment contract and which of its values pin a study, from the config alone so every shell prints the same text.
 
     :param Experiment experiment: Loaded experiment.
-    :return list[Fact]: The inherited and digested names, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
+    :return list[Fact]: The inherited and digested names, the base names inherited without being digested, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
     """
     execution = experiment.execution
     contract = execution.inherit_env
@@ -494,21 +494,20 @@ def _environment_facts(experiment: Experiment) -> list[Fact]:
     passed_through = set(execution.effective_passthrough_env())
     # A configured value is never inherited and always digested, even under a passthrough name.
     excluded = passed_through - configured
-    digested = (
-        ", ".join(
-            name
-            for name in execution.tracked_env_names()
-            if name not in passed_through | configured
-        )
-        or "none"
-    )
+    named = execution.tracked_env_names()
     if contract == "all":
-        inherited = (
-            f"inherit_env: all (digested: {digested}; other ambient variables are not compared)"
-        )
+        inherited = "inherit_env: all (every ambient variable inherited, none digested)"
     else:
         label = f"[{', '.join(contract)}]" if isinstance(contract, list) else contract
+        digested = ", ".join(name for name in named if name not in configured) or "none"
         inherited = f"inherit_env: {label} (digested: {digested})"
+    facts = [Fact("environment", inherited)]
+    base = [
+        name for name in BASE_INHERITED_ENV if name not in {*named, *configured, *passed_through}
+    ]
+    if contract != "all" and base:
+        facts.append(Fact("", f"base: {', '.join(base)} (inherited when set, not digested)"))
+    facts.append(Fact("", f"env keys: {', '.join(sorted(configured)) or 'none'}"))
     built_in = sorted(excluded & set(BUILTIN_PASSTHROUGH_ENV))
     listed = sorted(excluded - set(BUILTIN_PASSTHROUGH_ENV))
     if not excluded:
@@ -523,11 +522,7 @@ def _environment_facts(experiment: Experiment) -> list[Fact]:
         passthrough += (
             f" ({', '.join(shadowed)} set under env, so the configured value is digested)"
         )
-    return [
-        Fact("environment", inherited),
-        Fact("", f"env keys: {', '.join(sorted(configured)) or 'none'}"),
-        Fact("", passthrough),
-    ]
+    return [*facts, Fact("", passthrough)]
 
 
 class _NamedExtractor(_Frozen):
@@ -835,7 +830,9 @@ def _is_environment_name(name: str) -> bool:
     return bool(name) and "=" not in name and "\x00" not in name
 
 
-# Base inherited variables support shell/interpreter startup and temporary files.
+# Base inherited variables support shell/interpreter startup and temporary files. The trainer
+# receives them when set, but a study compares only what the config names, so they are not
+# recorded unless ``inherit_env`` lists them.
 BASE_INHERITED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "TZ")
 
 # Built-in pass-through names are inherited when set and never digested.
@@ -868,14 +865,14 @@ class ExecutionContext(_Frozen):
             "credentials. A list inherits the base plus exactly the named "
             "variables. 'all' opts in to the full ambient environment. "
             "Configured `env` values are always applied on top and are always "
-            "semantic. In persistent studies, the base variables, the listed "
-            "names and `env`, except `passthrough_env` and the built-in "
-            "`TMPDIR`, must match the existing trial cohort before another "
-            "trial is allocated, so a different `PATH` is refused. Under 'all' "
-            "the cohort covers only the base variables, and every other "
-            "ambient variable is inherited without being compared. Each trial "
-            "records the compared values in plain text, so a credential "
-            "belongs in `passthrough_env`, not in a list."
+            "semantic. A persistent study compares only what the config names: "
+            "the listed names and `env`, except `passthrough_env`, must match "
+            "the existing trial cohort before another trial is allocated. The "
+            "base variables and, under 'all', every ambient variable are "
+            "inherited without being recorded or compared, so another shell "
+            "continues the study; list a base name such as `PATH` to compare "
+            "it. Each trial records the compared values in plain text, so a "
+            "credential belongs in `passthrough_env`, not in a list."
         ),
     )
     passthrough_env: list[str] = Field(
@@ -886,8 +883,8 @@ class ExecutionContext(_Frozen):
             "and proxies. These names are inherited in addition to a narrowed "
             "`inherit_env` contract, but their values are excluded from the "
             "cohort digest. They add to the built-in `TMPDIR`, a scratch "
-            "location that is always inherited when set and never digested, so "
-            "a sandboxed and an ordinary shell agree. The effective sorted "
+            "location that is always inherited when set and that `inherit_env` "
+            "cannot list, so a sandboxed and an ordinary shell agree. The effective sorted "
             "names remain part of the config fingerprint."
         ),
     )
@@ -901,9 +898,9 @@ class ExecutionContext(_Frozen):
             "because it holds the whole environment, credentials "
             "among it; the file is created owner-only (0600), unlike the rest "
             "of the trial directory. Regardless of this flag, every trial "
-            "records the environment's SHA-256 digest and the compared "
-            "name-value pairs in the study ledger, which leave out the "
-            "pass-through values."
+            "records the SHA-256 digest of the compared name-value pairs, and "
+            "the pairs themselves, in the study ledger; they hold only what the "
+            "config names and leave out the pass-through values."
         ),
     )
 
@@ -963,20 +960,20 @@ class ExecutionContext(_Frozen):
         return sorted(self.inherit_env) if isinstance(self.inherit_env, list) else self.inherit_env
 
     def tracked_env_names(self) -> tuple[str, ...]:
-        """List the ambient variable names the environment cohort covers.
+        """List the ambient variable names the environment cohort covers: only those the config names, so a different shell continues a study unless the config asked otherwise.
 
-        :return tuple[str, ...]: The base set plus any listed names; ``inherit_env: all`` adds none.
+        :return tuple[str, ...]: The ``inherit_env`` list's names; none for ``none`` or ``all``.
         """
-        if isinstance(self.inherit_env, list):
-            return (*BASE_INHERITED_ENV, *self.inherit_env)
-        return BASE_INHERITED_ENV
+        return tuple(self.inherit_env) if isinstance(self.inherit_env, list) else ()
 
     def inherited_env_names(self) -> tuple[str, ...] | None:
         """List the ambient variable names the ``inherit_env`` contract admits.
 
-        :return tuple[str, ...] | None: The tracked names, or None when ``inherit_env`` is ``all`` and every ambient variable is admitted.
+        :return tuple[str, ...] | None: The base set plus any listed names not already in it, or None when ``inherit_env`` is ``all`` and every ambient variable is admitted.
         """
-        return None if self.inherit_env == "all" else self.tracked_env_names()
+        if self.inherit_env == "all":
+            return None
+        return tuple(dict.fromkeys((*BASE_INHERITED_ENV, *self.tracked_env_names())))
 
 
 class Experiment(_Frozen):

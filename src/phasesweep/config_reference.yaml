@@ -460,7 +460,7 @@ mlflow: object | null = null
 
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
-# Before a phase with work left runs, its tracked environment must match the one its study's trials recorded, or the run is refused naming each difference.
+# A phase with work left runs only if env, the inherit_env list and the mlflow target match what its trials recorded; else it is refused, naming each difference.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-contract
 
 # Explicit trainer environment values, as YAML strings. A name must be nonempty and free of = and NUL, and a value free of NUL.
@@ -481,15 +481,15 @@ execution: object = {}
 
   # Which ambient variables the trainer inherits: none, a list of names added to what none keeps, or all of them.
   # none keeps only PATH, HOME, LANG, LC_ALL, TMPDIR, USER, LOGNAME and TZ when set, dropping PYTHONPATH, HF_HOME, proxies and CUDA_VISIBLE_DEVICES.
-  # A list's names are unique, nonempty, unpadded, free of = and NUL, and neither TMPDIR nor a passthrough_env name.
-  # An empty list composes what none does but fingerprints differently.
-  # Warning: a listed name's value is recorded with each trial. validate and run --dry-run warn about names with TOKEN, KEY, SECRET, PASSWORD or CREDENTIAL.
+  # Only listed names are recorded with each trial and compared; those kept by none, or by all, are not. List one, such as PATH, to pin it.
+  # A list's names are unique, nonempty, unpadded, free of = and NUL, and neither TMPDIR nor a passthrough_env name; [] fingerprints apart from none.
+  # Warning: validate and run --dry-run warn about listed names with TOKEN, KEY, SECRET, PASSWORD or CREDENTIAL; credentials belong in passthrough_env.
   inherit_env: "all" | "none" | list[string] = "none"
 
   # Ambient variables whose values may change between invocations, for example MLFLOW_TRACKING_TOKEN or HTTPS_PROXY. TMPDIR is built in.
   # Their names are fingerprinted. With inherit_env all, no variables are added. Values join the ledger and comparison only if also set in env.
   # Names follow the inherit_env list rules except TMPDIR may be listed. Values present in the controller's environment also reach MLflow and W&B workers.
-  # Recommended: put rotating credentials and proxy settings here, and PATH only when its differences are harmless, as with an absolute interpreter path.
+  # Recommended: put rotating credentials and proxy settings here.
   # Warning: model, data and cache settings that change what a trial means belong in env or inherit_env instead.
   passthrough_env: list[string] = []
 

@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Metric, Phase, Repeats
+from phasesweep.config.models import ExecutionContext, Metric, Phase, Repeats
 from phasesweep.config.search import (
     CategoricalParam,
     FloatParam,
@@ -558,6 +558,7 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
         trial_command=f"python {trainer} {{overrides}}",
         trainer_config={"lr": 3},
         phases=[parent],
+        execution=ExecutionContext(inherit_env=["TZ"]),
     )
     monkeypatch.setenv("TZ", "Europe/Berlin")
     assert run_experiment(base)["parent"].metric == 0.0

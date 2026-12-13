@@ -310,15 +310,13 @@ def _environment_identity(
         environment, or W&B logging is offline or disabled.
     :return EnvironmentIdentity: Tracked values, their digest, and the full launch environment.
     """
+    # Only names the config gives join the cohort; the base set reaches the trainer uncompared.
     cohort_names = set(experiment.execution.tracked_env_names()) | set(experiment.env)
     admitted = experiment.execution.inherited_env_names()
     if admitted is None:
         env = os.environ.copy()
     else:
-        names = [
-            *experiment.execution.tracked_env_names(),
-            *experiment.execution.effective_passthrough_env(),
-        ]
+        names = [*admitted, *experiment.execution.effective_passthrough_env()]
         env = {name: os.environ[name] for name in names if name in os.environ}
     env.update(experiment.env)
     # Ambient copies cannot affect the trainer or its study cohort; each trial
