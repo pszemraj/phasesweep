@@ -142,25 +142,23 @@ def _log_trial_start(
     experiment: Experiment,
     phase: Phase,
     trial: optuna.Trial,
-    trials: Mapping[int, optuna.trial.FrozenTrial],
     *,
     gpu: str | None,
-    in_place: bool,
+    opened_by: int | None,
 ) -> None:
     """Report a trial whose trainer is about to start, and the trial whose directory a rerun in place uses.
 
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase the trial belongs to.
     :param optuna.Trial trial: The trial about to launch.
-    :param Mapping[int, optuna.trial.FrozenTrial] trials: Its study's rows by number, including
-        its own, which name the trial it resumes.
     :param str | None gpu: The devices its trainer sees, ``None`` or empty when it leases none.
-    :param bool in_place: Whether it continues its source's trial directory.
+    :param int | None opened_by: The trial that opened the directory it continues in, which the
+        directory is named after; ``None`` in a directory of its own.
     """
     tail = _configuration_tail(phase, trial.params)
-    if in_place and (resumes := _rerun_source(trials, trials[trial.number])) is not None:
+    if opened_by is not None:
         # Whether training continues there or starts over is the trainer's doing.
-        tail.append(f"in trial {resumes}'s directory")
+        tail.append(f"in trial {opened_by}'s directory")
     head = [f"trial {trial.number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
     report.info(progress_line(experiment, phase, head, tail))
 

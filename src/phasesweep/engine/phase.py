@@ -668,9 +668,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 experiment,
                 phase,
                 trial,
-                trials,
                 gpu=gpu_assignment.visible_devices,
-                in_place=reusing_directory,
+                opened_by=directory.opener_number if reusing_directory else None,
             )
             try:
                 executed = launch_trial(

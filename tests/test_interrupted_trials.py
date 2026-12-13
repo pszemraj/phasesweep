@@ -1287,7 +1287,8 @@ def test_a_trial_stopped_before_launch_is_replaced_not_rerun(
     _, replacement = phase_trials(experiment)
     assert replacement.user_attrs[RERUN_OF_ATTR] == stopped.number
     assert "RERUN" not in caplog.text and "rerun of" not in caplog.text
-    assert "'s directory" not in caplog.text
+    # The directory a stopped trial was given is named after it, and its replacement runs there.
+    assert ("in trial 0's directory" in caplog.text) == allocated
     (table,) = read_trial_tables(experiment).phases
     assert "rerun_of" not in table.columns
     assert table.reruns.reruns == 0

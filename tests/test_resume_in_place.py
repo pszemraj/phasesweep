@@ -779,6 +779,31 @@ def test_a_rerun_refuses_a_directory_whose_source_cleanup_is_unconfirmed(tmp_pat
     ) == TrialDirectory(source_dir, 0, "a0")
 
 
+@pytest.mark.integration
+def test_a_reruns_rerun_names_the_trial_that_opened_its_directory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After two killed runners, the third attempt runs in the directory the first opened, and its start line names that trial, not the rerun between them."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    body = f"""
+import json, os, time
+from pathlib import Path
+for marker in (Path({str(first)!r}), Path({str(second)!r})):
+    if not marker.exists():
+        marker.touch()
+        time.sleep(60)
+(Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json").write_text(json.dumps({{"loss": 1.0}}))
+"""
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC)
+    with runner_once(tmp_path / "experiment.yaml", second):
+        pass
+
+    caplog.set_level("INFO", logger="phasesweep.report")
+    assert run_experiment(experiment)["p"].trial_number == 2
+    (start,) = [message for message in caplog.messages if "trial 2  RUNNING" in message]
+    assert start.endswith("in trial 0's directory")
+
+
 def test_parallel_reruns_each_use_their_own_sources_directory(tmp_path: Path) -> None:
     """Reruns of different sources each continue their own source's directory, and an interrupted rerun's rerun keeps the original and is bound to the trial that opened it."""
     experiment = make_experiment(workdir=tmp_path / "runs")
