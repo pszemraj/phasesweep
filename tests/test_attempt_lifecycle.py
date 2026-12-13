@@ -9,7 +9,7 @@ import pytest
 from phasesweep.engine import attempts
 from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.paths import _attempts_dir
+from phasesweep.engine.paths import _attempts_dir, _experiment_dir
 from phasesweep.engine.state import _trial_interrupted
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import reaper
@@ -53,7 +53,7 @@ def test_the_recovery_projection_settles_a_finished_trainer_as_recovery_does(
     assert attempts._fail_stale_running_trial(
         stale.study,
         trial,
-        record=attempts._trial_attempt(trial, "p"),
+        record=attempts._trial_attempt(trial, "p", _experiment_dir(experiment)),
         experiment=experiment,
         report=attempts._PreflightCleanupReport(),
     )

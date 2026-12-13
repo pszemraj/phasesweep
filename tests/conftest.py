@@ -304,7 +304,7 @@ def mark_current_format(experiment: Experiment, *studies: optuna.Study) -> None:
     """
     for study in studies:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    if _check_artifact_root_binding(experiment) == "unbound":
+    if _check_artifact_root_binding(experiment) is None:
         _write_artifact_root_binding(experiment)
 
 

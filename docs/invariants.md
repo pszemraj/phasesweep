@@ -78,7 +78,7 @@ Only a `ClaimedLedger` can open a study that runs new trials, and `claim_ledger`
 
 #### 4. Both ownership directions agree before any binding or claim
 
-The tree binding must name this ledger and every existing phase study must name this root, checked for all phases before anything is bound or claimed; only the repair of a partial final journal record, which changes nothing a reader sees, comes earlier.
+The tree binding must name this experiment and ledger, and every existing phase study must name this root or one the tree moved from ([invariant 46](#46-a-moved-tree-is-read-and-written-where-it-is-now)), checked for all phases before anything is bound or claimed; only the repair of a partial final journal record, which changes nothing a reader sees, comes earlier.
 
 Config disclosure, auto storage and engine artifact paths derive the same root by resolving the workdir before appending the experiment name. Ownership and lock identities also resolve the experiment leaf, so symlink aliases share one namespace.
 
@@ -88,11 +88,19 @@ Config disclosure, auto storage and engine artifact paths derive the same root b
 
 #### 5. The tree is bound before any study
 
-`claim_ledger` writes the tree binding before it claims any study, so a crash between the two cannot leave a study naming a tree that does not name its ledger. Before the binding it creates the ledger's parent directory, so a ledger path that cannot hold a file fails while the tree is still unbound and the path can be corrected.
+`claim_ledger` writes the tree binding before it claims any study, so a crash between the two cannot leave a study naming a tree that does not name its ledger. Before the binding it creates the ledger's parent directory, so a ledger path that cannot hold a file fails while the tree is still unbound and the path can be corrected. A tree that is already bound and has moved does the reverse, as [invariant 46](#46-a-moved-tree-is-read-and-written-where-it-is-now) describes: its binding already names its ledger, and rewriting it last keeps the move pending until every study names the new place.
 
-**Held by:** `engine.ledger.claim_ledger`, creating the ledger's parent directory, then calling `engine.artifact_roots._write_artifact_root_binding` before its `_claim_study_artifact_root` loop
+**Held by:** `engine.ledger.claim_ledger`, creating the ledger's parent directory, then calling `engine.artifact_roots._write_artifact_root_binding` before `engine.ledger._record_roots` claims the studies
 
 **Tests:** `tests/test_format_cutover.py::test_claim_ledger_writes_tree_binding_before_claiming_studies`
+
+#### 46. A moved tree is read and written where it is now
+
+Moving or renaming the project or any directory above it changes no identity. The binding compares only the experiment and the ledger, spelling a journal inside the tree by its place there (`engine.artifact_roots._ledger_locator`), and the study identity records the trainer directory relative to the directory holding `workdir` when it lies under it (`engine.fingerprints.project_directory`), which a config file and an `Experiment` built in Python resolve alike. Every recorded absolute path under the tree is read under the tree's current place: trial directories by `engine.state._recorded_trial_dir` with a `root`, which every caller passes as `engine.paths._experiment_dir` of its config; attempt-registry directories by `engine.attempts._load_attempt_entry`, which rebuilds them from the phase, attempt and generation IDs; and a generation's config snapshot by `engine.provenance._load_generation_provenance`, which sets its `workdir` to the tree that holds it and resolves its relative trainer directory beside that. A study recording another root is accepted as the same tree when the journal is inside the tree, or when this tree holds its binding and no binding remains at the recorded root (`engine.artifact_roots._check_study_artifact_root`); otherwise it is refused, which keeps two trees from sharing one explicit journal. The first write after a move, a run's claim or a confirmed prune's `engine.ledger.record_tree_move`, records the new root in every study and then in the binding (`engine.ledger._record_roots`) and logs the move once; an interrupted pass leaves the binding at the old root, so the next write repeats it. The trainer-input digest an attempt records covers its expanded `{trial_dir}`, so an earlier attempt's digest is not compared with a later one's. An MCP run belongs to the entry's tree when it launched there or the tree holds its generation (`mcp.runs.handle_in_tree`).
+
+**Held by:** `engine.artifact_roots._check_artifact_root_binding`, `engine.artifact_roots._check_study_artifact_root`, `engine.ledger._record_roots`, `engine.ledger.record_tree_move`, `engine.fingerprints._trainer_directory_identity`, `engine.state._recorded_trial_dir`, `engine.attempts._load_attempt_entry`, `engine.provenance._load_generation_provenance`, `mcp.runs.handle_in_tree`
+
+**Tests:** `tests/test_moved_tree.py::test_a_moved_project_tops_up_and_says_so_once`, `tests/test_moved_tree.py::test_an_interrupted_trial_resumes_in_its_moved_directory`, `tests/test_moved_tree.py::test_reads_after_a_move_write_nothing_and_a_confirmed_prune_records_it`, `tests/test_moved_tree.py::test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy`, `tests/test_moved_tree.py::test_a_tree_renamed_to_another_experiment_is_refused`, `tests/test_moved_tree.py::test_a_copied_tree_with_its_own_journal_continues_as_a_fork`, `tests/test_moved_tree.py::test_the_trainer_directory_is_recorded_relative_to_the_workdirs_parent`, `tests/test_moved_tree.py::test_mcp_reads_a_run_whose_project_moved_with_its_catalog_entry`
 
 #### 6. Read paths construct and write nothing
 

@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from phasesweep.config.common import VisibleParamsPolicy
@@ -118,6 +119,7 @@ from phasesweep.mcp.runs import (
     RunObservation,
     RunState,
     RunStore,
+    handle_in_tree,
     write_status_file_if_absent,
 )
 from phasesweep.mcp.snapshots import (
@@ -661,16 +663,22 @@ class PhaseSweepMCP:
         """
         handle = self._require_run_handle(run_id)
         view = self._runs.runner_view(handle)
+        comparison: Experiment | None = None
+        # A tree that moved with its config is found where the catalog names it now.
+        config_dir: Path | None = None
         try:
             entry = registry.get(handle.experiment_id)
-            comparison = entry.experiment if entry.artifact_root == handle.artifact_root else None
+            if handle_in_tree(handle, entry.artifact_root):
+                comparison = entry.experiment
+                if entry.artifact_root != handle.artifact_root:
+                    config_dir = entry.config_path.parent
         except UnknownExperimentError:
-            comparison = None
+            pass
         experiment: Experiment | None = None
         observation = self._runs.observe(handle, view=view)
         snapshot, source = self._result_source(observation)
         if snapshot is None:
-            experiment = self._load_run_experiment(handle)
+            experiment = self._load_run_experiment(handle, config_dir)
             if source == "current_shared_study":
                 try:
                     live_status, views = read_result(
@@ -704,7 +712,7 @@ class PhaseSweepMCP:
             # A frozen result survives a missing config, but delivery and visibility still
             # need the config to identify the experiment it belongs to.
             with contextlib.suppress(RunSnapshotUnavailableError):
-                experiment = self._load_run_experiment(handle)
+                experiment = self._load_run_experiment(handle, config_dir)
         status = snapshot.status
         if source != "current_shared_study":
             matches = (
@@ -721,32 +729,42 @@ class PhaseSweepMCP:
             handle, view, observation, experiment, status, snapshot.winners, source, refusal
         )
 
-    def _load_run_experiment(self, handle: RunHandle) -> Experiment:
+    def _load_run_experiment(self, handle: RunHandle, config_dir: Path | None) -> Experiment:
         """Load the config snapshot a run was launched with.
 
         :param RunHandle handle: The run.
+        :param Path | None config_dir: The cataloged config's directory when the run's tree
+            moved with it, or ``None`` for the one it had at launch.
         :raises RunSnapshotUnavailableError: The snapshot is missing, invalid or does not match
             the handle's digest.
         :return Experiment: The run's config.
         """
         try:
-            return self._runs.load_config_snapshot(handle)
+            return self._runs.load_config_snapshot(handle, config_dir)
         except (OSError, ValueError) as exc:
             log.info("invalid config snapshot for run=%s: %s", handle.run_id, exc)
             raise RunSnapshotUnavailableError(handle.run_id) from None
 
-    def _current_visible_params(self, experiment_id: str, root: str) -> VisibleParamsPolicy:
+    def _current_visible_params(
+        self, experiment_id: str, root: str, handle: RunHandle | None = None
+    ) -> VisibleParamsPolicy:
         """Read the latest loaded policy for the experiment that supplied the results.
 
         :param str experiment_id: Entry whose sampled values the response may expose.
         :param str root: Artifact root of the result being read.
+        :param RunHandle | None handle: The run that supplied it; its tree may since have moved
+            to the entry's root.
         :return VisibleParamsPolicy: Current policy, or ``none`` for a removed or reassigned entry.
         """
         try:
             entry = self._registry.get(experiment_id)
         except UnknownExperimentError:
             return "none"
-        return entry.visible_params if entry.artifact_root == root else "none"
+        if entry.artifact_root == root or (
+            handle is not None and handle_in_tree(handle, entry.artifact_root)
+        ):
+            return entry.visible_params
+        return "none"
 
     def _run_reference(
         self, registry: Registry, run_id: str
@@ -812,7 +830,9 @@ class PhaseSweepMCP:
         status = read.status
         # A concurrent catalog reload can tighten the policy while the result is being read.
         current_policy: VisibleParamsPolicy = (
-            self._current_visible_params(read.handle.experiment_id, read.handle.artifact_root)
+            self._current_visible_params(
+                read.handle.experiment_id, read.handle.artifact_root, read.handle
+            )
             if read.experiment is not None
             else "none"
         )

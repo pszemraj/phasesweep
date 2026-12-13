@@ -24,6 +24,7 @@ from phasesweep.config.search import (
     trial_target_refusal,
 )
 from phasesweep.engine.artifact_roots import (
+    _check_artifact_root_binding,
     _check_published_phase_studies,
     _check_study_artifact_root,
 )
@@ -55,7 +56,7 @@ from phasesweep.engine.optuna import (
     _trial_target,
     study_named,
 )
-from phasesweep.engine.paths import _phase_dir
+from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -370,8 +371,9 @@ def _preview_ledger(
         return None
     studies = recorded.studies
     _check_published_phase_studies(experiment, studies, from_phase=from_phase)
+    bound = _check_artifact_root_binding(experiment) is not None
     for bound_study in (study for every in studies.values() for study in every):
-        _check_study_artifact_root(bound_study, experiment)
+        _check_study_artifact_root(bound_study, experiment, bound=bound)
     resume_ops._preflight_missing_reached_phase_environments(
         experiment, studies, from_phase=from_phase
     )
@@ -449,7 +451,7 @@ def _preview_phase(
                 f"keeps its {plural(finished, 'finished trial')}."
             )
     if study is not None:
-        reruns = _pending_rerun_count(study, phase, named=True)
+        reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
         resumed = _judge_recorded_phase(
             experiment,
             phase,
@@ -687,7 +689,7 @@ def _preview_adoption(
         check_gpus(experiment, phase, out)
     if low == high_or_unknown:
         out.study = study_name
-        reruns = min(low, _pending_rerun_count(study, phase, named=True))
+        reruns = min(low, _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment)))
         return _preview_launches(
             experiment,
             phase,

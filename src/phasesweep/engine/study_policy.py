@@ -836,15 +836,17 @@ def _scheduled_reruns(
     return [*sources, *_failed_draws(trials)[:slots]]
 
 
-def _pending_rerun_count(study: optuna.Study, phase: Phase | None, *, named: bool = False) -> int:
+def _pending_rerun_count(
+    study: optuna.Study, phase: Phase | None, *, named_in: Path | None = None
+) -> int:
     """Count the reruns a phase's next run launches, queued and scheduled.
 
     :param optuna.Study study: Study holding the trials and grid history.
     :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell,
         or ``None`` to count interrupted trials only.
-    :param bool named: Count only the reruns reports name as reruns, leaving out the slots of
-        trials stopped before launch, which run as ordinary trials; defaults to False, every
-        slot the budget holds for a rerun.
+    :param Path | None named_in: The artifact root where the tree is now, to count only the
+        reruns reports name as reruns, leaving out the slots of trials stopped before launch,
+        which run as ordinary trials; defaults to None, every slot the budget holds for a rerun.
     :return int: Reruns the next run that reaches the phase launches.
     """
     trials = study.get_trials(deepcopy=False)
@@ -854,15 +856,15 @@ def _pending_rerun_count(study: optuna.Study, phase: Phase | None, *, named: boo
         for trial in trials
         if trial.state == optuna.trial.TrialState.WAITING
         and RERUN_OF_ATTR in trial.user_attrs
-        and (not named or _rerun_source(by_number, trial) is not None)
+        and (named_in is None or _rerun_source(by_number, trial, named_in) is not None)
     )
     scheduled = _scheduled_reruns(trials, phase, after_undrawn=True)
     return waiting + sum(
         1
         for source in scheduled
-        if not named
-        or not _stopped_before_launch(source)
-        or _rerun_source(by_number, source) is not None
+        if named_in is None
+        or not _stopped_before_launch(source, named_in)
+        or _rerun_source(by_number, source, named_in) is not None
     )
 
 

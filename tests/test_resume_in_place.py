@@ -21,7 +21,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.evidence import _verify_winner_evidence
-from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trial_dir_for
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trial_dir_for
 from phasesweep.engine.selection import _ranked_code_sources
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -855,8 +855,9 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
 
     study = optuna.create_study()
     study.add_trials(trials.values())
-    attempts = producing_attempts((study,))
-    launches = directory_launches(attempts)
+    root = _experiment_dir(experiment)
+    attempts = producing_attempts((study,), root=root)
+    launches = directory_launches(attempts, root)
     assert not directory_history(
         launches, fresh, trials, trials[1], attempts, attempt_id="a1"
     ).earlier
@@ -867,7 +868,9 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
         ("g1", "a1"),
         ("g2", "a2"),
     )
-    assert _ranked_code_sources(study, list(trials.values()), [trials[1], trials[2]]) == {2: [code]}
+    assert _ranked_code_sources(study, list(trials.values()), [trials[1], trials[2]], root) == {
+        2: [code]
+    }
     assert _trial_dir_for_attempt(
         experiment, "p", trials, trials[4], attempt_id="a4", recovered=frozenset({2})
     ) == TrialDirectory(fresh, 1, "a1")

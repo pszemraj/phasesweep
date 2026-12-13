@@ -50,10 +50,15 @@ class ProducingAttempt(NamedTuple):
     rows: Mapping[int, FrozenTrial]
 
 
-def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
+def producing_attempts(
+    studies: Sequence[Study], *, root: Path | None = None
+) -> dict[str, ProducingAttempt]:
     """Resolve physical attempts by ID across all studies of a phase, each owned by the study that launched it.
 
     :param Sequence[Study] studies: Studies of the phase from one ledger or live run.
+    :param Path | None root: The artifact root where the tree is now, whose frozen generations
+        tell apart studies sharing an attempt; without it they are read where each attempt's
+        directory was recorded, defaults to None.
     :return dict[str, ProducingAttempt]: Unambiguous producing rows by attempt ID.
     """
     from phasesweep.engine.study_policy import _allocation_contexts
@@ -92,7 +97,9 @@ def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
         if len(matches) > 1:
             # Where contexts cannot tell, the frozen generation's study address does.
             launched = [
-                item for item in matches if _generation_addresses(item.study, item.trial, configs)
+                item
+                for item in matches
+                if _generation_addresses(item.study, item.trial, configs, root)
             ]
             if launched:
                 owners[attempt_id] = launched
@@ -100,7 +107,10 @@ def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
 
 
 def _generation_addresses(
-    study: Study, trial: FrozenTrial, configs: Callable[[Path, str], Experiment]
+    study: Study,
+    trial: FrozenTrial,
+    configs: Callable[[Path, str], Experiment],
+    root: Path | None,
 ) -> bool:
     """Check whether retained launch settings identify a producing row.
 
@@ -108,6 +118,8 @@ def _generation_addresses(
     :param FrozenTrial trial: Row with a physical attempt identity.
     :param Callable[[Path, str], Experiment] configs: Cached generation config loader, by
         artifact root and generation, reused across their trials.
+    :param Path | None root: The artifact root where the tree is now, or ``None`` to read it
+        where the attempt's directory was recorded.
     :return bool: Whether the generation's configuration names this study.
     """
     generation = trial.user_attrs.get(GENERATION_ID_ATTR)
@@ -115,7 +127,7 @@ def _generation_addresses(
     if not isinstance(generation, str) or identity is None:
         return False
     try:
-        directory = _recorded_trial_dir(trial)
+        directory = _recorded_trial_dir(trial, root)
     except ValueError:
         return False
     if directory is None:
@@ -152,11 +164,12 @@ class DirectoryLaunch(NamedTuple):
 
 
 def directory_launches(
-    attempts: Mapping[str, ProducingAttempt], *, directory: Path | None = None
+    attempts: Mapping[str, ProducingAttempt], root: Path, *, directory: Path | None = None
 ) -> dict[str, list[DirectoryLaunch]]:
     """Index the physical launches sharing each training directory, opener first.
 
     :param Mapping[str, ProducingAttempt] attempts: Producing rows across the phase's studies.
+    :param Path root: The artifact root where the tree is now, which holds the launch records.
     :param Path | None directory: When supplied, inspect only this directory's launches.
     :return dict[str, list[DirectoryLaunch]]: Launch records indexed by training directory name.
     """
@@ -165,13 +178,13 @@ def directory_launches(
         row = producing.trial
         gen = row.user_attrs.get(GENERATION_ID_ATTR)
         try:
-            path = _recorded_trial_dir(row)
+            path = _recorded_trial_dir(row, root)
             opener = None if path is None else _parse_trial_dir_name(path.name)[2]
         except ValueError:
             continue
         if path is None or not isinstance(gen, str) or (directory and path.name != directory.name):
             continue
-        may_have_started = not _trainer_never_started(row)
+        may_have_started = not _trainer_never_started(row, root)
         if identity == opener:
             opener_epoch = float("-inf")
             launches[path.name].append(
@@ -227,20 +240,23 @@ def overwritable_results(
 
 
 def reused_checkpoint_warnings(
-    attempts: Mapping[str, ProducingAttempt], winning_trials: Mapping[int, str | None]
+    attempts: Mapping[str, ProducingAttempt],
+    winning_trials: Mapping[int, str | None],
+    root: Path,
 ) -> tuple[str, ...]:
     """Name winning attempts whose trainer directory a later physical launch could have changed.
 
     :param Mapping[str, ProducingAttempt] attempts: Producers across the phase's studies from
         one ledger capture, from :func:`producing_attempts`.
     :param Mapping[int, str | None] winning_trials: Selected trial numbers and physical attempt IDs, including repeat members.
+    :param Path root: The artifact root where the tree is now.
     :return tuple[str, ...]: One checkpoint warning per affected member, in trial order.
     """
     numbers = {attempt: number for number, attempt in winning_trials.items() if attempt is not None}
     if not numbers:
         return ()
     warnings: dict[int, str] = {}
-    for directory, launches in directory_launches(attempts).items():
+    for directory, launches in directory_launches(attempts, root).items():
         for item in overwritable_results(launches, numbers, launching=False):
             number = numbers[item.attempt_id]
             warnings[number] = (
@@ -251,18 +267,22 @@ def reused_checkpoint_warnings(
 
 
 def rerun_directory_reuse(
-    studies: Sequence[Study], trials: Mapping[int, FrozenTrial], reruns: Sequence[int]
+    studies: Sequence[Study],
+    trials: Mapping[int, FrozenTrial],
+    reruns: Sequence[int],
+    root: Path,
 ) -> tuple[list[tuple[int, str]], list[int]]:
     """Find the reruns that launch where an earlier attempt trained, and those that can overwrite a finished model.
 
     :param Sequence[Study] studies: Every study of the phase that can share a directory.
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
     :param Sequence[int] reruns: Trial numbers of reruns about to launch.
+    :param Path root: The artifact root where the tree is now.
     :return tuple[list[tuple[int, str]], list[int]]: ``(rerun, directory name)`` for each rerun
         whose directory holds a finished attempt's model, and the reruns that continue an
         earlier attempt's directory.
     """
-    attempts = producing_attempts(studies)
+    attempts = producing_attempts(studies, root=root)
     # A sibling reading study can complete an attempt that its launching study read as failed.
     finished = {
         attempt_id
@@ -279,11 +299,11 @@ def rerun_directory_reuse(
         except PhaseSweepError:
             # Its launch refuses the unresolved directory.
             continue
-        if any(not _trainer_never_started(source) for source in sources):
+        if any(not _trainer_never_started(source, root) for source in sources):
             continuing.append(number)
         if name is None:
             continue
-        launches = directory_launches(attempts, directory=Path(name)).get(name, ())
+        launches = directory_launches(attempts, root, directory=Path(name)).get(name, ())
         if overwritable_results(launches, finished, launching=True):
             overwriting.append((number, name))
     return overwriting, continuing

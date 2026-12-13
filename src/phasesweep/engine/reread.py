@@ -376,7 +376,7 @@ def kept_attempts(
     has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
     positions: dict[str, dict[int, int]] = {}
     pool = []
-    owners = producing_attempts((study, *compatible))
+    owners = producing_attempts((study, *compatible), root=_experiment_dir(experiment))
     for other in (*compatible, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
         reading = recorded_reading(other)
@@ -897,17 +897,20 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
     return read
 
 
-def _untested_artifact_gates(candidate: _Candidate, phase: Phase) -> tuple[Gate, ...]:
+def _untested_artifact_gates(
+    candidate: _Candidate, experiment: Experiment, phase: Phase
+) -> tuple[Gate, ...]:
     """Name the artifact gates a re-read cannot test after pruning.
 
     :param _Candidate candidate: A kept attempt filling a slot.
+    :param Experiment experiment: The config naming the artifact root.
     :param Phase phase: The phase under the current reading.
     :return tuple[Gate, ...]: The gates with no verdict and no artifact to test.
     """
     if not candidate.rereads:
         return ()
     try:
-        record = _trial_attempt(candidate.owner.trial, phase.name)
+        record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
     except ProcessCleanupUncertainError:
         return ()
     verdicts = artifact_gate_verdicts(
@@ -929,7 +932,7 @@ def _uncopied_value_files(
     if not candidate.rereads:
         return ()
     try:
-        record = _trial_attempt(candidate.owner.trial, phase.name)
+        record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
     except ProcessCleanupUncertainError:
         return ()
     return uncopied_value_files(record, experiment, phase)
@@ -953,10 +956,11 @@ def _evidence_reader(
     :param str reader_generation_id: Generation that owns any supervised tracker work.
     :return Reader: The reader.
     """
+    root = _experiment_dir(experiment)
     attempts = producing_attempts(
-        (study, *(other for other in others if other.study_name != study.study_name))
+        (study, *(other for other in others if other.study_name != study.study_name)), root=root
     )
-    launches = directory_launches(attempts)
+    launches = directory_launches(attempts, root)
     producing: dict[str, Experiment | WinnerIntegrityError] = {}
 
     def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
@@ -992,7 +996,7 @@ def _evidence_reader(
             return trial
         record = None
         with contextlib.suppress(ProcessCleanupUncertainError):
-            record = _trial_attempt(physical, phase.name)
+            record = _trial_attempt(physical, phase.name, root)
         if record is None or record.generation_id is None or record.trial_dir is None:
             _require_reread_time(experiment, phase, deadline)
             return trial
@@ -1105,7 +1109,7 @@ class Adoption:
             apply to this reading.
         :param Phase phase: The phase whose gates apply to this reading.
         """
-        untested = _untested_artifact_gates(step.candidate, phase)
+        untested = _untested_artifact_gates(step.candidate, experiment, phase)
         if untested:
             self.untested += 1
             for gate in untested:

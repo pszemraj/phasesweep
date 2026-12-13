@@ -145,7 +145,7 @@ class CodeStateReader:
         :param Experiment experiment: The experiment whose trainer directory is read.
         :param Path | None config_file: The sweep config left out of both digests, or ``None``.
         """
-        self.cwd = Path(fingerprint_ops._execution_identity(experiment)["cwd"])
+        self.cwd = fingerprint_ops.trainer_directory(experiment)
         self.patch_dir = path_ops._experiment_dir(experiment) / PATCH_DIRNAME
         self._config_file = config_file
         # The work tree's top cannot move under a running invocation, so the first read that
@@ -404,7 +404,7 @@ def code_state_facts(experiment: Experiment) -> list[Fact]:
     :return list[Fact]: The work tree read and the patch directory written, or that the
         trainer directory is not in a git work tree, so nothing is recorded.
     """
-    top = _work_tree_top(Path(fingerprint_ops._execution_identity(experiment)["cwd"]))
+    top = _work_tree_top(fingerprint_ops.trainer_directory(experiment))
     if top is None:
         return [Fact("code state", "not recorded: the trainer cwd is not in a git work tree")]
     patches = display_path(path_ops._experiment_dir(experiment) / PATCH_DIRNAME)

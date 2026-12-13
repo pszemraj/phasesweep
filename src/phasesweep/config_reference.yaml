@@ -365,7 +365,7 @@ trainer_config: map[string, any] = {}
 override_format: "yaml_file" | "argparse" | "hydra" | "json_file" = "yaml_file"
 
 # ---------- Storage and provenance ----------
-# <workdir>/<experiment> records its first storage: a switch between null and a journal or between journals is refused, as is a journal naming another workdir.
+# <workdir>/<experiment> keeps its first storage, even when moved: switching null and a journal, or two journals, is refused, as is another live tree's journal.
 
 # Where the study ledger lives: null in memory, auto at <workdir>/<experiment>/study.journal, or a journal:///PATH file. Other URLs, such as SQLite, fail.
 # Three slashes start a relative path and four an absolute one, as in journal:///./runs/s.journal and journal:////tmp/s.journal. ~ expands after three slashes.
@@ -472,7 +472,7 @@ env: map[string, string] = {}
 
 # Trainer working directory and environment-selection contract. Nested defaults apply when the block is omitted.
 execution: object = {}
-  # Working directory of every trainer process. Write . for the config file's directory; "" fails config load.
+  # Working directory of every trainer process, recorded relative to workdir's parent when under it. Write . for the config's directory; "" fails config load.
   # validate checks the trainer directory. Launch and run --dry-run check it only for phases that would start trials, before any phase starts.
   # Unset: the directory phasesweep was started from, or the catalog entry's cwd under MCP. A study with trials refuses a run, not a read, from elsewhere.
   # Recommended: set it, or use absolute interpreter and script paths in trial_command, so the command resolves the same way from every invocation.

@@ -141,7 +141,7 @@ def test_reread_uses_recorded_trainer_exit_after_evidence_worker_timeout(tmp_pat
     original = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
     assert run_experiment(original)["p"].metric == 4
     [measured] = addressed_phase_study(original).trials
-    attempt_dir = _trial_attempt_dir(measured)
+    attempt_dir = _trial_attempt_dir(measured, _experiment_dir(original))
     assert attempt_dir is not None
     write_attempt_lifecycle(
         attempt_dir,

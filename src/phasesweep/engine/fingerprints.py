@@ -92,6 +92,60 @@ class ExecutionIdentity(TypedDict):
     inherit_env: Literal["all", "none or a list"]
 
 
+def trainer_directory(experiment: Experiment) -> Path:
+    """Return the directory the trainer runs in: ``execution.cwd``, or where phasesweep runs.
+
+    :param Experiment experiment: The experiment.
+    :return Path: The resolved directory.
+    """
+    return experiment.execution.resolved_cwd() or Path.cwd().resolve()
+
+
+def project_directory(experiment: Experiment) -> Path:
+    """Return the directory that holds the workdir, which anchors the trainer directory's name.
+
+    A config file and an Experiment built in Python resolve ``workdir`` to the same place
+    whenever they name the same directories, so both name the trainer directory alike; with
+    the default ``./runs`` this is the config file's directory.
+
+    :param Experiment experiment: The experiment.
+    :return Path: The resolved parent of the workdir.
+    """
+    return Path(experiment.workdir).expanduser().resolve().parent
+
+
+def _trainer_directory_identity(experiment: Experiment) -> str:
+    """Name the trainer directory as the study identity holds it.
+
+    Under :func:`project_directory` it is named relative to it, so the project can move or be
+    renamed; anywhere else, absolutely, so starting the trainer in another directory still
+    differs.
+
+    :param Experiment experiment: The experiment.
+    :return str: The POSIX path relative to the project directory (``.`` for the directory
+        itself), or the absolute path.
+    """
+    directory = trainer_directory(experiment)
+    base = project_directory(experiment)
+    if directory.is_relative_to(base):
+        return directory.relative_to(base).as_posix()
+    return str(directory)
+
+
+def with_trainer_directory(experiment: Experiment, identity: str) -> Experiment:
+    """Return the experiment with its trainer directory set to one a study identity names.
+
+    :param Experiment experiment: The experiment, whose project directory anchors a relative name.
+    :param str identity: The name, as :func:`_trainer_directory_identity` gives it.
+    :return Experiment: A copy whose trainer directory has that name.
+    """
+    directory = (
+        identity if Path(identity).is_absolute() else str(project_directory(experiment) / identity)
+    )
+    execution = experiment.execution.model_copy(update={"cwd": directory})
+    return experiment.model_copy(update={"execution": execution})
+
+
 def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
     """Return the execution-context payload a fingerprint covers.
 
@@ -101,10 +155,11 @@ def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
     matter, so neither list is fingerprinted. The value is worded for the refusal that names it.
 
     :param Experiment experiment: The experiment.
-    :return ExecutionIdentity: Resolved cwd and whether every ambient variable is inherited.
+    :return ExecutionIdentity: The trainer directory (:func:`_trainer_directory_identity`) and
+        whether every ambient variable is inherited.
     """
     return {
-        "cwd": str(experiment.execution.resolved_cwd() or Path.cwd().resolve()),
+        "cwd": _trainer_directory_identity(experiment),
         "inherit_env": "all" if experiment.execution.inherit_env == "all" else "none or a list",
     }
 
@@ -432,7 +487,8 @@ _REPORTED_VALUE_LEAD_CHARS = 24
 _RECORDED_VALUES = "the recorded value(s)"
 _CWD_FOLLOWS_INVOCATION = (
     "execution.cwd is unset, so the trainer runs where phasesweep is started: run from the "
-    "original directory, or set execution.cwd to it."
+    "recorded directory (a relative one is under the directory holding workdir), or set "
+    "execution.cwd to it."
 )
 
 
@@ -739,7 +795,8 @@ def _judge_record(
 ) -> _IdentityVerdict:
     """Judge the current config against a recorded identity and its trials, writing nothing.
 
-    With trials, it continues only when ``search_space`` alone changed and keys only gain values.
+    With trials, it continues only when ``search_space`` alone changed and keys only gain
+    values, or when the change is an ``env`` name the config now passes through.
 
     :param PhaseIdentityRecord | None record: The recorded identity, or ``None``.
     :param Sequence[optuna.trial.FrozenTrial] trials: The trials the record covers.
@@ -772,13 +829,19 @@ def _judge_record(
     count = 1 if phase.repeats is None else len(phase.repeats.values)
     first = -(-drawn // count) * count
     base = entries[:-1] if len(entries) > 1 and first <= entries[-1]["first_position"] else entries
-    base_payload = _with_search_space(record["payload"], base[-1]["search_space"])
-    if base is not entries and _same_value(base_payload, payload):
+    # A name the config now passes through is declared not to matter, as the cohort comparison
+    # treats it, so its recorded ``env`` value is not compared either.
+    passthrough = frozenset(experiment.execution.effective_passthrough_env())
+    current = _without_names(payload, passthrough)
+    base_payload = _without_names(
+        _with_search_space(record["payload"], base[-1]["search_space"]), passthrough
+    )
+    if _same_value(base_payload, current):
         return _IdentityVerdict(
             fingerprint,
             _identity_record(fingerprint, payload, list(base)),
         )
-    growth = _growth_verdicts(base_payload, payload, phase)
+    growth = _growth_verdicts(base_payload, current, phase)
     if growth is not None and all(verdict.grows for verdict in growth.values()):
         entry: SearchSpaceEntry = {"search_space": space, "first_position": first}
         grown = [*base, entry]
@@ -793,9 +856,22 @@ def _judge_record(
         phase,
         existing=record["fingerprint"],
         recorded=base_payload,
-        payload=payload,
+        payload=current,
         growth=growth,
     )
+
+
+def _without_names(payload: JsonObject, names: frozenset[str]) -> JsonObject:
+    """Return a fingerprint payload whose ``env`` leaves out the named variables.
+
+    :param JsonObject payload: A canonical phase fingerprint payload.
+    :param frozenset[str] names: Variable names to leave out.
+    :return JsonObject: The new payload; ``payload`` is unchanged.
+    """
+    env = payload.get("env")
+    if not isinstance(env, dict):
+        return payload
+    return {**payload, "env": {name: value for name, value in env.items() if name not in names}}
 
 
 def _with_search_space(payload: JsonObject, space: JsonObject) -> JsonObject:

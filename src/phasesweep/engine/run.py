@@ -510,8 +510,9 @@ def _phase_counts(
         studies = ledger_ops.read_every_phase_study(ledger, [phase.name])[phase.name]
         study = study_named(studies, study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
-        producers = producing_attempts(studies)
-        for warning in reused_checkpoint_warnings(producers, standing):
+        root = path_ops._experiment_dir(experiment)
+        producers = producing_attempts(studies, root=root)
+        for warning in reused_checkpoint_warnings(producers, standing, root):
             log.warning(PhaseWarning(phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
         log.warning(
@@ -521,7 +522,7 @@ def _phase_counts(
     trials = [] if study is None else study.get_trials(deepcopy=False)
     states = Counter(_trial_count_state(trial, experiment) for trial in trials)
     standing_dirs = (
-        _recorded_trial_dir(trial)
+        _recorded_trial_dir(trial, root)
         for trial in sorted(trials, key=lambda trial: trial.number)
         if _stands_under_winner(trial, standing)
     )
@@ -538,7 +539,7 @@ def _phase_counts(
             )
         ),
         winner_dirs=tuple(directory for directory in standing_dirs if directory is not None),
-        reruns=_interrupted_reruns(trials, standing, producers=producers),
+        reruns=_interrupted_reruns(trials, standing, producers=producers, root=root),
     )
 
 

@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping
 import optuna
 
 from phasesweep.config.models import Constraint, Experiment, Metric
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import (
     EARLIER_ATTEMPT_RESULT_ATTR,
     FAILURE_REASON_ATTR,
@@ -134,7 +135,7 @@ def trial_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str
     else:
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
         cause = None if outcome is None else outcome.cause
-    if _stopped_before_launch(trial):
+    if _stopped_before_launch(trial, _experiment_dir(experiment)):
         return "never launched" if cause is None else f"{cause}; never launched"
     if cause is not None:
         return cause

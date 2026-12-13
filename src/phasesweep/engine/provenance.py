@@ -100,12 +100,15 @@ def _load_generation_provenance(
                 raise ValueError(
                     "visible_params_at_launch must be null, none, all or a list of names"
                 )
+        # The snapshot names the workdir its run used, and the trainer directory relative to the
+        # directory holding it; the tree may have moved since, so both resolve where it is now.
         experiment = load_experiment_snapshot(
             path,
             json_required(snapshot["sha256"], str, label="sha256"),
             source=str(path),
-            config_dir=path.resolve().parent,
+            config_dir=artifact_root.parent.parent,
         )
+        experiment = experiment.model_copy(update={"workdir": str(artifact_root.parent)})
         return experiment, visible_params
     except (KeyError, OSError, ValueError) as exc:
         raise WinnerIntegrityError(
@@ -160,8 +163,9 @@ def _write_generation_provenance(
     artifact_root = path_ops._experiment_dir(experiment)
     snapshot_path = path_ops._generation_config_snapshot_path(artifact_root, generation_id)
     snapshot = experiment.model_dump(mode="json")
-    trainer_cwd = fingerprint_ops._execution_identity(experiment)["cwd"]
-    snapshot["execution"]["cwd"] = trainer_cwd
+    # The study identity's name for the trainer directory, which the directory holding the
+    # workdir anchors when it is relative (``fingerprints._trainer_directory_identity``).
+    snapshot["execution"]["cwd"] = fingerprint_ops._execution_identity(experiment)["cwd"]
     private_atomic_write_text(
         snapshot_path,
         yaml.safe_dump(snapshot, sort_keys=False),

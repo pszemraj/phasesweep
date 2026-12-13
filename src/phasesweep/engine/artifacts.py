@@ -153,7 +153,7 @@ def _write_trials_csv(
                 "datetime_start": t.datetime_start,
                 "datetime_complete": t.datetime_complete,
                 "duration": t.duration,
-                "attempt_dir": _trial_attempt_dir(t),
+                "attempt_dir": _trial_attempt_dir(t, path_ops._experiment_dir(experiment)),
             }
             if repeats is not None:
                 row["repeat_group"] = labels.get(t.number)

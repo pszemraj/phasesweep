@@ -1,0 +1,408 @@
+"""A moved or renamed project keeps working: separate ``phasesweep`` processes, the tree moved between them."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from phasesweep.config.io import load_experiment
+from phasesweep.config.models import Experiment
+from phasesweep.engine.fingerprints import _execution_identity
+from phasesweep.mcp.runs import handle_in_tree
+from phasesweep.mcp.server import GetRunResultsResult
+from tests.conftest import console_script, copy_fake_train, write_trainer
+from tests.mcp_helpers import (
+    make_mcp_app,
+    patch_popen_capture,
+    runner_argv,
+    runner_main,
+    write_mcp_catalog,
+)
+from tests.recovery_helpers import PhasesweepRuns
+
+#: Raises the depth phase's budget by one trial over the config's two.
+_TOP_UP = ("--set", "phases[depth].n_trials=3")
+
+
+def _config_text(
+    *, experiment: str = "t", storage: str = "auto", execution: str = "cwd: .", env: str = ""
+) -> str:
+    """Spell a config that names its tree, trainer and ledger relative to itself.
+
+    :param str experiment: Experiment name.
+    :param str storage: The ``storage`` value.
+    :param str execution: The body of the ``execution`` block, one line.
+    :param str env: Extra top-level YAML, such as an ``env`` block.
+    :return str: The YAML text.
+    """
+    return f"""\
+experiment: {experiment}
+storage: "{storage}"
+provenance: {{revision: moved-tree-v1}}
+workdir: ./runs
+execution: {{{execution}}}
+{env}trial_command: "{sys.executable} train.py --config {{config_path}}"
+trainer_config:
+  output_dir: "{{trial_dir}}/ckpt"
+  model: {{n_layers: 8}}
+metric:
+  name: eval_loss
+  goal: minimize
+  extractor:
+    type: json_envelope
+    path: result.json
+    objective_name: eval_loss
+    split: validation
+    policy: synthetic
+    checkpoint: toy_formula
+    expected_step: 100
+phases:
+  - name: depth
+    gpu_policy: none
+    n_trials: 2
+    sampler: {{type: random, seed: 0}}
+    search_space:
+      model.n_layers: {{type: categorical, choices: [6, 8]}}
+"""
+
+
+def _project(directory: Path, gate: Path, **config: str) -> Path:
+    """Write a project whose trainer holds trial N while ``gate/hold-N`` exists.
+
+    :param Path directory: The project directory, created here.
+    :param Path gate: Directory of hold files, outside the project.
+    :param str config: Keywords for :func:`_config_text`.
+    :return Path: The config file.
+    """
+    directory.mkdir(parents=True)
+    gate.mkdir(exist_ok=True)
+    copy_fake_train(directory)
+    write_trainer(
+        directory / "train.py",
+        f"""
+        import os, sys, time
+        from pathlib import Path
+        trial = os.environ["PHASESWEEP_TRIAL_ID"]
+        hold = Path({str(gate)!r}) / f"hold-{{trial}}"
+        if hold.exists():
+            (hold.parent / f"reached-{{trial}}").touch()
+            while hold.exists():
+                time.sleep(0.05)
+        fake = Path(__file__).parent / "examples" / "fake_train.py"
+        os.execv(sys.executable, [sys.executable, str(fake), *sys.argv[1:]])
+        """,
+    )
+    path = directory / "experiment.yaml"
+    path.write_text(_config_text(**config), encoding="utf-8")
+    return path
+
+
+def _phasesweep(
+    cwd: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run one ``phasesweep`` command as its own process.
+
+    :param Path cwd: Directory the command starts in.
+    :param str args: Command and arguments.
+    :param dict[str, str] | None env: Extra environment for the command.
+    :return subprocess.CompletedProcess[str]: The finished command, output captured.
+    """
+    return subprocess.run(
+        [str(console_script("phasesweep")), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "COLUMNS": "500", **(env or {})},
+        check=False,
+    )
+
+
+def _ok(result: subprocess.CompletedProcess[str]) -> str:
+    """Require success and return the command's output with whitespace collapsed.
+
+    :param subprocess.CompletedProcess[str] result: The finished command.
+    :return str: Its stdout and stderr, each run of whitespace one space.
+    """
+    output = " ".join((result.stdout + result.stderr).split())
+    assert result.returncode == 0, output
+    return output
+
+
+def _refused(result: subprocess.CompletedProcess[str]) -> str:
+    """Require a refusal and return its output with whitespace collapsed.
+
+    :param subprocess.CompletedProcess[str] result: The finished command.
+    :return str: Its stdout and stderr, each run of whitespace one space.
+    """
+    output = " ".join((result.stdout + result.stderr).split())
+    assert result.returncode != 0, output
+    return output
+
+
+def _bound_root(project: Path, experiment: str = "t") -> str:
+    """Read the artifact root the tree's binding records.
+
+    :param Path project: Project directory holding ``runs``.
+    :param str experiment: Experiment name.
+    :return str: The recorded root.
+    """
+    binding = project / "runs" / experiment / "artifact_root_binding.json"
+    recorded = json.loads(binding.read_text(encoding="utf-8"))["artifact_root"]
+    assert isinstance(recorded, str)
+    return recorded
+
+
+def _notice(old: Path, new: Path) -> str:
+    """Spell the one-line notice a write prints after a move.
+
+    :param Path old: Project directory before the move.
+    :param Path new: Project directory after it.
+    :return str: The notice.
+    """
+    return (
+        f"Artifact tree moved from {old / 'runs' / 't'} to {new / 'runs' / 't'}; "
+        "its records now name the new place."
+    )
+
+
+@pytest.fixture
+def runs(tmp_path: Path) -> Iterator[PhasesweepRuns]:
+    """Spawned runs, killed with their trainers at teardown."""
+    spawned = PhasesweepRuns(tmp_path)
+    try:
+        yield spawned
+    finally:
+        spawned.kill_survivors()
+
+
+@pytest.mark.integration
+def test_a_moved_project_tops_up_and_says_so_once(tmp_path: Path) -> None:
+    """A raised budget adds trials after a move; the first write names old and new once."""
+    old = tmp_path / "a" / "proj"
+    config = _project(old, tmp_path / "gate")
+    _ok(_phasesweep(old, "run", str(config)))
+    new = tmp_path / "a" / "renamed"
+    old.rename(new)
+
+    first = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+
+    assert first.count(_notice(old, new)) == 1
+    assert "1 trial to run" in first and "2 already finished" in first
+    assert _bound_root(new) == str(new / "runs" / "t")
+    again = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    assert "Artifact tree moved" not in again and "nothing to run" in again
+
+
+@pytest.mark.integration
+def test_an_interrupted_trial_resumes_in_its_moved_directory(
+    tmp_path: Path, runs: PhasesweepRuns
+) -> None:
+    """A trial stopped before its parent directory is renamed reruns in its moved directory."""
+    gate = tmp_path / "gate"
+    old = tmp_path / "a" / "proj"
+    config = _project(old, gate)
+    (gate / "hold-1").touch()
+    runs.interrupt_when(
+        config,
+        (gate / "reached-1").exists,
+        signal.SIGINT,
+        waiting_for="trial 1 started",
+    )
+    (gate / "hold-1").unlink()
+    (tmp_path / "a").rename(tmp_path / "b")
+    new = tmp_path / "b" / "proj"
+
+    output = _ok(_phasesweep(new, "run", "experiment.yaml"))
+
+    assert "trial 2 RERUN of trial 1" in output and "in trial 1's directory" in output
+    assert "rerun of 1" in output
+    (directory,) = (new / "runs" / "t" / "depth").glob("trial_00001__*")
+    trainer_input = (directory / "trainer_config.yaml").read_text(encoding="utf-8")
+    assert f"output_dir: {directory}/ckpt" in trainer_input
+    status = _ok(_phasesweep(new, "status", "experiment.yaml", "--trials"))
+    assert "2 of 2 trials" in status
+
+
+@pytest.mark.integration
+def test_reads_after_a_move_write_nothing_and_a_confirmed_prune_records_it(
+    tmp_path: Path,
+) -> None:
+    """``status``, ``show-winners`` and a prune report leave the old root recorded; ``--confirm`` moves it."""
+    old = tmp_path / "a" / "proj"
+    config = _project(old, tmp_path / "gate")
+    _ok(_phasesweep(old, "run", str(config)))
+    new = tmp_path / "b"
+    old.rename(new)
+    recorded = str(old / "runs" / "t")
+
+    status = _ok(_phasesweep(new, "status", "experiment.yaml", "--trials"))
+    winners = _ok(_phasesweep(new, "show-winners", "experiment.yaml"))
+    report = _ok(_phasesweep(new, "prune", "experiment.yaml"))
+
+    assert "2 of 2 trials" in status and "Artifact tree moved" not in status
+    assert f"# trial_dir: {new / 'runs' / 't' / 'depth'}/trial_0000" in winners
+    assert "delete 1 of 2 trial directories" in report and "Artifact tree moved" not in report
+    assert _bound_root(new) == recorded
+    pruned = _ok(_phasesweep(new, "prune", "experiment.yaml", "--confirm"))
+    assert pruned.count(_notice(old, new)) == 1
+    assert _bound_root(new) == str(new / "runs" / "t")
+
+
+@pytest.mark.integration
+def test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy(tmp_path: Path) -> None:
+    """A tree moved away from an unmoved ``storage:`` ledger continues; a copy claiming it is refused."""
+    ledger = tmp_path / "ledger" / "studies.journal"
+    old = tmp_path / "a"
+    config = _project(old, tmp_path / "gate", storage=f"journal:///{ledger}")
+    _ok(_phasesweep(old, "run", str(config)))
+    copy = tmp_path / "copy"
+    shutil.copytree(old, copy)
+    new = tmp_path / "b"
+    old.rename(new)
+
+    moved = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    refused = _refused(_phasesweep(copy, "run", "experiment.yaml", *_TOP_UP))
+
+    assert moved.count(_notice(old, new)) == 1 and "1 trial to run" in moved
+    assert (
+        f"publishes into artifact root '{new / 'runs' / 't'}', "
+        f"but this config offers '{copy / 'runs' / 't'}'."
+    ) in refused
+    assert _bound_root(copy) == str(old / "runs" / "t")
+
+
+@pytest.mark.integration
+def test_a_tree_renamed_to_another_experiment_is_refused(tmp_path: Path) -> None:
+    """Renaming the experiment's directory and name together does not adopt the tree."""
+    project = tmp_path / "proj"
+    config = _project(project, tmp_path / "gate")
+    _ok(_phasesweep(project, "run", str(config)))
+    (project / "runs" / "t").rename(project / "runs" / "u")
+    config.write_text(_config_text(experiment="u"), encoding="utf-8")
+
+    refused = _refused(_phasesweep(project, "run", "experiment.yaml"))
+
+    assert (
+        f"Artifact root '{project / 'runs' / 'u'}' was created for experiment 't', not 'u'."
+    ) in refused
+
+
+@pytest.mark.integration
+def test_a_copied_tree_with_its_own_journal_continues_as_a_fork(tmp_path: Path) -> None:
+    """A copy whose journal is in its tree and the original each continue on their own ledger."""
+    original = tmp_path / "proj"
+    config = _project(original, tmp_path / "gate")
+    _ok(_phasesweep(original, "run", str(config)))
+    fork = tmp_path / "fork"
+    shutil.copytree(original, fork)
+
+    forked = _ok(_phasesweep(fork, "run", "experiment.yaml", *_TOP_UP))
+    kept = _ok(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
+
+    assert "1 trial to run" in forked and "1 trial to run" in kept
+    assert "Artifact tree moved" not in kept
+    assert _bound_root(fork) == str(fork / "runs" / "t")
+    assert _bound_root(original) == str(original / "runs" / "t")
+
+
+def test_the_trainer_directory_is_recorded_relative_to_the_workdirs_parent(
+    tmp_path: Path,
+) -> None:
+    """Under the workdir's parent the identity is relative, elsewhere absolute, and an Experiment built in Python names it alike."""
+    project = tmp_path / "proj"
+    (project / "sub").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    config = project / "experiment.yaml"
+    for execution, expected in (
+        ("cwd: .", "."),
+        ("cwd: sub", "sub"),
+        (f"cwd: {project / 'sub'}", "sub"),
+        (f"cwd: {outside}", str(outside)),
+    ):
+        config.write_text(_config_text(execution=execution), encoding="utf-8")
+        loaded = load_experiment(config)
+        built = Experiment.model_validate(loaded.model_dump())
+        assert _execution_identity(loaded)["cwd"] == expected
+        assert _execution_identity(built)["cwd"] == expected
+
+
+@pytest.mark.integration
+def test_an_unset_cwd_follows_the_moved_project_but_not_another_directory(
+    tmp_path: Path,
+) -> None:
+    """With ``execution.cwd`` unset, a run from the moved project continues; one from outside is refused."""
+    old = tmp_path / "a" / "proj"
+    config = _project(old, tmp_path / "gate", execution="inherit_env: none")
+    _ok(_phasesweep(old, "run", str(config)))
+    new = tmp_path / "b" / "proj"
+    new.parent.mkdir()
+    old.rename(new)
+
+    _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    refused = _refused(_phasesweep(tmp_path, "run", str(new / "experiment.yaml"), *_TOP_UP))
+
+    assert 'Changed: execution.cwd: "." -> "' in refused
+    assert (
+        "run from the recorded directory (a relative one is under the directory holding" in refused
+    )
+
+
+@pytest.mark.integration
+def test_moving_an_env_name_to_passthrough_env_keeps_the_study(tmp_path: Path) -> None:
+    """A name moved from ``env`` to ``execution.passthrough_env`` is not a changed environment."""
+    project = tmp_path / "proj"
+    config = _project(project, tmp_path / "gate", env="env: {MY_TOKEN: abc}\n")
+    _ok(_phasesweep(project, "run", str(config)))
+    config.write_text(
+        _config_text(execution="cwd: ., passthrough_env: [MY_TOKEN]"), encoding="utf-8"
+    )
+
+    output = _ok(_phasesweep(project, "run", "experiment.yaml", *_TOP_UP, env={"MY_TOKEN": "abc"}))
+
+    assert "1 trial to run" in output
+
+
+@pytest.mark.integration
+def test_mcp_reads_a_run_whose_project_moved_with_its_catalog_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a move and a catalog edit, the run is the latest and its winners stay visible."""
+    old = tmp_path / "a"
+    config = _project(old, tmp_path / "gate")
+    catalog = write_mcp_catalog(
+        tmp_path, {"srv": config}, allow={"launch": True}, visible_params={"srv": "all"}
+    )
+    app, _, store = make_mcp_app(catalog)
+    with monkeypatch.context() as spawn:
+        patch_popen_capture(spawn)
+        run_id = app.launch("srv")["run_id"]
+    assert isinstance(run_id, str)
+    assert runner_main(runner_argv(store, run_id), cwd=tmp_path) == 0
+    new = tmp_path / "b"
+    old.rename(new)
+    moved, _, store = make_mcp_app(
+        write_mcp_catalog(
+            tmp_path,
+            {"srv": new / "experiment.yaml"},
+            allow={"launch": True},
+            visible_params={"srv": "all"},
+        )
+    )
+
+    assert moved.latest_run("srv")["run"]["run_id"] == run_id
+    result = GetRunResultsResult.model_validate(moved.winners(run_id))
+    assert result.phases[0].params["model.n_layers"] != "<redacted>"
+    assert result.published_config_matches_current is True
+    handle = store.get(run_id)
+    assert handle is not None and handle.artifact_root == str(old / "runs" / "t")
+    assert handle_in_tree(handle, str(new / "runs" / "t"))
+    assert not handle_in_tree(handle, str(tmp_path / "elsewhere" / "runs" / "t"))

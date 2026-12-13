@@ -219,7 +219,9 @@ def _load_winner(
             )
             with contextlib.suppress(ValueError):
                 previous = load_experiment_bytes(
-                    publication.config_snapshot, snapshot_path, config_dir=snapshot_path.parent
+                    publication.config_snapshot,
+                    snapshot_path,
+                    config_dir=fingerprint_ops.project_directory(experiment),
                 )
                 reader, read_phase = fingerprint_ops.with_reading_of(experiment, phase, previous)
                 reading_changed = (

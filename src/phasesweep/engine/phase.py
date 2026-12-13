@@ -57,7 +57,7 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_target,
 )
-from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trials_csv_path
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trials_csv_path
 from phasesweep.engine.progress import (
     _log_reruns,
     _log_trial_start,
@@ -549,8 +549,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         trials = {frozen.number: frozen for frozen in run.study.get_trials(deepcopy=False)}
         current = trials[trial.number]
         # Only a rerun can continue a directory that an earlier attempt opened.
+        root = _experiment_dir(experiment)
         attempts = (
-            producing_attempts((run.study, *run.other_studies))
+            producing_attempts((run.study, *run.other_studies), root=root)
             if current.user_attrs.get(RERUN_OF_ATTR) is not None
             else {}
         )
@@ -567,7 +568,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         earlier_attempts: tuple[tuple[str, str], ...] = ()
         if reusing_directory:
             earlier_attempts = directory_history(
-                directory_launches(attempts, directory=directory.path),
+                directory_launches(attempts, root, directory=directory.path),
                 directory.path,
                 trials,
                 trials[trial.number],
@@ -735,7 +736,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         if signum is None:
             return
         try:
-            settlement = _stale_trial_settlement(trial, None)
+            settlement = _stale_trial_settlement(trial, None, _experiment_dir(experiment))
         except ProcessCleanupUncertainError as exc:
             raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ())) from exc
         if settlement.refused is not None:
@@ -749,7 +750,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     check_shutdown_after_trainer_exit()
     if not executed.process.timed_out:
         try:
-            lifecycle = _trial_lifecycle(trial)
+            lifecycle = _trial_lifecycle(trial, _experiment_dir(experiment))
         except ValueError:
             lifecycle = None
         if lifecycle is not None and lifecycle.ended_by in _STOPPED_BY_PHASESWEEP:
@@ -870,7 +871,9 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 # Shutdown can arrive after the durable write and before the phase advances.
                 stored = run.study._storage.get_trial(trial._trial_id)
                 recorded = _parsed_trial_outcome(stored.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                settlement = _stale_trial_settlement(stored, recorded)
+                settlement = _stale_trial_settlement(
+                    stored, recorded, _experiment_dir(run.experiment)
+                )
             except Exception as read_error:
                 # Leave settlement to recovery when its inputs cannot be read.
                 raise exc from read_error
@@ -1165,7 +1168,7 @@ def _run_phase(
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     remaining = max(0, _trial_target(phase, trials) - finished)
-    reruns = _pending_rerun_count(study, phase, named=True)
+    reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
     report.info(
         phase_start(
             experiment, phase, finished=finished, remaining=remaining, reruns=reruns, study=None

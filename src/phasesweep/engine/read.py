@@ -31,8 +31,10 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import (
+    _execution_identity,
     _experiment_semantic_fingerprint,
     _recorded_config_matches,
+    with_trainer_directory,
 )
 from phasesweep.engine.growth import recorded_growth
 from phasesweep.engine.ledger import (
@@ -376,7 +378,7 @@ def _judging_config(
 
     :param Experiment comparison: The current config.
     :param Callable[[str], Experiment] load: Loads a generation's config snapshot, which records
-        the resolved trainer directory.
+        the trainer directory as the study identity names it.
     :param str generation_id: Generation whose fingerprint the config is compared with.
     :return Experiment: ``comparison``, with the recorded directory when its own is unset and
         the snapshot loads.
@@ -384,11 +386,10 @@ def _judging_config(
     if comparison.execution.cwd is not None:
         return comparison
     try:
-        recorded = load(generation_id).execution.cwd
+        recorded = _execution_identity(load(generation_id))["cwd"]
     except WinnerIntegrityError:
         return comparison
-    execution = comparison.execution.model_copy(update={"cwd": recorded})
-    return comparison.model_copy(update={"execution": execution})
+    return with_trainer_directory(comparison, recorded)
 
 
 def _identity_judge(experiment: Experiment, latest_generation_id: str | None) -> Experiment:
@@ -583,7 +584,8 @@ def phase_winner_view(
             studies = read_every_phase_study(ledger, [phase_name])[phase_name]
     study = study_named(studies, winner.study_name)
     trials = None if study is None else study.get_trials(deepcopy=False)
-    producers = producing_attempts(studies)
+    root = _experiment_dir(experiment)
+    producers = producing_attempts(studies, root=root)
     standing = _winning_trials(
         winner.trial_number,
         None if winner.source is None else winner.source.attempt_id,
@@ -674,8 +676,8 @@ def phase_winner_view(
         edge_advisory=None if edge is None else edge.text,
         edge_advisory_status=edge_status,
         inherited_advisory=None if start is None else start.text,
-        checkpoint_warnings=reused_checkpoint_warnings(producers, standing),
-        reruns=_interrupted_reruns(trials or (), standing, producers=producers),
+        checkpoint_warnings=reused_checkpoint_warnings(producers, standing, root),
+        reruns=_interrupted_reruns(trials or (), standing, producers=producers, root=root),
     )
 
 
@@ -1524,7 +1526,11 @@ _CORE_TRIAL_COLUMNS: tuple[
     ("duration_s", lambda trial, _: number_or_none(trial.user_attrs.get(DURATION_ATTR))),
     (
         "trial_dir",
-        lambda trial, _: None if (path := _recorded_trial_dir(trial)) is None else str(path),
+        lambda trial, experiment: (
+            None
+            if (path := _recorded_trial_dir(trial, _experiment_dir(experiment))) is None
+            else str(path)
+        ),
     ),
 )
 _REPEAT_GROUP_COLUMN = "repeat_group"
@@ -1547,7 +1553,7 @@ def _row_reason(
     """
     reason = trial_reason(trial, experiment)
     replacement = replacements.get(trial.number)
-    if replacement is None or not _stopped_before_launch(trial):
+    if replacement is None or not _stopped_before_launch(trial, _experiment_dir(experiment)):
         return reason
     return f"{reason}, replaced by trial {replacement}"
 
@@ -1587,7 +1593,8 @@ def _trial_table(
         {name for t in trials for name in t.user_attrs if name.startswith(OBSERVED_PREFIX)}
     )
     by_number = {trial.number: trial for trial in trials}
-    sources = {trial.number: _rerun_source(by_number, trial) for trial in trials}
+    root = _experiment_dir(experiment)
+    sources = {trial.number: _rerun_source(by_number, trial, root) for trial in trials}
     reruns = any(source is not None for source in sources.values())
     replacements = {
         source: trial.number
@@ -1648,7 +1655,9 @@ def _trial_table(
         growth=growth,
         pruned=pruned,
         checkpoint_warnings=() if winner is None else winner.checkpoint_warnings,
-        reruns=_interrupted_reruns(trials, standing, producers=producing_attempts(studies)),
+        reruns=_interrupted_reruns(
+            trials, standing, producers=producing_attempts(studies, root=root), root=root
+        ),
     )
 
 

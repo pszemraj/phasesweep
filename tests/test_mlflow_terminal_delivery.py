@@ -165,7 +165,7 @@ def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
     [interrupted] = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert _trial_interrupted(interrupted)
     attempt_id = interrupted.user_attrs[ATTEMPT_ID_ATTR]
-    attempt_dir = _trial_attempt_dir(interrupted)
+    attempt_dir = _trial_attempt_dir(interrupted, _experiment_dir(experiment))
     assert attempt_dir is not None
     lifecycle = process.read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt_id)
     assert lifecycle is not None and lifecycle.state == "allocated"
@@ -270,7 +270,7 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
             run_experiment(experiment)
     (original,) = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert original.state == TrialState.RUNNING
-    attempt_dir = _trial_attempt_dir(original)
+    attempt_dir = _trial_attempt_dir(original, _experiment_dir(experiment))
     assert attempt_dir is not None
     lifecycle = process.read_attempt_lifecycle(
         attempt_dir, expected_attempt_id=created["attempt_id"]

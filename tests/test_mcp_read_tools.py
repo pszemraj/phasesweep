@@ -1133,8 +1133,10 @@ def test_a_published_cli_sweep_reads_as_its_experiment_ids_run(tmp_path: Path) -
     assert wider.winners(run_id="srv")["phases"][0]["params"] == published.params
 
 
-def test_experiment_id_cannot_read_a_redirected_generation_journal(tmp_path: Path) -> None:
-    """The generation's saved workdir must still address the selected artifact root."""
+def test_experiment_id_reads_the_selected_tree_after_its_saved_workdir_is_redirected(
+    tmp_path: Path,
+) -> None:
+    """A generation is read from the tree that holds it, whatever its saved workdir now names."""
     active = tmp_path / "active"
     original = tmp_path / "runs"
     original.mkdir()
@@ -1146,13 +1148,13 @@ def test_experiment_id_cannot_read_a_redirected_generation_journal(tmp_path: Pat
     run_experiment(linked)
     config = write_experiment_config(tmp_path / "srv.yaml", experiment)
     app, _, _ = make_mcp_app(write_srv_catalog(tmp_path, config))
-    assert app.winners("srv")["phases"]
+    before = app.winners("srv")["phases"]
+    assert before
     active.unlink()
     active.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
     active.resolve().mkdir()
     run_experiment(linked)
-    with pytest.raises(RunPersistentStateUnavailableError):
-        app.winners("srv")
+    assert app.winners("srv")["phases"] == before
 
 
 def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path) -> None:

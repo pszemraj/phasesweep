@@ -32,6 +32,7 @@ from phasesweep.engine.ledger import (
 )
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.optuna import _trial_count_state
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
@@ -585,7 +586,9 @@ def _load_recovery_studies(
         try:
             for studies in loaded_studies.values():
                 for study in studies:
-                    _check_study_artifact_root(study, config)
+                    _check_study_artifact_root(
+                        study, config, bound=ledger.recorded_root is not None
+                    )
         except ArtifactRootConflictError as exc:
             # Only the filesystem can have moved the root away from the digest-pinned config.
             raise RunRecoveryError.rewrap(
@@ -719,8 +722,9 @@ def _recover_trial_evidence(
         if captured and evidence.reaped_attempt_locations:
             if not loaded_studies:
                 _ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=confirm)
+            root = _experiment_dir(config)
             for phase_name, studies in loaded_studies.items():
-                producers = producing_attempts(studies)
+                producers = producing_attempts(studies, root=root)
                 for attempt_id, owner in producers.items():
                     trial = owner.trial
                     if (
@@ -737,7 +741,10 @@ def _recover_trial_evidence(
                             trial, config
                         )
                     evidence.reaped_attempt_reruns[attempt_id] = _interrupted_reruns(
-                        owner.rows.values(), producers=producers, counted={trial.number}
+                        owner.rows.values(),
+                        producers=producers,
+                        root=root,
+                        counted={trial.number},
                     )
     # An ownership read can fail before this run allocates a trial, so that failure needs no
     # run-owned trial once the registry and studies were inspected.

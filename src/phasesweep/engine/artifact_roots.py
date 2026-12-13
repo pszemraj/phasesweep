@@ -18,6 +18,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.optuna import published_history_issue
 from phasesweep.engine.paths import (
+    ARTIFACT_ROOT_BINDING_FILENAME,
     _artifact_root_binding_path,
     _artifact_root_identity,
     _experiment_dir,
@@ -25,13 +26,17 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.publication import published_trial_ref, usable_publication
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.errors import (
-    FRESH_STUDY,
     OTHER_FORMAT_STEP,
     OperatorAction,
     restore_or_new_study,
 )
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
-from phasesweep.runtime.files import atomic_write_text, storage_locator
+from phasesweep.runtime.files import (
+    atomic_write_text,
+    entry_exists,
+    journal_file_path,
+    storage_locator,
+)
 from phasesweep.runtime.json import (
     JsonObject,
     RecordFormatError,
@@ -43,20 +48,46 @@ from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
 
-#: What an artifact tree's own ownership record says about it. ``"unbound"`` is
-#: a fresh tree that has never recorded a ledger; every other shape either
-#: matches exactly (``"bound"``) or is refused.
-BindingState = Literal["bound", "unbound"]
+
+def ledger_in_tree(experiment: Experiment) -> bool:
+    """Say whether the experiment's journal lies inside its artifact tree, and so moves with it.
+
+    :param Experiment experiment: Experiment whose storage and tree are compared.
+    :return bool: Whether the journal file is under the resolved artifact root.
+    """
+    storage = experiment.resolved_storage
+    return storage is not None and journal_file_path(storage).is_relative_to(
+        _artifact_root_identity(experiment)
+    )
+
+
+def _ledger_locator(experiment: Experiment) -> str | None:
+    """Spell the ledger as the binding records it: by its place in the tree when it is inside.
+
+    A journal inside the tree moves with it, so its place there is what stays the same; a
+    journal outside it stays where it is, so its absolute locator is.
+
+    :param Experiment experiment: Experiment whose ledger is named.
+    :return str | None: The spelling, or ``None`` for in-memory storage.
+    """
+    storage = experiment.resolved_storage
+    if storage is None:
+        return None
+    if ledger_in_tree(experiment):
+        journal = journal_file_path(storage)
+        return f"tree:{journal.relative_to(_artifact_root_identity(experiment)).as_posix()}"
+    return storage_locator(storage)
 
 
 def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
     """Build the ownership record an artifact root holds for this config.
 
     :param Experiment experiment: Experiment whose artifact root is bound.
-    :return JsonObject: The record; ``storage_key`` is the SHA-256 of the ledger's storage
-        locator, or ``None`` for in-memory storage.
+    :return JsonObject: The record; ``artifact_root`` is where the tree is now, and
+        ``storage_key`` is the SHA-256 of the ledger's spelling (:func:`_ledger_locator`), or
+        ``None`` for in-memory storage.
     """
-    locator = storage_locator(experiment.resolved_storage)
+    locator = _ledger_locator(experiment)
     return {
         "schema_version": ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
         "experiment": experiment.experiment,
@@ -112,27 +143,18 @@ def _root_durable_state_entry(experiment: Experiment) -> str | None:
         ) from exc
 
 
-_MOVED_TREE_STEP = f"Use the tree at the recorded path, or {FRESH_STUDY}."
-
-
 def _binding_mismatch(
     path: Path, raw: JsonObject, expected: Mapping[str, object], experiment: Experiment
 ) -> ArtifactRootConflictError:
-    """Name which recorded field of an artifact root's binding differs, the root first and alone.
+    """Name which recorded field of an artifact root's binding differs.
 
     :param Path path: Binding file that was read.
     :param JsonObject raw: The parsed binding.
     :param Mapping[str, object] expected: The binding this config would write.
-    :param Experiment experiment: Config whose root, experiment and storage are checked.
+    :param Experiment experiment: Config whose experiment and storage are checked.
     :return ArtifactRootConflictError: The refusal, with the step that fits its cause.
     """
     root = expected["artifact_root"]
-    if raw.get("artifact_root") != root:
-        return ArtifactRootConflictError(
-            f"The artifact tree at {root!r} was created at {raw.get('artifact_root')!r}.",
-            action=OperatorAction.FIX_CONFIG,
-            remediation=_MOVED_TREE_STEP,
-        )
     causes: list[str] = []
     names: list[str] = []
     if raw.get("experiment") != expected["experiment"]:
@@ -199,12 +221,16 @@ def _read_artifact_root_binding(path: Path, *, record: str) -> JsonObject:
     )
 
 
-def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
-    """Classify a tree's experiment and ledger ownership without reading the ledger.
+def _check_artifact_root_binding(experiment: Experiment) -> str | None:
+    """Check a tree's experiment and ledger ownership without reading the ledger.
 
-    :param Experiment experiment: Config whose root and storage must agree.
-    :return BindingState: ``"bound"`` when the tree records exactly this experiment and ledger,
-        ``"unbound"`` when it records nothing yet.
+    The binding records where the tree was when it was last written. A different place is a
+    tree that was moved or renamed with its contents, or copied: what it holds is the same
+    experiment's, so only the experiment and the ledger are compared.
+
+    :param Experiment experiment: Config whose experiment and storage must agree.
+    :return str | None: The artifact root the tree's binding records, or ``None`` when it
+        records nothing yet.
     :raises ArtifactRootConflictError: The binding is unreadable, malformed or names another
         owner, or the root holds unmarked PhaseSweep state.
     """
@@ -221,7 +247,7 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
                 f"Artifact root {expected['artifact_root']!r} contains unmarked "
                 f"PhaseSweep state entry {durable_entry!r} but no supported format marker.",
             ) from None
-        return "unbound"
+        return None
     except PermissionError as exc:
         raise _artifact_access_refusal(exc, path) from exc
     except RecordFormatError as exc:
@@ -231,13 +257,16 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
             f"Artifact-root binding {path} is unreadable or malformed: {exc}.",
             action=OperatorAction.RESTORE_TREE,
         ) from exc
-    if raw != expected:
+    recorded = raw.get("artifact_root")
+    if not isinstance(recorded, str) or raw | {"artifact_root": expected["artifact_root"]} != (
+        expected
+    ):
         raise _binding_mismatch(path, raw, expected, experiment)
-    return "bound"
+    return recorded
 
 
 def _write_artifact_root_binding(experiment: Experiment) -> None:
-    """Write the first ownership record after an unbound tree passes inspection.
+    """Write the ownership record, naming where the tree is now.
 
     :param Experiment experiment: Experiment whose artifact root is claimed.
     :raises ArtifactRootConflictError: The record could not be written.
@@ -247,32 +276,56 @@ def _write_artifact_root_binding(experiment: Experiment) -> None:
         atomic_write_text(_artifact_root_binding_path(experiment), json_text(expected))
     except OSError as exc:
         raise ArtifactRootConflictError(
-            f"Could not bind fresh artifact root {expected['artifact_root']!r} to "
+            f"Could not bind artifact root {expected['artifact_root']!r} to "
             f"its storage ledger: {exc}.",
             action=OperatorAction.RESTORE_TREE,
         ) from exc
 
 
 def _claim_study_artifact_root(study: optuna.Study, offered: str) -> None:
-    """Record the artifact root an already-checked study is allowed to claim.
+    """Record the artifact root an already-checked study publishes into.
 
     :param optuna.Study study: Phase study that :func:`_check_study_artifact_root`
-        just reported as claimable.
+        just reported as claimable or moved.
     :param str offered: Resolved artifact root this config publishes into.
     """
     study.set_user_attr(ARTIFACT_ROOT_ATTR, offered)
     log.info("Bound study %s to artifact root %s", study.study_name, offered)
 
 
-def _check_study_artifact_root(study: optuna.Study, experiment: Experiment) -> bool:
-    """Refuse a study bound to another artifact root, or holding trials but recording none.
+#: How a study's recorded root relates to the tree a config presents: none recorded yet
+#: (``"claim"``), that tree (``"bound"``), or where that tree was before it moved (``"moved"``).
+StudyRoot = Literal["claim", "bound", "moved"]
+
+
+def _tree_still_at(root: str) -> bool:
+    """Say whether an artifact tree still holds its binding at a recorded root.
+
+    :param str root: Recorded artifact root.
+    :return bool: Whether a binding file is there, or the place cannot be inspected.
+    """
+    try:
+        return entry_exists(Path(root) / ARTIFACT_ROOT_BINDING_FILENAME)
+    except OSError:
+        return True
+
+
+def _check_study_artifact_root(
+    study: optuna.Study, experiment: Experiment, *, bound: bool
+) -> StudyRoot:
+    """Refuse a study that publishes into another tree, or holds trials but records no root.
+
+    A study records the root it publishes into. A different one is this tree before a move
+    when the ledger lies inside the tree, which only this tree reaches, or when the tree
+    presenting it is bound and no tree is left at the recorded root. Otherwise two trees
+    claim one ledger.
 
     :param optuna.Study study: Phase study whose recorded root is checked.
     :param Experiment experiment: Config supplying the artifact root.
-    :return bool: ``True`` when the study records no root yet and holds no trials, so it may
-        claim this config's root; ``False`` when it records exactly that root.
-    :raises ArtifactRootConflictError: The study records another root, or holds trials but
-        records no root.
+    :param bool bound: Whether the tree presenting the study holds its binding.
+    :return StudyRoot: How the recorded root relates to this config's tree.
+    :raises ArtifactRootConflictError: The study records another tree's root, or holds trials
+        but records no root.
     """
     if ARTIFACT_ROOT_ATTR not in study.user_attrs:
         trial_count = len(study.get_trials(deepcopy=False))
@@ -281,19 +334,33 @@ def _check_study_artifact_root(study: optuna.Study, experiment: Experiment) -> b
                 f"Study {study.study_name!r} holds {plural(trial_count, 'trial')} but records no "
                 "artifact root, which is unsupported PhaseSweep state.",
             )
-        return True
+        return "claim"
     offered = _artifact_root_identity(experiment)
-    bound = study.user_attrs[ARTIFACT_ROOT_ATTR]
-    if bound == offered:
-        return False
+    recorded = study.user_attrs[ARTIFACT_ROOT_ATTR]
+    if recorded == offered:
+        return "bound"
+    if isinstance(recorded, str) and (
+        ledger_in_tree(experiment) or (bound and not _tree_still_at(recorded))
+    ):
+        return "moved"
     raise ArtifactRootConflictError(
-        f"Study {study.study_name!r} publishes into artifact root {bound!r}, but this "
+        f"Study {study.study_name!r} publishes into artifact root {recorded!r}, but this "
         f"config offers {offered!r}.",
         action=OperatorAction.FIX_CONFIG,
         remediation=restore_or_new_study(
             "the `workdir` and `experiment` that give the recorded artifact root"
         ),
     )
+
+
+def moved_tree_notice(recorded: str, offered: str) -> str:
+    """Say once that a moved tree's records now name where it is.
+
+    :param str recorded: The root the tree's binding recorded.
+    :param str offered: Where the tree is now.
+    :return str: The one-line notice.
+    """
+    return f"Artifact tree moved from {recorded} to {offered}; its records now name the new place."
 
 
 def _check_published_phase_studies(

@@ -25,7 +25,7 @@ from phasesweep.engine.errors import (
     phase_timeout,
 )
 from phasesweep.engine.optuna import tpe_feasibility
-from phasesweep.engine.paths import _generation_config_snapshot_path
+from phasesweep.engine.paths import _experiment_dir, _generation_config_snapshot_path
 from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -529,7 +529,9 @@ def test_an_adopted_attempt_belongs_to_the_study_that_launched_it(tmp_path: Path
         for study in (addressed_phase_study(first), addressed_phase_study(second))
     }
 
-    owners = producing_attempts((addressed_phase_study(first), addressed_phase_study(second)))
+    owners = producing_attempts(
+        (addressed_phase_study(first), addressed_phase_study(second)), root=_experiment_dir(first)
+    )
 
     assert all(len(attempts) == 1 for attempts in launched_by.values())
     assert {attempt_id: owner.study.study_name for attempt_id, owner in owners.items()} == {
@@ -984,12 +986,13 @@ def test_returning_to_an_initialized_study_adopts_a_finished_sibling_rerun(
     assert adopted.value == adopted.params["x"]
     assert not recorded.get_trials(states=(optuna.trial.TrialState.WAITING,))
     attempt_id = donor.user_attrs[ATTEMPT_ID_ATTR]
-    owner = producing_attempts((recorded, donor_study))[attempt_id]
+    root = _experiment_dir(sibling)
+    owner = producing_attempts((recorded, donor_study), root=root)[attempt_id]
     assert owner.study.study_name == study_name(sibling, "p")
     assert owner.trial.number == donor.number
-    assert attempt_id not in producing_attempts((recorded,))
+    assert attempt_id not in producing_attempts((recorded,), root=root)
     generation = donor.user_attrs[GENERATION_ID_ATTR]
     snapshot = _generation_config_snapshot_path(donor_path.parent.parent, generation)
     snapshot.rename(tmp_path / "removed-generation-config")
-    assert attempt_id not in producing_attempts((recorded,))
-    assert producing_attempts((recorded, donor_study))[attempt_id] == owner
+    assert attempt_id not in producing_attempts((recorded,), root=root)
+    assert producing_attempts((recorded, donor_study), root=root)[attempt_id] == owner

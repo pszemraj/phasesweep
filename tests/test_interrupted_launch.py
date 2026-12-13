@@ -14,7 +14,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.paths import _attempts_dir
+from phasesweep.engine.paths import _attempts_dir, _experiment_dir
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -162,7 +162,7 @@ def _strand_launch(tmp_path: Path, *, slot: str, point: str) -> tuple[Experiment
         )
     assert runner.returncode == -9, (tmp_path / "runner.log").read_text()
     (stranded,) = phase_trials(experiment)
-    attempt_dir = _trial_attempt_dir(stranded)
+    attempt_dir = _trial_attempt_dir(stranded, _experiment_dir(experiment))
     assert attempt_dir is not None
     lifecycle = read_attempt_lifecycle(
         attempt_dir, expected_attempt_id=stranded.user_attrs[ATTEMPT_ID_ATTR]
@@ -193,7 +193,7 @@ def test_finished_trainer_keeps_its_result_when_its_evidence_worker_never_got_a_
     assert launches.read_text() == "launch\n"
     assert not (_attempts_dir(experiment) / f"{attempt}.json").exists()
     # Recovery proved no process received the payload; it never claims a group exited.
-    settled_attempt_dir = _trial_attempt_dir(settled)
+    settled_attempt_dir = _trial_attempt_dir(settled, _experiment_dir(experiment))
     assert settled_attempt_dir is not None
     lifecycle = read_attempt_lifecycle(settled_attempt_dir, expected_attempt_id=attempt)
     assert lifecycle is not None and lifecycle.state == "launching"
@@ -275,7 +275,7 @@ def test_recover_run_preview_names_a_withheld_payload_and_changes_nothing(
     """Recovery previews the evidence read without writing, then counts only a recorded result."""
     experiment, config, launches = _strand_launch(tmp_path, slot="evidence", point="before-spawn")
     (stranded,) = phase_trials(experiment)
-    stranded_attempt_dir = _trial_attempt_dir(stranded)
+    stranded_attempt_dir = _trial_attempt_dir(stranded, _experiment_dir(experiment))
     assert stranded_attempt_dir is not None
     lifecycle_path = stranded_attempt_dir / ATTEMPT_LIFECYCLE_FILE
     before = lifecycle_path.read_bytes()

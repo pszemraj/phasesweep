@@ -48,7 +48,12 @@ from phasesweep.engine.fingerprints import (
     same_extraction,
 )
 from phasesweep.engine.generation import _recorded_generation
-from phasesweep.engine.ledger import read_every_phase_study, resolved_ledger_path, validate_ledger
+from phasesweep.engine.ledger import (
+    read_every_phase_study,
+    record_tree_move,
+    resolved_ledger_path,
+    validate_ledger,
+)
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
 from phasesweep.engine.paths import (
@@ -282,7 +287,7 @@ def _recorded_winner_directories(
                     ) from exc
                 try:
                     config = load_experiment_bytes(
-                        published.config_snapshot, config_dir=generations / generation
+                        published.config_snapshot, config_dir=root.parent.parent
                     )
                 except ValidationError as exc:
                     raise PruneRefusedError(
@@ -390,7 +395,7 @@ def _read_rows(
     :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
     """
-    found = _PhaseRows(producing_attempts(studies))
+    found = _PhaseRows(producing_attempts(studies, root=_experiment_dir(experiment)))
     # A study records its reading, but viability bounds belong to a generation. The
     # operator's bounds apply to the requested reading. A sibling may measure an
     # entirely different quantity, so protect its selections under its own bounds. A sibling
@@ -528,7 +533,7 @@ def _phase_plan(
     phase_dir = _phase_dir(experiment, phase.name)
     found = _read_rows(experiment, phase, studies, configs)
     measurements = _shared_measurements(studies)
-    launches_by_directory = directory_launches(found.attempts)
+    launches_by_directory = directory_launches(found.attempts, _experiment_dir(experiment))
     saved_values = {
         path.relative
         for config in (experiment, *configs)
@@ -910,15 +915,19 @@ def prune_trial_directories(
 ) -> PrunePlan:
     """Delete the directories :func:`plan_prune` finds again under the experiment lock.
 
+    Like a run, it first records where a moved tree now is.
+
     :param Experiment experiment: Current config.
     :param Callable[[PrunePlan], None] planned: Told the plan before anything is deleted.
     :param Callable[[Path, int], None] deleted: Told each removed path and its size, as it goes.
     :raises ExperimentLockBusyError: Another operation holds the experiment's lock.
+    :raises ArtifactRootConflictError: A study publishes into another tree.
     :raises PruneRefusedError: The plan cannot be computed, or a file could not be copied.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: The plan that was carried out.
     """
     with _experiment_lock(experiment):
+        record_tree_move(validate_ledger(experiment))
         plan = plan_prune(experiment)
         planned(plan)
         for phase in plan.phases:

@@ -35,7 +35,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.guards import _preflight_existing_studies
-from phasesweep.engine.paths import _attempts_dir, _experiment_dir
+from phasesweep.engine.paths import _attempt_dir, _attempts_dir, _experiment_dir, _phase_dir
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -106,7 +106,7 @@ def _claimed_over(
         experiment=experiment,
         storage_url=validated.storage_url,
         artifact_root=validated.artifact_root,
-        binding_state="bound",
+        recorded_root=validated.artifact_root,
         format_scan_failure=None,
         journal=None,
         studies=MappingProxyType({name: (study,) for name, study in studies.items()}),
@@ -714,10 +714,10 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
         workdir=tmp_path / "runs",
         storage=f"journal:///{tmp_path / 'ledger.journal'}",
     )
-    old_dir = tmp_path / "old-attempt"
-    old_dir.mkdir()
-    old_attempt_dir = tmp_path / "old-attempt-records"
-    old_attempt_dir.mkdir()
+    old_dir = _phase_dir(experiment, "p") / "trial_00000__old-attempt"
+    old_dir.mkdir(parents=True)
+    old_attempt_dir = _attempt_dir(_phase_dir(experiment, "p"), "old-attempt")
+    old_attempt_dir.mkdir(parents=True)
     if identity_change == "exited-lifecycle":
         write_attempt_lifecycle(
             old_attempt_dir,

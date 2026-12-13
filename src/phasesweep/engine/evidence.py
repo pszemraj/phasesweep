@@ -706,17 +706,16 @@ def _verify_trial_evidence_dir(
                 )
             else:
                 # A trainer-owned rerun that bound no run is scored from one of its trial's
-                # earlier runs, which must still be the one that attempt bound.
+                # earlier runs, which must still be the one that attempt bound. That run's
+                # input digest covers ``{trial_dir}`` where the tree then was, so it is the
+                # binding's own record, not this attempt's digest, that it must match.
                 if not isinstance(capture, Mapping):
                     raise ValueError("it bound no run and has no MLflow capture")
                 binding = validate_binding(capture["binding"])
                 standing_in = attempt_tracking_dir(
                     trial_dir.parent.parent, binding["generation_id"], binding["attempt_id"]
                 )
-                if (
-                    binding["overrides_sha256"] != trainer_input["sha256"]
-                    or read_binding(standing_in) != binding
-                ):
+                if read_binding(standing_in) != binding:
                     raise ValueError("the earlier run it was scored from is not its trial's")
             # The bound run, not the configured address or run_mode, is the evidence's source;
             # the launch-time target check holds the address to the tree's runs.
@@ -836,7 +835,7 @@ def _selection_evidence(
         expected_name = _expected_trial_dir_name(trials, trial)
         if expected_name != recorded:
             if attempts is None:
-                attempts = producing_attempts(phase_studies_for(study))
+                attempts = producing_attempts(phase_studies_for(study), root=phase_dir.parent)
             expected_name = _expected_trial_dir_name(trials, trial, attempts=attempts)
         if expected_name != recorded:
             raise TrialEvidenceMissingError(

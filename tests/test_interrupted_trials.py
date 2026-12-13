@@ -45,6 +45,7 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import (
     _attempts_dir,
+    _experiment_dir,
     _last_successful_generation_path,
     _phase_dir,
     _trial_dir_for,
@@ -491,7 +492,7 @@ def test_completed_orphan_evidence_survives_runner_sigkill(
                 )
                 time.sleep(0.02)
             (trial,) = phase_trials(experiment)
-            attempt_dir = _trial_attempt_dir(trial)
+            attempt_dir = _trial_attempt_dir(trial, _experiment_dir(experiment))
             attempt_id = trial.user_attrs[ATTEMPT_ID_ATTR]
             assert attempt_dir is not None
             assert isinstance(attempt_id, str)
@@ -565,7 +566,10 @@ def _assert_evidence_pending(experiment: Experiment, trial: optuna.trial.FrozenT
     assert FAILURE_REASON_ATTR not in trial.user_attrs
     assert TRIAL_OUTCOME_ATTR not in trial.user_attrs
     assert (_attempts_dir(experiment) / f"{trial.user_attrs[ATTEMPT_ID_ATTR]}.json").is_file()
-    assert _stale_trial_settlement(trial, None).state == "EVIDENCE_PENDING"
+    assert (
+        _stale_trial_settlement(trial, None, _experiment_dir(experiment)).state
+        == "EVIDENCE_PENDING"
+    )
 
 
 def _assert_restored_tracker_keeps_training(
@@ -1151,7 +1155,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
             time.sleep(0.02)
         assert tracker.hung.exists()
         (trial,) = phase_trials(experiment)
-        attempt_dir = _trial_attempt_dir(trial)
+        attempt_dir = _trial_attempt_dir(trial, _experiment_dir(experiment))
         assert attempt_dir is not None
         reader = reaper.read_stale_process_identity(
             attempt_dir, expected_attempt_id=trial.user_attrs[ATTEMPT_ID_ATTR]

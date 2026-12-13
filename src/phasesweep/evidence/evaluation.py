@@ -730,7 +730,9 @@ def _extract_json_envelope(
         raise ExtractorError(
             f"JSON envelope at {target} does not match attempt {ctx.attempt_id!r}."
         )
-    if data.get("overrides_sha256") != ctx.overrides_sha256:
+    # The digest covers the trainer input with ``{trial_dir}`` expanded, so an earlier attempt's
+    # differs once the tree has moved; its own identity, from the trial's lineage, names it.
+    if not earlier and data.get("overrides_sha256") != ctx.overrides_sha256:
         raise ExtractorError(
             f"JSON envelope at {target} does not match this attempt's resolved overrides."
         )
@@ -1220,12 +1222,13 @@ def locate_objective_position(
 def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[RunBinding]:
     """Collect the bound runs of the earlier attempts that trained in the trial's directory.
 
-    An earlier attempt that never bound a run logged nothing to merge.
+    An earlier attempt that never bound a run logged nothing to merge. Its trainer-input digest
+    is not compared: it covers ``{trial_dir}`` expanded, which a moved tree changes.
 
     :param TrialContext ctx: Attempt naming its earlier attempts, oldest first.
     :param RunIdentity binding: This attempt's verified binding, or its launch identity when
         its trainer bound no run.
-    :raises ValueError: An earlier binding is unreadable or names another target or trial input.
+    :raises ValueError: An earlier binding is unreadable or names another target or trial.
     :return list[RunBinding]: The earlier bindings, oldest first.
     """
     from phasesweep.tracking.session import BINDING_FILE, attempt_tracking_dir, read_binding
@@ -1241,7 +1244,6 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[Ru
             or prior["experiment_id"] != binding["experiment_id"]
             or prior["experiment"] != binding["experiment"]
             or prior["phase"] != binding["phase"]
-            or prior["overrides_sha256"] != binding["overrides_sha256"]
         ):
             raise ValueError(
                 f"MLflow binding of earlier attempt {attempt_id} names another target or trial."

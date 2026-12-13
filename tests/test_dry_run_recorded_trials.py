@@ -552,9 +552,11 @@ def _two_cell_grid(tmp_path: Path, n_trials: int) -> Experiment:
     return _persistent(tmp_path, phase)
 
 
-def _add_pending_evidence(experiment: Experiment, phase: str, directory: Path) -> None:
+def _add_pending_evidence(experiment: Experiment, phase: str) -> None:
     """Add a RUNNING trial whose trainer exited cleanly, so its evidence awaits extraction."""
-    directory.mkdir()
+    study = phase_study(experiment, phase)
+    directory = _trial_dir_for(experiment, phase, len(study.trials), attempt_id="pending")
+    directory.mkdir(parents=True)
     attempt_dir = _attempt_dir(directory.parent, "pending")
     attempt_dir.mkdir(parents=True)
     write_attempt_lifecycle(
@@ -567,7 +569,7 @@ def _add_pending_evidence(experiment: Experiment, phase: str, directory: Path) -
     )
     write_evidence_baseline(experiment, experiment.phase(phase), directory, attempt_dir)
     add_synthetic_trial(
-        phase_study(experiment, phase),
+        study,
         state=_STATE.RUNNING,
         user_attrs={
             ATTEMPT_ID_ATTR: "pending",
@@ -581,7 +583,7 @@ def test_validate_counts_pending_evidence_as_the_failure_a_run_may_record(tmp_pa
     """A grid's pending evidence may settle as a failure, which buys a retry, so validate allows it."""
     experiment = _two_cell_grid(tmp_path, 2)
     _record(experiment, "g", _STATE.FAIL, target=2)
-    _add_pending_evidence(experiment, "g", tmp_path / "pending")
+    _add_pending_evidence(experiment, "g")
 
     validate_trial_targets(_two_cell_grid(tmp_path, 4))
     with pytest.raises(TrialTargetRefusedError, match="allow at most 4"):
@@ -613,7 +615,7 @@ def test_dry_run_during_a_live_read_asks_to_retry_instead_of_starting_a_run(
     """While the lock holder has yet to read a finished trainer's result, the dry run retries later."""
     experiment = _two_cell_grid(tmp_path, 2)
     _record(experiment, "g", _STATE.FAIL, target=2)
-    _add_pending_evidence(experiment, "g", tmp_path / "pending")
+    _add_pending_evidence(experiment, "g")
 
     with _experiment_lock(experiment), pytest.raises(PhaseSweepError) as pending:
         run_experiment(experiment, dry_run=True)

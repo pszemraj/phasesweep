@@ -28,7 +28,7 @@ from phasesweep.engine.attempts import (
 )
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.ledger import copy_studies_for_recovery
-from phasesweep.engine.paths import _trial_dir_for
+from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -82,7 +82,7 @@ def project_stale_trials(
         outcomes = _unique_trial_outcomes(mirror.study_name, mirror.get_trials(deepcopy=False))
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
-            settlement = _stale_trial_settlement(trial, outcome)
+            settlement = _stale_trial_settlement(trial, outcome, _experiment_dir(experiment))
             _record_trial_environment(mirror, trial)
             if settlement.state == "EVIDENCE_PENDING":
                 evidence_pending = True
@@ -102,7 +102,11 @@ def project_stale_trials(
                     trial,
                     None,
                     settlement,
-                    record=_trial_attempt(trial, phase_name) if settlement.failure else None,
+                    record=(
+                        _trial_attempt(trial, phase_name, _experiment_dir(experiment))
+                        if settlement.failure
+                        else None
+                    ),
                     experiment=experiment,
                 )
             _record_cleanup_recovery(mirror, trial)
@@ -152,14 +156,14 @@ def _recover_study_trials(
         launched = terminal or TRIAL_DIR_ATTR in trial.user_attrs
         try:
             if launched:
-                record = _trial_attempt(trial, phase_name)
+                record = _trial_attempt(trial, phase_name, _experiment_dir(experiment))
             elif isinstance(attempt_id, str) and attempt_id:
                 # Launch records the directory before any process can start, so this attempt
                 # launched nothing; its registry entry may still name it.
                 directory = _trial_dir_for(
                     experiment, phase_name, trial.number, attempt_id=attempt_id
                 )
-                record = _trial_attempt(trial, phase_name, directory)
+                record = _trial_attempt(trial, phase_name, _experiment_dir(experiment), directory)
         except ProcessCleanupUncertainError:
             if isinstance(attempt_id, str) and attempt_id:
                 report.uncertain_attempt_ids.add(attempt_id)

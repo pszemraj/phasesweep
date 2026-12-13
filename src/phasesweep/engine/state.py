@@ -612,33 +612,35 @@ def _completed_trainer_duration(
     return None if seconds is None else float(seconds)
 
 
-def _trial_lifecycle(trial: FrozenTrial | Trial) -> AttemptLifecycle | None:
+def _trial_lifecycle(trial: FrozenTrial | Trial, root: Path) -> AttemptLifecycle | None:
     """Read the attempt lifecycle record in the directory a trial recorded for its attempt.
 
     :param FrozenTrial | Trial trial: Trial whose directory and attempt id attributes name the record.
+    :param Path root: The artifact root where the tree is now.
     :raises ValueError: The trial directory or the record is malformed, or the record belongs
         to another attempt.
     :return AttemptLifecycle | None: The record, or ``None`` when there is none to read.
     """
     from phasesweep.runtime.process import read_attempt_lifecycle
 
-    directory = _trial_attempt_dir(trial)
+    directory = _trial_attempt_dir(trial, root)
     attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
     if directory is None or not isinstance(attempt_id, str):
         return None
     return read_attempt_lifecycle(directory, expected_attempt_id=attempt_id)
 
 
-def _trial_attempt_dir(trial: FrozenTrial | Trial) -> Path | None:
+def _trial_attempt_dir(trial: FrozenTrial | Trial, root: Path) -> Path | None:
     """Return the records directory of the attempt a trial recorded, beside its trial directory.
 
     :param FrozenTrial | Trial trial: Trial whose directory and attempt id attributes name it.
+    :param Path root: The artifact root where the tree is now.
     :raises ValueError: The recorded trial directory is malformed.
     :return Path | None: The attempt directory, or ``None`` when either attribute is missing.
     """
     from phasesweep.engine.paths import _attempt_dir
 
-    directory = _recorded_trial_dir(trial)
+    directory = _recorded_trial_dir(trial, root)
     attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
     if directory is None or not isinstance(attempt_id, str) or not attempt_id:
         return None
@@ -657,10 +659,11 @@ def _trial_interrupted(trial: FrozenTrial) -> bool:
     return parsed is not None and parsed.outcome == "interrupted"
 
 
-def _trainer_never_started(trial: FrozenTrial) -> bool:
+def _trainer_never_started(trial: FrozenTrial, root: Path) -> bool:
     """Check whether the trial records rule out a trainer launch.
 
     :param FrozenTrial trial: Trial to classify.
+    :param Path root: The artifact root where the tree is now, which holds the attempt records.
     :return bool: Whether allocation or supervisor setup stopped before the trainer started.
     """
     if TRIAL_DIR_ATTR not in trial.user_attrs:
@@ -670,7 +673,7 @@ def _trainer_never_started(trial: FrozenTrial) -> bool:
     if code == 0 or (type(code) is int and not _trial_interrupted(trial)):
         return False
     try:
-        lifecycle = _trial_lifecycle(trial)
+        lifecycle = _trial_lifecycle(trial, root)
     except ValueError:
         return False
     if lifecycle is None:
@@ -679,23 +682,24 @@ def _trainer_never_started(trial: FrozenTrial) -> bool:
         return True
     from phasesweep.engine.attempts import _attempt_process_resolution
 
-    directory = _trial_attempt_dir(trial)
+    directory = _trial_attempt_dir(trial, root)
     return directory is not None and _attempt_process_resolution(directory, lifecycle) in {
         "allocated",
         "payload_withheld",
     }
 
 
-def _stopped_before_launch(trial: FrozenTrial) -> bool:
+def _stopped_before_launch(trial: FrozenTrial, root: Path) -> bool:
     """Identify interrupted draws whose replacement has no trainer to rerun.
 
     :param FrozenTrial trial: Trial to classify.
+    :param Path root: The artifact root where the tree is now.
     :return bool: Whether the interrupted trial trained nothing.
     """
-    return _trial_interrupted(trial) and _trainer_never_started(trial)
+    return _trial_interrupted(trial) and _trainer_never_started(trial, root)
 
 
-def _rerun_source(trials: Mapping[int, FrozenTrial], trial: FrozenTrial) -> int | None:
+def _rerun_source(trials: Mapping[int, FrozenTrial], trial: FrozenTrial, root: Path) -> int | None:
     """Return the trial a trial reruns as reports name it, past sources that never launched.
 
     The rerun link still decides the draw position and the slot; only the name skips a source
@@ -703,6 +707,7 @@ def _rerun_source(trials: Mapping[int, FrozenTrial], trial: FrozenTrial) -> int 
 
     :param Mapping[int, FrozenTrial] trials: The trial's study rows by number.
     :param FrozenTrial trial: Trial whose rerun link is read.
+    :param Path root: The artifact root where the tree is now.
     :return int | None: That trial's number, or ``None`` when no launched trial precedes it.
     """
     number, source = trial.number, trial.user_attrs.get(RERUN_OF_ATTR)
@@ -710,7 +715,7 @@ def _rerun_source(trials: Mapping[int, FrozenTrial], trial: FrozenTrial) -> int 
         type(source) is int
         and source < number
         and (row := trials.get(source)) is not None
-        and _stopped_before_launch(row)
+        and _stopped_before_launch(row, root)
     ):
         number, source = source, row.user_attrs.get(RERUN_OF_ATTR)
     return source if type(source) is int else None
@@ -752,6 +757,7 @@ def _interrupted_reruns(
     standing: Mapping[int, str | None] | None = None,
     *,
     producers: Mapping[str, ProducingAttempt],
+    root: Path,
     counted: Container[int] | None = None,
 ) -> InterruptedReruns:
     """Count a phase's results whose rerun chain reaches an interrupted attempt that launched.
@@ -761,6 +767,7 @@ def _interrupted_reruns(
         caller has no winner, defaults to None.
     :param Mapping[str, ProducingAttempt] producers: The phase's launching rows by attempt ID,
         from the same capture as ``trials``.
+    :param Path root: The artifact root where the tree is now.
     :param Container[int] | None counted: The trial numbers to count, defaults to every result.
     :raises ProcessCleanupUncertainError: A rerun link does not name an earlier trial.
     :return InterruptedReruns: The counts, all zero for a phase no interruption touched.
@@ -777,7 +784,7 @@ def _interrupted_reruns(
         trial
         for trial in results
         if any(
-            _trial_interrupted(source) and not _trainer_never_started(source)
+            _trial_interrupted(source) and not _trainer_never_started(source, root)
             for source in islice(_rerun_chain(by_number, trial, attempts=producers), 1, None)
         )
     ]
@@ -821,31 +828,39 @@ def _stands_under_winner(trial: FrozenTrial, standing: Mapping[int, str | None])
     return attempt is None or trial.user_attrs.get(ATTEMPT_ID_ATTR) == attempt
 
 
-def _recorded_trial_dir(trial: FrozenTrial | Trial) -> Path | None:
+def _recorded_trial_dir(trial: FrozenTrial | Trial, root: Path | None = None) -> Path | None:
     """Return the trial directory a trial recorded when it launched, if it recorded one.
 
     :param FrozenTrial | Trial trial: Trial to read.
+    :param Path | None root: The artifact root where the tree is now, which every caller that
+        opens the directory passes (:func:`_required_trial_dir`), defaults to None.
     :raises ValueError: The attribute is present but malformed.
     :return Path | None: The directory, or ``None`` when the attribute is absent.
     """
     if TRIAL_DIR_ATTR not in trial.user_attrs:
         return None
-    return _required_trial_dir(trial)
+    return _required_trial_dir(trial, root)
 
 
-def _required_trial_dir(trial: FrozenTrial | Trial) -> Path:
-    """Return the absolute trial directory a trial recorded when it launched.
+def _required_trial_dir(trial: FrozenTrial | Trial, root: Path | None = None) -> Path:
+    """Return the trial directory a trial recorded when it launched.
+
+    The record is the absolute ``<root>/<phase>/<name>`` of its launch. The tree may have moved
+    since, so a caller that opens the directory passes the root where the tree is now; without
+    one only the recorded path's name and phase are meaningful.
 
     :param FrozenTrial | Trial trial: Trial to read.
+    :param Path | None root: The artifact root where the tree is now, defaults to None.
     :raises ValueError: The attribute is absent, or not a non-empty absolute path string.
-    :return Path: The directory.
+    :return Path: The directory, under ``root`` when it is given.
     """
     stored = trial.user_attrs.get(TRIAL_DIR_ATTR)
     if not isinstance(stored, str) or not stored or not Path(stored).is_absolute():
         raise ValueError(
             f"its {TRIAL_DIR_ATTR!r} user attribute is missing or invalid ({stored!r})"
         )
-    return Path(stored)
+    recorded = Path(stored)
+    return recorded if root is None else root / recorded.parent.name / recorded.name
 
 
 # Configuration and reproducibility files frozen into every generation namespace at claim time.

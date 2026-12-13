@@ -22,12 +22,13 @@ from optuna.storages.journal._file import BaseJournalFileLock
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import phase_draws
 from phasesweep.engine.artifact_roots import (
-    BindingState,
+    StudyRoot,
     _check_artifact_root_binding,
     _check_published_phase_studies,
     _check_study_artifact_root,
     _claim_study_artifact_root,
     _write_artifact_root_binding,
+    moved_tree_notice,
 )
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
@@ -86,7 +87,9 @@ class ValidatedLedger:
     #: The journal URL, or ``None`` for an in-memory ledger.
     storage_url: str | None
     artifact_root: str
-    binding_state: BindingState
+    #: The artifact root the tree's binding records, ``None`` while the tree is unbound; it
+    #: differs from ``artifact_root`` after the tree was moved, until a write records the move.
+    recorded_root: str | None
     #: Why a bound tree's format scan could not read the ledger, or ``None`` when it completed.
     format_scan_failure: StudyStorageUnavailableError | None
     #: The journal the format scan replayed, which a read reuses while the file is unchanged.
@@ -698,6 +701,7 @@ def phase_trial_stats(
     from phasesweep.engine.trial_dirs import producing_attempts
 
     trials = [] if study is None else study.get_trials(deepcopy=False)
+    root = _experiment_dir(experiment)
     counts: dict[str, int] = {}
     generation_counts: dict[str, dict[str, int]] = {}
     running_attempts: list[_TrialRef] = []
@@ -710,7 +714,7 @@ def phase_trial_stats(
         generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
         try:
-            settlement = _stale_trial_settlement(trial, outcomes.get(trial.number))
+            settlement = _stale_trial_settlement(trial, outcomes.get(trial.number), root)
         except ProcessCleanupUncertainError:
             # Keep the RUNNING count. There is no recovery outcome to predict for this row.
             continue
@@ -722,7 +726,7 @@ def phase_trial_stats(
                 recovers_as=settlement.state,
             )
         )
-    producers = producing_attempts(studies)
+    producers = producing_attempts(studies, root=root)
     owned = [owner.trial for owner in producers.values()]
     # A live allocation stamps its generation before its attempt ID.
     owned.extend(trial for trial in trials if ATTEMPT_ID_ATTR not in trial.user_attrs)
@@ -738,7 +742,7 @@ def phase_trial_stats(
         generation_counts,
         running_attempts,
         published_trial_available=published_history_issue(studies, published) is None,
-        reruns=_interrupted_reruns(trials, producers=producers),
+        reruns=_interrupted_reruns(trials, producers=producers, root=root),
     )
 
 
@@ -820,12 +824,12 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     :raises StudySchemaMismatchError: The ledger holds a PhaseSweep study of another format.
     :raises StudyStorageUnavailableError: An unbound tree's ledger could not be read.
     """
-    binding_state = _check_artifact_root_binding(experiment)
+    recorded_root = _check_artifact_root_binding(experiment)
     ledger = ValidatedLedger(
         experiment=experiment,
         storage_url=experiment.resolved_storage,
         artifact_root=_artifact_root_identity(experiment),
-        binding_state=binding_state,
+        recorded_root=recorded_root,
         format_scan_failure=None,
         journal=None,
     )
@@ -834,7 +838,7 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     try:
         return replace(ledger, journal=_scan_ledger_format(ledger.storage_url))
     except StudyStorageUnavailableError as exc:
-        if binding_state == "unbound":
+        if recorded_root is None:
             raise
         cause = exc.__cause__ or exc
         log.info(
@@ -904,21 +908,16 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         )
         raise unavailable from exc
     _check_published_phase_studies(experiment, loaded, from_phase=from_phase)
-    claimable = [
-        study
-        for studies in loaded.values()
-        for study in studies
-        if _check_study_artifact_root(study, experiment)
-    ]
+    roots = _study_roots(loaded, experiment, bound=ledger.recorded_root is not None)
     offered = _artifact_root_identity(experiment)
-    binding_state = _check_artifact_root_binding(experiment)
-    if binding_state != ledger.binding_state or offered != ledger.artifact_root:
+    recorded_root = _check_artifact_root_binding(experiment)
+    if recorded_root != ledger.recorded_root or offered != ledger.artifact_root:
         moved = "" if offered == ledger.artifact_root else f" at {offered!r}"
         raise ArtifactRootConflictError(
             f"Artifact root {ledger.artifact_root!r} changed while its ledger was being "
-            f"claimed: validation found it {ledger.binding_state}, but it is now "
-            f"{binding_state}{moved}. Another process modified this tree without the "
-            "experiment lock; stop it and retry.",
+            f"claimed: validation found its binding {_binding_word(ledger.recorded_root)}, but "
+            f"it is now {_binding_word(recorded_root)}{moved}. Another process modified this "
+            "tree without the experiment lock; stop it and retry.",
             action=OperatorAction.INSPECT_LOGS,
         )
     if ledger.storage_url is not None:
@@ -931,20 +930,83 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
             f"Cannot write the ignore files of artifact root {offered!r}: {exc}.",
             action=OperatorAction.RESTORE_TREE,
         ) from exc
-    if binding_state == "unbound":
+    if recorded_root is None:
         _write_artifact_root_binding(experiment)
-    for study in claimable:
-        _claim_study_artifact_root(study, offered)
+    _record_roots(experiment, roots, recorded_root)
     return ClaimedLedger(
         experiment=experiment,
         storage_url=ledger.storage_url,
         artifact_root=ledger.artifact_root,
-        binding_state="bound",
+        recorded_root=offered,
         format_scan_failure=None,
         journal=ledger.journal,
         studies=MappingProxyType(loaded),
         memory_storage=optuna.storages.InMemoryStorage() if ledger.storage_url is None else None,
     )
+
+
+def _binding_word(recorded_root: str | None) -> str:
+    """Describe what a tree's binding records, for the refusal of a tree changed mid-claim.
+
+    :param str | None recorded_root: The root the binding records, or ``None`` when absent.
+    :return str: ``absent`` or ``recording '<root>'``.
+    """
+    return "absent" if recorded_root is None else f"recording {recorded_root!r}"
+
+
+def _study_roots(
+    loaded: Mapping[str, Sequence[optuna.Study]], experiment: Experiment, *, bound: bool
+) -> list[tuple[optuna.Study, StudyRoot]]:
+    """Judge every loaded study's recorded root before anything is written.
+
+    :param Mapping[str, Sequence[optuna.Study]] loaded: Each phase's live studies.
+    :param Experiment experiment: Config supplying the artifact root.
+    :param bool bound: Whether the tree holds its binding.
+    :raises ArtifactRootConflictError: A study publishes into another tree.
+    :return list[tuple[optuna.Study, StudyRoot]]: Each study with its verdict.
+    """
+    return [
+        (study, _check_study_artifact_root(study, experiment, bound=bound))
+        for studies in loaded.values()
+        for study in studies
+    ]
+
+
+def _record_roots(
+    experiment: Experiment,
+    roots: Sequence[tuple[optuna.Study, StudyRoot]],
+    recorded_root: str | None,
+) -> None:
+    """Record where the tree is now on studies naming no root or an earlier one, then on its binding.
+
+    A moved tree's binding is rewritten and the move said once. The binding goes last, so an
+    interrupted pass leaves it naming the earlier root and the next write repeats the pass.
+
+    :param Experiment experiment: Config supplying the artifact root.
+    :param Sequence[tuple[optuna.Study, StudyRoot]] roots: Live studies with their verdicts.
+    :param str | None recorded_root: The root the tree's binding recorded before this write.
+    """
+    offered = _artifact_root_identity(experiment)
+    for study, verdict in roots:
+        if verdict != "bound":
+            _claim_study_artifact_root(study, offered)
+    if recorded_root is not None and recorded_root != offered:
+        _write_artifact_root_binding(experiment)
+        log.warning("%s", moved_tree_notice(recorded_root, offered))
+
+
+def record_tree_move(ledger: ValidatedLedger) -> None:
+    """Record where a moved tree now is, as a run's claim does; the caller holds the experiment lock.
+
+    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
+    :raises ArtifactRootConflictError: A study publishes into another tree.
+    :raises StudyStorageUnavailableError: The ledger could not be read.
+    """
+    recorded_root = ledger.recorded_root
+    if recorded_root is None or recorded_root == ledger.artifact_root:
+        return
+    roots = _study_roots(open_existing_studies(ledger), ledger.experiment, bound=True)
+    _record_roots(ledger.experiment, roots, recorded_root)
 
 
 def open_phase_study(ledger: ClaimedLedger, phase: Phase, study_name: str) -> optuna.Study:
@@ -964,7 +1026,10 @@ def open_phase_study(ledger: ClaimedLedger, phase: Phase, study_name: str) -> op
         assert ledger.storage_url is not None
         storage = _resolve_storage(ledger.storage_url)
     study = _build_phase_study(ledger.experiment, phase, storage, study_name)
-    if ledger.memory_storage is None and _check_study_artifact_root(study, ledger.experiment):
+    if (
+        ledger.memory_storage is None
+        and _check_study_artifact_root(study, ledger.experiment, bound=True) != "bound"
+    ):
         _claim_study_artifact_root(study, ledger.artifact_root)
     return study
 

@@ -319,7 +319,7 @@ def _captured_stdout(experiment: Experiment) -> Path:
     :param Experiment experiment: Experiment whose ledger is read.
     :return Path: The ``stdout.log`` of the trial's attempt.
     """
-    attempt_dir = _trial_attempt_dir(phase_trials(experiment, "p")[0])
+    attempt_dir = _trial_attempt_dir(phase_trials(experiment, "p")[0], _experiment_dir(experiment))
     assert attempt_dir is not None
     return attempt_dir / "stdout.log"
 
@@ -442,7 +442,7 @@ def test_reread_checks_losing_candidates_before_publication(tmp_path: Path) -> N
     experiment = _evidence_experiment(tmp_path, n_trials=2)
     assert run_experiment(experiment)["p"].trial_number == 0
     losing_trial = phase_trials(experiment)[1]
-    attempt_dir = _trial_attempt_dir(losing_trial)
+    attempt_dir = _trial_attempt_dir(losing_trial, _experiment_dir(experiment))
     assert attempt_dir is not None
     attempts_before = set(attempt_dir.parent.iterdir())
     command = attempt_dir / "command.txt"

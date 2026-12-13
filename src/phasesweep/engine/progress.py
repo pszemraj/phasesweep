@@ -14,6 +14,7 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.optuna import _trial_count_state
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, _rerun_source
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
@@ -121,7 +122,8 @@ def log_trial_line(
         f"{finished}/{target}",
     ]
     tail = _configuration_tail(phase, trial.params)
-    if (rerun_of := _rerun_source({row.number: row for row in trials}, trial)) is not None:
+    root = _experiment_dir(experiment)
+    if (rerun_of := _rerun_source({row.number: row for row in trials}, trial, root)) is not None:
         tail.append(f"rerun of {rerun_of}")
     if recovered:
         tail.append("recovered")
@@ -199,8 +201,9 @@ def _log_reruns(
     if not reruns:
         return
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
+    root = _experiment_dir(experiment)
     for rerun in reruns:
-        source = _rerun_source(trials, trials[rerun])
+        source = _rerun_source(trials, trials[rerun], root)
         if source is None:
             continue
         report.info(
@@ -216,7 +219,7 @@ def _log_reruns(
     from phasesweep.engine.paths import _phase_dir
     from phasesweep.engine.trial_dirs import rerun_directory_reuse
 
-    overwriting, continuing = rerun_directory_reuse(phase_studies_for(study), trials, reruns)
+    overwriting, continuing = rerun_directory_reuse(phase_studies_for(study), trials, reruns, root)
     if len(overwriting) == 1:
         number, name = overwriting[0]
         log.warning(

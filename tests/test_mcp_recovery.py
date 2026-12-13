@@ -553,13 +553,14 @@ def _stage_tracking_run(
         result_snapshot=capture_result_snapshot(experiment, generation_id=run_id),
     )
     operation_id = "a" * 32
-    directory = tmp_path / "tracking-operation"
-    directory.mkdir()
+    generation_id = operation_generation or run_id
+    directory = tracking_root(experiment) / generation_id / "operations" / operation_id
+    directory.mkdir(parents=True)
     write_attempt_lifecycle(directory, attempt_id=operation_id, state="allocated")
     _register_tracking_operation(
         experiment,
         operation_id=operation_id,
-        generation_id=operation_generation or run_id,
+        generation_id=generation_id,
         directory=directory,
     )
     monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *a, **k: True)

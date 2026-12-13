@@ -29,7 +29,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Phase
 from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.errors import NoFeasibleTrialError
-from phasesweep.engine.paths import _run_log_path
+from phasesweep.engine.paths import _experiment_dir, _run_log_path
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime import process, reaper, supervisor
@@ -739,7 +739,7 @@ def test_restart_during_the_settle_keeps_the_killed_controllers_finished_trial(
         (trial,) = phase_trials(experiment)
         assert trial.state == optuna.trial.TrialState.RUNNING
         attempt = trial.user_attrs[ATTEMPT_ID_ATTR]
-        attempt_dir = _trial_attempt_dir(trial)
+        attempt_dir = _trial_attempt_dir(trial, _experiment_dir(experiment))
         assert attempt_dir is not None
         identity = reaper.read_stale_process_identity(attempt_dir, expected_attempt_id=attempt)
         assert identity.guardian_starttime is not None

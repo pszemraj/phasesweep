@@ -30,7 +30,7 @@ from typing_extensions import TypedDict
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
 from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
-from phasesweep.engine.paths import _artifact_root_identity
+from phasesweep.engine.paths import _artifact_root_identity, _generation_dir
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
 from phasesweep.runtime.files import (
@@ -323,6 +323,21 @@ class RunHandle:
 _RUN_HANDLE_ADAPTER: TypeAdapter[RunHandle] = TypeAdapter(RunHandle)
 
 
+def handle_in_tree(handle: RunHandle, artifact_root: str) -> bool:
+    """Tell whether a run wrote into the artifact tree now at ``artifact_root``.
+
+    A tree moved since the launch still holds the run's generation, which the run id names.
+
+    :param RunHandle handle: The run.
+    :param str artifact_root: Resolved artifact root of the tree in question.
+    :return bool: Whether the run launched there or its generation is there now.
+    """
+    return (
+        handle.artifact_root == artifact_root
+        or _generation_dir(Path(artifact_root), handle.run_id).is_dir()
+    )
+
+
 @dataclass
 class PreparedRun:
     """Owned pre-spawn launch preparation and its inherited kernel lease."""
@@ -529,24 +544,27 @@ class RunStore:
         """
         return self._logs_dir / f"{run_id}.config.yaml"
 
-    def load_config_snapshot(self, handle: RunHandle) -> Experiment:
+    def load_config_snapshot(self, handle: RunHandle, config_dir: Path | None = None) -> Experiment:
         """Load the run's config snapshot, verified against the digest its handle records.
 
         Relative paths in the snapshot resolve against the cataloged config's directory.
 
         :param RunHandle handle: Run whose snapshot and digest are read.
+        :param Path | None config_dir: Where the cataloged config is now, when the run's tree
+            moved with it; defaults to the directory it had at launch.
         :raises OSError: If the snapshot cannot be read.
-        :raises ValueError: If the snapshot is invalid, its digest differs or its root changed.
+        :raises ValueError: If the snapshot is invalid, its digest differs or it resolves to
+            a tree that does not hold the run.
         :return Experiment: Parsed experiment from the verified snapshot bytes.
         """
         experiment = load_experiment_snapshot(
             self.config_snapshot_path(handle.run_id),
             handle.config_sha256,
             source=f"run snapshot {handle.run_id}",
-            config_dir=Path(handle.config_path).parent,
+            config_dir=Path(handle.config_path).parent if config_dir is None else config_dir,
         )
         root = _artifact_root_identity(experiment)
-        if root != handle.artifact_root:
+        if not handle_in_tree(handle, root):
             raise ValueError(
                 f"the run's config resolves to {root} instead of its launch artifact root "
                 f"{handle.artifact_root}. Restore the original workdir or experiment symlink "
@@ -1081,7 +1099,7 @@ class RunStore:
                 handle
                 for handle in self.launch_inventory()[0]
                 if handle.experiment_id == experiment_id
-                and (artifact_root is None or handle.artifact_root == artifact_root)
+                and (artifact_root is None or handle_in_tree(handle, artifact_root))
             ),
             key=lambda handle: (datetime.fromisoformat(handle.started_at), handle.run_id),
             default=None,

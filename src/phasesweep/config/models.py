@@ -861,13 +861,15 @@ class ExecutionContext(_Frozen):
             "Working directory for every trainer subprocess. A relative path "
             "resolves against the config file's directory (same rule as "
             "workdir), or against the process cwd for an Experiment built in "
-            "Python. When set, the RESOLVED path joins the semantic "
-            "fingerprint, so the same study can never mix trainers reached "
-            "through different working directories. When unset, trainers run "
-            "in the invocation cwd (the catalog entry's cwd under MCP) and that "
-            "effective resolved directory joins the fingerprint; a read such as "
-            "`status` judges drift against the directory a generation recorded, "
-            "wherever the read runs."
+            "Python. The trainer directory joins the semantic fingerprint "
+            "relative to the directory holding workdir (the config file's "
+            "directory for the default ./runs) when it lies under it, so "
+            "moving or renaming the project continues the study, and as an "
+            "absolute path otherwise, so a study never mixes trainers started "
+            "in different directories. When unset, trainers run in the "
+            "invocation cwd (the catalog entry's cwd under MCP), which joins the "
+            "fingerprint by the same rule; a read such as `status` judges drift "
+            "against the directory a generation recorded, wherever the read runs."
         ),
     )
     inherit_env: Literal["all", "none"] | list[str] = Field(

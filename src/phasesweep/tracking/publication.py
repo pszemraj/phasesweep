@@ -566,13 +566,15 @@ def _attempt_trials(ledger: ValidatedLedger, phases: Iterable[str]) -> dict[str,
     """
     from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
     from phasesweep.engine.ledger import read_every_phase_study
+    from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.trial_dirs import producing_attempts
 
+    root = _experiment_dir(ledger.experiment)
     trials: dict[str, _AttemptTrial] = {}
     for phase in sorted(set(phases)):
         try:
             studies = read_every_phase_study(ledger, [phase])[phase]
-            owners = producing_attempts(studies)
+            owners = producing_attempts(studies, root=root)
         except (StudyStorageUnavailableError, StudySchemaMismatchError) as exc:
             _warn_unreadable_phase(phase, exc)
             continue

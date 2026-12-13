@@ -30,7 +30,7 @@ from phasesweep.engine.optuna import (
     _trial_target,
     tpe_feasibility,
 )
-from phasesweep.engine.paths import _attempt_dir, _attempts_dir, _experiment_dir
+from phasesweep.engine.paths import _attempt_dir, _attempts_dir, _experiment_dir, _phase_dir
 from phasesweep.engine.progress import _warn_deferred_extraction, log_trial_line
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.state import (
@@ -195,12 +195,13 @@ def _active_attempt_persistence_error(
 
 
 def _trial_attempt(
-    trial: optuna.trial.FrozenTrial, phase_name: str, trial_dir: Path | None = None
+    trial: optuna.trial.FrozenTrial, phase_name: str, root: Path, trial_dir: Path | None = None
 ) -> _AttemptRecord:
     """Return the attempt a trial recorded.
 
     :param optuna.trial.FrozenTrial trial: Trial whose attempt is read.
     :param str phase_name: Phase that owns ``trial``.
+    :param Path root: The artifact root where the tree is now.
     :param Path | None trial_dir: The trial's directory when it recorded none yet, defaults to
         the recorded one.
     :raises ProcessCleanupUncertainError: The trial's directory or attempt ID attribute is
@@ -209,7 +210,7 @@ def _trial_attempt(
     """
     attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
     try:
-        directory = _required_trial_dir(trial) if trial_dir is None else trial_dir
+        directory = _required_trial_dir(trial, root) if trial_dir is None else trial_dir
         if not isinstance(attempt_id, str) or not attempt_id:
             raise ValueError(
                 f"its {ATTEMPT_ID_ATTR!r} user attribute is missing or invalid ({attempt_id!r})"
@@ -395,13 +396,19 @@ class _RegisteredAttempt(NamedTuple):
     storage_url: str | None = None
 
 
-def _load_attempt_entry(entry_path: Path) -> _RegisteredAttempt:
+def _load_attempt_entry(entry_path: Path, experiment: Experiment) -> _RegisteredAttempt:
     """Validate registry data once and return the typed recovery inputs.
 
+    The entry records the absolute directories of its launch. They lie at fixed places in the
+    tree, which may have moved since, so they are found under where the tree is now.
+
     :param Path entry_path: Registry entry file to parse.
+    :param Experiment experiment: Experiment whose tree holds the entry.
     :return _RegisteredAttempt: Attempt and any owning study.
     :raises ProcessCleanupUncertainError: The entry cannot establish the process to inspect.
     """
+    from phasesweep.tracking.session import tracking_root
+
     try:
         payload = versioned_object(
             strict_json_loads(entry_path.read_text(encoding="utf-8")),
@@ -427,8 +434,9 @@ def _load_attempt_entry(entry_path: Path) -> _RegisteredAttempt:
                 or not SAFE_NAME_PATTERN.fullmatch(generation_id)
             ):
                 raise ValueError
+            operation_dir = tracking_root(experiment) / generation_id / "operations" / attempt_id
             return _RegisteredAttempt(
-                _AttemptRecord(attempt_id, Path(attempt_dir), None, generation_id, phase, None)
+                _AttemptRecord(attempt_id, operation_dir, None, generation_id, phase, None)
             )
         if kind != "trial" or not generation_id or "experiment" not in payload:
             raise ValueError
@@ -437,11 +445,21 @@ def _load_attempt_entry(entry_path: Path) -> _RegisteredAttempt:
         )
         if storage_url is not None:
             journal_file_path(storage_url)
+        trial_dir = Path(json_required(payload["trial_dir"], str, label="trial_dir")).name
+        # The phase and attempt ID become path components under the current tree.
+        if (
+            not attempt_dir
+            or not trial_dir
+            or not SAFE_NAME_PATTERN.fullmatch(phase)
+            or not SAFE_NAME_PATTERN.fullmatch(attempt_id)
+        ):
+            raise ValueError
+        phase_dir = _phase_dir(experiment, phase)
         return _RegisteredAttempt(
             _AttemptRecord(
                 attempt_id,
-                Path(attempt_dir),
-                Path(json_required(payload["trial_dir"], str, label="trial_dir")),
+                _attempt_dir(phase_dir, attempt_id),
+                phase_dir / trial_dir,
                 generation_id,
                 phase,
                 json_required(payload["trial_number"], int, label="trial_number"),
@@ -647,7 +665,7 @@ def _settle_stale_attempt(
             study.study_name,
         )
     elif not terminal:
-        settlement = _read_stale_settlement(study, trial)[2]
+        settlement = _read_stale_settlement(study, trial, _experiment_dir(experiment))[2]
         if settlement.finished is not None:
             report.results_to_read += 1
     if confirm:
@@ -817,7 +835,7 @@ def _preflight_active_attempts(
 
     inspected: dict[str, str] = {}
     for entry_path in _attempt_registry_entries(experiment):
-        entry = _load_attempt_entry(entry_path)
+        entry = _load_attempt_entry(entry_path, experiment)
         tracking = entry.study_name is None
         if tracking_only and not tracking:
             continue
@@ -1330,13 +1348,16 @@ class _StaleSettlement(NamedTuple):
 
 
 def _stale_trial_settlement(
-    trial: optuna.trial.FrozenTrial | optuna.Trial, outcome: _ParsedTrialOutcome | None
+    trial: optuna.trial.FrozenTrial | optuna.Trial,
+    outcome: _ParsedTrialOutcome | None,
+    root: Path,
 ) -> _StaleSettlement:
     """Decide how a RUNNING trial whose processes are gone settles, in recovery or a live shutdown.
 
     :param optuna.trial.FrozenTrial | optuna.Trial trial: The trial, with the attributes its
         launch recorded.
     :param _ParsedTrialOutcome | None outcome: Its unique committed outcome, if any.
+    :param Path root: The artifact root where the tree is now, which holds the attempt records.
     :raises ProcessCleanupUncertainError: The trial's lifecycle record is unreadable.
     :return _StaleSettlement: The state; when the trial recorded no outcome, the finished
         training to extract, the trainer's failure reason, and the warning that finished
@@ -1352,16 +1373,16 @@ def _stale_trial_settlement(
         return _StaleSettlement(state, None, None, None)
     interrupted = _StaleSettlement("INTERRUPTED", None, None, None)
     try:
-        attempt_dir = _trial_attempt_dir(trial)
+        attempt_dir = _trial_attempt_dir(trial, root)
     except ValueError:
         return interrupted
     if attempt_dir is None:
         return interrupted
     try:
-        lifecycle = _trial_lifecycle(trial)
+        lifecycle = _trial_lifecycle(trial, root)
     except ValueError as exc:
         raise ProcessCleanupUncertainError(str(exc), action=OperatorAction.RESTORE_TREE) from exc
-    trial_dir = _recorded_trial_dir(trial)
+    trial_dir = _recorded_trial_dir(trial, root)
     generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
     trainer_duration = _completed_trainer_duration(trial, lifecycle)
     if (
@@ -1450,8 +1471,9 @@ def _recover_completed_trial(
         raise _settlement_error(study, trial, "record its trainer exit", exc) from exc
     history = DirectoryHistory()
     if finished.baseline.reused:
-        attempts = producing_attempts(phase_studies_for(study))
-        launches = directory_launches(attempts, directory=finished.trial_dir)
+        root = _experiment_dir(current)
+        attempts = producing_attempts(phase_studies_for(study), root=root)
+        launches = directory_launches(attempts, root, directory=finished.trial_dir)
         history = directory_history(
             launches,
             finished.trial_dir,
@@ -1612,7 +1634,7 @@ def _fail_stale_running_trial(
         the terminal state could not be recorded; the trial is left RUNNING
         rather than committed without its outcome.
     """
-    trial, outcome, settlement = _read_stale_settlement(study, trial)
+    trial, outcome, settlement = _read_stale_settlement(study, trial, _experiment_dir(experiment))
     if settlement.refused is not None:
         owner = _study_phase(study.study_name)
         log.warning(
@@ -1666,7 +1688,7 @@ def _fail_stale_running_trial(
 
 
 def _read_stale_settlement(
-    study: optuna.Study, trial: optuna.trial.FrozenTrial
+    study: optuna.Study, trial: optuna.trial.FrozenTrial, root: Path
 ) -> tuple[optuna.trial.FrozenTrial, _ParsedTrialOutcome | None, _StaleSettlement]:
     """Read a stale RUNNING trial's stored row and committed outcome, and decide how it settles.
 
@@ -1674,6 +1696,7 @@ def _read_stale_settlement(
 
     :param optuna.Study study: Study containing ``trial``.
     :param optuna.trial.FrozenTrial trial: The stale trial.
+    :param Path root: The artifact root where the tree is now.
     :raises StudySchemaMismatchError: The study's recorded outcomes are invalid.
     :raises StudyStorageUnavailableError: The row or its outcome could not be read.
     :raises ProcessCleanupUncertainError: The trial's lifecycle record is unreadable.
@@ -1689,7 +1712,7 @@ def _read_stale_settlement(
         raise
     except Exception as exc:
         raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
-    return stored, outcome, _stale_trial_settlement(stored, outcome)
+    return stored, outcome, _stale_trial_settlement(stored, outcome, root)
 
 
 def _record_unfinished_trial_outcome(

@@ -47,6 +47,7 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import (
     TRIALS_CSV_FILENAME,
+    _experiment_dir,
     _trials_csv_path,
 )
 from phasesweep.engine.repeats import (
@@ -345,7 +346,7 @@ def select_winner(
         survivors,
         best,
         provenance=provenance,
-        code_sources=_ranked_code_sources(study, trials, survivors),
+        code_sources=_ranked_code_sources(study, trials, survivors, _experiment_dir(experiment)),
         axis=None if ranked is None else ranked.axis,
         groups=groups,
         incomplete_group=() if ranked is None else ranked.incomplete_group,
@@ -887,12 +888,14 @@ def _ranked_code_sources(
     study: optuna.Study,
     trials: Sequence[optuna.trial.FrozenTrial],
     ranked: Sequence[optuna.trial.FrozenTrial],
+    root: Path,
 ) -> dict[int, list[CodeState | None]]:
     """Find the code states of earlier attempts that may have trained in each ranked trial's directory.
 
     :param optuna.Study study: The study that ranks the trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase's full trial history.
     :param Sequence[optuna.trial.FrozenTrial] ranked: The trials eligible for selection.
+    :param Path root: The artifact root where the tree is now.
     :return dict[int, list[CodeState | None]]: Each earlier attempt's recorded state per ranked
         trial, oldest first, ``None`` for an attempt that recorded none.
     """
@@ -901,12 +904,12 @@ def _ranked_code_sources(
     if len(ranked) < 2 or not reruns:
         return sources
     by_number = {trial.number: trial for trial in trials}
-    attempts = producing_attempts(phase_studies_for(study))
-    launches = directory_launches(attempts)
+    attempts = producing_attempts(phase_studies_for(study), root=root)
+    launches = directory_launches(attempts, root)
     for trial in reruns:
         # A malformed ancestor must not turn a code revision advisory into a refusal.
         with contextlib.suppress(ProcessCleanupUncertainError, ValueError):
-            directory = _recorded_trial_dir(trial)
+            directory = _recorded_trial_dir(trial, root)
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if directory is None or not isinstance(attempt_id, str):
                 continue
