@@ -404,6 +404,9 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
     assert f"reason: {str(outcome.cause).splitlines()[0]}" in interrupted_line
     (rerun_line,) = [line for line in lines if f"RERUN of trial {in_place.number}" in line]
     assert "reason:" not in rerun_line
+    # A rerun names a source's directory only when it runs there.
+    (fresh_start,) = [line for line in lines if f"trial {fresh.number}  RUNNING" in line]
+    assert "'s directory" not in fresh_start
     # The restart is a phase warning of the rerunning trial, drawn in the phase column.
     (restart,) = [
         r.msg
@@ -584,8 +587,12 @@ def test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run(
         tmp_path, _trainer(tmp_path, first_body, _RESUMING), _JSON_METRIC
     )
 
+    caplog.set_level("INFO", logger="phasesweep.report")
     winner = run_experiment(experiment)["p"]
     assert not [message for message in caplog.messages if "overwrit" in message]
+    # The line names the directory and leaves what the trainer does there to the trainer.
+    (start,) = [message for message in caplog.messages if "trial 1  RUNNING" in message]
+    assert start.endswith("in trial 0's directory")
     first, rerun = phase_trials(experiment)
     assert EARLIER_ATTEMPT_RESULT_ATTR not in rerun.user_attrs
     # The rerun started from step 5, the checkpoint the stopped attempt left.

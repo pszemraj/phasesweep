@@ -431,11 +431,18 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
         winners = run_experiment(experiment)
     depth, lr = winners["depth"], winners["lr"]
+    # A winner at the inherited lr=3 is the parent's configuration again, which leaves the
+    # parent's winner no alternative to name.
+    again, keep = (
+        (" is that configuration measured again", "")
+        if 3 in choices
+        else ("", "; or use `depth`'s measured winner")
+    )
     expected = (
-        f"no trial beat the configuration it inherited: winner objective {lr.metric:g}, depth "
-        f"winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values to "
-        "search_space and raise n_trials to cover the enlarged grid; the study keeps its "
-        "finished trials; or use `depth`'s measured winner"
+        f"no trial beat the configuration it inherited: winner objective {lr.metric:g}{again}, "
+        f"depth winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values "
+        "to search_space and raise n_trials to cover the enlarged grid; the study keeps its "
+        f"finished trials{keep}"
         if advises
         else None
     )
@@ -692,7 +699,7 @@ def _inherited_text(
         trainer_env_digest="a" * 64,
     )
     advisory = _inherited_advisory(
-        experiment, phase, 0.6, {"lr": measured}, trainer_env_digest=measured.trainer_env_digest
+        experiment, phase, 0.6, {}, {"lr": measured}, trainer_env_digest=measured.trainer_env_digest
     )
     return None if advisory is None else advisory.text
 

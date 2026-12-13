@@ -363,7 +363,12 @@ def select_winner(
             else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
         )
         start = _inherited_advisory(
-            experiment, phase, metric, inherited or {}, trainer_env_digest=environment_digest
+            experiment,
+            phase,
+            metric,
+            params,
+            inherited or {},
+            trainer_env_digest=environment_digest,
         )
         for advisory in (edge, cost, start):
             if advisory is not None:
@@ -656,6 +661,7 @@ def _inherited_advisory(
     experiment: Experiment,
     phase: Phase,
     metric: float,
+    params: Mapping[str, object],
     inherited: Mapping[str, Winner],
     *,
     trainer_env_digest: str | None,
@@ -667,6 +673,7 @@ def _inherited_advisory(
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
     :param float metric: The winner's metric, its group's reduced value under repeats.
+    :param Mapping[str, object] params: The winning params, the winning group's for repeats.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
     :param str | None trainer_env_digest: The selected trial's recorded trainer environment.
     :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
@@ -724,6 +731,10 @@ def _inherited_advisory(
     whole_grid = phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase)
     grow = list(phase.search_space) if whole_grid else []
     name = experiment.metric.name
+    further = _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
+    # A winner at the inherited values is the parent's configuration measured again, so the
+    # parent's winner is no alternative to it.
+    same = all(params.get(key) == value for key, value in baselines.items())
     keep = f"or use `{parent}`'s measured winner"
     if experiment.phases_inheriting(phase.name):
         keep += (
@@ -731,13 +742,11 @@ def _inherited_advisory(
             " and checking `run --dry-run` for new work"
         )
     return Advisory(
-        f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}, "
+        f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}"
+        f"{' is that configuration measured again' if same else ''}, "
         f"{parent} winner trial {measured.trial_number} measured "
         f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}",
-        (
-            _search_further(phase, grow, persistent=experiment.persistent, beyond=False),
-            keep,
-        ),
+        (further,) if same else (further, keep),
     )
 
 

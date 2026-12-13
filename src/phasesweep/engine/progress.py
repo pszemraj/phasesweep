@@ -147,7 +147,7 @@ def _log_trial_start(
     gpu: str | None,
     in_place: bool,
 ) -> None:
-    """Report a trial whose trainer is about to start, and the trial a rerun in place resumes.
+    """Report a trial whose trainer is about to start, and the trial whose directory a rerun in place uses.
 
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase the trial belongs to.
@@ -159,7 +159,8 @@ def _log_trial_start(
     """
     tail = _configuration_tail(phase, trial.params)
     if in_place and (resumes := _rerun_source(trials, trials[trial.number])) is not None:
-        tail.append(f"resumes trial {resumes}")
+        # Whether training continues there or starts over is the trainer's doing.
+        tail.append(f"in trial {resumes}'s directory")
     head = [f"trial {trial.number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
     report.info(progress_line(experiment, phase, head, tail))
 

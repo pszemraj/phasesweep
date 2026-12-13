@@ -597,7 +597,7 @@ To test resume, repeat the smoke with `experiment: resume_check`, `storage: auto
 ```text
 04:23:00  contract_check  trial 1  RERUN of trial 0
                           reason: orchestrator interrupted by SIGINT
-04:23:00  contract_check  trial 1  RUNNING  resumes trial 0
+04:23:00  contract_check  trial 1  RUNNING  in trial 0's directory
 ```
 
 Use `phasesweep status resume_check.yaml --trials` to check that the retry reuses the original directory. The trainer log should show it loading the checkpoint and continuing from its saved step. See [rerun rules](runtime.md#interrupted-trials-rerun).

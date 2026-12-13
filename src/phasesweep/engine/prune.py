@@ -305,7 +305,7 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
 
     :param optuna.trial.FrozenTrial trial: A row of a study of the phase.
     :param bool unmeasured: Whether it is interrupted and no finished row measured its draw
-        (:func:`phasesweep.engine.study_policy._scheduled_reruns`), so a rerun resumes there.
+        (:func:`phasesweep.engine.study_policy._scheduled_reruns`), so its rerun uses that directory.
     :param bool unreplaced: Whether no rerun names it. Such a failure is continued in place by a
         raised target's or a sibling reading's retry, or read there again by a corrected reading
         setting; a replaced one never is, since only a cell's latest failure is retried and its
@@ -317,7 +317,9 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
         return None
     if state == "INTERRUPTED":
         return (
-            "INTERRUPTED: its draw is unmeasured, and a rerun resumes there" if unmeasured else None
+            "INTERRUPTED: its draw is unmeasured, and its rerun uses this directory"
+            if unmeasured
+            else None
         )
     if state == "FAIL":
         return "FAIL: a retry or a corrected reading continues there" if unreplaced else None

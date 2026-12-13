@@ -574,6 +574,7 @@ def phase_winner_view(
             experiment,
             phase,
             winner.metric,
+            winner.params,
             inherited or {},
             trainer_env_digest=winner.trainer_env_digest,
         )

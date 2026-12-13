@@ -524,7 +524,7 @@ def cleanup_stale_trial_process(
         )
     # The guardian alone knows if its root is still running. It saves cancellation
     # before signalling a live root and preserves a finished root's verdict.
-    log.info("Stale process cleanup: %s.", decision.reason)
+    log.info("Process cleanup: %s.", decision.reason)
     if not _stop_stale_guardian(identity):
         return False
     return guardian_completed is None or guardian_completed()
@@ -607,7 +607,7 @@ def _apply_stale_process_decision(
     :param Callable[[], None] | None before_terminate: Persist intent before sending a signal.
     :return bool: Whether the group is confirmed gone.
     """
-    log.warning("Stale process cleanup: %s.", decision.reason)
+    log.warning("Process cleanup: %s.", decision.reason)
     if decision.action != "terminate":
         return decision.action == "gone"
     assert decision.pgid is not None

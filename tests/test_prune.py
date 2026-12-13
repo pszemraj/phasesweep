@@ -363,7 +363,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     assert kept[_directory(running).name] is not None
     assert kept[_directory(running).name].startswith("RUNNING")
     assert kept[_directory(owed).name] == (
-        "INTERRUPTED: its draw is unmeasured, and a rerun resumes there"
+        "INTERRUPTED: its draw is unmeasured, and its rerun uses this directory"
     )
     assert kept[_directory(queued_source).name] == "WAITING: a queued rerun continues it"
     assert kept[_directory(failed).name] == "FAIL: a retry or a corrected reading continues there"
@@ -443,7 +443,7 @@ def test_an_accepted_partial_result_keeps_its_cut_trial_for_a_run_without_the_op
     plan = _prune(experiment)
 
     (entry,) = [entry for entry in plan.phases[0].entries if entry.path == _directory(cut)]
-    assert entry.kept == "INTERRUPTED: its draw is unmeasured, and a rerun resumes there"
+    assert entry.kept == "INTERRUPTED: its draw is unmeasured, and its rerun uses this directory"
     release.touch()
     strict = experiment.model_copy(
         update={
