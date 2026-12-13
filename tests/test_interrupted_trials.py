@@ -192,6 +192,40 @@ def _cause(trial: optuna.trial.FrozenTrial) -> str | None:
 
 @pytest.mark.integration
 @pytest.mark.signals_own_pid
+def test_parallel_shutdown_returns_control_to_the_scheduler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scheduler can release its locks after SIGINT and workers stop the batch before launch."""
+    experiment = make_experiment(
+        persistent=tmp_path, n_jobs=2, n_trials=10, gpu_policy="none", allow_no_gpu_isolation=True
+    )
+    optimize = optuna.Study.optimize
+    handler_returned = False
+
+    def interrupt_scheduler(
+        study: optuna.Study, objective: Callable[[optuna.Trial], float], **options: object
+    ) -> None:
+        # Model a signal inside the scheduler without holding real future locks
+        # that would strand the test process if the handler unwound this frame.
+        nonlocal handler_returned
+        os.kill(os.getpid(), signal.SIGINT)
+        handler_returned = True
+        optimize(study, objective, **options)
+
+    monkeypatch.setattr(optuna.Study, "optimize", interrupt_scheduler)
+    with pytest.raises(PhaseSweepShutdown) as stopped:
+        run_experiment(experiment)
+    assert handler_returned
+    assert stopped.value.code == 130
+    assert stopped.value.report.cleanup_confirmed and not stopped.value.report.child_pgids
+    trials = phase_trials(experiment)
+    assert len(trials) < 10
+    assert all(_cause(trial) == _SIGINT_CAUSE for trial in trials)
+    assert all(ATTEMPT_ID_ATTR not in trial.user_attrs for trial in trials)
+
+
+@pytest.mark.integration
+@pytest.mark.signals_own_pid
 @pytest.mark.parametrize("trainer_return_code", [0, 1])
 def test_a_shutdown_waits_for_parallel_workers_to_record_their_own_trials(
     tmp_path: Path,
@@ -249,10 +283,12 @@ def test_a_shutdown_waits_for_parallel_workers_to_record_their_own_trials(
     sender = threading.Thread(target=interrupt_once_both_trainers_run, daemon=True)
     caplog.set_level(logging.INFO, logger="phasesweep")
     sender.start()
-    with pytest.raises(PhaseSweepShutdown):
+    with pytest.raises(PhaseSweepShutdown) as stopped:
         run_experiment(exp)
     sender.join(timeout=5.0)
 
+    assert stopped.value.report.cleanup_confirmed
+    assert len(stopped.value.report.child_pgids) == 2
     trials = phase_trials(exp)
     assert [_trial_run_state(trial) for trial in trials] == ["INTERRUPTED", "INTERRUPTED"]
     assert [_cause(trial) for trial in trials] == [_SIGINT_CAUSE, _SIGINT_CAUSE]

@@ -145,8 +145,44 @@ _main_thread_defer_depth = 0
 # launches, or register a child the snapshot includes. Reset at the next run.
 _servicing_signum: int | None = None
 
+
+@dataclass
+class _ParallelShutdown:
+    """Cleanup evidence to raise once the main thread has joined the workers."""
+
+    report: ShutdownCleanupReport | None = None
+
+
+_parallel_shutdown: _ParallelShutdown | None = None
+
 # Wake worker waits after ``_servicing_signum`` is set.
 _shutdown_wakers: list[Callable[[], None]] = []
+
+
+@contextlib.contextmanager
+def defer_parallel_shutdown_exit(n_jobs: int) -> Iterator[None]:
+    """Stop children immediately but let the parallel scheduler release its locks.
+
+    Raising inside a wait can leave a future locked by the main thread while it
+    joins the very worker that needs the lock to finish. The trial callback stops
+    scheduling and the main thread raises with the handler's original report.
+
+    :param int n_jobs: Number of jobs passed to the optimizer.
+    :return Iterator[None]: Context for one optimization batch.
+    :raises PhaseSweepShutdown: A shutdown was handled during the batch.
+    """
+    global _parallel_shutdown
+    if n_jobs == 1 or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = _ParallelShutdown()
+    try:
+        _parallel_shutdown = pending
+        yield
+    finally:
+        _parallel_shutdown = None
+        if pending.report is not None:
+            raise PhaseSweepShutdown(pending.report.signum, pending.report)
 
 
 def signal_name(signum: int) -> str:
@@ -231,7 +267,7 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
 
     :param int signum: Shutdown signal number.
     :param FrameType | None _frame: Unused frame required by the signal handler protocol.
-    :raises PhaseSweepShutdown: when not deferred and cleanup is not already running.
+    :raises PhaseSweepShutdown: When neither cleanup nor the exit is deferred.
     """
     global _deferred_shutdown_signum, _servicing_signum
 
@@ -297,6 +333,9 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
                 uncertain,
             )
 
+        if _parallel_shutdown is not None:
+            _parallel_shutdown.report = report
+            return
         raise PhaseSweepShutdown(signum, report)
     finally:
         _shutdown_handler_lock.release()

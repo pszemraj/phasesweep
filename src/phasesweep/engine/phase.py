@@ -156,6 +156,7 @@ from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     ShutdownCleanupReport,
     ShutdownLaunchRefusedError,
+    defer_parallel_shutdown_exit,
     interruption_cause,
     servicing_shutdown_signal,
     shutdown_raised_over,
@@ -918,7 +919,7 @@ def _after_trial(
     """
     experiment, phase = run.experiment, run.phase
     try:
-        if run.aborted:
+        if run.aborted or (phase.n_jobs > 1 and servicing_shutdown_signal() is not None):
             with contextlib.suppress(Exception):
                 study.stop()
         trials = study.get_trials(deepcopy=False)
@@ -1249,15 +1250,16 @@ def _run_phase(
                     settled_before = _settled_trial_count(study)
                     batch = launch_batch(experiment, phase, study, others)
                     bounded = batch < remaining
-                    study.optimize(
-                        functools.partial(_objective, run),
-                        n_trials=batch,
-                        n_jobs=phase.n_jobs,
-                        timeout=timeout,
-                        gc_after_trial=True,
-                        callbacks=[functools.partial(_after_trial, run)],
-                        catch=(TrialExecutionError,),
-                    )
+                    with defer_parallel_shutdown_exit(phase.n_jobs):
+                        study.optimize(
+                            functools.partial(_objective, run),
+                            n_trials=batch,
+                            n_jobs=phase.n_jobs,
+                            timeout=timeout,
+                            gc_after_trial=True,
+                            callbacks=[functools.partial(_after_trial, run)],
+                            catch=(TrialExecutionError,),
+                        )
                     trials_after = study.get_trials(deepcopy=False)
                     remaining = _trial_target(phase, trials_after) - len(
                         _finished_trials(trials_after)

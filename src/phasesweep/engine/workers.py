@@ -1,9 +1,8 @@
 """The objectives a phase runs on worker threads, and the wait that keeps a shutdown from reaping them.
 
-Under ``n_jobs`` above 1 a shutdown signal raises in the main thread while
-Optuna's worker threads are still finishing their trials. The main thread waits
-in :func:`_await_worker_trials` before the run's reconciliation may reap
-anything, so each worker records its own trial's outcome first.
+Parallel optimization normally joins its workers before the main thread raises
+a pending shutdown. If an exception escapes the join itself, reconciliation
+still has to wait for each worker to record its own trial's outcome.
 """
 
 from __future__ import annotations
