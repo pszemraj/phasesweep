@@ -22,6 +22,7 @@ from phasesweep.config.search import (
     phase_capability,
     phase_draws,
 )
+from phasesweep.engine.code_state import code_state_facts
 from phasesweep.run_report import gpu_text, storage_text, trackers_text
 from phasesweep.runtime.files import LOCK_DIR_OVERRIDE_HIDES, lock_dir_override
 from phasesweep.runtime.terminal import (
@@ -343,6 +344,7 @@ class PlanReport(ReportBlock):
         override = lock_dir_override()
         facts = [
             *experiment_facts(experiment),
+            *code_state_facts(experiment),
             Fact("storage", storage_text(experiment), is_path=experiment.persistent),
             Fact("tracker", trackers_text(experiment)),
             *([Fact("", _MLFLOW_UNCHECKED)] if experiment.mlflow is not None else []),

@@ -42,6 +42,12 @@ from phasesweep.config.run_overrides import (
     apply_set,
     created_key_notes,
 )
+from phasesweep.engine.code_state import (
+    PATCH_DIRNAME,
+    CodeState,
+    code_states_note,
+    study_code_states,
+)
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy, preview_busy
@@ -50,7 +56,6 @@ from phasesweep.engine.paths import (
     _run_log_path,
 )
 from phasesweep.engine.preview import check_gpus, place_held_warnings, validate_trial_targets
-from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.publication import (
     raise_for_unusable_publication,
 )
@@ -916,15 +921,19 @@ def _render_reference_index() -> None:
     )
 
 
-def _code_revision_text(revision: CodeRevision | None) -> str:
-    """Render a generation's recorded trainer revision for a ``show-winners`` comment line.
+def _code_revision_text(revision: CodeState | None, patch_dir: Path) -> str:
+    """Render a generation's recorded trainer code state for a ``show-winners`` comment line.
 
-    :param CodeRevision | None revision: The recorded revision, ``None`` when none was readable.
-    :return str: The commit, ``(dirty)`` if files but the config differed, or ``unknown``.
+    :param CodeState | None revision: The recorded state, ``None`` when none was readable.
+    :param Path patch_dir: The experiment's patch directory, named for uncommitted changes.
+    :return str: The commit, then the patch of any uncommitted changes, or ``unknown``.
     """
     if revision is None:
         return "unknown (not a git work tree or git unavailable)"
-    return f"{revision['commit']}{' (dirty)' if revision['dirty'] else ''}"
+    if revision["diff"] is None:
+        return revision["commit"]
+    patch = display_path(patch_dir / f"{revision['diff']}.patch")
+    return f"{revision['commit']} with uncommitted changes {patch}"
 
 
 @cli.command(
@@ -944,7 +953,9 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
     :raises PublicationIntegrityError: The publication is corrupt; nothing is rendered.
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unavailable or invalid.
     """
-    read = read_winners(_command_config(config_path, settings=settings))
+    config = _command_config(config_path, settings=settings)
+    read = read_winners(config)
+    patch_dir = _experiment_dir(config) / PATCH_DIRNAME
     views = [phase.winner for phase in read.phases if phase.winner is not None]
     if read.generation_id is not None:
         label = "" if read.is_published else " (unpublished)"
@@ -965,7 +976,10 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 f"{published.generation_id} does not match the current config."
             )
             click.echo("# Rendering the saved phase plan and annotations.")
-        click.echo(f"# publication code revision: {_code_revision_text(published.code_revision)}")
+        click.echo(
+            "# publication code revision: "
+            f"{_code_revision_text(published.code_revision, patch_dir)}"
+        )
     multiple_sources = len({view.generation_id for view in views}) > 1
     for source_id, trainer_base in read.trainer_bases.items():
         source_label = f" for generation {source_id}" if multiple_sources else ""
@@ -983,7 +997,9 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 source_text = (
                     "unreadable (its reproducibility.json cannot be read)"
                     if revision == "unreadable"
-                    else _code_revision_text(None if isinstance(revision, str) else revision)
+                    else _code_revision_text(
+                        None if isinstance(revision, str) else revision, patch_dir
+                    )
                 )
                 carried = (
                     f"; winner trial from generation {winner.source.generation_id}, "
@@ -1185,6 +1201,10 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         click.echo("\n".join(refusal_lines(refusal, None, indent="# ", rerun=run_command)))
     for phase_name, pruned in inspection.pruned.items():
         click.echo(f"# {phase_name}: {pruned_trials_note(pruned)}")
+    for phase_name, study in inspection.studies.items():
+        if len(states := study_code_states(study.get_trials(deepcopy=False))) > 1:
+            patch_dir = _experiment_dir(config) / PATCH_DIRNAME
+            click.echo(f"# {phase_name}: {code_states_note(states, patch_dir)}")
     trial_data_available = not config.persistent or all(
         phase.get("trial_data_available") is True for phase in phase_payloads
     )

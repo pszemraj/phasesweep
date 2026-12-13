@@ -23,6 +23,7 @@ from phasesweep.config.models import Experiment, Phase, _trial_command_fields
 from phasesweep.config.search import CategoricalParam, SearchParam, grid_cardinality
 from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
+from phasesweep.engine.code_state import CodeState, trial_code_state
 from phasesweep.engine.confound import _assess_population, _describe_flagged
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
@@ -46,10 +47,8 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import (
     TRIALS_CSV_FILENAME,
-    _experiment_dir,
     _trials_csv_path,
 )
-from phasesweep.engine.provenance import _load_generation_code_revision
 from phasesweep.engine.repeats import (
     RankedGroup,
     RepeatAxis,
@@ -346,10 +345,7 @@ def select_winner(
         survivors,
         best,
         provenance=provenance,
-        read_revision=functools.partial(
-            _load_generation_code_revision, _experiment_dir(experiment)
-        ),
-        revision_sources=_ranked_revision_sources(study, trials, survivors),
+        code_sources=_ranked_code_sources(study, trials, survivors),
         axis=None if ranked is None else ranked.axis,
         groups=groups,
         incomplete_group=() if ranked is None else ranked.incomplete_group,
@@ -887,19 +883,20 @@ def _observed_values(trial: optuna.trial.FrozenTrial, *, subject: str) -> dict[s
         ) from exc
 
 
-def _ranked_revision_sources(
+def _ranked_code_sources(
     study: optuna.Study,
     trials: Sequence[optuna.trial.FrozenTrial],
     ranked: Sequence[optuna.trial.FrozenTrial],
-) -> dict[int, list[str]]:
-    """Find the earlier generations that may have trained in each ranked trial's directory.
+) -> dict[int, list[CodeState | None]]:
+    """Find the code states of earlier attempts that may have trained in each ranked trial's directory.
 
     :param optuna.Study study: The study that ranks the trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase's full trial history.
     :param Sequence[optuna.trial.FrozenTrial] ranked: The trials eligible for selection.
-    :return dict[int, list[str]]: Possible contributing generations per ranked trial, oldest first.
+    :return dict[int, list[CodeState | None]]: Each earlier attempt's recorded state per ranked
+        trial, oldest first, ``None`` for an attempt that recorded none.
     """
-    sources: dict[int, list[str]] = {}
+    sources: dict[int, list[CodeState | None]] = {}
     reruns = [trial for trial in ranked if RERUN_OF_ATTR in trial.user_attrs]
     if len(ranked) < 2 or not reruns:
         return sources
@@ -922,7 +919,10 @@ def _ranked_revision_sources(
                 attempt_id=attempt_id,
             ).earlier
             if earlier:
-                sources[trial.number] = [generation for generation, _ in earlier]
+                sources[trial.number] = [
+                    trial_code_state(attempts[identity].trial) if identity in attempts else None
+                    for _, identity in earlier
+                ]
     return sources
 
 

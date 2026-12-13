@@ -13,7 +13,9 @@ from dataclasses import dataclass
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import phase_draws
+from phasesweep.engine.code_state import PATCH_DIRNAME, code_states_note
 from phasesweep.engine.confound import _flagged_checks
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import InterruptedReruns, PhaseCounts, Winner
 from phasesweep.evidence.models import compile_wandb_query
 from phasesweep.runtime.files import journal_file_path
@@ -573,6 +575,12 @@ def summary(
         lines.extend(pad + line for line in drawn)
         if winner.confound is not None and (flagged := _flagged_checks(winner.confound)):
             lines.extend(note("flagged:", ", ".join(flagged), "warning"))
+            code = winner.confound["checks"]["code_revision"]
+            if code["verdict"] == "heterogeneous":
+                patch_dir = _experiment_dir(experiment) / PATCH_DIRNAME
+                lines.extend(
+                    note("code:", code_states_note(code["detail"]["states"], patch_dir), "warning")
+                )
             details = paint("details:", "label", color=color)
             lines.append(f"{notes}{details} {show_winners_command}")
         for fact in winner.advisory_facts:

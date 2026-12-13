@@ -590,7 +590,6 @@ def test_launch_previews_leave_worker_cache_preparation_to_runtime(
         tmp_path, {"tracked": config, "local": local}, allow={"launch": True}
     )
     app, _registry, store = make_mcp_app(catalog)
-    captured = patch_popen_capture(monkeypatch)
 
     for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
         result = invoke_cli(argv)
@@ -602,6 +601,8 @@ def test_launch_previews_leave_worker_cache_preparation_to_runtime(
     assert "local    ok" in check.output
     assert "worker cache" not in check.output
 
+    # Patched after the previews: they read the trainer's code state through git.
+    captured = patch_popen_capture(monkeypatch)
     launched = app.launch("tracked")
     assert captured
     assert store.get(str(launched["run_id"])) is not None

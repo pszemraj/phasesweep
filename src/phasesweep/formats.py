@@ -35,7 +35,8 @@ PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # The record includes the generation ID source and any MCP launch visibility policy.
 REPRODUCIBILITY_SCHEMA_VERSION = 6
 EXPERIMENT_FINGERPRINT_SCHEMA_VERSION = 12
-CONFOUND_SCHEMA_VERSION = 7
+# The code_revision check lists the distinct code states the ranked trials recorded at launch.
+CONFOUND_SCHEMA_VERSION = 8
 EVIDENCE_BASELINE_SCHEMA_VERSION = 9
 # Retained evidence is indexed by configured path and named by its recorded file digest.
 RETAINED_EVIDENCE_SCHEMA_VERSION = 2
@@ -56,8 +57,8 @@ ATTEMPT_LIFECYCLE_SCHEMA_VERSION = 4
 # MCP state directory, guarded by MCP_STATE_FORMAT_VERSION.
 MCP_STATE_FORMAT_VERSION = 19
 CLEANUP_UNCERTAINTY_SCHEMA_VERSION = 1
-ResultSnapshotSchemaVersion: TypeAlias = Literal[10]
-RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 10
+ResultSnapshotSchemaVersion: TypeAlias = Literal[11]
+RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 11
 
 # The objective result envelope a trainer writes with phasesweep.report_objective, its
 # layout documented in docs/config.md. It is a public trainer-facing contract, so it

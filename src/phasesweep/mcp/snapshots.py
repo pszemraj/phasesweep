@@ -259,45 +259,34 @@ class TieSummary(_SnapshotModel):
 
 
 class CodeRevisionSummary(_SnapshotModel):
-    """Whether ranked results may have used more than one recorded trainer code state.
+    """Whether ranked results ran under more than one recorded trainer code state.
 
-    A generation is one recorded state: the files of the trainer working directory's git
-    commit, and whether tracked files differed from it, both without the sweep config the run
-    was launched from, so a commit that only edits that config is the same state. Edits made
-    during a generation, and differences between two dirty work trees, are not recorded. An
-    interrupted attempt that may have trained in a ranked rerun's directory contributes its
-    generation to the comparison.
+    Each trial records at launch the git commit of the work tree holding the trainer's working
+    directory and digests of its files and of its uncommitted changes to tracked files, all
+    without the sweep config, so a commit or edit that only touches that config is the same
+    state. An attempt that may have trained in a ranked rerun's directory contributes its state.
+    The patches themselves stay on the operator's machine.
     """
 
     verdict: ConfoundVerdict = Field(
         description=(
-            f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials span generations that "
-            "recorded more than one tree, a dirty work tree, or no readable revision; a single "
-            "generation is never flagged."
+            f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials ran under more than one "
+            "code state; n/a when no ranked trial recorded one (no git work tree)."
         )
     )
     remedy: str | None = Field(
-        description="What the ranking compared and what to weigh; null unless flagged."
-    )
-    generations: NonNegativeInt | None = Field(
-        description="Generations that may have trained the ranked trials; null when not checked."
-    )
-    trees: NonNegativeInt | None = Field(
         description=(
-            "Distinct trees those generations recorded: their commit's files without the sweep "
-            "config; null when not checked."
+            "Each code state by short commit and uncommitted-change digest with the ranked "
+            "trials under it, and what to weigh; null unless flagged."
         )
     )
-    dirty: NonNegativeInt | None = Field(
-        description=(
-            "Generations whose tracked files, other than the sweep config, differed from their "
-            "commit; null when not checked."
-        )
+    states: NonNegativeInt | None = Field(
+        description="Distinct code states the ranked trials ran under; null when not checked."
     )
-    unknown: NonNegativeInt | None = Field(
+    uncommitted: NonNegativeInt | None = Field(
         description=(
-            "Generations with no readable revision: not a git work tree, or an unreadable "
-            "record; null when not checked."
+            "Of those states, how many had uncommitted changes to tracked files; null when "
+            "not checked."
         )
     )
 

@@ -17,6 +17,7 @@ from phasesweep.config.models import (
     Observation,
     Phase,
 )
+from phasesweep.engine.fingerprints import _phase_fingerprint
 from phasesweep.evidence.models import (
     JsonExtractor,
     WandbExtractor,
@@ -25,6 +26,33 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
 from tests.conftest import make_experiment, write_yaml
+
+
+def test_persistent_storage_loads_without_provenance(tmp_path: Path) -> None:
+    """``storage: auto`` needs no ``provenance``; a given value still joins the study fingerprint, and a blank one is refused."""
+    config = write_yaml(
+        tmp_path,
+        """
+        experiment: t
+        storage: auto
+        trial_command: "echo {overrides}"
+        override_format: argparse
+        metric:
+          extractor: { type: log_regex, pattern: "x=(?P<value>[0-9.]+)" }
+        phases:
+          - name: p
+            n_trials: 2
+            sampler: { type: grid }
+            search_space: { x: { type: int, low: 0, high: 1 } }
+        """,
+    )
+    bare = load_experiment(config)
+    assert bare.persistent and bare.provenance == {}
+    dated = bare.model_copy(update={"provenance": {"data_revision": "v1"}})
+    phase = bare.phases[0]
+    assert _phase_fingerprint(dated, phase, {}) != _phase_fingerprint(bare, phase, {})
+    with pytest.raises(ValidationError, match="have a blank key or value"):
+        Experiment.model_validate({**bare.model_dump(mode="json"), "provenance": {"data": " "}})
 
 
 @pytest.mark.parametrize("metric_key", ["eval/loss", "eval/loss.mean", ".min", ".max"])

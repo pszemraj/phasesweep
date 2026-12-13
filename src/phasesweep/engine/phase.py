@@ -27,6 +27,7 @@ from phasesweep.engine.attempts import (
     _trial_requires_cleanup_recovery,
 )
 from phasesweep.engine.bounds import bound_violations
+from phasesweep.engine.code_state import CodeStateReader, record_launch
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     PhaseTrialsFailedError,
@@ -250,6 +251,8 @@ class _PhaseExecution:
     optimize_deadline: float | None
     timeout_source: str | None
     other_studies: Sequence[optuna.Study] = ()
+    # Records the trainer code each trial launches under; None records nothing.
+    code_state: CodeStateReader | None = None
     shared_measurements: dict[str, set[_SharedMeasurement]] | None = None
     completion_sequence: int = 0
     consecutive_failures: int = 0
@@ -600,6 +603,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     trial.set_user_attr(GENERATION_ID_ATTR, run.generation_id)
     trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
     trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
+    record_launch(run.code_state, trial, trials.values(), phase=phase.name)
     if directory.restart_reason is not None:
         log.warning(
             PhaseWarning(
@@ -1214,6 +1218,7 @@ def _run_phase(
         study=study,
         inherited_winners=inherited_winners,
         generation_id=generation_id,
+        code_state=generation.code_state,
         environment_identity=environment_identity,
         gpu_pool=gpu_pool,
         optimize_deadline=optimize_deadline,

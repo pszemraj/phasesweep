@@ -156,7 +156,7 @@ def run_experiment(
     :param Callable[[TerminalReport], None] | None terminal_callback: Callback on the outcome.
     :param PublicationHook | None publication_hook: Sidecar around the publication commit.
     :param str | None generation_id: Invocation identity, generated if omitted.
-    :param Path | None config_file: Sweep config file, left out of the trainer code revision.
+    :param Path | None config_file: Sweep config file, left out of each trial's recorded trainer code state.
     :param VisibleParamsPolicy | None visible_params_at_launch: MCP launch policy recorded
         with a claimed generation, or ``None`` for an invocation without one.
     :return dict[str, Winner]: Winners in declaration order; a dry run may return placeholders.

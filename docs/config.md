@@ -64,7 +64,7 @@ phases:
 
 Use `storage: auto` to keep a local journal at `<workdir>/<experiment>/study.journal`, or set an explicit `journal:///...` URL. Omitting `storage` or setting it to `null` keeps the study in memory. Other storage values, including SQLite URLs, `:memory:` and external database URLs, are refused at load.
 
-Persistent storage requires a nonempty `provenance` mapping. Update it whenever an input outside the YAML changes, such as the dataset revision or a dependency version. The generation records the trainer's [git commit](runtime.md#output-layout). The study compares `provenance` on continuation. See [storage and locks](runtime.md#storage-and-locks) for starting a fresh study and the [`code_revision` verdict](runtime.md#confound-verdicts) for comparisons across commits.
+The optional `provenance` mapping names inputs outside the YAML and the trainer's git work tree, such as the dataset revision or a dependency version; update a value whenever its input changes. The study compares `provenance` on continuation. Each trial records the trainer's [git commit and uncommitted changes](runtime.md#trainer-code-state) itself, so trainer code needs no entry. See [storage and locks](runtime.md#storage-and-locks) for starting a fresh study and the [`code_revision` verdict](runtime.md#confound-verdicts) for comparisons across code states.
 
 Set `allow_concurrent_sweeps: true` in a config that should start beside a running sweep. The setting applies to the starting sweep and can change within a study. See [storage and locks](runtime.md#storage-and-locks) for the host guard and GPU pool setup.
 
@@ -592,7 +592,7 @@ cat runs/contract_check/contract_check/trial_00000__*/result.json
 
 Use the trial's `reason:` to check its expected objective name, split, policy, checkpoint, or step. Compare with the local result or bound tracking run and the [attempt logs](runtime.md#following-a-run). On success, `show-winners` prints the metric and its observations.
 
-To test resume, repeat the smoke with `experiment: resume_check`, `storage: auto`, and nonempty `provenance`. Interrupt after a checkpoint is saved, then run again. The next run should identify the retry:
+To test resume, repeat the smoke with `experiment: resume_check` and `storage: auto`. Interrupt after a checkpoint is saved, then run again. The next run should identify the retry:
 
 ```text
 04:23:00  contract_check  trial 1  RERUN of trial 0

@@ -16,6 +16,7 @@ from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
 from phasesweep.config.models import Constraint, Experiment, Metric, _metric_semantics_payload
 from phasesweep.config.search import Repeats
 from phasesweep.engine.bounds import selection_bounds
+from phasesweep.engine.code_state import CodeState
 from phasesweep.engine.confound import ConfoundBlock, _validate_confound_block
 from phasesweep.engine.errors import (
     PublicationAccessError,
@@ -23,7 +24,7 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.optuna import _study_phase, _TrialRef
-from phasesweep.engine.provenance import CodeRevision, _parse_code_revision
+from phasesweep.engine.provenance import _parse_code_revision
 from phasesweep.engine.repeats import RepeatsRecord, _check_repeats_axis, _validate_repeats_block
 from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
@@ -67,7 +68,7 @@ class GenerationProvenance(NamedTuple):
     inherits: Mapping[str, tuple[str, ...]]
     repeats: Mapping[str, Repeats | None]
     argparse_trainer_config: JsonObject | None
-    code_revision: CodeRevision | None
+    code_revision: CodeState | None
     config_snapshot: bytes
 
 
@@ -88,7 +89,7 @@ class ValidatedPublication:
     #: Every manifest-listed winner, decoded in full, keyed by the phase that exposes it.
     winners: Mapping[str, Winner]
     argparse_trainer_config: JsonObject | None
-    code_revision: CodeRevision | None
+    code_revision: CodeState | None
     config_snapshot: bytes
 
 

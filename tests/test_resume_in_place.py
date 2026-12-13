@@ -22,9 +22,10 @@ from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.evidence import _verify_winner_evidence
 from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trial_dir_for
-from phasesweep.engine.selection import _ranked_revision_sources
+from phasesweep.engine.selection import _ranked_code_sources
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    CODE_STATE_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
     FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
@@ -841,9 +842,12 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
     waiting = _attempt_dir(fresh.parent, "a2")
     waiting.mkdir(parents=True)
     write_attempt_lifecycle(waiting, attempt_id="a2", state="allocated")
+    code = {"commit": "a" * 40, "tree": "1" * 64, "diff": None}
     trials = _trials(
-        _interrupted(0, original, "a0", **{GENERATION_ID_ATTR: "g0"}),
-        _interrupted(1, fresh, "a1", **{RERUN_OF_ATTR: 0, GENERATION_ID_ATTR: "g1"}),
+        _interrupted(0, original, "a0", **{GENERATION_ID_ATTR: "g0", CODE_STATE_ATTR: code}),
+        _interrupted(
+            1, fresh, "a1", **{RERUN_OF_ATTR: 0, GENERATION_ID_ATTR: "g1", CODE_STATE_ATTR: code}
+        ),
         _interrupted(2, fresh, "a2", **{RERUN_OF_ATTR: 1, GENERATION_ID_ATTR: "g2"}),
         _waiting_rerun(2),
         _waiting_rerun(3),
@@ -863,9 +867,7 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
         ("g1", "a1"),
         ("g2", "a2"),
     )
-    assert _ranked_revision_sources(study, list(trials.values()), [trials[1], trials[2]]) == {
-        2: ["g1"]
-    }
+    assert _ranked_code_sources(study, list(trials.values()), [trials[1], trials[2]]) == {2: [code]}
     assert _trial_dir_for_attempt(
         experiment, "p", trials, trials[4], attempt_id="a4", recovered=frozenset({2})
     ) == TrialDirectory(fresh, 1, "a1")

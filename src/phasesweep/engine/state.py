@@ -272,6 +272,10 @@ TRAINER_ENV_DIGEST_ATTR = "phasesweep_trainer_env_digest"
 # a cohort refusal show both values of a differing variable. Ledger provenance only:
 # trials.csv and every other export leave it out.
 TRAINER_ENV_ATTR = "phasesweep_trainer_env"
+# The trainer code a trial launched under (``engine.code_state.CodeState``): the git commit of
+# the work tree holding the trainer's working directory and digests of its files and of the
+# uncommitted changes to them. Absent outside a git work tree or when git failed.
+CODE_STATE_ATTR = "phasesweep_code_state"
 RETURN_CODE_ATTR = "phasesweep_return_code"
 DURATION_ATTR = "phasesweep_duration_s"
 OVERRIDES_ATTR = "phasesweep_overrides"

@@ -370,18 +370,18 @@ override_format: "yaml_file" | "argparse" | "hydra" | "json_file" = "yaml_file"
 # Where the study ledger lives: null in memory, auto at <workdir>/<experiment>/study.journal, or a journal:///PATH file. Other URLs, such as SQLite, fail.
 # Three slashes start a relative path and four an absolute one, as in journal:///./runs/s.journal and journal:////tmp/s.journal. ~ expands after three slashes.
 # The scheme is lowercase journal and the URL names a file. A ? or # in the URL, or in a relative path's config directory, fails config load, so use auto then.
-# Requires: a nonempty provenance for auto or a journal.
 # Warning: null cannot resume or top up a later invocation, and nothing it interrupts reruns. Every invocation runs the whole n_trials again.
 storage: string | null = null
 
 # Directory for per-experiment generations, attempt directories, logs and winner files. Write . for the config file's directory; "" fails config load.
 # Warning: changing execution.cwd does not move it. Give trainer outputs a trial-specific path through trainer_config or trial_command.
 # Warning: a run deletes nothing under it, so have the trainer bound its own checkpoints. phasesweep prune CONFIG --confirm deletes what no later run needs.
+# Each trial records the git commit of execution.cwd, and its uncommitted diff to tracked files goes to an owner-only code/<digest>.patch.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#output-layout
 workdir: string = "./runs"
 
-# Operator-defined identifiers of inputs outside this YAML that git does not capture, such as dataset_revision and dependency versions.
-# Keys and values are nonblank strings. Each generation records the trainer's git revision apart, so trainer code needs no entry.
+# Operator-defined identifiers of inputs outside this YAML and the trainer's git work tree, such as dataset_revision and dependency versions.
+# Keys and values are nonblank strings. Each trial records the trainer's git commit and uncommitted changes apart, so trainer code needs no entry.
 # Warning: values are copied into each generation's shareable reproducibility.json, so they must not hold secrets.
 # Recommended: change a value whenever its input changes. A study with trials then refuses the changed fingerprint, so run under a new experiment name.
 provenance: map[string, string] = {}

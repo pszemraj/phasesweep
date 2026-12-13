@@ -170,7 +170,7 @@ def _git_describe(path: Path) -> str:
     :param Path path: A path inside the checkout.
     :return str: ``git describe --tags --always --dirty`` output, or ``"unknown"``.
     """
-    from phasesweep.engine.provenance import _git_stdout
+    from phasesweep.engine.code_state import _git_stdout
 
     result = _git_stdout(path, "describe", "--tags", "--always", "--dirty")
     return (result or "").strip() or "unknown"

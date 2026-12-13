@@ -1038,8 +1038,9 @@ class Experiment(_Frozen):
     provenance: dict[str, str] = Field(
         default_factory=dict,
         description=(
-            "Operator-supplied trainer/data/dependency identity included in persistent-study "
-            "fingerprints. Values must change whenever trial meaning changes outside this YAML."
+            "Optional operator-supplied identities of inputs outside this YAML and the trainer's "
+            "git work tree, such as a dataset revision, included in study fingerprints. Change "
+            "a value whenever its input changes."
         ),
     )
     override_format: OverrideFormat = "yaml_file"
@@ -1212,10 +1213,10 @@ class Experiment(_Frozen):
         return v
 
     @model_validator(mode="after")
-    def _validate_persistent_provenance(self) -> Experiment:
-        """Require nonblank provenance, and some provenance for persistent storage.
+    def _validate_provenance(self) -> Experiment:
+        """Require every provenance key and value to be nonblank.
 
-        :raises ValueError: An entry is blank, or persistent storage has no provenance.
+        :raises ValueError: An entry is blank.
         :return Experiment: Self, unchanged.
         """
         invalid = [
@@ -1225,12 +1226,6 @@ class Experiment(_Frozen):
             raise ValueError(
                 f"provenance entries {invalid} have a blank key or value; fill them in or "
                 "remove them."
-            )
-        if self.persistent and not self.provenance:
-            raise ValueError(
-                f"Persistent storage (storage: {self.storage}) requires a nonempty `provenance` "
-                "mapping, such as {data_revision: DATA_REVISION, dependencies: "
-                "DEPENDENCY_REVISION}."
             )
         return self
 

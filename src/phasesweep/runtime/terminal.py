@@ -239,6 +239,28 @@ def plural(count: int, noun: str) -> str:
     return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
 
+def numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str:
+    """Name trials or groups by number, the noun in the plural for more than one.
+
+    :param str noun: ``trial`` or ``group``.
+    :param Sequence[int] numbers: Their trial numbers, at least one; ascending with ``ranges``.
+    :param bool ranges: Write three or more consecutive numbers as ``first-last``.
+    :return str: The noun and numbers, with consecutive runs collapsed under ``ranges``.
+    """
+    runs: list[list[int]] = []
+    for number in numbers if ranges else ():
+        if runs and number == runs[-1][-1] + 1:
+            runs[-1].append(number)
+        else:
+            runs.append([number])
+    named = (
+        [f"{run[0]}-{run[-1]}" if len(run) > 2 else ", ".join(map(str, run)) for run in runs]
+        if ranges
+        else list(map(str, numbers))
+    )
+    return f"{noun}{'' if len(numbers) == 1 else 's'} {', '.join(named)}"
+
+
 def significant(value: float, digits: int) -> str:
     """Format a number to ``digits`` significant digits, never in positive-exponent form.
 

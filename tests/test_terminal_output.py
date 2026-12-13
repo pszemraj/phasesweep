@@ -76,6 +76,7 @@ _STARTER_DRY_RUN_AT_80 = [
     "  trainer cwd TMP",
     f"{_PAD}execution.cwd; part of the study identity",
     "  artifact root TMP/runs/phasesweep_starter",
+    "  code state     not recorded: the trainer cwd is not in a git work tree",
     "  storage TMP/runs/phasesweep_starter/study.journal",
     "  tracker        none",
     "  lock dir TMP/phasesweep-locks",

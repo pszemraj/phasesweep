@@ -962,21 +962,21 @@ def test_generation_reproducibility_record_is_shareable_digests_only(tmp_path: P
             _REPRODUCIBILITY_NAME,
             lambda payload: {**payload, "code_revision": "a" * 40},
             "reproducibility artifact has a malformed code_revision "
-            "(Expected a JSON object, not str.)",
+            "(it must hold exactly commit, tree and diff)",
             id="reproducibility-records-a-bare-commit",
         ),
         pytest.param(
             _REPRODUCIBILITY_NAME,
             lambda payload: {**payload, "code_revision": {"commit": "a" * 40, "tree": "1" * 64}},
             "reproducibility artifact has a malformed code_revision "
-            "(it must be null or hold exactly commit, tree and dirty)",
-            id="reproducibility-omits-the-dirty-flag",
+            "(it must hold exactly commit, tree and diff)",
+            id="reproducibility-omits-the-diff",
         ),
         pytest.param(
             _REPRODUCIBILITY_NAME,
             lambda payload: {
                 **payload,
-                "code_revision": {"commit": "abc123", "tree": "1" * 64, "dirty": False},
+                "code_revision": {"commit": "abc123", "tree": "1" * 64, "diff": None},
             },
             "reproducibility artifact has a malformed code_revision "
             "(commit must be a full lowercase hex git commit id)",
@@ -986,7 +986,7 @@ def test_generation_reproducibility_record_is_shareable_digests_only(tmp_path: P
             _REPRODUCIBILITY_NAME,
             lambda payload: {
                 **payload,
-                "code_revision": {"commit": "a" * 40, "tree": "a" * 40, "dirty": False},
+                "code_revision": {"commit": "a" * 40, "tree": "a" * 40, "diff": None},
             },
             "reproducibility artifact has a malformed code_revision "
             "(tree must be a lowercase hex SHA-256 digest)",
@@ -996,10 +996,11 @@ def test_generation_reproducibility_record_is_shareable_digests_only(tmp_path: P
             _REPRODUCIBILITY_NAME,
             lambda payload: {
                 **payload,
-                "code_revision": {"commit": "a" * 40, "tree": "1" * 64, "dirty": "no"},
+                "code_revision": {"commit": "a" * 40, "tree": "1" * 64, "diff": "no"},
             },
-            "reproducibility artifact has a malformed code_revision (dirty must be a boolean)",
-            id="reproducibility-records-a-non-boolean-dirty",
+            "reproducibility artifact has a malformed code_revision "
+            "(diff must be null or a lowercase hex SHA-256 digest)",
+            id="reproducibility-records-a-diff-that-is-no-digest",
         ),
     ],
 )

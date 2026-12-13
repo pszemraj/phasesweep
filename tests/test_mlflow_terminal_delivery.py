@@ -422,7 +422,7 @@ def test_failed_invocation_leaves_a_pending_trials_managed_run_open_only_when_pe
     # Recovery later accepts the completed training; the claim's config snapshot judges it.
     (pending,) = study.get_trials()
     study.tell(pending.number, 0.5)
-    _write_generation_provenance(experiment, generation, caller_owned_id=True, config_file=None)
+    _write_generation_provenance(experiment, generation, caller_owned_id=True, code_revision=None)
     publication._stage_outstanding(
         experiment, validate_ledger(experiment), [generation], unresolved={}
     )
