@@ -24,8 +24,8 @@ experiment: string (required)
 
 # Shell command template for one attempt, run by /bin/sh -c in execution.cwd with the trainer environment. It must exit 0 and leave no child running.
 # {config_path}, {overrides} or {overrides_path} carries the trainer input, as override_format says, for example python train.py --config {config_path}.
-# {trial_dir}, {phase}, {trial_id} and {run_name} carry the absolute trial directory, phase name, study trial number and trainer run name.
-# Write {{ and }} for literal braces. Unknown placeholders, attribute or index access, format specs, conversions or unbalanced braces fail config load.
+# {trial_dir}, {phase}, {trial_id} and {run_name} carry the absolute trial directory, phase, study trial number and run name. Write {{ and }} for literal braces.
+# Recommended: save checkpoints under {trial_dir} and load the latest at start. An interrupted attempt reruns this command there and otherwise restarts at step 0.
 # Warning: exit 0 can score an earlier attempt's result. Quoting and reruns: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-contract
 trial_command: string (required)
 

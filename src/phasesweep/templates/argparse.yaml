@@ -21,7 +21,8 @@ execution:
 
 # {overrides} expands to every trainer_config leaf plus the phase's own values, shell-quoted:
 #   --model.n_layers=8 --model.dropout=0.1 --optimizer.lr=0.0003 --optimizer.weight_decay=0.05
-# For your own trainer, for example: "python train.py {overrides}".
+# For your own trainer, for example: "python train.py {overrides}". What a trainer must do,
+# including where to save checkpoints so an interrupted trial continues: phasesweep explain trial_command
 override_format: argparse
 trial_command: "phasesweep-fake-train {overrides}"
 
