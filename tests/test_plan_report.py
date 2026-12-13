@@ -153,19 +153,65 @@ def test_the_phases_table_sizes_its_columns_from_the_phases_and_packs_when_narro
         "  phases",
         "    phase          trials  sampler     at a time  gpu   inherits",
         "    depth               2  grid        1          none",
+        "      searches n_layers: 4, 8",
         "      grid order: configurations are shuffled by sampler.seed, not listed choice order.",
         "    learning_rate      12  tpe seed 0  1          none  depth",
+        "      searches lr: float from 1e-05 to 0.01, log scale",
     ]
     assert _section(report.render(50, color=False), "  phases") == [
         "  phases",
         "    depth          2 trials  grid  1 at a time",
         "                   gpu none",
+        "      searches n_layers: 4, 8",
         "      grid order: configurations are shuffled by",
         "      sampler.seed, not listed choice order.",
         "    learning_rate  12 trials  tpe seed 0",
         "                   1 at a time  gpu none",
         "                   inherits depth",
+        "      searches lr: float from 1e-05 to 0.01, log",
+        "      scale",
     ]
+
+
+@pytest.mark.parametrize(
+    ("param", "text"),
+    [
+        (
+            CategoricalParam(type="categorical", choices=["adamw", "sgd", True, None]),
+            "adamw, sgd, True, None",
+        ),
+        (
+            CategoricalParam(type="categorical", choices=[0.03, *(i / 1000 for i in range(1, 10))]),
+            "10 values from 0.001 to 0.03",
+        ),
+        (
+            CategoricalParam(type="categorical", choices=[f"v{i}" for i in range(9)]),
+            "9 choices: v0, v1, v2, …",
+        ),
+        (
+            FloatParam(type="float", low=0.0, high=0.5, step=0.1),
+            "float from 0 to 0.5, 6 values in steps of 0.1",
+        ),
+        (FloatParam(type="float", low=0.0, high=0.5), "float from 0 to 0.5"),
+        (IntParam(type="int", low=2, high=12), "int from 2 to 12, 11 values"),
+        (IntParam(type="int", low=2, high=12, step=2), "int from 2 to 12, 6 values in steps of 2"),
+    ],
+    ids=["choices", "many-numbers", "many-strings", "float-step", "float", "int", "int-step"],
+)
+def test_the_plan_names_what_each_searched_key_ranges_over(
+    tmp_path: Path, param: CategoricalParam | FloatParam | IntParam, text: str
+) -> None:
+    """validate and the dry run say what a phase searches: choices listed until the list grows long, a range by its bounds, scale and step, since the sampler picks the values."""
+    phase = Phase(
+        name="p",
+        n_trials=3,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": param},
+    )
+    report = PlanReport(make_experiment(persistent=tmp_path, phases=[phase]), "validate")
+
+    assert f"      searches x: {text}" in report.render(100, color=False)
 
 
 @pytest.mark.integration

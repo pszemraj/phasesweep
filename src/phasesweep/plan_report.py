@@ -16,7 +16,12 @@ from phasesweep.config.models import (
     phase_notes,
     plan_warnings,
 )
-from phasesweep.config.search import phase_capability, phase_draws
+from phasesweep.config.search import (
+    CategoricalParam,
+    lattice_steps,
+    phase_capability,
+    phase_draws,
+)
 from phasesweep.run_report import gpu_text, storage_text, trackers_text
 from phasesweep.runtime.files import LOCK_DIR_OVERRIDE_HIDES, lock_dir_override
 from phasesweep.runtime.terminal import (
@@ -31,6 +36,7 @@ from phasesweep.runtime.terminal import (
     pack,
     paint,
     paint_word,
+    param_text,
     path_lines,
     plural,
     wrap,
@@ -88,6 +94,51 @@ def _sampler_text(phase: Phase) -> str:
         return "fixed"
     seed = phase.sampler.seed
     return phase.sampler.type if seed is None else f"{phase.sampler.type} seed {seed}"
+
+
+#: The most choices a phase lists in full; a longer list is counted, and ranged when numeric.
+_LISTED_CHOICES = 8
+
+
+def _search_notes(phase: Phase) -> list[str]:
+    """Say what each searched key ranges over, one line per key.
+
+    A sampler draws from a range, so the plan can name only its bounds, scale and step. Choices
+    are the values themselves, listed until the list grows long.
+
+    :param Phase phase: The phase.
+    :return list[str]: One line per key of ``search_space``, in configured order.
+    """
+    notes: list[str] = []
+    for key, param in phase.search_space.items():
+        if isinstance(param, CategoricalParam):
+            choices = param.choices
+            numbers = [
+                choice
+                for choice in choices
+                if isinstance(choice, int | float) and not isinstance(choice, bool)
+            ]
+            if len(choices) <= _LISTED_CHOICES:
+                text = ", ".join(param_text(choice) for choice in choices)
+            elif len(numbers) == len(choices):
+                text = (
+                    f"{len(choices)} values from {param_text(min(numbers))} "
+                    f"to {param_text(max(numbers))}"
+                )
+            else:
+                listed = ", ".join(param_text(choice) for choice in choices[:3])
+                text = f"{len(choices)} choices: {listed}, …"
+        else:
+            text = f"{param.type} from {param_text(param.low)} to {param_text(param.high)}"
+            if param.log:
+                text += ", log scale"
+            steps = None if param.step is None else lattice_steps(param.high, param.low, param.step)
+            if steps is not None:
+                text += f", {plural(steps + 1, 'value')}"
+                if param.step != 1:
+                    text += f" in steps of {param_text(param.step)}"
+        notes.append(f"searches {key}: {text}")
+    return notes
 
 
 def _fact_lines(facts: Sequence[Fact], width: int, *, color: bool) -> list[str]:
@@ -207,7 +258,11 @@ def _phase_lines(
             lines.extend(hang(lead, pack(facts, room)))
         under = _BODY + INDENT
         lines.extend(
-            _indented([*([] if shared else [capability]), *phase_notes(phase)], width, under)
+            _indented(
+                [*([] if shared else [capability]), *_search_notes(phase), *phase_notes(phase)],
+                width,
+                under,
+            )
         )
         if (item := found_by_phase.get(phase.name)) is not None:
             lines.extend(_indented(item.notes, width, under))
