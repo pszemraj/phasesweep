@@ -279,11 +279,42 @@ class EnvironmentIdentity:
     :ivar str digest: Hash of ``tracked``.
     :ivar dict[str, str] tracked: Semantic environment values, the study cohort.
     :ivar dict[str, str] values: Launch environment, including pass-through and ambient values.
+    :ivar frozenset[str] compared: Names whose values the config compares, set or not.
+    :ivar frozenset[str] passed_through: Names the config passes through, whose values it
+        declares never matter, in a recorded environment as in this one.
     """
 
     digest: str
     tracked: dict[str, str]
     values: dict[str, str]
+    compared: frozenset[str]
+    passed_through: frozenset[str]
+
+    def comparable(self, recorded: Mapping[str, str]) -> dict[str, str]:
+        """Return a recorded tracked mapping without the names this config passes through.
+
+        :param Mapping[str, str] recorded: The mapping a trial recorded.
+        :return dict[str, str]: The values this config compares with :attr:`tracked`.
+        """
+        return {name: value for name, value in recorded.items() if name not in self.passed_through}
+
+    def comparable_digest(self, recorded: Mapping[str, str]) -> str:
+        """Hash a recorded mapping as this config compares it, to set beside :attr:`digest`.
+
+        :param Mapping[str, str] recorded: The mapping a trial recorded.
+        :return str: The digest of :meth:`comparable`.
+        """
+        return environment_digest(self.comparable(recorded))
+
+
+def environment_digest(tracked: Mapping[str, str]) -> str:
+    """Hash a tracked environment mapping, the identity a study's cohort compares.
+
+    :param Mapping[str, str] tracked: Tracked values by name.
+    :return str: SHA-256 hex digest of the sorted name-value pairs.
+    """
+    encoded = json.dumps(sorted(tracked.items()), separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _is_search_path(name: str) -> bool:
@@ -308,7 +339,8 @@ def _environment_identity(
     :param bool require_wandb_online: Reject offline or disabled W&B for new remote work.
     :raises LaunchEnvironmentError: The managed W&B bindings conflict with the configured
         environment, or W&B logging is offline or disabled.
-    :return EnvironmentIdentity: Tracked values, their digest, and the full launch environment.
+    :return EnvironmentIdentity: Tracked values, their digest, the full launch environment, and
+        the names the config compares and passes through.
     """
     # Only names the config gives join the cohort; the base set reaches the trainer uncompared.
     cohort_names = set(experiment.execution.tracked_env_names()) | set(experiment.env)
@@ -354,11 +386,12 @@ def _environment_identity(
         for name, value in sorted(env.items())
         if name in cohort_names and name not in passthrough
     }
-    encoded = json.dumps(list(tracked.items()), separators=(",", ":"), ensure_ascii=False)
     return EnvironmentIdentity(
-        digest=hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+        digest=environment_digest(tracked),
         tracked=tracked,
         values=env,
+        compared=frozenset(cohort_names - passthrough),
+        passed_through=passthrough,
     )
 
 

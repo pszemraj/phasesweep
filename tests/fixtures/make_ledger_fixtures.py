@@ -44,7 +44,7 @@ TRIAL_COMMAND = f"printf '{OBJECTIVE_TOKEN}={OBJECTIVE_VALUE}\\n' {{overrides}}"
 #: PhaseSweep study schema this fixture set is asserted against. Mirrors
 #: ``phasesweep.formats.STUDY_SCHEMA_VERSION``; kept as a literal so this
 #: module names no PhaseSweep import before ``_isolate_environment`` runs.
-TARGET_STUDY_SCHEMA_VERSION = 29
+TARGET_STUDY_SCHEMA_VERSION = 30
 #: Artifact-root binding schema this fixture set is asserted against. Mirrors
 #: ``phasesweep.formats.ARTIFACT_ROOT_BINDING_SCHEMA_VERSION``.
 TARGET_BINDING_SCHEMA_VERSION = 38

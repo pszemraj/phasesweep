@@ -28,6 +28,7 @@ from phasesweep.engine.errors import (
     PublicationIntegrityError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
+    WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import (
     _experiment_semantic_fingerprint,
@@ -361,6 +362,33 @@ def _capture_winners(
     return winners
 
 
+def _judging_config(
+    comparison: Experiment, load: Callable[[str], Experiment], generation_id: str
+) -> Experiment:
+    """Return the config a read compares with a generation's recorded fingerprint.
+
+    With ``execution.cwd`` unset the fingerprint holds the directory the trainer ran in, which
+    for a read would be wherever the read runs, though that changes no trial, config or winner.
+    So a read takes the directory the generation recorded; ``run`` keeps its own invocation
+    directory, where its trainer would run.
+
+    :param Experiment comparison: The current config.
+    :param Callable[[str], Experiment] load: Loads a generation's config snapshot, which records
+        the resolved trainer directory.
+    :param str generation_id: Generation whose fingerprint the config is compared with.
+    :return Experiment: ``comparison``, with the recorded directory when its own is unset and
+        the snapshot loads.
+    """
+    if comparison.execution.cwd is not None:
+        return comparison
+    try:
+        recorded = load(generation_id).execution.cwd
+    except WinnerIntegrityError:
+        return comparison
+    execution = comparison.execution.model_copy(update={"cwd": recorded})
+    return comparison.model_copy(update={"execution": execution})
+
+
 def _represented_winners(
     experiment: Experiment,
     publication: PublicationPointer,
@@ -406,16 +434,17 @@ def _represented_winners(
         if winner is None:
             continue
         is_published = validated is not None and view_generation == validated.generation_id
+        judge = _judging_config(comparison, producing_config, view_generation)
         if is_published and validated is not None:
             config_matches = _recorded_config_matches(
-                comparison,
+                judge,
                 validated.summary.get("config_fingerprint"),
                 phase_count=len(validated.phase_plan),
             )
         else:
             producing = producing_config(view_generation)
             config_matches = _recorded_config_matches(
-                comparison,
+                judge,
                 _experiment_semantic_fingerprint(producing),
                 phase_count=len(producing.phases),
             )
@@ -863,7 +892,9 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     matches = None
     if validated is not None:
         matches = _recorded_config_matches(
-            experiment,
+            _judging_config(
+                experiment, partial(_load_generation_experiment, root), validated.generation_id
+            ),
             validated.summary.get("config_fingerprint"),
             phase_count=len(validated.phase_plan),
         )
@@ -1055,8 +1086,15 @@ def _read_status(
         None if summary_payload is None else summary_payload.get("config_fingerprint")
     )
     # The comparison config only judges drift.
+    comparison = comparison_experiment or experiment
+    if represented_generation_id is not None and stored_fingerprint is not None:
+        comparison = _judging_config(
+            comparison,
+            partial(_load_generation_experiment, _experiment_dir(experiment)),
+            represented_generation_id,
+        )
     published_config_matches_current = _recorded_config_matches(
-        comparison_experiment or experiment, stored_fingerprint, phase_count=len(result_phase_plan)
+        comparison, stored_fingerprint, phase_count=len(result_phase_plan)
     )
 
     # A generation can choose a winner while the journal is being read. Capture all

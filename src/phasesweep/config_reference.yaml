@@ -460,7 +460,7 @@ mlflow: object | null = null
 
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
-# A phase with work left runs only if env, the inherit_env list and the mlflow target match what its trials recorded; else it is refused, naming each difference.
+# A phase with work left runs only if env, the listed variables and the mlflow target match its trials' records; else it is refused, naming each difference.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-contract
 
 # Explicit trainer environment values, as YAML strings. A name must be nonempty and free of = and NUL, and a value free of NUL.
@@ -474,7 +474,7 @@ env: map[string, string] = {}
 execution: object = {}
   # Working directory of every trainer process. Write . for the config file's directory; "" fails config load.
   # validate checks the trainer directory. Launch and run --dry-run check it only for phases that would start trials, before any phase starts.
-  # Unset: the directory phasesweep was started from, or the catalog entry's cwd under MCP. A study with trials then refuses a run from another directory.
+  # Unset: the directory phasesweep was started from, or the catalog entry's cwd under MCP. A study with trials refuses a run, not a read, from elsewhere.
   # Recommended: set it, or use absolute interpreter and script paths in trial_command, so the command resolves the same way from every invocation.
   # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#source-checkout-preflight before running a trainer from a source checkout.
   cwd: string | null = null
@@ -482,12 +482,12 @@ execution: object = {}
   # Which ambient variables the trainer inherits: none, a list of names added to what none keeps, or all of them.
   # none keeps only PATH, HOME, LANG, LC_ALL, TMPDIR, USER, LOGNAME and TZ when set, dropping PYTHONPATH, HF_HOME, proxies and CUDA_VISIBLE_DEVICES.
   # Only listed names are recorded with each trial and compared; those kept by none, or by all, are not. List one, such as PATH, to pin it.
-  # A list's names are unique, nonempty, unpadded, free of = and NUL, and neither TMPDIR nor a passthrough_env name; [] fingerprints apart from none.
+  # A list's names are unique, nonempty, unpadded, free of = and NUL, and neither TMPDIR nor a passthrough_env name; [] and none are one study.
   # Warning: validate and run --dry-run warn about listed names with TOKEN, KEY, SECRET, PASSWORD or CREDENTIAL; credentials belong in passthrough_env.
   inherit_env: "all" | "none" | list[string] = "none"
 
   # Ambient variables whose values may change between invocations, for example MLFLOW_TRACKING_TOKEN or HTTPS_PROXY. TMPDIR is built in.
-  # Their names are fingerprinted. With inherit_env all, no variables are added. Values join the ledger and comparison only if also set in env.
+  # Adding one, or moving one from inherit_env, continues a study. Under all they add nothing. Only a value also set in env is recorded and compared.
   # Names follow the inherit_env list rules except TMPDIR may be listed. Values present in the controller's environment also reach MLflow and W&B workers.
   # Recommended: put rotating credentials and proxy settings here.
   # Warning: model, data and cache settings that change what a trial means belong in env or inherit_env instead.

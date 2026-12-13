@@ -543,6 +543,40 @@ def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
             assert payload["published_generation_id"] is None
 
 
+@pytest.mark.integration
+def test_status_from_another_directory_judges_drift_where_the_trainer_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With ``execution.cwd`` unset, where a read runs changes no result, so the publication still matches the config."""
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    project.mkdir()
+    elsewhere.mkdir()
+    experiment = make_experiment(
+        experiment="cwd_read",
+        workdir=project / "runs",
+        trainer=write_param_echo_trainer(project),
+        n_trials=1,
+        sampler=Sampler(type="random", seed=0),
+    )
+    assert experiment.execution.cwd is None
+    config_path = write_experiment_config(project / "exp.yaml", experiment)
+    monkeypatch.chdir(project)
+    run_experiment(load_experiment(config_path))
+    generation_id = published_generation_id(load_experiment(config_path))
+    monkeypatch.chdir(elsewhere)
+
+    assert invoke_cli_boundary(["status", str(config_path), "--trials"], monkeypatch) == 0
+    assert capsys.readouterr().out.splitlines()[:2] == [
+        "cwd_read",
+        f"published generation {generation_id}",
+    ]
+    assert invoke_cli_boundary(["status", str(config_path)], monkeypatch) == 0
+    phases = yaml.safe_load(capsys.readouterr().out)["phases"]
+    assert [phase["winner_config_matches_current"] for phase in phases] == [True]
+    output = invoke_cli(["show-winners", str(config_path)]).output
+    assert "Historical experiment result" not in output
+
+
 @pytest.mark.parametrize(
     ("published_result_committed", "expects_notice"),
     [

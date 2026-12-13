@@ -408,9 +408,7 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
     warnings.extend(_baseline_warnings(experiment))
     listed = experiment.execution.inherit_env
     credentials = sorted(
-        name
-        for name in (listed if isinstance(listed, list) else [])
-        if re.search(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL", name, re.IGNORECASE)
+        name for name in (listed if isinstance(listed, list) else []) if looks_like_credential(name)
     )
     if credentials:
         warnings.append(
@@ -830,6 +828,21 @@ def _is_environment_name(name: str) -> bool:
     return bool(name) and "=" not in name and "\x00" not in name
 
 
+_CREDENTIAL_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
+
+
+def looks_like_credential(name: str) -> bool:
+    """Say whether an environment variable's name suggests its value is a secret.
+
+    The test is broad (``TOKENIZERS_PARALLELISM`` matches), so it only steers advice and hides
+    values in text; it never refuses a config.
+
+    :param str name: Environment variable name.
+    :return bool: Whether the name holds TOKEN, KEY, SECRET, PASSWORD or CREDENTIAL.
+    """
+    return _CREDENTIAL_NAME.search(name) is not None
+
+
 # Base inherited variables support shell/interpreter startup and temporary files. The trainer
 # receives them when set, but a study compares only what the config names, so they are not
 # recorded unless ``inherit_env`` lists them.
@@ -852,7 +865,9 @@ class ExecutionContext(_Frozen):
             "fingerprint, so the same study can never mix trainers reached "
             "through different working directories. When unset, trainers run "
             "in the invocation cwd (the catalog entry's cwd under MCP) and that "
-            "effective resolved directory joins the fingerprint."
+            "effective resolved directory joins the fingerprint; a read such as "
+            "`status` judges drift against the directory a generation recorded, "
+            "wherever the read runs."
         ),
     )
     inherit_env: Literal["all", "none"] | list[str] = Field(
@@ -867,12 +882,15 @@ class ExecutionContext(_Frozen):
             "Configured `env` values are always applied on top and are always "
             "semantic. A persistent study compares only what the config names: "
             "the listed names and `env`, except `passthrough_env`, must match "
-            "the existing trial cohort before another trial is allocated. The "
-            "base variables and, under 'all', every ambient variable are "
-            "inherited without being recorded or compared, so another shell "
-            "continues the study; list a base name such as `PATH` to compare "
-            "it. Each trial records the compared values in plain text, so a "
-            "credential belongs in `passthrough_env`, not in a list."
+            "the existing trial cohort before another trial is allocated, and "
+            "listing or unlisting a name whose variable is set counts as a "
+            "change. The base variables and, under 'all', every ambient "
+            "variable are inherited without being recorded or compared, so "
+            "another shell continues the study; list a base name such as `PATH` "
+            "to compare it. Only whether the contract is 'all' joins the config "
+            "fingerprint, so 'none' and [] are the same study. Each trial "
+            "records the compared values in plain text, so a credential belongs "
+            "in `passthrough_env`, not in a list."
         ),
     )
     passthrough_env: list[str] = Field(
@@ -881,11 +899,13 @@ class ExecutionContext(_Frozen):
             "Ambient variables that may change without changing a persistent "
             "study's semantic environment cohort, such as rotating credentials "
             "and proxies. These names are inherited in addition to a narrowed "
-            "`inherit_env` contract, but their values are excluded from the "
-            "cohort digest. They add to the built-in `TMPDIR`, a scratch "
+            "`inherit_env` contract, and their values are left out of the "
+            "cohort comparison, in the trials already recorded as in the current "
+            "run, so adding a name, or moving one here from `inherit_env`, "
+            "continues a study. They add to the built-in `TMPDIR`, a scratch "
             "location that is always inherited when set and that `inherit_env` "
-            "cannot list, so a sandboxed and an ordinary shell agree. The effective sorted "
-            "names remain part of the config fingerprint."
+            "cannot list, so a sandboxed and an ordinary shell agree. The names "
+            "are not part of the config fingerprint."
         ),
     )
     record_env: bool = Field(

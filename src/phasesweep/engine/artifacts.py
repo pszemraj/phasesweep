@@ -280,6 +280,9 @@ def _warn_environment_drift(
 ) -> None:
     """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes or the digests.
 
+    The recorded mapping is compared as the cohort check compares it, without the names the
+    current config passes through.
+
     :param Experiment experiment: Parsed experiment supplying the current contract.
     :param str phase_name: Phase whose winner was reused, used in the warn-once key.
     :param str stored_digest: Digest recorded on the reused winner or its trial.
@@ -291,10 +294,21 @@ def _warn_environment_drift(
         phase_name,
         require_wandb_online=False,
     )
-    if stored_digest == current.digest:
+    compared = (
+        stored_digest
+        if stored_environment is None
+        else current.comparable_digest(stored_environment)
+    )
+    if compared == current.digest:
         return
     differences = (
-        capped_listing(list(_environment_entries(stored_environment, current.tracked).values()))
+        capped_listing(
+            list(
+                _environment_entries(
+                    current.comparable(stored_environment), current.tracked
+                ).values()
+            )
+        )
         if stored_environment is not None
         else ""
     )

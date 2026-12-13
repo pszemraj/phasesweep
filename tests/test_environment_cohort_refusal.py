@@ -1,11 +1,12 @@
-"""A refused environment cohort shows each variable that differs, with both values.
+"""A refused environment cohort shows each variable that differs, with both values unless its name looks like a credential.
 
 Only what the config names is tracked: an ``inherit_env`` list's names, ``env`` values and the
 MLflow target. A resume from cron, ssh or tmux composes a different base environment than the shell
 that started the study, which continues the study unless the config lists a base name. Each trial
 records its tracked environment in plain text, so the refusal compares this invocation with a
 recorded trial from the other cohort and prints a listed ``TZ`` or ``PATH`` with the old and the new
-value. Pass-through names are in neither mapping.
+value. The names the current config passes through are left out of both mappings, so moving a
+listed name to ``passthrough_env`` continues the study.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
 from phasesweep.engine.study_policy import (
     _environment_cohort_remediation,
+    _EnvironmentChange,
     _validate_environment_cohort,
 )
 from phasesweep.engine.trial import (
@@ -38,6 +40,7 @@ from tests.conftest import (
     addressed_phase_study,
     cli_refusal_text,
     make_experiment,
+    run_log_text,
     study_with_stamped_environment,
     write_constant_trainer,
 )
@@ -209,22 +212,50 @@ def test_remediation_prefix_restores_values_and_unsets_added_names(
         "Run with the recorded `PATH` to continue this study (prefix the command with "
         f"`env PATH={_AMBIENT['PATH']}`), or set a new `experiment` name"
     )
+    hand_over = (
+        "move `PS_COHORT_ADDED` to execution.passthrough_env if its value does not change "
+        "results, or set a new `experiment` name"
+    )
     assert added.remediation is not None
     assert added.remediation.startswith(
         "Run without `PS_COHORT_ADDED` to continue this study (prefix the command with "
-        "`env -u PS_COHORT_ADDED`), or set a new `experiment` name"
+        f"`env -u PS_COHORT_ADDED`), {hand_over}"
     )
     assert mixed.remediation is not None
     assert mixed.remediation.startswith(
         "Run with the recorded `TZ` and without `PS_COHORT_ADDED` to continue this study "
-        "(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`), "
-        "or set a new `experiment` name"
+        f"(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`), {hand_over}"
     )
+
+
+def test_a_listing_change_is_undone_in_the_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A recorded name the config dropped is listed again; a base name it newly lists is unlisted, since unsetting it would change what the trainer gets."""
+    monkeypatch.setenv("HF_HOME", "/data/hf-cache")
+    study = study_with_stamped_environment(
+        _identity(make_experiment(execution=ExecutionContext(inherit_env=["HF_HOME"])))
+    )
+
+    refused = _refused(
+        study, _identity(make_experiment(execution=ExecutionContext(inherit_env=["TZ"])))
+    )
+
+    assert 'added TZ="Europe/Berlin"; removed HF_HOME (was "/data/hf-cache").' in str(refused)
+    assert refused.remediation == (
+        "List `HF_HOME` in execution.inherit_env again, stop listing `TZ` in "
+        "execution.inherit_env and run with the recorded `HF_HOME` to continue this study "
+        "(prefix the command with `env HF_HOME=/data/hf-cache`), or set a new `experiment` name "
+        "to start a fresh study."
+    )
+
+
+def _change(restore: dict[str, str]) -> _EnvironmentChange:
+    """Return a difference whose only step restores ``restore``."""
+    return _EnvironmentChange("", restore, (), (), (), ())
 
 
 def test_recorded_prefix_preserves_non_shell_names_and_literal_backticks() -> None:
     """A recorded assignment stays one argument and one copyable span at narrow widths."""
-    step = _environment_cohort_remediation({"TRAIN.MODE": "a`b    c"}, [])
+    step = _environment_cohort_remediation(_change({"TRAIN.MODE": "a`b    c"}))
     for width in (None, 60, 80):
         assert any(r"`env $'TRAIN.MODE=a\x60b    c'`" in line for line in wrap(step, width))
 
@@ -379,8 +410,89 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
 
     refusal = caught.value
     assert str(refusal).count('TZ "Europe/Berlin" -> "Asia/Tokyo"') == 2
-    assert refusal.remediation == _environment_cohort_remediation({"TZ": "Europe/Berlin"}, [])
+    assert refusal.remediation == _environment_cohort_remediation(_change({"TZ": "Europe/Berlin"}))
     assert cli_refusal_text(refusal).endswith(f"\nfix: {refusal.remediation}")
+
+
+def _assert_topped_up(experiment: Experiment) -> None:
+    """Assert both phases continued their studies to three completed trials."""
+    for phase in ("a", "b"):
+        trials = addressed_phase_study(experiment, phase).get_trials(deepcopy=False)
+        assert [trial.state for trial in trials] == [optuna.trial.TrialState.COMPLETE] * 3
+
+
+@pytest.mark.integration
+def test_a_rotated_listed_credential_is_named_without_either_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal and run.log name a credential-looking variable and point to pass-through, never printing a value."""
+    monkeypatch.setenv("PS_SERVICE_TOKEN", "first-made-up-secret")
+    experiment = _two_phase_study(
+        tmp_path, monkeypatch, ExecutionContext(inherit_env=["PS_SERVICE_TOKEN"])
+    )
+    monkeypatch.setenv("PS_SERVICE_TOKEN", "second-made-up-secret")
+
+    with pytest.raises(StudyFingerprintMismatchError, match="multiple unsafe studies") as caught:
+        run_experiment(_with_targets(experiment, 3))
+
+    text = cli_refusal_text(caught.value)
+    log = run_log_text(experiment)
+    assert text.count("Compared with trial 1: PS_SERVICE_TOKEN changed.") == 2
+    assert caught.value.remediation == (
+        "Move `PS_SERVICE_TOKEN` to execution.passthrough_env to continue this study, or set a "
+        "new `experiment` name to start a fresh study."
+    )
+    assert "PS_SERVICE_TOKEN changed" in log
+    for secret in ("first-made-up-secret", "second-made-up-secret"):
+        assert secret not in text
+        assert secret not in log
+
+
+@pytest.mark.integration
+def test_moving_a_listed_name_to_passthrough_continues_the_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass-through declares a value never matters, so the recorded trials stop comparing it too."""
+    monkeypatch.setenv("PS_SERVICE_TOKEN", "first-made-up-secret")
+    experiment = _two_phase_study(
+        tmp_path, monkeypatch, ExecutionContext(inherit_env=["PS_SERVICE_TOKEN"])
+    )
+    monkeypatch.setenv("PS_SERVICE_TOKEN", "second-made-up-secret")
+    moved = ExecutionContext(passthrough_env=["PS_SERVICE_TOKEN"])
+
+    run_experiment(_with_targets(experiment.model_copy(update={"execution": moved}), 3))
+
+    _assert_topped_up(experiment)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("value", [None, "made-up-hf-secret"], ids=["unset", "set"])
+def test_adding_a_passthrough_name_continues_the_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    """A new pass-through name is a variable whose value never matters going from unset to set."""
+    monkeypatch.delenv("PS_HUB_TOKEN", raising=False)
+    experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext())
+    if value is not None:
+        monkeypatch.setenv("PS_HUB_TOKEN", value)
+    added = ExecutionContext(passthrough_env=["PS_HUB_TOKEN"])
+
+    run_experiment(_with_targets(experiment.model_copy(update={"execution": added}), 3))
+
+    _assert_topped_up(experiment)
+
+
+@pytest.mark.integration
+def test_inherit_env_none_and_an_empty_list_are_one_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``none`` and ``[]`` hand the trainer the same variables and track none, so either continues the other's study."""
+    experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext(inherit_env="none"))
+    listed = ExecutionContext(inherit_env=[])
+
+    run_experiment(_with_targets(experiment.model_copy(update={"execution": listed}), 3))
+
+    _assert_topped_up(experiment)
 
 
 @pytest.mark.integration

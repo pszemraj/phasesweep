@@ -8,10 +8,11 @@ from __future__ import annotations
 from typing import Literal, TypeAlias
 
 # Optuna ledger: study and trial attrs, guarded by STUDY_SCHEMA_VERSION.
-STUDY_SCHEMA_VERSION = 29
+STUDY_SCHEMA_VERSION = 30
 PHASE_IDENTITY_SCHEMA_VERSION = 4
-# Increment the schema versions when their fingerprint payloads change.
-FINGERPRINT_SCHEMA_VERSION = 14
+# Increment the schema versions when their fingerprint payloads change. The execution identity
+# holds the trainer cwd and whether inherit_env is all, never the listed or pass-through names.
+FINGERPRINT_SCHEMA_VERSION = 15
 TRIAL_OUTCOME_SCHEMA_VERSION = 4
 # The phase abort record a trial outcome carries when it tripped an abort policy.
 ABORT_RECORD_SCHEMA_VERSION = 1
@@ -33,7 +34,7 @@ GENERATION_SUMMARY_SCHEMA_VERSION = 11
 PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # The record includes the generation ID source and any MCP launch visibility policy.
 REPRODUCIBILITY_SCHEMA_VERSION = 6
-EXPERIMENT_FINGERPRINT_SCHEMA_VERSION = 11
+EXPERIMENT_FINGERPRINT_SCHEMA_VERSION = 12
 CONFOUND_SCHEMA_VERSION = 7
 EVIDENCE_BASELINE_SCHEMA_VERSION = 9
 # Retained evidence is indexed by configured path and named by its recorded file digest.

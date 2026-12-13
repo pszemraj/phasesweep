@@ -13,7 +13,12 @@ from typing import Literal, NamedTuple, TypedDict
 
 import optuna
 
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import (
+    BASE_INHERITED_ENV,
+    Experiment,
+    Phase,
+    looks_like_credential,
+)
 from phasesweep.config.search import (
     drawn_cells,
     draws_whole_groups,
@@ -1136,13 +1141,14 @@ _NO_RECORDED_ENVIRONMENT = (
 )
 
 
-def _environment_entries(old: dict[str, str], new: dict[str, str]) -> dict[str, str]:
+def _environment_entries(old: Mapping[str, str], new: Mapping[str, str]) -> dict[str, str]:
     """Describe each tracked environment change by variable name.
 
-    Search paths show only the entries that differ.
+    Search paths show only the entries that differ. A name that looks like a credential is named
+    without either value, since the text reaches terminals, logs and agent transcripts.
 
-    :param dict[str, str] old: Mapping a trial of the other cohort recorded.
-    :param dict[str, str] new: Mapping this invocation composes.
+    :param Mapping[str, str] old: Mapping a trial of the other cohort recorded.
+    :param Mapping[str, str] new: Mapping this invocation composes.
     :return dict[str, str]: Changed variables, then added ones, then removed ones.
     """
     changes = {}
@@ -1150,14 +1156,24 @@ def _environment_entries(old: dict[str, str], new: dict[str, str]) -> dict[str, 
         before, after = old[name], new[name]
         if before == after:
             continue
-        if _is_search_path(name):
+        if looks_like_credential(name):
+            changes[name] = f"{name} changed"
+        elif _is_search_path(name):
             changes[name] = f"{name}: {_path_list_difference(before, after)}"
         else:
             changes[name] = f"{name} {_render_value(before)} -> {_render_value(after)}"
     for name in sorted(new.keys() - old.keys()):
-        changes[name] = f"added {name}={_render_value(new[name])}"
+        changes[name] = (
+            f"added {name}"
+            if looks_like_credential(name)
+            else f"added {name}={_render_value(new[name])}"
+        )
     for name in sorted(old.keys() - new.keys()):
-        changes[name] = f"removed {name} (was {_render_value(old[name])})"
+        changes[name] = (
+            f"removed {name}"
+            if looks_like_credential(name)
+            else f"removed {name} (was {_render_value(old[name])})"
+        )
     return changes
 
 
@@ -1185,79 +1201,159 @@ def _path_list_difference(before: str, after: str) -> str:
     return "; ".join(parts)
 
 
+@dataclass(frozen=True)
+class _EnvironmentChange:
+    """What differs between a recorded trainer environment and this invocation's, and what gets the recorded one back.
+
+    A credential-looking name's value is never carried, so no step can print it.
+    """
+
+    #: The differences, as one sentence.
+    description: str
+    #: Recorded values a run needs again, by name; never a credential-looking name's.
+    restore: dict[str, str]
+    #: Names the recorded environment lacks, to unset; never a credential-looking or base name.
+    unset: tuple[str, ...]
+    #: Recorded names the current config no longer compares, which it must list again.
+    list_again: tuple[str, ...]
+    #: Base names the recorded environment lacks: the trainer received them uncompared, so
+    #: unsetting one would change what it runs with, and listing it is what to undo.
+    stop_listing: tuple[str, ...]
+    #: Credential-looking names that differ, which pass-through ends the comparison of.
+    credentials: tuple[str, ...]
+
+    @property
+    def named(self) -> bool:
+        """Say whether a recorded mapping named any difference a step can act on.
+
+        :return bool: Whether any name differs.
+        """
+        return bool(
+            self.restore or self.unset or self.list_again or self.stop_listing or self.credentials
+        )
+
+
+_NO_ENVIRONMENT_CHANGE = _EnvironmentChange(_NO_RECORDED_ENVIRONMENT, {}, (), (), (), ())
+
+
 def _environment_difference(
     current: EnvironmentIdentity, trials: Sequence[optuna.trial.FrozenTrial]
-) -> tuple[str, dict[str, str], list[str]]:
+) -> _EnvironmentChange:
     """Show what differs between this invocation's environment and another cohort's trial.
 
-    Compares the tracked mapping against the latest of ``trials`` that recorded one.
+    Compares the tracked mapping against the latest of ``trials`` that recorded one, leaving out
+    the names the current config passes through.
 
     :param EnvironmentIdentity current: Environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] trials: Trials from other cohorts, oldest first.
-    :return tuple[str, dict[str, str], list[str]]: A sentence of the differences, the
-        recorded values to restore by name, and the added names to unset; both are empty
-        without a recorded mapping.
+    :return _EnvironmentChange: The differences and the steps' names; no name without a
+        recorded mapping.
     """
     for trial in reversed(trials):
-        recorded = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
-        if recorded is None:
+        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
+        if mapping is None:
             continue
+        recorded = current.comparable(mapping)
         changes = _environment_entries(recorded, current.tracked)
         if changes:
-            restore = {name: recorded[name] for name in changes if name in recorded}
-            unset = [name for name in changes if name not in recorded]
-            description = capped_listing(list(changes.values()))
-            return f"Compared with trial {trial.number}: {description}.", restore, unset
-    return _NO_RECORDED_ENVIRONMENT, {}, []
+            credentials = tuple(name for name in changes if looks_like_credential(name))
+            plain = [name for name in changes if name not in credentials]
+            added = [name for name in plain if name not in recorded]
+            return _EnvironmentChange(
+                description=f"Compared with trial {trial.number}: "
+                f"{capped_listing(list(changes.values()))}.",
+                restore={name: recorded[name] for name in plain if name in recorded},
+                unset=tuple(name for name in added if name not in BASE_INHERITED_ENV),
+                list_again=tuple(
+                    name for name in plain if name in recorded and name not in current.compared
+                ),
+                stop_listing=tuple(name for name in added if name in BASE_INHERITED_ENV),
+                credentials=credentials,
+            )
+    return _NO_ENVIRONMENT_CHANGE
 
 
-def _recorded_environment_step(
-    restore: Mapping[str, str], unset: Sequence[str], purpose: str
-) -> str:
-    """Name the run that gets a recorded trainer environment back.
+def _listed_names(names: Sequence[str]) -> str:
+    """Join variable names, each in backticks.
+
+    :param Sequence[str] names: The names.
+    :return str: Such as ```PATH`, `HOME```.
+    """
+    return ", ".join(f"`{name}`" for name in names)
+
+
+def _recorded_environment_step(change: _EnvironmentChange, purpose: str) -> str:
+    """Name the config edit and run that get a recorded trainer environment back.
 
     The difference names only the entries of a search path that differ, so the command prefix
-    carries each recorded value whole and uses ``env -u`` to remove newly added variables.
+    carries each recorded value whole and uses ``env -u`` to remove newly added variables. A
+    credential-looking name is moved to pass-through instead, which needs no value, and a name
+    the config listed or unlisted is listed again or no longer.
 
-    :param Mapping[str, str] restore: Recorded values the run needs again, by name.
-    :param Sequence[str] unset: Variables the recorded environment lacks.
+    :param _EnvironmentChange change: The difference, with at least one name.
     :param str purpose: What that run achieves, such as ``to continue this study``.
     :return str: Such as ``Run with the recorded `PATH` to continue this study (prefix the
         command with `env PATH=/opt/venv/bin:/usr/bin`)``.
     """
+    actions = []
+    if change.credentials:
+        actions.append(f"move {_listed_names(change.credentials)} to execution.passthrough_env")
+    if change.list_again:
+        actions.append(f"list {_listed_names(change.list_again)} in execution.inherit_env again")
+    if change.stop_listing:
+        actions.append(
+            f"stop listing {_listed_names(change.stop_listing)} in execution.inherit_env"
+        )
     parts = []
-    if restore:
-        parts.append("with the recorded " + ", ".join(f"`{name}`" for name in restore))
-    if unset:
-        parts.append("without " + ", ".join(f"`{name}`" for name in unset))
-    step = f"Run {' and '.join(parts)} {purpose}"
+    if change.restore:
+        parts.append(f"with the recorded {_listed_names(list(change.restore))}")
+    if change.unset:
+        parts.append(f"without {_listed_names(change.unset)}")
+    if parts:
+        actions.append(f"run {' and '.join(parts)}")
+    joined = " and ".join([", ".join(actions[:-1]), actions[-1]] if len(actions) > 1 else actions)
+    step = f"{joined[:1].upper()}{joined[1:]} {purpose}"
+    if not parts:
+        return step
     # The process environment permits names such as TRAIN.MODE that a shell cannot assign.
     prefix = ["env"]
-    for name in unset:
+    for name in change.unset:
         prefix.extend(("-u", shell_word(name)))
-    if any(name.startswith("-") for name in restore):
+    if any(name.startswith("-") for name in change.restore):
         prefix.append("--")
-    prefix.extend(shell_word(f"{name}={value}") for name, value in restore.items())
+    prefix.extend(shell_word(f"{name}={value}") for name, value in change.restore.items())
     return f"{step} (prefix the command with `{' '.join(prefix)}`)"
 
 
-def _environment_cohort_remediation(restore: Mapping[str, str], unset: Sequence[str]) -> str:
+def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
     """Name the way back to a study's recorded environment, or the way out of it.
 
-    :param Mapping[str, str] restore: Recorded values the run needs again, by name.
-    :param Sequence[str] unset: Variables the recorded environment lacks.
+    :param _EnvironmentChange change: The difference from the recorded environment.
     :return str: The step that continues the study and the one that starts a fresh study.
     """
     way_back = (
-        _recorded_environment_step(restore, unset, "to continue this study")
-        if restore or unset
+        _recorded_environment_step(change, "to continue this study")
+        if change.named
         else "Run in the environment that created this study to continue it"
     )
-    return f"{way_back}, or {FRESH_STUDY}."
+    # A variable the trials ran without, as when inherit_env newly lists it, may be one the
+    # trainer now needs; pass-through hands it over without comparing it.
+    hand_over = (
+        f"move {_listed_names(change.unset)} to execution.passthrough_env if "
+        f"{'its value does' if len(change.unset) == 1 else 'their values do'} not change "
+        "results, "
+        if change.unset
+        else ""
+    )
+    return f"{way_back}, {hand_over}or {FRESH_STUDY}."
 
 
 def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdentity) -> None:
     """Refuse to allocate into a different or unknown environment cohort.
+
+    Each trial is compared as the current config would compare it: names the config passes
+    through are left out of the recorded mapping, which a trial that never launched shares
+    with any trial recorded under the same digest.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
@@ -1267,6 +1363,12 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
     trials = study.get_trials(deepcopy=False)
     if not trials:
         return
+    mappings: dict[str, dict[str, str]] = {}
+    for trial in trials:
+        digest = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
+        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
+        if isinstance(digest, str) and mapping is not None:
+            mappings[digest] = mapping
     missing: list[int] = []
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
@@ -1275,6 +1377,9 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
         if environment is None:
             missing.append(trial.number)
             continue
+        mapping = mappings.get(environment)
+        if mapping is not None:
+            environment = current.comparable_digest(mapping)
         recorded.add(environment)
         if environment != current.digest:
             elsewhere.append(trial)
@@ -1284,18 +1389,18 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
             f"semantic trainer-environment identity: {missing}.",
         )
     if recorded != {current.digest}:
-        difference, restore, unset = _environment_difference(current, elsewhere)
+        change = _environment_difference(current, elsewhere)
         cohorts = (
             ""
-            if restore or unset
+            if change.named
             else f" ({', '.join(sorted(short_digest(digest) for digest in recorded))}; this run "
             f"composes {short_digest(current.digest)})"
         )
         raise StudyFingerprintMismatchError(
             f"Study {study.study_name!r} ran its trials under a different trainer "
-            f"environment{cohorts}. {difference}",
+            f"environment{cohorts}. {change.description}",
             action=OperatorAction.FIX_CONFIG,
-            remediation=_environment_cohort_remediation(restore, unset),
+            remediation=_environment_cohort_remediation(change),
         )
 
 
@@ -1448,17 +1553,16 @@ def _is_executable_file(path: Path) -> bool | None:
 
 def _recorded_environment(
     current: EnvironmentIdentity, studies: Sequence[optuna.Study]
-) -> tuple[dict[str, str], list[str]]:
+) -> _EnvironmentChange:
     """Return what gets the latest differing environment the studies' trials recorded back.
 
     :param EnvironmentIdentity current: The environment this invocation composes.
     :param Sequence[optuna.Study] studies: Existing studies of the experiment, in phase order.
-    :return tuple[dict[str, str], list[str]]: Recorded values to restore by name, and the
-        added names to unset; both empty when every recorded environment matches.
+    :return _EnvironmentChange: The difference; it names nothing when every recorded
+        environment matches.
     """
     trials = [trial for study in studies for trial in study.get_trials(deepcopy=False)]
-    _, restore, unset = _environment_difference(current, trials)
-    return restore, unset
+    return _environment_difference(current, trials)
 
 
 def _on_path(program: str, path: str, cwd: Path) -> bool:
@@ -1480,7 +1584,7 @@ def _trial_program_refusal(
     path: str | None,
     cwd: Path,
     path_from_config: bool = False,
-    recorded: tuple[Mapping[str, str], Sequence[str]] | None = None,
+    recorded: _EnvironmentChange | None = None,
 ) -> tuple[str, str] | None:
     """Judge whether the shell that runs a trial command can find its program.
 
@@ -1494,8 +1598,8 @@ def _trial_program_refusal(
         written with a ``/``.
     :param Path cwd: Directory the trainer starts in, which relative paths resolve against.
     :param bool path_from_config: Whether the config's ``env`` sets ``PATH``.
-    :param tuple[Mapping[str, str], Sequence[str]] | None recorded: Recorded values to restore
-        and names to unset (:func:`_recorded_environment`), or ``None`` without a study.
+    :param _EnvironmentChange | None recorded: The difference from the latest recorded
+        environment (:func:`_recorded_environment`), or ``None`` without a study.
     :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when found or unjudgeable.
     """
     text = command
@@ -1529,10 +1633,9 @@ def _trial_program_refusal(
     )
     missing = f"The trial command's program {program!r} is not on the trainer's PATH"
     if not path_from_config and recorded is not None:
-        restore, unset = recorded
-        earlier = restore.get("PATH")
+        earlier = recorded.restore.get("PATH")
         if earlier is not None and _on_path(program, earlier, cwd):
-            step = _recorded_environment_step(restore, unset, "to continue this experiment")
+            step = _recorded_environment_step(recorded, "to continue this experiment")
             return (
                 f"{missing}, but is on the `PATH` this experiment's trials ran under.",
                 f"{step}, or put {program!r} on {source}.",

@@ -16,7 +16,7 @@ from pydantic.main import IncEx
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS
 from phasesweep.config.composition import effective_inherited, parent_layer
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment, Phase, looks_like_credential
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.growth import _GrowthVerdict, _search_space_growth, describe_gains
@@ -75,20 +75,23 @@ class ExecutionIdentity(TypedDict):
     """The execution context a fingerprint covers."""
 
     cwd: str
-    inherit_env: str | list[str]
-    passthrough_env: list[str]
+    inherit_env: Literal["all", "none or a list"]
 
 
 def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
     """Return the execution-context payload a fingerprint covers.
 
+    Of the environment contract it holds only what the cohort comparison cannot see: whether
+    ``inherit_env: all`` hands the trainer the whole shell. The cohort compares the listed
+    names' values, adding or removing one included, and pass-through names are declared not to
+    matter, so neither list is fingerprinted. The value is worded for the refusal that names it.
+
     :param Experiment experiment: The experiment.
-    :return ExecutionIdentity: Resolved cwd, environment inheritance and pass-through names.
+    :return ExecutionIdentity: Resolved cwd and whether every ambient variable is inherited.
     """
     return {
         "cwd": str(experiment.execution.resolved_cwd() or Path.cwd().resolve()),
-        "inherit_env": experiment.execution.inherit_env_contract(),
-        "passthrough_env": list(experiment.execution.effective_passthrough_env()),
+        "inherit_env": "all" if experiment.execution.inherit_env == "all" else "none or a list",
     }
 
 
@@ -402,6 +405,7 @@ def _phase_fingerprint(
 
 
 _ABSENT = object()
+_HIDDEN = object()
 _MAX_REPORTED_CHANGES = 10
 _MAX_REPORTED_VALUE_CHARS = 80
 _REPORTED_VALUE_LEAD_CHARS = 24
@@ -437,11 +441,14 @@ def _changed_payload_keys(
 def _render_value(value: object) -> str:
     """Render one side of a changed key as compact JSON.
 
-    :param object value: Payload value, or ``_ABSENT``.
-    :return str: The JSON text; ``<absent>`` stands for a missing key.
+    :param object value: Payload value, ``_ABSENT`` or ``_HIDDEN``.
+    :return str: The JSON text; ``<absent>`` stands for a missing key, ``<hidden>`` for a
+        credential's value.
     """
     if value is _ABSENT:
         return "<absent>"
+    if value is _HIDDEN:
+        return "<hidden>"
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -513,6 +520,27 @@ def format_changed_keys(changes: Sequence[tuple[str, object, object]]) -> str:
         old_text, new_text = _render_changed_values(old, new)
         rendered.append(f"{path}: {old_text} -> {new_text}")
     return capped_listing(rendered)
+
+
+def _hide_credentials(
+    changes: Sequence[tuple[str, object, object]],
+) -> list[tuple[str, object, object]]:
+    """Replace the values of configured ``env`` entries whose names look like credentials.
+
+    A refusal reaches terminals, logs and agent transcripts, so it names such an entry and
+    says whether it was added, removed or changed, never its value.
+
+    :param Sequence[tuple[str, object, object]] changes: Paths with recorded and current values.
+    :return list[tuple[str, object, object]]: The same changes, such values ``_HIDDEN``.
+    """
+    hidden = []
+    for path, old, new in changes:
+        head, _, name = path.partition(".")
+        if head == "env" and looks_like_credential(name):
+            old = old if old is _ABSENT else _HIDDEN
+            new = new if new is _ABSENT else _HIDDEN
+        hidden.append((path, old, new))
+    return hidden
 
 
 def restore_or_rename_step(phase: Phase, *, recorded: str) -> str:
@@ -879,7 +907,7 @@ def _mismatch_refusal(
             f"{short_digest(canonical_json_sha256(payload))})."
         )
     else:
-        found = f". Changed: {format_changed_keys(changes)}."
+        found = f". Changed: {format_changed_keys(_hide_credentials(changes))}."
         if refused is not None:
             found += f" {refused[0]}"
             way_forward = refused[1]

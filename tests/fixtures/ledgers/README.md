@@ -14,7 +14,7 @@ Use `golden_publication` for a temporary copy of the published tree and its gene
 
 | Fixture | Backend | Study schema | Binding schema | `tree` verdict | `ledger-only` verdict |
 | --- | --- | --- | --- | --- | --- |
-| `current-journal` | journal | 29 | 38 | ok | ok |
+| `current-journal` | journal | 30 | 38 | ok | ok |
 
 `tree` reads the artifact root after relocating its bindings. Its generation has a schema 6 `reproducibility.json` with `visible_params_at_launch: null`. `ledger-only` points the same journal at a workdir that has never existed. The format scan passes. The journal's studies still belong to their original artifact root, so the matrix expects `study-absent` from CLI `status`, `status --trials` and `show-winners`, and `study-owned-elsewhere` from dry runs and MCP recovery preflight. The table shows the verdicts before these path-specific expectations.
 

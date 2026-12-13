@@ -244,6 +244,24 @@ def test_passthrough_token_rotation_resumes_persistent_study(
 
 
 @pytest.mark.integration
+def test_a_changed_configured_credential_is_named_without_its_values(tmp_path: Path) -> None:
+    """A changed-config refusal names an ``env`` entry that looks like a credential, hiding both values."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, env={"PS_API_KEY": "first-made-up-key"}, n_trials=1
+    )
+    run_experiment(experiment)
+    rotated = experiment.model_copy(update={"env": {"PS_API_KEY": "second-made-up-key"}})
+
+    with pytest.raises(StudyFingerprintMismatchError) as caught:
+        run_experiment(_with_trial_target(rotated, 2))
+
+    message = str(caught.value)
+    assert "Changed: env.PS_API_KEY: <hidden> -> <hidden>." in message
+    assert "made-up-key" not in message
+
+
+@pytest.mark.integration
 def test_populated_study_without_environment_identity_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
