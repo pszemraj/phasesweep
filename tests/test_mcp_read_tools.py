@@ -47,6 +47,7 @@ from phasesweep.mcp.errors import (
     CatalogError,
     NeverRunError,
     OutsideSweepCancelRefusedError,
+    PermissionDeniedError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
     RunsUnderAnotherRootError,
@@ -791,7 +792,12 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
         result_snapshot=complete["result_snapshot"],
     )
     queried_id = run_id if reference == "run" else handle.experiment_id
-    before = GetRunResultsResult.model_validate(app.winners(queried_id))
+    # An experiment id reads the sweep on disk only while that is newer than the MCP run, as
+    # it is while something holds the experiment's lock.
+    on_disk = reference == "experiment"
+    lock = load_experiment(config)
+    with _experiment_lock(lock) if on_disk else contextlib.nullcontext():
+        before = GetRunResultsResult.model_validate(app.winners(queried_id))
     assert before.phases[0].params["lr"] != "<redacted>"
 
     def revoke_during_comparison(
@@ -819,7 +825,8 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
     module = "phasesweep.mcp.tools" if reference == "run" else "phasesweep.engine.read"
     monkeypatch.setattr(f"{module}._recorded_config_matches", revoke_during_comparison)
 
-    results = GetRunResultsResult.model_validate(app.winners(queried_id))
+    with _experiment_lock(lock) if on_disk else contextlib.nullcontext():
+        results = GetRunResultsResult.model_validate(app.winners(queried_id))
 
     assert results.result_source == (
         "frozen_run_snapshot" if reference == "run" else "current_shared_study"
@@ -974,7 +981,7 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     visible: tuple[str, ...],
     visible_in_fresh_state: tuple[str, ...],
 ) -> None:
-    """Experiment-ID reads keep the publication's cap while run-ID reads use each run's policy."""
+    """Reads of the sweep on disk keep the publication's cap while run reads use each run's policy, and an experiment id names whichever of the two is newest."""
     trainer = write_constant_trainer(tmp_path)
     phase = Phase(
         name="p",
@@ -1035,7 +1042,11 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     assert replay.represented_generation_id == run_id
     assert replay.run_wrote_generation is False
     assert replay.phases[0].params == published.params
-    assert fresh.winners(run_id="srv")["phases"][0]["params"] == expected_fresh
+    # The replay is now the experiment's newest activity, so its id reads the replay.
+    assert fresh.winners(run_id="srv")["phases"][0]["params"] == published.params
+    # The sweep on disk, read while a writer holds its lock, keeps the publication's cap.
+    with _experiment_lock(experiment):
+        assert fresh.winners(run_id="srv")["phases"][0]["params"] == expected_fresh
 
     fresh_store.config_snapshot_path(replay_id).unlink()
     unbound = GetRunResultsResult.model_validate(fresh.winners(run_id=replay_id))
@@ -1326,6 +1337,22 @@ def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapsh
 
     assert app.latest_run("srv")["run"]["run_id"] == "srv"
     assert app.status(run_id=run_id)["result_source"] == "frozen_run_snapshot"
+
+
+def test_an_experiment_id_names_the_newest_mcp_run_when_no_cli_sweep_is_newer(
+    tmp_path: Path,
+) -> None:
+    """An experiment id reads and cancels what get_latest_run reports, so a run this server launched is never described as a sweep the operator started."""
+    run_id, _trainer, _config, catalog = _record_published_run_snapshot(tmp_path)
+    app, _registry, _store = make_mcp_app(catalog)
+
+    assert app.latest_run("srv")["run"]["run_id"] == run_id
+    status = app.status(run_id="srv")
+    assert (status["run"]["run_id"], status["result_source"]) == (run_id, "frozen_run_snapshot")
+    assert app.winners(run_id="srv")["run_id"] == run_id
+    # The catalog entry allows no cancellation, which only a run's own handle is asked.
+    with pytest.raises(PermissionDeniedError):
+        app.cancel("srv")
 
 
 def _launch_after_cli_sweep(

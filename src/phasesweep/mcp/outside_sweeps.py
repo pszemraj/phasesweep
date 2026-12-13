@@ -1,8 +1,9 @@
 """Read an experiment's sweep that no MCP run record describes, such as one ``phasesweep run`` started.
 
-A tool's run reference equal to a catalog experiment id names that experiment's sweep on disk.
+A tool's run reference equal to a catalog experiment id names that experiment's sweep on disk
+whenever that, not an MCP run, is the experiment's newest activity (:func:`newest_outside_sweep`).
 The catalog refuses ids that end like a minted run id, so such a reference never also names a
-run. Its state comes from what CLI ``status`` reads, the experiment lock and the
+run. The sweep's state comes from what CLI ``status`` reads, the experiment lock and the
 current-generation pointer, and its results from the same live read an MCP run gets, on the
 generation the pointer names and with that generation's own recorded config.
 """
@@ -74,9 +75,10 @@ _OUTCOME_STATES: dict[OutsideSweepOutcome, RunState] = {
 
 
 def outside_sweep_entry(registry: Registry, reference: str) -> RegisteredExperiment | None:
-    """Resolve a tool's run reference: a catalog experiment id names that experiment's sweep on disk.
+    """Resolve a tool's run reference: a catalog experiment id names that experiment, not a run.
 
-    This is the one rule that tells the two apart; any other reference is a run id.
+    This is the one rule that tells the two apart; any other reference is a run id. Whether the
+    experiment's sweep on disk or its newest MCP run answers is :func:`newest_outside_sweep`'s.
 
     :param Registry registry: The catalog this call serves.
     :param str reference: The ``run_id`` argument.

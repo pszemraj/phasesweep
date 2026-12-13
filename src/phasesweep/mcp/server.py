@@ -87,8 +87,8 @@ RunId = Annotated[
     Field(
         description=(
             f"Run id returned by {TOOL_LAUNCH_RUN} or {TOOL_GET_LATEST_RUN}. An experiment id "
-            "reads that experiment's sweep on disk as one the operator started, such as with "
-            f"`phasesweep run`; pass it only when {TOOL_GET_LATEST_RUN} returned it as run.run_id."
+            f"names the run {TOOL_GET_LATEST_RUN} would return for it: its newest MCP run, or a "
+            "sweep started outside MCP, such as with `phasesweep run`, when that is newer."
         ),
         pattern=SAFE_NAME_JSON_PATTERN,
     ),

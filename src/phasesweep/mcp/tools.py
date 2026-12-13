@@ -502,11 +502,12 @@ class PhaseSweepMCP:
     def status(self, run_id: str) -> JsonObject:
         """Return one run's per-phase progress, winner presence and process state.
 
-        :param str run_id: Run id, or a catalog experiment id for its sweep on disk.
+        :param str run_id: Run id, or a catalog experiment id (:meth:`_run_reference`).
         :return JsonObject: The path-free status payload.
         """
         registry, refusal = self._refresh_registry()
-        if (entry := outside_sweep_entry(registry, run_id)) is not None:
+        entry, run_id = self._run_reference(registry, run_id)
+        if entry is not None:
             with self._naming_runs_elsewhere(entry.id):
                 result = outside_status(entry)
             result["catalog_status"] = self._catalog_status(refusal)
@@ -548,7 +549,7 @@ class PhaseSweepMCP:
 
         A read already running when the deadline passes is not interrupted.
 
-        :param str run_id: Run id, or a catalog experiment id for its sweep on disk.
+        :param str run_id: Run id, or a catalog experiment id (:meth:`_run_reference`).
         :param int timeout_seconds: Longest wait; the tool's input schema bounds it to the
             ``AWAIT_*`` range.
         :return JsonObject: The status payload plus ``changed`` and ``reason``.
@@ -715,6 +716,32 @@ class PhaseSweepMCP:
             return "none"
         return entry.visible_params if entry.artifact_root == root else "none"
 
+    def _run_reference(
+        self, registry: Registry, run_id: str
+    ) -> tuple[RegisteredExperiment | None, str]:
+        """Resolve a tool's ``run_id`` argument, reading an experiment id as ``get_latest_run`` does.
+
+        An experiment id names the experiment's newest activity. When that is the newest MCP
+        run, the call proceeds under that run's own id, so a run this server launched is read
+        from its own record, stopped by its own handle and never described as a sweep the
+        operator started.
+
+        :param Registry registry: The catalog this call serves.
+        :param str run_id: The ``run_id`` argument.
+        :raises CatalogEntryInvalidError: The reference names a catalog entry that failed to load.
+        :raises LockProbeUnavailableError: Telling the two apart needs a lock probe that cannot
+            run.
+        :return tuple[RegisteredExperiment | None, str]: The entry whose sweep on disk the call
+            addresses, or ``None`` with the run id to use.
+        """
+        entry = outside_sweep_entry(registry, run_id)
+        if entry is None:
+            return None, run_id
+        handle = self._runs.latest_run_for(entry.id, entry.artifact_root)
+        if handle is not None and newest_outside_sweep(self._runs, handle, entry) is None:
+            return None, handle.run_id
+        return entry, run_id
+
     @contextlib.contextmanager
     def _naming_runs_elsewhere(self, experiment_id: str) -> Iterator[None]:
         """Replace "never run" for an ID whose MCP runs wrote to another artifact root.
@@ -737,11 +764,12 @@ class PhaseSweepMCP:
     def winners(self, run_id: str) -> JsonObject:
         """Return a run's phase winners under its parameter visibility policy.
 
-        :param str run_id: Run id, or a catalog experiment id for its sweep on disk.
+        :param str run_id: Run id, or a catalog experiment id (:meth:`_run_reference`).
         :return JsonObject: The path-free winners payload.
         """
         registry, refusal = self._refresh_registry()
-        if (entry := outside_sweep_entry(registry, run_id)) is not None:
+        entry, run_id = self._run_reference(registry, run_id)
+        if entry is not None:
             with self._naming_runs_elsewhere(entry.id):
                 result = outside_winners(
                     entry, lambda: self._current_visible_params(entry.id, entry.artifact_root)
@@ -976,7 +1004,7 @@ class PhaseSweepMCP:
         Trial groups are separate from the runner's, so cleanup is confirmed only by the
         runner's own terminal status or by recovery.
 
-        :param str run_id: Run id, or a catalog experiment id for its sweep on disk.
+        :param str run_id: Run id, or a catalog experiment id (:meth:`_run_reference`).
         :raises CatalogEntryInvalidError: The id names a catalog entry that failed to load.
         :raises UnknownRunError: The run has no records.
         :raises McpToolError: Records exist but no handle can be read.
@@ -993,7 +1021,8 @@ class PhaseSweepMCP:
         """
         # A refused reread keeps the last valid catalog, so a typo cannot strand a live run.
         registry, _refusal = self._refresh_registry()
-        if (entry := outside_sweep_entry(registry, run_id)) is not None:
+        entry, run_id = self._run_reference(registry, run_id)
+        if entry is not None:
             # As the reads do, so an experiment that never ran is not called a sweep on disk.
             with self._naming_runs_elsewhere(entry.id):
                 sweep = probe_outside_sweep(entry)
