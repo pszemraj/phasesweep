@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import signal
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep import run_experiment
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine.fingerprints import _execution_identity
@@ -24,16 +26,22 @@ from tests.mcp_helpers import (
     patch_popen_capture,
     runner_argv,
     runner_main,
+    stage_dead_run,
     write_mcp_catalog,
 )
-from tests.recovery_helpers import PhasesweepRuns
+from tests.recovery_helpers import PhasesweepRuns, recover_run_cli
 
 #: Raises the depth phase's budget by one trial over the config's two.
 _TOP_UP = ("--set", "phases[depth].n_trials=3")
 
 
 def _config_text(
-    *, experiment: str = "t", storage: str = "auto", execution: str = "cwd: .", env: str = ""
+    *,
+    experiment: str = "t",
+    storage: str = "auto",
+    execution: str = "cwd: .",
+    env: str = "",
+    workdir: str = "./runs",
 ) -> str:
     """Spell a config that names its tree, trainer and ledger relative to itself.
 
@@ -41,13 +49,14 @@ def _config_text(
     :param str storage: The ``storage`` value.
     :param str execution: The body of the ``execution`` block, one line.
     :param str env: Extra top-level YAML, such as an ``env`` block.
+    :param str workdir: The ``workdir`` value, defaults to ``./runs`` beside the config.
     :return str: The YAML text.
     """
     return f"""\
 experiment: {experiment}
 storage: "{storage}"
 provenance: {{revision: moved-tree-v1}}
-workdir: ./runs
+workdir: {workdir}
 execution: {{{execution}}}
 {env}trial_command: "{sys.executable} train.py --config {{config_path}}"
 trainer_config:
@@ -351,9 +360,7 @@ def test_an_unset_cwd_follows_the_moved_project_but_not_another_directory(
     refused = _refused(_phasesweep(tmp_path, "run", str(new / "experiment.yaml"), *_TOP_UP))
 
     assert 'Changed: execution.cwd: "." -> "' in refused
-    assert (
-        "run from the recorded directory (a relative one is under the directory holding" in refused
-    )
+    assert f"run from {new}, or set execution.cwd to it." in refused
 
 
 @pytest.mark.integration
@@ -406,3 +413,112 @@ def test_mcp_reads_a_run_whose_project_moved_with_its_catalog_entry(
     assert handle is not None and handle.artifact_root == str(old / "runs" / "t")
     assert handle_in_tree(handle, str(new / "runs" / "t"))
     assert not handle_in_tree(handle, str(tmp_path / "elsewhere" / "runs" / "t"))
+
+
+def _trainer_notice(old: Path, new: Path) -> str:
+    """Spell the one-line notice a write prints after the trainer directory moved.
+
+    :param Path old: Trainer directory before the move.
+    :param Path new: Trainer directory after it.
+    :return str: The notice.
+    """
+    return f"Trainer directory moved from {old} to {new}; the study now records the new place."
+
+
+@pytest.mark.integration
+def test_a_project_moved_away_from_its_outside_workdir_continues_and_says_so_once(
+    tmp_path: Path,
+) -> None:
+    """With ``workdir`` outside the project, a moved project tops up; ``status`` before that writes nothing."""
+    old = tmp_path / "a" / "proj"
+    config = _project(old, tmp_path / "gate", workdir=str(tmp_path / "data" / "runs"))
+    _ok(_phasesweep(old, "run", str(config)))
+    journal = tmp_path / "data" / "runs" / "t" / "study.journal"
+    new = tmp_path / "b" / "proj"
+    new.parent.mkdir()
+    old.rename(new)
+
+    recorded = journal.read_bytes()
+    status = _ok(_phasesweep(new, "status", "experiment.yaml"))
+    assert journal.read_bytes() == recorded
+    assert "Trainer directory moved" not in status and "different config" not in status
+    first = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    assert first.count(_trainer_notice(old, new)) == 1
+    assert "1 trial to run" in first and "2 already finished" in first
+    again = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    assert "Trainer directory moved" not in again and "nothing to run" in again
+
+
+@pytest.mark.integration
+def test_an_experiment_built_in_python_follows_its_moved_trainer_directory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An Experiment built in Python continues after its trainer directory moved, saying so once."""
+    old = tmp_path / "a" / "proj"
+    config = _project(old, tmp_path / "gate", workdir=str(tmp_path / "data" / "runs"))
+    run_experiment(Experiment.model_validate(load_experiment(config).model_dump()))
+    new = tmp_path / "b" / "proj"
+    new.parent.mkdir()
+    old.rename(new)
+    moved = load_experiment(new / "experiment.yaml").model_dump()
+    moved["phases"][0]["n_trials"] = 3
+    caplog.set_level(logging.INFO)
+
+    run_experiment(Experiment.model_validate(moved))
+    assert caplog.text.count(_trainer_notice(old, new)) == 1
+    caplog.clear()
+    run_experiment(Experiment.model_validate(moved))
+    assert "Trainer directory moved" not in caplog.text
+
+
+@pytest.mark.integration
+def test_a_trainer_started_beside_its_still_present_directory_is_refused_with_that_directory(
+    tmp_path: Path,
+) -> None:
+    """A recorded trainer directory that still exists is another start, and the fix names it."""
+    project = tmp_path / "proj"
+    config = _project(project, tmp_path / "gate", workdir=str(tmp_path / "data" / "runs"))
+    _ok(_phasesweep(project, "run", str(config)))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    refused = _refused(
+        _phasesweep(project, "run", str(config), "--set", f"execution.cwd={elsewhere}")
+    )
+
+    assert "Changed: execution.cwd:" in refused and 'elsewhere".' in refused
+    assert f"fix: Restore execution.cwd to {project}, or set a new `experiment` name" in refused
+
+
+@pytest.mark.integration
+def test_recover_run_after_a_move_needs_the_catalog_and_never_touches_the_old_place(
+    tmp_path: Path, runs: PhasesweepRuns
+) -> None:
+    """An interrupted MCP run is refused with a step after a move, recovered with ``--catalog``, and the old path stays absent."""
+    gate = tmp_path / "gate"
+    old = tmp_path / "a" / "proj"
+    config = _project(old, gate)
+    (gate / "hold-1").touch()
+    runs.interrupt_when(
+        config, (gate / "reached-1").exists, signal.SIGINT, waiting_for="trial 1 started"
+    )
+    (gate / "hold-1").unlink()
+    (generation,) = (path.name for path in (old / "runs" / "t" / "generations").iterdir())
+    _app, registry, store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
+    stage_dead_run(store, generation, config, "srv", cleanup_uncertain=False)
+    new = tmp_path / "b" / "proj"
+    new.parent.mkdir()
+    old.rename(new)
+    catalog = write_mcp_catalog(tmp_path, {"srv": new / "experiment.yaml"}, filename="moved.yaml")
+
+    refused = recover_run_cli(registry.state_dir, generation, confirm=True)
+    assert refused.exit_code != 0, refused.output
+    text = " ".join(refused.output.split())
+    assert f"config {old / 'experiment.yaml'} no longer exists" in text
+    assert "--catalog CATALOG" in text
+    assert not old.exists()
+
+    recovered = recover_run_cli(registry.state_dir, generation, confirm=True, catalog=catalog)
+    assert recovered.exit_code == 0, recovered.output
+    assert not old.exists()
+    assert store.status_path(generation).exists()

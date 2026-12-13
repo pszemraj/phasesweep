@@ -23,8 +23,10 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import (
+    _execution_identity,
     _experiment_semantic_fingerprint,
     _recorded_config_matches,
+    judged_as_recorded,
 )
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
 from phasesweep.engine.paths import (
@@ -285,7 +287,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             # Before its summary exists, the generation's own config is the producing one.
             plan_length = len(snapshot.status.result_phase_plan)
             matches = _recorded_config_matches(
-                catalog_experiment,
+                judged_as_recorded(catalog_experiment, _execution_identity(experiment)["cwd"]),
                 _experiment_semantic_fingerprint(experiment, phase_count=plan_length),
                 phase_count=plan_length,
             )

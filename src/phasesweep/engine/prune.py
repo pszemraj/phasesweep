@@ -50,7 +50,7 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import (
     read_every_phase_study,
-    record_tree_move,
+    record_moves,
     resolved_ledger_path,
     validate_ledger,
 )
@@ -915,7 +915,7 @@ def prune_trial_directories(
 ) -> PrunePlan:
     """Delete the directories :func:`plan_prune` finds again under the experiment lock.
 
-    Like a run, it first records where a moved tree now is.
+    Like a run, it first records where a moved tree or trainer directory now is.
 
     :param Experiment experiment: Current config.
     :param Callable[[PrunePlan], None] planned: Told the plan before anything is deleted.
@@ -927,7 +927,7 @@ def prune_trial_directories(
     :return PrunePlan: The plan that was carried out.
     """
     with _experiment_lock(experiment):
-        record_tree_move(validate_ledger(experiment))
+        record_moves(validate_ledger(experiment))
         plan = plan_prune(experiment)
         planned(plan)
         for phase in plan.phases:

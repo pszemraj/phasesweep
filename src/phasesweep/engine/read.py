@@ -40,6 +40,7 @@ from phasesweep.engine.fingerprints import (
     _execution_identity,
     _experiment_semantic_fingerprint,
     _recorded_config_matches,
+    judged_as_recorded,
     with_trainer_directory,
 )
 from phasesweep.engine.growth import recorded_growth
@@ -376,22 +377,23 @@ def _judging_config(
     With ``execution.cwd`` unset the fingerprint holds the directory the trainer ran in, which
     for a read would be wherever the read runs, though that changes no trial, config or winner.
     So a read takes the directory the generation recorded; ``run`` keeps its own invocation
-    directory, where its trainer would run.
+    directory, where its trainer would run. A recorded directory that moved is taken as well
+    (:func:`judged_as_recorded`), as ``run`` continues in the new one.
 
     :param Experiment comparison: The current config.
     :param Callable[[str], Experiment] load: Loads a generation's config snapshot, which records
         the trainer directory as the study identity names it.
     :param str generation_id: Generation whose fingerprint the config is compared with.
-    :return Experiment: ``comparison``, with the recorded directory when its own is unset and
-        the snapshot loads.
+    :return Experiment: ``comparison``, with the recorded directory when its own is unset or the
+        recorded one moved and the snapshot loads.
     """
-    if comparison.execution.cwd is not None:
-        return comparison
     try:
         recorded = _execution_identity(load(generation_id))["cwd"]
     except WinnerIntegrityError:
         return comparison
-    return with_trainer_directory(comparison, recorded)
+    if comparison.execution.cwd is None:
+        return with_trainer_directory(comparison, recorded)
+    return judged_as_recorded(comparison, recorded)
 
 
 def _identity_judge(experiment: Experiment, latest_generation_id: str | None) -> Experiment:

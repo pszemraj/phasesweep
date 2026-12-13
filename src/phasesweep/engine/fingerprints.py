@@ -146,6 +146,88 @@ def with_trainer_directory(experiment: Experiment, identity: str) -> Experiment:
     return experiment.model_copy(update={"execution": execution})
 
 
+def moved_trainer_directory(experiment: Experiment, recorded: object) -> str | None:
+    """Name a recorded trainer directory that was moved, renamed or deleted since it was recorded.
+
+    Like a tree whose recorded root holds no binding any more, a recorded absolute directory
+    that is not the current one and no longer exists cannot be started in again, so its study
+    continues in the current one. One that still exists is a different start and is judged as
+    such. A relative name follows the project by itself and is never a move.
+
+    :param Experiment experiment: The current config.
+    :param object recorded: The trainer directory a record names, as
+        :func:`_trainer_directory_identity` gave it.
+    :return str | None: The recorded directory when it moved, else ``None``.
+    """
+    if not isinstance(recorded, str) or not Path(recorded).is_absolute():
+        return None
+    if recorded == _trainer_directory_identity(experiment) or Path(recorded).exists():
+        return None
+    return recorded
+
+
+def judged_as_recorded(experiment: Experiment, recorded: object) -> Experiment:
+    """Return the config a record is judged with: in its own trainer directory when that moved.
+
+    A moved directory accounts for nothing a trial measured, so a record made there is compared
+    as if the trainer still ran there, and its stored fingerprints stay comparable.
+
+    :param Experiment experiment: The current config.
+    :param object recorded: The trainer directory the record names.
+    :return Experiment: ``experiment``, or a copy in the recorded directory when it moved.
+    """
+    moved = moved_trainer_directory(experiment, recorded)
+    return experiment if moved is None else with_trainer_directory(experiment, moved)
+
+
+def trainer_moved_notice(recorded: str, experiment: Experiment) -> str:
+    """Say once that a study's trainer directory moved and the study now records the new one.
+
+    :param str recorded: The directory the study recorded.
+    :param Experiment experiment: The current config, naming the new directory.
+    :return str: The notice.
+    """
+    return (
+        f"Trainer directory moved from {recorded} to {trainer_directory(experiment)}; "
+        "the study now records the new place."
+    )
+
+
+def record_trainer_move(study: optuna.Study, experiment: Experiment) -> str | None:
+    """Record the current trainer directory in a study whose identity names a moved one.
+
+    :param optuna.Study study: A live study.
+    :param Experiment experiment: The current config.
+    :return str | None: The directory the study recorded before, when it moved; else ``None``.
+    """
+    record = _recorded_identity(study)
+    if record is None:
+        return None
+    moved = moved_trainer_directory(experiment, _recorded_trainer_directory(record))
+    if moved is None:
+        return None
+    payload = record["payload"]
+    execution = json_object(payload["execution"])
+    current: JsonObject = {
+        **payload,
+        "execution": {**execution, "cwd": _trainer_directory_identity(experiment)},
+    }
+    _stamp_identity(
+        study, _identity_record(canonical_json_sha256(current), current, record["search_spaces"])
+    )
+    return moved
+
+
+def _recorded_trainer_directory(record: PhaseIdentityRecord) -> object:
+    """Read the trainer directory a study's identity records.
+
+    :param PhaseIdentityRecord record: The study's identity.
+    :return object: Its ``execution.cwd``, or ``None`` when the payload holds none.
+    """
+    execution = record["payload"].get("execution")
+    return execution.get("cwd") if isinstance(execution, dict) else None
+
+
 def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
     """Return the execution-context payload a fingerprint covers.
 
@@ -485,11 +567,32 @@ _MAX_REPORTED_CHANGES = 10
 _MAX_REPORTED_VALUE_CHARS = 80
 _REPORTED_VALUE_LEAD_CHARS = 24
 _RECORDED_VALUES = "the recorded value(s)"
-_CWD_FOLLOWS_INVOCATION = (
-    "execution.cwd is unset, so the trainer runs where phasesweep is started: run from the "
-    "recorded directory (a relative one is under the directory holding workdir), or set "
-    "execution.cwd to it."
-)
+
+
+def _recorded_cwd_step(
+    experiment: Experiment, changes: Sequence[tuple[str, object, object]]
+) -> str | None:
+    """Name the recorded trainer directory in the step of a refusal that changed it.
+
+    A refused change of directory is one whose recorded directory still exists (a moved one
+    continues), so naming it gives a step that can always be followed.
+
+    :param Experiment experiment: The current config, whose project directory anchors a
+        relative name.
+    :param Sequence[tuple[str, object, object]] changes: The changed keys with old and new values.
+    :return str | None: The step, or ``None`` when the trainer directory did not change.
+    """
+    recorded = next((old for path, old, _new in changes if path == "execution.cwd"), None)
+    if not isinstance(recorded, str):
+        return None
+    directory = with_trainer_directory(experiment, recorded).execution.cwd
+    if experiment.execution.cwd is None:
+        return (
+            "execution.cwd is unset, so the trainer runs where phasesweep is started: run from "
+            f"{directory}, or set execution.cwd to it."
+        )
+    others = _RECORDED_VALUES + " and " if len(changes) > 1 else ""
+    return restore_or_new_study(f"{others}execution.cwd to {directory}")
 
 
 def _changed_payload_keys(
@@ -808,6 +911,10 @@ def _judge_record(
         continue under.
     :return _IdentityVerdict: The current fingerprint and the record to write, if any.
     """
+    if record is not None:
+        # A read judges a moved trainer directory as the record's own; a run's claim has
+        # already recorded the new one (``record_trainer_move``).
+        experiment = judged_as_recorded(experiment, _recorded_trainer_directory(record))
     payload = _identity_payload(experiment, phase, inherited)
     fingerprint = canonical_json_sha256(payload)
     space = _payload_search_space(payload)
@@ -991,9 +1098,8 @@ def _mismatch_refusal(
     :return StudyFingerprintMismatchError: The refusal, naming the keys that changed.
     """
     changes = _changed_payload_keys(recorded, payload)
-    cwd_unset = experiment.execution.cwd is None and any(
-        path == "execution.cwd" for path, _old, _new in changes
-    )
+    cwd_step = _recorded_cwd_step(experiment, changes)
+    cwd_unset = experiment.execution.cwd is None and cwd_step is not None
     refused = None if growth is None else _growth_refusal(phase, growth)
     # Equal payloads with different digests: only the digests can be shown.
     if not changes:
@@ -1009,10 +1115,12 @@ def _mismatch_refusal(
             way_forward = refused[1]
         elif all(path.startswith("phase.") for path, _old, _new in changes):
             way_forward = restore_or_rename_step(phase, recorded=_RECORDED_VALUES)
+        elif cwd_step is not None:
+            way_forward = cwd_step
         else:
             way_forward = restore_or_new_study(_RECORDED_VALUES)
     return StudyFingerprintMismatchError(
         f"Study {study_name!r} was created with a different config{found}",
         action=OperatorAction.FIX_CONFIG if cwd_unset else None,
-        remediation=_CWD_FOLLOWS_INVOCATION if cwd_unset else way_forward,
+        remediation=cwd_step if cwd_unset and cwd_step is not None else way_forward,
     )

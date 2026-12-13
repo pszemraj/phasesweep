@@ -37,7 +37,11 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     WinnerIntegrityError,
 )
-from phasesweep.engine.fingerprints import _recorded_config_matches
+from phasesweep.engine.fingerprints import (
+    _execution_identity,
+    _recorded_config_matches,
+    judged_as_recorded,
+)
 from phasesweep.engine.locking import (
     BUSY_PROBE_ERRORS,
     probe_launch_locks,
@@ -715,6 +719,9 @@ class PhaseSweepMCP:
                 experiment = self._load_run_experiment(handle, config_dir)
         status = snapshot.status
         if source != "current_shared_study":
+            if comparison is not None and experiment is not None:
+                # The run is judged in the trainer directory it recorded when that one moved.
+                comparison = judged_as_recorded(comparison, _execution_identity(experiment)["cwd"])
             matches = (
                 _recorded_config_matches(
                     comparison,

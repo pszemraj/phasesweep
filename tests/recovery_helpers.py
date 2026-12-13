@@ -278,9 +278,12 @@ class CliOutcome(NamedTuple):
     stderr: str
 
 
-def recover_run_cli(state_dir: Path | str, run_id: str, *, confirm: bool = False) -> CliOutcome:
+def recover_run_cli(
+    state_dir: Path | str, run_id: str, *, confirm: bool = False, catalog: Path | None = None
+) -> CliOutcome:
     """Run ``phasesweep mcp recover-run`` in-process through the console-script entry point."""
     argv = ["mcp", "recover-run", "--state-dir", str(state_dir), "--run-id", run_id]
+    argv += [] if catalog is None else ["--catalog", str(catalog)]
     previous = sys.argv
     sys.argv = ["phasesweep", *argv, *(["--confirm"] if confirm else [])]
     code: object = 0

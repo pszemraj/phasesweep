@@ -1381,15 +1381,25 @@ def mcp() -> None:
 )
 @click.option("--run-id", required=True, help="MCP run id to recover.")
 @click.option(
+    "--catalog",
+    metavar="PATH",
+    type=CONFIG_PATH,
+    help=(
+        "MCP catalog whose entry names the run's project where it is now; needed only after "
+        "the project moved. Omitted: the config path recorded at launch."
+    ),
+)
+@click.option(
     "--confirm",
     is_flag=True,
     help="Perform the reported cleanup and stored terminal-result actions.",
 )
-def mcp_recover_run(state_dir: Path, run_id: str, confirm: bool) -> None:
+def mcp_recover_run(state_dir: Path, run_id: str, catalog: Path | None, confirm: bool) -> None:
     """Recover cleanup, interrupted publication, or result finalization.
 
     :param Path state_dir: MCP state directory containing the run metadata.
     :param str run_id: Identifier of the run to recover.
+    :param Path | None catalog: Catalog locating a moved project, or ``None``.
     :param bool confirm: Whether to perform recovery instead of only reporting actions.
     :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass, after its workers
         stopped and the command that finishes the recovery printed.
@@ -1412,12 +1422,20 @@ def mcp_recover_run(state_dir: Path, run_id: str, confirm: bool) -> None:
     # sync-tracking's do; recovery writes no run.log of its own.
     with _console_logging(verbose=False):
         try:
-            recover_run(state_dir, run_id, confirm=confirm, emit=click.echo)
+            recover_run(state_dir, run_id, confirm=confirm, emit=click.echo, catalog=catalog)
         except PhaseSweepShutdown:
             # A stopped pass leaves the run recovery-required unless it had already cleared it,
             # and either way the same command finishes or confirms the recovery.
+            located = () if catalog is None else ("--catalog", str(catalog))
             command = command_line(
-                "mcp", "recover-run", "--state-dir", str(state_dir), "--run-id", run_id, "--confirm"
+                "mcp",
+                "recover-run",
+                "--state-dir",
+                str(state_dir),
+                "--run-id",
+                run_id,
+                *located,
+                "--confirm",
             )
             click.echo(stopped_text(command, step="finish the recovery"), err=True)
             raise

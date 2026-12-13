@@ -36,6 +36,7 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
 )
+from phasesweep.engine.fingerprints import record_trainer_move, trainer_moved_notice
 from phasesweep.engine.optuna import (
     _build_sampler,
     _phase_namespace,
@@ -933,6 +934,7 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
     if recorded_root is None:
         _write_artifact_root_binding(experiment)
     _record_roots(experiment, roots, recorded_root)
+    _record_trainer_moves(experiment, loaded)
     return ClaimedLedger(
         experiment=experiment,
         storage_url=ledger.storage_url,
@@ -995,18 +997,42 @@ def _record_roots(
         log.warning("%s", moved_tree_notice(recorded_root, offered))
 
 
-def record_tree_move(ledger: ValidatedLedger) -> None:
-    """Record where a moved tree now is, as a run's claim does; the caller holds the experiment lock.
+def _record_trainer_moves(
+    experiment: Experiment, loaded: Mapping[str, Sequence[optuna.Study]]
+) -> None:
+    """Record the current trainer directory in every study whose recorded one moved, and say so once.
+
+    An interrupted pass leaves the remaining studies naming the moved directory, which the next
+    write records in turn.
+
+    :param Experiment experiment: The current config.
+    :param Mapping[str, Sequence[optuna.Study]] loaded: Each phase's live studies.
+    """
+    moved = [
+        recorded
+        for studies in loaded.values()
+        for study in studies
+        if (recorded := record_trainer_move(study, experiment)) is not None
+    ]
+    if moved:
+        log.warning("%s", trainer_moved_notice(moved[0], experiment))
+
+
+def record_moves(ledger: ValidatedLedger) -> None:
+    """Record where a moved tree and a moved trainer directory now are, as a run's claim does.
+
+    The caller holds the experiment lock.
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
     :raises ArtifactRootConflictError: A study publishes into another tree.
     :raises StudyStorageUnavailableError: The ledger could not be read.
     """
+    loaded = open_existing_studies(ledger)
     recorded_root = ledger.recorded_root
-    if recorded_root is None or recorded_root == ledger.artifact_root:
-        return
-    roots = _study_roots(open_existing_studies(ledger), ledger.experiment, bound=True)
-    _record_roots(ledger.experiment, roots, recorded_root)
+    if recorded_root is not None and recorded_root != ledger.artifact_root:
+        roots = _study_roots(loaded, ledger.experiment, bound=True)
+        _record_roots(ledger.experiment, roots, recorded_root)
+    _record_trainer_moves(ledger.experiment, loaded)
 
 
 def open_phase_study(ledger: ClaimedLedger, phase: Phase, study_name: str) -> optuna.Study:

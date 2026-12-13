@@ -45,10 +45,13 @@ from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
     NEW_RUN_RESUMES,
+    CatalogError,
+    UnknownExperimentError,
     foreign_runner_step,
     live_runner_step,
 )
 from phasesweep.mcp.failures import failure_payload
+from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
     RUNNER_STOP_GRACE_SECONDS,
@@ -59,6 +62,7 @@ from phasesweep.mcp.runs import (
     RunStore,
     TerminalStatus,
     UnsupportedStateFormatError,
+    handle_in_tree,
     write_status_file,
 )
 from phasesweep.mcp.snapshots import (
@@ -78,6 +82,7 @@ from phasesweep.runtime.reaper import (
     recorded_process_blocker,
 )
 from phasesweep.runtime.shutdown import signal_handler_scope
+from phasesweep.runtime.terminal import command_line
 from phasesweep.runtime.time import utc_now_iso
 
 
@@ -125,6 +130,7 @@ def recover_run(
     *,
     confirm: bool,
     emit: Callable[[str], None],
+    catalog: Path | None = None,
 ) -> None:
     """Inspect or perform recovery while retaining its lock and write ordering.
 
@@ -136,6 +142,8 @@ def recover_run(
     :param str run_id: Run identity to recover.
     :param bool confirm: Perform recovery instead of reporting the proposed actions.
     :param Callable emit: Report operator messages as each recovery step completes.
+    :param Path | None catalog: The catalog that lists the run's experiment where its project
+        is now, needed only after the project moved, defaults to None.
     :raises RunRecoveryError: The run cannot be inspected or safely recovered.
     :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass.
     """
@@ -196,8 +204,9 @@ def recover_run(
         )
     # A live runner holds the experiment lock, so it is refused before the lock is taken.
     _require_dead_runner(identity, run_id, view=view)
+    config_dir = _moved_config_dir(state_dir, handle, catalog)
     try:
-        config = store.load_config_snapshot(handle)
+        config = store.load_config_snapshot(handle, config_dir)
     except (OSError, ValueError) as exc:
         # The snapshot is pinned by digest, so a missing or altered one is restored, not rewritten.
         detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
@@ -323,6 +332,74 @@ def recover_run(
         # can repair; any other exception is a defect and reaches the CLI's
         # internal-error boundary with its traceback.
         raise RunRecoveryError.rewrap(exc, str(exc)) from None
+
+
+def _moved_config_dir(state_dir: Path, handle: RunHandle, catalog: Path | None) -> Path | None:
+    """Find the run's config where its project is now, before anything opens its tree.
+
+    The run records its config and tree where they were at launch, and nothing in the state
+    directory records where a moved project went, so the operator's catalog names it. Without
+    one, a config file that is gone is refused here, because opening the tree it named would
+    create the experiment lock at the old place. A tree that is missing beside a config that
+    is still there was never created, and recovery proceeds there as before.
+
+    :param Path state_dir: The MCP state directory the run belongs to.
+    :param RunHandle handle: The run being recovered.
+    :param Path | None catalog: The catalog the operator passed, or ``None``.
+    :raises RunRecoveryError: The config is gone and no catalog was passed, or the catalog
+        does not list an entry whose tree holds the run.
+    :return Path | None: The directory of the entry's config, or ``None`` to use the one
+        recorded at launch.
+    """
+    run_id = handle.run_id
+    if catalog is None:
+        if Path(handle.config_path).exists():
+            return None
+        raise RunRecoveryError(
+            f"Run {run_id}'s config {handle.config_path} no longer exists.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                "If its project moved, run `"
+                + command_line(
+                    "mcp",
+                    "recover-run",
+                    "--state-dir",
+                    str(state_dir),
+                    "--run-id",
+                    run_id,
+                    "--catalog",
+                    "CATALOG",
+                )
+                + f"`, where CATALOG is the catalog whose entry {handle.experiment_id!r} names "
+                "the project where it is now."
+            ),
+        )
+    try:
+        entry = Registry.load(catalog, bound_state_dir=state_dir).get(handle.experiment_id)
+    except CatalogError as exc:
+        raise RunRecoveryError(
+            str(exc), action=OperatorAction.FIX_CONFIG, remediation=exc.suggestion
+        ) from None
+    except UnknownExperimentError:
+        raise RunRecoveryError(
+            f"Catalog {catalog} has no loadable entry {handle.experiment_id!r} for run {run_id}.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                f"Pass the catalog that lists {handle.experiment_id!r}, or run "
+                f"`phasesweep mcp check --catalog {catalog}` to see why its entry fails."
+            ),
+        ) from None
+    if not handle_in_tree(handle, entry.artifact_root):
+        raise RunRecoveryError(
+            f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
+            f"{entry.artifact_root}, which does not hold run {run_id}.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                f"Point the entry's config at the project that holds the run's tree "
+                f"(generation {run_id}), then rerun."
+            ),
+        )
+    return entry.config_path.parent
 
 
 def _recover_pre_spawn_orphan(
