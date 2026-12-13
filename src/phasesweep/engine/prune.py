@@ -112,6 +112,8 @@ class PruneEntry:
     #: The measured state and params of the trial a deleted directory scored, for the report.
     state: str = ""
     params: Mapping[str, object] = field(default_factory=dict)
+    #: That trial's number, which differs from ``trial`` after a rerun in the directory.
+    scored: int | None = None
     #: Measured files the ledger records for attempts that trained here.
     recorded: tuple[_SharedMeasurement, ...] = ()
     #: The last launch here if measured, whose value files are copied.
@@ -551,6 +553,7 @@ def _phase_plan(
                 None,
                 state=_trial_count_state(shown, experiment),
                 params=dict(shown.params),
+                scored=shown.number,
                 recorded=tuple(
                     sorted(
                         measurements.get(name, ()), key=lambda item: (item.attempt_id, item.path)

@@ -104,7 +104,10 @@ def _render_prune_plan(
         directories = [entry.path.name.partition("__")[0] for entry in phase.entries]
         trial_counts = Counter(directories)
         for entry, directory in zip(phase.entries, directories, strict=True):
-            action, label = "delete", " ".join([entry.state, *param_facts(entry.params)]).strip()
+            # A rerun scored under its own number, which is the one `status` lists the state by.
+            rerun = entry.scored is not None and entry.scored != entry.trial
+            state = f"trial {entry.scored} {entry.state}" if rerun else entry.state
+            action, label = "delete", " ".join([state, *param_facts(entry.params)]).strip()
             if entry.kept is not None:
                 action, label = "keep", entry.kept
             shown = entry.path if entry.kept is None or trial_counts[directory] > 1 else None

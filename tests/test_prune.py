@@ -211,6 +211,40 @@ def test_report_identifies_the_directories_that_share_a_trial_number(
         ]
 
 
+def test_a_delete_row_names_the_rerun_that_scored_in_another_trials_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delete row's state is the scoring trial's, so a rerun's number stands beside the directory it reused."""
+    monkeypatch.chdir(tmp_path)
+    experiment = make_experiment(persistent=tmp_path)
+    phase_dir = _phase_dir(experiment, "p")
+    phase = prune_ops.PhasePrune(
+        experiment.phases[0],
+        (
+            prune_ops.PruneEntry(
+                phase_dir / f"trial_00001__{'a' * 32}", 1, 1024, None, "COMPLETE", scored=1
+            ),
+            prune_ops.PruneEntry(
+                phase_dir / f"trial_00002__{'b' * 32}", 2, 1024, None, "COMPLETE", scored=4
+            ),
+        ),
+        (),
+    )
+    lines = _render_prune_plan(
+        prune_ops.PrunePlan((phase,)),
+        "exp.yaml",
+        command="phasesweep prune exp.yaml --confirm",
+        confirm=False,
+        busy=False,
+        width=None,
+        color=False,
+    ).splitlines()
+    assert [line for line in lines if line.startswith("  delete")] == [
+        "  delete  trial_00001  1.0 KiB  COMPLETE",
+        "  delete  trial_00002  1.0 KiB  trial 4 COMPLETE",
+    ]
+
+
 def _added(
     study: optuna.Study,
     template: optuna.trial.FrozenTrial,
@@ -358,6 +392,9 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
         _directory(loser).name,
         _directory(retried).name,
     }
+    # The row for the failed trial's directory reports the rerun that finished there.
+    scored = {entry.path.name: entry.scored for entry in plan.entries}
+    assert scored[_directory(retried).name] == retried.number + 1
     assert kept[_directory(real[winner]).name] == "current winner"
     assert kept[_directory(recorded_winner).name] == "winner in generation older"
     assert kept[_directory(running).name] is not None

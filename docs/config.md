@@ -600,7 +600,7 @@ To test resume, repeat the smoke with `experiment: resume_check`, `storage: auto
 04:23:00  contract_check  trial 1  RUNNING  in trial 0's directory
 ```
 
-Use `phasesweep status resume_check.yaml --trials` to check that the retry reuses the original directory. The trainer log should show it loading the checkpoint and continuing from its saved step. See [rerun rules](runtime.md#interrupted-trials-rerun).
+The retry's `RUNNING` line names the original trial's directory, and `phasesweep status resume_check.yaml --trials` lists it as a rerun of that trial. The trainer log should show it loading the checkpoint and continuing from its saved step; a log that starts from step 0 means the trainer does not resume, and each rerun trains from the beginning. See [rerun rules](runtime.md#interrupted-trials-rerun).
 
 ### Source-checkout preflight
 
