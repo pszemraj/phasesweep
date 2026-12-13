@@ -301,6 +301,29 @@ def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_pat
     assert study.user_attrs[TRIAL_TARGET_ATTR] == 4
 
 
+@pytest.mark.integration
+def test_a_target_below_a_standing_abort_names_the_abort(tmp_path: Path) -> None:
+    """Only a target above the one an abort stopped at retires it, so a lower one is refused for the abort, not for the finished trials."""
+    aborted = make_experiment(
+        persistent=tmp_path,
+        trainer=write_flag_gated_trainer(tmp_path, tmp_path / "never"),
+        n_trials=4,
+        max_consecutive_failures=2,
+        gpu_policy="none",
+        sampler={"type": "random", "seed": 7},
+    )
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(aborted)
+    lowered = aborted.model_copy(
+        update={"phases": [aborted.phases[0].model_copy(update={"n_trials": 3})]}
+    )
+    with pytest.raises(TrialTargetRefusedError) as refused:
+        run_experiment(lowered)
+    assert str(refused.value) == "Phase 'p' aborted at n_trials=4; the config requests n_trials=3."
+    assert refused.value.remediation == "Set phases[p].n_trials to at least 4."
+    assert len(phase_study(aborted).trials) == 2
+
+
 def _abort_fatally(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **phase: object
 ) -> tuple[Experiment, Path]:

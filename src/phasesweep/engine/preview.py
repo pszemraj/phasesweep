@@ -70,11 +70,11 @@ from phasesweep.engine.state import (
     _recorded_identity,
 )
 from phasesweep.engine.study_policy import (
-    _accepted_trial_target,
     _launch_preflight,
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
+    _trial_target_floor,
     _validate_study_direction,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
@@ -348,7 +348,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
             phase,
             finished=len(_finished_trials(trials)),
             measured=len(_measured_draw_positions(trials)),
-            accepted=0 if study is None else _accepted_trial_target(study),
+            floor=0 if study is None else _trial_target_floor(study, experiment)[0],
         )
         if refusal is not None:
             raise target_above_ceiling(refusal, phase.name)

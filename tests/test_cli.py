@@ -23,6 +23,7 @@ from phasesweep.config.models import (
     Phase,
 )
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -547,13 +548,13 @@ def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
 def test_status_from_another_directory_judges_drift_where_the_trainer_ran(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """With ``execution.cwd`` unset, where a read runs changes no result, so the publication still matches the config."""
+    """With ``execution.cwd`` unset, where a read runs changes no result: the publication still matches the config and no phase lists a refusal, while ``run`` from there is refused."""
     project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
     project.mkdir()
     elsewhere.mkdir()
     experiment = make_experiment(
         experiment="cwd_read",
-        workdir=project / "runs",
+        persistent=project,
         trainer=write_param_echo_trainer(project),
         n_trials=1,
         sampler=Sampler(type="random", seed=0),
@@ -566,15 +567,18 @@ def test_status_from_another_directory_judges_drift_where_the_trainer_ran(
     monkeypatch.chdir(elsewhere)
 
     assert invoke_cli_boundary(["status", str(config_path), "--trials"], monkeypatch) == 0
-    assert capsys.readouterr().out.splitlines()[:2] == [
-        "cwd_read",
-        f"published generation {generation_id}",
-    ]
+    tables = capsys.readouterr().out
+    assert tables.splitlines()[:2] == ["cwd_read", f"published generation {generation_id}"]
+    assert "different config" not in tables
     assert invoke_cli_boundary(["status", str(config_path)], monkeypatch) == 0
-    phases = yaml.safe_load(capsys.readouterr().out)["phases"]
+    payload = capsys.readouterr().out
+    assert payload.startswith("kind: experiment\n")
+    phases = yaml.safe_load(payload)["phases"]
     assert [phase["winner_config_matches_current"] for phase in phases] == [True]
     output = invoke_cli(["show-winners", str(config_path)]).output
     assert "Historical experiment result" not in output
+    with pytest.raises(StudyFingerprintMismatchError, match="Changed: execution.cwd"):
+        run_experiment(load_experiment(config_path), dry_run=True)
 
 
 @pytest.mark.parametrize(

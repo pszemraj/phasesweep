@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import platform
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -15,7 +15,13 @@ from pydantic import TypeAdapter
 from pydantic.main import IncEx
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS
-from phasesweep.config.composition import effective_inherited, parent_layer
+from phasesweep.config.composition import (
+    effective_inherited,
+    parent_layer,
+    plan_replaced_keys,
+    replaced_keys,
+    without_replaced,
+)
 from phasesweep.config.models import Experiment, Phase, looks_like_credential
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
@@ -64,6 +70,14 @@ _RUN_CONTROL_KEYS = frozenset(
 )
 #: Phase fields holding W&B read controls, which every phase dump leaves out.
 _PHASE_READ_CONTROLS = {"gates": {"__all__": set(TRACKER_READ_CONTROLS)}}
+#: Every phase dump also leaves out what only steers which configurations later trials draw:
+#: the finished trials stand, and adoption by an adaptive sampler ignores draw position.
+_PHASE_DUMP_EXCLUDE: dict[str, IncEx | bool] = {
+    **_PHASE_READ_CONTROLS,
+    "sampler": {"n_startup_trials"},
+}
+#: Phase fields that only rank finished trials, as bounds do; in the experiment fingerprint only.
+_PHASE_RANKING: dict[str, IncEx | bool] = {"repeats": {"reduce"}}
 #: Key of the reading settings in a phase identity payload.
 READING_KEY = "reading"
 _STUDY_GATES: TypeAdapter[list[Gate]] = TypeAdapter(list[Gate])
@@ -95,17 +109,22 @@ def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
     }
 
 
-def _trainer_core(experiment: Experiment) -> JsonObject:
+def _trainer_core(experiment: Experiment, replaced: Collection[str]) -> JsonObject:
     """Return the experiment-level fields that say what a trainer ran and where it logged.
+
+    A ``trainer_config`` value an override replaces in every trial reaches no trainer, so it is
+    left out and editing it changes nothing recorded.
 
     The fragment is hashed into stored fingerprints, so changing its shape changes recorded hashes.
 
     :param Experiment experiment: The experiment.
+    :param Collection[str] replaced: Trainer keys every covered trial overrides
+        (:func:`phasesweep.config.composition.replaced_keys`).
     :return JsonObject: The payload fragment.
     """
     core = {
         "trial_command": experiment.trial_command,
-        "trainer_config": experiment.trainer_config,
+        "trainer_config": without_replaced(experiment.trainer_config, replaced),
         "override_format": experiment.override_format,
         "env": dict(sorted(experiment.env.items())),
         "execution": _execution_identity(experiment),
@@ -214,13 +233,14 @@ def _experiment_semantic_fingerprint(
     :param int | None phase_count: Producing phase-prefix length, or None for the full plan.
     :return str: SHA-256 hex digest of the semantic payload.
     """
+    phases = experiment.phases[:phase_count]
     payload = {
         "fingerprint_schema_version": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
         "experiment": experiment.experiment,
-        **_trainer_core(experiment),
+        **_trainer_core(experiment, plan_replaced_keys(phases)),
         **_experiment_reading(experiment),
         "bounds": selection_bounds(experiment.metric, experiment.constraints),
-        "phases": _semantic_phase_plan(experiment.phases[:phase_count]),
+        "phases": _semantic_phase_plan(phases),
     }
     return canonical_json_sha256(payload)
 
@@ -254,17 +274,20 @@ def _semantic_phase_plan(phases: Sequence[Phase]) -> list[JsonObject]:
     ]
 
 
-def _semantic_phase_dump(phase: Phase) -> JsonObject:
+def _semantic_phase_dump(phase: Phase, *, ranking: bool = True) -> JsonObject:
     """Return phase execution and output semantics, excluding run control and parent names.
 
     The payload is hashed into stored fingerprints, so changing its shape changes recorded hashes.
 
     :param Phase phase: The phase.
+    :param bool ranking: Keep the settings that only rank finished trials, which a study's
+        identity leaves out, defaults to True.
     :return JsonObject: The semantic phase payload.
     """
+    exclude = _PHASE_DUMP_EXCLUDE if ranking else {**_PHASE_DUMP_EXCLUDE, **_PHASE_RANKING}
     dump: JsonObject = {
         k: v
-        for k, v in phase.model_dump(mode="json", exclude=_PHASE_READ_CONTROLS).items()
+        for k, v in phase.model_dump(mode="json", exclude=exclude).items()
         if k not in _RUN_CONTROL_KEYS and k != "inherits"
     }
     if phase.gpu_policy == "whole_node":
@@ -374,9 +397,11 @@ def _identity_payload(
     """
     payload: JsonObject = {
         "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
-        **_trainer_core(experiment),
+        **_trainer_core(experiment, replaced_keys(phase, inherited)),
         "phase": {
-            key: value for key, value in _semantic_phase_dump(phase).items() if key != "gates"
+            key: value
+            for key, value in _semantic_phase_dump(phase, ranking=False).items()
+            if key != "gates"
         },
         "inherited_effective_overrides": _inherited_values(phase, inherited),
         READING_KEY: reading_settings(experiment, phase),

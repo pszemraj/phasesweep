@@ -1,9 +1,10 @@
-"""Correcting a metric or constraint bound re-judges a study's recorded trials without retraining."""
+"""Correcting a metric or constraint bound, or a repeat reducer, re-judges a study's recorded trials without retraining."""
 
 from __future__ import annotations
 
 import warnings
 from pathlib import Path
+from typing import Literal
 
 import optuna
 import pytest
@@ -12,7 +13,7 @@ from optuna.samplers._tpe.sampler import _split_trials
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Phase
-from phasesweep.config.search import Sampler
+from phasesweep.config.search import CategoricalParam, Repeats, Sampler
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     PhaseTrialsInfeasibleError,
@@ -192,6 +193,68 @@ def test_from_phase_requires_reselection_when_bounds_change(
     assert _launches(tmp_path) == 4
     assert run_experiment(current, from_phase="q")["p"] == replay["p"]
     assert _launches(tmp_path) == 4
+
+
+# Arm a measures 1, 1 and 10 over seeds 1 to 3 and arm b 3 each time: the mean prefers b and
+# the median a. Each launch logs its arm and seed.
+_REPEATS_TRAINER = """
+import argparse
+parser = argparse.ArgumentParser()
+parser.add_argument("--arm", default="a")
+parser.add_argument("--seed", type=int, default=0)
+args, _ = parser.parse_known_args()
+with open({launches!r}, "a") as log:
+    log.write(f"{{args.arm}} {{args.seed}}\\n")
+print("x=" + str({{"a": {{1: 1, 2: 1, 3: 10}}, "b": {{1: 3, 2: 3, 3: 3}}}}[args.arm].get(args.seed, 0)))
+"""
+
+
+@pytest.mark.integration
+def test_a_changed_reducer_reselects_the_recorded_groups_without_retraining(
+    tmp_path: Path,
+) -> None:
+    """``repeats.reduce`` only ranks complete groups, as bounds do: a changed reducer continues the study and publishes the group it ranks first with no launch, and a skipped phase selected under the other reducer must be reselected."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py", _REPEATS_TRAINER.format(launches=str(tmp_path / "launches"))
+    )
+
+    def experiment(reduce: Literal["mean", "median"]) -> Experiment:
+        phases = [
+            Phase(
+                name="p",
+                n_trials=6,
+                sampler=Sampler(type="grid"),
+                search_space={"arm": CategoricalParam(type="categorical", choices=["a", "b"])},
+                repeats=Repeats(key="seed", values=[1, 2, 3], reduce=reduce),
+                gpu_policy="none",
+            ),
+            Phase(
+                name="q", n_trials=1, inherits=["p"], fixed_overrides={"x": 0}, gpu_policy="none"
+            ),
+        ]
+        return make_experiment(
+            persistent=tmp_path, trainer=trainer, metric=bounded_metric(), phases=phases
+        )
+
+    assert run_experiment(experiment("mean"))["p"].params == {"arm": "b"}
+    assert _launches(tmp_path) == 7
+
+    median = experiment("median")
+    with pytest.raises(ResumeBoundsChangedError) as refused:
+        run_experiment(median, from_phase="q")
+    assert str(refused.value) == (
+        "Skipped phase 'p' was selected under repeats.reduce 'mean', not the configured 'median'."
+    )
+    assert refused.value.remediation == (
+        "Run with `--from-phase p` to reselect from the phase's recorded trials."
+    )
+
+    winner = run_experiment(median)["p"]
+    assert (winner.params, winner.metric) == ({"arm": "a"}, 1.0)
+    assert winner.repeats is not None and winner.repeats["reduce"] == "median"
+    # Only q, now inheriting arm a, launched.
+    assert _launches(tmp_path) == 8
+    assert len(phase_trials(median)) == 6
 
 
 @pytest.mark.integration

@@ -585,7 +585,10 @@ def _validate_study_direction(
 
 
 def _accepted_trial_target(study: optuna.Study) -> int:
-    """Return the target a study's run accepted or its finished trials already hold.
+    """Return the target a study's last launch ran toward, or more where its records hold more.
+
+    A failure streak that only the current limit or bounds make an abort stopped at this target,
+    and a config snapshot that covers it supplies a reading's bounds to prune.
 
     :param optuna.Study study: Study whose accepted trial target is read.
     :return int: The largest of the stored target attr, the recovery target and the finished count.
@@ -599,28 +602,54 @@ def _accepted_trial_target(study: optuna.Study) -> int:
     return max(stored or 0, finished, 0 if recovery is None else recovery.trial_target)
 
 
-def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
+def _trial_target_floor(study: optuna.Study, experiment: Experiment) -> tuple[int, str]:
+    """Return the lowest ``n_trials`` the study's recorded state allows, and the reason.
+
+    Finished trials stand, and so do the targets a recorded decision was taken at: the raised
+    target that resumed the phase past an abort, and the target a standing abort stopped at,
+    which only a higher one retires. A target a launch accepted but never reached records no
+    decision, so a run after an interruption may lower it.
+
+    :param optuna.Study study: Study whose recorded state is read.
+    :param Experiment experiment: Config whose bounds judge whether a recorded streak abort stands.
+    :return tuple[int, str]: The floor and what holds it, worded to follow the phase name.
+    :raises StudySchemaMismatchError: The recovery record or the recorded outcomes are malformed.
+    """
+    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
+    floors = [(finished, f"already has {plural(finished, 'finished trial')}")]
+    recovery = _load_recovery_record(study)
+    if recovery is not None:
+        raised = recovery.trial_target
+        floors.append((raised, f"continued past an abort when n_trials was raised to {raised}"))
+    abort = _load_phase_policy_state(study, experiment).abort
+    if abort is not None and isinstance(stopped := abort["trial_target"], int):
+        floors.append((stopped, f"aborted at n_trials={stopped}"))
+    # On a tie the finished count is the reason given: it is the one that cannot change.
+    return max(floors, key=lambda floor: floor[0])
+
+
+def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experiment) -> None:
     """Reject a target the study's durable state does not allow.
 
-    :param optuna.Study study: Existing study whose accepted target is checked.
+    :param optuna.Study study: Existing study whose recorded target floor is checked.
     :param Phase phase: Phase config supplying the requested ``n_trials`` target.
-    :raises TrialTargetRefusedError: The target is too low for the accepted budget or the grid,
-        or too high for a fixed configuration or grid.
+    :param Experiment experiment: Config whose bounds judge the recorded abort.
+    :raises TrialTargetRefusedError: The target is below the recorded floor or too low for the
+        grid, or too high for a fixed configuration or grid.
     """
-    accepted = _accepted_trial_target(study)
+    floor, reason = _trial_target_floor(study, experiment)
     name = phase.name
-    if phase.n_trials < accepted:
+    if phase.n_trials < floor:
         raise TrialTargetRefusedError(
-            f"Phase {name!r} has already accepted a target of "
-            f"{plural(accepted, 'finished trial')}; the config requests {phase.n_trials}.",
-            remediation=f"Set phases[{name}].n_trials to at least {accepted}.",
+            f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}.",
+            remediation=f"Set phases[{name}].n_trials to at least {floor}.",
             phase=name,
-            n_trials_at_least=accepted,
+            n_trials_at_least=floor,
         )
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     refusal = trial_target_refusal(
-        phase, finished=finished, measured=len(_measured_draw_positions(trials)), accepted=accepted
+        phase, finished=finished, measured=len(_measured_draw_positions(trials)), floor=floor
     )
     if refusal is not None:
         raise target_above_ceiling(refusal, name)
@@ -668,7 +697,7 @@ def _validate_recorded_adoption_target(
         siblings,
         study_name=study.study_name,
     )
-    _validate_trial_target(study if plan is None else plan.failed, phase)
+    _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
     return plan
 
 

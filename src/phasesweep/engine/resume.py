@@ -147,7 +147,7 @@ def resume_start(experiment: Experiment, phase_name: str) -> str | None:
 
 
 def bounds_restart(experiment: Experiment, phase_name: str) -> tuple[str | None, str]:
-    """Name where to resume after changed bounds refused a skipped winner, and what that does.
+    """Name where to resume after changed bounds or a changed reducer refused a skipped winner, and what that does.
 
     :param Experiment experiment: The experiment being resumed.
     :param str phase_name: The skipped phase whose winner the changed bounds refused.
@@ -181,7 +181,8 @@ def _load_winner(
     :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
         partial-result policy, or carries a ``repeats`` block that is not the phase's axis.
     :raises StudyFingerprintMismatchError: The winner was produced by a different config.
-    :raises ResumeBoundsChangedError: The current bounds require reselecting the winner.
+    :raises ResumeBoundsChangedError: The current bounds or ``repeats.reduce`` require reselecting
+        the winner.
     :raises TrialEvidenceMissingError: The winner's source trial evidence is missing or changed.
     :return Winner: The accepted winner.
     """
@@ -263,14 +264,22 @@ def _load_winner(
         )
 
     try:
-        _check_repeats_axis(winner.repeats, phase.repeats)
+        _check_repeats_axis(winner.repeats, phase.repeats, ranking=False)
     except ValueError as exc:
         raise WinnerIntegrityError(
             f"Winner file {path} is invalid or incomplete for skipped phase {phase.name!r}: {exc}"
         ) from exc
     # A skipped winner's environment drift only warns; ordinary top-ups refuse it.
     artifact_io._warn_environment_drift(experiment, phase.name, stored_env_digest)
+    # Bounds and the reducer only rank finished trials, so a change to either reselects.
+    changed = []
     if publication.bounds != selection_bounds(experiment.metric, experiment.constraints):
+        changed.append("different metric or constraint bounds")
+    if winner.repeats is not None and phase.repeats is not None:
+        recorded, configured = winner.repeats["reduce"], phase.repeats.reduce
+        if recorded != configured:
+            changed.append(f"repeats.reduce {recorded!r}, not the configured {configured!r}")
+    if changed:
         start, purpose = bounds_restart(experiment, phase.name)
         step = (
             f"Run without --from-phase {purpose}."
@@ -278,7 +287,7 @@ def _load_winner(
             else f"Run with `--from-phase {start}` {purpose}."
         )
         raise ResumeBoundsChangedError(
-            f"Skipped phase {phase.name!r} was selected under different metric or constraint bounds.",
+            f"Skipped phase {phase.name!r} was selected under {' and '.join(changed)}.",
             remediation=step,
         )
     evidence_ops._verify_winner_evidence(experiment, phase, winner)
@@ -330,7 +339,7 @@ def _reject_fixed_targets_without_study(
     """
     for _index, phase in experiment.phases_from(from_phase):
         if phase.name not in existing_studies:
-            refusal = trial_target_refusal(phase, finished=0, measured=0, accepted=0)
+            refusal = trial_target_refusal(phase, finished=0, measured=0, floor=0)
             if refusal is not None:
                 raise target_above_ceiling(refusal, phase.name)
 
@@ -497,14 +506,14 @@ def _judge_recorded_phase(
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
     :param str phase_fingerprint: Fingerprint carried on a replayed winner.
     :param bool verify_evidence: Whether this is the run's own judgement, which re-proves a replayed winner's evidence and reports its advisories, rather than a preview's.
-    :raises TrialTargetRefusedError: ``phase.n_trials`` is below the accepted target.
+    :raises TrialTargetRefusedError: ``phase.n_trials`` is below what the study's records allow.
     :raises PhaseAbortRefusedError: A recorded abort or failure streak still stops the phase.
     :raises TimeoutError: An accepted partial-timeout decision replays with no feasible trial.
     :raises StudySchemaMismatchError: Durable phase state contradicts the study's trials.
     :raises TrialEvidenceMissingError: A replayed winner's evidence is missing or altered.
     :return _PhaseResume | Winner: The validated state, or the replayed partial-timeout winner.
     """
-    _validate_trial_target(study, phase)
+    _validate_trial_target(study, phase, experiment)
     partial_decision = _load_accepted_partial_decision(study)
     if _at_accepted_partial_target(partial_decision, phase):
         trials = study.get_trials(deepcopy=False)

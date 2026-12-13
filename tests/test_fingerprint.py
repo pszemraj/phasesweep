@@ -20,6 +20,7 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     TrialTargetRefusedError,
 )
+from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME
@@ -52,6 +53,7 @@ from phasesweep.formats import (
 from phasesweep.runtime.files import (
     file_url_path,
 )
+from phasesweep.runtime.json import JsonValue
 from tests.conftest import (
     ClockFactory,
     add_synthetic_trial,
@@ -286,7 +288,8 @@ def test_populated_study_without_environment_identity_fails_closed(
 
 
 @pytest.mark.integration
-def test_persistent_trial_target_cannot_move_backward(tmp_path: Path) -> None:
+def test_a_target_below_the_finished_trials_is_refused_with_their_count(tmp_path: Path) -> None:
+    """A target below the trials already finished is refused, naming how many finished."""
     trainer = write_constant_trainer(tmp_path)
     storage = f"journal:///{tmp_path / 'studies.journal'}"
     experiment = make_experiment(
@@ -299,14 +302,72 @@ def test_persistent_trial_target_cannot_move_backward(tmp_path: Path) -> None:
     winner_before = winner_path.read_bytes()
 
     lowered = _with_trial_target(experiment, 1)
-    with pytest.raises(TrialTargetRefusedError, match="accepted a target of 3"):
+    with pytest.raises(TrialTargetRefusedError) as refused:
         run_experiment(lowered)
+    assert (
+        str(refused.value)
+        == "Phase 'p' already has 3 finished trials; the config requests n_trials=1."
+    )
+    assert refused.value.remediation == "Set phases[p].n_trials to at least 3."
 
     study = optuna.load_study(study_name=study_name(experiment), storage=_resolve_storage(storage))
-    assert study.user_attrs[TRIAL_TARGET_ATTR] == 3
     assert len(study.trials) == 3
     assert winners["p"].completion["finished_trials"] == 3
     assert winner_path.read_bytes() == winner_before
+
+
+@pytest.mark.integration
+def test_a_target_lowered_after_an_interruption_runs_only_the_rest(tmp_path: Path) -> None:
+    """A launch records its n_trials before any trial finishes, so after an interruption a lower target that still covers the finished trials continues the study."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, n_trials=3, sampler=Sampler(type="random", seed=0)
+    )
+    run_experiment(experiment)
+    # A launch toward six trials interrupted after the third leaves this record.
+    addressed_phase_study(experiment).set_user_attr(TRIAL_TARGET_ATTR, 6)
+
+    winners = run_experiment(_with_trial_target(experiment, 4))
+
+    assert len(addressed_phase_study(experiment).get_trials(deepcopy=False)) == 4
+    assert winners["p"].completion["finished_trials"] == 4
+
+
+@pytest.mark.integration
+def test_a_base_value_every_trial_overrides_is_outside_the_study_identity(tmp_path: Path) -> None:
+    """A trainer_config value a phase searches or inherits in every trial reaches none of its trials, so editing it continues every study and keeps the published result current; a base value a trial receives still refuses."""
+    trainer = write_constant_trainer(tmp_path)
+
+    def experiment(trainer_config: dict[str, JsonValue]) -> Experiment:
+        phases = [
+            Phase(
+                name="arch",
+                n_trials=1,
+                sampler=Sampler(type="random", seed=0),
+                search_space={"model.depth": IntParam(type="int", low=1, high=4)},
+            ),
+            Phase(
+                name="lr",
+                n_trials=1,
+                inherits=["arch"],
+                sampler=Sampler(type="random", seed=1),
+                search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-3, log=True)},
+            ),
+        ]
+        return make_experiment(
+            persistent=tmp_path, trainer=trainer, trainer_config=trainer_config, phases=phases
+        )
+
+    original = experiment({"model": {"depth": 2, "width": 8}, "lr": 0.01})
+    first = run_experiment(original)
+    edited = experiment({"model": {"depth": 3, "width": 8}, "lr": 0.01})
+
+    assert run_experiment(edited) == first
+    assert [len(phase_study(edited, name).trials) for name in ("arch", "lr")] == [1, 1]
+    assert _experiment_semantic_fingerprint(edited) == _experiment_semantic_fingerprint(original)
+    with pytest.raises(StudyFingerprintMismatchError) as refused:
+        run_experiment(experiment({"model": {"depth": 2, "width": 8}, "lr": 0.5}))
+    assert "Changed: trainer_config.lr: 0.01 -> 0.5." in str(refused.value)
 
 
 @pytest.mark.integration

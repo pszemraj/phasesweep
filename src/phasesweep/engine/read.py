@@ -278,6 +278,8 @@ class StatusCapture:
     every: Mapping[str, Sequence[optuna.Study]] = field(compare=False)
     #: Decoded winner records of the represented generation, captured before its trials.
     represented_winners: Mapping[str, Winner] = field(compare=False)
+    #: The config the pending notices judged recorded identities with (:func:`_identity_judge`).
+    identity_judge: Experiment = field(compare=False)
     #: Each phase's latest winner, when the read resolved them, else ``None``.
     latest_winners: Mapping[str, PhaseWinnerView] | None = None
 
@@ -387,6 +389,26 @@ def _judging_config(
         return comparison
     execution = comparison.execution.model_copy(update={"cwd": recorded})
     return comparison.model_copy(update={"execution": execution})
+
+
+def _identity_judge(experiment: Experiment, latest_generation_id: str | None) -> Experiment:
+    """Return the config a read judges each study's recorded identity with.
+
+    A read's refusals say what ``run`` would meet. With ``execution.cwd`` unset that depends on
+    where ``run`` starts, which a read cannot know, so it takes the directory the latest
+    generation recorded (:func:`_judging_config`) and says the same from every directory.
+
+    :param Experiment experiment: The current config.
+    :param str | None latest_generation_id: The latest generation, or ``None`` before any.
+    :return Experiment: ``experiment``, with that directory when its own is unset.
+    """
+    if latest_generation_id is None:
+        return experiment
+    return _judging_config(
+        experiment,
+        partial(_load_generation_experiment, _experiment_dir(experiment)),
+        latest_generation_id,
+    )
 
 
 def _represented_winners(
@@ -1123,7 +1145,8 @@ def _read_status(
         if ledger.storage_url is not None
         else {name: [] for name in names}
     )
-    addressed, pending = _addressed_phase_studies(experiment, every, overrides)
+    judge = _identity_judge(experiment, selection.latest_id)
+    addressed, pending = _addressed_phase_studies(judge, every, overrides)
 
     latest_winners = (
         {
@@ -1205,6 +1228,7 @@ def _read_status(
         pending=pending,
         every=every,
         represented_winners=represented,
+        identity_judge=judge,
         latest_winners=latest_winners,
     )
 
@@ -1418,7 +1442,9 @@ def inspect_status(
     )
     studies = dict(capture.addressed)
     refusals, pruned = (
-        _phase_refusals(experiment, studies, capture.pending) if experiment.persistent else ({}, {})
+        _phase_refusals(capture.identity_judge, studies, capture.pending)
+        if experiment.persistent
+        else ({}, {})
     )
     return StatusInspection(
         payload,
@@ -1719,9 +1745,10 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     )
     studies: Mapping[str, optuna.Study] = {}
     pending: Mapping[str, PhaseRefusal] = {}
+    judge = _identity_judge(experiment, selection.latest_id)
     try:
         every = read_every_phase_study(ledger, names)
-        studies, pending = _addressed_phase_studies(experiment, every, overrides)
+        studies, pending = _addressed_phase_studies(judge, every, overrides)
     except StudyStorageUnavailableError as exc:
         unreadable = exc
     winners = {
@@ -1737,7 +1764,7 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
             fallback_published=latest,
         )
     }
-    refusals, prunings = _phase_refusals(experiment, studies, pending)
+    refusals, prunings = _phase_refusals(judge, studies, pending)
     for phase in experiment.phases:
         if unreadable is not None:
             log_storage_read_failure(ledger, phase, unreadable, logger=log)

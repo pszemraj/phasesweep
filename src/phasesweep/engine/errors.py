@@ -373,7 +373,7 @@ def target_above_ceiling(refusal: TargetCeilingRefusal, phase: str) -> TrialTarg
     :param TargetCeilingRefusal refusal: The diagnosis, remedy and ceiling.
     :param str phase: The refused phase.
     :return TrialTargetRefusedError: The refusal, carrying the ceiling and, when it equals the
-        accepted target, that target as its lower bound too.
+        lowest target the study's records allow, that target as its lower bound too.
     """
     return TrialTargetRefusedError(
         refusal.diagnosis,

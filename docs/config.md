@@ -220,7 +220,7 @@ phases:
 
 Both samplers assign each group's repeat values consecutive [draw positions](runtime.md#interrupted-trials-rerun) in listed order. With `n_jobs: 1`, a deadline can cut short at most one group that is still running its initial draws.
 
-Use [viability bounds](#objective-evidence-constraints-and-gates) to disqualify collapsed trials. When comparing multiple configurations, set `max_consecutive_failures` above the group size so one failed group cannot abort the phase by itself. The plan warns if the limit is too low. A winner exports no repeat key, so its child uses its own repeat, fixed, or default value. See [repeat groups](runtime.md#repeat-groups) for ranking and reporting.
+Use [viability bounds](#objective-evidence-constraints-and-gates) to disqualify collapsed trials. When comparing multiple configurations, set `max_consecutive_failures` above the group size so one failed group cannot abort the phase by itself. The plan warns if the limit is too low. A winner exports no repeat key, so its child uses its own repeat, fixed, or default value. `reduce` only ranks complete groups, so, like a bound, changing it keeps the study and the next run reselects from the recorded groups. See [repeat groups](runtime.md#repeat-groups) for ranking and reporting.
 
 For a mean-repeats comparison, the optional phase field `cost_key` names a numeric sampled parameter whose smaller values cost less, for example `cost_key: num_train_epochs`. It is excluded from study fingerprints and can be added after publication. The [cost advisory](runtime.md#confound-verdicts) leaves selection and inheritance unchanged.
 
@@ -246,7 +246,7 @@ Add a value while the promising region, its slope or curvature, or an interactio
 
 - **Audit one baseline if its noise affects a decision.** Leave `search_space` empty and set `repeats` with `n_trials` equal to the number of values. Compare the group's score and spread in `phasesweep show-winners CONFIG`. The audit samples no parameters for a child to inherit.
 - **Use a log range for scale parameters.** Seeded `random` can cover orders of magnitude with `log: true`, a positive `low`, and no custom `step`. Grid needs explicit log-spaced values. See [draw reproducibility](runtime.md#interrupted-trials-rerun).
-- **Size TPE startup to the budget.** TPE starts with `n_startup_trials` random measurements, ten by default. COMPLETE and INFEASIBLE trials count, so failures extend startup. Use seeded `random` or lower `n_startup_trials` if the budget leaves no adaptive draws. TPE and CMA-ES learn from single trials, so pin the trainer seed if its variation would obscure the search.
+- **Size TPE startup to the budget.** TPE starts with `n_startup_trials` random measurements, ten by default. COMPLETE and INFEASIBLE trials count, so failures extend startup. Use seeded `random` or lower `n_startup_trials` if the budget leaves no adaptive draws; changing it keeps a study's finished trials, since it only steers later draws. TPE and CMA-ES learn from single trials, so pin the trainer seed if its variation would obscure the search.
 - **Set a time limit.** Use `timeout_seconds_per_phase` with a trial ceiling you would accept running in full. Set `allow_incomplete_on_timeout: true` to accept an incomplete phase with a feasible winner. A pending evidence read at the deadline can still stop a persistent run before publication. See [continuation rules](runtime.md#timeouts-cleanup-and-continuation).
 - **Set viability bounds from ordinary runs.** A bound inside their spread can create an `INFEASIBLE` streak and abort the phase. See [metric bounds](#objective-evidence-constraints-and-gates).
 - **Keep held-out values report-only.** Use [`observe`](#report-only-observations), for example with [`report_objective(..., extra=...)`](#reporting-an-objective).
@@ -274,7 +274,7 @@ Set `override_format` for the input your trainer accepts.
 - `hydra` renders native `key=value` tokens through `{overrides}`, preserving scalar and list types with Hydra grammar quoting separate from shell quoting.
 - `json_file` passes a complete nested JSON configuration through `{overrides_path}`.
 
-PhaseSweep applies inherited, fixed, sampled, and repeat overrides to `trainer_config` in that order. CLI formats sort flattened keys and file formats sort mapping keys. Put trial-specific values such as `output_dir: "{trial_dir}/out"` in `trainer_config`. Override and choice strings keep placeholders literal, which the plan warns about. See `phasesweep explain trial_command` for placeholders and [output layout](runtime.md#output-layout) for generated inputs.
+PhaseSweep applies inherited, fixed, sampled, and repeat overrides to `trainer_config` in that order. An override replaces the whole value at its key, so a `trainer_config` value at a key a phase sets in every trial reaches none of its trials and editing it continues the phase's study. CLI formats sort flattened keys and file formats sort mapping keys. Put trial-specific values such as `output_dir: "{trial_dir}/out"` in `trainer_config`. Override and choice strings keep placeholders literal, which the plan warns about. See `phasesweep explain trial_command` for placeholders and [output layout](runtime.md#output-layout) for generated inputs.
 
 ### Hugging Face argparse recipe
 
@@ -457,7 +457,7 @@ Use the [trainer environment](#trainer-contract) to pass rotating credentials an
 
 ## Trainer contract
 
-`execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. The resolved directory is part of persistent study identity, so a run from another directory is refused; a read such as `status` or `show-winners` judges config drift against the directory the generation recorded. Relative program paths and `PATH` entries are resolved there.
+`execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. The resolved directory is part of persistent study identity, so a run from another directory is refused; a read such as `status` or `show-winners` judges config drift, and lists refusals, against the directory the generation recorded. Relative program paths and `PATH` entries are resolved there.
 
 PhaseSweep shell-quotes substituted paths and names and each `{overrides}` argument. `{trial_id}` is decimal. Write `$VAR` or `${{VAR}}` for a shell variable. `{trial_id}` starts at 0 in each study of a phase, so only `{trial_dir}` and `{run_name}` are unique. `{run_name}` takes the form `<experiment>-<phase>-<trial_id>-<attempt ID>` and includes the ID of the attempt that first used the trial directory. See [interrupted trials](runtime.md#interrupted-trials-rerun) for how retries reuse these values.
 

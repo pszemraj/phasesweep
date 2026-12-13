@@ -72,7 +72,7 @@ phases: list[object] (required)
   - name: string (required)
 
     # Target number of finished attempts, an integer >= 1. COMPLETE, INFEASIBLE and FAIL attempts count, and interrupted ones do not.
-    # When the target is reached with no eligible feasible attempt, the phase fails. With persistent storage, lowering it is refused.
+    # When the target is reached with no eligible feasible attempt, the phase fails. Persistent storage refuses it below the finished attempts or an abort's target.
     # Recommended: one trial per configuration, spending the budget on more distinct values, such as 7 to 8 log-spaced learning rates.
     # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
     n_trials: int (required)
@@ -160,7 +160,7 @@ phases: list[object] (required)
       # Repeat values, at least two: null, booleans, integers, finite floats or strings, distinct as categorical choices must be.
       values: list[bool | int | float | string | null] (required)
 
-      # How a group's member metrics combine into the value it ranks by: mean or median.
+      # How a group's member metrics combine into the value it ranks by: mean or median. Changing it keeps the study and reselects, as a bound does.
       # Median groups get no noise band, so the tie check judges only exact ties and cost_key is unavailable.
       reduce: "mean" | "median" = "mean"
 
@@ -180,7 +180,7 @@ phases: list[object] (required)
       # Unset: random, tpe and cmaes draw unseeded, and grid orders as seed 0 does.
       seed: int | null = null
 
-      # Random startup trials before the tpe model is fitted, an integer >= 0. Only COMPLETE and INFEASIBLE trials count toward it.
+      # Random startup trials before the tpe model is fitted, an integer >= 0. Only COMPLETE and INFEASIBLE trials count toward it. Changing it keeps the study.
       # validate and run --dry-run warn when a tpe phase that draws has n_trials at or below it, because the model is then never fitted.
       # Only used when: sampler.type is tpe. Any other type must leave it at 10, or config load fails.
       n_startup_trials: int = 10
@@ -357,7 +357,7 @@ phases: list[object] (required)
 # Values are null, booleans, integers, finite floats, strings, lists or string-keyed mappings. Quote YAML dates.
 # String values expand {trial_dir}, {trial_id}, {phase} and {run_name} once, before overrides apply, as raw text without shell quoting.
 # So output_dir: "{trial_dir}/ckpt" gives each trial its own directory. Other braces stay as written, but a doubled {{trial_dir}} still expands inside them.
-# An override whose dotted path would descend through a scalar, null or list here fails config load.
+# An override path through a scalar, null or list here fails config load. A value every trial of a phase overrides can change without a new study.
 trainer_config: map[string, any] = {}
 
 # How the trainer receives its inputs, as the section rules above describe.
