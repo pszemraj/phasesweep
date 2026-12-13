@@ -99,7 +99,13 @@ from phasesweep.errors import (
 )
 from phasesweep.evidence.models import MlflowExtractor
 from phasesweep.runtime.commands import compose_trainer_input
-from phasesweep.runtime.json import JsonObject, JsonValue, json_map, number_or_none
+from phasesweep.runtime.json import (
+    JsonObject,
+    JsonValue,
+    canonical_json_sha256,
+    json_map,
+    number_or_none,
+)
 from phasesweep.runtime.terminal import (
     PhaseWarning,
     display_path,
@@ -733,10 +739,11 @@ def _inherited_advisory(
     name = experiment.metric.name
     further = _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
     # A winner at the inherited values is the parent's configuration measured again, so the
-    # parent's winner is no alternative to it. The values are compared as the JSON the trainer
-    # is handed, in which a boolean and the integer 1 are different inputs.
+    # parent's winner is no alternative to it. Values match by the canonical JSON that decides
+    # whether a search space contains a baseline (`space_contains`), under which a boolean and
+    # the integer 1 differ as they do on the trainer's wire.
     same = all(
-        key in params and json.dumps(params[key]) == json.dumps(value)
+        key in params and canonical_json_sha256(params[key]) == canonical_json_sha256(value)
         for key, value in baselines.items()
     )
     keep = f"or use `{parent}`'s measured winner"
