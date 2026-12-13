@@ -116,6 +116,41 @@ def test_signal_handler_scope_delivers_pending_signal_to_host_handler_after_rest
     assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == prior_mask
 
 
+def test_a_repeated_signal_keeps_the_first_parallel_cleanup_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second signal during a parallel batch adds to the first handler's cleanup evidence."""
+    guardian = subprocess.Popen([sys.executable, "-c", "pass"])
+    guardian.wait()
+    stopped: list[tuple[int, ...]] = []
+
+    def stop_and_forget(pgids: tuple[int, ...], **_options: object) -> dict[int, bool]:
+        # The first signal leaves its group unconfirmed, and the worker then forgets the group.
+        stopped.append(pgids)
+        runtime_shutdown._active_children.clear()
+        return dict.fromkeys(pgids, False)
+
+    monkeypatch.setattr(runtime_shutdown, "_terminate_process_groups", stop_and_forget)
+    monkeypatch.setattr(
+        runtime_shutdown,
+        "_active_children",
+        {4242: runtime_shutdown._RegisteredGroup(guardian, "trial")},
+    )
+    monkeypatch.setattr(runtime_shutdown, "_servicing_signum", None)
+
+    with (
+        pytest.raises(PhaseSweepShutdown) as raised,
+        runtime_shutdown.defer_parallel_shutdown_exit(2),
+    ):
+        runtime_shutdown._shutdown_handler(signal.SIGINT, None)
+        runtime_shutdown._shutdown_handler(signal.SIGTERM, None)
+
+    assert stopped == [(4242,), ()]
+    assert raised.value.signum == signal.SIGINT
+    assert raised.value.report.child_pgids == (4242,)
+    assert not raised.value.report.cleanup_confirmed
+
+
 def test_worker_thread_install_cannot_steal_scope_ownership() -> None:
     """A worker-thread ``install_signal_handlers()`` raises and takes nothing.
 

@@ -334,6 +334,15 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
             )
 
         if _parallel_shutdown is not None:
+            first = _parallel_shutdown.report
+            if first is not None:
+                # A repeated signal finds the groups already stopped, so it adds to the first
+                # handler's evidence and never replaces it.
+                report = ShutdownCleanupReport(
+                    signum=first.signum,
+                    cleanup_confirmed=first.cleanup_confirmed and cleanup_confirmed,
+                    child_pgids=tuple(dict.fromkeys((*first.child_pgids, *pgids))),
+                )
             _parallel_shutdown.report = report
             return
         raise PhaseSweepShutdown(signum, report)
