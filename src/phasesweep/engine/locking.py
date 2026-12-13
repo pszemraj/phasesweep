@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import secrets
 import time
 from collections.abc import Iterator
@@ -26,7 +27,7 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step, wi
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
-    ensure_artifact_dir,
+    create_artifact_dir,
     journal_file_path,
     lock_dir,
     require_writable_lock_dir,
@@ -226,6 +227,13 @@ def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
 #: A sweep's marker in the lock directory, named after a token no other sweep shares.
 _SWEEP_MARKER_PREFIX = "sweep-"
 _SWEEP_MARKER_SUFFIX = ".lock"
+_SWEEP_MARKER_TOKEN_BYTES = 8
+#: The only names the guard probes or removes: another tool's ``sweep-*.lock`` in a shared
+#: lock directory is not a sweep, and removing it would break that tool's locking.
+_SWEEP_MARKER_NAME = re.compile(
+    rf"{re.escape(_SWEEP_MARKER_PREFIX)}[0-9a-f]{{{2 * _SWEEP_MARKER_TOKEN_BYTES}}}"
+    rf"{re.escape(_SWEEP_MARKER_SUFFIX)}"
+)
 
 
 @dataclass(frozen=True)
@@ -305,7 +313,7 @@ def running_sweeps(
     directory = lock_dir(create=False)
     root = _artifact_root_identity(launching)
     for path in sorted(directory.glob(f"{_SWEEP_MARKER_PREFIX}*{_SWEEP_MARKER_SUFFIX}")):
-        if path == own:
+        if path == own or not _SWEEP_MARKER_NAME.fullmatch(path.name):
             continue
         sweep = _probe_sweep_marker(path, remove_stale=remove_stale)
         if sweep is not None and sweep.artifact_root != root:
@@ -371,7 +379,7 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
     # Single-node assumption: the guard sees only sweeps on this kernel that share this lock
     # directory. See "Single-node assumptions" in docs/development.md.
     directory = lock_dir()
-    token = secrets.token_hex(8)
+    token = secrets.token_hex(_SWEEP_MARKER_TOKEN_BYTES)
     marker = directory / f"{_SWEEP_MARKER_PREFIX}{token}{_SWEEP_MARKER_SUFFIX}"
     staged = directory / f".{marker.name}.tmp"
     handle = try_lock_file(staged)
@@ -430,7 +438,9 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
     """Hold an experiment's lock in its artifact root and, with a journal, its lock beside the journal.
 
     The artifact root and the journal's directory are created first, so the lock files have
-    somewhere to live; an artifact root holding nothing but them reads as never run.
+    somewhere to live. Only a root this call creates gets its ignore files here; an existing
+    one gets them once the ledger claim finds it this experiment's. A root holding nothing but
+    these files reads as never run.
 
     :param Experiment experiment: Experiment whose locks are taken.
     :raises ExperimentLockBusyError: Another process still holds a lock after a retry that
@@ -443,7 +453,7 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
     root = Path(_artifact_root_identity(experiment))
     paths = _run_lock_paths(experiment)
     try:
-        ensure_artifact_dir(_experiment_dir(experiment))
+        create_artifact_dir(_experiment_dir(experiment))
     except OSError as exc:
         raise ArtifactRootConflictError(
             f"Cannot create artifact root {root}: {exc}.", action=OperatorAction.RESTORE_TREE

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.engine.errors import StudyStorageUnavailableError
+from phasesweep.engine.errors import ArtifactRootConflictError, StudyStorageUnavailableError
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_summary_path,
@@ -73,6 +73,22 @@ def test_run_experiment_writes_summary_at_namespaced_path(
         text=True,
     ).stdout.splitlines()
     assert set(visible) == {f"?? {trainer.name}", f"?? {source.name}"}
+
+
+def test_a_refused_artifact_root_of_the_users_own_files_gets_no_ignore_files(
+    tmp_path: Path,
+) -> None:
+    """A launch refused because its artifact root is an existing directory of the user's files writes no ``.gitignore`` there to hide them."""
+    exp = make_experiment(workdir=str(tmp_path / "src"), trainer=write_constant_trainer(tmp_path))
+    source = _experiment_dir(exp) / "p" / "model.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("print('mine')\n")
+
+    with pytest.raises(ArtifactRootConflictError, match="unmarked PhaseSweep state entry 'p'"):
+        run_experiment(exp)
+    assert not (_experiment_dir(exp) / ".gitignore").exists()
+    assert not (_experiment_dir(exp) / ".ignore").exists()
+    assert source.read_text() == "print('mine')\n"
 
 
 def test_inspection_does_not_create_workdir(tmp_path: Path) -> None:

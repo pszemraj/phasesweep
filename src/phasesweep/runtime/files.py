@@ -50,10 +50,30 @@ def artifact_root_path(workdir: str, experiment: str) -> Path:
     return Path(workdir).expanduser().resolve() / experiment
 
 
-def ensure_artifact_dir(path: Path) -> None:
+def create_artifact_dir(path: Path) -> None:
+    """Create the experiment directory, writing its ignore files only when this call created it.
+
+    A directory that already exists may hold the user's own files until its binding names this
+    experiment, and a ``.gitignore`` of ``*`` there would hide them from Git.
+
+    :param Path path: Experiment directory, not its shared workdir.
+    :raises OSError: The directory cannot be created, or a non-directory occupies its path.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.mkdir()
+    except FileExistsError:
+        if path.is_dir():
+            return
+        raise
+    write_artifact_ignores(path)
+
+
+def write_artifact_ignores(path: Path) -> None:
     """Keep artifacts out of Git while allowing ripgrep to search their contents.
 
-    :param Path path: Managed experiment directory, not its shared workdir.
+    :param Path path: Experiment directory known to be this experiment's, created if missing.
+    :raises OSError: The directory or an ignore file cannot be created.
     """
     path.mkdir(parents=True, exist_ok=True)
     for name, rule in ((".gitignore", "*\n"), (".ignore", "!**\n")):
@@ -429,11 +449,13 @@ def unlink_durably(path: Path) -> None:
 def read_bytes_below(path: Path, *, root: Path) -> bytes:
     """Read a file only when no path component below ``root`` is a symlink.
 
-    A trial is scored only from files inside its own directory, so a link out of it is refused.
+    ``root`` itself is followed, as the writers that create it follow it: an experiment
+    directory linked to another disk is the artifact tree, and only a link inside it is refused.
 
     :param Path path: File to read.
     :param Path root: Artifact-tree directory that must lexically contain ``path``.
-    :raises OSError: ``path`` escapes ``root``, a component is a symlink, or reading fails.
+    :raises OSError: ``path`` escapes ``root``, a component below it is a symlink, or reading
+        fails.
     :return bytes: Exact file contents.
     """
     try:
@@ -442,8 +464,9 @@ def read_bytes_below(path: Path, *, root: Path) -> bytes:
         raise OSError(f"artifact {path} is outside {root}") from exc
     if not relative.parts or any(part in {".", ".."} for part in relative.parts):
         raise OSError(f"artifact {path} is not a file below {root}")
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-    directory_fd = os.open(root, directory_flags)
+    root_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    directory_flags = root_flags | os.O_NOFOLLOW
+    directory_fd = os.open(root, root_flags)
     file_fd = -1
     try:
         for part in relative.parts[:-1]:

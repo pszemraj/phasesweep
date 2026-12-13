@@ -665,6 +665,31 @@ def test_deleted_pointer_with_an_intact_namespace_reports_absent(
     assert read_result(experiment)[1] == []
 
 
+def test_a_symlinked_experiment_directory_publishes_readably_and_still_refuses_links_below(
+    tmp_path: Path,
+) -> None:
+    """An experiment directory linked to another disk reads back its publication; a link inside it is still refused."""
+    experiment = make_experiment(
+        workdir=tmp_path / "runs", trainer=write_constant_trainer(tmp_path), n_trials=1
+    )
+    disk = tmp_path / "disk" / experiment.experiment
+    disk.mkdir(parents=True)
+    _experiment_dir(experiment).parent.mkdir()
+    _experiment_dir(experiment).symlink_to(disk, target_is_directory=True)
+    run_experiment(experiment)
+
+    verdict = _resolve_publication_pointer(experiment)
+    assert verdict.state == "ok", verdict.error
+    assert read_status(experiment)["publication_integrity"] == "ok"
+
+    generations = _generations_dir(_experiment_dir(experiment))
+    generations.rename(tmp_path / "moved-generations")
+    generations.symlink_to(tmp_path / "moved-generations", target_is_directory=True)
+    verdict = _resolve_publication_pointer(experiment)
+    assert verdict.state == "failed"
+    assert verdict.error is not None and "the summary is missing, unreadable" in verdict.error
+
+
 def _memory_publication(tmp_path: Path) -> tuple[Experiment, str]:
     """Publish one generation from a ``storage: null`` run.
 

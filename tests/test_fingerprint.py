@@ -353,11 +353,7 @@ def test_retargeted_experiment_symlink_is_rejected_before_claim(
         run_experiment(retargeted)
 
     # The refused run's lock is all it leaves in the root the link now names.
-    assert sorted(path.name for path in retargeted_root.iterdir()) == [
-        ".gitignore",
-        ".ignore",
-        EXPERIMENT_LOCK_FILENAME,
-    ]
+    assert sorted(path.name for path in retargeted_root.iterdir()) == [EXPERIMENT_LOCK_FILENAME]
     assert (original_root / "artifact_root_binding.json").read_bytes() == original_binding
 
 

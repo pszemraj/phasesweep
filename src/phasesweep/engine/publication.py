@@ -163,10 +163,11 @@ def _invalid(
 
 
 def _read_bytes(path: Path, root: Path, subject: str) -> bytes:
-    """Read a publication file below ``root``, refusing symlinks.
+    """Read a publication file below the experiment directory, refusing symlinks below it.
 
     :param Path path: File to read.
-    :param Path root: Directory the file must lie below.
+    :param Path root: The experiment directory, as :func:`path_ops._experiment_dir` names it;
+        a link there is followed, as the writers follow it.
     :param str subject: The file, named by role, never by path.
     :raises PublicationAccessError: The current user may not read the file.
     :raises OSError: The file is missing, a symlink, or cannot be read.
@@ -192,9 +193,9 @@ def _read_pointer_target(experiment: Experiment) -> _PointerTarget | None:
     try:
         payload = versioned_object(
             yaml.safe_load(
-                _read_bytes(pointer_path, pointer_path.parent, "last-success pointer").decode(
-                    "utf-8"
-                )
+                _read_bytes(
+                    pointer_path, path_ops._experiment_dir(experiment), "last-success pointer"
+                ).decode("utf-8")
             ),
             record="the last-success pointer",
             version=PUBLICATION_POINTER_SCHEMA_VERSION,
@@ -237,7 +238,9 @@ def _read_summary(
         f"{experiment.experiment!r} and this generation"
     )
     try:
-        content = _read_bytes(path, path.parent.parent, f"generation {generation_id!r} summary")
+        content = _read_bytes(
+            path, path_ops._experiment_dir(experiment), f"generation {generation_id!r} summary"
+        )
     except OSError as exc:
         raise _invalid(generation_id, unusable) from exc
     if anchor is not None and (len(content), hashlib.sha256(content).hexdigest()) != (
@@ -496,7 +499,8 @@ def _validate_generation(
     """
     summary, summary_bytes = _read_summary(experiment, generation_id, anchor=anchor)
     fail = partial(_invalid, generation_id)
-    generation_dir = path_ops._generation_dir(path_ops._experiment_dir(experiment), generation_id)
+    artifact_root = path_ops._experiment_dir(experiment)
+    generation_dir = path_ops._generation_dir(artifact_root, generation_id)
 
     raw_artifacts: object = summary.get("artifacts")
     if not isinstance(raw_artifacts, list):
@@ -521,7 +525,7 @@ def _validate_generation(
             raise fail(f"duplicate artifact entry for winner {name!r}")
         listed[name] = entry
     provenance = _validate_generation_provenance_files(
-        generation_dir, generation_id, summary, listed_files
+        artifact_root, generation_id, summary, listed_files
     )
     metric = provenance.metric
     metric_name = json_required(metric["name"], str, label="name")
@@ -553,7 +557,7 @@ def _validate_generation(
         try:
             content = _read_bytes(
                 artifact_path,
-                generation_dir.parent,
+                artifact_root,
                 f"generation {generation_id!r} winner artifact for phase {name!r}",
             )
         except OSError as exc:
@@ -608,14 +612,14 @@ def _validate_generation(
 
 
 def _validate_generation_provenance_files(
-    generation_dir: Path,
+    artifact_root: Path,
     generation_id: str,
     summary: Mapping[str, object],
     listed_files: Mapping[str, Mapping[str, object]],
 ) -> GenerationProvenance:
     """Validate the config snapshot and reproducibility record against the manifest and summary.
 
-    :param Path generation_dir: The generation's namespace.
+    :param Path artifact_root: The experiment directory holding the generation.
     :param str generation_id: Generation being validated.
     :param Mapping[str, object] summary: The generation's summary.
     :param Mapping[str, Mapping[str, object]] listed_files: Manifest entries of the provenance
@@ -626,6 +630,7 @@ def _validate_generation_provenance_files(
     :return GenerationProvenance: The facts the files record.
     """
     fail = partial(_invalid, generation_id)
+    generation_dir = path_ops._generation_dir(artifact_root, generation_id)
     for kind, filename in _GENERATION_FILE_FILENAMES.items():
         if (generation_dir / filename).is_file() and kind not in listed_files:
             raise fail(f"namespace contains an unlisted {kind} artifact")
@@ -638,7 +643,7 @@ def _validate_generation_provenance_files(
         try:
             content = _read_bytes(
                 generation_dir / filename,
-                generation_dir.parent,
+                artifact_root,
                 f"generation {generation_id!r} {kind} artifact",
             )
         except OSError as exc:

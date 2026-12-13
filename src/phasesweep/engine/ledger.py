@@ -44,7 +44,7 @@ from phasesweep.engine.optuna import (
     _TrialRef,
     published_history_issue,
 )
-from phasesweep.engine.paths import _artifact_root_identity
+from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -62,7 +62,12 @@ from phasesweep.errors import (
     format_reads,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.runtime.files import journal_file_path, try_flock, unlock_file
+from phasesweep.runtime.files import (
+    journal_file_path,
+    try_flock,
+    unlock_file,
+    write_artifact_ignores,
+)
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import defer_shutdown_signals
 
@@ -881,8 +886,8 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
     :raises PublishedStudyMissingError: A phase to execute lost its published trial.
     :raises PublicationAccessError: The last publication cannot be read.
     :raises PublicationIntegrityError: The last publication no longer validates.
-    :raises ArtifactRootConflictError: A study is bound to another root, or the tree's
-        ownership changed after validation.
+    :raises ArtifactRootConflictError: A study is bound to another root, the tree's
+        ownership changed after validation, or its ignore files could not be written.
     :raises PhaseSweepError: The ledger's directory could not be created.
     """
     if ledger.format_scan_failure is not None:
@@ -918,6 +923,14 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         )
     if ledger.storage_url is not None:
         ensure_ledger_directory(journal_file_path(ledger.storage_url))
+    try:
+        # Only now is an existing root known to be this experiment's and not the user's own.
+        write_artifact_ignores(_experiment_dir(experiment))
+    except OSError as exc:
+        raise ArtifactRootConflictError(
+            f"Cannot write the ignore files of artifact root {offered!r}: {exc}.",
+            action=OperatorAction.RESTORE_TREE,
+        ) from exc
     if binding_state == "unbound":
         _write_artifact_root_binding(experiment)
     for study in claimable:

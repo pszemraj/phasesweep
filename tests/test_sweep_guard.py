@@ -131,6 +131,19 @@ def test_probers_never_take_each_other_for_a_sweep_and_a_dead_sweeps_marker_is_s
     assert _markers() == []
 
 
+def test_another_tools_sweep_lock_is_never_probed_or_removed(tmp_path: Path) -> None:
+    """A ``sweep-*.lock`` not named ``sweep-<16 lowercase hex>.lock`` neither refuses a launch while held nor is removed once free."""
+    foreign = runtime_files.lock_dir() / "sweep-checkpoints.lock"
+    foreign.write_text("")
+    starting = make_experiment(workdir=str(tmp_path / "runs"))
+    with foreign.open() as holder:
+        assert runtime_files.try_flock(holder)
+        assert running_sweeps(starting) == []
+    with sweep_marker(starting, generation_id=None):
+        pass
+    assert foreign.exists()
+
+
 def test_a_marker_remains_held_after_the_controller_closes_its_copy(tmp_path: Path) -> None:
     """A guardian keeps its own sweep's marker and leaves an overlapping sweep's marker alone."""
     first = make_experiment(experiment="first", workdir=tmp_path / "first")
