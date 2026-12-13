@@ -186,6 +186,13 @@ class StateDirChangedError(CatalogError):
     """Raised when a reloaded catalog names another state directory than the server serves."""
 
 
+class CatalogAliasError(CatalogError):
+    """Raised for an entry whose engine namespace another catalog id already governs.
+
+    Which of the two ids fails depends on catalog order, so the refusal covers the catalog.
+    """
+
+
 class McpToolError(Exception):
     """Base for agent-facing tool failures with redacted messages."""
 
@@ -330,14 +337,10 @@ class PermissionDeniedError(McpToolError):
             route to stop it from :func:`runner_stop_step` or :func:`foreign_runner_step`, or
             the run's recovery step when its runner is gone.
         """
-        # Launch-time permission caps cancellation, so a later catalog grant cannot reach
-        # a run launched without it. An edit is read only from a catalog whose every entry
-        # loads, so a grant made while another entry fails waits for that entry's fix.
-        later = ", and only for runs launched after that" if action == "cancel" else ""
         stop = f" {stop_step}" if stop_step is not None else ""
         super().__init__(
             f"action {action!r} is not permitted for experiment {experiment_id!r} by catalog "
-            f"policy; only the operator can enable it (allow.{action}: true){later}.{stop} "
+            f"policy; only the operator can enable it (allow.{action}: true).{stop} "
             "Do not retry."
         )
 
@@ -357,10 +360,11 @@ class ConfigChangedError(McpToolError):
 
 
 class CatalogReloadRefusedError(McpToolError):
-    """Raised by launch while the catalog or a config it lists does not fully validate.
+    """Raised by launch while the catalog itself refuses every launch.
 
-    That is the case for the latest refused reread of an edited catalog, and from startup
-    when an entry failed to load.
+    That is the case when the catalog file does not validate, when it names another
+    ``state_dir``, and when two entries share one engine namespace, from startup or from
+    the latest refused reread. An entry that fails alone refuses only its own id.
     """
 
     def __init__(self, reason: CatalogReloadRefusal, failed_ids: Sequence[str]) -> None:
@@ -369,9 +373,9 @@ class CatalogReloadRefusedError(McpToolError):
         Launch is refused for every experiment, so the error names the entries that fail;
         otherwise an agent reads the healthy entries' ``launch: false`` as their own fault.
 
-        :param CatalogReloadRefusal reason: ``invalid`` when the catalog or a config it
-            lists fails validation; ``state_dir_changed`` when it names another state
-            directory than the one this server was started with.
+        :param CatalogReloadRefusal reason: ``invalid`` when the catalog file fails
+            validation or two entries share a namespace; ``state_dir_changed`` when it names
+            another state directory than the one this server was started with.
         :param Sequence[str] failed_ids: Catalog ids of the entries that failed to load;
             empty when the catalog file itself does not validate.
         """
@@ -388,7 +392,7 @@ class CatalogReloadRefusedError(McpToolError):
                     f"catalog entry {names} failed to load"
                     if len(failed_ids) == 1
                     else f"catalog entries {names} failed to load"
-                )
+                ) + " and two catalog entries share one experiment's output or study"
                 them = "it" if len(failed_ids) == 1 else "them"
             else:
                 failing, them = "the catalog file does not validate", "it"

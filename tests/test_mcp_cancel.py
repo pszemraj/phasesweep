@@ -35,45 +35,47 @@ from tests.mcp_helpers import (
 from tests.recovery_helpers import recover_run_cli, write_launched_stale_trial
 
 
-@pytest.mark.parametrize(
-    ("catalog_allows_cancel", "run_allows_cancel"),
-    [
-        pytest.param(False, True, id="catalog-denies-cancel"),
-        pytest.param(True, False, id="launch-snapshot-denies-cancel"),
-    ],
-)
-def test_cancel_requires_catalog_and_launch_time_permission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    catalog_allows_cancel: bool,
-    run_allows_cancel: bool,
+@pytest.mark.parametrize("granted", [True, False], ids=["later-grant", "later-revocation"])
+def test_cancel_follows_the_catalog_edited_after_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, granted: bool
 ) -> None:
-    """Cancellation remains denied when either authority source forbids it."""
+    """The entry's current allow.cancel decides for a run already launched: a grant made after launch permits the cancel, and a revocation refuses it."""
     monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
     config = write_srv_config(tmp_path)
-    allowed = ALLOW_SIDE_EFFECTS
-    if not catalog_allows_cancel:
-        allowed = {"launch": True, "cancel": False, "from_phase": True}
-    app, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=allowed),
-    )
+    at_launch = {"launch": True, "cancel": not granted, "from_phase": True}
+    app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, config, allow=at_launch))
     reg = registry.get("srv")
-    run_id = "srv-denied"
+    run_id = "srv-edited"
     handle = make_run_handle(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
-        allow_cancel=run_allows_cancel,
+        allow_cancel=not granted,
     )
     store.create(handle)
+    store.mark_cleanup_uncertain(handle)
+    write_srv_catalog(tmp_path, config, allow={**at_launch, "cancel": granted})
 
+    def fake_kill_stale_group(*args: object, **kwargs: object) -> bool:
+        write_run_status(
+            store, run_id, returncode=143, error_class="cancelled", cleanup_confirmed=True
+        )
+        return True
+
+    monkeypatch.setattr("phasesweep.mcp.tools.kill_stale_group", fake_kill_stale_group)
+
+    if granted:
+        assert app.cancel(run_id)["state"] == "cancelled"
+        return
     with pytest.raises(PermissionDeniedError, match="action 'cancel' is not permitted") as denied:
         app.cancel(run_id)
-    assert (
-        f"To stop this run, the operator can check that `ps -p {handle.pid} -o args=` shows "
-        f"`runner.py --run-id {run_id}`, then run `kill -TERM {handle.pid}` from a host shell. "
-        "Do not retry."
-    ) in str(denied.value)
+    assert store.observe(handle).state == "running"
+    assert str(denied.value) == (
+        "action 'cancel' is not permitted for experiment 'srv' by catalog policy; only the "
+        "operator can enable it (allow.cancel: true). To stop this run, the operator can check "
+        f"that `ps -p {handle.pid} -o args=` shows `runner.py --run-id {run_id}`, then run "
+        f"`kill -TERM {handle.pid}` from a host shell. Do not retry."
+    )
 
 
 @pytest.mark.parametrize(
@@ -91,7 +93,12 @@ def test_cancel_refusal_for_a_dead_runner_names_recovery_not_a_signal(
     """A run whose runner is gone has no group to signal, so the refusal gives its recover-run step, also while a pending result snapshot reads the run as running."""
     # A host-namespace server would name the recorded group, which may now lead another job's.
     monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
-    config, app, registry, store = side_effect_app(tmp_path)
+    config = write_srv_config(tmp_path)
+    app, registry, store = make_mcp_app(
+        write_srv_catalog(
+            tmp_path, config, allow={"launch": True, "cancel": False, "from_phase": True}
+        )
+    )
     run_id = "srv-denied-dead"
     experiment_id = registry.get("srv").id
     boot_id = earlier_boot_id() if dead_runner == "pending-snapshot-from-earlier-boot" else None

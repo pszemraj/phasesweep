@@ -110,7 +110,7 @@ Use the [catalog check](#2-create-and-review-the-catalog) after edits. If you re
 
 - `MCP support is not installed`: install the MCP extra in the environment that supplies `phasesweep-mcp`.
 - The client cannot start the server: verify the paths in its [stdio entry](#3-configure-your-client) or [SSH command](#over-ssh), then run [the catalog check](#2-create-and-review-the-catalog).
-- Permission refusals and catalog path or storage errors point to the [catalog rules](mcp.md#the-catalog). For `catalog_status.stale: true`, run the catalog check and read the server's stderr.
+- Permission refusals and catalog path or storage errors point to the [catalog rules](mcp.md#the-catalog). For `catalog_status.stale: true`, or a `catalog_status.remediation` naming an entry that failed to load, run the catalog check and read the server's stderr.
 - For a missing trainer program, check the [client](#3-configure-your-client) or [SSH](#over-ssh) environment. For a changed cohort, see [the environment remedy](runtime.md#resolve-a-changed-study-or-trainer-environment).
 
 For launch and lock refusals, unreadable or orphaned run records, a runner that exited before startup, or any required recovery, use the [operator recovery guide](mcp.md#run-state-and-recovery). [PID namespace guidance](mcp.md#pid-namespaces) applies to a run launched from a sandboxed shell. Follow `failure.remediation` when a [terminal snapshot is unavailable](mcp.md#reading-status-responses).

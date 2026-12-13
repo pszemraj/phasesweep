@@ -1,7 +1,7 @@
 """Load an operator-authored experiment catalog.
 
-An invalid entry fails alone and is kept in :attr:`Registry.failures`; launches stay
-refused until every entry validates.
+An invalid entry fails alone and is kept in :attr:`Registry.failures`, where it refuses
+only the tools called for its own id.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from phasesweep.engine.study_policy import _require_launch_target
 from phasesweep.errors import PhaseSweepError, operator_step
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
+    CatalogAliasError,
     CatalogEntryInvalidError,
     CatalogError,
     RunStateUnknownError,
@@ -439,16 +440,16 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
     )
 
 
-def _alias_refusal(other: str, entry_id: str, kind: str, namespace: str) -> CatalogError:
+def _alias_refusal(other: str, entry_id: str, kind: str, namespace: str) -> CatalogAliasError:
     """Build the refusal for two catalog ids that resolve to one engine namespace.
 
     :param str other: Catalog id that already governs the namespace.
     :param str entry_id: Catalog id that resolves to the same one.
     :param str kind: What the namespace names, for example ``study``.
     :param str namespace: The shared namespace.
-    :return CatalogError: The refusal, for the caller to raise.
+    :return CatalogAliasError: The refusal, for the caller to raise.
     """
-    return CatalogError(
+    return CatalogAliasError(
         f"catalog ids {other!r} and {entry_id!r} resolve to the same {kind} namespace "
         f"({namespace})",
         suggestion=(
@@ -470,7 +471,7 @@ def _claim_catalog_entry_identity(
     :param RegisteredExperiment loaded: Validated catalog entry to claim.
     :param dict[str, str] namespace_owners: Catalog ids keyed by output namespace.
     :param dict[tuple[Path, str], str] storage_owners: Catalog ids keyed by Optuna study namespace.
-    :raises CatalogError: If another catalog id already governs either namespace.
+    :raises CatalogAliasError: If another catalog id already governs either namespace.
     """
     namespace = loaded.artifact_root
     other = namespace_owners.get(namespace)
@@ -491,6 +492,7 @@ class CatalogCheckEntry:
     """Operator-facing validation verdict for one catalog entry.
 
     ``trainer_cwd`` is set only for an entry that loaded; ``actions`` is set for every entry.
+    ``alias`` marks an entry refused for sharing another id's engine namespace.
     """
 
     experiment_id: str
@@ -498,6 +500,7 @@ class CatalogCheckEntry:
     suggestion: str | None = None
     actions: tuple[str, ...] = ()
     trainer_cwd: Path | None = None
+    alias: bool = False
 
     @property
     def ok(self) -> bool:
@@ -594,6 +597,7 @@ def _load_catalog_entries(
                     error=str(exc),
                     suggestion=exc.suggestion,
                     actions=actions,
+                    alias=isinstance(exc, CatalogAliasError),
                 )
             )
             continue
@@ -749,6 +753,17 @@ class Registry:
             raise CatalogEntryInvalidError(experiment_id)
         return entry
 
+    @property
+    def alias_failures(self) -> tuple[CatalogCheckEntry, ...]:
+        """Return the failures that refuse the whole catalog: entries sharing another id's namespace.
+
+        Catalog order decides which of two aliased ids fails, so a later edit can move the
+        failure onto an entry with a live run; every launch waits for the operator's fix.
+
+        :return tuple[CatalogCheckEntry, ...]: The alias failures, in catalog order.
+        """
+        return tuple(failure for failure in self.failures if failure.alias)
+
     def failed_entry_allows_cancel(self, experiment_id: str) -> bool:
         """Return whether every catalog entry with this failed id still declares ``allow.cancel``.
 
@@ -766,6 +781,7 @@ class Registry:
         """Path-free catalog listing for ``list_experiments``.
 
         :param bool launch_refused: The server refuses every launch, so no entry offers one.
+            An entry that failed to load is left out; the catalog status names it.
         :return list[JsonValue]: Agent-visible summary objects without paths, commands,
             storage URLs, or env values.
         """

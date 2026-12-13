@@ -819,7 +819,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "List Experiments",
         "List the operator-approved experiments and their permitted actions. Call it after "
         "get_guide to discover experiments, then call inspect_experiment. Read-only: use only "
-        "ids returned by this catalog.",
+        "ids returned by this catalog. An entry that failed to load is left out and named in "
+        "catalog_status.remediation; the others work.",
     )
     async def list_experiments() -> ListExperimentsResult:
         """List the catalog; it may reread an edited catalog, so it runs on a worker thread.
@@ -1014,7 +1015,7 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
 def _open_app(catalog: Path, *, served: bool) -> PhaseSweepMCP | None:
     """Configure stderr logging, load the catalog and build the tools over its run store.
 
-    Entries that fail to load are reported on stderr and leave launches refused; a
+    Entries that fail to load are reported on stderr and refuse only their own ids; a
     catalog-level failure or a missing ``mcp`` package stops startup.
 
     :param Path catalog: Catalog file.

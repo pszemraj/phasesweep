@@ -238,7 +238,7 @@ class _CatalogReloadRefusal:
 
     @classmethod
     def from_failures(cls, failures: Sequence[CatalogCheckEntry]) -> _CatalogReloadRefusal:
-        """Refuse launches for a catalog some of whose entries fail to load.
+        """Refuse every launch for a catalog with an alias failure, naming each failed entry.
 
         :param Sequence[CatalogCheckEntry] failures: Verdicts of the failed entries.
         :return _CatalogReloadRefusal: An ``invalid`` refusal naming those entries.
@@ -271,18 +271,24 @@ class PhaseSweepMCP:
         # Tool calls run on worker threads; one lock serializes the edit check and swap.
         self._registry_lock = threading.Lock()
         self._reload_refusal: _CatalogReloadRefusal | None = (
-            _CatalogReloadRefusal.from_failures(registry.failures) if registry.failures else None
+            _CatalogReloadRefusal.from_failures(registry.failures)
+            if registry.alias_failures
+            else None
         )
+        # The failed entries last logged, so a reread that changes nothing logs nothing.
+        self._logged_failures = tuple(failure.error for failure in registry.failures)
         self._runs = runs
 
     def _refresh_registry(self) -> tuple[Registry, _CatalogReloadRefusal | None]:
         """Reread the catalog when it or a listed config changed, and return what to serve.
 
-        A reread is swapped in only when every entry loads; otherwise the held registry keeps
-        serving reads and the refusal is returned. It never raises.
+        A reread whose entries fail only on their own is swapped in, and its failed entries
+        refuse only their own ids. An unreadable catalog, a changed ``state_dir`` or an
+        alias failure keeps the held registry serving reads and returns the refusal that
+        refuses every launch. It never raises.
 
         :return tuple[Registry, _CatalogReloadRefusal | None]: Registry to serve, and the
-            latest reread's refusal or ``None``.
+            latest reread's catalog-wide refusal or ``None``.
         """
         with self._registry_lock:
             registry = self._registry
@@ -305,14 +311,25 @@ class PhaseSweepMCP:
                     (),
                 )
             else:
-                if not reloaded.failures:
+                if not reloaded.alias_failures:
                     self._registry = reloaded
                     self._reload_refusal = None
-                    log.info(
-                        "reloaded catalog %s: %d experiments",
-                        reloaded.catalog_path,
-                        len(reloaded),
-                    )
+                    failed = tuple(failure.error for failure in reloaded.failures)
+                    if failed and failed != self._logged_failures:
+                        log.warning(
+                            "catalog entries %s failed to load; only their own tools are "
+                            "refused until `%s` passes: %s",
+                            ", ".join(failure.experiment_id for failure in reloaded.failures),
+                            command_line("mcp", "check", "--catalog", str(reloaded.catalog_path)),
+                            "; ".join(error or "" for error in failed),
+                        )
+                    elif not failed:
+                        log.info(
+                            "reloaded catalog %s: %d experiments",
+                            reloaded.catalog_path,
+                            len(reloaded),
+                        )
+                    self._logged_failures = failed
                     return reloaded, None
                 refusal = _CatalogReloadRefusal.from_failures(reloaded.failures)
             if refusal != self._reload_refusal:
@@ -332,28 +349,40 @@ class PhaseSweepMCP:
             return registry, refusal
 
     @staticmethod
-    def _catalog_status(refusal: _CatalogReloadRefusal | None) -> JsonObject:
+    def _catalog_status(
+        refusal: _CatalogReloadRefusal | None, failed_ids: Sequence[str] = ()
+    ) -> JsonObject:
         """Report whether responses come from a catalog whose reread was refused.
 
         :param _CatalogReloadRefusal | None refusal: The refusal of the reread this call made,
             so the status agrees with the capabilities built from that same reread.
+        :param Sequence[str] failed_ids: Failed entries the response concerns, named in the
+            remedy when no catalog-wide refusal does.
         :return JsonObject: Staleness, refusal reason and the operator's remedy.
         """
+        if refusal is not None:
+            remediation: str | None = str(refusal.error())
+        elif failed_ids:
+            remediation = " ".join(str(CatalogEntryInvalidError(item)) for item in failed_ids)
+        else:
+            remediation = None
         return {
             "stale": refusal is not None,
             "reload_refusal": refusal.reason if refusal is not None else None,
-            "remediation": str(refusal.error()) if refusal is not None else None,
+            "remediation": remediation,
         }
 
     def list_experiments(self) -> JsonObject:
         """Return the whole path-free catalog.
 
-        :return JsonObject: The entries and the catalog's freshness.
+        :return JsonObject: The entries that loaded, and the catalog's freshness, whose remedy
+            names each entry that failed to load.
         """
         registry, refusal = self._refresh_registry()
+        failed = tuple(dict.fromkeys(failure.experiment_id for failure in registry.failures))
         return {
             "experiments": registry.summaries(launch_refused=refusal is not None),
-            "catalog_status": self._catalog_status(refusal),
+            "catalog_status": self._catalog_status(refusal, failed),
         }
 
     @staticmethod
@@ -442,8 +471,11 @@ class PhaseSweepMCP:
         # An entry that failed to load still has runs to report.
         registry, refusal = self._refresh_registry()
         entry: RegisteredExperiment | None = None
-        with contextlib.suppress(CatalogEntryInvalidError):
+        failed: tuple[str, ...] = ()
+        try:
             entry = registry.get(experiment_id)
+        except CatalogEntryInvalidError:
+            failed = (experiment_id,)
         root = None if entry is None else entry.artifact_root
         handle = self._runs.latest_run_for(experiment_id, root)
         outside = None if entry is None else newest_outside_sweep(self._runs, handle, entry)
@@ -461,7 +493,7 @@ class PhaseSweepMCP:
             "experiment_id": experiment_id,
             "found": run is not None,
             "run": run,
-            "catalog_status": self._catalog_status(refusal),
+            "catalog_status": self._catalog_status(refusal, failed),
         }
 
     def _run_payload(
@@ -864,7 +896,9 @@ class PhaseSweepMCP:
 
         :param str experiment_id: Catalog experiment id.
         :param str | None from_phase: Phase to resume from.
-        :raises CatalogReloadRefusedError: The catalog does not fully validate.
+        :raises CatalogReloadRefusedError: The catalog file does not validate, names another
+            ``state_dir``, or has two entries sharing one engine namespace.
+        :raises CatalogEntryInvalidError: This experiment's own entry failed to load.
         :raises UnknownExperimentError: The id is not cataloged.
         :raises PermissionDeniedError: The entry allows no launch, or no ``from_phase``.
         :raises InvalidPhaseError: ``from_phase`` names no phase of the experiment.
@@ -1008,7 +1042,8 @@ class PhaseSweepMCP:
         :raises CatalogEntryInvalidError: The id names a catalog entry that failed to load.
         :raises UnknownRunError: The run has no records.
         :raises McpToolError: Records exist but no handle can be read.
-        :raises PermissionDeniedError: Cancel was not allowed at launch or is not allowed now.
+        :raises PermissionDeniedError: The run's catalog entry does not allow cancel now, or,
+            once the entry has left the catalog, did not at launch.
         :raises RunLaunchUnsettledError: The launch has no process identity yet.
         :raises RunNamespaceMismatchError: The runner lives in another PID namespace.
         :raises McpToolError: Cleanup needs operator recovery.
@@ -1030,16 +1065,18 @@ class PhaseSweepMCP:
                     raise NeverRunError(run_id)
             raise OutsideSweepCancelRefusedError(run_id, running=sweep.busy)
         handle = self._require_run_handle(run_id)
-        # A decataloged run keeps its launch-time permission; an entry that failed to load
-        # grants it only while every entry with that id declares allow.cancel.
-        allowed = handle.allow_cancel
-        if allowed:
-            try:
-                allowed = self._registry.get(handle.experiment_id).allow_cancel
-            except CatalogEntryInvalidError:
-                allowed = self._registry.failed_entry_allows_cancel(handle.experiment_id)
-            except UnknownExperimentError:
-                pass
+        # The operator's current allow.cancel decides, so a grant or a revocation reaches a live
+        # run. A decataloged run has no current entry and keeps its launch-time permission; an
+        # entry that failed to load grants it only with that permission and while every entry
+        # with that id declares allow.cancel.
+        try:
+            allowed = self._registry.get(handle.experiment_id).allow_cancel
+        except CatalogEntryInvalidError:
+            allowed = handle.allow_cancel and self._registry.failed_entry_allows_cancel(
+                handle.experiment_id
+            )
+        except UnknownExperimentError:
+            allowed = handle.allow_cancel
         if not allowed:
             raise PermissionDeniedError(
                 "cancel", handle.experiment_id, stop_step=self._runner_stop_step(handle)
