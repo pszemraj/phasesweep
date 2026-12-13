@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
-from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.errors import (
+    FRESH_STUDY,
+    OperatorAction,
+    PhaseSweepError,
+    ProcessCleanupUncertainError,
+)
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION
 from phasesweep.runtime.files import private_atomic_write_text, unlink_durably
 from phasesweep.runtime.json import (
@@ -48,8 +53,10 @@ if TYPE_CHECKING:
         CreateAction,
         FindAction,
         PendingCreation,
+        ResolveAction,
         RunBinding,
         RunIdentity,
+        SourceRecord,
         TrackingAction,
     )
 
@@ -62,7 +69,8 @@ INHERITS_FILE = "mlflow-inherits.json"
 _TRACKING_DIR = "tracking"
 # Attempt metadata is owned by its generation, even when its payload cannot be read.
 _TRACKING_ATTEMPTS_DIR = "attempts"
-# The target and experiment the tree's bound runs live in, under the tracking root.
+# The address the tree's bound runs were last found at and their experiment ID, under the
+# tracking root.
 SOURCE_FILE = "source.json"
 # Delivery records live in this directory of their generation's tracking directory. The summary
 # run's is named SUMMARY_RECORD, the others attempt-<attempt id> and winner-<phase>.
@@ -98,12 +106,6 @@ def sync_tracking_command(run_id: str | None = None) -> str:
 SYNC_TRACKING_STEP = f"`{sync_tracking_command()}`"
 # The step for a target check MLflow gave no answer to: a down server and a wrong URI look alike.
 NO_ANSWER_STEP = "Start the MLflow server or correct `mlflow.tracking_uri`, then run again."
-# The step for a config whose MLflow target is not the one the tree's runs used, as a run's
-# warning and sync-tracking's refusal both give it. A ``--set`` override can move the target.
-ORIGINAL_TARGET_STEP = (
-    f"Run {SYNC_TRACKING_STEP}, or the sweep, with the config and `--set` "
-    "overrides the sweep ran with."
-)
 
 
 @dataclass
@@ -743,62 +745,138 @@ def _resolve_source(
     environment: Mapping[str, str],
     deadline: float | None,
 ) -> str:
-    """Resolve the source experiment and hold it to the cohort's first resolution.
+    """Resolve the configured experiment and hold it to the one the tree's runs are in.
+
+    This is the one check of "same MLflow target". The selector's spelling and ``run_mode``
+    are not part of it: a selector is the same experiment when it resolves to the recorded
+    experiment ID, and an address that differs from the recorded one is the same server when a
+    run the tree recorded is found there. ``source.json`` then records the configured address.
 
     :param Experiment experiment: MLflow-backed experiment.
     :param str generation_id: Current invocation identity.
     :param Mapping[str, str] environment: Composed trainer environment.
     :param float | None deadline: Existing phase/run deadline.
-    :raises ValueError: The experiment resolves differently within this cohort.
+    :raises TrackingTargetUnavailableError: The configured server lacks the tree's recorded run,
+        or the selector resolves to another experiment.
     :return str: The resolved experiment ID.
     """
-    assert experiment.mlflow is not None
+    settings = experiment.mlflow
+    assert settings is not None
     with _PARENT_LOCK:
-        resolved = call_tracking(
-            experiment, generation_id, {"action": "resolve"}, environment, deadline
-        )
+        recorded = _read_source(experiment)
+        request: ResolveAction = {"action": "resolve"}
+        witness = None
+        if _moved(recorded, settings.tracking_uri):
+            witness = _recorded_run(experiment)
+            if witness is not None:
+                request["witness"] = witness
+        resolved = call_tracking(experiment, generation_id, request, environment, deadline)
         experiment_id = json_required(resolved["experiment_id"], str, label="experiment_id")
-        source = {
+        if witness is not None and resolved.get("witness_found") is not True:
+            raise TrackingTargetUnavailableError(
+                f"MLflow at {settings.tracking_uri!r} does not hold run {witness['run_id']}, "
+                f"which this experiment recorded at {witness['tracking_uri']!r}, so it is "
+                "another server or store.",
+                remediation=(
+                    f"Set `mlflow.tracking_uri` back to {witness['tracking_uri']!r}, or serve "
+                    "the store that holds this experiment's runs at the new address."
+                ),
+            )
+        if recorded is not None and experiment_id != recorded["experiment_id"]:
+            raise TrackingTargetUnavailableError(
+                f"The configured MLflow experiment ({_selector(experiment)}) resolves to "
+                f"experiment {experiment_id}, but this experiment's runs are in experiment "
+                f"{recorded['experiment_id']}.",
+                remediation=(
+                    f"Set `mlflow.experiment_id: '{recorded['experiment_id']}'` (or that "
+                    f"experiment's name) to continue, or {FRESH_STUDY}."
+                ),
+            )
+        source: SourceRecord = {
             "schema_version": SOURCE_SCHEMA_VERSION,
-            "source": experiment.mlflow.evidence_identity(),
+            "tracking_uri": settings.tracking_uri,
             "experiment_id": experiment_id,
         }
-        recorded = _read_source(experiment)
-        if recorded is not None and recorded != source:
-            raise ValueError("MLflow experiment resolution changed within this scientific cohort.")
-        write_record(tracking_root(experiment) / SOURCE_FILE, source)
+        if source != recorded:
+            write_record(tracking_root(experiment) / SOURCE_FILE, source)
         return experiment_id
 
 
-def _read_source(experiment: Experiment) -> JsonObject | None:
-    """Read ``source.json``, which holds the target and experiment the cohort first resolved.
+def _read_source(experiment: Experiment) -> SourceRecord | None:
+    """Read ``source.json``: where the tree's runs were last found and their experiment.
 
     :param Experiment experiment: MLflow-backed experiment.
     :raises OSError: ``source.json`` cannot be read.
     :raises ValueError: ``source.json`` does not use the current format.
-    :return JsonObject | None: The record, or ``None`` before the first resolution wrote it.
+    :return SourceRecord | None: The record, or ``None`` before the first resolution wrote it.
     """
     path = tracking_root(experiment) / SOURCE_FILE
-    return read_record(path, schema_version=SOURCE_SCHEMA_VERSION) if path.exists() else None
+    if not path.exists():
+        return None
+    record = read_record(path, schema_version=SOURCE_SCHEMA_VERSION)
+    uri, experiment_id = record.get("tracking_uri"), record.get("experiment_id")
+    if not isinstance(uri, str) or not isinstance(experiment_id, str):
+        raise ValueError(f"MLflow tracking record {path} is malformed.")
+    return {
+        "schema_version": SOURCE_SCHEMA_VERSION,
+        "tracking_uri": uri,
+        "experiment_id": experiment_id,
+    }
 
 
-def recorded_target(experiment: Experiment) -> JsonObject | None:
-    """Read the MLflow target the tree's bound runs live in.
+def target_moved(experiment: Experiment) -> bool:
+    """Tell whether the configured MLflow address differs from where the tree's runs were found.
 
     :param Experiment experiment: MLflow-backed experiment.
     :raises OSError: ``source.json`` cannot be read.
     :raises ValueError: ``source.json`` does not use the current format.
-    :return JsonObject | None: The target ``source.json`` records, or ``None`` before the first
-        resolution wrote it.
+    :return bool: Whether a recorded address exists and differs, so a target check must
+        look a recorded run up before anything acts on the configured experiment.
     """
-    record = _read_source(experiment)
-    if record is None:
-        return None
-    recorded = record.get("source")
-    if not isinstance(recorded, dict):
-        path = tracking_root(experiment) / SOURCE_FILE
-        raise ValueError(f"MLflow tracking record {path} has a malformed 'source'.")
-    return recorded
+    assert experiment.mlflow is not None
+    return _moved(_read_source(experiment), experiment.mlflow.tracking_uri)
+
+
+def _moved(recorded: SourceRecord | None, configured: str) -> bool:
+    """Tell whether ``source.json`` records another address than the configured one.
+
+    An address spelled differently may reach the same server; this only says a recorded run
+    must be looked up there before the address is trusted.
+
+    :param SourceRecord | None recorded: The tree's ``source.json``, if written.
+    :param str configured: The configured ``tracking_uri``.
+    :return bool: Whether a recorded address exists and differs.
+    """
+    return recorded is not None and recorded["tracking_uri"] != configured
+
+
+def _recorded_run(experiment: Experiment) -> RunBinding | None:
+    """Pick a run the tree recorded, to look up at a configured address that differs.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :raises OSError: A summary binding cannot be read.
+    :raises ValueError: A summary binding is malformed.
+    :return RunBinding | None: The newest generation's summary run, or ``None`` when no
+        generation bound one.
+    """
+    bound = sorted(
+        tracking_root(experiment).glob(f"*/{GENERATION_BINDING_FILE}"),
+        key=lambda path: path.stat().st_mtime_ns,
+    )
+    return read_binding(bound[-1].parent, bound[-1].name) if bound else None
+
+
+def _selector(experiment: Experiment) -> str:
+    """Name the configured experiment selector as the config spells it.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :return str: ``experiment_id='…'`` or ``experiment_name='…'``.
+    """
+    settings = experiment.mlflow
+    assert settings is not None
+    if settings.experiment_id is not None:
+        return f"experiment_id={settings.experiment_id!r}"
+    return f"experiment_name={settings.experiment_name!r}"
 
 
 def prepare_generation(
@@ -925,12 +1003,7 @@ def unready_target_text(experiment: Experiment, exc: BaseException) -> str:
     """
     settings = experiment.mlflow
     assert settings is not None
-    selector = (
-        f"experiment_id={settings.experiment_id!r}"
-        if settings.experiment_id is not None
-        else f"experiment_name={settings.experiment_name!r}"
-    )
-    target = f"MLflow tracking target {selector} at {settings.tracking_uri!r}"
+    target = f"MLflow tracking target {_selector(experiment)} at {settings.tracking_uri!r}"
     if isinstance(exc, TimeoutError):
         return f"{target} did not answer within timeout_seconds."
     return f"{target} is not ready: {str(exc).rstrip('.')}."

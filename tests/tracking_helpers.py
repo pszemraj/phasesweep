@@ -240,8 +240,9 @@ def bind_mlflow_attempt(tmp_path: Path) -> tuple[dict[str, str | int], TrialCont
     :param Path tmp_path: The attempt directory.
     :return tuple[dict[str, str | int], TrialContext]: The binding and the attempt's context.
     """
-    binding = mlflow_binding()
     ctx = mlflow_trial_context(tmp_path)
+    # The run is recorded at the address the example configures, so a missing run is a deleted one.
+    binding = {**mlflow_binding(), "tracking_uri": ctx.mlflow_settings["tracking_uri"]}
     directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
     session.write_record(
         directory / session.EXPECTED_BINDING_FILE,

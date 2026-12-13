@@ -129,11 +129,6 @@ def _trainer_core(experiment: Experiment, replaced: Collection[str]) -> JsonObje
         "env": dict(sorted(experiment.env.items())),
         "execution": _execution_identity(experiment),
         "provenance": dict(sorted(experiment.provenance.items())),
-        **(
-            {"mlflow": experiment.mlflow.evidence_identity()}
-            if experiment.mlflow is not None
-            else {}
-        ),
     }
     return json_object(json.loads(json.dumps(core, default=str)))
 

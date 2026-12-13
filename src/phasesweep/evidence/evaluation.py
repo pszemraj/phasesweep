@@ -1238,7 +1238,6 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[Ru
         prior = read_binding(directory)
         if (
             prior["attempt_id"] != attempt_id
-            or prior["tracking_uri"] != binding["tracking_uri"]
             or prior["experiment_id"] != binding["experiment_id"]
             or prior["experiment"] != binding["experiment"]
             or prior["phase"] != binding["phase"]

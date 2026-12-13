@@ -45,7 +45,6 @@ from phasesweep.engine.state import (
 from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError, operator_step
 from phasesweep.formats import (
     MLFLOW_RECORD_SCHEMA_VERSION,
-    SOURCE_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
 )
 from phasesweep.runtime import process
@@ -791,12 +790,6 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
         publication.sync_tracking(reopened, "newer")
     assert str(pending) in str(refused.value)
     assert pending.read_text(encoding="utf-8") == "{}"
-
-    source = tracking_root(experiment) / session.SOURCE_FILE
-    recorded = read_record(source, schema_version=SOURCE_SCHEMA_VERSION)
-    write_record(source, {**recorded, "schema_version": 1})
-    with pytest.raises(ValueError, match="uses format 1; this PhaseSweep reads format"):
-        publication.sync_tracking(reopened, "newer")
 
 
 def test_scoped_sync_confirms_workers_from_other_generations_before_retrying(

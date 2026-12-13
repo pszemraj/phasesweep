@@ -1225,9 +1225,10 @@ def read_finished_attempt(
     :param optuna.trial.FrozenTrial trial: The trial whose attempt finished.
     :param _AttemptRecord record: Its attempt, with a trial directory and generation.
     :param Experiment producing: The configuration that launched the attempt, which names its
-        run, tracker target and environment.
+        run and environment.
     :param Experiment reading: The configuration whose extractors, constraints and gates apply.
-    :param Experiment current: The invocation's configuration, for its MLflow polling controls.
+    :param Experiment current: The invocation's configuration, for the MLflow address and
+        polling controls its recorded runs are read with.
     :param float trainer_duration: The trainer's recorded wall-clock seconds.
     :param EvidenceBaseline baseline: The attempt's evidence baseline.
     :param Sequence[GateMeasurement] | None measurements: Recorded gate readings, or only the
@@ -1280,9 +1281,8 @@ def read_finished_attempt(
         overrides_sha256=trainer_input["sha256"],
         trial_dir=record.trial_dir,
         attempt_dir=record.attempt_dir,
-        mlflow_settings=(
-            None if producing.mlflow is None else producing.mlflow.target(polling=current.mlflow)
-        ),
+        # The recorded runs are read where the config now addresses them.
+        mlflow_settings=None if current.mlflow is None else current.mlflow.target(),
         mlflow_query=compile_mlflow_query(reading, gates),
         wandb_query=compile_wandb_query(reading, gates),
         environment=environment,

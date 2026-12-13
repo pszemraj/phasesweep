@@ -535,9 +535,6 @@ class _EvidenceVerification:
         self.extractor = experiment.metric.extractor
         self.wandb_query = compile_wandb_query(experiment, phase.gates)
         self.mlflow_query = compile_mlflow_query(experiment, phase.gates)
-        self.mlflow_target = (
-            None if experiment.mlflow is None else experiment.mlflow.evidence_identity()
-        )
 
     def verify_trial(
         self,
@@ -721,20 +718,15 @@ def _verify_trial_evidence_dir(
                     or read_binding(standing_in) != binding
                 ):
                     raise ValueError("the earlier run it was scored from is not its trial's")
+            # The bound run, not the configured address or run_mode, is the evidence's source;
+            # the launch-time target check holds the address to the tree's runs.
             if (
                 capture is None
                 or capture.get("kind") != "mlflow"
                 or capture["binding"] != binding
                 or capture["query"] != verification.mlflow_query
-                or verification.mlflow_target is None
-                or binding["tracking_uri"] != verification.mlflow_target["tracking_uri"]
-                or binding["run_mode"] != verification.mlflow_target["run_mode"]
-                or (
-                    verification.mlflow_target["experiment_id"] is not None
-                    and binding["experiment_id"] != verification.mlflow_target["experiment_id"]
-                )
             ):
-                raise ValueError("binding, target, or shared query differs")
+                raise ValueError("binding or shared query differs")
             # The merged history's earlier runs must still be the ones their attempts bound.
             for prior in capture["earlier_bindings"]:
                 prior_dir = attempt_tracking_dir(

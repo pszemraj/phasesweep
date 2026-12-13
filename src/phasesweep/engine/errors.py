@@ -385,7 +385,7 @@ def target_above_ceiling(refusal: TargetCeilingRefusal, phase: str) -> TrialTarg
 
 
 class TrackingTargetUnavailableError(PhaseSweepError):
-    """A tracker gave no answer that new work or finished training needs."""
+    """A tracker gave no answer that new work or finished training needs, or is not where the tree's runs are."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 

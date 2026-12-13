@@ -41,7 +41,6 @@ from phasesweep.tracking.session import (
     BINDING_FILE,
     DELIVERY_DIR,
     GENERATION_BINDING_FILE,
-    ORIGINAL_TARGET_STEP,
     PENDING_GENERATION_BINDING_FILE,
     SOURCE_FILE,
     SUMMARY_RECORD,
@@ -58,11 +57,11 @@ from phasesweep.tracking.session import (
     read_inherits,
     read_record,
     record_generation,
-    recorded_target,
     require_tracking_target,
     resolve_pending_creations,
     send_pending_text,
     summary_binding_path,
+    target_moved,
     tracking_root,
     write_record,
 )
@@ -89,7 +88,6 @@ class _Delivery(NamedTuple):
     """The whole record, written back with its new state once delivered."""
     delivered: bool
     generation_id: str
-    source: JsonObject
     binding: JsonObject
     projection: JsonObject
     finish: str | None
@@ -107,7 +105,7 @@ def _read_delivery(path: Path) -> _Delivery:
     """
     record = read_record(path)
     state, generation_id, finish = (record.get(k) for k in ("state", "generation_id", "finish"))
-    source, binding, projection = (record.get(k) for k in ("source", "binding", "projection"))
+    binding, projection = record.get("binding"), record.get("projection")
     timestamp = projection.get("timestamp") if isinstance(projection, dict) else None
     bad = next(
         (
@@ -116,7 +114,6 @@ def _read_delivery(path: Path) -> _Delivery:
                 ("state", state in ("pending", "delivered")),
                 ("generation_id", generation_id == record_generation(path)),
                 ("finish", finish is None or isinstance(finish, str)),
-                ("source", isinstance(source, dict)),
                 ("binding", isinstance(binding, dict)),
                 ("projection", type(timestamp) is int),
             )
@@ -132,7 +129,6 @@ def _read_delivery(path: Path) -> _Delivery:
         record,
         state == "delivered",
         generation_id,
-        json_object(source),
         json_object(binding),
         json_object(projection),
         finish,
@@ -306,7 +302,7 @@ def _pending_records(
                     for candidate in tracking_root(experiment).glob(f"*/{DELIVERY_DIR}/{path.name}")
                     if candidate != path
                     and (reading := _read_delivery(candidate)).timestamp < delivery.timestamp
-                    and (reading.binding, reading.source) == (delivery.binding, delivery.source)
+                    and reading.binding == delivery.binding
                 ),
                 key=lambda item: item[0].timestamp,
                 reverse=True,
@@ -365,7 +361,6 @@ def _save_intent(
         record: DeliveryRecord = {
             "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "generation_id": generation_id,
-            "source": experiment.mlflow.evidence_identity(),
             "binding": binding,
             "projection": projection,
             "finish": finish,
@@ -1200,52 +1195,22 @@ def _deliver_outstanding(
         each record's own.
     :param DeliveryTally tally: The delivery this pass belongs to.
     :param list[TrackingSyncRefusedError] errors: Collects local record failures.
-    :param bool resolve: Resolve the target before the first request, defaults to False.
+    :param bool resolve: Check the target before the first request, for a caller that has not
+        checked it in this invocation, defaults to False. Without it the target is still checked
+        before a creation search when the address differs from the recorded one.
     :param list[Path] | None own: A closing run's own saved records, defaults to None.
     :param bool published: The closing run ``skip`` names published its generation, defaults
         to False.
     :param float | None deadline: Absolute run deadline every request is cut at, defaults to
         None.
-    :raises TrackingSyncRefusedError: Something is owed but the configured target, or a saved
-        record's target, is not the one the tree recorded; nothing is sent.
-    :raises TrackingTargetUnavailableError: The target did not resolve; nothing else is sent.
+    :raises TrackingTargetUnavailableError: The target did not resolve or is not where the
+        tree's runs are; nothing else is sent.
     :raises ProcessCleanupUncertainError: A search or upload worker's cleanup is uncertain.
     :raises PublicationIntegrityError: A published generation's artifacts no longer validate.
     """
     from phasesweep.engine.trial import _environment_identity
 
     assert experiment.mlflow is not None
-    source = experiment.mlflow.evidence_identity()
-    used: Mapping[str, object] | None = recorded_target(experiment)
-    if used is None or used == source:
-        used = next(
-            (
-                saved
-                for path in _records(experiment, scope, skip=skip)
-                if (saved := _read_delivery(path).source) != source
-            ),
-            None,
-        )
-    if used is not None and used != source:
-        if delivery_counts(experiment, scope, live=skip).pending or any(
-            binding["run_mode"] == "managed"
-            for generation_id in _delivery_generations(experiment, scope, skip)
-            for _, binding in _unrecorded_attempts(experiment, generation_id)
-        ):
-            from phasesweep.engine.fingerprints import format_changed_keys
-
-            changes = [
-                (key, used.get(key), value)
-                for key, value in source.items()
-                if used.get(key) != value
-            ]
-            raise TrackingSyncRefusedError(
-                "MLflow: records of earlier runs were neither saved nor sent: this config's "
-                "MLflow target is not the one those runs used. Changed: "
-                f"{format_changed_keys(changes)}.",
-                remediation=ORIGINAL_TARGET_STEP,
-            )
-        return
     unresolved: dict[str, TrackingSyncRefusedError] = {}
     try:
         generations = _delivery_generations(experiment, scope, skip)
@@ -1263,11 +1228,14 @@ def _deliver_outstanding(
             return
         environment = _environment_identity(experiment, experiment.phases[0].name).values
         experiment_id = None
-        if resolve:
-            assert worker_generation is not None
+        # A send reaches a recorded run by its ID and a summary creation checks the target
+        # itself, but a creation search acts on the configured experiment, so a moved address
+        # is checked for the tree's runs before one.
+        if resolve or (creations and target_moved(experiment)):
+            owner = worker_generation or record_generation(creations[0])
             _, experiment_id = require_tracking_target(
                 experiment,
-                generation_id=worker_generation,
+                generation_id=owner,
                 environment=environment,
                 deadline=deadline,
                 resolve_only=True,
@@ -1557,7 +1525,9 @@ def sync_tracking(
         one.
     :raises ValueError: The generation name is unsafe, or a delivery record is malformed.
     :raises TrackingSyncRefusedError: The config has no ``mlflow`` block, no deliveries exist,
-        the target does not match the saved records, or a local record is unreadable.
+        or a local record is unreadable.
+    :raises TrackingTargetUnavailableError: A run creation is unconfirmed and the changed
+        address did not answer or does not hold the tree's runs; nothing is sent.
     :raises ArtifactRootConflictError: The tree records another owner or another format;
         nothing is written.
     :raises StudySchemaMismatchError: The ledger holds unsupported study state; nothing is written.

@@ -50,20 +50,26 @@ def readable_run_state(
     )
 
 
-class SourceIdentity(TypedDict):
-    """Fields that determine the scientific source, excluding polling budgets."""
+class MlflowTarget(TypedDict):
+    """The configured address, experiment selector and polling budgets a supervised worker receives."""
 
     tracking_uri: str
     experiment_id: str | None
     experiment_name: str | None
-    run_mode: RunMode
-
-
-class MlflowTarget(SourceIdentity):
-    """The configured target as a supervised worker receives it."""
-
     poll_seconds: float
     timeout_seconds: float
+
+
+class SourceRecord(TypedDict):
+    """``source.json``: where the tree's runs were last found, and the experiment they are in.
+
+    A configured address that differs is the same target when a recorded run is found there;
+    a configured selector is the same experiment when it resolves to ``experiment_id``.
+    """
+
+    schema_version: int
+    tracking_uri: str
+    experiment_id: str
 
 
 class RunIdentity(TypedDict):
@@ -138,7 +144,6 @@ class DeliveryRecord(TypedDict):
 
     schema_version: MlflowRecordSchemaVersion
     generation_id: str
-    source: SourceIdentity
     binding: RunBinding
     projection: Projection
     finish: str | None
@@ -146,9 +151,14 @@ class DeliveryRecord(TypedDict):
 
 
 class ResolveAction(TypedDict):
-    """Controller request to resolve the configured experiment."""
+    """Controller request to resolve the configured experiment, and to look up ``witness``.
+
+    ``witness`` is a run the tree recorded at another address; the answer says whether the
+    configured server holds it.
+    """
 
     action: Literal["resolve"]
+    witness: NotRequired[RunBinding]
 
 
 class CreateAction(TypedDict):

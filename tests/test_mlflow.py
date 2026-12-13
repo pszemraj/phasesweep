@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import sys
 import time
@@ -694,6 +695,51 @@ def test_worker_outcomes_reach_the_controller_as_distinct_exceptions(
         with pytest.raises(expected) as caught:
             mlflow_worker.request_operation({}, **call)
         assert type(caught.value) is expected
+
+
+@pytest.mark.parametrize("configured", ["http://localhost:5000", "http://127.0.0.1:5001"])
+def test_a_recorded_run_missing_at_a_changed_address_is_unanswered(
+    tmp_path, monkeypatch, configured
+):
+    """A recorded run missing from a changed address leaves the read unanswered, naming both.
+
+    At the address it was recorded at, the same miss says the run is gone.
+    """
+    from mlflow.exceptions import MlflowException
+    from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
+
+    def missing(request):
+        raise MlflowException("no such run", error_code=RESOURCE_DOES_NOT_EXIST)
+
+    monkeypatch.setattr(mlflow_worker, "_dispatch", missing)
+    request = tmp_path / "request.json"
+    binding = mlflow_binding()
+    request.write_text(
+        json.dumps(
+            {
+                "action": "capture",
+                "settings": {"tracking_uri": configured},
+                "binding": None,
+                "earlier": [binding],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    response = mlflow_worker.respond(request)
+
+    if configured == binding["tracking_uri"]:
+        assert response == {
+            "status": "error",
+            "message": "MLflow capture failed (MlflowException: RESOURCE_DOES_NOT_EXIST); "
+            "the experiment or run no longer exists.",
+        }
+    else:
+        assert response["status"] == "unavailable"
+        assert response["message"].endswith(
+            f"a run recorded at 'http://localhost:5000' is not on the server at {configured!r}; "
+            "set `mlflow.tracking_uri` back to 'http://localhost:5000'."
+        )
 
 
 def test_missing_mlflow_step_names_requested_and_available_steps() -> None:

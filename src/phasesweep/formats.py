@@ -42,11 +42,12 @@ EVIDENCE_BASELINE_SCHEMA_VERSION = 9
 RETAINED_EVIDENCE_SCHEMA_VERSION = 2
 ATTEMPT_REGISTRY_SCHEMA_VERSION = 6
 TRACKING_RECEIPT_SCHEMA_VERSION = 1
-SOURCE_SCHEMA_VERSION = 2
+# The MLflow address and experiment ID the tree's runs were last found at.
+SOURCE_SCHEMA_VERSION = 3
 # MLflow tracking records: run identities and bindings, pending creations, inherited runs
 # and delivery records. Identities and bindings are also copied into evidence provenance.
-MlflowRecordSchemaVersion: TypeAlias = Literal[2]
-MLFLOW_RECORD_SCHEMA_VERSION: MlflowRecordSchemaVersion = 2
+MlflowRecordSchemaVersion: TypeAlias = Literal[3]
+MLFLOW_RECORD_SCHEMA_VERSION: MlflowRecordSchemaVersion = 3
 
 # Runtime records in each attempt directory under the artifact root, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION. The guardian runs without the package, so the

@@ -561,14 +561,13 @@ def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
             "`mlflow.tracking_uri`."
         )
     # The tracker answered, so it is reachable: the MLflow experiment the block names is missing
-    # or deleted, or it resolves to another one than this experiment's tree first recorded. A new
-    # `experiment` name starts a tree with no such record, but resolves the same block.
+    # or deleted, or the block reaches another server or experiment than the one holding this
+    # experiment's runs. A new `experiment` name starts a tree with no recorded runs.
     return (
         "The experiment tracker refused this experiment's target. Ask the operator to create or "
-        f"restore the MLflow experiment the `mlflow` block names, or correct that block "
-        f"{_logged(run_id)}; if this experiment's earlier runs were recorded in an MLflow "
-        "experiment that another has since replaced, also set a new `experiment` name. "
-        "Then launch again."
+        f"restore the MLflow experiment the `mlflow` block names, or point that block back at "
+        f"the server and experiment that hold this experiment's earlier runs {_logged(run_id)}; "
+        "if those runs are gone for good, also set a new `experiment` name. Then launch again."
     )
 
 

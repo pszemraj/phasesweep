@@ -14,7 +14,7 @@ from phasesweep.config.common import (
     _normalize_http_endpoint,
     has_userinfo,
 )
-from phasesweep.tracking.records import MlflowTarget, RunMode, SourceIdentity
+from phasesweep.tracking.records import MlflowTarget, RunMode
 
 
 class MlflowSettings(_Frozen):
@@ -65,30 +65,25 @@ class MlflowSettings(_Frozen):
             raise ValueError("MLflow requires exactly one of experiment_id or experiment_name.")
         return self
 
-    def evidence_identity(self) -> SourceIdentity:
-        """Return fields that determine the scientific source.
+    def target(self) -> MlflowTarget:
+        """Return the target a supervised worker receives.
 
-        :return SourceIdentity: Source identity, excluding polling budgets.
+        Which runs a trial writes to is decided by what this resolves to, never by its
+        spelling: ``tracking.session`` holds it to the tree's recorded runs at launch.
+
+        :return MlflowTarget: Address, experiment selector and polling budgets.
         """
         return {
             "tracking_uri": self.tracking_uri,
             "experiment_id": self.experiment_id,
             "experiment_name": self.experiment_name,
-            "run_mode": self.run_mode,
+            "poll_seconds": self.poll_seconds,
+            "timeout_seconds": self.timeout_seconds,
         }
 
-    def target(self, *, polling: MlflowSettings | None = None) -> MlflowTarget:
-        """Return the full target a supervised worker receives.
 
-        :param MlflowSettings | None polling: Override the polling controls when retrying a recorded source.
-        :return MlflowTarget: Source identity plus the polling budgets.
-        """
-        controls = polling or self
-        return {
-            **self.evidence_identity(),
-            "poll_seconds": controls.poll_seconds,
-            "timeout_seconds": controls.timeout_seconds,
-        }
+# The MLflow target names PhaseSweep composes into the trainer environment from the config.
+MLFLOW_TARGET_ENV = ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID", "MLFLOW_EXPERIMENT_NAME")
 
 
 def compose_mlflow_environment(
@@ -102,11 +97,13 @@ def compose_mlflow_environment(
     :raises ValueError: An explicit entry names the run or a different target than ``settings``.
     :return dict[str, str]: Environment bound to the target, without a run ID.
     """
-    bindings = {
-        "MLFLOW_TRACKING_URI": settings.tracking_uri,
-        "MLFLOW_EXPERIMENT_ID": settings.experiment_id,
-        "MLFLOW_EXPERIMENT_NAME": settings.experiment_name,
-    }
+    bindings = dict(
+        zip(
+            MLFLOW_TARGET_ENV,
+            (settings.tracking_uri, settings.experiment_id, settings.experiment_name),
+            strict=True,
+        )
+    )
     for key, value in configured.items():
         if key == "MLFLOW_TRACKING_URI":
             with suppress(ValueError):

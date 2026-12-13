@@ -526,14 +526,15 @@ def test_trial_evidence_refusals_name_the_step_their_raise_needs(
 
 
 def test_a_tracker_refusal_names_the_mlflow_experiment_and_when_a_new_experiment_helps() -> None:
-    """A tracker that answered with a refusal was reachable: the configured MLflow experiment is missing or deleted, or no longer the one this experiment's runs were recorded in."""
+    """A tracker that answered with a refusal was reachable: the configured MLflow experiment is missing or deleted, or the block reaches another server or experiment than this experiment's runs."""
     text = terminal_failure_payload(
         TrackingTargetUnavailableError("m"), run_id="r0", stage="preflight", cleanup_confirmed=True
     )["remediation"]
 
     assert "create or restore the MLflow experiment the `mlflow` block names" in text, text
+    assert "server and experiment that hold this experiment's earlier runs" in text, text
     assert "tracker is gone" not in text, text
-    assert text.index("replaced") < text.index("set a new `experiment` name"), text
+    assert text.index("gone for good") < text.index("set a new `experiment` name"), text
 
 
 _A = OperatorAction

@@ -81,7 +81,7 @@ from phasesweep.runtime.process import (
     run_supervised,
 )
 from phasesweep.runtime.terminal import PhaseWarning
-from phasesweep.tracking.models import compose_mlflow_environment
+from phasesweep.tracking.models import MLFLOW_TARGET_ENV, compose_mlflow_environment
 
 log = logging.getLogger("phasesweep.engine.trial")
 
@@ -373,9 +373,8 @@ def _environment_identity(
         env.pop("WANDB_RUN_ID", None)
     if experiment.mlflow is not None:
         env = compose_mlflow_environment(experiment.mlflow, experiment.env, env)
-        cohort_names.update(
-            ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID", "MLFLOW_EXPERIMENT_NAME")
-        )
+        # The target check at launch holds these to the tree's runs by what they resolve to.
+        cohort_names.difference_update(MLFLOW_TARGET_ENV)
     passthrough = frozenset(experiment.execution.effective_passthrough_env()) - set(experiment.env)
     # A lookup stops at an entry's first occurrence, so a later repeat never changes what
     # resolves; order and empty entries can, so both are kept.

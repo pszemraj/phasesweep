@@ -18,6 +18,7 @@ import yaml
 from phasesweep.config.models import Experiment
 from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.run import run_experiment
+from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking.publication import delivery_counts, sync_tracking
 from tests.conftest import console_script
 from tests.tracking_helpers import migrated_mlflow_store, mlflow_http_server
@@ -693,3 +694,99 @@ def test_corrected_key_reads_the_managed_run_after_failed_delivery(local_server,
     assert run.data.metrics["phasesweep.objective"] == 0.25
     assert {"phasesweep.outcome", "phasesweep.status_before_delivery"}.isdisjoint(run.data.tags)
     assert run.data.tags["phasesweep.winner"] == "true"
+
+
+def _addressed_experiment(tmp_path: Path, n_trials: int, **mlflow: object) -> Experiment:
+    """Return the packaged MLflow template as one random phase of ``n_trials`` at ``mlflow``."""
+    config = yaml.safe_load(
+        (Path(__file__).parents[1] / "src/phasesweep/templates/mlflow.yaml").read_text()
+    )
+    config.update(
+        workdir=str(tmp_path / "work"), storage=f"journal:///{tmp_path / 'study.journal'}"
+    )
+    config["execution"]["passthrough_env"] = _TRAINER_PASSTHROUGH
+    config["trial_command"] = (
+        f"{console_script('phasesweep-mlflow-train')} --config {{config_path}}"
+    )
+    config["mlflow"].update(timeout_seconds=15, poll_seconds=0.05, **mlflow)
+    config["phases"] = config["phases"][:1]
+    config["phases"][0].update(
+        n_trials=n_trials,
+        sampler={"type": "random", "seed": 0},
+        search_space={"model.depth": {"type": "int", "low": 0, "high": 4}},
+    )
+    return Experiment.model_validate(config)
+
+
+def _attempt_runs(experiment: Experiment) -> list[JsonObject]:
+    """Return the experiment's attempt bindings in the order they were written."""
+    from phasesweep.tracking.session import BINDING_FILE, attempt_tracking_records, read_record
+
+    records = attempt_tracking_records(experiment, BINDING_FILE, None)
+    return [read_record(path) for path in sorted(records, key=lambda path: path.stat().st_mtime)]
+
+
+def test_the_experiment_selector_spelling_does_not_split_a_study(local_server, tmp_path):
+    """Switching between experiment_name and the matching experiment_id continues the study."""
+    uri, client, experiment_id, _process = local_server
+    name = client.get_experiment(experiment_id).name
+    run_experiment(_addressed_experiment(tmp_path, 1, tracking_uri=uri, experiment_name=name))
+    by_id = _addressed_experiment(
+        tmp_path, 2, tracking_uri=uri, experiment_name=None, experiment_id=experiment_id
+    )
+    run_experiment(by_id)
+    run_experiment(_addressed_experiment(tmp_path, 3, tracking_uri=uri, experiment_name=name))
+
+    assert [run["experiment_id"] for run in _attempt_runs(by_id)] == [experiment_id] * 3
+    assert read_status(by_id)["phases"][0]["trials"]["COMPLETE"] == 3
+    assert sync_tracking(by_id)["pending"] == 0
+
+
+def test_a_study_continues_across_a_run_mode_change(local_server, tmp_path):
+    """Recorded runs keep the mode they were bound with, and new attempts use the configured one."""
+    uri, client, experiment_id, _process = local_server
+    target = {"tracking_uri": uri, "experiment_name": None, "experiment_id": experiment_id}
+    managed = _addressed_experiment(tmp_path, 2, **target)
+    run_experiment(managed)
+    winner = run_experiment(_addressed_experiment(tmp_path, 4, run_mode="trainer", **target))
+    replayed = run_experiment(_addressed_experiment(tmp_path, 4, **target))
+
+    runs = _attempt_runs(managed)
+    assert [run["run_mode"] for run in runs] == ["managed", "managed", "trainer", "trainer"]
+    assert (replayed["depth"].attempt_id, replayed["depth"].metric) == (
+        winner["depth"].attempt_id,
+        winner["depth"].metric,
+    )
+    assert {client.get_run(run["run_id"]).info.status for run in runs} == {"FINISHED"}
+
+
+def test_another_address_of_the_same_server_continues_and_another_server_is_refused(
+    local_server, migrated_store, tmp_path
+):
+    """The recorded runs, not the address spelling, decide whether a study continues."""
+    from phasesweep.engine.errors import TrackingTargetUnavailableError
+
+    uri, client, experiment_id, _process = local_server
+    name = client.get_experiment(experiment_id).name
+    run_experiment(_addressed_experiment(tmp_path, 1, tracking_uri=uri, experiment_name=name))
+    alias = uri.replace("127.0.0.1", "localhost")
+    run_experiment(_addressed_experiment(tmp_path, 2, tracking_uri=alias, experiment_name=name))
+    first, second = _attempt_runs(_addressed_experiment(tmp_path, 2, tracking_uri=alias))
+    assert (first["tracking_uri"], second["tracking_uri"]) == (uri, alias)
+    assert client.get_run(str(second["run_id"])).info.experiment_id == experiment_id
+
+    (tmp_path / "other").mkdir()
+    with mlflow_http_server(tmp_path / "other", migrated_store) as (other, other_client, _):
+        other_id = other_client.create_experiment(name)
+        moved = _addressed_experiment(tmp_path, 3, tracking_uri=other, experiment_name=name)
+        with pytest.raises(TrackingTargetUnavailableError) as refused:
+            run_experiment(moved)
+        assert other_client.search_runs([other_id]) == []
+    message = str(refused.value)
+    assert f"MLflow at {other!r} does not hold run " in message
+    assert f"which this experiment recorded at {alias!r}" in message
+    assert refused.value.remediation == (
+        f"Set `mlflow.tracking_uri` back to {alias!r}, or serve the store that holds this "
+        "experiment's runs at the new address."
+    )
+    assert read_status(moved)["phases"][0]["trials"]["COMPLETE"] == 2

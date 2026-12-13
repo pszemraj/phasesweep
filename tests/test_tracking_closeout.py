@@ -21,7 +21,6 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     TrackingTargetUnavailableError,
 )
-from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import TerminalReport, run_experiment
@@ -328,7 +327,7 @@ def test_a_ctrl_c_while_trials_upload_stops_delivery_without_blaming_mlflow(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "bad_state", [None, "refused", [], {}], ids=["no-source", "unknown-state", "list", "object"]
+    "bad_state", [None, "refused", [], {}], ids=["no-binding", "unknown-state", "list", "object"]
 )
 def test_a_malformed_earlier_record_costs_a_warning_naming_it_and_the_run_trains_on(
     tmp_path: Path,
@@ -336,7 +335,7 @@ def test_a_malformed_earlier_record_costs_a_warning_naming_it_and_the_run_trains
     caplog: pytest.LogCaptureFixture,
     bad_state: JsonValue,
 ) -> None:
-    """An earlier run's record that lost its target, or holds an unknown state, is refused by name.
+    """An earlier run's record that lost its run binding, or holds an unknown state, is refused by name.
 
     Both delivery passes warn naming the record's file and send nothing of the earlier run, the
     record is left as it is rather than sent and rewritten, and the run trains and publishes.
@@ -345,7 +344,7 @@ def test_a_malformed_earlier_record_costs_a_warning_naming_it_and_the_run_trains
     [attempt] = sweep.summary.parent.glob("attempt-*.json")
     record = read_record(attempt)
     damaged = (
-        {key: value for key, value in record.items() if key != "source"}
+        {key: value for key, value in record.items() if key != "binding"}
         if bad_state is None
         else {**record, "state": bad_state}
     )
@@ -408,37 +407,34 @@ def test_a_run_refused_before_its_target_check_never_waits_on_the_tracker(
 
 @pytest.mark.integration
 def test_a_different_target_sends_nothing_and_the_original_config_delivers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A config naming another MLflow target leaves an earlier run's records as they are, under one warning.
+    """A config whose MLflow address does not hold the recorded runs is refused and sends nothing.
 
-    The original config's sync-tracking then delivers them.
+    The refusal names the recorded run and both addresses, and the original config's
+    sync-tracking then delivers the earlier run's records.
     """
     sweep = _interrupted_sweep(tmp_path, monkeypatch, persistent=True)
     experiment = sweep.experiment
+    assert experiment.mlflow is not None
     moved = experiment.model_copy(
         update={
             "mlflow": experiment.mlflow.model_copy(update={"tracking_uri": "http://moved:5000"})
         }
     )
-    before = _listing(tracking_root(experiment))
 
-    # The tracking URI is part of the trainer environment, so the kept trial's cohort refuses
-    # the moved config before it allocates anything; its closeout still runs.
-    with pytest.raises(StudyFingerprintMismatchError, match="http://moved:5000"):
+    with pytest.raises(TrackingTargetUnavailableError) as refused:
         run_experiment(moved)
 
+    assert "MLflow at 'http://moved:5000' does not hold run " in str(refused.value)
+    assert f"recorded at {experiment.mlflow.tracking_uri!r}" in str(refused.value)
+    assert refused.value.remediation is not None
+    assert refused.value.remediation.startswith(
+        f"Set `mlflow.tracking_uri` back to {experiment.mlflow.tracking_uri!r}"
+    )
     assert sweep.uploads == []
-    assert _listing(tracking_root(experiment)) == before
-    assert caplog.text.count("records of earlier runs were neither saved nor sent") == 1
     assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 2}
     assert sweep.summaries() == ["KILLED"]
-    # Once nothing is left to send, the moved target costs no warning.
-    caplog.clear()
-    publication.deliver_ended_generations(
-        moved, validate_ledger(experiment), "f" * 32, session.DeliveryTally()
-    )
-    assert "neither saved nor sent" not in caplog.text
 
 
 @pytest.mark.integration

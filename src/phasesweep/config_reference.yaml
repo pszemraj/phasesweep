@@ -439,7 +439,7 @@ mlflow: object | null = null
   # The trainer receives the resolved ID as MLFLOW_EXPERIMENT_ID under either selector.
   experiment_id: string | null = null
 
-  # Exact nonempty name of an existing active MLflow experiment, for example bart-search.
+  # Exact nonempty name of an existing active MLflow experiment, for example bart-search. Switching to its experiment_id keeps the study.
   experiment_name: string | null = null
 
   # Who creates and ends each attempt's run. managed: PhaseSweep supplies MLFLOW_RUN_ID; the trainer's first mlflow.start_run() or mlflow.log_* resumes it.
