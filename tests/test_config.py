@@ -593,7 +593,7 @@ def _repeats_phase(name: str = "p", **fields: JsonValue) -> Phase:
         pytest.param(
             {"sampler": {"type": "grid"}, "n_trials": 9},
             r"n_trials=9 exceeds the grid size 6 \(2 configurations x 3 repeats\)\. "
-            r"Set phases\[[^\]]+\]\.n_trials to at most 6\.",
+            r"Set phases\[[^\]]+\]\.n_trials to at most 6, or add values to its search_space",
             id="grid-over",
         ),
         pytest.param(

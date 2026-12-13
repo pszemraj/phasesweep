@@ -1513,10 +1513,19 @@ def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: 
 def test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id(
     tmp_path: Path,
 ) -> None:
-    """The server cannot stop a sweep it did not start, and no catalog id can equal a minted run id."""
-    app, _experiment = _cli_sweep(tmp_path)
+    """The server cannot stop a sweep it did not start, and no catalog id can equal a minted run id.
 
-    with pytest.raises(OutsideSweepCancelRefusedError, match="did not start and cannot stop") as no:
+    Only a sweep that is running gets the operator's stop step.
+    """
+    app, experiment = _cli_sweep(tmp_path)
+
+    with pytest.raises(OutsideSweepCancelRefusedError, match="nothing to cancel") as idle:
+        app.cancel("srv")
+    assert "Ctrl-C" not in str(idle.value)
+    with (
+        _experiment_lock(experiment),
+        pytest.raises(OutsideSweepCancelRefusedError, match="did not start and cannot stop") as no,
+    ):
         app.cancel("srv")
     assert "Ctrl-C in the shell that runs it" in str(no.value)
     assert ends_like_minted_run_id(RunStore.new_run_id("srv"))

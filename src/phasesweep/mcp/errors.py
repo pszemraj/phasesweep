@@ -238,15 +238,20 @@ class UnknownRunError(McpToolError):
 class OutsideSweepCancelRefusedError(McpToolError):
     """Raised when cancellation names an experiment's sweep on disk, which no MCP run started."""
 
-    def __init__(self, experiment_id: str) -> None:
+    def __init__(self, experiment_id: str, *, running: bool) -> None:
         """Refuse to stop a sweep this server did not start.
 
         :param str experiment_id: Catalog id passed as the run id.
+        :param bool running: Whether something holds the experiment's lock now.
         """
+        named = f"{experiment_id!r} names the experiment's sweep on disk, which this server did not"
+        if not running:
+            super().__init__(f"{named} start. It is not running, so there is nothing to cancel.")
+            return
         super().__init__(
-            f"{experiment_id!r} names the experiment's sweep on disk, which this server did not "
-            "start and cannot stop. Nothing was signalled; do not retry. The operator stops it "
-            "with Ctrl-C in the shell that runs it, or SIGTERM to its `phasesweep run` process."
+            f"{named} start and cannot stop. Nothing was signalled; do not retry. The operator "
+            "stops it with Ctrl-C in the shell that runs it, or SIGTERM to its `phasesweep run` "
+            "process."
         )
 
 
@@ -277,7 +282,7 @@ class RunsUnderAnotherRootError(McpToolError):
             f"experiment {experiment_id!r} has no run at the output location its catalog entry "
             f"names now; its MCP runs, newest {newest_run_id!r}, wrote to another one and stay "
             "readable by run ID. If that location changed by mistake, the operator restores the "
-            "experiment's `workdir`."
+            "config's `experiment` name and `workdir`."
         )
 
 

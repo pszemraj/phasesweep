@@ -501,7 +501,10 @@ def trial_target_refusal(
     if phase_draws(phase):
         cardinality = ceiling - finished + measured
         repeat_note = _repeat_note(phase, cardinality)
-        remedy = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
+        # More trials than the grid holds need more cells, which is the route that keeps the
+        # finished ones.
+        lower = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
+        remedy = f"{lower[:-1]}, or add values to its search_space to run more."
         if finished == 0:
             return TargetCeilingRefusal(
                 f"phases[{name}].n_trials={target} exceeds the grid size "

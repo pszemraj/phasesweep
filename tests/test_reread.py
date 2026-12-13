@@ -239,7 +239,9 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
 
     with pytest.raises(TrialTargetRefusedError, match="allow at most 5") as refused:
         run_experiment(fixed)
-    assert refused.value.remediation == "Set phases[p].n_trials to 5."
+    assert refused.value.remediation == (
+        "Set phases[p].n_trials to 5, or add values to its search_space to run more."
+    )
 
     assert run_experiment(corrected)["p"].metric == 1.0
     assert _launches(launches) == 5

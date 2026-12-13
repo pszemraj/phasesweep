@@ -1105,7 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
     :param list[str] | None argv: Arguments, defaults to ``sys.argv``.
     :return int: Exit code.
     """
-    parser = argparse.ArgumentParser(prog="phasesweep mcp")
+    parser = argparse.ArgumentParser(prog="phasesweep-mcp")
     parser.add_argument("--catalog", required=True, type=Path)
     args = parser.parse_args(argv)
     return serve(args.catalog)

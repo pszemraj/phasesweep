@@ -659,7 +659,9 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
         "phases[p].n_trials=6 exceeds what the grid allows: 4 finished attempts and "
         "2 COMPLETE or INFEASIBLE cells in a 3-cell grid allow at most 5."
     )
-    assert refused.value.remediation == "Set phases[p].n_trials to at most 5."
+    assert refused.value.remediation == (
+        "Set phases[p].n_trials to at most 5, or add values to its search_space to run more."
+    )
     assert trainer.with_name("count").read_text() == "5"
 
 

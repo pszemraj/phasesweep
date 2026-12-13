@@ -996,9 +996,10 @@ class PhaseSweepMCP:
         if (entry := outside_sweep_entry(registry, run_id)) is not None:
             # As the reads do, so an experiment that never ran is not called a sweep on disk.
             with self._naming_runs_elsewhere(entry.id):
-                if not probe_outside_sweep(entry).found:
+                sweep = probe_outside_sweep(entry)
+                if not sweep.found:
                     raise NeverRunError(run_id)
-            raise OutsideSweepCancelRefusedError(run_id)
+            raise OutsideSweepCancelRefusedError(run_id, running=sweep.busy)
         handle = self._require_run_handle(run_id)
         # A decataloged run keeps its launch-time permission; an entry that failed to load
         # grants it only while every entry with that id declares allow.cancel.

@@ -285,7 +285,7 @@ def _addressed_study(
             PhaseWarning(
                 phase.name,
                 f"study and launch count depend on the inherited values selected by {groups}. "
-                "Earlier trials may be reused",
+                "Its finished trials are kept if those values stay the same",
             )
         )
         return None
