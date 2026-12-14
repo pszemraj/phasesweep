@@ -1027,6 +1027,7 @@ def record_moves(ledger: ValidatedLedger) -> None:
     :raises ArtifactRootConflictError: A study publishes into another tree.
     :raises StudyStorageUnavailableError: The ledger could not be read.
     """
+    repair_incomplete_journal_record(ledger)
     loaded = open_existing_studies(ledger)
     recorded_root = ledger.recorded_root
     if recorded_root is not None and recorded_root != ledger.artifact_root:

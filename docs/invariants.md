@@ -58,13 +58,13 @@ The status lock probe controls resume advice only. Both status formats retain tr
 
 `validate_ledger` checks the artifact-root binding, then scans the ledger format, and writes nothing; on a bound tree an unreadable scan is tolerated and recorded on the handle, and on an unbound tree it is refused.
 
-Readers skip an incomplete final journal record without writing, as Optuna's replay does. Before opening storage for mutation, claims, registry recovery, and confirmed operator recovery repair that record under the experiment lock and the journal inode lock. Repair rescans under the journal lock, then uses one `ftruncate` on the locked descriptor to drop only the incomplete tail and fsyncs it. If the process dies before the repair lands, the next writer repeats it. A malformed record before the tail is corruption and remains unchanged.
+Readers skip an incomplete final journal record without writing, as Optuna's replay does. Before opening storage for mutation, ledger claims, confirmed pruning, registry recovery and confirmed operator recovery repair that record under the experiment lock and the journal inode lock. Repair rescans under the journal lock, then uses one `ftruncate` on the locked descriptor to drop only the incomplete tail and fsyncs it. If the process dies before the repair lands, the next writer repeats it. A malformed record before the tail is corruption and remains unchanged.
 
 Every PhaseSweep append locks the same journal inode. Writers wait without a deadline. Repair waits at most 30 seconds. Kernel locks release on process exit and coordinate hard-linked names as well as resolved symlinks. Failure to acquire the lock or truncate refuses with `RESTORE_LEDGER`.
 
-**Held by:** `engine.ledger.validate_ledger`, running `engine.artifact_roots._check_artifact_root_binding` before `engine.ledger._scan_ledger_format` and returning a `ValidatedLedger` whose `format_scan_failure` records the outcome; `engine.ledger._read_journal` for the tolerated line, `engine.ledger._JournalLock` for writer and repair exclusion and `engine.ledger._repair_incomplete_journal_record` for the repair, called by `claim_ledger`, `open_registry_study`, and confirmed recovery
+**Held by:** `engine.ledger.validate_ledger`, running `engine.artifact_roots._check_artifact_root_binding` before `engine.ledger._scan_ledger_format` and returning a `ValidatedLedger` whose `format_scan_failure` records the outcome; `engine.ledger._read_journal` for the tolerated line, `engine.ledger._JournalLock` for writer and repair exclusion and `engine.ledger._repair_incomplete_journal_record` for the repair, called by `claim_ledger`, `record_moves`, `open_registry_study` and confirmed recovery
 
-**Tests:** `tests/test_engine_read.py::test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_before_writes`
+**Tests:** `tests/test_engine_read.py::test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_before_writes`, `tests/test_format_cutover.py::test_confirmed_prune_repairs_a_torn_journal_before_recording_a_move`
 
 The scan treats a missing journal file as an absent ledger after config loading restricts `storage` to `null`, `auto`, or a `journal:///` URL (`config.models.Experiment._storage_is_local`, tested by `tests/test_storage_urls.py::test_non_journal_storage_is_refused_at_config_load`).
 

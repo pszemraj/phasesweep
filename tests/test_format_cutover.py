@@ -40,6 +40,7 @@ from phasesweep.engine.paths import (
     _artifact_root_binding_path,
     _experiment_dir,
 )
+from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
@@ -524,6 +525,35 @@ def test_writers_repair_a_partial_final_journal_record(tmp_path: Path, damage: s
     experiment, journal, complete, damaged = freshly_damaged("inspect")
     _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=False)
     assert journal.read_bytes() == damaged
+
+
+@pytest.mark.integration
+def test_confirmed_prune_repairs_a_torn_journal_before_recording_a_move(tmp_path: Path) -> None:
+    """Confirmed prune repairs the journal before appending the new root for both phases."""
+    base = _experiment(tmp_path, storage="auto")
+    p = base.phases[0]
+    q = p.model_copy(update={"name": "q"})
+    experiment = base.model_copy(update={"phases": [p, q]})
+    run_experiment(experiment)
+    journal = resolved_ledger_path(experiment)
+    assert journal is not None
+    complete, _ = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS["torn"])
+
+    workdir = tmp_path / "moved-runs"
+    Path(experiment.workdir).rename(workdir)
+    moved = experiment.model_copy(update={"workdir": str(workdir)})
+
+    prune_trial_directories(moved, planned=lambda plan: None, deleted=lambda path, size: None)
+
+    repaired = resolved_ledger_path(moved)
+    assert repaired is not None
+    assert repaired.read_bytes().startswith(complete)
+    root = str(_experiment_dir(moved).resolve())
+    assert validate_ledger(moved).recorded_root == root
+    for phase in moved.phases:
+        study = phase_study(moved, phase.name)
+        assert study.user_attrs[ARTIFACT_ROOT_ATTR] == root
+        assert len(study.trials) == 1
 
 
 def test_repair_leaves_an_append_that_finished_while_it_awaited_the_lock(
