@@ -233,6 +233,7 @@ def _bind_summaries(
     :param DeliveryTally tally: The delivery this pass belongs to.
     :param float | None deadline: Absolute run deadline every request is cut at.
     :raises ProcessCleanupUncertainError: A creation worker's cleanup is uncertain.
+    :raises TrackingTargetUnavailableError: The target resolves to another server or experiment.
     :raises PublicationIntegrityError: A generation's artifacts no longer validate.
     """
     from phasesweep.engine.publication import _validate_generation
@@ -252,7 +253,7 @@ def _bind_summaries(
                 worker_generation=worker_generation,
                 experiment_id=experiment_id,
             )["experiment_id"]
-        except ProcessCleanupUncertainError:
+        except (ProcessCleanupUncertainError, TrackingTargetUnavailableError):
             raise
         except (OSError, ValueError, RuntimeError) as exc:
             intent = tracking_root(experiment) / generation_id / PENDING_GENERATION_BINDING_FILE
@@ -1528,8 +1529,8 @@ def sync_tracking(
     :raises ValueError: The generation name is unsafe, or a delivery record is malformed.
     :raises TrackingSyncRefusedError: The config has no ``mlflow`` block, no deliveries exist,
         or a local record is unreadable.
-    :raises TrackingTargetUnavailableError: A run creation is unconfirmed and the changed
-        address did not answer or does not hold the tree's runs; nothing is sent.
+    :raises TrackingTargetUnavailableError: Summary creation found another server or experiment,
+        or a changed address failed the target check before a creation search.
     :raises ArtifactRootConflictError: The tree records another owner or another format;
         nothing is written.
     :raises StudySchemaMismatchError: The ledger holds unsupported study state; nothing is written.
