@@ -272,7 +272,7 @@ class CodeRevisionSummary(_SnapshotModel):
         description=(
             f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials and their earlier "
             "attempts recorded more than one code state. Otherwise n/a if fewer than two trials "
-            "were ranked, no state was recorded, or only some ranked trials recorded a launch state."
+            "were ranked, no state was recorded, or a ranked trial recorded no launch state."
         )
     )
     remedy: str | None = Field(

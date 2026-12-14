@@ -412,9 +412,9 @@ def _code_revision_check(
     """Compare the code states the ranked trials, and the attempts before them, launched under.
 
     The states leave out the sweep config, so commits that differ only in it are one state.
-    More than one recorded state flags the check. With one state, a mix of ranked trials
-    with and without a launch state is inconclusive. Missing states on earlier attempts
-    do not count against the ranked trials.
+    More than one recorded state flags the check. With one state, a ranked trial
+    without its own launch state makes the check inconclusive. Missing states on earlier
+    attempts do not count against the ranked trials.
 
     :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number.
     :param Mapping[int, Sequence[CodeState | None]] sources: Code states of the earlier attempts
@@ -435,7 +435,7 @@ def _code_revision_check(
     if len(states) > 1:
         return {"verdict": "heterogeneous", "detail": {"states": states}}
     missing = [number for number, state in launches if state is None]
-    if 0 < len(missing) < len(launches):
+    if missing:
         return _not_checked(f"no code state recorded for {numbered('ranked trial', missing)}")
     return {"verdict": "ok", "detail": {"states": states}}
 

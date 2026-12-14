@@ -244,6 +244,11 @@ def test_code_revision_is_inconclusive_for_mixed_recorded_and_unrecorded_launche
         block, winner_trial=3, extractor_kind="json_envelope", persistent=True
     )["code_revision"] == {"verdict": "n/a", "remedy": None, "states": None, "uncommitted": None}
 
+    resumed = _assess(trials, trials[1::2], code_sources={1: (clean,)})
+    assert resumed["checks"]["code_revision"] == {
+        "verdict": "n/a",
+        "reason": "no code state recorded for ranked trials 1, 3",
+    }
     known = _assess(trials, trials[::2], code_sources={0: (None,)})
     assert known["checks"]["code_revision"]["verdict"] == "ok"
     distinct = _assess(trials, trials, code_sources={1: (dirty,)})
