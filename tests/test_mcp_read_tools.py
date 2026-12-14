@@ -35,6 +35,7 @@ from phasesweep.engine.read import (
     StatusCapture,
     _read_generation_selection,
     read_result,
+    read_winners,
 )
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
@@ -67,6 +68,7 @@ from phasesweep.mcp.tool_names import TOOL_LIST_EXPERIMENTS
 from phasesweep.mcp.tools import PhaseSweepMCP
 from tests.conftest import (
     isolated_module_build,
+    make_experiment,
     phase_study,
     write_constant_trainer,
     write_experiment_config,
@@ -80,6 +82,7 @@ from tests.mcp_helpers import (
     make_mcp_app,
     make_run_handle,
     patch_popen_capture,
+    run_claimed_runner,
     runner_argv,
     runner_main,
     side_effect_app,
@@ -575,6 +578,38 @@ def test_published_results_keep_their_own_metric_after_a_catalog_metric_edit(
     assert results.published_config_matches_current is (edit == "append")
     assert status.published_config_matches_current is (edit == "append")
     assert results.winner_count == 1
+
+
+@pytest.mark.integration
+def test_frozen_run_config_matches_after_the_project_moves_away_from_its_workdir(
+    tmp_path: Path,
+) -> None:
+    """A frozen result compares the trainer directory recorded by the generation."""
+    project = tmp_path / "project"
+    project.mkdir()
+    write_constant_trainer(project)
+    experiment = make_experiment(
+        experiment="srv",
+        storage="auto",
+        workdir=tmp_path / "data" / "runs",
+        trial_command="python trainer.py --out {trial_dir}/r.json {overrides}",
+        n_trials=1,
+        gpu_policy="none",
+    )
+    config = write_experiment_config(project / "srv.yaml", experiment)
+    app, _, store = make_mcp_app(write_srv_catalog(tmp_path, config))
+    run_id = "srv-moved-project"
+    assert run_claimed_runner(store, run_id, config, cwd=project) == 0
+
+    moved = project.rename(tmp_path / "moved")
+    moved_config = moved / config.name
+    write_srv_catalog(tmp_path, moved_config)
+    assert read_winners(load_experiment(moved_config)).publication_matches is True
+    result = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
+
+    assert result.result_source == "frozen_run_snapshot"
+    assert result.represented_generation_id == run_id
+    assert result.published_config_matches_current is True
 
 
 @pytest.mark.parametrize("config_snapshot_damage", ["missing", "corrupt"])

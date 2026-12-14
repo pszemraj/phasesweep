@@ -14,10 +14,11 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from phasesweep.config.common import VisibleParamsPolicy
+from phasesweep.config.common import SAFE_NAME_PATTERN, VisibleParamsPolicy
 from phasesweep.config.io import ConfigError
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
@@ -37,18 +38,16 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     WinnerIntegrityError,
 )
-from phasesweep.engine.fingerprints import (
-    _execution_identity,
-    _recorded_config_matches,
-    judged_as_recorded,
-)
+from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.locking import (
     BUSY_PROBE_ERRORS,
     probe_launch_locks,
     running_sweeps,
     unwritable_launch_directory,
 )
-from phasesweep.engine.read import _read_generation_selection, read_result
+from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.provenance import _load_generation_experiment
+from phasesweep.engine.read import _judging_config, _read_generation_selection, read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.errors import (
     CHECK_CATALOG_COMMAND,
@@ -719,18 +718,24 @@ class PhaseSweepMCP:
                 experiment = self._load_run_experiment(handle, config_dir)
         status = snapshot.status
         if source != "current_shared_study":
-            if comparison is not None and experiment is not None:
-                # The run is judged in the trainer directory it recorded when that one moved.
-                comparison = judged_as_recorded(comparison, _execution_identity(experiment)["cwd"])
-            matches = (
-                _recorded_config_matches(
-                    comparison,
+            matches = None
+            generation_id = status.represented_generation_id
+            if (
+                source == "frozen_run_snapshot"
+                and comparison is not None
+                and snapshot.represented_config_fingerprint is not None
+                and generation_id is not None
+                and SAFE_NAME_PATTERN.fullmatch(generation_id)
+            ):
+                matches = _recorded_config_matches(
+                    _judging_config(
+                        comparison,
+                        partial(_load_generation_experiment, _experiment_dir(comparison)),
+                        generation_id,
+                    ),
                     snapshot.represented_config_fingerprint,
                     phase_count=len(status.result_phase_plan),
                 )
-                if comparison is not None and source == "frozen_run_snapshot"
-                else None
-            )
             status = status.model_copy(update={"published_config_matches_current": matches})
         return _RunRead(
             handle, view, observation, experiment, status, snapshot.winners, source, refusal
