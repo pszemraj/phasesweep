@@ -505,6 +505,38 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_p
         tree.chmod(0o700)
 
 
+def test_dangling_artifact_root_reports_its_link_and_target_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Launch previews and a run name the unusable experiment symlink without creating its target."""
+    workdir = tmp_path / "runs"
+    workdir.mkdir()
+    experiment = make_experiment(workdir=workdir, storage="auto")
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    catalog = write_mcp_catalog(tmp_path, {"exp": config}, allow={"launch": True})
+    link = workdir / experiment.experiment
+    target = Path("unmounted-volume")
+    link.symlink_to(target, target_is_directory=True)
+    detail = f"symlink {link} -> {target} has a missing target"
+
+    for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        result = invoke_cli(argv)
+        output = " ".join(result.output.split())
+        assert "a launch would be refused" in output
+        assert detail in output
+
+    checked = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
+    assert checked.exit_code == 2, checked.output
+    assert detail in checked.output
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 1
+    stderr = capsys.readouterr().err
+    assert detail in stderr
+    assert "Traceback" not in stderr
+    assert link.readlink() == target
+    assert not (workdir / target).exists()
+
+
 @pytest.mark.parametrize(
     ("key", "nested"),
     [("workdir", False), ("workdir", True), ("storage", False), ("storage", True)],

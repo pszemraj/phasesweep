@@ -187,7 +187,9 @@ def run_experiment(
                 experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
             )
     # Refuse obstructed paths before reading the binding. The lock operation diagnoses access.
-    locking_ops.unwritable_launch_directory(experiment, check_access=False)
+    refusal = locking_ops.unwritable_launch_directory(experiment, check_access=False)
+    if refusal is not None:
+        raise refusal
     binding_path = path_ops._artifact_root_binding_path(experiment)
     environments_preflighted = _artifact_path_mode(binding_path) == 0
     if environments_preflighted:

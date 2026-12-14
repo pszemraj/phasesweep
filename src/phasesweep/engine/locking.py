@@ -27,6 +27,7 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step, wi
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
+    broken_symlink_detail,
     create_artifact_dir,
     journal_file_path,
     lock_dir,
@@ -151,13 +152,19 @@ def unwritable_launch_directory(
 ) -> PhaseSweepError | None:
     """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
 
-    Judge the artifact root and the journal's directory by the nearest entry that exists.
+    Check the experiment leaf before resolving it, then judge both lock directories by the
+    nearest entry that exists.
 
     :param Experiment experiment: Experiment about to launch.
     :param bool check_access: Whether to predict permission failures for a read-only probe.
     :raises ConfigError: A file occupies a required directory path.
     :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
     """
+    artifact_dir = _experiment_dir(experiment)
+    if (detail := broken_symlink_detail(artifact_dir.parent, artifact_dir.name)) is not None:
+        return ArtifactRootConflictError(
+            f"Cannot use artifact root: {detail}.", action=OperatorAction.RESTORE_TREE
+        )
     root = Path(_artifact_root_identity(experiment))
     # The artifact root first, as the launch creates it first.
     directories = {path.parent for path in _run_lock_paths(experiment)}
