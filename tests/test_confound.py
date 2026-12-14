@@ -6,7 +6,7 @@ import copy
 import json
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import optuna
@@ -151,11 +151,14 @@ def _assess(
     ranked: list[optuna.trial.FrozenTrial],
     *,
     provenance: Mapping[int, JsonObject] | None = None,
+    code_sources: Mapping[int, Sequence[CodeState | None]] | None = None,
 ) -> ConfoundBlock:
-    """Assess ``ranked`` with the lowest value winning, as minimize selection does."""
+    """Assess ``ranked`` with the lowest value winning and optional earlier code states."""
     winner = min(ranked, key=lambda trial: (trial.value, trial.number))
     records = provenance or {trial.number: log_regex_provenance() for trial in ranked}
-    return _assess_population(trials, ranked, winner, provenance=records, code_sources={})
+    return _assess_population(
+        trials, ranked, winner, provenance=records, code_sources=code_sources or {}
+    )
 
 
 def _state_trials(*states: CodeState | None) -> list[optuna.trial.FrozenTrial]:
@@ -180,7 +183,7 @@ _DIFF = "3" * 64
 
 
 def test_code_revision_flags_only_code_that_differs_and_never_raises() -> None:
-    """Another tree or other uncommitted changes flag the check; a commit that kept the tree and a launch with no state do not."""
+    """File or diff changes distinguish states, even when a launch has no recorded state."""
     clean: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": None}
     same_files: CodeState = {"commit": _COMMIT_B, "tree": _TREE_A, "diff": None}
     dirty: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": _DIFF}
@@ -212,7 +215,7 @@ def test_code_revision_flags_only_code_that_differs_and_never_raises() -> None:
     )
     assert summary["remedy"] is not None and "rename" not in summary["remedy"]
 
-    unchanged = _state_trials(clean, same_files, None)
+    unchanged = _state_trials(clean, same_files)
     assert _assess(unchanged, unchanged)["checks"]["code_revision"]["verdict"] == "ok"
     unrecorded = _state_trials(None, None)
     assert _assess(unrecorded, unrecorded)["checks"]["code_revision"] == {
@@ -223,6 +226,28 @@ def test_code_revision_flags_only_code_that_differs_and_never_raises() -> None:
     assert _assess(other_tree, other_tree)["checks"]["code_revision"]["verdict"] == (
         "heterogeneous"
     )
+
+
+def test_code_revision_is_inconclusive_for_mixed_recorded_and_unrecorded_launches() -> None:
+    """A single state cannot account for unknown ranked launches, even with known ancestry."""
+    clean: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": None}
+    dirty: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": _DIFF}
+    trials = _state_trials(clean, None, clean, None)
+
+    block = _assess(trials, trials, code_sources={1: (clean,)})
+    assert block["checks"]["code_revision"] == {
+        "verdict": "n/a",
+        "reason": "no code state recorded for ranked trials 1, 3",
+    }
+    assert _validate_confound_block(block, winner_trial=3) == block
+    assert _confound_summary(
+        block, winner_trial=3, extractor_kind="json_envelope", persistent=True
+    )["code_revision"] == {"verdict": "n/a", "remedy": None, "states": None, "uncommitted": None}
+
+    known = _assess(trials, trials[::2], code_sources={0: (None,)})
+    assert known["checks"]["code_revision"]["verdict"] == "ok"
+    distinct = _assess(trials, trials, code_sources={1: (dirty,)})
+    assert distinct["checks"]["code_revision"]["verdict"] == "heterogeneous"
 
 
 def test_verdicts_are_three_distinct_values_and_not_checked_is_never_ok() -> None:

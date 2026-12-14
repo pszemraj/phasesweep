@@ -411,8 +411,10 @@ def _code_revision_check(
 ) -> CodeRevisionCheck:
     """Compare the code states the ranked trials, and the attempts before them, launched under.
 
-    The states leave out the sweep config, so commits that differ only in it are one state; a
-    launch that recorded no state (no git work tree, or git failed) is not compared.
+    The states leave out the sweep config, so commits that differ only in it are one state.
+    More than one recorded state flags the check. With one state, a mix of ranked trials
+    with and without a launch state is inconclusive. Missing states on earlier attempts
+    do not count against the ranked trials.
 
     :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number.
     :param Mapping[int, Sequence[CodeState | None]] sources: Code states of the earlier attempts
@@ -421,18 +423,21 @@ def _code_revision_check(
     """
     if len(ranked) < 2:
         return _not_checked(_ONE_RANKED)
+    launches = [(trial.number, trial_code_state(trial)) for trial in ranked]
     states = group_code_states(
-        (trial.number, state)
-        for trial in ranked
-        for state in (*sources.get(trial.number, ()), trial_code_state(trial))
+        (number, state)
+        for number, launch_state in launches
+        for state in (*sources.get(number, ()), launch_state)
         if state is not None
     )
     if not states:
         return _not_checked("no ranked trial recorded a code state")
-    return {
-        "verdict": "heterogeneous" if len(states) > 1 else "ok",
-        "detail": {"states": states},
-    }
+    if len(states) > 1:
+        return {"verdict": "heterogeneous", "detail": {"states": states}}
+    missing = [number for number, state in launches if state is None]
+    if 0 < len(missing) < len(launches):
+        return _not_checked(f"no code state recorded for {numbered('ranked trial', missing)}")
+    return {"verdict": "ok", "detail": {"states": states}}
 
 
 def _not_checked(reason: str) -> NotChecked:

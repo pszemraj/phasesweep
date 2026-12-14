@@ -270,8 +270,9 @@ class CodeRevisionSummary(_SnapshotModel):
 
     verdict: ConfoundVerdict = Field(
         description=(
-            f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials ran under more than one "
-            "code state; n/a when no ranked trial recorded one (no git work tree)."
+            f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials and their earlier "
+            "attempts recorded more than one code state. Otherwise n/a if fewer than two trials "
+            "were ranked, no state was recorded, or only some ranked trials recorded a launch state."
         )
     )
     remedy: str | None = Field(
