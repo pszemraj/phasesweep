@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -60,6 +61,7 @@ from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
     console_script,
+    invoke_cli_boundary,
     make_experiment,
     new_phase_study,
     requires_nonroot,
@@ -928,6 +930,53 @@ def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: P
     assert status["failure"]["remediation"].startswith(
         "The run was stopped by SIGTERM (cancel_run, a logout, a host shutdown or a kill)"
     )
+
+
+@pytest.mark.signals_own_pid
+@pytest.mark.parametrize("entry_point", ["cli", "mcp"])
+def test_startup_shutdown_survives_config_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    """A signal during config validation exits as cancelled before the engine starts."""
+    config, _ = _constant_trial_config(tmp_path, "cancel_during_validation")
+    validate = Experiment.model_validate
+    start_engine = Mock()
+
+    def validate_during_shutdown(
+        _cls: type[Experiment], value: object, *, context: dict[str, Path] | None = None
+    ) -> Experiment:
+        # A validation callback can discard an asynchronously raised exception.
+        with contextlib.suppress(PhaseSweepShutdown):
+            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+        return validate(value, context=context)
+
+    if entry_point == "cli":
+        monkeypatch.setattr(Experiment, "model_validate", classmethod(validate_during_shutdown))
+        monkeypatch.setattr("phasesweep.cli.run_experiment", start_engine)
+        assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 128 + signal.SIGTERM
+    else:
+        install = mcp_runner.install_signal_handlers
+
+        def install_for_runner() -> None:
+            # Preparing the launch receipt loads the config before the runner owns signals.
+            install()
+            monkeypatch.setattr(Experiment, "model_validate", classmethod(validate_during_shutdown))
+
+        monkeypatch.setattr(mcp_runner, "install_signal_handlers", install_for_runner)
+        monkeypatch.setattr(mcp_runner, "run_experiment", start_engine)
+        store = RunStore(tmp_path / "state")
+        run_id = "cancel-during-validation"
+        with pytest.raises(PhaseSweepShutdown) as caught:
+            run_claimed_runner(store, run_id, config, cwd=tmp_path)
+        assert caught.value.code == 128 + signal.SIGTERM
+        status = json.loads(store.status_path(run_id).read_text())
+        assert status["returncode"] == 128 + signal.SIGTERM
+        assert status["error_class"] == "cancelled"
+        assert status["cleanup_confirmed"] is True
+        assert status["failure"]["stage"] == "preflight"
+        assert "stopped by SIGTERM" in status["failure"]["remediation"]
+    start_engine.assert_not_called()
+    assert not (tmp_path / "runs").exists()
 
 
 def test_a_refused_run_ends_its_log_with_the_clis_refusal_text(

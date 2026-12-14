@@ -355,7 +355,9 @@ def main(argv: list[str] | None = None) -> int:
         _complete_launch_handshake(args.launch_ready_fd, args.launch_ack_fd)
         os.chdir(project_cwd)
         try:
-            config = store.load_config_snapshot(handle)
+            # Deliver cancellation outside validation callbacks so it reaches terminal status.
+            with defer_shutdown_signals():
+                config = store.load_config_snapshot(handle)
         except (OSError, ValueError) as exc:
             raise RuntimeError(str(exc)) from exc
 

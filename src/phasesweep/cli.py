@@ -124,6 +124,7 @@ from phasesweep.runtime.json import (
 )
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
+    defer_shutdown_signals,
     install_signal_handlers,
 )
 from phasesweep.runtime.terminal import (
@@ -627,7 +628,9 @@ def run(
         # codes remain structured throughout startup, including dry-run previews.
         # run_experiment() repeats this idempotently for direct library callers.
         install_signal_handlers()
-        config = _command_config(config_path, settings=settings)
+        # Raise outside validation callbacks that may discard an asynchronous exception.
+        with defer_shutdown_signals():
+            config = _command_config(config_path, settings=settings)
         console.phase_width = phase_column(config)
         if from_phase is not None:
             valid = [p.name for p in config.phases]
