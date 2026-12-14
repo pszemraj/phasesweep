@@ -454,6 +454,31 @@ def test_a_project_moved_away_from_its_outside_workdir_continues_and_says_so_onc
 
 
 @pytest.mark.integration
+def test_status_uses_the_trainer_directory_a_confirmed_prune_recorded(tmp_path: Path) -> None:
+    """Both status formats accept the moved trainer after prune records its new directory."""
+    old, new = tmp_path / "old", tmp_path / "new"
+    workdir = tmp_path / "data" / "runs"
+    config = _project(old, tmp_path / "gate", workdir=str(workdir))
+    _ok(_phasesweep(old, "run", str(config)))
+    old.rename(new)
+    moved_config = str(new / config.name)
+    pruned = _ok(_phasesweep(new, "prune", moved_config, "--confirm"))
+    assert _trainer_notice(old, new) in pruned
+
+    journal = workdir / "t" / "study.journal"
+    recorded = journal.read_bytes()
+    for options in ((), ("--trials",)):
+        explicit = _ok(_phasesweep(tmp_path, "status", moved_config, *options))
+        implicit = _ok(
+            _phasesweep(new, "status", moved_config, *options, "--set", "execution.cwd=null")
+        )
+        for output in (explicit, implicit):
+            assert "Changed: execution.cwd:" not in output
+            assert "Restore execution.cwd" not in output
+    assert journal.read_bytes() == recorded
+
+
+@pytest.mark.integration
 def test_an_experiment_built_in_python_follows_its_moved_trainer_directory(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

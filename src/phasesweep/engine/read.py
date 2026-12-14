@@ -399,21 +399,24 @@ def _judging_config(
 def _identity_judge(experiment: Experiment, latest_generation_id: str | None) -> Experiment:
     """Return the config a read judges each study's recorded identity with.
 
-    A read's refusals say what ``run`` would meet. With ``execution.cwd`` unset that depends on
-    where ``run`` starts, which a read cannot know, so it takes the directory the latest
-    generation recorded (:func:`_judging_config`) and says the same from every directory.
+    A read's refusals use the configured trainer directory when set. Otherwise they use
+    the latest generation's recorded directory when it is relative or still exists.
+    A confirmed prune can record a move in the study without replacing that snapshot.
 
     :param Experiment experiment: The current config.
     :param str | None latest_generation_id: The latest generation, or ``None`` before any.
-    :return Experiment: ``experiment``, with that directory when its own is unset.
+    :return Experiment: ``experiment``, with the usable recorded directory when its own is unset.
     """
-    if latest_generation_id is None:
+    if experiment.execution.cwd is not None or latest_generation_id is None:
         return experiment
-    return _judging_config(
-        experiment,
-        partial(_load_generation_experiment, _experiment_dir(experiment)),
-        latest_generation_id,
-    )
+    try:
+        snapshot = _load_generation_experiment(_experiment_dir(experiment), latest_generation_id)
+    except WinnerIntegrityError:
+        return experiment
+    recorded = Path(_execution_identity(snapshot)["cwd"])
+    if recorded.is_absolute() and not recorded.exists():
+        return experiment
+    return with_trainer_directory(experiment, str(recorded))
 
 
 def _represented_winners(
