@@ -267,15 +267,18 @@ def test_reads_after_a_move_write_nothing_and_a_confirmed_prune_records_it(
 
 
 @pytest.mark.integration
-def test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy(tmp_path: Path) -> None:
+@pytest.mark.parametrize("old_name,new_name", [("a", "b"), ("proj", "Proj")])
+def test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy(
+    tmp_path: Path, old_name: str, new_name: str
+) -> None:
     """A tree moved away from an unmoved ``storage:`` ledger continues; a copy claiming it is refused."""
     ledger = tmp_path / "ledger" / "studies.journal"
-    old = tmp_path / "a"
+    old = tmp_path / old_name
     config = _project(old, tmp_path / "gate", storage=f"journal:///{ledger}")
     _ok(_phasesweep(old, "run", str(config)))
     copy = tmp_path / "copy"
     shutil.copytree(old, copy)
-    new = tmp_path / "b"
+    new = tmp_path / new_name
     old.rename(new)
 
     moved = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))

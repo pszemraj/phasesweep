@@ -298,14 +298,17 @@ def _claim_study_artifact_root(study: optuna.Study, offered: str) -> None:
 StudyRoot = Literal["claim", "bound", "moved"]
 
 
-def _tree_still_at(root: str) -> bool:
-    """Say whether an artifact tree still holds its binding at a recorded root.
+def _tree_still_at(root: str, offered: str) -> bool:
+    """Say whether another artifact tree still holds its binding at a recorded root.
 
     :param str root: Recorded artifact root.
-    :return bool: Whether a binding file is there, or the place cannot be inspected.
+    :param str offered: Current artifact root, whose old spelling can still resolve after a rename.
+    :return bool: Whether a different tree's binding is there, or the place cannot be inspected.
     """
     try:
-        return entry_exists(Path(root) / ARTIFACT_ROOT_BINDING_FILENAME)
+        return entry_exists(Path(root) / ARTIFACT_ROOT_BINDING_FILENAME) and not Path(
+            root
+        ).samefile(offered)
     except OSError:
         return True
 
@@ -340,7 +343,7 @@ def _check_study_artifact_root(
     if recorded == offered:
         return "bound"
     if isinstance(recorded, str) and (
-        ledger_in_tree(experiment) or (bound and not _tree_still_at(recorded))
+        ledger_in_tree(experiment) or (bound and not _tree_still_at(recorded, offered))
     ):
         return "moved"
     raise ArtifactRootConflictError(
