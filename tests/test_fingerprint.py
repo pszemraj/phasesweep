@@ -626,6 +626,30 @@ def test_from_phase_rejects_stale_parent_winner(
 
 
 @pytest.mark.integration
+def test_from_phase_keeps_a_skipped_winner_whose_passthrough_values_changed(
+    tmp_path: Path,
+) -> None:
+    """``TMPDIR`` and listed pass-through names stay out of the phase fingerprint even when ``env`` sets them, so new values keep the skipped parent's winner."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = _two_phase_experiment(
+        workdir=tmp_path / "runs",
+        trainer=trainer,
+        storage=f"journal:///{tmp_path / 'studies.journal'}",
+    ).model_copy(
+        update={
+            "env": {"TMPDIR": str(tmp_path), "PS_PROXY": "first", "MODE": "train"},
+            "execution": ExecutionContext(passthrough_env=["PS_PROXY"]),
+        }
+    )
+    published = run_experiment(experiment)
+    env = {**experiment.env, "TMPDIR": str(tmp_path / "runs"), "PS_PROXY": "second"}
+
+    resumed = run_experiment(experiment.model_copy(update={"env": env}), from_phase="lr")
+
+    assert resumed["arch"] == published["arch"]
+
+
+@pytest.mark.integration
 def test_from_phase_preflight_consumes_run_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

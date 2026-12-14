@@ -258,7 +258,9 @@ def _trainer_core(experiment: Experiment, replaced: Collection[str]) -> JsonObje
     """Return the experiment-level fields that say what a trainer ran and where it logged.
 
     A ``trainer_config`` value an override replaces in every trial reaches no trainer, so it is
-    left out and editing it changes nothing recorded.
+    left out and editing it changes nothing recorded. ``env`` leaves out every pass-through
+    name, since the config declares its value never matters even when ``env`` sets it, as the
+    environment cohort does.
 
     The fragment is hashed into stored fingerprints, so changing its shape changes recorded hashes.
 
@@ -267,11 +269,14 @@ def _trainer_core(experiment: Experiment, replaced: Collection[str]) -> JsonObje
         (:func:`phasesweep.config.composition.replaced_keys`).
     :return JsonObject: The payload fragment.
     """
+    passthrough = set(experiment.execution.effective_passthrough_env())
     core = {
         "trial_command": experiment.trial_command,
         "trainer_config": without_replaced(experiment.trainer_config, replaced),
         "override_format": experiment.override_format,
-        "env": dict(sorted(experiment.env.items())),
+        "env": {
+            name: value for name, value in sorted(experiment.env.items()) if name not in passthrough
+        },
         "execution": _execution_identity(experiment),
         "provenance": dict(sorted(experiment.provenance.items())),
     }
@@ -547,7 +552,7 @@ def _identity_payload(
         READING_KEY: reading_settings(experiment, phase),
     }
     if compile_wandb_query(experiment, phase.gates) is not None:
-        env = experiment.env.items()
+        env = json_object(payload["env"]).items()
         payload["env"] = {name: value for name, value in env if name not in WANDB_DESTINATION_ENV}
     return payload
 
@@ -944,19 +949,18 @@ def _judge_record(
     count = 1 if phase.repeats is None else len(phase.repeats.values)
     first = -(-drawn // count) * count
     base = entries[:-1] if len(entries) > 1 and first <= entries[-1]["first_position"] else entries
-    # A name the config now passes through is declared not to matter, as the cohort comparison
-    # treats it, so its recorded ``env`` value is not compared either.
+    # The payload leaves out every name the config now passes through (``_trainer_core``); a
+    # record made while one was a tracked ``env`` value is compared without it too.
     passthrough = frozenset(experiment.execution.effective_passthrough_env())
-    current = _without_names(payload, passthrough)
     base_payload = _without_names(
         _with_search_space(record["payload"], base[-1]["search_space"]), passthrough
     )
-    if _same_value(base_payload, current):
+    if _same_value(base_payload, payload):
         return _IdentityVerdict(
             fingerprint,
             _identity_record(fingerprint, payload, list(base)),
         )
-    growth = _growth_verdicts(base_payload, current, phase)
+    growth = _growth_verdicts(base_payload, payload, phase)
     if growth is not None and all(verdict.grows for verdict in growth.values()):
         entry: SearchSpaceEntry = {"search_space": space, "first_position": first}
         grown = [*base, entry]
@@ -971,7 +975,7 @@ def _judge_record(
         phase,
         existing=record["fingerprint"],
         recorded=base_payload,
-        payload=current,
+        payload=payload,
         growth=growth,
     )
 

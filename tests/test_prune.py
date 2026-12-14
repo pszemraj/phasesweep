@@ -1241,6 +1241,20 @@ def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(tmp_path
     assert run_experiment(edited)["p"].metric == -3
 
 
+def test_prune_refuses_a_changed_reading_beside_a_changed_tmpdir(tmp_path: Path) -> None:
+    """``TMPDIR`` is a pass-through name even when ``env`` sets it, so a new value beside a changed reading still leaves the trials to the run that re-reads them."""
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=1, high=3)},
+        "sampler": Sampler(type="grid", seed=1),
+        "n_trials": 3,
+    }
+    run_experiment(_experiment(tmp_path, env={"TMPDIR": str(tmp_path)}, **grid))
+    edited = _experiment(tmp_path, key="aux.double", env={"TMPDIR": str(tmp_path / "runs")}, **grid)
+
+    with pytest.raises(prune_ops.PruneReadingChangedError, match="3 finished trials were scored"):
+        prune_ops.plan_prune(edited)
+
+
 def test_prune_keeps_the_winner_of_a_shorter_carried_reading(tmp_path: Path) -> None:
     """Prune protects the next winner when a new goal carries only the first two grid cells."""
     original = _experiment(
