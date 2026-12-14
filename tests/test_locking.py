@@ -505,17 +505,20 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_p
         tree.chmod(0o700)
 
 
-@pytest.mark.parametrize("component", ["experiment", "workdir", "ancestor", "journal"])
+@pytest.mark.parametrize(
+    "component", ["experiment", "workdir", "ancestor", "journal", "journal-file"]
+)
 def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     component: str,
 ) -> None:
-    """Previews and launch name the broken link on the artifact root or an explicit journal's directory, creating nothing at its target."""
+    """Previews and launch name the broken link on the artifact root, an explicit journal's directory or the journal file itself, creating nothing at its target."""
     workdir = tmp_path / "disk" / "runs"
     ledgers = tmp_path / "ledgers"
-    storage = f"journal:///{ledgers / 'study.journal'}" if component == "journal" else "auto"
+    explicit = component.startswith("journal")
+    storage = f"journal:///{ledgers / 'study.journal'}" if explicit else "auto"
     experiment = make_experiment(workdir=workdir, storage=storage)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     catalog = write_mcp_catalog(tmp_path, {"exp": config}, allow={"launch": True})
@@ -524,10 +527,12 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
         "workdir": workdir,
         "ancestor": workdir.parent,
         "journal": ledgers,
+        "journal-file": ledgers / "study.journal",
     }[component]
     link.parent.mkdir(parents=True, exist_ok=True)
-    target = Path("unmounted-volume")
-    link.symlink_to(target, target_is_directory=True)
+    volume = Path("unmounted-volume")
+    target = volume / "study.journal" if component == "journal-file" else volume
+    link.symlink_to(target)
     detail = f"symlink {link} -> {target} has a missing target"
 
     for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
@@ -545,7 +550,7 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     assert detail in stderr
     assert "Traceback" not in stderr
     assert link.readlink() == target
-    assert not (link.parent / target).exists()
+    assert not (link.parent / volume).exists()
 
 
 @pytest.mark.parametrize(

@@ -155,7 +155,8 @@ def unwritable_launch_directory(
 
     Check each configured path in full before resolving it. Otherwise creating the workdir or
     an explicit journal's directory can silently create a broken link's target on a different
-    disk.
+    disk. The journal file is part of its path: resolved through a dangling link, its directory
+    is the link target's.
 
     :param Experiment experiment: Experiment about to launch.
     :param bool check_access: Whether to predict permission failures for a read-only probe.
@@ -169,12 +170,13 @@ def unwritable_launch_directory(
             f"Cannot use artifact root: {detail}.", action=OperatorAction.RESTORE_TREE
         )
     if experiment.storage not in (None, "auto"):
-        ledger = Path(file_url_path(experiment.storage)).expanduser().absolute().parent
-        detail = broken_symlink_detail(Path(ledger.anchor), ledger.relative_to(ledger.anchor))
+        ledger = Path(file_url_path(experiment.storage)).expanduser().absolute()
+        detail = broken_symlink_detail(
+            Path(ledger.anchor), ledger.relative_to(ledger.anchor), require_file=True
+        )
         if detail is not None:
             return PhaseSweepError(
-                f"Cannot use storage ledger directory: {detail}.",
-                action=OperatorAction.RESTORE_TREE,
+                f"Cannot use storage ledger: {detail}.", action=OperatorAction.RESTORE_TREE
             )
     root = Path(_artifact_root_identity(experiment))
     # The artifact root first, as the launch creates it first.
