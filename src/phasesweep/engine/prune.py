@@ -75,7 +75,7 @@ from phasesweep.engine.publication import (
 )
 from phasesweep.engine.read import addressed_study_names
 from phasesweep.engine.reread import addressed_adoption
-from phasesweep.engine.selection import rank_study
+from phasesweep.engine.selection import StudyRanking, rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     _recorded_trial_dir,
@@ -379,6 +379,20 @@ class _PhaseRows:
         if name is not None:
             self.kept.setdefault(name, reason)
 
+    def keep_selection(self, ranking: StudyRanking, names: Mapping[int, str], label: str) -> None:
+        """Protect a study's selected trials and any repeat group still awaiting members.
+
+        :param StudyRanking ranking: Recorded or projected selection.
+        :param Mapping[int, str] names: Directory names by trial number in this ranking.
+        :param str label: Reason to keep a single winner.
+        """
+        if ranking.groups is not None:
+            label = "member of the winning repeat group"
+            for number in ranking.groups.incomplete_group:
+                self.keep(names.get(number), "member of an incomplete repeat group")
+        for member, _ in ranking.members:
+            self.keep(names.get(member.number), label)
+
 
 def _read_rows(
     experiment: Experiment,
@@ -465,18 +479,13 @@ def _read_rows(
                 found.gate_values.setdefault(attempt_id, set()).update(values)
         for config in rank_with:
             ranking = rank_study(study, config, config.phase(phase.name))
-            if ranking.groups is not None:
-                label = "member of the winning repeat group"
-            elif key == current:
+            if key == current:
                 label = "current winner" if one_current else f"winner of study {study.study_name}"
             elif config is experiment:
                 label = "winner under the current config"
             else:
                 label = "winner of another reading"
-            for member, _ in ranking.members:
-                found.keep(names.get(member.number), label)
-            for number in () if ranking.groups is None else ranking.groups.incomplete_group:
-                found.keep(names.get(number), "member of an incomplete repeat group")
+            found.keep_selection(ranking, names, label)
         unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
         unreplaced = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
         for trial in trials:
@@ -519,6 +528,8 @@ def _phase_plan(
     winners: Mapping[str, str],
     kept_links: set[Path],
     configs: Sequence[Experiment],
+    *,
+    adopted: optuna.Study | None = None,
 ) -> PhasePrune:
     """Judge each trial directory of one phase.
 
@@ -528,10 +539,20 @@ def _phase_plan(
     :param Mapping[str, str] winners: Generation of a winner record naming each directory.
     :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
+    :param optuna.Study | None adopted: The addressed study after carrying recorded trials.
     :return PhasePrune: The phase's entries and leftovers.
     """
     phase_dir = _phase_dir(experiment, phase.name)
     found = _read_rows(experiment, phase, studies, configs)
+    if adopted is not None and found.unresolved is None:
+        ranking = rank_study(adopted, experiment, phase)
+        # The projection renumbers the rows it takes from each source study.
+        names = {
+            row.number: directory.name
+            for row in ranking.trials
+            if (directory := _recorded_trial_dir(row)) is not None
+        }
+        found.keep_selection(ranking, names, "winner after carrying recorded trials")
     measurements = _shared_measurements(studies)
     launches_by_directory = directory_launches(found.attempts, _experiment_dir(experiment))
     saved_values = {
@@ -626,20 +647,22 @@ def _phase_plan(
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
 
 
-def _refuse_unscored_reading(
+def _project_carried_readings(
     experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> None:
-    """Refuse while the next run of this config would re-read finished trials before selecting.
+) -> dict[str, optuna.Study]:
+    """Project the trials the next run carries before selecting or launching new trials.
 
-    Prune ranks recorded scores. A trial the run re-reads has no score under this config yet,
-    so any plan made before that re-read can delete the trial the run then selects.
+    A target change can carry only part of a source study, and several source studies can
+    supply the same projection. Its winner is determined by which rows the next run selects from.
 
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase from the
         prune's ledger capture.
-    :raises PruneReadingChangedError: A configured phase would re-read finished trials.
+    :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown.
+    :return dict[str, optuna.Study]: Phases with adopted rows whose scores are known.
     """
     names = addressed_study_names(experiment, studies)
+    carried: dict[str, optuna.Study] = {}
     for phase in experiment.phases:
         name = names.get(phase.name)
         if name is None:
@@ -649,9 +672,12 @@ def _refuse_unscored_reading(
         except StudyFingerprintMismatchError:
             # The run refuses this config's training identity, so it re-reads nothing.
             continue
-        if projected is None or not projected.plan.adoption.rereads:
+        if projected is None or not projected.plan.adoption.total:
             continue
         rereads = projected.plan.adoption.rereads
+        if not rereads:
+            carried[phase.name] = projected.plan.failed
+            continue
         changes = format_changed_keys(projected.changes) or "reading settings"
         raise PruneReadingChangedError(
             f"The reading settings of phase {phase.name!r} changed since "
@@ -659,6 +685,7 @@ def _refuse_unscored_reading(
             f"({changes}), so prune cannot tell which trial the next run selects.",
             remediation="Run this config first, which re-reads them without retraining, then prune.",
         )
+    return carried
 
 
 def plan_prune(experiment: Experiment) -> PrunePlan:
@@ -695,7 +722,7 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             )
     # An interrupted re-read may have only a ledger, including its gate paths.
     studies = read_every_phase_study(ledger, by_phase)
-    _refuse_unscored_reading(experiment, studies)
+    carried = _project_carried_readings(experiment, studies)
     for phase_name, readings in studies.items():
         for study in readings:
             paths = trial_read_paths(recorded_gates(recorded_reading(study)))
@@ -705,7 +732,13 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     kept_links: set[Path] = set()
     phases = tuple(
         _phase_plan(
-            experiment, phase, studies[phase.name], winners, kept_links, by_phase[phase.name]
+            experiment,
+            phase,
+            studies[phase.name],
+            winners,
+            kept_links,
+            by_phase[phase.name],
+            adopted=carried.get(phase.name),
         )
         for phase in experiment.phases
     )

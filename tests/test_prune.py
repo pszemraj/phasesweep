@@ -1241,6 +1241,33 @@ def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(tmp_path
     assert run_experiment(edited)["p"].metric == -3
 
 
+def test_prune_keeps_the_winner_of_a_shorter_carried_reading(tmp_path: Path) -> None:
+    """Prune protects the next winner when a new goal carries only the first two grid cells."""
+    original = _experiment(
+        tmp_path,
+        storage="auto",
+        n_trials=3,
+        sampler=Sampler(type="grid", seed=5),
+        search_space={"x": IntParam(type="int", low=1, high=3)},
+        allow_partial_grid=True,
+    )
+    assert run_experiment(original)["p"].metric == 1
+    rows = _rows(original)
+    assert [row.value for row in rows] == [1, 2, 3]
+    edited = original.model_copy(
+        update={
+            "phases": [original.phases[0].model_copy(update={"n_trials": 2})],
+            "metric": original.metric.model_copy(update={"goal": "maximize"}),
+        }
+    )
+    next_winner_dir = _directory(rows[1])
+
+    _prune(edited)
+
+    assert next_winner_dir.is_dir()
+    assert run_experiment(edited)["p"].metric == 2
+
+
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:
     """A later metric correction can select a pruned trial that passed a sibling's JSON gate."""
     write_trainer(
