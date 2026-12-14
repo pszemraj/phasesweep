@@ -9,8 +9,9 @@ from pathlib import Path
 
 import optuna
 import pytest
+import yaml
 
-from phasesweep import run_experiment
+from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import FloatParam, IntParam, Sampler
 from phasesweep.engine.errors import (
@@ -20,7 +21,7 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     TrialTargetRefusedError,
 )
-from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
+from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint, _phase_fingerprint
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME
@@ -50,6 +51,7 @@ from phasesweep.errors import (
 from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
 )
+from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.files import (
     file_url_path,
 )
@@ -64,6 +66,7 @@ from tests.conftest import (
     study_name,
     write_constant_trainer,
     write_trainer,
+    write_yaml,
 )
 from tests.ledger_fixtures import materialize, published_generation_id, tree_snapshot
 
@@ -368,6 +371,43 @@ def test_a_base_value_every_trial_overrides_is_outside_the_study_identity(tmp_pa
     with pytest.raises(StudyFingerprintMismatchError) as refused:
         run_experiment(experiment({"model": {"depth": 2, "width": 8}, "lr": 0.5}))
     assert "Changed: trainer_config.lr: 0.01 -> 0.5." in str(refused.value)
+
+
+_ALIASED_OPTIMIZER = """
+    experiment: aliased
+    trial_command: "train --config {{config_path}}"
+    trainer_config:
+      optimizer: &opt {{lr: {lr}, weight_decay: 0.1}}
+      ema_optimizer: *opt
+    metric:
+      extractor: {{type: log_regex, pattern: "loss=(?P<value>.*)"}}
+    phases:
+      - name: p
+        n_trials: 1
+        search_space:
+          optimizer.lr: {{type: float, low: 0.0001, high: 0.01, log: true}}
+    """
+
+
+def test_a_yaml_alias_loads_as_a_copy_of_the_anchored_values(tmp_path: Path) -> None:
+    """Editing an anchored value that only its alias's path receives changes the study identity, and an override of the anchored path leaves the aliased one at its base value in the trainer input."""
+    first, edited = (
+        load_experiment(write_yaml(tmp_path, _ALIASED_OPTIMIZER.format(lr=lr)))
+        for lr in (0.001, 0.002)
+    )
+
+    assert _phase_fingerprint(edited, edited.phases[0], {}) != _phase_fingerprint(
+        first, first.phases[0], {}
+    )
+    assert _experiment_semantic_fingerprint(edited) != _experiment_semantic_fingerprint(first)
+    composed = compose_trainer_input(
+        first.trainer_config, {"optimizer.lr": 0.005}, first.override_format
+    )
+    assert isinstance(composed, str)
+    assert yaml.safe_load(composed) == {
+        "optimizer": {"lr": 0.005, "weight_decay": 0.1},
+        "ema_optimizer": {"lr": 0.001, "weight_decay": 0.1},
+    }
 
 
 @pytest.mark.integration

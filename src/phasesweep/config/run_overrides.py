@@ -59,9 +59,9 @@ class _Segment:
 
 
 def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
-    """Assign one ``KEY=VALUE`` setting by editing the root mapping and replacing each mapping or list along the path with a shallow copy.
+    """Assign one ``KEY=VALUE`` setting by editing the parsed mapping in place.
 
-    :param dict[object, object] payload: Parsed config mapping to edit. Absent mapping keys can be created, and list positions must already exist.
+    :param dict[object, object] payload: Parsed config mapping to edit, in which no two positions share a mapping or list (:func:`phasesweep.config.io.load_yaml_document`). Absent mapping keys can be created, and list positions must already exist.
     :param str setting: ``KEY=VALUE`` with a YAML ``VALUE``.
     :raises SetPathError: The key is malformed or does not address the payload, or the value is not valid YAML.
     :return CreatedKey | None: The first mapping key this assignment created, so a later validation error there can name the setting.
@@ -92,19 +92,15 @@ def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
             if last:
                 container[name] = value
             else:
-                child = _copy_container(container[name])
-                container[name] = child
                 location.append(name)
-                container = child
+                container = container[name]
         elif isinstance(container, list):
             position = _list_position(setting, segment, prefix, container)
             if last:
                 container[position] = value
             else:
-                child = _copy_container(container[position])
-                container[position] = child
                 location.append(position)
-                container = child
+                container = container[position]
         else:
             kind = "null" if container is None else type(container).__name__
             raise _path_error(
@@ -113,19 +109,6 @@ def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
             )
         before = segment.end
     return created
-
-
-def _copy_container(value: object) -> object:
-    """Copy a path container so edits to it cannot affect a YAML alias elsewhere.
-
-    :param object value: The value at the next path step.
-    :return object: A shallow copy of a mapping or list, or the original scalar.
-    """
-    if isinstance(value, dict):
-        return dict(value)
-    if isinstance(value, list):
-        return list(value)
-    return value
 
 
 def created_key_notes(exc: ValidationError, created: Sequence[CreatedKey]) -> list[str]:

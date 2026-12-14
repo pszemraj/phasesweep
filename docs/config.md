@@ -274,7 +274,7 @@ Set `override_format` for the input your trainer accepts.
 - `hydra` renders native `key=value` tokens through `{overrides}`, preserving scalar and list types with Hydra grammar quoting separate from shell quoting.
 - `json_file` passes a complete nested JSON configuration through `{overrides_path}`.
 
-PhaseSweep applies inherited, fixed, sampled, and repeat overrides to `trainer_config` in that order. An override replaces the whole value at its key, so a `trainer_config` value at a key a phase sets in every trial reaches none of its trials and editing it continues the phase's study. CLI formats sort flattened keys and file formats sort mapping keys. Put trial-specific values such as `output_dir: "{trial_dir}/out"` in `trainer_config`. Override and choice strings keep placeholders literal, which the plan warns about. See `phasesweep explain trial_command` for placeholders and [output layout](runtime.md#output-layout) for generated inputs.
+PhaseSweep applies inherited, fixed, sampled, and repeat overrides to `trainer_config` in that order. An override replaces the whole value at its key, so a `trainer_config` value at a key a phase sets in every trial reaches none of its trials and editing it continues the phase's study. A YAML alias (`*name`) loads as a copy of its anchor's values, so an override at one position leaves the other at its base value. CLI formats sort flattened keys and file formats sort mapping keys. Put trial-specific values such as `output_dir: "{trial_dir}/out"` in `trainer_config`. Override and choice strings keep placeholders literal, which the plan warns about. See `phasesweep explain trial_command` for placeholders and [output layout](runtime.md#output-layout) for generated inputs.
 
 ### Hugging Face argparse recipe
 
