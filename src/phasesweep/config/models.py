@@ -484,14 +484,12 @@ def _environment_facts(experiment: Experiment) -> list[Fact]:
     """Describe the trainer environment contract and which of its values pin a study, from the config alone so every shell prints the same text.
 
     :param Experiment experiment: Loaded experiment.
-    :return list[Fact]: The inherited and digested names, the base names inherited without being digested, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
+    :return list[Fact]: Inherited and digested names, untracked base names, ``env`` keys and pass-through names.
     """
     execution = experiment.execution
     contract = execution.inherit_env
     configured = set(experiment.env)
     passed_through = set(execution.effective_passthrough_env())
-    # A configured value is never inherited and always digested, even under a passthrough name.
-    excluded = passed_through - configured
     named = execution.tracked_env_names()
     if contract == "all":
         inherited = "inherit_env: all (every ambient variable inherited, none digested)"
@@ -506,20 +504,12 @@ def _environment_facts(experiment: Experiment) -> list[Fact]:
     if contract != "all" and base:
         facts.append(Fact("", f"base: {', '.join(base)} (inherited when set, not digested)"))
     facts.append(Fact("", f"env keys: {', '.join(sorted(configured)) or 'none'}"))
-    built_in = sorted(excluded & set(BUILTIN_PASSTHROUGH_ENV))
-    listed = sorted(excluded - set(BUILTIN_PASSTHROUGH_ENV))
-    if not excluded:
-        passthrough = "passthrough_env: none"
-    elif not listed:
-        passthrough = f"passthrough_env: {', '.join(built_in)} (built in, not digested)"
+    built_in = ", ".join(BUILTIN_PASSTHROUGH_ENV)
+    listed = sorted(passed_through.difference(BUILTIN_PASSTHROUGH_ENV))
+    if listed:
+        passthrough = f"passthrough_env: {', '.join(listed)} and built-in {built_in} (not digested)"
     else:
-        names = ", ".join(listed) + (f" and built-in {', '.join(built_in)}" if built_in else "")
-        passthrough = f"passthrough_env: {names} (not digested)"
-    shadowed = sorted(passed_through & configured)
-    if shadowed:
-        passthrough += (
-            f" ({', '.join(shadowed)} set under env, so the configured value is digested)"
-        )
+        passthrough = f"passthrough_env: {built_in} (built in, not digested)"
     return [*facts, Fact("", passthrough)]
 
 

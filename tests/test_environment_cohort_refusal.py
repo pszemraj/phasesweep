@@ -313,6 +313,38 @@ def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
 
 
 @pytest.mark.integration
+def test_configured_passthrough_values_can_change_on_replay_and_topup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Built-in and listed pass-through names reach the trainer without pinning a study."""
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        storage="auto",
+        trainer=write_constant_trainer(tmp_path),
+        env={"TMPDIR": str(tmp_path), "HTTPS_PROXY": "first", "MODE": "train"},
+        execution=ExecutionContext(passthrough_env=["HTTPS_PROXY"]),
+        n_trials=1,
+    )
+    run_experiment(experiment)
+
+    env = {**experiment.env, "TMPDIR": str(tmp_path / "runs"), "HTTPS_PROXY": "second"}
+    changed = experiment.model_copy(update={"env": env})
+    run_experiment(changed)
+    assert "different trainer environment" not in run_log_text(changed)
+    run_experiment(_with_targets(changed, 2))
+
+    assert _identity(changed).values.items() >= env.items()
+    first, second = addressed_phase_study(changed).trials
+    assert (
+        first.user_attrs[TRAINER_ENV_ATTR]
+        == second.user_attrs[TRAINER_ENV_ATTR]
+        == {"MODE": "train"}
+    )
+    assert first.user_attrs[TRAINER_ENV_DIGEST_ATTR] == second.user_attrs[TRAINER_ENV_DIGEST_ATTR]
+
+
+@pytest.mark.integration
 def test_winner_and_trial_attrs_record_trainer_environment_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

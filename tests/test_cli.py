@@ -217,9 +217,9 @@ _ENVIRONMENT_CONTRACT_CASES = [
             "inherit_env: none (digested: none)",
             _BASE_LINE,
             "env keys: TMPDIR",
-            "passthrough_env: none (TMPDIR set under env, so the configured value is digested)",
+            "passthrough_env: TMPDIR (built in, not digested)",
         ],
-        id="configured-tmpdir-stays-digested",
+        id="configured-tmpdir-stays-passthrough",
     ),
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["HF_TOKEN"]), "env": {"TMPDIR": "/s"}},
@@ -227,8 +227,7 @@ _ENVIRONMENT_CONTRACT_CASES = [
             "inherit_env: none (digested: none)",
             _BASE_LINE,
             "env keys: TMPDIR",
-            "passthrough_env: HF_TOKEN (not digested) "
-            "(TMPDIR set under env, so the configured value is digested)",
+            "passthrough_env: HF_TOKEN and built-in TMPDIR (not digested)",
         ],
         id="configured-tmpdir-beside-a-listed-token",
     ),

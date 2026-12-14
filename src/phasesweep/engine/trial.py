@@ -375,7 +375,7 @@ def _environment_identity(
         env = compose_mlflow_environment(experiment.mlflow, experiment.env, env)
         # The target check at launch holds these to the tree's runs by what they resolve to.
         cohort_names.difference_update(MLFLOW_TARGET_ENV)
-    passthrough = frozenset(experiment.execution.effective_passthrough_env()) - set(experiment.env)
+    passthrough = frozenset(experiment.execution.effective_passthrough_env())
     # A lookup stops at an entry's first occurrence, so a later repeat never changes what
     # resolves; order and empty entries can, so both are kept.
     tracked = {
