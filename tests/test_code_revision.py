@@ -538,6 +538,33 @@ def test_outside_a_git_work_tree_nothing_is_recorded_or_flagged(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("n_trials", [2, 1])
+def test_an_in_memory_winner_shows_the_commit_its_record_holds(
+    tmp_path: Path, hermetic_git: None, monkeypatch: pytest.MonkeyPatch, n_trials: int
+) -> None:
+    """Under ``storage: null`` no ledger holds the trials, so ``show-winners`` reads the winner's commit from its record's ``code_revision`` check, and when a lone ranked trial leaves that check unrun, it says no ledger was kept instead of blaming git."""
+    repo = tmp_path / "repo"
+    head = _committed_repo(repo)
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        trainer=write_param_echo_trainer(tmp_path),
+        n_trials=n_trials,
+        gpu_policy="none",
+        execution=ExecutionContext(cwd=str(repo)),
+    )
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    shown = invoke_cli(["show-winners", str(config)]).output
+    if n_trials == 1:
+        assert "# winner code: unknown (storage: null keeps no ledger to read it from)\n" in shown
+        return
+    (state,) = _code_check(experiment)["detail"]["states"]
+    assert state["commit"] == head
+    assert f"# winner code: commit {head}\n" in shown
+
+
+@pytest.mark.integration
 def test_a_session_without_git_says_so_and_warns_once_after_a_recorded_trial(
     tmp_path: Path,
     hermetic_git: None,

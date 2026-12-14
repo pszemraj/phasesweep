@@ -902,33 +902,21 @@ def study_named(studies: Sequence[optuna.Study], study_name: str | None) -> optu
 
 
 def winning_trial(
-    studies: Sequence[optuna.Study],
-    study_name: str | None,
+    trials: Iterable[optuna.trial.FrozenTrial],
     trial_number: int,
     attempt_id: str | None,
 ) -> optuna.trial.FrozenTrial | None:
-    """Find the trial a winner names in the study that selected it, to read what it recorded.
+    """Find the trial a winner names among its study's trials, to read what it recorded.
 
-    :param Sequence[optuna.Study] studies: Captured studies of the winner's phase.
-    :param str | None study_name: The study that selected the winner.
+    :param Iterable[optuna.trial.FrozenTrial] trials: Trials of the study that selected the
+        winner, empty when no study holds them.
     :param int trial_number: The winning trial's number.
     :param str | None attempt_id: The attempt the trial must carry, or ``None`` where only the
         number is known.
-    :return optuna.trial.FrozenTrial | None: The trial, or ``None`` when ``studies`` holds no
-        such study or the study no such trial.
+    :return optuna.trial.FrozenTrial | None: The trial, or ``None`` when ``trials`` holds none.
     """
-    study = study_named(studies, study_name)
-    if study is None:
-        return None
     standing = {trial_number: attempt_id}
-    return next(
-        (
-            trial
-            for trial in study.get_trials(deepcopy=False)
-            if _stands_under_winner(trial, standing)
-        ),
-        None,
-    )
+    return next((trial for trial in trials if _stands_under_winner(trial, standing)), None)
 
 
 def _phase_namespace(experiment_name: str, phase_name: str) -> str:

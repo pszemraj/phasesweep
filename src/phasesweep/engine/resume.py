@@ -302,8 +302,11 @@ def _load_winner(
         ) from exc
     if studies is not None:
         # A skipped winner's environment drift only warns; ordinary top-ups refuse it.
+        study = study_named(studies.get(phase.name, ()), winner.study_name)
         trial = winning_trial(
-            studies.get(phase.name, ()), winner.study_name, winner.trial_number, winner.attempt_id
+            () if study is None else study.get_trials(deepcopy=False),
+            winner.trial_number,
+            winner.attempt_id,
         )
         artifact_io._warn_environment_drift(
             experiment,

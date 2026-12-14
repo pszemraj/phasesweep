@@ -190,6 +190,8 @@ class PhaseWinnerView:
     study_name: str | None = None
     # Path-free projection of the winner's confound block.
     confound: dict[str, object] | None = None
+    # The code state the winning trial recorded at launch, ``None`` when no record shows one.
+    code_state: CodeState | None = None
     observed: dict[str, float] = field(default_factory=dict)
     # Never carries the repeat key or values.
     repeats: RepeatsSummary | None = None
@@ -695,6 +697,7 @@ def phase_winner_view(
             persistent=experiment.persistent,
             dependents=experiment.phases_inheriting(phase_name),
         ),
+        code_state=_winner_code_state(winner, () if trials is None else trials),
         observed=dict(winner.observed),
         repeats=(
             None
@@ -886,9 +889,6 @@ class WinnersPhase:
     metric_name: str
     #: The winner's full record, when it has a generation.
     record: Path | None
-    #: The code state the winning trial recorded at launch, ``None`` when it recorded none or
-    #: its trial is not in the ledger.
-    code_state: CodeState | None
     #: Directory the winner's and repeat members' ``trial_dir`` names are relative to.
     phase_dir: Path
 
@@ -910,22 +910,32 @@ class WinnersRead:
     phases: tuple[WinnersPhase, ...]
 
 
-def _winner_code_state(view: PhaseWinnerView, studies: Sequence[optuna.Study]) -> CodeState | None:
+def _winner_code_state(
+    winner: Winner, trials: Sequence[optuna.trial.FrozenTrial]
+) -> CodeState | None:
     """Read the code state the trial that produced a winner recorded at launch.
 
-    :param PhaseWinnerView view: The winner.
-    :param Sequence[optuna.Study] studies: Every captured study of the winner's phase.
-    :return CodeState | None: The state, or ``None`` when the trial recorded none or is not in
-        the winner's study.
+    A trial the ledger lacks, as under ``storage: null``, takes the one state the winner
+    record's ``code_revision`` check lists for it; an earlier attempt in its directory under
+    other code makes that ambiguous.
+
+    :param Winner winner: The winner record.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Its study's trials, empty without one.
+    :return CodeState | None: The state, or ``None`` when no record shows one.
     """
-    source = view.source
+    source = winner.source
     trial = winning_trial(
-        studies,
-        view.study_name,
-        view.trial_number if source is None else source.trial_number,
+        trials,
+        winner.trial_number if source is None else source.trial_number,
         None if source is None else source.attempt_id,
     )
-    return None if trial is None else trial_code_state(trial)
+    if trial is not None or winner.confound is None:
+        return None if trial is None else trial_code_state(trial)
+    check = winner.confound["checks"]["code_revision"]
+    if check["verdict"] == "n/a":
+        return None
+    states = [s for s in check["detail"]["states"] if winner.trial_number in s["trials"]]
+    return states[0] if len(states) == 1 else None
 
 
 def read_winners(experiment: Experiment) -> WinnersRead:
@@ -1009,9 +1019,6 @@ def read_winners(experiment: Experiment) -> WinnersRead:
                     None
                     if view is None or view.generation_id is None
                     else _generation_winner_path(experiment, view.generation_id, name)
-                ),
-                code_state=(
-                    None if view is None else _winner_code_state(view, captured.get(name, ()))
                 ),
                 phase_dir=_phase_dir(experiment, name),
             )

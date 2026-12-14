@@ -928,9 +928,12 @@ def _winner_code_text(state: CodeState | None, experiment: Experiment) -> str:
     """Render the winning trial's recorded code state for a ``show-winners`` comment line.
 
     :param CodeState | None state: The state the trial recorded at launch, ``None`` for none.
-    :param Experiment experiment: The experiment whose patch directory holds the diff.
-    :return str: The commit, then the patch of any uncommitted changes, or ``unknown``.
+    :param Experiment experiment: The experiment whose patch directory holds the diff and whose
+        storage says whether a ledger holds the trial.
+    :return str: The commit, then the patch of any uncommitted changes, or ``unknown`` and why.
     """
+    if state is None and not experiment.persistent:
+        return "unknown (storage: null keeps no ledger to read it from)"
     if state is None:
         return "unknown (none recorded: no git work tree, or git failed)"
     if state["diff"] is None:
@@ -997,7 +1000,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 f"# winner generation: {winner.generation_id} "
                 f"({'published' if winner.is_published else 'unpublished'}){carried}"
             )
-            click.echo(f"# winner code: {_winner_code_text(phase.code_state, config)}")
+            click.echo(f"# winner code: {_winner_code_text(winner.code_state, config)}")
             if (
                 winner.is_published
                 and not read.is_published
