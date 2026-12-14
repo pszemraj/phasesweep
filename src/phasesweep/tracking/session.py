@@ -757,7 +757,7 @@ def _resolve_source(
     :param Mapping[str, str] environment: Composed trainer environment.
     :param float | None deadline: Existing phase/run deadline.
     :raises TrackingTargetUnavailableError: The configured server lacks the tree's recorded run,
-        or the selector resolves to another experiment.
+        rejects its experiment selector or resolves it to another experiment.
     :return str: The resolved experiment ID.
     """
     settings = experiment.mlflow
@@ -770,7 +770,20 @@ def _resolve_source(
             witness = _recorded_run(experiment)
             if witness is not None:
                 request["witness"] = witness
-        resolved = call_tracking(experiment, generation_id, request, environment, deadline)
+        try:
+            resolved = call_tracking(experiment, generation_id, request, environment, deadline)
+        except OperationRejectedError as exc:
+            # A rejected selector applies to every delivery. An unanswered request keeps
+            # the ordinary retry policy, and the first launch has no recorded target yet.
+            if gave_no_answer(exc) or recorded is None:
+                raise
+            raise TrackingTargetUnavailableError(
+                unready_target_text(experiment, exc),
+                remediation=(
+                    f"Set `mlflow.experiment_id: '{recorded['experiment_id']}'` or its name. "
+                    "Restore the experiment in MLflow if it was deleted."
+                ),
+            ) from exc
         experiment_id = json_required(resolved["experiment_id"], str, label="experiment_id")
         if witness is not None and resolved.get("witness_found") is not True:
             raise TrackingTargetUnavailableError(
