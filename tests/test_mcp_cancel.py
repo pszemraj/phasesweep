@@ -241,18 +241,23 @@ def test_cancel_names_the_catalog_entry_that_failed_to_load(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    "declared_cancels",
+    ("launched_with_cancel", "declared_cancels"),
     [
-        pytest.param((False,), id="failed-entry-revokes"),
-        pytest.param((True,), id="failed-entry-grants"),
-        pytest.param((False, True), id="entry-loaded-before-its-duplicate-revokes"),
-        pytest.param((True, True), id="every-entry-of-a-duplicated-id-grants"),
+        pytest.param(True, (False,), id="failed-entry-revokes"),
+        pytest.param(True, (True,), id="failed-entry-grants"),
+        pytest.param(True, (False, True), id="entry-loaded-before-its-duplicate-revokes"),
+        pytest.param(True, (True, True), id="every-entry-of-a-duplicated-id-grants"),
+        pytest.param(False, (True,), id="grant-added-after-launch-waits-for-the-entry-to-load"),
     ],
 )
 def test_cancel_of_an_entry_that_failed_to_load_follows_its_declared_permission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declared_cancels: tuple[bool, ...]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launched_with_cancel: bool,
+    declared_cancels: tuple[bool, ...],
 ) -> None:
-    """A failed id keeps cancellation only while every catalog entry with that id declares it, including one that loaded before its duplicate failed, so a revocation holds and a grant stays usable."""
+    """A failed id keeps cancellation only while every catalog entry with that id declares it, including one that loaded before its duplicate failed, so a revocation holds and a grant stays usable. A run launched without the permission is refused whatever the failed entry declares, and the refusal names the catalog check, since that entry's allow.cancel takes effect once it loads."""
+    monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
     config = write_srv_config(tmp_path, name="broken")
     snapshot = config.read_bytes()
     first_cancel, *duplicate_cancels = declared_cancels
@@ -279,18 +284,31 @@ def test_cancel_of_an_entry_that_failed_to_load_follows_its_declared_permission(
         run_id=run_id,
         experiment_id="broken",
         config_sha256=hashlib.sha256(snapshot).hexdigest(),
-        allow_cancel=True,
+        allow_cancel=launched_with_cancel,
     )
     store.create(handle)
     store.mark_cleanup_uncertain(handle)
     _kill_records_cancellation(monkeypatch, store, run_id)
 
-    if declared_cancel:
+    if launched_with_cancel and declared_cancel:
         assert app.cancel(run_id)["state"] == "cancelled"
-    else:
-        with pytest.raises(PermissionDeniedError, match="action 'cancel' is not permitted"):
-            app.cancel(run_id)
-        assert store.observe(handle).state == "running"
+        return
+    with pytest.raises(PermissionDeniedError) as denied:
+        app.cancel(run_id)
+    assert store.observe(handle).state == "running"
+    denial = (
+        "action 'cancel' is not permitted for experiment 'broken' by catalog policy; only the "
+        "operator can enable it (allow.cancel: true)."
+        if launched_with_cancel
+        else "action 'cancel' was not permitted for experiment 'broken' when this run launched, "
+        "and its catalog entry fails to load, so allow.cancel cannot grant it until the operator "
+        f"runs {mcp_errors.CHECK_CATALOG_COMMAND} and fixes what it reports."
+    )
+    assert str(denied.value) == (
+        f"{denial} To stop this run, the operator can check "
+        f"that `ps -p {handle.pid} -o args=` shows `runner.py --run-id {run_id}`, then run "
+        f"`kill -TERM {handle.pid}` from a host shell. Do not retry."
+    )
 
 
 @pytest.mark.parametrize("unobservable", [False, True], ids=["host", "sandbox"])

@@ -334,7 +334,7 @@ class PermissionDeniedError(McpToolError):
         experiment_id: str,
         *,
         stop_step: str | None = None,
-        at_launch: bool = False,
+        unserved: Literal["gone", "failed"] | None = None,
     ) -> None:
         """Create a permission-denied tool error.
 
@@ -343,19 +343,29 @@ class PermissionDeniedError(McpToolError):
         :param str | None stop_step: For a refused cancel of a running run, the operator's
             route to stop it from :func:`runner_stop_step` or :func:`foreign_runner_step`, or
             the run's recovery step when its runner is gone.
-        :param bool at_launch: The run's entry left the catalog or names another experiment's
-            output now, so the permission recorded at launch decided and no catalog edit
-            grants the action, defaults to False.
+        :param Literal["gone", "failed"] | None unserved: Why the refusal recorded at launch
+            stands, when the catalog's own policy did not decide: the run's entry left the
+            catalog or names another experiment's output (``gone``), or does not load
+            (``failed``). Setting the permission does not grant the action as the catalog
+            stands, so the text must not offer that. Defaults to None.
         """
         stop = f" {stop_step}" if stop_step is not None else ""
-        denial = (
-            f"action {action!r} was not permitted for experiment {experiment_id!r} when this "
-            "run launched, and its catalog entry has since been removed or pointed at another "
-            "output location, so the catalog cannot grant it now."
-            if at_launch
-            else f"action {action!r} is not permitted for experiment {experiment_id!r} by "
-            f"catalog policy; only the operator can enable it (allow.{action}: true)."
-        )
+        if unserved is None:
+            denial = (
+                f"action {action!r} is not permitted for experiment {experiment_id!r} by "
+                f"catalog policy; only the operator can enable it (allow.{action}: true)."
+            )
+        else:
+            entry = {
+                "gone": "has since been removed or pointed at another output location, so the "
+                "catalog cannot grant it now.",
+                "failed": f"fails to load, so allow.{action} cannot grant it until the operator "
+                f"runs {CHECK_CATALOG_COMMAND} and fixes what it reports.",
+            }[unserved]
+            denial = (
+                f"action {action!r} was not permitted for experiment {experiment_id!r} when "
+                f"this run launched, and its catalog entry {entry}"
+            )
         super().__init__(f"{denial}{stop} Do not retry.")
 
 
