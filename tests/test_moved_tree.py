@@ -485,6 +485,28 @@ def test_status_uses_the_trainer_directory_a_confirmed_prune_recorded(
 
 
 @pytest.mark.integration
+def test_a_confirmed_prune_leaves_an_unset_cwd_move_to_the_next_run(tmp_path: Path) -> None:
+    """With ``execution.cwd`` unset, prune started elsewhere records no trainer directory, so the next run from the moved project records the move."""
+    old = tmp_path / "a" / "proj"
+    config = _project(
+        old,
+        tmp_path / "gate",
+        execution="inherit_env: none",
+        workdir=str(tmp_path / "data" / "runs"),
+    )
+    _ok(_phasesweep(old, "run", str(config)))
+    new = tmp_path / "b" / "proj"
+    new.parent.mkdir()
+    old.rename(new)
+    moved_config = str(new / config.name)
+
+    pruned = _ok(_phasesweep(tmp_path, "prune", moved_config, "--confirm"))
+    assert "delete 1 of 2 trial directories" in pruned and "Trainer directory moved" not in pruned
+    first = _ok(_phasesweep(new, "run", moved_config, *_TOP_UP))
+    assert first.count(_trainer_notice(old, new)) == 1 and "1 trial to run" in first
+
+
+@pytest.mark.integration
 def test_an_experiment_built_in_python_follows_its_moved_trainer_directory(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

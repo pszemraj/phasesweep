@@ -73,7 +73,11 @@ from phasesweep.engine.publication import (
     _validate_generation,
     winner_trial_dirs,
 )
-from phasesweep.engine.read import addressed_study_names
+from phasesweep.engine.read import (
+    _identity_judge,
+    _read_generation_selection,
+    addressed_study_names,
+)
 from phasesweep.engine.reread import addressed_adoption
 from phasesweep.engine.selection import StudyRanking, rank_study
 from phasesweep.engine.state import (
@@ -722,7 +726,10 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             )
     # An interrupted re-read may have only a ledger, including its gate paths.
     studies = read_every_phase_study(ledger, by_phase)
-    carried = _project_carried_readings(experiment, studies)
+    # Prune starts no trainer, so it judges the studies as status does, in the trainer
+    # directory they record rather than the one prune was started in.
+    judge = _identity_judge(experiment, _read_generation_selection(experiment).latest_id, studies)
+    carried = _project_carried_readings(judge, studies)
     for phase_name, readings in studies.items():
         for study in readings:
             paths = trial_read_paths(recorded_gates(recorded_reading(study)))
@@ -948,7 +955,8 @@ def prune_trial_directories(
 ) -> PrunePlan:
     """Delete the directories :func:`plan_prune` finds again under the experiment lock.
 
-    Like a run, it first records where a moved tree or trainer directory now is.
+    Like a run, it first records where a moved tree now is, and a moved trainer directory only
+    when ``execution.cwd`` names it, since prune starts no trainer (:func:`record_moves`).
 
     :param Experiment experiment: Current config.
     :param Callable[[PrunePlan], None] planned: Told the plan before anything is deleted.

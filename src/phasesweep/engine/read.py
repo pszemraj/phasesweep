@@ -414,10 +414,12 @@ def _identity_judge(
     latest_generation_id: str | None,
     captured: Mapping[str, Sequence[optuna.Study]],
 ) -> Experiment:
-    """Return the config a read judges each study's recorded identity with.
+    """Return the config a read or a prune judges each study's recorded identity with.
 
-    A confirmed prune records a move in the studies without replacing the generation
-    snapshot. Use their common directory even if the old path has since been reused.
+    Neither starts a trainer, so with ``execution.cwd`` unset the directory it was started in
+    is not the trainer's. A confirmed prune under a set ``execution.cwd`` records a move in the
+    studies without replacing the generation snapshot, so their common directory is used even
+    if the old path has since been reused.
 
     :param Experiment experiment: The current config.
     :param str | None latest_generation_id: The latest generation, or ``None`` before any.

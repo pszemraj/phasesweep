@@ -1194,11 +1194,15 @@ def test_a_dry_run_counts_pruned_trials_whose_envelope_constraint_file_was_not_k
     assert any(line.endswith(notice) for line in plan_lines(caplog))
 
 
-def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(tmp_path: Path) -> None:
+def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Recorded scores of another reading cannot say which trial a changed reading selects.
 
     The edited metric reverses the ranking, so prune and its preview refuse, deleting nothing,
-    until a run re-reads the trials; then prune keeps the trial that run selected.
+    until a run re-reads the trials; then prune keeps the trial that run selected. With
+    ``execution.cwd`` unset, prune started outside the trainer's directory judges the studies
+    in the directory they record and refuses alike.
     """
     write_trainer(
         tmp_path / "trainer.py",
@@ -1228,10 +1232,14 @@ def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(tmp_path
         '(metric.extractor.key: "loss" -> "corrected"), so prune cannot tell which trial the '
         "next run selects."
     )
-    for attempt in (prune_ops.plan_prune, _prune):
-        with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
-            attempt(edited)
-        assert str(refused.value) == refusal
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    with monkeypatch.context() as started:
+        started.chdir(elsewhere)
+        for attempt in (prune_ops.plan_prune, _prune):
+            with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+                attempt(edited)
+            assert str(refused.value) == refusal
     assert all(directory.is_dir() for directory in directories.values())
 
     assert run_experiment(edited)["p"].metric == -3

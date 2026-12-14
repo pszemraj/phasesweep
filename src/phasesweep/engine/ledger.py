@@ -1019,9 +1019,11 @@ def _record_trainer_moves(
 
 
 def record_moves(ledger: ValidatedLedger) -> None:
-    """Record where a moved tree and a moved trainer directory now are, as a run's claim does.
+    """Record where a moved tree now is, and a moved trainer directory ``execution.cwd`` names.
 
-    The caller holds the experiment lock.
+    For a command that launches no trainer: with ``execution.cwd`` unset, the directory it was
+    started in says nothing about where the trainer runs, so the next run's claim records that
+    move instead. The caller holds the experiment lock.
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
     :raises ArtifactRootConflictError: A study publishes into another tree.
@@ -1033,7 +1035,8 @@ def record_moves(ledger: ValidatedLedger) -> None:
     if recorded_root is not None and recorded_root != ledger.artifact_root:
         roots = _study_roots(loaded, ledger.experiment, bound=True)
         _record_roots(ledger.experiment, roots, recorded_root)
-    _record_trainer_moves(ledger.experiment, loaded)
+    if ledger.experiment.execution.cwd is not None:
+        _record_trainer_moves(ledger.experiment, loaded)
 
 
 def open_phase_study(ledger: ClaimedLedger, phase: Phase, study_name: str) -> optuna.Study:
