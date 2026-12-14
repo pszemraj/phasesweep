@@ -386,7 +386,8 @@ def _moved_config_dir(state_dir: Path, handle: RunHandle, catalog: Path | None) 
             action=OperatorAction.FIX_CONFIG,
             remediation=(
                 f"Pass the catalog that lists {handle.experiment_id!r}, or run "
-                f"`phasesweep mcp check --catalog {catalog}` to see why its entry fails."
+                f"`{command_line('mcp', 'check', '--catalog', str(catalog))}` "
+                "to see why its entry fails."
             ),
         ) from None
     if not handle_in_tree(handle, entry.artifact_root):

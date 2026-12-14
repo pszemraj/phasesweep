@@ -1102,9 +1102,9 @@ class PhaseSweepMCP:
         # entry that failed to load grants it only with that permission and while every entry
         # with that id declares allow.cancel.
         try:
-            allowed = self._registry.get(handle.experiment_id).allow_cancel
+            allowed = registry.get(handle.experiment_id).allow_cancel
         except CatalogEntryInvalidError:
-            allowed = handle.allow_cancel and self._registry.failed_entry_allows_cancel(
+            allowed = handle.allow_cancel and registry.failed_entry_allows_cancel(
                 handle.experiment_id
             )
         except UnknownExperimentError:

@@ -1850,8 +1850,8 @@ def addressed_adoption(
 ) -> AddressedAdoption | None:
     """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
 
-    The newest other study holding the addressed study's inherited values is the source whose
-    reading settings the changes are named against.
+    The newest other study with trials under the addressed study's inherited values
+    supplies the reading settings the changes are named against.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1864,7 +1864,7 @@ def addressed_adoption(
     addressed = study_named(studies, study_name)
     for study in reversed(studies):
         record = _recorded_identity(study)
-        if study is addressed or record is None:
+        if study is addressed or record is None or not study.get_trials(deepcopy=False):
             continue
         inherited = _recorded_inheritance(record)
         if phase_study_name(experiment, phase, inherited) != study_name:
