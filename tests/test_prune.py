@@ -1312,6 +1312,82 @@ def test_prune_names_the_extractor_of_the_trials_that_need_rereading(tmp_path: P
     )
 
 
+@pytest.mark.parametrize("top_up", [True, False], ids=["parent-only top-up", "complete sweep"])
+def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
+    tmp_path: Path, top_up: bool
+) -> None:
+    """A child study that depends on the parent winner the next run selects is not judged by prune.
+
+    The corrected goal makes the next run select the parent's other trial. After a parent-only
+    top-up that is the earlier winner, whose child study a new gate re-reads; after a complete
+    sweep the child trains anew. Prune and its preview refuse either way, naming the parent and
+    deleting nothing, and after the run they name, prune keeps that run's winner.
+    """
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", type=Path)
+        ap.add_argument("--x", type=int)
+        ap.add_argument("--y", type=int, default=0)
+        args = ap.parse_args()
+        args.out.write_text(json.dumps({"loss": args.x + args.y}))
+        (args.out.parent / "ckpt.bin").write_bytes(b"w")
+        """,
+    )
+    parent = Phase(
+        name="parent",
+        n_trials=2,
+        allow_partial_grid=True,
+        gpu_policy="none",
+        sampler=Sampler(type="grid", seed=1),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
+    )
+    child = Phase(
+        name="child",
+        inherits=["parent"],
+        n_trials=3,
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        search_space={"y": IntParam(type="int", low=0, high=2)},
+    )
+    metric = Metric(
+        goal="maximize", extractor=JsonExtractor(type="json", path="r.json", key="loss")
+    )
+    first = parent.model_copy(update={"n_trials": 1}) if top_up else parent
+    original = make_experiment(
+        persistent=tmp_path, trainer=trainer, phases=[first, child], metric=metric
+    )
+    assert run_experiment(original)["parent"].effective_overrides == {"x": 0 if top_up else 1}
+    if top_up:
+        parent_only = original.model_copy(update={"phases": [parent]})
+        assert run_experiment(parent_only)["parent"].effective_overrides == {"x": 1}
+    gated = child.model_copy(
+        update={"gates": [RequiredFileGate(type="required_file", path="ckpt.bin")]}
+    )
+    corrected = original.model_copy(
+        update={"phases": [parent, gated], "metric": metric.model_copy(update={"goal": "minimize"})}
+    )
+    directories = sorted(_experiment_dir(corrected).glob("*/trial_*"))
+    assert len(directories) == 5
+
+    for attempt in (prune_ops.plan_prune, _prune):
+        with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+            attempt(corrected)
+        assert str(refused.value) == (
+            "The next run selects a winner for 'parent' first, and that decides which study of "
+            "phase 'child' it reads, so prune cannot tell which trial directories that phase needs."
+        )
+        assert refused.value.remediation == "Run this config first, then prune."
+    assert sorted(_experiment_dir(corrected).glob("*/trial_*")) == directories
+
+    assert run_experiment(corrected)["child"].metric == 0
+    _prune(corrected)
+    assert run_experiment(corrected)["child"].metric == 0
+
+
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:
     """A later metric correction can select a pruned trial that passed a sibling's JSON gate."""
     write_trainer(

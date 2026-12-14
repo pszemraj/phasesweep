@@ -183,7 +183,7 @@ def _refresh_recovered_trials_csv(
     projected: dict[str, optuna.Study] = {}
     if studies:
         try:
-            addressed = addressed_study_names(experiment, studies)
+            addressed, _ = addressed_study_names(experiment, studies)
         except Exception as exc:
             log.warning("Could not address recovered studies for trials.csv: %s", exc)
         else:

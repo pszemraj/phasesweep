@@ -41,7 +41,9 @@ from phasesweep.engine.evidence import (
     _SharedMeasurement,
 )
 from phasesweep.engine.fingerprints import (
+    _recorded_inheritance,
     format_changed_keys,
+    phase_study_name,
     reading_settings,
     recorded_gates,
     recorded_reading,
@@ -82,6 +84,8 @@ from phasesweep.engine.reread import addressed_adoption
 from phasesweep.engine.selection import StudyRanking, rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    _finished_trials,
+    _recorded_identity,
     _recorded_trial_dir,
     _unreplaced_attempts,
 )
@@ -117,9 +121,11 @@ class PruneRefusedError(PhaseSweepError):
 
 
 class PruneReadingChangedError(PruneRefusedError):
-    """The config reads finished trials differently from the reading that scored them.
+    """Only the next run of the config says which finished trials it reads, and how.
 
-    Its step is to run the config first, so the CLI follows it with the exact run command.
+    The config reads them differently from the reading that scored them, or a parent winner that
+    run selects first chooses the study a phase reads. Its step is to run the config first, so the
+    CLI follows it with the exact run command.
     """
 
 
@@ -662,23 +668,44 @@ def _project_carried_readings(
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase from the
         prune's ledger capture.
-    :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown.
+    :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown, or
+        its study depends on a parent winner the next run selects first while another study of
+        the phase holds finished trials or the addressed one would re-read.
     :return dict[str, optuna.Study]: Phases with adopted rows whose scores are known.
     """
-    names = addressed_study_names(experiment, studies)
+    names, unresolved = addressed_study_names(experiment, studies)
     carried: dict[str, optuna.Study] = {}
     for phase in experiment.phases:
         name = names.get(phase.name)
-        if name is None:
-            continue
-        try:
-            projected = addressed_adoption(experiment, phase, name, studies.get(phase.name, ()))
-        except StudyFingerprintMismatchError:
-            # The run refuses this config's training identity, so it re-reads nothing.
-            continue
+        phase_studies = studies.get(phase.name, ())
+        projected = None
+        if name is not None:
+            # The run refuses a mismatched training identity, so it re-reads nothing.
+            with contextlib.suppress(StudyFingerprintMismatchError):
+                projected = addressed_adoption(experiment, phase, name, phase_studies)
+        rereads = 0 if projected is None else projected.plan.adoption.rereads
+        if parents := unresolved.get(phase.name, ()):
+            # As status and the dry run say, those parents' next winners choose the study this
+            # phase reads. Prune judges only the addressed study and the studies sharing its
+            # address, which it adopts from.
+            elsewhere = any(
+                _finished_trials(study.get_trials(deepcopy=False))
+                and (
+                    (record := _recorded_identity(study)) is None
+                    or phase_study_name(experiment, phase, _recorded_inheritance(record)) != name
+                )
+                for study in phase_studies
+            )
+            if elsewhere or rereads:
+                raise PruneReadingChangedError(
+                    f"The next run selects {'a winner' if len(parents) == 1 else 'winners'} for "
+                    f"{' and '.join(repr(parent) for parent in parents)} first, and that decides "
+                    f"which study of phase {phase.name!r} it reads, so prune cannot tell which "
+                    "trial directories that phase needs.",
+                    remediation="Run this config first, then prune.",
+                )
         if projected is None or not projected.plan.adoption.total:
             continue
-        rereads = projected.plan.adoption.rereads
         if not rereads:
             carried[phase.name] = projected.plan.failed
             continue
