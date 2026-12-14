@@ -152,16 +152,17 @@ def unwritable_launch_directory(
 ) -> PhaseSweepError | None:
     """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
 
-    Check the experiment leaf before resolving it, then judge both lock directories by the
-    nearest entry that exists.
+    Check the entire configured path before resolving it. Otherwise creating the workdir
+    can silently create a broken link's target on a different disk.
 
     :param Experiment experiment: Experiment about to launch.
     :param bool check_access: Whether to predict permission failures for a read-only probe.
     :raises ConfigError: A file occupies a required directory path.
     :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
     """
-    artifact_dir = _experiment_dir(experiment)
-    if (detail := broken_symlink_detail(artifact_dir.parent, artifact_dir.name)) is not None:
+    path = Path(experiment.workdir).expanduser().absolute() / experiment.experiment
+    detail = broken_symlink_detail(Path(path.anchor), path.relative_to(path.anchor))
+    if detail is not None:
         return ArtifactRootConflictError(
             f"Cannot use artifact root: {detail}.", action=OperatorAction.RESTORE_TREE
         )

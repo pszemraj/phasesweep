@@ -505,16 +505,24 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_p
         tree.chmod(0o700)
 
 
+@pytest.mark.parametrize("component", ["experiment", "workdir", "ancestor"])
 def test_dangling_artifact_root_reports_its_link_and_target_before_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    component: str,
 ) -> None:
-    """Launch previews and a run name the unusable experiment symlink without creating its target."""
-    workdir = tmp_path / "runs"
-    workdir.mkdir()
+    """Previews and launch name the broken link without creating a new tree at its target."""
+    workdir = tmp_path / "disk" / "runs"
     experiment = make_experiment(workdir=workdir, storage="auto")
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     catalog = write_mcp_catalog(tmp_path, {"exp": config}, allow={"launch": True})
-    link = workdir / experiment.experiment
+    link = {
+        "experiment": workdir / experiment.experiment,
+        "workdir": workdir,
+        "ancestor": workdir.parent,
+    }[component]
+    link.parent.mkdir(parents=True, exist_ok=True)
     target = Path("unmounted-volume")
     link.symlink_to(target, target_is_directory=True)
     detail = f"symlink {link} -> {target} has a missing target"
@@ -534,7 +542,7 @@ def test_dangling_artifact_root_reports_its_link_and_target_before_launch(
     assert detail in stderr
     assert "Traceback" not in stderr
     assert link.readlink() == target
-    assert not (workdir / target).exists()
+    assert not (link.parent / target).exists()
 
 
 @pytest.mark.parametrize(
