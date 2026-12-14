@@ -22,12 +22,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     WinnerIntegrityError,
 )
-from phasesweep.engine.fingerprints import (
-    _execution_identity,
-    _experiment_semantic_fingerprint,
-    _recorded_config_matches,
-    judged_as_recorded,
-)
+from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
@@ -35,7 +30,12 @@ from phasesweep.engine.paths import (
     _experiment_dir,
 )
 from phasesweep.engine.provenance import _load_generation_provenance
-from phasesweep.engine.read import GenerationSelection, _read_generation_selection, read_result
+from phasesweep.engine.read import (
+    GenerationSelection,
+    _read_generation_selection,
+    generation_config_matches,
+    read_result,
+)
 from phasesweep.errors import FRESH_FORMAT_STUDY
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
@@ -286,10 +286,12 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
         if snapshot.status.published_config_matches_current is None:
             # Before its summary exists, the generation's own config is the producing one.
             plan_length = len(snapshot.status.result_phase_plan)
-            matches = _recorded_config_matches(
-                judged_as_recorded(catalog_experiment, _execution_identity(experiment)["cwd"]),
+            matches = generation_config_matches(
+                catalog_experiment,
+                current,
                 _experiment_semantic_fingerprint(experiment, phase_count=plan_length),
                 phase_count=plan_length,
+                load=lambda _: experiment,
             )
             snapshot = snapshot.model_copy(
                 update={

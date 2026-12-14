@@ -611,6 +611,23 @@ def test_frozen_run_config_matches_after_the_project_moves_away_from_its_workdir
     assert result.represented_generation_id == run_id
     assert result.published_config_matches_current is True
 
+    # The frozen result survives an offline artifact volume, but its fingerprint
+    # alone cannot distinguish a relocated trainer from an edited config.
+    data = tmp_path / "data"
+    offline = data.rename(tmp_path / "offline")
+    unavailable = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
+    assert unavailable.winner_count == 1
+    assert unavailable.published_config_matches_current is None
+    assert (
+        GetRunStatusResult.model_validate(
+            app.status(run_id=run_id)
+        ).published_config_matches_current
+        is None
+    )
+    offline.rename(data)
+    restored = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
+    assert restored.published_config_matches_current is True
+
 
 @pytest.mark.parametrize("config_snapshot_damage", ["missing", "corrupt"])
 @pytest.mark.integration
@@ -644,6 +661,7 @@ def test_run_scoped_snapshot_survives_artifact_tree_relocation(
     assert results.result_source == "frozen_run_snapshot"
     assert results.publication_integrity == "ok"
     assert results.winner_count == 1
+    assert results.published_config_matches_current is True
 
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
@@ -857,8 +875,7 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
         assert listed["catalog_status"]["stale"] is False
         return _recorded_config_matches(experiment, fingerprint, phase_count=phase_count)
 
-    module = "phasesweep.mcp.tools" if reference == "run" else "phasesweep.engine.read"
-    monkeypatch.setattr(f"{module}._recorded_config_matches", revoke_during_comparison)
+    monkeypatch.setattr("phasesweep.engine.read._recorded_config_matches", revoke_during_comparison)
 
     with _experiment_lock(lock) if on_disk else contextlib.nullcontext():
         results = GetRunResultsResult.model_validate(app.winners(queried_id))

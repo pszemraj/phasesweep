@@ -14,7 +14,6 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -38,16 +37,17 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     WinnerIntegrityError,
 )
-from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.locking import (
     BUSY_PROBE_ERRORS,
     probe_launch_locks,
     running_sweeps,
     unwritable_launch_directory,
 )
-from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.read import _judging_config, _read_generation_selection, read_result
+from phasesweep.engine.read import (
+    _read_generation_selection,
+    generation_config_matches,
+    read_result,
+)
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.errors import (
     CHECK_CATALOG_COMMAND,
@@ -727,12 +727,9 @@ class PhaseSweepMCP:
                 and generation_id is not None
                 and SAFE_NAME_PATTERN.fullmatch(generation_id)
             ):
-                matches = _recorded_config_matches(
-                    _judging_config(
-                        comparison,
-                        partial(_load_generation_experiment, _experiment_dir(comparison)),
-                        generation_id,
-                    ),
+                matches = generation_config_matches(
+                    comparison,
+                    generation_id,
                     snapshot.represented_config_fingerprint,
                     phase_count=len(status.result_phase_plan),
                 )

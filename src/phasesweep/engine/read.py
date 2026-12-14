@@ -370,10 +370,15 @@ def _capture_winners(
     return winners
 
 
-def _judging_config(
-    comparison: Experiment, load: Callable[[str], Experiment], generation_id: str
-) -> Experiment:
-    """Return the config a read compares with a generation's recorded fingerprint.
+def generation_config_matches(
+    comparison: Experiment,
+    generation_id: str | None,
+    fingerprint: object,
+    *,
+    phase_count: int,
+    load: Callable[[str], Experiment] | None = None,
+) -> bool | None:
+    """Compare a read's current config with the generation's producing phase prefix.
 
     With ``execution.cwd`` unset the fingerprint holds the directory the trainer ran in, which
     for a read would be wherever the read runs, though that changes no trial, config or winner.
@@ -382,19 +387,26 @@ def _judging_config(
     (:func:`judged_as_recorded`), as ``run`` continues in the new one.
 
     :param Experiment comparison: The current config.
-    :param Callable[[str], Experiment] load: Loads a generation's config snapshot, which records
-        the trainer directory as the study identity names it.
-    :param str generation_id: Generation whose fingerprint the config is compared with.
-    :return Experiment: ``comparison``, with the recorded directory when its own is unset or the
-        recorded one moved and the snapshot loads.
+    :param str | None generation_id: Represented generation, if any.
+    :param object fingerprint: The recorded semantic fingerprint.
+    :param int phase_count: Number of phases in the producing plan.
+    :param Callable[[str], Experiment] | None load: Snapshot loader, defaulting to the current tree.
+    :return bool | None: Agreement, or unknown when a move cannot be distinguished from an edit.
     """
+    if generation_id is None or fingerprint is None:
+        return None
+    if load is None:
+        load = partial(_load_generation_experiment, _experiment_dir(comparison))
     try:
         recorded = _execution_identity(load(generation_id))["cwd"]
     except WinnerIntegrityError:
-        return comparison
+        # An exact match still proves agreement without access to the artifact volume.
+        return _recorded_config_matches(comparison, fingerprint, phase_count=phase_count) or None
     if comparison.execution.cwd is None:
-        return with_trainer_directory(comparison, recorded)
-    return judged_as_recorded(comparison, recorded)
+        comparison = with_trainer_directory(comparison, recorded)
+    else:
+        comparison = judged_as_recorded(comparison, recorded)
+    return _recorded_config_matches(comparison, fingerprint, phase_count=phase_count)
 
 
 def _identity_judge(
@@ -484,20 +496,16 @@ def _represented_winners(
         if winner is None:
             continue
         is_published = validated is not None and view_generation == validated.generation_id
-        judge = _judging_config(comparison, producing_config, view_generation)
         if is_published and validated is not None:
-            config_matches = _recorded_config_matches(
-                judge,
-                validated.summary.get("config_fingerprint"),
-                phase_count=len(validated.phase_plan),
-            )
+            fingerprint = validated.summary.get("config_fingerprint")
+            phase_count = len(validated.phase_plan)
         else:
             producing = producing_config(view_generation)
-            config_matches = _recorded_config_matches(
-                judge,
-                _experiment_semantic_fingerprint(producing),
-                phase_count=len(producing.phases),
-            )
+            fingerprint = _experiment_semantic_fingerprint(producing)
+            phase_count = len(producing.phases)
+        config_matches = generation_config_matches(
+            comparison, view_generation, fingerprint, phase_count=phase_count, load=producing_config
+        )
         # Advice needs ``experiment`` to be the winner's producing config.
         advice_matches = (
             True
@@ -968,10 +976,9 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     }
     matches = None
     if validated is not None:
-        matches = _recorded_config_matches(
-            _judging_config(
-                experiment, partial(_load_generation_experiment, root), validated.generation_id
-            ),
+        matches = generation_config_matches(
+            experiment,
+            validated.generation_id,
             validated.summary.get("config_fingerprint"),
             phase_count=len(validated.phase_plan),
         )
@@ -1158,15 +1165,12 @@ def _read_status(
         None if summary_payload is None else summary_payload.get("config_fingerprint")
     )
     # The comparison config only judges drift.
-    comparison = comparison_experiment or experiment
-    if represented_generation_id is not None and stored_fingerprint is not None:
-        comparison = _judging_config(
-            comparison,
-            partial(_load_generation_experiment, _experiment_dir(experiment)),
-            represented_generation_id,
-        )
-    published_config_matches_current = _recorded_config_matches(
-        comparison, stored_fingerprint, phase_count=len(result_phase_plan)
+    published_config_matches_current = generation_config_matches(
+        comparison_experiment or experiment,
+        represented_generation_id,
+        stored_fingerprint,
+        phase_count=len(result_phase_plan),
+        load=partial(_load_generation_experiment, _experiment_dir(experiment)),
     )
 
     # A generation can choose a winner while the journal is being read. Capture all
