@@ -983,6 +983,54 @@ def test_prune_keeps_an_interrupted_extension_beyond_the_saved_target(tmp_path: 
     assert len(_prune(original).deletions) == 1
 
 
+def test_prune_keeps_an_interrupted_readings_saved_repeat_winner(tmp_path: Path) -> None:
+    """A different goal and reducer leave the interrupted reading's winning group intact."""
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", type=Path, required=True)
+        ap.add_argument("--x", type=int, required=True)
+        ap.add_argument("--seed", type=int, required=True)
+        args = ap.parse_args()
+        losses = [[0, 0, 9], [2, 2, 2], [4, 4, 4]]
+        args.out.write_text(json.dumps({"loss": losses[args.x][args.seed]}))
+        """,
+    )
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=0, high=2)},
+        "sampler": Sampler(type="grid", seed=0),
+        "n_trials": 9,
+        "storage": "auto",
+        "gpu_policy": "none",
+    }
+    original = _experiment(
+        tmp_path, repeats=Repeats(key="seed", values=[0, 1, 2], reduce="median"), **grid
+    )
+    current = _experiment(
+        tmp_path, repeats=Repeats(key="seed", values=[0, 1, 2], reduce="mean"), **grid
+    )
+    current = current.model_copy(
+        update={"metric": current.metric.model_copy(update={"goal": "maximize"})}
+    )
+
+    with (
+        patch.object(InvocationGeneration, "save_winner", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_experiment(original)
+    rows = _rows(original)
+    assert len(rows) == 9
+    assert all(row.state == optuna.trial.TrialState.COMPLETE for row in rows)
+
+    # The original median chooses x=0, its mean would choose x=1, and the current mean chooses x=2.
+    _prune(current)
+    assert all(_directory(row).is_dir() == (row.params["x"] != 1) for row in rows)
+    assert run_experiment(original)["p"].metric == 0
+
+
 @pytest.mark.parametrize("change", ["goal", "add-constraint", "remove-constraint"])
 def test_prune_preserves_the_winner_of_an_interrupted_reading(tmp_path: Path, change: str) -> None:
     """Pruning with the original config cannot delete a different reading's selected trial."""
