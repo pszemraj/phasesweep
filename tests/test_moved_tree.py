@@ -9,6 +9,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -325,6 +326,51 @@ def test_a_copied_tree_with_its_own_journal_continues_as_a_fork(tmp_path: Path) 
     assert "Artifact tree moved" not in kept
     assert _bound_root(fork) == str(fork / "runs" / "t")
     assert _bound_root(original) == str(original / "runs" / "t")
+
+
+@pytest.mark.integration
+def test_a_copy_of_a_tree_whose_sweep_is_running_is_refused_until_that_sweep_stops(
+    tmp_path: Path, runs: PhasesweepRuns
+) -> None:
+    """While a sweep runs in the original, a copy with its journal inside refuses ``run`` and ``prune --confirm`` without stopping that sweep's trainer or writing its records, then forks once the sweep ends."""
+    gate = tmp_path / "gate"
+    original = tmp_path / "proj"
+    config = _project(original, gate)
+    (gate / "hold-1").touch()
+    live = runs.spawn(config)
+    deadline = time.monotonic() + 60
+    while not (gate / "reached-1").exists():
+        assert live.poll() is None and time.monotonic() < deadline, runs.log.read_text()
+        time.sleep(0.05)
+    copy = tmp_path / "copy"
+    shutil.copytree(original, copy)
+    tree = copy / "runs" / "t"
+    records = {
+        name: (tree / name).read_bytes() for name in ("study.journal", "artifact_root_binding.json")
+    }
+    concurrent = ("--set", "allow_concurrent_sweeps=true")
+    # One trial, so the separate study's trial 1 is not held at the original's gate.
+    one_trial = ("--set", "experiment=u", "--set", "phases[depth].n_trials=1")
+
+    claimed = _refused(_phasesweep(copy, "run", "experiment.yaml", *concurrent))
+    pruned = _refused(_phasesweep(copy, "prune", "experiment.yaml", "--confirm"))
+    unchanged = {name: (tree / name).read_bytes() for name in records}
+    separate = _ok(_phasesweep(copy, "run", "experiment.yaml", *concurrent, *one_trial))
+    (gate / "hold-1").unlink()
+    assert live.wait(timeout=60) == 0, runs.log.read_text()
+    forked = _ok(_phasesweep(copy, "run", "experiment.yaml"))
+
+    refusal = (
+        f"A sweep is running in artifact root '{original / 'runs' / 't'}', which this tree was "
+        "copied from, and this copy's ledger names that sweep's running trainers. fix: Rerun "
+        "here once that sweep has stopped, or set a new `experiment` name"
+    )
+    assert refusal in claimed and refusal in pruned
+    assert unchanged == records
+    assert "INTERRUPTED" not in runs.log.read_text()
+    assert "1 trial to run" in separate
+    assert "RERUN of trial 1" in forked
+    assert _bound_root(copy) == str(copy / "runs" / "t")
 
 
 def test_the_trainer_directory_is_recorded_relative_to_the_workdirs_parent(

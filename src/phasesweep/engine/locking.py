@@ -123,14 +123,31 @@ def experiment_is_busy(experiment: Experiment, *, root_only: bool = False) -> bo
     :raises OSError: A lock file cannot be read.
     :return bool: Whether a probed lock is held exclusively.
     """
-    for path in _run_lock_paths(experiment, root_only=root_only):
-        try:
-            with path.open() as handle:
-                if not try_flock(handle, shared=True):
-                    return True
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-    return False
+    return any(_lock_held(path) for path in _run_lock_paths(experiment, root_only=root_only))
+
+
+def experiment_lock_held(root: Path) -> bool:
+    """Probe the experiment lock in an artifact root with a shared lock, creating nothing.
+
+    :param Path root: The artifact root, which need not exist.
+    :raises OSError: The lock file cannot be read.
+    :return bool: Whether a process holds the lock exclusively.
+    """
+    return _lock_held(root / EXPERIMENT_LOCK_FILENAME)
+
+
+def _lock_held(path: Path) -> bool:
+    """Probe one lock file with a shared lock; a missing file or directory means nothing holds it.
+
+    :param Path path: The lock file, opened for reading only.
+    :raises OSError: The lock file cannot be read.
+    :return bool: Whether a process holds the lock exclusively.
+    """
+    try:
+        with path.open() as handle:
+            return not try_flock(handle, shared=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def probe_launch_locks(experiment: Experiment) -> bool:

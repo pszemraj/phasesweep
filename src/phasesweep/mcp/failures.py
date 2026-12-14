@@ -40,6 +40,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.errors import (
     FRESH_FORMAT_STUDY,
+    FRESH_STUDY,
     OPERATOR_STEPS,
     UNSET_CUDA_VISIBILITY_STEP,
     AmbientCudaVisibilityError,
@@ -335,7 +336,7 @@ def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
 
 
 def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Name the repair for an unreadable, concurrently modified, unsupported or differently owned tree.
+    """Name the repair for an unreadable, concurrently modified, unsupported or differently owned tree, or a copy of a running sweep's tree.
 
     :param PhaseSweepError error: The conflict whose action identifies the repair.
     :param str run_id: Run whose log names the tree's files.
@@ -352,6 +353,11 @@ def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
     if error.action is OperatorAction.FRESH_NAMESPACE:
         return "The artifact tree or ledger holds unsupported study state. " + _relaunch(
             FRESH_FORMAT_STUDY
+        )
+    if error.action is OperatorAction.RETRY:
+        return (
+            "A sweep is running in the tree this experiment's artifact tree was copied from. "
+            f"Launch again once it stops, or ask the operator to {FRESH_STUDY}."
         )
     return (
         "The experiment's artifact tree or ledger was created under another `experiment`, "
