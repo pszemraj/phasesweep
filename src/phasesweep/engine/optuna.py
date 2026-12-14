@@ -55,6 +55,7 @@ from phasesweep.engine.state import (
     _finished_trials,
     _parsed_trial_outcome,
     _recorded_identity,
+    _stands_under_winner,
     _trial_interrupted,
 )
 from phasesweep.runtime.json import JsonObject, dump_json
@@ -898,6 +899,36 @@ def study_named(studies: Sequence[optuna.Study], study_name: str | None) -> optu
     :return optuna.Study | None: The matching study if present.
     """
     return next((study for study in studies if study.study_name == study_name), None)
+
+
+def winning_trial(
+    studies: Sequence[optuna.Study],
+    study_name: str | None,
+    trial_number: int,
+    attempt_id: str | None,
+) -> optuna.trial.FrozenTrial | None:
+    """Find the trial a winner names in the study that selected it, to read what it recorded.
+
+    :param Sequence[optuna.Study] studies: Captured studies of the winner's phase.
+    :param str | None study_name: The study that selected the winner.
+    :param int trial_number: The winning trial's number.
+    :param str | None attempt_id: The attempt the trial must carry, or ``None`` where only the
+        number is known.
+    :return optuna.trial.FrozenTrial | None: The trial, or ``None`` when ``studies`` holds no
+        such study or the study no such trial.
+    """
+    study = study_named(studies, study_name)
+    if study is None:
+        return None
+    standing = {trial_number: attempt_id}
+    return next(
+        (
+            trial
+            for trial in study.get_trials(deepcopy=False)
+            if _stands_under_winner(trial, standing)
+        ),
+        None,
+    )
 
 
 def _phase_namespace(experiment_name: str, phase_name: str) -> str:

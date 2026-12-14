@@ -1263,8 +1263,13 @@ class PhaseSweepMCP:
                 )
             return exc
 
+        # The runner repeats this check with the ledger read and warns there.
         _preflight_skipped_winners(
-            reg.experiment, from_phase=from_phase, run_deadline=None, error_mapper=refusal
+            reg.experiment,
+            from_phase=from_phase,
+            run_deadline=None,
+            studies=None,
+            error_mapper=refusal,
         )
 
     @staticmethod

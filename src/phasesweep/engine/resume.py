@@ -33,11 +33,17 @@ from phasesweep.engine.errors import (
     target_above_ceiling,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
-from phasesweep.engine.optuna import _measured_trial_count, study_named
+from phasesweep.engine.optuna import _measured_trial_count, study_named, winning_trial
 from phasesweep.engine.publication import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.selection import _phase_refusal, select_winner
-from phasesweep.engine.state import Winner, WinnerSource, _finished_trials, _recorded_identity
+from phasesweep.engine.state import (
+    TRAINER_ENV_ATTR,
+    Winner,
+    WinnerSource,
+    _finished_trials,
+    _recorded_identity,
+)
 from phasesweep.engine.study_policy import (
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
@@ -47,7 +53,7 @@ from phasesweep.engine.study_policy import (
     _validate_trial_target,
 )
 from phasesweep.errors import REJUDGE_BOUNDS_STEP, OperatorAction, grown_grid_step, short_digest
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, json_map
 
 # The only way past a skipped phase's published winner when no study outlives the run.
 _WITHOUT_FROM_PHASE_IN_MEMORY = "without --from-phase to start every phase again"
@@ -72,6 +78,7 @@ def _preflight_skipped_winners(
     *,
     from_phase: str | None,
     run_deadline: float | None,
+    studies: Mapping[str, Sequence[optuna.Study]] | None,
     error_mapper: Callable[[str, Exception], Exception] | None = None,
 ) -> dict[str, Winner]:
     """Validate required ancestors and carried published winners before any phase runs.
@@ -79,6 +86,9 @@ def _preflight_skipped_winners(
     :param Experiment experiment: Experiment whose resume prefix is checked.
     :param str | None from_phase: Validated first phase that this invocation will execute.
     :param float | None run_deadline: Whole-run monotonic deadline, when configured.
+    :param Mapping[str, Sequence[optuna.Study]] | None studies: Every recorded study of each
+        phase, which hold the trials the winners ran; ``None`` from a check that read no ledger,
+        which leaves the environment comparison to the run that follows (:func:`_load_winner`).
     :param Callable[[str, Exception], Exception] | None error_mapper: Optional
         frontend adapter receiving the phase whose winner was being checked
         and its refusal. Publication-resolution failures name the first skipped
@@ -123,7 +133,9 @@ def _preflight_skipped_winners(
                 break
             if phase.name not in required:
                 continue
-            winners[phase.name] = _load_winner(experiment, phase, winners, publication=publication)
+            winners[phase.name] = _load_winner(
+                experiment, phase, winners, publication=publication, studies=studies
+            )
 
         return winners
     except Exception as exc:
@@ -168,8 +180,13 @@ def _load_winner(
     winners: Mapping[str, Winner],
     *,
     publication: ValidatedPublication | None,
+    studies: Mapping[str, Sequence[optuna.Study]] | None,
 ) -> Winner:
     """Load one skipped phase's published winner and prove the resume may build on it.
+
+    The winner's environment is compared through the mapping its trial recorded, as a replayed
+    winner's is, so a name the config now passes through draws no warning. A check that read no
+    ledger leaves the warning to the run after it, which repeats this check with its studies.
 
     :param Experiment experiment: Experiment being resumed.
     :param Phase phase: Skipped phase whose winner is loaded.
@@ -177,6 +194,8 @@ def _load_winner(
         supply ``phase``'s inherited values.
     :param ValidatedPublication | None publication: The last-success publication, resolved once
         for the whole resume; ``None`` when nothing is published.
+    :param Mapping[str, Sequence[optuna.Study]] | None studies: Every recorded study of each
+        phase, or ``None`` from a check that read no ledger and warns about nothing.
     :raises ResumeWinnerMissingError: The publication holds no winner for the phase.
     :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
         partial-result policy, or carries a ``repeats`` block that is not the phase's axis.
@@ -281,8 +300,17 @@ def _load_winner(
         raise WinnerIntegrityError(
             f"Winner file {path} is invalid or incomplete for skipped phase {phase.name!r}: {exc}"
         ) from exc
-    # A skipped winner's environment drift only warns; ordinary top-ups refuse it.
-    artifact_io._warn_environment_drift(experiment, phase.name, stored_env_digest)
+    if studies is not None:
+        # A skipped winner's environment drift only warns; ordinary top-ups refuse it.
+        trial = winning_trial(
+            studies.get(phase.name, ()), winner.study_name, winner.trial_number, winner.attempt_id
+        )
+        artifact_io._warn_environment_drift(
+            experiment,
+            phase.name,
+            stored_env_digest,
+            None if trial is None else json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str),
+        )
     # Bounds and the reducer only rank finished trials, so a change to either reselects.
     changed = []
     if publication.bounds != selection_bounds(experiment.metric, experiment.constraints):

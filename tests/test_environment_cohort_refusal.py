@@ -12,6 +12,7 @@ listed name to ``passthrough_env`` continues the study.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -495,6 +496,29 @@ def test_moving_a_listed_name_to_passthrough_continues_the_study(
     run_experiment(_with_targets(experiment.model_copy(update={"execution": moved}), 3))
 
     _assert_topped_up(experiment)
+
+
+@pytest.mark.integration
+def test_a_skipped_winner_is_compared_through_its_trial_recorded_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A skipped phase's winner is compared as a replayed one is: a name moved to pass-through draws no warning, and a changed listed value is named."""
+    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+    caplog.set_level(logging.WARNING, logger="phasesweep")
+    monkeypatch.setenv("HF_HOME", "/data/hf-cache")
+    experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext(inherit_env=["HF_HOME"]))
+    moved = ExecutionContext(passthrough_env=["HF_HOME"])
+
+    run_experiment(experiment.model_copy(update={"execution": moved}), from_phase="b")
+    assert not [r for r in caplog.records if "reused winner" in r.getMessage()]
+
+    monkeypatch.setenv("HF_HOME", "/data/other-hf")
+    run_experiment(experiment, from_phase="b")
+    assert sorted(r.getMessage() for r in caplog.records if "reused winner" in r.getMessage()) == [
+        f"[{phase}] reused winner ran under a different trainer environment: "
+        'HF_HOME "/data/hf-cache" -> "/data/other-hf" (execution.inherit_env=[\'HF_HOME\']).'
+        for phase in ("a", "b")
+    ]
 
 
 @pytest.mark.integration

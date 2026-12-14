@@ -610,6 +610,7 @@ def test_published_reads_consume_the_bytes_validation_read(
         experiment.phases[0],
         {},
         publication=usable_publication(experiment),
+        studies=None,
     )
     assert resumed.metric == validated_metric
     config_path = tmp_path / "experiment.yaml"

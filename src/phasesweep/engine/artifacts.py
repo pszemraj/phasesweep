@@ -276,18 +276,19 @@ def _warn_environment_drift(
     experiment: Experiment,
     phase_name: str,
     stored_digest: str,
-    stored_environment: dict[str, str] | None = None,
+    stored_environment: dict[str, str] | None,
 ) -> None:
     """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes or the digests.
 
     The recorded mapping is compared as the cohort check compares it, without the names the
-    current config passes through.
+    current config passes through. Only the digests can be compared when no study holds the
+    winning trial any more, as for an in-memory study after its run.
 
     :param Experiment experiment: Parsed experiment supplying the current contract.
     :param str phase_name: Phase whose winner was reused, used in the warn-once key.
     :param str stored_digest: Digest recorded on the reused winner or its trial.
     :param dict[str, str] | None stored_environment: Tracked mapping the winning trial
-        recorded, or ``None`` when the caller holds only the digest.
+        recorded, or ``None`` when that trial cannot be read.
     """
     current = _environment_identity(
         experiment,

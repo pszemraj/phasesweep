@@ -193,7 +193,9 @@ def run_experiment(
     binding_path = path_ops._artifact_root_binding_path(experiment)
     environments_preflighted = _artifact_path_mode(binding_path) == 0
     if environments_preflighted:
-        resume_ops._preflight_skipped_winners(experiment, from_phase=from_phase, run_deadline=None)
+        resume_ops._preflight_skipped_winners(
+            experiment, from_phase=from_phase, run_deadline=None, studies=None
+        )
         resume_ops._preflight_missing_reached_phase_environments(
             experiment, {}, from_phase=from_phase
         )
@@ -290,6 +292,7 @@ def run_experiment(
                 experiment,
                 from_phase=from_phase,
                 run_deadline=run_deadline,
+                studies=existing_studies,
             )
             resume_ops._preflight_reached_fingerprint(
                 experiment,
@@ -589,7 +592,10 @@ def _run_experiment_inner(
             preview_context = "as a hypothetical restart, "
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
         preloaded_winners = resume_ops._preflight_skipped_winners(
-            experiment, from_phase=from_phase, run_deadline=None
+            experiment,
+            from_phase=from_phase,
+            run_deadline=None,
+            studies=None if recorded is None else recorded.studies,
         )
     for phase in experiment.phases:
         using_preloaded_winner = (

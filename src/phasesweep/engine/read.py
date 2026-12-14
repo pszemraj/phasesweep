@@ -59,6 +59,7 @@ from phasesweep.engine.optuna import (
     _trial_run_state,
     _trial_target,
     study_named,
+    winning_trial,
 )
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
@@ -917,18 +918,12 @@ def _winner_code_state(view: PhaseWinnerView, studies: Sequence[optuna.Study]) -
     :return CodeState | None: The state, or ``None`` when the trial recorded none or is not in
         the winner's study.
     """
-    study = study_named(studies, view.study_name)
-    if study is None:
-        return None
-    number = view.trial_number if view.source is None else view.source.trial_number
-    standing = {number: None if view.source is None else view.source.attempt_id}
-    trial = next(
-        (
-            trial
-            for trial in study.get_trials(deepcopy=False)
-            if _stands_under_winner(trial, standing)
-        ),
-        None,
+    source = view.source
+    trial = winning_trial(
+        studies,
+        view.study_name,
+        view.trial_number if source is None else source.trial_number,
+        None if source is None else source.attempt_id,
     )
     return None if trial is None else trial_code_state(trial)
 
