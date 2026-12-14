@@ -1072,7 +1072,8 @@ class PhaseSweepMCP:
         :raises UnknownRunError: The run has no records.
         :raises McpToolError: Records exist but no handle can be read.
         :raises PermissionDeniedError: The run's catalog entry does not allow cancel now, or,
-            once the entry has left the catalog, did not at launch.
+            once the entry has left the catalog or names another experiment's output, did not
+            at launch.
         :raises RunLaunchUnsettledError: The launch has no process identity yet.
         :raises RunNamespaceMismatchError: The runner lives in another PID namespace.
         :raises McpToolError: Cleanup needs operator recovery.
@@ -1095,20 +1096,29 @@ class PhaseSweepMCP:
             raise OutsideSweepCancelRefusedError(run_id, running=sweep.busy)
         handle = self._require_run_handle(run_id)
         # The operator's current allow.cancel decides, so a grant or a revocation reaches a live
-        # run. A decataloged run has no current entry and keeps its launch-time permission; an
-        # entry that failed to load grants it only with that permission and while every entry
-        # with that id declares allow.cancel.
+        # run, but only from the entry whose tree holds the run: an id since pointed at another
+        # experiment's output says nothing about this one. Such a run, like a decataloged one,
+        # has no current entry and keeps its launch-time permission; an entry that failed to
+        # load grants it only with that permission and while every entry with that id declares
+        # allow.cancel.
+        at_launch = False
         try:
-            allowed = registry.get(handle.experiment_id).allow_cancel
+            current = registry.get(handle.experiment_id)
+            at_launch = not handle_in_tree(handle, current.artifact_root)
+            allowed = handle.allow_cancel if at_launch else current.allow_cancel
         except CatalogEntryInvalidError:
             allowed = handle.allow_cancel and registry.failed_entry_allows_cancel(
                 handle.experiment_id
             )
         except UnknownExperimentError:
+            at_launch = True
             allowed = handle.allow_cancel
         if not allowed:
             raise PermissionDeniedError(
-                "cancel", handle.experiment_id, stop_step=self._runner_stop_step(handle)
+                "cancel",
+                handle.experiment_id,
+                stop_step=self._runner_stop_step(handle),
+                at_launch=at_launch,
             )
         view = self._runs.runner_view(handle)
         observation = self._runs.observe(handle, view=view)

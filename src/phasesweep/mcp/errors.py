@@ -328,7 +328,14 @@ class InvalidPhaseError(McpToolError):
 class PermissionDeniedError(McpToolError):
     """Raised when the catalog forbids an action (launch/cancel/from_phase)."""
 
-    def __init__(self, action: str, experiment_id: str, *, stop_step: str | None = None) -> None:
+    def __init__(
+        self,
+        action: str,
+        experiment_id: str,
+        *,
+        stop_step: str | None = None,
+        at_launch: bool = False,
+    ) -> None:
         """Create a permission-denied tool error.
 
         :param str action: Forbidden action name.
@@ -336,13 +343,20 @@ class PermissionDeniedError(McpToolError):
         :param str | None stop_step: For a refused cancel of a running run, the operator's
             route to stop it from :func:`runner_stop_step` or :func:`foreign_runner_step`, or
             the run's recovery step when its runner is gone.
+        :param bool at_launch: The run's entry left the catalog or names another experiment's
+            output now, so the permission recorded at launch decided and no catalog edit
+            grants the action, defaults to False.
         """
         stop = f" {stop_step}" if stop_step is not None else ""
-        super().__init__(
-            f"action {action!r} is not permitted for experiment {experiment_id!r} by catalog "
-            f"policy; only the operator can enable it (allow.{action}: true).{stop} "
-            "Do not retry."
+        denial = (
+            f"action {action!r} was not permitted for experiment {experiment_id!r} when this "
+            "run launched, and its catalog entry has since been removed or pointed at another "
+            "output location, so the catalog cannot grant it now."
+            if at_launch
+            else f"action {action!r} is not permitted for experiment {experiment_id!r} by "
+            f"catalog policy; only the operator can enable it (allow.{action}: true)."
         )
+        super().__init__(f"{denial}{stop} Do not retry.")
 
 
 class ConfigChangedError(McpToolError):
