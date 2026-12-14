@@ -8,12 +8,15 @@ import signal
 import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event, Lock
 
 import optuna
 import pytest
 import yaml
 
+import phasesweep.engine.code_state as code_state
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment
 from phasesweep.engine.code_state import (
@@ -209,6 +212,61 @@ def test_code_state_leaves_the_sweep_config_out_of_both_digests(
     outside = tmp_path / "outside.yaml"
     outside.write_text("n_trials: 1\n")
     assert _state(experiment, outside) == _state(experiment)
+
+
+def test_parallel_code_state_reads_exclude_config_and_overlap_diffs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hermetic_git: None
+) -> None:
+    """Two launches sharing a reader both exclude the tracked config and can diff concurrently."""
+    repo = tmp_path / "repo"
+    _committed_repo(repo)
+    experiment = make_experiment(
+        storage="auto", workdir=tmp_path / "runs", execution=ExecutionContext(cwd=str(repo))
+    )
+    config = write_experiment_config(repo / "sweep.yaml", experiment)
+    _git(repo, "add", config.name)
+    _git(repo, "commit", "-q", "-m", "sweep")
+    config.write_text(config.read_text() + "# edited config\n")
+    expected = _state(experiment, config)
+    assert expected is not None and expected["diff"] is None
+
+    finding_exclusion = Event()
+    peer_ready = Event()
+    diffs = Barrier(2)
+    lock = Lock()
+    original_excluded_path = code_state._excluded_path
+    original_git_stdout = code_state._git_stdout
+
+    class ObservedLock:
+        def __enter__(self) -> None:
+            if lock.locked():
+                peer_ready.set()
+            lock.acquire()
+
+        def __exit__(self, *_exc: object) -> None:
+            lock.release()
+
+    def excluded_path(top: Path, config_file: Path | None) -> str | None:
+        finding_exclusion.set()
+        assert peer_ready.wait(10)
+        return original_excluded_path(top, config_file)
+
+    def git_stdout(cwd: Path, *args: str) -> str | None:
+        if args[0] == "diff":
+            # The peer either waits for initialization or reaches diff before it finishes.
+            peer_ready.set()
+            diffs.wait(10)
+        return original_git_stdout(cwd, *args)
+
+    monkeypatch.setattr(code_state, "Lock", ObservedLock, raising=False)
+    monkeypatch.setattr(code_state, "_excluded_path", excluded_path)
+    monkeypatch.setattr(code_state, "_git_stdout", git_stdout)
+    reader = CodeStateReader(experiment, config)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(reader.read)
+        assert finding_exclusion.wait(10)
+        second = workers.submit(reader.read)
+        assert first.result(timeout=10) == second.result(timeout=10) == (expected, "")
 
 
 def test_code_state_ignores_a_repository_inherited_from_a_git_hook(

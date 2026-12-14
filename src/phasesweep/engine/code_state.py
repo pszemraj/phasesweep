@@ -18,6 +18,7 @@ import shutil
 import subprocess
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from threading import Lock
 from typing import TypedDict
 
 import optuna
@@ -167,7 +168,8 @@ class CodeStateReader:
 
     The file listing of a commit cannot change, so it is digested once per commit an
     invocation sees; the commit and the uncommitted diff are read again at every launch, so an
-    edit or a commit between two trials is caught.
+    edit or a commit between two trials is caught. Parallel launches share the work-tree
+    setup and the digests of file listings, then read their diffs independently.
     """
 
     def __init__(self, experiment: Experiment, config_file: Path | None) -> None:
@@ -184,8 +186,9 @@ class CodeStateReader:
         self._top: Path | None = None
         self._excluded: str | None = None
         self._trees: dict[str, str] = {}
+        self._lock = Lock()
         # A session that cannot read the state says so once, not at every launch.
-        self.unrecorded_warned = False
+        self._unrecorded_warned = False
 
     def read(self) -> tuple[CodeState, str] | None:
         """Read the commit, the digest of its files and the uncommitted diff.
@@ -197,25 +200,27 @@ class CodeStateReader:
         commit = None if head is None else head.strip()
         if commit is None or _GIT_COMMIT_PATTERN.fullmatch(commit) is None:
             return None
-        if self._top is None:
-            self._top = _work_tree_top(self.cwd)
+        with self._lock:
             if self._top is None:
-                return None
-            self._excluded = _excluded_path(self._top, self._config_file)
-        excluded = self._excluded
-        tree = self._trees.get(commit)
-        if tree is None:
-            # --full-tree lists the whole repository, not only the part below cwd.
-            listing = _git_stdout(self.cwd, "ls-tree", "-r", "--full-tree", "-z", commit)
-            if listing is None:
-                return None
-            files = [
-                entry
-                for entry in listing.split("\0")
-                if entry and entry.partition("\t")[2] != excluded
-            ]
-            tree = hashlib.sha256("\0".join(files).encode()).hexdigest()
-            self._trees[commit] = tree
+                top = _work_tree_top(self.cwd)
+                if top is None:
+                    return None
+                self._excluded = _excluded_path(top, self._config_file)
+                self._top = top
+            excluded = self._excluded
+            tree = self._trees.get(commit)
+            if tree is None:
+                # --full-tree lists the whole repository, not only the part below cwd.
+                listing = _git_stdout(self.cwd, "ls-tree", "-r", "--full-tree", "-z", commit)
+                if listing is None:
+                    return None
+                files = [
+                    entry
+                    for entry in listing.split("\0")
+                    if entry and entry.partition("\t")[2] != excluded
+                ]
+                tree = hashlib.sha256("\0".join(files).encode()).hexdigest()
+                self._trees[commit] = tree
         # An exclude pathspec needs an include beside it; literal keeps glob characters in the
         # config's name from excluding other files.
         pathspec = ("--", ":(top)") + (
@@ -239,6 +244,17 @@ class CodeStateReader:
             return None
         digest = hashlib.sha256(diff.encode()).hexdigest() if diff else None
         return {"commit": commit, "tree": tree, "diff": digest}, diff
+
+    def claim_unrecorded_warning(self) -> bool:
+        """Claim the invocation's warning about a trial with no code state.
+
+        :return bool: Whether this caller is the first to claim the warning.
+        """
+        with self._lock:
+            if self._unrecorded_warned:
+                return False
+            self._unrecorded_warned = True
+            return True
 
     def capture(self) -> CodeState | None:
         """Read the code state and save its diff once, owner-only, under its digest.
@@ -406,8 +422,7 @@ def record_launch(
         return
     number, previous = max(recorded, key=lambda item: item[0])
     if state is None:
-        if not reader.unrecorded_warned:
-            reader.unrecorded_warned = True
+        if reader.claim_unrecorded_warning():
             reason = _NO_GIT if _git_missing() else "git could not read the trainer cwd's work tree"
             log.warning(
                 PhaseWarning(
