@@ -650,6 +650,31 @@ def test_from_phase_keeps_a_skipped_winner_whose_passthrough_values_changed(
 
 
 @pytest.mark.integration
+def test_from_phase_names_the_run_that_keeps_a_winner_after_an_env_name_moves_to_passthrough(
+    tmp_path: Path,
+) -> None:
+    """Moving an ``env`` name to pass-through changes the hash a skipped phase's winner stored, so the refusal names the run from that phase, which keeps its trial and winner."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = _two_phase_experiment(
+        workdir=tmp_path / "runs",
+        trainer=trainer,
+        storage=f"journal:///{tmp_path / 'studies.journal'}",
+    ).model_copy(update={"env": {"MODE": "train"}})
+    published = run_experiment(experiment)
+    moved = experiment.model_copy(update={"execution": ExecutionContext(passthrough_env=["MODE"])})
+
+    with pytest.raises(StudyFingerprintMismatchError, match="different config") as refused:
+        run_experiment(moved, from_phase="lr")
+
+    assert (
+        "or an `env` name moved to `execution.passthrough_env`, run from `arch` "
+        "(`--from-phase arch`)."
+    ) in operator_step(refused.value)
+    rerun = run_experiment(moved, from_phase="arch")
+    assert rerun["arch"].attempt_id == published["arch"].attempt_id
+
+
+@pytest.mark.integration
 def test_from_phase_preflight_consumes_run_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

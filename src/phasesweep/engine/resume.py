@@ -252,7 +252,8 @@ def _load_winner(
             action=OperatorAction.FIX_CONFIG,
             remediation=(
                 f"{fingerprint_ops.restore_or_rename_step(phase, recorded=produced)} "
-                f"If its search_space only gained values, run from `{phase.name}` "
+                "If its search_space only gained values or an `env` name moved to "
+                f"`execution.passthrough_env`, run from `{phase.name}` "
                 f"(`--from-phase {phase.name}`)."
                 if experiment.persistent
                 else f"Restore {produced}, or run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
