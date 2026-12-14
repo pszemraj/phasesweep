@@ -189,7 +189,8 @@ def _log_reruns(
     """Report each rerun, optionally explain its source's cause, and warn about directory reuse.
 
     A trial queued for a source stopped before launch reruns nothing, so it gets no line unless
-    an earlier link of its draw launched.
+    an earlier link of its draw launched. A rerun queued past the remaining target waits for a
+    raised one, so it gets no line either.
 
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase whose study scheduled the reruns.
@@ -200,7 +201,13 @@ def _log_reruns(
     """
     if not reruns:
         return
-    trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
+    # The study rules import this module, so they load on first use.
+    from phasesweep.engine.study_policy import _rerun_slots
+
+    rows = study.get_trials(deepcopy=False)
+    launching = {row.number for row in _rerun_slots(rows, phase)}
+    reruns = [rerun for rerun in reruns if rerun in launching]
+    trials = {trial.number: trial for trial in rows}
     root = _experiment_dir(experiment)
     for rerun in reruns:
         source = _rerun_source(trials, trials[rerun], root)

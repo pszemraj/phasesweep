@@ -836,14 +836,41 @@ def _scheduled_reruns(
     return [*sources, *_failed_draws(trials)[:slots]]
 
 
+def _rerun_slots(
+    trials: Sequence[optuna.trial.FrozenTrial], phase: Phase | None
+) -> list[optuna.trial.FrozenTrial]:
+    """Return the rows whose reruns a phase's next run launches, in launch order.
+
+    As in :func:`phasesweep.engine.reread.next_slot`, queued reruns launch first in trial-number
+    order, then the reruns :func:`_scheduled_reruns` owes, and each spends one trial of the
+    target. A rerun past the remaining target stays queued or owed until a raised target
+    reaches it.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
+    :param Phase | None phase: Phase whose remaining target bounds the slots and may retry a
+        failed fixed trial or grid cell, or ``None`` for every interrupted trial owed a rerun.
+    :return list[optuna.trial.FrozenTrial]: Each queued WAITING rerun, then each source owed one.
+    """
+    queued = [
+        trial
+        for trial in trials
+        if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
+    ]
+    slots = [*queued, *_scheduled_reruns(trials, phase, after_undrawn=True)]
+    if phase is None:
+        return slots
+    return slots[: max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))]
+
+
 def _pending_rerun_count(
     study: optuna.Study, phase: Phase | None, *, named_in: Path | None = None
 ) -> int:
-    """Count the reruns a phase's next run launches, queued and scheduled.
+    """Count the reruns a phase's next run launches, from the slots :func:`_rerun_slots` gives.
 
     :param optuna.Study study: Study holding the trials and grid history.
-    :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell,
-        or ``None`` to count interrupted trials only.
+    :param Phase | None phase: Phase whose remaining target bounds the count and may retry a
+        failed fixed trial or grid cell, or ``None`` to count every interrupted trial owed a
+        rerun.
     :param Path | None named_in: The artifact root where the tree is now, to count only the
         reruns reports name as reruns, leaving out the slots of trials stopped before launch,
         which run as ordinary trials; defaults to None, every slot the budget holds for a rerun.
@@ -851,20 +878,15 @@ def _pending_rerun_count(
     """
     trials = study.get_trials(deepcopy=False)
     by_number = {trial.number: trial for trial in trials}
-    waiting = sum(
+    return sum(
         1
-        for trial in trials
-        if trial.state == optuna.trial.TrialState.WAITING
-        and RERUN_OF_ATTR in trial.user_attrs
-        and (named_in is None or _rerun_source(by_number, trial, named_in) is not None)
-    )
-    scheduled = _scheduled_reruns(trials, phase, after_undrawn=True)
-    return waiting + sum(
-        1
-        for source in scheduled
+        for row in _rerun_slots(trials, phase)
         if named_in is None
-        or not _stopped_before_launch(source, named_in)
-        or _rerun_source(by_number, source, named_in) is not None
+        or _rerun_source(by_number, row, named_in) is not None
+        or (
+            row.state != optuna.trial.TrialState.WAITING
+            and not _stopped_before_launch(row, named_in)
+        )
     )
 
 
