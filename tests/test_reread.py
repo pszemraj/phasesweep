@@ -660,6 +660,16 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     assert winners["c"].effective_overrides == {"x": 4, "y": 0}
 
 
+def test_status_announces_no_re_read_when_no_trainer_finished(tmp_path: Path) -> None:
+    """Trials whose trainer failed give a changed reading nothing to reuse, so status names no pending re-read."""
+    trainer = write_trainer(tmp_path / "trainer.py", "raise SystemExit(1)")
+    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+        run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
+    changed = _experiment(tmp_path, trainer, _metric("acc"))
+
+    assert inspect_status(changed, validate_ledger(changed)).refusals == {}
+
+
 def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     tmp_path: Path,
 ) -> None:

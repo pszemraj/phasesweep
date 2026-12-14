@@ -1829,15 +1829,20 @@ def pending_reread(
     :raises StudyFingerprintMismatchError: A study with these inherited values has another
         training identity (:func:`adoption_identity`).
     :return PendingRereadNotice | TrialEvidenceMissingError | None: The notice, the run's refusal
-        when the recorded winner's evidence is gone or changed, or ``None`` when nothing re-reads.
+        when the recorded winner's evidence is gone or changed, or ``None`` when the next run
+        has no finished trial to reuse.
     """
     addressed = study_named(studies, study_name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
         return None
     projected = addressed_adoption(experiment, phase, study_name, studies)
-    if projected is None or not projected.plan.adoption.total:
+    if projected is None:
         return None
     plan = projected.plan
+    finished = plan.adoption.rereads + plan.adoption.carried
+    if not finished:
+        # Failed and interrupted rows alone leave the next run no finished trial to reuse.
+        return None
     if not plan.adoption.rereads and not unsettled:
         # Every score is recorded, so the run selects from the carried rows and refuses as
         # ``run --dry-run`` does when the winner's evidence is gone or changed.
@@ -1845,12 +1850,7 @@ def pending_reread(
             _selection_evidence(experiment, phase, plan.failed)
         except TrialEvidenceMissingError as exc:
             return exc
-    return _pending_notice(
-        plan.adoption.rereads + plan.adoption.carried,
-        tuple(projected.changes),
-        phase.name,
-        unsettled,
-    )
+    return _pending_notice(finished, tuple(projected.changes), phase.name, unsettled)
 
 
 class AddressedAdoption(NamedTuple):
