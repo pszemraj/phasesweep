@@ -683,6 +683,29 @@ def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     assert _launches(launches) == 3
 
 
+@pytest.mark.parametrize("moved", [False, True], ids=["changed-values", "moved-from-env"])
+def test_a_changed_reader_beside_a_passthrough_change_re_reads_without_retraining(
+    tmp_path: Path, moved: bool
+) -> None:
+    """Pass-through values say nothing about what a trial trained, so a changed reading re-reads every kept trial when ``env`` changes ``TMPDIR`` or a listed pass-through value, or a tracked ``env`` name moves to pass-through."""
+    trainer, launches = _counting_trainer(tmp_path)
+    passthrough = ExecutionContext(passthrough_env=["PS_PROXY"])
+    if moved:
+        before: dict[str, object] = {"env": {"PS_PROXY": "first"}}
+        after: dict[str, object] = {"execution": passthrough}
+    else:
+        before = {"env": {"TMPDIR": str(tmp_path), "PS_PROXY": "first"}, "execution": passthrough}
+        after = {
+            "env": {"TMPDIR": str(tmp_path / "runs"), "PS_PROXY": "second"},
+            "execution": passthrough,
+        }
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), **before))
+
+    run_experiment(_experiment(tmp_path, trainer, _metric("acc"), **after))
+
+    assert _launches(launches) == 3
+
+
 def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

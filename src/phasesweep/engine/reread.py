@@ -47,10 +47,13 @@ from phasesweep.engine.fingerprints import (
     _judge_record,
     _payload_search_space,
     _recorded_inheritance,
+    _recorded_trainer_directory,
     _same_value,
     _stamp_identity,
     _with_search_space,
+    _without_names,
     format_changed_keys,
+    judged_as_recorded,
     phase_study_name,
     reading_settings,
     recorded_gates,
@@ -260,7 +263,9 @@ def _compatible_studies(
     """Return the other studies whose attempts trained what this study's would.
 
     A draw trained under another parent value is never adopted, since its score would describe
-    other training.
+    other training. A study is judged as :func:`_judge_record` judges a record: in its own
+    trainer directory when that moved and no run has recorded the move yet, and without the
+    names the config now passes through, which its ``env`` may still hold from before.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -271,16 +276,19 @@ def _compatible_studies(
     record = _recorded_identity(study)
     if record is None:
         return []
-    payload = _identity_payload(experiment, phase, _recorded_inheritance(record))
-    space = _payload_search_space(payload)
+    inherited = _recorded_inheritance(record)
+    passthrough = frozenset(experiment.execution.effective_passthrough_env())
     compatible = []
     for other in others:
         if other.study_name == study.study_name or (identity := _recorded_identity(other)) is None:
             continue
+        judged = judged_as_recorded(experiment, _recorded_trainer_directory(identity))
+        payload = _identity_payload(judged, phase, inherited)
         source = _with_search_space(
-            {**identity["payload"], READING_KEY: payload[READING_KEY]}, space
+            {**identity["payload"], READING_KEY: payload[READING_KEY]},
+            _payload_search_space(payload),
         )
-        if _same_value(source, payload):
+        if _same_value(_without_names(source, passthrough), payload):
             compatible.append(other)
     return compatible
 

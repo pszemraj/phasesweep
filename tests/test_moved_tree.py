@@ -29,6 +29,7 @@ from tests.mcp_helpers import (
     stage_dead_run,
     write_mcp_catalog,
 )
+from tests.plan_helpers import plan_total
 from tests.recovery_helpers import PhasesweepRuns, recover_run_cli
 
 #: Raises the depth phase's budget by one trial over the config's two.
@@ -503,6 +504,28 @@ def test_an_experiment_built_in_python_follows_its_moved_trainer_directory(
     caplog.clear()
     run_experiment(Experiment.model_validate(moved))
     assert "Trainer directory moved" not in caplog.text
+
+
+@pytest.mark.integration
+def test_a_dry_run_before_a_moved_trainer_directory_is_recorded_adopts_its_trials(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A changed reading adopts the kept trials of a study whose trainer directory moved, before any run records the move."""
+    old = tmp_path / "a" / "proj"
+    config = _project(old, tmp_path / "gate", workdir=str(tmp_path / "data" / "runs"))
+    run_experiment(load_experiment(config))
+    new = tmp_path / "b" / "proj"
+    new.parent.mkdir()
+    old.rename(new)
+    moved = load_experiment(new / "experiment.yaml")
+    flipped = moved.model_copy(
+        update={"metric": moved.metric.model_copy(update={"goal": "maximize"})}
+    )
+    caplog.set_level(logging.INFO)
+
+    run_experiment(flipped, dry_run=True)
+
+    assert plan_total(caplog) == "would launch 0 trials across 0 phases"
 
 
 @pytest.mark.integration
