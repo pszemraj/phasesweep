@@ -29,6 +29,7 @@ from phasesweep.runtime.files import (
     UnsafeLockPathError,
     broken_symlink_detail,
     create_artifact_dir,
+    file_url_path,
     journal_file_path,
     lock_dir,
     require_writable_lock_dir,
@@ -152,8 +153,9 @@ def unwritable_launch_directory(
 ) -> PhaseSweepError | None:
     """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
 
-    Check the entire configured path before resolving it. Otherwise creating the workdir
-    can silently create a broken link's target on a different disk.
+    Check each configured path in full before resolving it. Otherwise creating the workdir or
+    an explicit journal's directory can silently create a broken link's target on a different
+    disk.
 
     :param Experiment experiment: Experiment about to launch.
     :param bool check_access: Whether to predict permission failures for a read-only probe.
@@ -166,6 +168,14 @@ def unwritable_launch_directory(
         return ArtifactRootConflictError(
             f"Cannot use artifact root: {detail}.", action=OperatorAction.RESTORE_TREE
         )
+    if experiment.storage not in (None, "auto"):
+        ledger = Path(file_url_path(experiment.storage)).expanduser().absolute().parent
+        detail = broken_symlink_detail(Path(ledger.anchor), ledger.relative_to(ledger.anchor))
+        if detail is not None:
+            return PhaseSweepError(
+                f"Cannot use storage ledger directory: {detail}.",
+                action=OperatorAction.RESTORE_TREE,
+            )
     root = Path(_artifact_root_identity(experiment))
     # The artifact root first, as the launch creates it first.
     directories = {path.parent for path in _run_lock_paths(experiment)}

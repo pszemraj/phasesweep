@@ -505,22 +505,25 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_p
         tree.chmod(0o700)
 
 
-@pytest.mark.parametrize("component", ["experiment", "workdir", "ancestor"])
-def test_dangling_artifact_root_reports_its_link_and_target_before_launch(
+@pytest.mark.parametrize("component", ["experiment", "workdir", "ancestor", "journal"])
+def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     component: str,
 ) -> None:
-    """Previews and launch name the broken link without creating a new tree at its target."""
+    """Previews and launch name the broken link on the artifact root or an explicit journal's directory, creating nothing at its target."""
     workdir = tmp_path / "disk" / "runs"
-    experiment = make_experiment(workdir=workdir, storage="auto")
+    ledgers = tmp_path / "ledgers"
+    storage = f"journal:///{ledgers / 'study.journal'}" if component == "journal" else "auto"
+    experiment = make_experiment(workdir=workdir, storage=storage)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     catalog = write_mcp_catalog(tmp_path, {"exp": config}, allow={"launch": True})
     link = {
         "experiment": workdir / experiment.experiment,
         "workdir": workdir,
         "ancestor": workdir.parent,
+        "journal": ledgers,
     }[component]
     link.parent.mkdir(parents=True, exist_ok=True)
     target = Path("unmounted-volume")
