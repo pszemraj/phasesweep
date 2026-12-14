@@ -40,6 +40,7 @@ from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
     READING_KEY,
     _changed_payload_keys,
+    _extracted_reading,
     _identity_payload,
     _identity_record,
     _inherited_values,
@@ -1085,8 +1086,8 @@ class Adoption:
     carried: int = 0
     failures: int = 0
     interrupted: int = 0
-    #: The distinct reading settings the adopted attempts' studies recorded.
-    readings: list[object] = field(default_factory=list)
+    #: Settings of the studies supplying the measurements we carry or re-read.
+    readings: list[JsonObject] = field(default_factory=list)
     #: Re-reads with an artifact gate their measurement never judged and a trial directory gone.
     untested: int = 0
     #: Those gates, as ``<type> <path>``.
@@ -1123,7 +1124,7 @@ class Adoption:
         candidate = step.candidate
         study = candidate.owner.study if candidate.recorded is None else candidate.recorded[0]
         reading = recorded_reading(study)
-        if reading not in self.readings:
+        if candidate.measured and reading is not None and reading not in self.readings:
             self.readings.append(reading)
         if step.candidate.rereads:
             self.rereads += 1
@@ -1136,15 +1137,31 @@ class Adoption:
         else:
             self.interrupted += 1
 
+    def reading_changes(self, reading: JsonObject) -> list[tuple[str, object, object]]:
+        """Compare with the studies that supplied the scores.
+
+        A goal change alone carries scores. When any scores need re-reading, report only
+        extraction changes, so the carried rows contribute no misleading differences.
+
+        :param JsonObject reading: The current reading settings.
+        :return list[tuple[str, object, object]]: Distinct changes in adoption order.
+        """
+        current = _extracted_reading(reading) if self.rereads else reading
+        changes: list[tuple[str, object, object]] = []
+        for source in self.readings:
+            previous = _extracted_reading(source) if self.rereads else source
+            for change in _changed_payload_keys(previous, current):
+                if change not in changes:
+                    changes.append(change)
+        return changes
+
     def changed_reading(self, reading: JsonObject) -> str:
-        """Name the reading settings that changed, when every attempt comes from one reading.
+        """Name the reading settings that changed for the adopted scores.
 
         :param JsonObject reading: The phase's current reading settings.
-        :return str: ``reading settings changed (<keys>): ``, or empty for several readings.
+        :return str: ``reading settings changed (<keys>): ``, or empty for no changes.
         """
-        if len(self.readings) != 1 or not isinstance(self.readings[0], dict):
-            return ""
-        changes = format_changed_keys(_changed_payload_keys(self.readings[0], reading))
+        changes = format_changed_keys(self.reading_changes(reading))
         return f"reading settings changed ({changes}): " if changes else ""
 
     def describe(self, *, planned: bool) -> str:
@@ -1765,7 +1782,7 @@ def _pending_notice(
     """
     opening = f"Phase {phase!r} has not started under the current reading settings"
     trials = plural(rereads, "finished trial")
-    settings = ", ".join(path for path, _old, _new in changes) or "reading settings"
+    settings = ", ".join(dict.fromkeys(path for path, _, _ in changes)) or "reading settings"
     if unsettled:
         names = " and ".join(repr(name) for name in unsettled)
         keeps = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
@@ -1850,8 +1867,8 @@ def addressed_adoption(
 ) -> AddressedAdoption | None:
     """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
 
-    The newest other study with trials under the addressed study's inherited values
-    supplies the reading settings the changes are named against.
+    A populated sibling supplies the inherited values. The attempts actually adopted
+    supply the reading settings the changes are named against.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1874,9 +1891,6 @@ def addressed_adoption(
         )
         if plan is None:
             return None
-        recorded = record["payload"].get(READING_KEY)
-        changes = _changed_payload_keys(
-            recorded if isinstance(recorded, dict) else {}, reading_settings(experiment, phase)
-        )
+        changes = plan.adoption.reading_changes(reading_settings(experiment, phase))
         return AddressedAdoption(plan, changes)
     return None

@@ -1268,6 +1268,28 @@ def test_prune_keeps_the_winner_of_a_shorter_carried_reading(tmp_path: Path) -> 
     assert run_experiment(edited)["p"].metric == 2
 
 
+def test_prune_names_the_extractor_of_the_trials_that_need_rereading(tmp_path: Path) -> None:
+    """A newer study supplying one carried score cannot explain the other two re-reads."""
+    grid = {
+        "storage": "auto",
+        "search_space": {"x": IntParam(type="int", low=1, high=3)},
+        "sampler": Sampler(type="grid", seed=5),
+        "allow_partial_grid": True,
+    }
+    run_experiment(_experiment(tmp_path, n_trials=3, **grid))
+    run_experiment(_experiment(tmp_path, key="aux.double", n_trials=1, **grid))
+    edited = _experiment(tmp_path, key="aux.double", n_trials=3, **grid)
+    edited = edited.model_copy(
+        update={"metric": edited.metric.model_copy(update={"goal": "maximize"})}
+    )
+
+    with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+        prune_ops.plan_prune(edited)
+    assert '2 finished trials were scored (metric.extractor.key: "loss" -> "aux.double")' in str(
+        refused.value
+    )
+
+
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:
     """A later metric correction can select a pruned trial that passed a sibling's JSON gate."""
     write_trainer(
