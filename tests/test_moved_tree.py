@@ -495,6 +495,31 @@ def test_a_trainer_started_beside_its_still_present_directory_is_refused_with_th
 
 
 @pytest.mark.integration
+def test_status_with_an_unavailable_current_trainer_directory_names_the_recorded_one(
+    tmp_path: Path,
+) -> None:
+    """An unavailable configured cwd preserves the recorded-directory diagnostic in both status views."""
+    project = tmp_path / "proj"
+    workdir = tmp_path / "data" / "runs"
+    config = _project(project, tmp_path / "gate", workdir=str(workdir))
+    _ok(_phasesweep(project, "run", str(config)))
+    journal = workdir / "t" / "study.journal"
+    recorded = journal.read_bytes()
+    missing = tmp_path / "missing"
+
+    for options in ((), ("--trials",)):
+        output = _ok(
+            _phasesweep(
+                project, "status", str(config), *options, "--set", f"execution.cwd={missing}"
+            )
+        )
+        assert "Changed: execution.cwd:" in output
+        assert f"fix: Restore execution.cwd to {project}," in output
+        assert journal.read_bytes() == recorded
+        assert not missing.exists()
+
+
+@pytest.mark.integration
 def test_recover_run_after_a_move_needs_the_catalog_and_never_touches_the_old_place(
     tmp_path: Path, runs: PhasesweepRuns
 ) -> None:

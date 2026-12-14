@@ -164,8 +164,13 @@ def moved_trainer_directory(experiment: Experiment, recorded: object) -> str | N
     if recorded == _trainer_directory_identity(experiment):
         return None
     directory = Path(recorded)
-    if directory.exists() and not directory.samefile(trainer_directory(experiment)):
-        return None
+    if directory.exists():
+        try:
+            if not directory.samefile(trainer_directory(experiment)):
+                return None
+        except OSError:
+            # Keep the recorded-directory diagnostic when the current place is unavailable.
+            return None
     return recorded
 
 
