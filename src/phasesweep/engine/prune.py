@@ -396,11 +396,10 @@ def _read_rows(
         directory.
     """
     found = _PhaseRows(producing_attempts(studies, root=_experiment_dir(experiment)))
-    # A study records its reading, but viability bounds belong to a generation. The
-    # operator's bounds apply to the requested reading. A sibling may measure an
-    # entirely different quantity, so protect its selections under its own bounds. A sibling
-    # that extracts the same values, differing at most in the goal, holds scores the requested
-    # reading carries as recorded before its first run, so the current config ranks it too.
+    # A study records its reading, but bounds and the repeat reducer belong to a generation.
+    # Apply the current ranking rules to the requested reading and protect each sibling's
+    # selections under its own rules. If only the goal differs, the requested reading
+    # carries the sibling's scores as recorded, so the current config ranks them too.
     # Any other sibling's scores are ones the requested reading re-reads, and plan_prune
     # refuses until a run has.
     settings_now = reading_settings(experiment, phase)
@@ -412,8 +411,9 @@ def _read_rows(
         settings = json_text(reading_settings(config, saved_phase))
         if settings != current:
             saved_targets[settings] = max(saved_targets.get(settings, 0), saved_phase.n_trials)
-            bounds = json_text(selection_bounds(config.metric, config.constraints))
-            siblings.setdefault(settings, {})[bounds] = config
+            bounds = selection_bounds(config.metric, config.constraints)
+            reducer = None if saved_phase.repeats is None else saved_phase.repeats.reduce
+            siblings.setdefault(settings, {})[json_text((bounds, reducer))] = config
     readings = [recorded_reading(study) for study in studies]
     # Several measured studies share the current reading once an inherited value has changed,
     # and only one of them is the current one, so each winner is named by its study instead.
@@ -464,7 +464,7 @@ def _read_rows(
             ):
                 found.gate_values.setdefault(attempt_id, set()).update(values)
         for config in rank_with:
-            ranking = rank_study(study, config, phase)
+            ranking = rank_study(study, config, config.phase(phase.name))
             if ranking.groups is not None:
                 label = "member of the winning repeat group"
             elif key == current:
