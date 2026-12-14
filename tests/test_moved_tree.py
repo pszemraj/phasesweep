@@ -429,16 +429,17 @@ def _trainer_notice(old: Path, new: Path) -> str:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("old_name,new_name", [("a/proj", "b/proj"), ("proj", "Proj")])
 def test_a_project_moved_away_from_its_outside_workdir_continues_and_says_so_once(
-    tmp_path: Path,
+    tmp_path: Path, old_name: str, new_name: str
 ) -> None:
     """With ``workdir`` outside the project, a moved project tops up; ``status`` before that writes nothing."""
-    old = tmp_path / "a" / "proj"
+    old = tmp_path / old_name
     config = _project(old, tmp_path / "gate", workdir=str(tmp_path / "data" / "runs"))
     _ok(_phasesweep(old, "run", str(config)))
     journal = tmp_path / "data" / "runs" / "t" / "study.journal"
-    new = tmp_path / "b" / "proj"
-    new.parent.mkdir()
+    new = tmp_path / new_name
+    new.parent.mkdir(parents=True, exist_ok=True)
     old.rename(new)
 
     recorded = journal.read_bytes()

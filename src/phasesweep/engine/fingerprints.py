@@ -149,10 +149,10 @@ def with_trainer_directory(experiment: Experiment, identity: str) -> Experiment:
 def moved_trainer_directory(experiment: Experiment, recorded: object) -> str | None:
     """Name a recorded trainer directory that was moved, renamed or deleted since it was recorded.
 
-    Like a tree whose recorded root holds no binding any more, a recorded absolute directory
-    that is not the current one and no longer exists cannot be started in again, so its study
-    continues in the current one. One that still exists is a different start and is judged as
-    such. A relative name follows the project by itself and is never a move.
+    A recorded absolute directory follows a move when it no longer exists or still resolves
+    to the current directory under its old spelling on a case-insensitive filesystem. An
+    existing different directory is another start. A relative name follows the project by
+    itself and is never a move.
 
     :param Experiment experiment: The current config.
     :param object recorded: The trainer directory a record names, as
@@ -161,7 +161,10 @@ def moved_trainer_directory(experiment: Experiment, recorded: object) -> str | N
     """
     if not isinstance(recorded, str) or not Path(recorded).is_absolute():
         return None
-    if recorded == _trainer_directory_identity(experiment) or Path(recorded).exists():
+    if recorded == _trainer_directory_identity(experiment):
+        return None
+    directory = Path(recorded)
+    if directory.exists() and not directory.samefile(trainer_directory(experiment)):
         return None
     return recorded
 
