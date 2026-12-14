@@ -392,7 +392,7 @@ def _state_label(state: CodeState) -> str:
 def record_launch(
     reader: CodeStateReader | None,
     trial: optuna.Trial,
-    earlier: Iterable[optuna.trial.FrozenTrial],
+    study: optuna.Study,
     *,
     phase: str,
 ) -> None:
@@ -404,8 +404,7 @@ def record_launch(
 
     :param CodeStateReader | None reader: The invocation's reader, or ``None`` to record nothing.
     :param optuna.Trial trial: The trial about to launch.
-    :param Iterable[optuna.trial.FrozenTrial] earlier: The study's trials as read before this
-        launch; the latest one by number with a recorded state is compared.
+    :param optuna.Study study: Study whose latest earlier trial with a recorded state is compared.
     :param str phase: Phase named in the warning.
     """
     if reader is None:
@@ -413,7 +412,7 @@ def record_launch(
     state = reader.capture()
     recorded = [
         (other.number, previous)
-        for other in earlier
+        for other in study.get_trials(deepcopy=False)
         if other.number < trial.number and (previous := trial_code_state(other)) is not None
     ]
     if not recorded:

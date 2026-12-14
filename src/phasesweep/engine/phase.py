@@ -604,7 +604,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     trial.set_user_attr(GENERATION_ID_ATTR, run.generation_id)
     trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
     trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
-    record_launch(run.code_state, trial, trials.values(), phase=phase.name)
     if directory.restart_reason is not None:
         log.warning(
             PhaseWarning(
@@ -668,6 +667,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 raise _InterruptedTrialError(_UNLAUNCHED_ABORT_CAUSE, report_reason=False)
             _refuse_launch_during_shutdown()
 
+            # The trainer and the study can both change while a worker waits for a GPU.
+            record_launch(run.code_state, trial, run.study, phase=phase.name)
             _refuse_launch_after_deadline(run)
             _log_trial_start(
                 experiment,

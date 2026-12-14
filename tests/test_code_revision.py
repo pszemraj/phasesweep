@@ -8,7 +8,9 @@ import signal
 import stat
 import subprocess
 import sys
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier, Event, Lock
 
@@ -30,12 +32,14 @@ from phasesweep.engine.paths import (
     _generation_reproducibility_path,
 )
 from phasesweep.engine.state import CODE_STATE_ATTR, RERUN_OF_ATTR
+from phasesweep.runtime.gpu import GpuAssignment, GpuPool
 from phasesweep.runtime.terminal import display_path
 from tests.conftest import (
     invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     phase_trials,
+    write_constant_trainer,
     write_experiment_config,
     write_param_echo_trainer,
     write_trainer,
@@ -408,6 +412,49 @@ def test_an_edit_between_two_trials_warns_at_launch_and_in_the_report_and_status
         f"  code c2: commit {head[:12]} with uncommitted changes, saved in",
         f"    {display_path(patch)}",
     ]
+
+
+@pytest.mark.integration
+def test_launch_records_trainer_code_after_acquiring_its_lease(
+    tmp_path: Path, hermetic_git: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit while getting the lease changes the code that runs and the state recorded for it."""
+    repo = tmp_path / "repo"
+    _committed_repo(repo)
+    trainer = write_constant_trainer(repo, value=1.0)
+    _git(repo, "add", trainer.name)
+    _git(repo, "commit", "-q", "-m", "trainer")
+    experiment = make_experiment(
+        storage="auto",
+        workdir=tmp_path / "runs",
+        trainer=trainer,
+        n_trials=2,
+        gpu_policy="none",
+        execution=ExecutionContext(cwd=str(repo)),
+    )
+    acquire = GpuPool.acquire
+    acquisitions = 0
+
+    @contextmanager
+    def edit_while_acquiring(
+        pool: GpuPool, *, deadline: float | None = None
+    ) -> Generator[GpuAssignment, None, None]:
+        nonlocal acquisitions
+        acquisitions += 1
+        if acquisitions == 2:
+            write_constant_trainer(repo, value=2.0)
+        with acquire(pool, deadline=deadline) as assignment:
+            yield assignment
+
+    monkeypatch.setattr(GpuPool, "acquire", edit_while_acquiring)
+    run_experiment(experiment)
+
+    assert [trial.value for trial in phase_trials(experiment)] == [1.0, 2.0]
+    first, second = _recorded_states(experiment)
+    assert isinstance(first, dict) and isinstance(second, dict)
+    assert first["commit"] == second["commit"]
+    assert first["diff"] is None and second["diff"] is not None
+    assert _code_check(experiment)["verdict"] == "heterogeneous"
 
 
 @pytest.mark.integration
