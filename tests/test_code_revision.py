@@ -433,6 +433,41 @@ def test_outside_a_git_work_tree_nothing_is_recorded_or_flagged(
 
 
 @pytest.mark.integration
+def test_a_session_without_git_says_so_and_warns_once_after_a_recorded_trial(
+    tmp_path: Path,
+    hermetic_git: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With no git on ``PATH``, ``validate`` names that cause and a top-up warns once that its trials record no code."""
+    repo = tmp_path / "repo"
+    head = _committed_repo(repo)
+    experiment = _experiment_running_in(tmp_path, repo)
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    capsys.readouterr()
+
+    # The trainer command is `python ...`, so the session keeps a python and nothing else.
+    bare = tmp_path / "bin"
+    bare.mkdir()
+    (bare / "python").symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(bare))
+    validated = invoke_cli(["validate", str(config)]).output
+    assert "not recorded: no `git` program on PATH" in validated
+    top_up = ["--set", "phases[p].n_trials=3"]
+    assert invoke_cli_boundary(["run", str(config), *top_up], monkeypatch) == 0
+
+    first, *later = _recorded_states(_grown(experiment, 3))
+    assert isinstance(first, dict) and first["commit"] == head and later == [None, None]
+    err = capsys.readouterr().err
+    warning = (
+        "trainer code is not recorded for this run's trials: no `git` program on PATH; "
+        f"trial 0 ran under commit {head[:12]}"
+    )
+    assert err.count(warning) == 1 and "trainer code differs" not in err
+
+
+@pytest.mark.integration
 def test_changed_code_never_refuses_a_resume_or_moves_the_fingerprint(
     tmp_path: Path, hermetic_git: None
 ) -> None:

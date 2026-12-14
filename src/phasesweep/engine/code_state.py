@@ -14,6 +14,7 @@ import hashlib
 import logging
 import os
 import re
+import shutil
 import subprocess
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -108,6 +109,17 @@ def _git_stdout(cwd: Path, *args: str) -> str | None:
     return completed.stdout if completed.returncode == 0 else None
 
 
+_NO_GIT = "no `git` program on PATH"
+
+
+def _git_missing() -> bool:
+    """Say whether the controller's ``PATH`` holds no git program, as distinct from no work tree.
+
+    :return bool: Whether a git command cannot start at all.
+    """
+    return shutil.which("git") is None
+
+
 def patch_dir(experiment: Experiment) -> Path:
     """Return the directory holding an experiment's saved patches.
 
@@ -172,6 +184,8 @@ class CodeStateReader:
         self._top: Path | None = None
         self._excluded: str | None = None
         self._trees: dict[str, str] = {}
+        # A session that cannot read the state says so once, not at every launch.
+        self.unrecorded_warned = False
 
     def read(self) -> tuple[CodeState, str] | None:
         """Read the commit, the digest of its files and the uncommitted diff.
@@ -368,24 +382,43 @@ def record_launch(
 ) -> None:
     """Record the code state a trial launches under, warning when it differs from the last one.
 
+    A launch that can read no state after an earlier trial recorded one warns once per
+    invocation: the study then holds trials whose code is unknown, which a session with a
+    shorter ``PATH`` produces without any other sign.
+
     :param CodeStateReader | None reader: The invocation's reader, or ``None`` to record nothing.
     :param optuna.Trial trial: The trial about to launch.
     :param Iterable[optuna.trial.FrozenTrial] earlier: The study's trials as read before this
         launch; the latest one by number with a recorded state is compared.
     :param str phase: Phase named in the warning.
     """
-    state = None if reader is None else reader.capture()
-    if reader is None or state is None:
+    if reader is None:
         return
-    trial.set_user_attr(CODE_STATE_ATTR, dict(state))
+    state = reader.capture()
     recorded = [
         (other.number, previous)
         for other in earlier
         if other.number < trial.number and (previous := trial_code_state(other)) is not None
     ]
     if not recorded:
+        if state is not None:
+            trial.set_user_attr(CODE_STATE_ATTR, dict(state))
         return
     number, previous = max(recorded, key=lambda item: item[0])
+    if state is None:
+        if not reader.unrecorded_warned:
+            reader.unrecorded_warned = True
+            reason = _NO_GIT if _git_missing() else "git could not read the trainer cwd's work tree"
+            log.warning(
+                PhaseWarning(
+                    phase,
+                    f"trainer code is not recorded for this run's trials: {reason}; "
+                    f"trial {number} ran under {_state_label(previous)}",
+                    trial=trial.number,
+                )
+            )
+        return
+    trial.set_user_attr(CODE_STATE_ATTR, dict(state))
     if same_code(previous, state):
         return
     changes: list[str] = []
@@ -415,9 +448,11 @@ def code_state_facts(experiment: Experiment) -> list[Fact]:
     """Say what the code state record reads and where it writes, for ``validate`` and dry runs.
 
     :param Experiment experiment: The experiment.
-    :return list[Fact]: The work tree read and the patch directory written, or that the
-        trainer directory is not in a git work tree, so nothing is recorded.
+    :return list[Fact]: The work tree read and the patch directory written, or why nothing is
+        recorded: no git program, or a trainer directory outside any git work tree.
     """
+    if _git_missing():
+        return [Fact("code state", f"not recorded: {_NO_GIT}")]
     top = _work_tree_top(fingerprint_ops.trainer_directory(experiment))
     if top is None:
         return [Fact("code state", "not recorded: the trainer cwd is not in a git work tree")]
