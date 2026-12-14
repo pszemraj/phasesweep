@@ -40,6 +40,7 @@ from phasesweep.engine.fingerprints import (
     _execution_identity,
     _experiment_semantic_fingerprint,
     _recorded_config_matches,
+    _recorded_trainer_directory,
     judged_as_recorded,
     with_trainer_directory,
 )
@@ -396,24 +397,43 @@ def _judging_config(
     return judged_as_recorded(comparison, recorded)
 
 
-def _identity_judge(experiment: Experiment, latest_generation_id: str | None) -> Experiment:
+def _identity_judge(
+    experiment: Experiment,
+    latest_generation_id: str | None,
+    captured: Mapping[str, Sequence[optuna.Study]],
+) -> Experiment:
     """Return the config a read judges each study's recorded identity with.
 
-    A read's refusals use the configured trainer directory when set. Otherwise they use
-    the latest generation's recorded directory when it is relative or still exists.
-    A confirmed prune can record a move in the study without replacing that snapshot.
+    A confirmed prune records a move in the studies without replacing the generation
+    snapshot. Use their common directory even if the old path has since been reused.
 
     :param Experiment experiment: The current config.
     :param str | None latest_generation_id: The latest generation, or ``None`` before any.
+    :param Mapping[str, Sequence[optuna.Study]] captured: Studies from this read's ledger capture.
     :return Experiment: ``experiment``, with the usable recorded directory when its own is unset.
     """
     if experiment.execution.cwd is not None or latest_generation_id is None:
         return experiment
-    try:
-        snapshot = _load_generation_experiment(_experiment_dir(experiment), latest_generation_id)
-    except WinnerIntegrityError:
-        return experiment
-    recorded = Path(_execution_identity(snapshot)["cwd"])
+    directories: set[str] = set()
+    for studies in captured.values():
+        for study in studies:
+            # A schema error belongs to the affected phase's own diagnostic.
+            with suppress(StudySchemaMismatchError):
+                record = _recorded_identity(study)
+                if record is not None and isinstance(
+                    cwd := _recorded_trainer_directory(record), str
+                ):
+                    directories.add(cwd)
+    if len(directories) == 1:
+        recorded = Path(directories.pop())
+    else:
+        try:
+            snapshot = _load_generation_experiment(
+                _experiment_dir(experiment), latest_generation_id
+            )
+        except WinnerIntegrityError:
+            return experiment
+        recorded = Path(_execution_identity(snapshot)["cwd"])
     if recorded.is_absolute() and not recorded.exists():
         return experiment
     return with_trainer_directory(experiment, str(recorded))
@@ -1175,7 +1195,7 @@ def _read_status(
         if ledger.storage_url is not None
         else {name: [] for name in names}
     )
-    judge = _identity_judge(experiment, selection.latest_id)
+    judge = _identity_judge(experiment, selection.latest_id, every)
     addressed, pending = _addressed_phase_studies(judge, every, overrides)
 
     latest_winners = (
@@ -1786,9 +1806,10 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     )
     studies: Mapping[str, optuna.Study] = {}
     pending: Mapping[str, PhaseRefusal] = {}
-    judge = _identity_judge(experiment, selection.latest_id)
+    judge = experiment
     try:
         every = read_every_phase_study(ledger, names)
+        judge = _identity_judge(experiment, selection.latest_id, every)
         studies, pending = _addressed_phase_studies(judge, every, overrides)
     except StudyStorageUnavailableError as exc:
         unreadable = exc

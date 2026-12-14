@@ -454,7 +454,10 @@ def test_a_project_moved_away_from_its_outside_workdir_continues_and_says_so_onc
 
 
 @pytest.mark.integration
-def test_status_uses_the_trainer_directory_a_confirmed_prune_recorded(tmp_path: Path) -> None:
+@pytest.mark.parametrize("reuse_old_path", [False, True], ids=["vacant", "reused"])
+def test_status_uses_the_trainer_directory_a_confirmed_prune_recorded(
+    tmp_path: Path, reuse_old_path: bool
+) -> None:
     """Both status formats accept the moved trainer after prune records its new directory."""
     old, new = tmp_path / "old", tmp_path / "new"
     workdir = tmp_path / "data" / "runs"
@@ -464,6 +467,8 @@ def test_status_uses_the_trainer_directory_a_confirmed_prune_recorded(tmp_path: 
     moved_config = str(new / config.name)
     pruned = _ok(_phasesweep(new, "prune", moved_config, "--confirm"))
     assert _trainer_notice(old, new) in pruned
+    if reuse_old_path:
+        old.mkdir()
 
     journal = workdir / "t" / "study.journal"
     recorded = journal.read_bytes()
