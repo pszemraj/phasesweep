@@ -1181,7 +1181,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
             stage_dead_run(store, "orphan-generation", config, "srv", cleanup_uncertain=False)
             recovered_run = recover_run_cli(registry.state_dir, "orphan-generation", confirm=True)
             assert recovered_run.exit_code == 0, recovered_run.output
-            assert "kept 0 completed trial result(s)" in recovered_run.output
+            assert "completed trial result(s)" not in recovered_run.output
             # The run's own refusal and recover-run end with the same step.
             assert "Left 1 completed trial(s) pending" in recovered_run.output
             assert f"). {TRACKER_UNREADABLE_STEP}\n" in recovered_run.output

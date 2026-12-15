@@ -852,6 +852,9 @@ def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format
         "phasesweep.tracking.publication.sync_tracking",
         lambda *_args, **_kwargs: {"pending": 2, "delivered": 1},
     )
+    monkeypatch.setattr(
+        "phasesweep.tracking.publication.require_mlflow_block", lambda _experiment: None
+    )
     config = materialize("current-journal", tmp_path, mode="tree").config_path
 
     status = invoke_cli_boundary(["sync-tracking", str(config)], monkeypatch)
@@ -892,6 +895,9 @@ def test_sync_tracking_aligns_a_phase_warning_in_the_phase_column(
         return {"pending": 0, "delivered": 0}
 
     monkeypatch.setattr("phasesweep.cli.require_study", lambda _experiment: None)
+    monkeypatch.setattr(
+        "phasesweep.tracking.publication.require_mlflow_block", lambda _experiment: None
+    )
     monkeypatch.setattr("phasesweep.tracking.publication.sync_tracking", sync)
     assert invoke_cli_boundary(["sync-tracking", str(config)], monkeypatch) == 0
 

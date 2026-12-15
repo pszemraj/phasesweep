@@ -36,7 +36,7 @@ Validate the reviewed catalog with its absolute path:
 phasesweep mcp check --catalog /absolute/path/to/catalog.yaml
 ```
 
-The check prints `ok` with permissions and `trainer cwd` for ready entries and a reason and fix for failures. It exits 0 when all checks pass and 2 when any entry fails. If unreadable or orphaned records block launch, it also exits 2 and names them instead of printing the table. A catalog can pass while a recorded run still needs [recovery](mcp.md#run-state-and-recovery). For launch-enabled entries the check covers the trainer directory, a program written as an executable path, whether a launch could use the lock directory and read the experiment's lock files, and whether it could write the artifact root and journal directory. Run `phasesweep run CONFIG --dry-run` in the launch environment to check a program found through `PATH`.
+The check prints `ok` with permissions and `trainer cwd` for ready entries and a reason and fix for failures. It exits 0 when all checks pass and 2 when any entry fails. It probes the state directory whether or not an entry failed: an unusable `state_dir`, or unreadable or orphaned records that block launch, is named after the table and also exits 2. A catalog can pass while a recorded run still needs [recovery](mcp.md#run-state-and-recovery). For launch-enabled entries the check covers the trainer directory, a program written as an executable path, whether a launch could use the lock directory and read the experiment's lock files, and whether it could write the artifact root and journal directory. Run `phasesweep run CONFIG --dry-run` in the launch environment to check a program found through `PATH`.
 
 ### 3. Configure your client
 

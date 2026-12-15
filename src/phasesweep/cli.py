@@ -81,7 +81,7 @@ from phasesweep.errors import (
     with_fix,
 )
 from phasesweep.mcp.errors import CatalogError
-from phasesweep.mcp.recovery import recover_run
+from phasesweep.mcp.recovery import confirm_command, recover_run
 from phasesweep.mcp.registry import (
     CatalogCheckReport,
     Registry,
@@ -1275,6 +1275,7 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
         its step is a retry when MLflow gave no answer or a creation's window is still open,
         and fixing the causes when it refused.
     """
+    from phasesweep.tracking.publication import require_mlflow_block
     from phasesweep.tracking.publication import sync_tracking as sync
     from phasesweep.tracking.session import (
         DeliveryTally,
@@ -1294,6 +1295,7 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
     with _console_logging(verbose=False) as console:
         config = _command_config(config_path, settings=settings)
         console.phase_width = phase_column(config)
+        require_mlflow_block(config)
         require_study(config)
         # Every creation search starts after this, so a window open now was open at its search.
         started = time.time()
@@ -1410,10 +1412,9 @@ def mcp_recover_run(state_dir: Path, run_id: str, catalog: Path | None, confirm:
     :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass, after its workers
         stopped and the command that finishes the recovery printed.
     :raises click.ClickException: If the host is not a supported MCP host, the state
-        directory or run id is unknown, the launch outcome is still unresolved, no
-        immutable terminal snapshot exists, an interrupted publication cannot
-        be reconciled from its pointer, runner identity cannot rule out PID
-        reuse, the runner or a trial lives in another PID namespace and this
+        directory or run id is unknown, the launch outcome is still unresolved, an
+        interrupted publication cannot be reconciled from its pointer, runner identity
+        cannot rule out PID reuse, the runner or a trial lives in another PID namespace and this
         process cannot prove its processes gone, the runner still appears live, the run config snapshot is missing or
         does not match its recorded digest, no trial-level cleanup evidence can be
         confirmed, restored storage cannot account for published history, or study
@@ -1432,17 +1433,7 @@ def mcp_recover_run(state_dir: Path, run_id: str, catalog: Path | None, confirm:
         except PhaseSweepShutdown:
             # A stopped pass leaves the run recovery-required unless it had already cleared it,
             # and either way the same command finishes or confirms the recovery.
-            located = () if catalog is None else ("--catalog", str(catalog))
-            command = command_line(
-                "mcp",
-                "recover-run",
-                "--state-dir",
-                str(state_dir),
-                "--run-id",
-                run_id,
-                *located,
-                "--confirm",
-            )
+            command = confirm_command(state_dir, run_id, catalog)
             click.echo(stopped_text(command, step="finish the recovery"), err=True)
             raise
 
@@ -1517,8 +1508,9 @@ def mcp_call(ctx: click.Context, tool: str, json_args: JsonObject, catalog: Path
     context_settings=CONTEXT_SETTINGS,
     help=(
         "Check an MCP catalog: print an ok/FAIL line per experiment, then provision and probe "
-        "the state directory and report run records that block launches. Exit status 0 when "
-        "all pass, 2 otherwise."
+        "the state directory and report unreadable or orphaned run records. Runs that still "
+        "need `phasesweep mcp recover-run` are not checked. Exit status 0 when all pass, "
+        "2 otherwise."
     ),
     short_help="Preflight an MCP catalog.",
 )
@@ -1546,8 +1538,20 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
             subsequent_indent=INDENT,
         ):
             click.echo(line)
+    _refuse_unusable_state_dir("mcp check", report)
     if not report.ok:
         ctx.exit(2)
+
+
+def _refuse_unusable_state_dir(command: str, report: CatalogCheckReport) -> None:
+    """Refuse, after the entry table, a catalog whose state directory or run records failed.
+
+    :param str command: The subcommand, such as ``mcp check``.
+    :param CatalogCheckReport report: The catalog check, whose state-directory failure is printed.
+    :raises click.exceptions.Exit: The state directory failed its probe.
+    """
+    if report.state_dir_error is not None:
+        _refuse(command, with_fix(report.state_dir_error, report.state_dir_suggestion))
 
 
 def _echo_catalog_report(report: CatalogCheckReport) -> None:
@@ -1631,7 +1635,9 @@ def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
         _refuse("mcp init-catalog", _overwrite_refusal(output))
     click.echo(f"wrote {output}")
     # Show where each trainer will start before the operator grants anything.
-    _echo_catalog_report(check_catalog(output))
+    report = check_catalog(output)
+    _echo_catalog_report(report)
+    _refuse_unusable_state_dir("mcp init-catalog", report)
     click.echo(
         "next: fill in each description, decide allow/visible_params, then run "
         f"`{command_line('mcp', 'check', '--catalog', str(output.resolve()))}`"

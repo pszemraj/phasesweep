@@ -83,7 +83,7 @@ from phasesweep.runtime.reaper import (
     recorded_process_blocker,
 )
 from phasesweep.runtime.shutdown import signal_handler_scope
-from phasesweep.runtime.terminal import command_line
+from phasesweep.runtime.terminal import INDENT, command_line
 from phasesweep.runtime.time import utc_now_iso
 
 
@@ -91,6 +91,46 @@ class RunRecoveryError(PhaseSweepError):
     """An operator recovery request cannot be completed safely."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
+
+
+#: Why a run that stored no snapshot has no results, as the pass that settles it and every
+#: later one say it.
+_NO_SNAPSHOT = (
+    "it has no terminal result snapshot, and none is rebuilt from the shared study, which later "
+    "runs may have changed"
+)
+
+
+def confirm_command(state_dir: Path, run_id: str, catalog: Path | None) -> str:
+    """Spell the confirmed ``mcp recover-run`` command for one run, whole, for the operator to paste.
+
+    :param Path state_dir: The MCP state directory as the command resolved it.
+    :param str run_id: The run to recover.
+    :param Path | None catalog: The catalog that locates a moved project, or ``None``.
+    :return str: The shell-quoted command, ending with ``--confirm``.
+    """
+    located = () if catalog is None else ("--catalog", str(catalog))
+    return command_line(
+        "mcp",
+        "recover-run",
+        "--state-dir",
+        str(state_dir),
+        "--run-id",
+        run_id,
+        *located,
+        "--confirm",
+    )
+
+
+def _emit_confirm_step(emit: Callable[[str], None], command: str) -> None:
+    """Follow a preview with the command that performs it, whole on its own line.
+
+    :param Callable[[str], None] emit: Receives each output line.
+    :param str command: The confirmed command from :func:`confirm_command`.
+    """
+    emit("")
+    emit("Recover the run:")
+    emit(f"{INDENT}{command}")
 
 
 @dataclass(frozen=True)
@@ -135,6 +175,9 @@ def recover_run(
 ) -> None:
     """Inspect or perform recovery while retaining its lock and write ordering.
 
+    A preview ends with the command that confirms it. A run with nothing left to clean up or
+    repair is reported as settled, by a preview and a confirmed pass alike.
+
     A confirmed pass can start evidence-read and MLflow workers, so it owns the shutdown
     signals as sync-tracking does: SIGTERM, SIGINT or SIGHUP stops those workers and ends the
     pass, and a pass stopped before it clears the run leaves it for another confirmed pass.
@@ -168,9 +211,10 @@ def recover_run(
         ) from None
     except DamagedStateError as exc:
         raise RunRecoveryError.rewrap(exc, str(exc)) from None
+    command = confirm_command(state_dir, run_id, catalog)
     handle = store.get(run_id)
     if handle is None or (handle.launch_state == "launching" and store.is_pre_spawn_orphan(run_id)):
-        _recover_pre_spawn_orphan(store, run_id, confirm=confirm, emit=emit)
+        _recover_pre_spawn_orphan(store, run_id, confirm=confirm, emit=emit, command=command)
         return
     handle = _resolve_launch_state(store, handle)
     # One derivation of the runner serves every decision below: a runner that
@@ -181,9 +225,16 @@ def recover_run(
     if (
         not needs.cleanup_needed
         and not needs.snapshot_finalize_needed
-        and not needs.snapshot_unavailable
+        and not needs.snapshot_recovery_required
     ):
-        emit("No cleanup uncertainty or terminal result repair is needed for this run.")
+        # Settled: a run without a stored snapshot stays without one, since its results are
+        # never rebuilt from the shared study.
+        emit(
+            f"Nothing is left to clean up for run {run_id}, and its results are unavailable: "
+            f"{_NO_SNAPSHOT}."
+            if needs.snapshot_unavailable
+            else "No cleanup uncertainty or terminal result repair is needed for this run."
+        )
         return
 
     identity = store.cleanup_identity(handle)
@@ -239,6 +290,7 @@ def recover_run(
                 for message in (evidence.recovery.report.inspection_messages or {}).values():
                     emit(message)
                 emit(_preflight_message(run_id, needs, evidence, publication_action))
+                _emit_confirm_step(emit, command)
                 return
 
             synthesized = terminal_status is None
@@ -302,10 +354,8 @@ def recover_run(
                 store.clear_cleanup_uncertain(handle)
             store.remove_settled_lease(handle)
             if needs.cleanup_needed:
-                emit(
-                    f"Cleared cleanup uncertainty for {run_id}; "
-                    f"{_cleanup_actions(evidence, trials=True, done=True)}."
-                )
+                done = _cleanup_actions(evidence, trials=True, done=True)
+                emit(f"Cleared cleanup uncertainty for {run_id}{f'; {done}' if done else ''}.")
             elif evidence.registered_attempts_reconciled:
                 emit(
                     f"For {run_id}: {_cleanup_actions(evidence, trials=False, done=True)}. "
@@ -405,7 +455,7 @@ def _moved_config_dir(state_dir: Path, handle: RunHandle, catalog: Path | None) 
 
 
 def _recover_pre_spawn_orphan(
-    store: RunStore, run_id: str, *, confirm: bool, emit: Callable[[str], None]
+    store: RunStore, run_id: str, *, confirm: bool, emit: Callable[[str], None], command: str
 ) -> None:
     """Inspect or remove an abandoned launch preparation.
 
@@ -417,6 +467,7 @@ def _recover_pre_spawn_orphan(
     :param str run_id: Identity of the possible pre-spawn orphan.
     :param bool confirm: Remove the orphan when true; otherwise only report the action.
     :param Callable[[str], None] emit: Callback that receives the operator-facing result.
+    :param str command: The confirmed command a preview ends with.
     :raises RunRecoveryError: A launch is in progress, the run is unknown, or removal fails.
     """
     with store.launch_lock() as acquired:
@@ -433,8 +484,9 @@ def _recover_pre_spawn_orphan(
                     log_action = f" Would preserve runner log {log_path} as {archive_path}."
                 emit(
                     f"Recovery preflight for {run_id}: would remove the abandoned launch "
-                    f"preparation.{log_action} Re-run with --confirm to perform that action."
+                    f"preparation.{log_action}"
                 )
+                _emit_confirm_step(emit, command)
                 return
             recovered_log = store.clear_pre_spawn_orphan(run_id, lease)
             log_result = (
@@ -488,7 +540,6 @@ def _recovery_needs(
     :param RunStore store: Existing run store used to inspect recovery markers.
     :param RunHandle handle: Resolved durable handle for the run.
     :param RunnerView view: This recovery's one derivation of the runner.
-    :raises RunRecoveryError: No immutable snapshot remains for a result that cannot be rebuilt.
     :return _RecoveryNeeds: Decisions and parsed terminal evidence used by later recovery steps.
     """
     observation = store.observe(handle, view=view)
@@ -523,12 +574,6 @@ def _recovery_needs(
         snapshot_recovery_required
         or (cleanup_uncertain and (cleanup_required or not complete_snapshot))
     )
-    if not cleanup_needed and snapshot_unavailable and not snapshot_recovery_required:
-        raise RunRecoveryError(
-            "this run has no terminal result snapshot, and its results cannot be rebuilt from "
-            "the shared study, which later runs may have changed.",
-            remediation="No further cleanup or result repair is available for this run.",
-        )
     return _RecoveryNeeds(
         terminal_status=terminal,
         stored_snapshot=stored_snapshot,
@@ -850,10 +895,12 @@ def _recover_trial_evidence(
 def _cleanup_actions(evidence: _CleanupEvidence, *, trials: bool, done: bool) -> str:
     """Spell what a recovery pass does, or did, to the run's attempts, processes and trials.
 
+    A count of zero is left out, so the clause names only what the pass acts on.
+
     :param _CleanupEvidence evidence: Counts the pass collected.
     :param bool trials: The pass settles trials; otherwise it reconciles tracking operations only.
     :param bool done: Past tense, for a confirmed pass; otherwise the preview's plan.
-    :return str: A lower-case clause without a full stop.
+    :return str: A lower-case clause without a full stop, empty when every count is zero.
     """
     reconcile, terminate, settle, confirm = (
         ("reconciled", "terminated", "settled", "confirmed")
@@ -861,24 +908,26 @@ def _cleanup_actions(evidence: _CleanupEvidence, *, trials: bool, done: bool) ->
         else ("reconcile", "terminate", "settle", "confirm")
     )
     report = evidence.recovery.report
-    terminated = sum(report.process_actions.values())
-    if not trials:
-        return (
-            f"{reconcile} {evidence.registered_attempts_reconciled} registered MLflow tracking "
-            f"operation(s) and {terminate} {terminated} live process group(s)"
-        )
-    results = (
-        f"kept {report.retained_results} completed trial result(s)"
-        if done
-        else f"read results from {report.results_to_read} finished trainer(s)"
-    )
-    return (
-        f"{reconcile} {evidence.registered_attempts_reconciled} registered attempt(s), "
-        f"{terminate} {terminated} live process group(s), {settle} "
-        f"{report.reaped_running_trials} stale trial(s), "
-        f"{results}, and "
-        f"{confirm} {report.cleanup_recovered_trials} cleanup-uncertain trial(s)"
-    )
+    counts = [
+        (
+            evidence.registered_attempts_reconciled,
+            reconcile,
+            "registered attempt(s)" if trials else "registered MLflow tracking operation(s)",
+        ),
+        (sum(report.process_actions.values()), terminate, "live process group(s)"),
+    ]
+    if trials:
+        counts += [
+            (report.reaped_running_trials, settle, "stale trial(s)"),
+            (report.retained_results, "kept", "completed trial result(s)")
+            if done
+            else (report.results_to_read, "read results from", "finished trainer(s)"),
+            (report.cleanup_recovered_trials, confirm, "cleanup-uncertain trial(s)"),
+        ]
+    clauses = [f"{verb} {count} {noun}" for count, verb, noun in counts if count]
+    if len(clauses) > 2:
+        return f"{', '.join(clauses[:-1])}, and {clauses[-1]}"
+    return " and ".join(clauses)
 
 
 def _preflight_message(
@@ -890,14 +939,12 @@ def _preflight_message(
     :param _RecoveryNeeds needs: Decisions determining which recovery actions are described.
     :param _CleanupEvidence evidence: Counts included for proposed attempt and trial recovery.
     :param str | None publication_action: Prepared-publication action, if one is required.
-    :return str: Preflight message instructing the operator to re-run with confirmation.
+    :return str: One sentence naming what a confirmed pass would do.
     """
     actions = []
     if needs.cleanup_needed:
-        actions.append(
-            "clean up the runner's process group, "
-            f"{_cleanup_actions(evidence, trials=True, done=False)}"
-        )
+        planned = _cleanup_actions(evidence, trials=True, done=False)
+        actions.append(f"clean up the runner's process group{f', {planned}' if planned else ''}")
     elif evidence.registered_attempts_reconciled:
         actions.append(_cleanup_actions(evidence, trials=False, done=False))
     if needs.snapshot_finalize_needed:
@@ -913,11 +960,8 @@ def _preflight_message(
         else:
             actions.append("finalize the stored terminal snapshot with cleanup evidence")
     elif needs.snapshot_unavailable:
-        actions.append("record that the historical terminal snapshot is unavailable")
-    return (
-        f"Recovery preflight for {run_id}: would {' and '.join(actions)}. "
-        "Re-run with --confirm to perform those actions."
-    )
+        actions.append("record that the run has no terminal result snapshot")
+    return f"Recovery preflight for {run_id}: would {' and '.join(actions)}."
 
 
 def _persist_cleanup_recovery(
@@ -1021,10 +1065,7 @@ def _finish_result_recovery(
         _finalize_stored_terminal_result_snapshot(store, run_id, terminal_status, evidence)
         emit(f"Finalized stored terminal result snapshot for {run_id}.")
     elif needs.snapshot_unavailable:
-        emit(
-            f"Historical terminal result snapshot for {run_id} is unavailable and was "
-            "not rebuilt from mutable shared state."
-        )
+        emit(f"Run {run_id}'s results are unavailable: {_NO_SNAPSHOT}.")
 
 
 def _finalize_stored_terminal_result_snapshot(

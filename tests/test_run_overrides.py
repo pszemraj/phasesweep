@@ -131,6 +131,25 @@ def test_derived_run_writes_its_overrides_to_the_config_snapshot(tmp_path: Path)
         assert "smoke" in inspected.output or "trial_number: 0" in inspected.output
 
 
+_MLFLOW_BLOCK = {"tracking_uri": "http://127.0.0.1:5000", "experiment_name": "t"}
+_MLFLOW_METRIC = {"extractor": {"type": "mlflow", "metric_key": "x", "select": "last"}}
+
+
+def test_sync_tracking_refuses_a_config_without_mlflow_before_looking_for_its_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With no mlflow block and no run yet, the refusal is the one a finished run would also get."""
+    path = write_experiment(tmp_path / "sweep.yaml", workdir="absent")
+
+    assert invoke_cli_boundary(["sync-tracking", str(path)], monkeypatch) == 1
+
+    message = capsys.readouterr().err
+    assert message.startswith(
+        "phasesweep: sync-tracking needs an `mlflow` block, and this config has none.\n"
+    )
+    assert "No study directory" not in message
+
+
 @pytest.mark.parametrize("empty_directory", [False, True])
 @pytest.mark.parametrize("command", ["status", "show-winners", "sync-tracking"])
 def test_study_reads_name_the_missing_directory(
@@ -141,7 +160,11 @@ def test_study_reads_name_the_missing_directory(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Study reads refuse a missing output tree instead of inventing empty results."""
-    path = write_experiment(tmp_path / "sweep.yaml", workdir="absent")
+    # sync-tracking refuses a config without an mlflow block before it looks for the study.
+    tracked = (
+        {"mlflow": _MLFLOW_BLOCK, "metric": _MLFLOW_METRIC} if command == "sync-tracking" else {}
+    )
+    path = write_experiment(tmp_path / "sweep.yaml", workdir="absent", **tracked)
     if empty_directory:
         (tmp_path / "absent" / "t").mkdir(parents=True)
     assert invoke_cli_boundary([command, str(path)], monkeypatch) == 1

@@ -608,7 +608,13 @@ def _apply_stale_process_decision(
     :param Callable[[], None] | None before_terminate: Persist intent before sending a signal.
     :return bool: Whether the group is confirmed gone.
     """
-    log.warning("Process cleanup: %s.", decision.reason)
+    # A group found gone is routine after any interruption and asks nothing of the reader; one
+    # this cleanup signals or cannot confirm gone is worth a warning.
+    log.log(
+        logging.INFO if decision.action == "gone" else logging.WARNING,
+        "Process cleanup: %s.",
+        decision.reason,
+    )
     if decision.action != "terminate":
         return decision.action == "gone"
     assert decision.pgid is not None

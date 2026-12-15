@@ -310,7 +310,7 @@ def test_recover_run_preview_names_a_withheld_payload_and_changes_nothing(
         assert settled.user_attrs[LEFT_NOTHING_TO_SCORE_ATTR] is True
         assert settled.user_attrs[TRIAL_OUTCOME_ATTR]["outcome"] == "interrupted"
     assert launches.read_text() == "launch\n"
-    assert f"kept {int(scored)} completed trial result(s)" in confirmed.output
+    assert ("kept 1 completed trial result(s)" in confirmed.output) is scored
     assert "read results from 1 finished trainer(s)" in preview.output
 
 

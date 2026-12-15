@@ -1515,6 +1515,24 @@ def delivery_counts(
     return DeliveryCounts(owed, creations, len(paths) - records)
 
 
+def require_mlflow_block(experiment: Experiment) -> None:
+    """Refuse ``sync-tracking`` for a config without an ``mlflow`` block.
+
+    The command checks this before it looks for a study, since a run of this config would add
+    no block and the refusal stays true after it.
+
+    :param Experiment experiment: The config the command was given.
+    :raises TrackingSyncRefusedError: The config has no ``mlflow`` block.
+    """
+    if experiment.mlflow is None:
+        raise TrackingSyncRefusedError(
+            "sync-tracking needs an `mlflow` block, and this config has none.",
+            remediation=(
+                "Pass the config the sweep ran with; `phasesweep explain mlflow` describes the block."
+            ),
+        )
+
+
 def sync_tracking(
     experiment: Experiment,
     generation_id: str | None = None,
@@ -1550,13 +1568,7 @@ def sync_tracking(
 
     if generation_id is not None:
         _validate_safe_name("generation", generation_id)
-    if experiment.mlflow is None:
-        raise TrackingSyncRefusedError(
-            "sync-tracking needs an `mlflow` block, and this config has none.",
-            remediation=(
-                "Pass the config the sweep ran with; `phasesweep explain mlflow` describes the block."
-            ),
-        )
+    require_mlflow_block(experiment)
     require_mlflow_sdk()
     with signal_handler_scope(), _experiment_lock(experiment):
         # Refuse a tree this checkout cannot own before anything here writes to it.

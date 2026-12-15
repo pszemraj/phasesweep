@@ -74,6 +74,49 @@ def test_mcp_check_wraps_lock_notice_only_on_a_terminal(
     assert suffix[1:] == expected[columns]
 
 
+def test_mcp_check_reports_an_unusable_state_dir_beside_a_failing_entry(tmp_path: Path) -> None:
+    """The state-directory probe needs no entry, so one check reports both failures."""
+    catalog = write_mcp_config_catalog(
+        tmp_path,
+        {
+            "good": mcp_experiment_config_text(tmp_path, name="good"),
+            "mem": _in_memory_config(tmp_path, "mem"),
+        },
+    )
+    (tmp_path / "state").write_text("not a directory\n")
+
+    report = check_catalog(catalog)
+
+    assert [entry.ok for entry in report.entries] == [True, False]
+    assert not report.ok
+    assert (report.state_dir_error or "").startswith("state_dir is not usable: ")
+    result = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
+    assert result.exit_code == 2
+    assert "mem   FAIL  storage must be persistent" in result.stdout
+    assert result.stderr.startswith("phasesweep mcp check: state_dir is not usable: ")
+    assert "\nfix: set state_dir to a directory path this user can write" in result.stderr
+
+
+def test_mcp_check_help_states_which_run_records_it_reports() -> None:
+    """The help names the records the check reports, and that a run awaiting recover-run passes."""
+    text = " ".join(invoke_cli(["mcp", "check", "--help"]).output.split())
+
+    assert "report unreadable or orphaned run records" in text
+    assert "still need `phasesweep mcp recover-run`" in text
+    assert "block launches" not in text
+
+
+def test_check_catalog_names_an_unparsable_config_once(tmp_path: Path) -> None:
+    """An entry whose config is not YAML names the file once, then the parser's reason."""
+    catalog = write_mcp_config_catalog(tmp_path, {"broken": "experiment: [unclosed\nphases: {\n"})
+
+    (entry,) = check_catalog(catalog).entries
+
+    config = str((tmp_path / "broken.yaml").resolve())
+    assert (entry.error or "").startswith(f"'broken': invalid config {config}: while parsing")
+    assert (entry.error or "").count(config) == 1
+
+
 def test_check_catalog_flags_duplicate_and_missing_config(tmp_path: Path) -> None:
     config = tmp_path / "one.yaml"
     config.write_text(mcp_experiment_config_text(tmp_path, name="one"))
@@ -131,7 +174,6 @@ def test_check_catalog_matches_server_cross_entry_identity_rejections(
     assert not report.ok
     assert report.entries[0].ok
     assert expected_error in (report.entries[1].error or "")
-    assert not (tmp_path / "state").exists()
     registry = Registry.load(catalog)
     assert registry.get("first").id == "first"
     assert [failure.experiment_id for failure in registry.failures] == ["second"]
@@ -208,9 +250,10 @@ def test_check_catalog_refuses_pre_cutover_state_cleanly(tmp_path: Path) -> None
     runs_dir.chmod(0o700)
     (runs_dir / "old-run.json").write_text("{}\n")
 
-    with pytest.raises(CatalogError, match="durable run data has no format marker") as exc_info:
-        check_catalog(catalog)
-    assert exc_info.value.suggestion == FRESH_STATE_DIR_STEP
+    report = check_catalog(catalog)
+    assert not report.ok
+    assert "durable run data has no format marker" in (report.state_dir_error or "")
+    assert report.state_dir_suggestion == FRESH_STATE_DIR_STEP
     with pytest.raises(CatalogError, match="durable run data has no format marker"):
         Registry.load(catalog)
 

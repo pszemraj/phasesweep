@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import logging
 import os
 import signal
 import subprocess
@@ -315,6 +316,30 @@ def test_kill_stale_group_escalates_to_sigkill():
         with contextlib.suppress(Exception):
             proc.kill()
             proc.wait(timeout=2)
+
+
+def test_process_cleanup_logs_an_exited_group_as_info_and_a_refusal_as_a_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A recorded group found gone needs nothing from the reader; one cleanup cannot confirm does."""
+    caplog.set_level(logging.INFO, logger="phasesweep.runtime.process")
+    exited = reaped_pid()
+
+    assert kill_stale_group(exited, 1, pgid=exited) is True
+    # A live PID without its saved birth time is never signalled.
+    assert kill_stale_group(os.getpid(), None) is False
+
+    assert [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.getMessage().startswith("Process cleanup:")
+    ] == [
+        (logging.INFO, "Process cleanup: the recorded process group has exited."),
+        (
+            logging.WARNING,
+            "Process cleanup: saved process start time is unavailable; nothing will be signalled.",
+        ),
+    ]
 
 
 def test_cleanup_stale_trial_process_accepts_prior_boot_without_signalling(

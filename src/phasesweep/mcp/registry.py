@@ -400,8 +400,10 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
             f"{entry.id!r}: invalid config {cfg_path}: {detail}", suggestion=invalid_config_fix
         ) from exc
     except ValueError as exc:
+        # A parse error already leads with the file it read, which this message names once.
+        detail = str(exc).removeprefix(f"{cfg_path}: ")
         raise CatalogError(
-            f"{entry.id!r}: invalid config {cfg_path}: {exc}", suggestion=invalid_config_fix
+            f"{entry.id!r}: invalid config {cfg_path}: {detail}", suggestion=invalid_config_fix
         ) from exc
     storage = config.resolved_storage
     if storage is None:
@@ -513,17 +515,23 @@ class CatalogCheckEntry:
 
 @dataclass(frozen=True)
 class CatalogCheckReport:
-    """Operator-facing validation verdicts for a whole catalog."""
+    """Operator-facing validation verdicts for a whole catalog.
+
+    ``state_dir_error`` and ``state_dir_suggestion`` are set when the state directory or its run
+    records failed the probe, which runs whatever the entries' verdicts.
+    """
 
     entries: tuple[CatalogCheckEntry, ...]
+    state_dir_error: str | None = None
+    state_dir_suggestion: str | None = None
 
     @property
     def ok(self) -> bool:
-        """Whether the catalog and its launch-enabled trainer paths passed the checks.
+        """Whether the catalog, its state directory and its launch-enabled trainer paths passed.
 
-        :return bool: True when every entry passed validation.
+        :return bool: True when every entry passed validation and the state directory is usable.
         """
-        return all(entry.ok for entry in self.entries)
+        return self.state_dir_error is None and all(entry.ok for entry in self.entries)
 
 
 def _load_catalog_entries(
@@ -608,21 +616,25 @@ def _load_catalog_entries(
 
 
 def check_catalog(catalog_path: Path) -> CatalogCheckReport:
-    """Validate all catalog entries and report each verdict.
+    """Validate all catalog entries, then provision and probe the state directory.
 
-    If every entry passes, provision and probe the state directory and check for run records
-    that block launches. Catalog-level schema, file and state failures raise :class:`CatalogError`.
+    The probe needs nothing from the entries, so it runs beside a failed entry and one check
+    reports both, as server startup would meet them. It checks for unreadable or orphaned run
+    records, not for a recorded run that still needs ``mcp recover-run``.
 
     :param Path catalog_path: Path to the operator-authored catalog YAML.
-    :return CatalogCheckReport: One verdict per catalog entry, in catalog order.
+    :raises CatalogError: The host is unsupported or the catalog file cannot be read or validated.
+    :return CatalogCheckReport: One verdict per catalog entry, in catalog order, and the state
+        directory's failure, if any.
     """
     require_supported_mcp_host()
     catalog, base, _catalog_sha256 = _parse_catalog(catalog_path)
     _, verdicts = _load_catalog_entries(catalog, base, check_trainers=True)
-    report = CatalogCheckReport(entries=verdicts)
-    if report.ok:
+    try:
         _prepare_state_dir(base, catalog.state_dir, check_runs=True)
-    return report
+    except CatalogError as exc:
+        return CatalogCheckReport(verdicts, str(exc), exc.suggestion)
+    return CatalogCheckReport(verdicts)
 
 
 @dataclass(frozen=True, eq=False)

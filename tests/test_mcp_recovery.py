@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -341,7 +342,7 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     dry = recover_run_cli(registry.state_dir, run_id)
 
     assert dry.exit_code == 0, dry.output
-    assert "Re-run with --confirm" in dry.output
+    assert dry.output.endswith(f"--run-id {run_id} --confirm\n")
     assert "Recovery preflight" in dry.output
     assert store.cleanup_uncertain_path(run_id).is_file()
     assert not store.status_path(run_id).exists()
@@ -381,6 +382,71 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     launched = app.launch("srv")
     assert launched["state"] == "running"
     assert captured["cmd"]
+
+
+def test_recover_run_preview_ends_with_its_confirm_command_and_skips_zero_counts(
+    tmp_path: Path,
+) -> None:
+    """The preview lists only actions with something to act on, then the --confirm command whole."""
+    config, _app, registry, store = side_effect_app(tmp_path)
+    run_id = "srv-preview-command"
+    stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=True)
+
+    preview = recover_run_cli(registry.state_dir, run_id)
+
+    assert preview.exit_code == 0, preview.output
+    command = shlex.join(
+        [
+            "phasesweep",
+            "mcp",
+            "recover-run",
+            "--state-dir",
+            str(registry.state_dir.resolve()),
+            "--run-id",
+            run_id,
+            "--confirm",
+        ]
+    )
+    assert preview.output == (
+        f"Recovery preflight for {run_id}: would clean up the runner's process group and record "
+        "that the run has no terminal result snapshot.\n"
+        "\n"
+        "Recover the run:\n"
+        f"  {command}\n"
+    )
+
+
+def test_recover_run_repeated_after_it_settled_a_run_without_snapshot_exits_zero(
+    tmp_path: Path,
+) -> None:
+    """A run settled without a snapshot is reported settled by preview and --confirm alike.
+
+    The first confirmed pass and every repeat give one reason the results are unavailable, and a
+    repeat writes nothing.
+    """
+    config, _app, registry, store = side_effect_app(tmp_path)
+    run_id = "srv-settled-repeat"
+    handle = stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=True)
+    reason = (
+        "it has no terminal result snapshot, and none is rebuilt from the shared study, which "
+        "later runs may have changed."
+    )
+
+    first = recover_run_cli(registry.state_dir, run_id, confirm=True)
+
+    assert first.exit_code == 0, first.output
+    assert f"Run {run_id}'s results are unavailable: {reason}\n" in first.output
+    settled = store.status_path(run_id).read_bytes()
+    for confirm in (False, True):
+        repeat = recover_run_cli(registry.state_dir, run_id, confirm=confirm)
+
+        assert repeat.exit_code == 0, repeat.output
+        assert repeat.output == (
+            f"Nothing is left to clean up for run {run_id}, and its results are unavailable: "
+            f"{reason}\n"
+        )
+        assert store.status_path(run_id).read_bytes() == settled
+    assert not store.observe(handle).recovery_required
 
 
 def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
