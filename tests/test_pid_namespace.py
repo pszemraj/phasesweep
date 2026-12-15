@@ -724,8 +724,8 @@ def test_a_runner_holding_its_lease_in_another_namespace_reads_running_and_refus
     with pytest.raises(RunNamespaceMismatchError) as caught:
         app.cancel(handle.run_id)
     assert str(caught.value) == (
-        f"Run {handle.run_id!r} was started in another sandbox, so its runner cannot be "
-        "signalled from here; to stop it, the operator can find the PID of `runner.py "
+        f"Run {handle.run_id!r} was started in a different sandbox or on the host, so its runner "
+        "cannot be signalled from here; to stop it, the operator can find the PID of `runner.py "
         f"--run-id {handle.run_id}` in `ps -A -o pid=,args=` and run `kill -TERM PID` from a "
         "host shell. Nothing was signalled; do not retry cancellation, and keep monitoring it "
         "with await_run."

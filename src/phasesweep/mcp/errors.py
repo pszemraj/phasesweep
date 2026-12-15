@@ -155,17 +155,19 @@ def runner_stop_step(run_id: str, pid: int | None) -> str:
 
 
 def foreign_runner_step(run_id: str) -> str:
-    """Refuse to signal a live runner started in another sandbox, naming the operator's way to stop it.
+    """Refuse to signal a live runner started in another PID namespace, naming the operator's way to stop it.
 
-    Its recorded PID is numbered in that sandbox, so nothing here may signal it. Cancel, a
-    refused cancel's stop step and recover-run all give this sentence for such a runner.
+    Its recorded PID is numbered in that namespace, so nothing here may signal it. The runner
+    may be in a sandbox while this server is on the host, or on the host while this server is in
+    a sandbox, so the sentence names both. Cancel, a refused cancel's stop step and recover-run
+    all give this sentence for such a runner.
 
     :param str run_id: Run whose runner holds its lease in another PID namespace.
     :return str: One sentence.
     """
     return (
-        f"Run {run_id!r} was started in another sandbox, so its runner cannot be signalled from "
-        f"here; to stop it, {_runner_stop_clause(run_id, None)}."
+        f"Run {run_id!r} was started in a different sandbox or on the host, so its runner cannot "
+        f"be signalled from here; to stop it, {_runner_stop_clause(run_id, None)}."
     )
 
 
@@ -590,7 +592,7 @@ class RunLaunchUnsettledError(McpToolError):
 
 
 class RunNamespaceMismatchError(McpToolError):
-    """Raised when cancellation targets a live runner started in another sandbox."""
+    """Raised when cancellation targets a live runner started in another PID namespace."""
 
     def __init__(self, run_id: str) -> None:
         """Create the cancellation refusal for a runner this server cannot signal.

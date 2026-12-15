@@ -38,12 +38,13 @@ INITIAL_PID_NAMESPACE_LINK = "pid:[4026531836]"
 #: time. The pair distinguishes namespace-inode reuse within one boot.
 _PID_NAMESPACE_PATTERN = re.compile(r"pid:\[[1-9][0-9]*\]@(?:0|[1-9][0-9]*)")
 _PROC = Path("/proc")
-#: The step that clears a foreign-namespace refusal. The sandbox that recorded the attempt has
-#: usually ended with its processes, so a host shell is the way out.
+#: The step that clears a foreign-namespace refusal. The processes were recorded on the host or
+#: in a sandbox that has usually ended with them, and only the host's initial namespace can
+#: prove either gone, so a host shell is the way out.
 FOREIGN_NAMESPACE_STEP = (
-    "Run the same command from a host shell outside any sandbox (or from the sandbox that "
-    "recorded the attempt, if it is still running), after any host process the error names "
-    "has exited."
+    "Run the same command from a host shell outside any sandbox (or, if a sandbox that is "
+    "still running recorded the processes, from inside it), after any host process the error "
+    "names has exited."
 )
 #: Where :func:`read_pid_namespace` succeeds: ``/proc`` is this process's own and PID 1 is
 #: readable, which a sandbox sharing the host's ``/proc`` or a ``hidepid`` mount prevents.
