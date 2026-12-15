@@ -16,7 +16,7 @@ Use `golden_publication` for a temporary copy of the published tree and its gene
 | --- | --- | --- | --- | --- | --- |
 | `current-journal` | journal | 30 | 38 | ok | ok |
 
-`tree` reads the artifact root after relocating its bindings. Its generation has a schema 6 `reproducibility.json` with `visible_params_at_launch: null`. `ledger-only` points the same journal at a workdir that has never existed. The format scan passes. The journal's studies still belong to their original artifact root, so the matrix expects `study-absent` from CLI `status`, `status --trials` and `show-winners`, and `study-owned-elsewhere` from dry runs and MCP recovery preflight. The table shows the verdicts before these path-specific expectations.
+`tree` reads the artifact root after relocating its bindings. Its generation has a schema 6 `reproducibility.json` with `visible_params_at_launch: null`. `ledger-only` points the same journal at a workdir that has never existed. The format scan passes. The new workdir holds no started study and the journal's studies still belong to their original artifact root, so the matrix expects `study-absent` from CLI `status`, `status --trials` and `show-winners`, and `study-owned-elsewhere` from dry runs and MCP recovery preflight. The table shows the verdicts before these path-specific expectations.
 
 The matrix compares files and modes before and after each read. It also forbids file-backed storage construction on pure reads. Dry runs may create an in-memory study for the example command, and recovery preflight may open existing studies while leaving the fixture and MCP state untouched. See [the read-path invariant](../../../docs/invariants.md#6-read-paths-construct-and-write-nothing).
 
