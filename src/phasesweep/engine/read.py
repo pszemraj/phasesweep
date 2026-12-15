@@ -395,7 +395,8 @@ def generation_config_matches(
     So a read takes the directory the generation recorded; ``run`` keeps its own invocation
     directory, where its trainer would run. A recorded directory that moved is taken as well
     (:func:`judged_as_recorded`, beside the root the generation's own ``workdir`` named), as
-    ``run`` continues in the new one.
+    ``run`` continues in the new one, and that directory is named as today's layout or the
+    generation's own names it, whichever its fingerprint holds (:func:`fingerprint_as_recorded`).
 
     :param Experiment comparison: The current config.
     :param str | None generation_id: Represented generation, if any.
@@ -419,7 +420,9 @@ def generation_config_matches(
         comparison = with_trainer_directory(comparison, recorded)
     else:
         comparison = judged_as_recorded(comparison, recorded, generation.recorded_root)
-    return _recorded_config_matches(comparison, fingerprint, phase_count=phase_count)
+    return _recorded_config_matches(
+        comparison, fingerprint, phase_count=phase_count, recorded_root=generation.recorded_root
+    )
 
 
 def _identity_judge(

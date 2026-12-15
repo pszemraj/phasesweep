@@ -251,10 +251,16 @@ def _load_winner(
             previous = snapshot.model_copy(update={"workdir": experiment.workdir})
     judge = experiment
     if previous is not None:
-        # The winner is judged in the trainer directory it ran in when that one moved since.
+        # The winner is judged in the trainer directory it ran in when that one moved since,
+        # named as today's layout or the generation's own names it, whichever it recorded.
         recorded_directory = fingerprint_ops._execution_identity(previous)["cwd"]
         judge = fingerprint_ops.judged_as_recorded(experiment, recorded_directory, recorded_root)
-        current_fp = fingerprint_ops._phase_fingerprint(judge, phase, inherited_winners)
+        current_fp = fingerprint_ops.fingerprint_as_recorded(
+            judge,
+            recorded_root,
+            stored_fp,
+            lambda config: fingerprint_ops._phase_fingerprint(config, phase, inherited_winners),
+        )
     if stored_fp != current_fp:
         reading_changed = False
         if previous is not None:
@@ -262,7 +268,14 @@ def _load_winner(
             # fingerprint matches.
             reader, read_phase = fingerprint_ops.with_reading_of(judge, phase, previous)
             reading_changed = (
-                fingerprint_ops._phase_fingerprint(reader, read_phase, inherited_winners)
+                fingerprint_ops.fingerprint_as_recorded(
+                    reader,
+                    recorded_root,
+                    stored_fp,
+                    lambda config: fingerprint_ops._phase_fingerprint(
+                        config, read_phase, inherited_winners
+                    ),
+                )
                 == stored_fp
             )
         if reading_changed:

@@ -59,6 +59,7 @@ from phasesweep.engine.fingerprints import (
     recorded_gates,
     recorded_reading,
     same_extraction,
+    spelled_today,
     study_recorded_root,
 )
 from phasesweep.engine.optuna import (
@@ -270,9 +271,10 @@ def _compatible_studies(
     """Return the other studies whose attempts trained what this study's would.
 
     A draw trained under another parent value is never adopted, since its score would describe
-    other training. A study is judged as :func:`_judge_record` judges a record: in its own
-    trainer directory when that moved and no run has recorded the move yet, and without the
-    names the config now passes through, which its ``env`` may still hold from before.
+    other training. A study is judged as :func:`_judge_record` judges a record: named as
+    today's layout names its trainer directory (:func:`spelled_today`), in its own trainer
+    directory when that moved and no run has recorded the move yet, and without the names the
+    config now passes through, which its ``env`` may still hold from before.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -289,9 +291,8 @@ def _compatible_studies(
     for other in others:
         if other.study_name == study.study_name or (identity := _recorded_identity(other)) is None:
             continue
-        judged = judged_as_recorded(
-            experiment, _recorded_trainer_directory(identity), study_recorded_root(other)
-        )
+        identity, root = spelled_today(identity, experiment, study_recorded_root(other))
+        judged = judged_as_recorded(experiment, _recorded_trainer_directory(identity), root)
         payload = _identity_payload(judged, phase, inherited)
         source = _with_search_space(
             {**identity["payload"], READING_KEY: payload[READING_KEY]},

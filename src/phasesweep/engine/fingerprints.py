@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import platform
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -392,6 +392,19 @@ def read_trainer_directory(experiment: Experiment, name: str, recorded_root: obj
     return _directory_identity(directory, project_directory(experiment))
 
 
+def _named_identity(record: PhaseIdentityRecord, name: str) -> PhaseIdentityRecord:
+    """Return a study's identity with another trainer-directory name, rehashed, keeping everything else.
+
+    :param PhaseIdentityRecord record: The recorded identity.
+    :param str name: The trainer directory's new name.
+    :return PhaseIdentityRecord: The identity naming ``name``; ``record`` is unchanged.
+    """
+    payload = record["payload"]
+    execution = json_object(payload["execution"])
+    current: JsonObject = {**payload, "execution": {**execution, "cwd": name}}
+    return _identity_record(canonical_json_sha256(current), current, record["search_spaces"])
+
+
 def _stamp_trainer_directory(study: optuna.Study, record: PhaseIdentityRecord, name: str) -> None:
     """Record another trainer-directory name in a study's identity, keeping everything else.
 
@@ -399,12 +412,71 @@ def _stamp_trainer_directory(study: optuna.Study, record: PhaseIdentityRecord, n
     :param PhaseIdentityRecord record: Its recorded identity.
     :param str name: The trainer directory's new name.
     """
-    payload = record["payload"]
-    execution = json_object(payload["execution"])
-    current: JsonObject = {**payload, "execution": {**execution, "cwd": name}}
-    _stamp_identity(
-        study, _identity_record(canonical_json_sha256(current), current, record["search_spaces"])
-    )
+    _stamp_identity(study, _named_identity(record, name))
+
+
+def spelled_today(
+    record: PhaseIdentityRecord, experiment: Experiment, recorded_root: object
+) -> tuple[PhaseIdentityRecord, object]:
+    """Return a study's identity with its trainer directory named as today's layout names it.
+
+    An absolute name was recorded for a directory outside the project directory of its day.
+    Once that directory lies under today's project directory, as after a ``workdir`` moved away
+    and back or in from another disk, today's layout names it relatively, and that is the name
+    a run's claim records (:func:`record_trainer_move`). A judge compares the identity under
+    that name, rehashed and anchored at today's root, where it was derived, so a read reaches
+    the verdict the next run reaches. Every other name is compared as recorded.
+
+    :param PhaseIdentityRecord record: The recorded identity.
+    :param Experiment experiment: The current config, whose project directory is today's.
+    :param object recorded_root: The artifact root the record's study records.
+    :return tuple[PhaseIdentityRecord, object]: The identity and the root that anchors its
+        name: renamed with today's root when today's layout names the directory otherwise,
+        else both as given.
+    """
+    name = _recorded_trainer_directory(record)
+    if not isinstance(name, str) or not Path(name).is_absolute():
+        return record, recorded_root
+    today = _directory_identity(Path(name), project_directory(experiment))
+    if today == name:
+        return record, recorded_root
+    return _named_identity(record, today), _artifact_root_identity(experiment)
+
+
+def fingerprint_as_recorded(
+    experiment: Experiment,
+    recorded_root: object,
+    stored: str,
+    fingerprint: Callable[[Experiment], str],
+) -> str:
+    """Return a config's fingerprint in today's layout or the record's, whichever reproduces a stored one.
+
+    A generation snapshot names its trainer directory as its own layout did: relative to the
+    project directory of the root its own ``workdir`` named, or absolutely outside it. Loading
+    it resolves a relative name under today's project directory and keeps an absolute one, so
+    once that root differs from today's, an absolute name for a directory now under today's
+    project directory reads like a relative one that moved with the tree, and only the stored
+    hash tells them apart. Both layouts name the config's own trainer directory, and a hash
+    matches at most one of the two names, so taking whichever reproduces it accepts only a
+    record made in that directory. The copy anchored at the recorded root stays inside this
+    comparison and is never returned.
+
+    :param Experiment experiment: The config judged, its ``workdir`` today's.
+    :param object recorded_root: The artifact root the snapshot's own ``workdir`` named.
+    :param str stored: The stored fingerprint.
+    :param Callable[[Experiment], str] fingerprint: Computes the fingerprint of a config.
+    :return str: The fingerprint in the record's layout when only that one equals ``stored``;
+        else the one in today's layout.
+    """
+    today = fingerprint(experiment)
+    if (
+        today == stored
+        or not isinstance(recorded_root, str)
+        or recorded_root == _artifact_root_identity(experiment)
+    ):
+        return today
+    then = fingerprint(experiment.model_copy(update={"workdir": str(Path(recorded_root).parent)}))
+    return then if then == stored else today
 
 
 def _recorded_trainer_directory(record: PhaseIdentityRecord) -> object:
@@ -572,19 +644,29 @@ def _experiment_semantic_fingerprint(
 
 
 def _recorded_config_matches(
-    experiment: Experiment, stored_fingerprint: object, *, phase_count: int
+    experiment: Experiment,
+    stored_fingerprint: object,
+    *,
+    phase_count: int,
+    recorded_root: object = None,
 ) -> bool | None:
     """Compare recorded semantics with the current plan's producing phase prefix.
 
     :param Experiment experiment: Current configuration to compare.
     :param object stored_fingerprint: Represented generation's semantic fingerprint.
     :param int phase_count: Number of phases in the represented generation's plan.
+    :param object recorded_root: The artifact root the generation snapshot's own ``workdir``
+        named, which names its trainer directory (:func:`fingerprint_as_recorded`); ``None``
+        compares in today's layout only.
     :return bool | None: Semantic agreement, or unknown without a recorded fingerprint.
     """
     if not isinstance(stored_fingerprint, str) or not stored_fingerprint:
         return None
-    return stored_fingerprint == _experiment_semantic_fingerprint(
-        experiment, phase_count=phase_count
+    return stored_fingerprint == fingerprint_as_recorded(
+        experiment,
+        recorded_root,
+        stored_fingerprint,
+        lambda config: _experiment_semantic_fingerprint(config, phase_count=phase_count),
     )
 
 
@@ -1130,8 +1212,9 @@ def _judge_record(
     :return _IdentityVerdict: The current fingerprint and the record to write, if any.
     """
     if record is not None:
-        # A read judges a moved trainer directory as the record's own; a run's claim has
-        # already recorded the new one (``record_trainer_move``).
+        # A read judges a renamed or moved trainer directory as the record's own; a run's
+        # claim has already recorded the new name (``record_trainer_move``).
+        record, recorded_root = spelled_today(record, experiment, recorded_root)
         experiment = judged_as_recorded(
             experiment, _recorded_trainer_directory(record), recorded_root
         )

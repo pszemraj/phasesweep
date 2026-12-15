@@ -854,7 +854,11 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
     assert before.phases[0].params["lr"] != "<redacted>"
 
     def revoke_during_comparison(
-        experiment: Experiment, fingerprint: str | None, *, phase_count: int
+        experiment: Experiment,
+        fingerprint: str | None,
+        *,
+        phase_count: int,
+        recorded_root: object = None,
     ) -> bool | None:
         if change == "restrict":
             write_srv_catalog(catalog_dir, config, visible_params="none")
@@ -873,7 +877,9 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
             )
         listed = app.list_experiments()
         assert listed["catalog_status"]["stale"] is False
-        return _recorded_config_matches(experiment, fingerprint, phase_count=phase_count)
+        return _recorded_config_matches(
+            experiment, fingerprint, phase_count=phase_count, recorded_root=recorded_root
+        )
 
     monkeypatch.setattr("phasesweep.engine.read._recorded_config_matches", revoke_during_comparison)
 

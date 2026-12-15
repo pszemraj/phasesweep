@@ -1379,6 +1379,99 @@ def test_a_winner_carried_past_a_moved_trainer_directory_stays_usable(
     assert "nothing to run" in again and "already publishes these winners" in again
 
 
+#: Raises the second phase's budget to four trials, past the three a test's runs recorded.
+_LR_TO_4 = ("--set", "phases[lr].n_trials=4")
+
+
+def _reads_agree_with_the_next_run(project: Path) -> None:
+    """Require every read of the project's sweep to judge it as the next ``run`` does, writing nothing.
+
+    A changed reading adopts the finished trials, and a ``--from-phase`` run under it is sent to
+    re-read the skipped phase rather than to rename it.
+
+    :param Path project: Project directory holding ``experiment.yaml`` and ``runs``.
+    """
+    journal = project / "runs" / "t" / "study.journal"
+    recorded = journal.read_bytes()
+    dry = ("run", "experiment.yaml", "--dry-run")
+    from_lr = (*dry, "--from-phase", "lr", *_LR_TO_4)
+    for command in (
+        ("validate", "experiment.yaml"),
+        dry,
+        from_lr,
+        ("status", "experiment.yaml"),
+        ("status", "experiment.yaml", "--trials"),
+        ("show-winners", "experiment.yaml"),
+        ("prune", "experiment.yaml"),
+    ):
+        output = _ok(_phasesweep(project, *command))
+        assert "different config" not in output and "Historical" not in output, command
+        assert "config_matches_current: false" not in output, command
+    status = _ok(_phasesweep(project, "status", "experiment.yaml"))
+    assert "winner_config_matches_current: true" in status
+    flipped = ("--set", "metric.goal=maximize")
+    assert "no kept trial would retrain" in _ok(_phasesweep(project, *dry, *flipped))
+    reselect = _refused(_phasesweep(project, *from_lr, *flipped))
+    assert "'depth' was selected under different reading settings" in reselect
+    assert "fix: Run with `--from-phase depth` to re-read" in reselect
+    assert journal.read_bytes() == recorded
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("execution", ["cwd: .", "inherit_env: none"], ids=["set", "unset"])
+def test_a_workdir_continued_on_another_parent_and_moved_back_reads_as_the_next_run(
+    tmp_path: Path, execution: str
+) -> None:
+    """A ``./runs`` moved alone to another parent, continued there from the project that ran it and moved back, is judged by every read as the next run judges it; a trainer started elsewhere is still refused with a step that continues when followed, and the run from the project reuses every finished trial, carrying the first phase's winner into the second phase whose budget was raised."""
+    project = tmp_path / "p0" / "proj"
+    config = _project(project, tmp_path / "gate", execution=execution)
+    config.write_text(config.read_text(encoding="utf-8") + _CHILD_PHASE, encoding="utf-8")
+    _ok(_phasesweep(project, "run", str(config)))
+    drive = tmp_path / "p1"
+    drive.mkdir()
+    (project / "runs").rename(drive / "runs")
+    raised = _CHILD_PHASE.replace("n_trials: 2", "n_trials: 3")
+    config.write_text(_config_text(execution=execution) + raised, encoding="utf-8")
+    away = _ok(_phasesweep(project, "run", str(config), "--set", f"workdir={drive / 'runs'}"))
+    assert "lr 1 trial to run" in away
+    (drive / "runs").rename(project / "runs")
+
+    _reads_agree_with_the_next_run(project)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if execution == "inherit_env: none":
+        refused = _refused(_phasesweep(elsewhere, "run", str(config), "--dry-run"))
+        assert f"run from {project}, or set" in refused
+    else:
+        moved = ("run", "experiment.yaml", "--dry-run", "--set")
+        refused = _refused(_phasesweep(project, *moved, f"execution.cwd={elsewhere}"))
+        assert f"fix: Restore execution.cwd to {project}, or set" in refused
+        _ok(_phasesweep(project, *moved, f"execution.cwd={project}"))
+    resumed = _ok(_phasesweep(project, "run", "experiment.yaml", "--from-phase", "lr", *_LR_TO_4))
+
+    assert "depth skipped: using its validated earlier winner" in resumed
+    assert "1 trial to run" in resumed and "Trainer directory moved" not in resumed
+
+
+@pytest.mark.integration
+def test_a_workdir_moved_into_its_project_from_another_disk_reads_as_the_next_run(
+    tmp_path: Path,
+) -> None:
+    """A sweep whose ``workdir`` lay on another disk, moved into its project and named ``./runs`` there, is judged by every read as the next run judges it, and that run reuses every finished trial."""
+    project = tmp_path / "proj"
+    disk = tmp_path / "disk" / "runs"
+    config = _project(project, tmp_path / "gate", execution="inherit_env: none", workdir=str(disk))
+    config.write_text(config.read_text(encoding="utf-8") + _CHILD_PHASE, encoding="utf-8")
+    _ok(_phasesweep(project, "run", str(config)))
+    disk.rename(project / "runs")
+    config.write_text(_config_text(execution="inherit_env: none") + _CHILD_PHASE, encoding="utf-8")
+
+    _reads_agree_with_the_next_run(project)
+    resumed = _ok(_phasesweep(project, "run", "experiment.yaml", *_FROM_LR[-2:]))
+
+    assert "lr 1 trial to run" in resumed and "4 from a previous run" in resumed
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("reuse_old_path", [False, True], ids=["vacant", "reused"])
 def test_status_uses_the_trainer_directory_a_confirmed_prune_recorded(
