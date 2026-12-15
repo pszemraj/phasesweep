@@ -265,6 +265,23 @@ class OutsideSweepCancelRefusedError(McpToolError):
         )
 
 
+class RunOfAnotherProjectError(McpToolError):
+    """Raised when cancellation names a run whose catalog entry names a copy of the run's project."""
+
+    def __init__(self, run_id: str, experiment_id: str) -> None:
+        """Refuse to stop a run from a catalog that serves only a copy of its project.
+
+        :param str run_id: The run, whose launch tree still stands.
+        :param str experiment_id: Catalog id whose entry names a copy of that tree's project.
+        """
+        super().__init__(
+            f"run {run_id!r} belongs to the project it was launched in, which still stands; "
+            f"catalog entry {experiment_id!r} names a copy of that project, so this server "
+            "does not cancel that run. Nothing was signalled; do not retry. If it is still "
+            "running, cancel it through the server whose catalog names its own project."
+        )
+
+
 class NeverRunError(McpToolError):
     """Raised when a read names an experiment whose sweep never ran, by MCP or outside it."""
 
@@ -469,6 +486,7 @@ class ExperimentBusyError(McpToolError):
         run_id: str | None,
         *,
         recovery_required: bool = False,
+        in_original: bool = False,
     ) -> None:
         """Create an experiment-busy tool error.
 
@@ -476,9 +494,23 @@ class ExperimentBusyError(McpToolError):
         :param str | None run_id: Existing live MCP run id blocking a new launch, or ``None``
             when no MCP run of this server holds the experiment's lock, such as a CLI sweep.
         :param bool recovery_required: Whether the blocker requires operator recovery.
+        :param bool in_original: Whether the run is in the project the entry's tree is a copy of.
         """
         if run_id is None:
             super().__init__(f"experiment {experiment_id!r} is busy. {EXPERIMENT_LOCK_HELD}")
+            return
+        if in_original:
+            # The copy shares the state directory, which runs one sweep per experiment id.
+            then = (
+                f"That run needs operator recovery: ask the operator to {recover_run_step(run_id)}."
+                if recovery_required
+                else "Wait for it to end with await_run before launching here."
+            )
+            super().__init__(
+                f"experiment {experiment_id!r} already has a running sweep (run_id {run_id!r}) "
+                f"in the project it was launched in; entry {experiment_id!r} names a copy of that "
+                f"project, which shares this server's state directory. {then}"
+            )
             return
         if recovery_required:
             advice = (

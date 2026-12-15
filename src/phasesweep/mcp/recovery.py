@@ -33,7 +33,7 @@ from phasesweep.engine.ledger import (
 )
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.optuna import _trial_count_state
-from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.paths import _experiment_dir, _generation_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
@@ -64,6 +64,7 @@ from phasesweep.mcp.runs import (
     TerminalStatus,
     UnsupportedStateFormatError,
     handle_in_tree,
+    holds_run_generation,
     write_status_file,
 )
 from phasesweep.mcp.snapshots import (
@@ -256,7 +257,14 @@ def recover_run(
         )
     # A live runner holds the experiment lock, so it is refused before the lock is taken.
     _require_dead_runner(identity, run_id, view=view)
-    config_dir = _moved_config_dir(state_dir, handle, catalog)
+    config_dir = _moved_config_dir(
+        state_dir,
+        handle,
+        catalog,
+        claimed_none=needs.terminal_status is not None
+        and needs.terminal_status.get("generation_unavailable_reason")
+        == "engine_generation_not_claimed",
+    )
     try:
         config = store.load_config_snapshot(handle, config_dir)
     except (OSError, ValueError) as exc:
@@ -385,32 +393,50 @@ def recover_run(
         raise RunRecoveryError.rewrap(exc, str(exc)) from None
 
 
-def _moved_config_dir(state_dir: Path, handle: RunHandle, catalog: Path | None) -> Path | None:
+def _moved_config_dir(
+    state_dir: Path, handle: RunHandle, catalog: Path | None, *, claimed_none: bool
+) -> Path | None:
     """Find the run's config where its project is now, before anything opens its tree.
 
     The run records its config and tree where they were at launch, and nothing in the state
     directory records where a moved project went, so the operator's catalog names it. Without
-    one, a config file that is gone is refused here, because opening the tree it named would
-    create the experiment lock at the old place. A tree that is missing beside a config that
-    is still there was never created, and recovery proceeds there as before.
+    one, the recorded config is used only while the tree it names holds the run's generation
+    or the one current at its launch, or the run claimed none: a config that is gone, or a new
+    project standing at the old path, is refused here, because opening the tree it names would
+    create the experiment lock there and settle another sweep's trials. A runner killed before
+    its claim leaves its tree holding the generation current at launch, if there was one.
 
     :param Path state_dir: The MCP state directory the run belongs to.
     :param RunHandle handle: The run being recovered.
     :param Path | None catalog: The catalog the operator passed, or ``None``.
-    :raises RunRecoveryError: The config is gone and no catalog was passed, or the catalog
-        does not list an entry whose tree holds the run.
+    :param bool claimed_none: The run's status records that it claimed no generation.
+    :raises RunRecoveryError: Without a catalog, the config is gone or its tree holds neither
+        generation; with one, the catalog does not list an entry whose tree is the run's.
     :return Path | None: The directory of the entry's config, or ``None`` to use the one
         recorded at launch.
     """
     run_id = handle.run_id
     if catalog is None:
-        if Path(handle.config_path).exists():
+        config = Path(handle.config_path)
+        prior = handle.prior_generation_id
+        if not config.exists():
+            detail = f"Run {run_id}'s config {config} no longer exists."
+        elif (
+            claimed_none
+            or holds_run_generation(handle, handle.artifact_root)
+            or (prior is not None and _generation_dir(Path(handle.artifact_root), prior).is_dir())
+        ):
             return None
+        else:
+            detail = (
+                f"Run {run_id}'s artifact tree {handle.artifact_root} holds no generation "
+                f"{run_id}, so the project at {config.parent} may be another one."
+            )
         raise RunRecoveryError(
-            f"Run {run_id}'s config {handle.config_path} no longer exists.",
+            detail,
             action=OperatorAction.FIX_CONFIG,
             remediation=(
-                "If its project moved, run `"
+                "Run `"
                 + command_line(
                     "mcp",
                     "recover-run",
@@ -422,7 +448,7 @@ def _moved_config_dir(state_dir: Path, handle: RunHandle, catalog: Path | None) 
                     "CATALOG",
                 )
                 + f"`, where CATALOG is the catalog whose entry {handle.experiment_id!r} names "
-                "the project where it is now."
+                "the run's project where it is now."
             ),
         )
     try:
@@ -442,6 +468,18 @@ def _moved_config_dir(state_dir: Path, handle: RunHandle, catalog: Path | None) 
             ),
         ) from None
     if not handle_in_tree(handle, entry.artifact_root):
+        if holds_run_generation(handle, entry.artifact_root):
+            # Recovering the copy would stop the trainers its records name, the original's.
+            raise RunRecoveryError(
+                f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
+                f"{entry.artifact_root}, a copy of run {run_id}'s tree {handle.artifact_root}, "
+                "which still stands.",
+                action=OperatorAction.FIX_CONFIG,
+                remediation=(
+                    "Recover the run in its own tree: rerun without `--catalog`, or with the "
+                    "catalog whose entry names the project holding that tree."
+                ),
+            )
         raise RunRecoveryError(
             f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
             f"{entry.artifact_root}, which does not hold run {run_id}.",

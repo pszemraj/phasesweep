@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -22,15 +24,20 @@ from phasesweep.engine.artifact_roots import _claim_study_artifact_root
 from phasesweep.engine.fingerprints import _execution_identity
 from phasesweep.engine.ledger import open_existing_studies, validate_ledger
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
-from phasesweep.mcp.runs import handle_in_tree
+from phasesweep.mcp.errors import McpToolError
+from phasesweep.mcp.runs import RunStore, handle_in_tree
 from phasesweep.mcp.server import GetRunResultsResult
+from phasesweep.mcp.tools import PhaseSweepMCP
 from tests.conftest import console_script, copy_fake_train, write_trainer
 from tests.mcp_helpers import (
+    cancel_mcp_run_quietly,
+    make_dead_run_handle,
     make_mcp_app,
     patch_popen_capture,
     runner_argv,
     runner_main,
     stage_dead_run,
+    wait_for_mcp_terminal,
     write_mcp_catalog,
 )
 from tests.plan_helpers import plan_total
@@ -862,6 +869,101 @@ def test_mcp_reads_a_run_whose_project_moved_with_its_catalog_entry(
     assert not handle_in_tree(handle, str(tmp_path / "elsewhere" / "runs" / "t"))
 
 
+def _copy_during_mcp_run(tmp_path: Path, gate: Path) -> tuple[PhaseSweepMCP, RunStore, str, Path]:
+    """Launch an MCP run whose trial 0 trains until ``gate/hold-0`` goes, then copy its project.
+
+    The copy gets a catalog of its own over the same state directory, as a project copied with
+    the catalog ``mcp init-catalog`` wrote into it does.
+
+    :param Path tmp_path: The test's scratch directory; the project is ``proj`` there.
+    :param Path gate: Hold-file directory, outside the project.
+    :return tuple[PhaseSweepMCP, RunStore, str, Path]: The original's server and store, the
+        run id, and the copy's catalog.
+    """
+    original = tmp_path / "proj"
+    config = _project(original, gate)
+    (gate / "hold-0").touch()
+    allow = {"launch": True, "cancel": True}
+    app, _, store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}, allow=allow))
+    run_id = app.launch("srv")["run_id"]
+    assert isinstance(run_id, str)
+    deadline = time.monotonic() + 60
+    while not (gate / "reached-0").exists():
+        assert time.monotonic() < deadline, store.log_path(run_id).read_text()
+        time.sleep(0.05)
+    copy = tmp_path / "copy"
+    shutil.copytree(original, copy)
+    copy_catalog = write_mcp_catalog(
+        tmp_path, {"srv": copy / "experiment.yaml"}, allow=allow, filename="copy.yaml"
+    )
+    return app, store, run_id, copy_catalog
+
+
+@pytest.mark.integration
+def test_a_copied_projects_catalog_neither_lists_nor_cancels_the_originals_live_run(
+    tmp_path: Path, runs: PhasesweepRuns
+) -> None:
+    """A copy taken during a live MCP run, served over the same state directory, reads its own tree as its latest, refuses to cancel the run, and refuses a launch naming the run as the original project's, so the original's runner and trainer finish it."""
+    gate = tmp_path / "gate"
+    app, _store, run_id, copy_catalog = _copy_during_mcp_run(tmp_path, gate)
+    try:
+        copy, _, _ = make_mcp_app(copy_catalog)
+        latest = copy.latest_run("srv")["run"]
+        with pytest.raises(McpToolError) as refused:
+            copy.cancel(run_id)
+        with pytest.raises(McpToolError) as busy:
+            copy.launch("srv")
+        running = app.status(run_id)["run"]["state"]
+        (gate / "hold-0").unlink()
+        ended = wait_for_mcp_terminal(app, run_id, timeout=60)
+    finally:
+        cancel_mcp_run_quietly(app, run_id)
+
+    assert isinstance(latest, dict) and latest["run_id"] == "srv"
+    assert f"run {run_id!r} belongs to the project it was launched in" in str(refused.value)
+    assert f"(run_id {run_id!r}) in the project it was launched in; entry 'srv' names a copy" in (
+        str(busy.value)
+    )
+    assert running == "running"
+    assert ended == "succeeded"
+
+
+@pytest.mark.integration
+def test_recover_run_naming_a_copied_projects_catalog_leaves_the_originals_trainer_alone(
+    tmp_path: Path, runs: PhasesweepRuns
+) -> None:
+    """With the original's MCP runner killed and its trainer still training, recover-run naming the copy's catalog is refused with the step back to the run's own tree and signals nothing, so the trainer finishes its trial."""
+    gate = tmp_path / "gate"
+    app, store, run_id, copy_catalog = _copy_during_mcp_run(tmp_path, gate)
+    try:
+        handle = store.get(run_id)
+        assert handle is not None and handle.pid is not None
+        os.kill(handle.pid, signal.SIGKILL)
+        deadline = time.monotonic() + 30
+        while not app.status(run_id)["run"]["recovery_required"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        refused = recover_run_cli(
+            store.log_path(run_id).parent.parent, run_id, confirm=True, catalog=copy_catalog
+        )
+        (gate / "hold-0").unlink()
+        (entry,) = (tmp_path / "proj" / "runs" / "t" / "attempts").glob("*.json")
+        lifecycle = (
+            tmp_path / "proj" / "runs" / "t" / "depth" / "attempts" / entry.stem
+        ) / "attempt_lifecycle.json"
+        while (ending := json.loads(lifecycle.read_text(encoding="utf-8")))["state"] != "exited":
+            assert time.monotonic() < deadline + 30, ending
+            time.sleep(0.05)
+    finally:
+        cancel_mcp_run_quietly(app, run_id)
+
+    text = " ".join(refused.output.split())
+    assert refused.exit_code != 0, refused.output
+    assert f"a copy of run {run_id}'s tree {tmp_path / 'proj' / 'runs' / 't'}" in text
+    assert "rerun without `--catalog`" in text
+    assert ending["return_code"] == 0, ending
+
+
 def _trainer_notice(old: Path, new: Path) -> str:
     """Spell the one-line notice a write prints after the trainer directory moved.
 
@@ -1318,3 +1420,62 @@ def test_recover_run_after_a_move_needs_the_catalog_and_never_touches_the_old_pl
     assert recovered.exit_code == 0, recovered.output
     assert not old.exists()
     assert store.status_path(generation).exists()
+
+
+@pytest.mark.integration
+def test_recover_run_without_its_catalog_leaves_a_new_project_at_the_old_path_alone(
+    tmp_path: Path, runs: PhasesweepRuns
+) -> None:
+    """A new project at a renamed project's old path holds no generation of the run, so recover-run without ``--catalog`` refuses with the step and creates nothing there; with the catalog naming the renamed project it recovers the run."""
+    gate = tmp_path / "gate"
+    old = tmp_path / "proj"
+    config = _project(old, gate)
+    _interrupt_trial_1(runs, config, gate)
+    (generation,) = (path.name for path in (old / "runs" / "t" / "generations").iterdir())
+    _app, registry, store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
+    stage_dead_run(store, generation, config, "srv", cleanup_uncertain=False)
+    renamed = tmp_path / "proj-old"
+    old.rename(renamed)
+    _project(old, gate)
+    before = sorted(old.rglob("*"))
+    catalog = write_mcp_catalog(
+        tmp_path, {"srv": renamed / "experiment.yaml"}, filename="renamed.yaml"
+    )
+
+    refused = recover_run_cli(registry.state_dir, generation, confirm=True)
+    after = sorted(old.rglob("*"))
+    recovered = recover_run_cli(registry.state_dir, generation, confirm=True, catalog=catalog)
+
+    text = " ".join(refused.output.split())
+    assert refused.exit_code != 0, refused.output
+    assert f"artifact tree {old / 'runs' / 't'} holds no generation {generation}" in text
+    assert "--catalog CATALOG" in text
+    assert after == before
+    assert recovered.exit_code == 0, recovered.output
+    assert store.status_path(generation).exists()
+
+
+@pytest.mark.integration
+def test_recover_run_without_its_catalog_recovers_a_runner_killed_before_its_claim_in_place(
+    tmp_path: Path,
+) -> None:
+    """A runner killed before claiming a generation leaves its tree holding the one current at its launch, so recover-run without ``--catalog`` recovers the run in place."""
+    project = tmp_path / "proj"
+    config = _project(project, tmp_path / "gate")
+    _ok(_phasesweep(project, "run", str(config)))
+    (prior,) = (path.name for path in (project / "runs" / "t" / "generations").iterdir())
+    _app, registry, store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
+    run_id = "srv-killed-in-preflight"
+    handle = make_dead_run_handle(
+        run_id=run_id,
+        experiment_id="srv",
+        config_sha256=hashlib.sha256(config.read_bytes()).hexdigest(),
+        config_path=str(config),
+    )
+    store.create(replace(handle, prior_generation_id=prior))
+    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+
+    recovered = recover_run_cli(registry.state_dir, run_id, confirm=True)
+
+    assert recovered.exit_code == 0, recovered.output
+    assert store.status_path(run_id).exists()

@@ -30,6 +30,7 @@ from typing_extensions import TypedDict
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
 from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
+from phasesweep.engine.artifact_roots import _tree_still_at
 from phasesweep.engine.paths import _artifact_root_identity, _generation_dir
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
@@ -323,18 +324,33 @@ class RunHandle:
 _RUN_HANDLE_ADAPTER: TypeAdapter[RunHandle] = TypeAdapter(RunHandle)
 
 
-def handle_in_tree(handle: RunHandle, artifact_root: str) -> bool:
-    """Tell whether a run wrote into the artifact tree now at ``artifact_root``.
+def holds_run_generation(handle: RunHandle, artifact_root: str) -> bool:
+    """Tell whether the artifact tree at ``artifact_root`` holds the run's generation directory.
 
-    A tree moved since the launch still holds the run's generation, which the run id names.
+    :param RunHandle handle: The run, whose id names its generation.
+    :param str artifact_root: Resolved artifact root of the tree in question.
+    :return bool: Whether that directory is there; a copy of the run's tree holds one too.
+    """
+    return _generation_dir(Path(artifact_root), handle.run_id).is_dir()
+
+
+def handle_in_tree(handle: RunHandle, artifact_root: str) -> bool:
+    """Tell whether the artifact tree now at ``artifact_root`` is the run's tree.
+
+    The run's tree is the one it launched in while that tree still stands there: a copy holds
+    the run's generation too, but the run's runner and trainers are the original's. A tree
+    elsewhere that holds the generation is the run's once no tree holding it stands at the
+    launch root, because the tree moved there; a new project at the old path holds none.
 
     :param RunHandle handle: The run.
     :param str artifact_root: Resolved artifact root of the tree in question.
-    :return bool: Whether the run launched there or its generation is there now.
+    :return bool: Whether the run launched there, or its tree moved there.
     """
-    return (
-        handle.artifact_root == artifact_root
-        or _generation_dir(Path(artifact_root), handle.run_id).is_dir()
+    launched = handle.artifact_root
+    if launched == artifact_root:
+        return True
+    return holds_run_generation(handle, artifact_root) and not (
+        _tree_still_at(launched, artifact_root) and holds_run_generation(handle, launched)
     )
 
 

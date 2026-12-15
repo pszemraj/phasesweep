@@ -356,7 +356,9 @@ def test_pending_snapshot_uses_actual_recovered_state_without_changing_frozen_co
     _app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
-    stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=True)
+    stage_dead_run(
+        store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
+    )
     raw = mcp_runner.capture_result_snapshot(experiment, generation_id=run_id)
     frozen = RunResultSnapshot.model_validate(raw)
     phase = frozen.status.phases[0]

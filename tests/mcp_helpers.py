@@ -26,7 +26,11 @@ from phasesweep.config.io import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.paths import _artifact_root_identity, _generation_summary_path
+from phasesweep.engine.paths import (
+    _artifact_root_identity,
+    _generation_dir,
+    _generation_summary_path,
+)
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.registry import Registry, VisibleParamsPolicy
@@ -41,7 +45,13 @@ from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import open_lock_file, try_flock
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
-from tests.conftest import REPO, make_experiment, reaped_pid, restored_signal_ownership
+from tests.conftest import (
+    REPO,
+    make_experiment,
+    mark_current_format,
+    reaped_pid,
+    restored_signal_ownership,
+)
 from tests.experiments import experiment_yaml, json_metric, phase_payload
 
 if typing.TYPE_CHECKING:
@@ -601,9 +611,12 @@ def stage_dead_run(
     allow_cancel: bool = False,
     pid_namespace: str | None = None,
     boot_id: str | None = None,
+    claimed: bool = False,
 ) -> RunHandle:
     """Persist a spawned run of ``config`` whose runner has exited, as recover-run finds it.
 
+    ``claimed`` binds the tree and creates the run's generation directory, as a runner that
+    died after its claim leaves them, for recovery that opens the tree where the run launched.
     ``pid_namespace`` records another PID namespace, or this process's own when ``None``;
     ``boot_id`` records another host boot, or the current one when ``None``.
     """
@@ -617,9 +630,22 @@ def stage_dead_run(
         pid_namespace=pid_namespace,
         boot_id=boot_id,
     )
+    if claimed:
+        claim_run_generation(handle)
     if cleanup_uncertain:
         store.mark_cleanup_uncertain(handle)
     return handle
+
+
+def claim_run_generation(handle: RunHandle) -> None:
+    """Bind the run's tree and create its generation directory, as the runner's claim does.
+
+    :param RunHandle handle: The run whose generation is claimed.
+    """
+    experiment = load_experiment(Path(handle.config_path))
+    assert isinstance(experiment, Experiment)
+    mark_current_format(experiment)
+    _generation_dir(Path(handle.artifact_root), handle.run_id).mkdir(parents=True, exist_ok=True)
 
 
 def stage_live_run(

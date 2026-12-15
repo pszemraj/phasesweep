@@ -44,7 +44,7 @@ from tests.ledger_fixtures import (
     tree_changes,
     tree_snapshot,
 )
-from tests.mcp_helpers import stage_dead_run
+from tests.mcp_helpers import stage_dead_run, write_mcp_catalog
 
 if TYPE_CHECKING:
     from _pytest.mark.structures import ParameterSet
@@ -129,7 +129,9 @@ def _recover_inspect(materialized: Materialized, tmp_path: Path) -> tuple[str, d
     as a change to the fixture's bytes; it is snapshotted on its own once
     built, because preflight must leave it untouched too. The handle names a
     long-dead PID with a mismatched start time and is marked cleanup-uncertain,
-    which is the state that makes preflight load the phase studies.
+    which is the state that makes preflight load the phase studies. The run holds no
+    generation in the fixture's tree, so a catalog naming its config locates the project, as
+    ``mcp recover-run --catalog`` does.
 
     :param Materialized materialized: Copied fixture and its config.
     :param Path tmp_path: Per-test temporary directory.
@@ -137,19 +139,17 @@ def _recover_inspect(materialized: Materialized, tmp_path: Path) -> tuple[str, d
         otherwise its verdict; and how preflight changed the MCP state
         directory, empty when it did not.
     """
-    state_dir = tmp_path / "mcp-state"
     run_id = "golden-ledger-recover"
+    experiment_id = materialized.experiment.experiment
+    catalog = write_mcp_catalog(tmp_path, {experiment_id: materialized.config_path})
+    state_dir = tmp_path / "state"
     stage_dead_run(
-        RunStore(state_dir),
-        run_id,
-        materialized.config_path,
-        materialized.experiment.experiment,
-        cleanup_uncertain=True,
+        RunStore(state_dir), run_id, materialized.config_path, experiment_id, cleanup_uncertain=True
     )
     state_before = tree_snapshot(state_dir)
     messages: list[str] = []
     try:
-        recover_run(state_dir, run_id, confirm=False, emit=messages.append)
+        recover_run(state_dir, run_id, confirm=False, emit=messages.append, catalog=catalog)
     except RunRecoveryError as exc:
         verdict = _classify_message(str(exc))
     else:

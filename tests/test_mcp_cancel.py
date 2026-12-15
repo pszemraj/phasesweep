@@ -403,7 +403,7 @@ def test_cancel_does_not_resurrect_marker_after_operator_recovery(
     )
     reg = registry.get("srv")
     handle = stage_dead_run(
-        store, run_id, config, reg.id, cleanup_uncertain=True, allow_cancel=True
+        store, run_id, config, reg.id, cleanup_uncertain=True, allow_cancel=True, claimed=True
     )
     write_unsafe_cleanup_status(store, run_id)
     monkeypatch.setattr(

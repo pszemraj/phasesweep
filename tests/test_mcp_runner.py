@@ -70,6 +70,7 @@ from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     SEEDED_RANDOM,
     acknowledged_launch,
+    claim_run_generation,
     claim_runner_handle,
     fail_prepared_snapshot_reads,
     live_runs,
@@ -325,6 +326,7 @@ def test_damaged_storage_recovery_unblocks_launches(
         unrelated = json.loads(terminal_before)
         if changed_fact == "generation_claimed":
             unrelated.pop("generation_unavailable_reason")
+            claim_run_generation(handle)
         elif changed_fact == "unrelated_failure":
             unrelated["failure"]["cause"]["code"] = "trials_failed"
         else:

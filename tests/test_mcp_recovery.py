@@ -67,6 +67,7 @@ from tests.conftest import (
 )
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
+    claim_run_generation,
     earlier_boot_id,
     live_runs,
     make_dead_run_handle,
@@ -329,7 +330,7 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     config, app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-operator-recover"
-    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True)
+    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True, claimed=True)
 
     before = app.status(run_id=run_id)
     assert before["run"]["failure"]["code"] == "cleanup_uncertain"
@@ -390,7 +391,9 @@ def test_recover_run_preview_ends_with_its_confirm_command_and_skips_zero_counts
     """The preview lists only actions with something to act on, then the --confirm command whole."""
     config, _app, registry, store = side_effect_app(tmp_path)
     run_id = "srv-preview-command"
-    stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=True)
+    stage_dead_run(
+        store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
+    )
 
     preview = recover_run_cli(registry.state_dir, run_id)
 
@@ -426,7 +429,9 @@ def test_recover_run_repeated_after_it_settled_a_run_without_snapshot_exits_zero
     """
     config, _app, registry, store = side_effect_app(tmp_path)
     run_id = "srv-settled-repeat"
-    handle = stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=True)
+    handle = stage_dead_run(
+        store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
+    )
     reason = (
         "it has no terminal result snapshot, and none is rebuilt from the shared study, which "
         "later runs may have changed."
@@ -546,7 +551,7 @@ def test_operator_recovery_refuses_engine_lock_contention_before_signalling(
     config, _app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-recovery-lock-contention"
-    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True)
+    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True, claimed=True)
     cleanup = Mock(return_value=True)
     monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", cleanup)
     with _experiment_lock(reg.experiment):
@@ -610,7 +615,9 @@ def _stage_tracking_run(
     mark_current_format(experiment)
     study = new_phase_study(experiment, experiment.phases[0].name)
     stamp_artifact_root(study, experiment)
-    handle = stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=True)
+    handle = stage_dead_run(
+        store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
+    )
     write_unsafe_cleanup_status(
         store,
         run_id,
@@ -815,7 +822,7 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     _app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
-    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
+    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False, claimed=True)
     write_unsafe_cleanup_status(store, run_id)
     record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
     monkeypatch.setattr(
@@ -984,6 +991,7 @@ def test_operator_recovery_refuses_unverifiable_run(
         config_path=str(config),
     )
     store.create(handle)
+    claim_run_generation(handle)
     if snapshot_suffix is not None:
         store.config_snapshot_path(run_id).write_bytes(config.read_bytes() + snapshot_suffix)
     if terminal_without_evidence:

@@ -68,6 +68,7 @@ from phasesweep.mcp.errors import (
     RunLaunchUnsettledError,
     RunNamespaceMismatchError,
     RunnerExitedBeforeReceiptError,
+    RunOfAnotherProjectError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
     RunStateUnknownError,
@@ -123,6 +124,7 @@ from phasesweep.mcp.runs import (
     RunState,
     RunStore,
     handle_in_tree,
+    holds_run_generation,
     write_status_file_if_absent,
 )
 from phasesweep.mcp.snapshots import (
@@ -998,6 +1000,8 @@ class PhaseSweepMCP:
                     experiment_id,
                     busy.run_id,
                     recovery_required=busy.run_id in recovery_required_run_ids,
+                    in_original=not handle_in_tree(busy, reg.artifact_root)
+                    and holds_run_generation(busy, reg.artifact_root),
                 )
             # Read before the lock probe, so any generation claimed after this read belongs to
             # a sweep that took the lock after the probe and is newer than this run. A missing
@@ -1074,6 +1078,8 @@ class PhaseSweepMCP:
         :raises PermissionDeniedError: The run's catalog entry does not allow cancel now, or,
             once the entry has left the catalog, names another experiment's output or fails
             to load, did not at launch.
+        :raises RunOfAnotherProjectError: The run's catalog entry names a copy of the project
+            the run launched in, which still stands.
         :raises RunLaunchUnsettledError: The launch has no process identity yet.
         :raises RunNamespaceMismatchError: The runner lives in another PID namespace.
         :raises McpToolError: Cleanup needs operator recovery.
@@ -1096,16 +1102,19 @@ class PhaseSweepMCP:
             raise OutsideSweepCancelRefusedError(run_id, running=sweep.busy)
         handle = self._require_run_handle(run_id)
         # The operator's current allow.cancel decides, so a grant or a revocation reaches a live
-        # run, but only from the entry whose tree holds the run: an id since pointed at another
+        # run, but only from the entry whose tree is the run's: an id since pointed at another
         # experiment's output says nothing about this one. Such a run, like a decataloged one,
         # has no current entry and keeps its launch-time permission; an entry that failed to
         # load grants it only with that permission and while every entry with that id declares
-        # allow.cancel.
+        # allow.cancel. An entry naming a copy of the run's still-standing tree is another
+        # project's, whose catalog would stop a sweep it never started.
         unserved: Literal["gone", "failed"] | None = None
         try:
             current = registry.get(handle.experiment_id)
             if handle_in_tree(handle, current.artifact_root):
                 allowed = current.allow_cancel
+            elif holds_run_generation(handle, current.artifact_root):
+                raise RunOfAnotherProjectError(run_id, handle.experiment_id)
             else:
                 unserved, allowed = "gone", handle.allow_cancel
         except CatalogEntryInvalidError:

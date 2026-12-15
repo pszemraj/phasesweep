@@ -624,6 +624,7 @@ def _stage_foreign_run(
         cleanup_uncertain=cleanup_uncertain,
         allow_cancel=allow_cancel,
         pid_namespace=RECORDED,
+        claimed=True,
     )
     lease = hold_runner_lease(store, handle.run_id)
     if leases is None:

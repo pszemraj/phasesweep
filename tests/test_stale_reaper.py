@@ -77,7 +77,7 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.ledger_fixtures import append_journal_tail, write_fixture_config
-from tests.mcp_helpers import stage_dead_run
+from tests.mcp_helpers import stage_dead_run, write_mcp_catalog
 from tests.recovery_helpers import (
     fabricate_registered_attempt,
     fabricate_stale_trial,
@@ -583,7 +583,8 @@ def test_recovery_refuses_a_study_bound_to_another_artifact_root(
     from workdir A on the same ledger was refused at claim, so tree A is still unbound
     and its format checks pass. Recovering that run opens ``t::p`` live; without the
     per-study ownership check ``claim_ledger`` applies, it would reap B's trial. It must
-    refuse in the engine's own words instead, leaving the shared ledger untouched.
+    refuse in the engine's own words instead, leaving the shared ledger untouched. The run
+    holds no generation in tree A, so the catalog naming config A locates its project.
     """
     ledger_dir = tmp_path / "shared-ledger"
     ledger_dir.mkdir()
@@ -595,7 +596,8 @@ def test_recovery_refuses_a_study_bound_to_another_artifact_root(
     ledger_file = ledger_dir / "study.journal"
     before = ledger_file.read_bytes()
 
-    state_dir = tmp_path / "mcp-state"
+    catalog = write_mcp_catalog(tmp_path, {recovering.experiment: config_a})
+    state_dir = tmp_path / "state"
     run_id = "a-refused-run"
     stage_dead_run(
         RunStore(state_dir), run_id, config_a, recovering.experiment, cleanup_uncertain=True
@@ -603,7 +605,7 @@ def test_recovery_refuses_a_study_bound_to_another_artifact_root(
     monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *_a, **_k: True)
 
     with pytest.raises(RunRecoveryError) as excinfo:
-        recover_run(state_dir, run_id, confirm=True, emit=lambda _message: None)
+        recover_run(state_dir, run_id, confirm=True, emit=lambda _message: None, catalog=catalog)
 
     states = {trial.number: trial.state for trial in study.get_trials(deepcopy=False)}
     assert states[owned_number] == optuna.trial.TrialState.RUNNING
