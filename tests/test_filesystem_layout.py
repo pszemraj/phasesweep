@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import stat
 import subprocess
 from pathlib import Path
@@ -19,6 +21,7 @@ from phasesweep.engine.read import experiment_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.mcp.runs import RunStore
 from phasesweep.runtime.files import (
+    atomic_create_text,
     atomic_text_writer,
     atomic_write_text,
     private_atomic_write_text,
@@ -232,3 +235,21 @@ def test_stage_left_by_an_interrupted_exclusive_create_blocks_nothing(
     store = RunStore(state_dir, existing=True)
     store.create(make_run_handle(run_id="next-run", launch_state="launching"))
     assert store.get("next-run") is not None
+
+
+def test_a_record_publishes_once_on_a_filesystem_without_hard_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where ``link`` is not permitted, as on exFAT, a new record is published whole, an existing one is left as it is, and no stage remains."""
+
+    def no_hard_links(src: object, dst: object) -> None:
+        raise PermissionError(errno.EPERM, "Operation not permitted", str(src), None, str(dst))
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    record = tmp_path / "generations" / "generation.yaml"
+
+    assert atomic_create_text(record, "state: published\n")
+    assert not atomic_create_text(record, "state: failed\n")
+
+    assert record.read_text(encoding="utf-8") == "state: published\n"
+    assert [path.name for path in record.parent.iterdir()] == ["generation.yaml"]

@@ -618,6 +618,10 @@ def atomic_write_text(path: Path, text: str) -> None:
         handle.write(text)
 
 
+#: What ``link`` fails with on a filesystem that has no hard links.
+_NO_HARD_LINKS_ERRNOS = frozenset({errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+
 def _publish_new_text(
     path: Path,
     text: str,
@@ -627,14 +631,18 @@ def _publish_new_text(
 ) -> bool:
     """Stage complete text and publish it at ``path`` by hard link only if ``path`` is absent.
 
-    A crash leaves either no ``path`` or the complete one, beside at most a stray stage.
+    A crash leaves either no ``path`` or the complete one, beside at most a stray stage. A
+    filesystem without hard links, as exFAT and FAT on a portable drive are, publishes by
+    rename once ``path`` is seen absent: as complete after a crash, but two publishers in the
+    same instant are no longer told apart, which the experiment lock already rules out for
+    the records of an artifact tree.
 
     :param Path path: Destination that must not already exist.
     :param str text: Complete UTF-8 text to publish.
     :param bool private: Stage with mode ``0600`` rather than under the umask.
     :param Callable[[Path], object] | None validate: Run on the staged file; may raise to refuse.
     :return bool: True when published, False if ``path`` already exists.
-    :raises OSError: Staging, ``validate`` or the hard link fails.
+    :raises OSError: Staging, ``validate`` or publication fails.
     """
     with _staged_text(
         path,
@@ -649,6 +657,12 @@ def _publish_new_text(
             os.link(staged, path)
         except FileExistsError:
             return False
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINKS_ERRNOS:
+                raise
+            if entry_exists(path):
+                return False
+            os.replace(staged, path)
     finally:
         with contextlib.suppress(OSError):
             staged.unlink()
@@ -668,7 +682,7 @@ def atomic_create_text(
     :param str text: Complete UTF-8 text to publish.
     :param Callable[[Path], object] | None validate: Run on the staged file; may raise to refuse.
     :return bool: True when published, False if another writer already holds ``path``.
-    :raises OSError: Staging, ``validate`` or the hard link fails.
+    :raises OSError: Staging, ``validate`` or publication fails.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     return _publish_new_text(path, text, private=False, validate=validate)
