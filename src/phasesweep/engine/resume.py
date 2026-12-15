@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import optuna
 
@@ -203,7 +203,8 @@ def _load_winner(
     :raises ResumeBoundsChangedError: The current bounds or ``repeats.reduce`` require reselecting
         the winner.
     :raises TrialEvidenceMissingError: The winner's source trial evidence is missing or changed.
-    :return Winner: The accepted winner.
+    :return Winner: The accepted winner; a copy fingerprinted in the current trainer directory
+        when it was accepted in the recorded one that moved.
     """
     inherited_winners = {parent: winners[parent] for parent in phase.inherits}
     if publication is None or phase.name not in publication.winners:
@@ -226,6 +227,9 @@ def _load_winner(
     winner = publication.winners[phase.name]
 
     current_fp = fingerprint_ops._phase_fingerprint(experiment, phase, inherited_winners)
+    # The fingerprint the winner carries into this run's generation, whose snapshot names the
+    # current trainer directory.
+    carried_fp = current_fp
     stored_fp, stored_env_digest = winner.phase_fingerprint, winner.trainer_env_digest
     assert stored_fp is not None and stored_env_digest is not None, "publication decoding sets both"
     previous: Experiment | None = None
@@ -334,6 +338,12 @@ def _load_winner(
             remediation=step,
         )
     evidence_ops._verify_winner_evidence(experiment, phase, winner)
+    if stored_fp != carried_fp:
+        # Accepted in the trainer directory it moved from. A later resume judges the winner in
+        # the directory named by the snapshot of the generation it is carried into, the current
+        # one, so it carries that directory's fingerprint, as the studies record the move. Only
+        # the run that publishes writes this copy; a check before it discards it.
+        return replace(winner, phase_fingerprint=carried_fp)
     return winner
 
 

@@ -500,6 +500,43 @@ def test_a_project_moved_away_from_its_outside_workdir_continues_and_says_so_onc
     assert "Trainer directory moved" not in again and "nothing to run" in again
 
 
+#: A second phase, inheriting the depth winner, appended to the phases list that ends a config.
+_CHILD_PHASE = """\
+  - name: lr
+    gpu_policy: none
+    inherits: [depth]
+    n_trials: 2
+    sampler: {type: random, seed: 0}
+    search_space:
+      optimizer.lr: {type: float, low: 0.0001, high: 0.001, log: true}
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("execution", ["cwd: .", "inherit_env: none"], ids=["set", "unset"])
+def test_a_winner_carried_past_a_moved_trainer_directory_stays_usable(
+    tmp_path: Path, execution: str
+) -> None:
+    """A ``--from-phase`` run after the trainer directory moved carries the skipped winner under the new directory, so every later ``--from-phase`` run accepts it."""
+    old = tmp_path / "a" / "proj"
+    config = _project(
+        old, tmp_path / "gate", execution=execution, workdir=str(tmp_path / "data" / "runs")
+    )
+    config.write_text(config.read_text(encoding="utf-8") + _CHILD_PHASE, encoding="utf-8")
+    _ok(_phasesweep(old, "run", str(config)))
+    new = tmp_path / "b" / "proj"
+    new.parent.mkdir()
+    old.rename(new)
+    resume = ("run", "experiment.yaml", "--from-phase", "lr", "--set", "phases[lr].n_trials=3")
+
+    first = _ok(_phasesweep(new, *resume))
+    again = _ok(_phasesweep(new, *resume))
+
+    assert first.count(_trainer_notice(old, new)) == 1 and "1 trial to run" in first
+    assert "depth skipped: using its validated earlier winner" in again
+    assert "nothing to run" in again and "already publishes these winners" in again
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("reuse_old_path", [False, True], ids=["vacant", "reused"])
 def test_status_uses_the_trainer_directory_a_confirmed_prune_recorded(
