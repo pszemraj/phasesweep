@@ -473,8 +473,8 @@ def test_second_workdir_is_rejected_and_leaves_the_bound_root_untouched(tmp_path
     assert str(_experiment_dir(moved)) in message
     assert excinfo.value.action is OperatorAction.FIX_CONFIG
     assert excinfo.value.remediation == (
-        "Restore the `workdir` and `experiment` that give the recorded artifact root, or "
-        f"{FRESH_STUDY}."
+        "Restore the `workdir`, `experiment` and `storage` of the sweep at the recorded "
+        f"artifact root, or {FRESH_STUDY}."
     )
     assert tree_snapshot(bound_root) == before
     for phase in bound.phases:

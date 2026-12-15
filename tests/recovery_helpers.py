@@ -349,16 +349,20 @@ class PhasesweepRuns:
         self.spawned: list[subprocess.Popen[bytes]] = []
         self.log = root / "runs.log"
 
-    def spawn(self, config: Path, *options: str) -> subprocess.Popen[bytes]:
+    def spawn(
+        self, config: Path, *options: str, cwd: Path | None = None
+    ) -> subprocess.Popen[bytes]:
         """Start ``phasesweep run`` on ``config`` as its own session.
 
         :param Path config: Config to run.
         :param str options: Further ``run`` arguments, such as ``--set`` assignments.
+        :param Path | None cwd: Directory the run starts in, defaults to the test's own.
         :return subprocess.Popen[bytes]: The run.
         """
         with self.log.open("a") as handle:
             proc = subprocess.Popen(
                 [str(console_script("phasesweep")), "run", str(config), *options],
+                cwd=cwd,
                 stdin=subprocess.DEVNULL,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
@@ -376,6 +380,7 @@ class PhasesweepRuns:
         sig: signal.Signals,
         *options: str,
         waiting_for: str,
+        cwd: Path | None = None,
     ) -> None:
         """Run ``config`` until ``ready()`` holds, then stop the run with ``sig``.
 
@@ -388,8 +393,9 @@ class PhasesweepRuns:
         :param signal.Signals sig: ``SIGINT``, ``SIGHUP``, ``SIGTERM`` or ``SIGKILL``.
         :param str options: Further ``run`` arguments, such as ``--set`` assignments.
         :param str waiting_for: What ``ready`` waits for, for the failure message.
+        :param Path | None cwd: Directory the run starts in, defaults to the test's own.
         """
-        proc = self.spawn(config, *options)
+        proc = self.spawn(config, *options, cwd=cwd)
         deadline = time.monotonic() + _WAIT_SECONDS
         while not ready():
             if proc.poll() is not None:

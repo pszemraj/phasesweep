@@ -132,6 +132,17 @@ def _trainer_directory_identity(experiment: Experiment) -> str:
     return str(directory)
 
 
+def _named_trainer_directory(experiment: Experiment, identity: str) -> Path:
+    """Return the directory a trainer-directory name stands for under the current config.
+
+    :param Experiment experiment: The experiment, whose project directory anchors a relative name.
+    :param str identity: The name, as :func:`_trainer_directory_identity` gives it.
+    :return Path: The absolute name as it is, or the relative one under the project directory.
+    """
+    path = Path(identity)
+    return path if path.is_absolute() else project_directory(experiment) / path
+
+
 def with_trainer_directory(experiment: Experiment, identity: str) -> Experiment:
     """Return the experiment with its trainer directory set to one a study identity names.
 
@@ -139,9 +150,7 @@ def with_trainer_directory(experiment: Experiment, identity: str) -> Experiment:
     :param str identity: The name, as :func:`_trainer_directory_identity` gives it.
     :return Experiment: A copy whose trainer directory has that name.
     """
-    directory = (
-        identity if Path(identity).is_absolute() else str(project_directory(experiment) / identity)
-    )
+    directory = str(_named_trainer_directory(experiment, identity))
     execution = experiment.execution.model_copy(update={"cwd": directory})
     return experiment.model_copy(update={"execution": execution})
 
@@ -149,21 +158,22 @@ def with_trainer_directory(experiment: Experiment, identity: str) -> Experiment:
 def moved_trainer_directory(experiment: Experiment, recorded: object) -> str | None:
     """Name a recorded trainer directory that was moved, renamed or deleted since it was recorded.
 
-    A recorded absolute directory follows a move when it no longer exists or still resolves
-    to the current directory under its old spelling on a case-insensitive filesystem. An
-    existing different directory is another start. A relative name follows the project by
-    itself and is never a move.
+    A recorded name, absolute or relative to the project directory, follows a move when the
+    directory it names no longer exists, or still resolves to the current directory under its
+    old spelling on a case-insensitive filesystem. A relative name changes when the trainer
+    directory moved apart from the workdir, as a renamed project beside its workdir does. An
+    existing different directory is another start.
 
     :param Experiment experiment: The current config.
     :param object recorded: The trainer directory a record names, as
         :func:`_trainer_directory_identity` gave it.
-    :return str | None: The recorded directory when it moved, else ``None``.
+    :return str | None: The recorded name when it moved, else ``None``.
     """
-    if not isinstance(recorded, str) or not Path(recorded).is_absolute():
+    if not isinstance(recorded, str):
         return None
     if recorded == _trainer_directory_identity(experiment):
         return None
-    directory = Path(recorded)
+    directory = _named_trainer_directory(experiment, recorded)
     if directory.exists():
         try:
             if not directory.samefile(trainer_directory(experiment)):
@@ -191,13 +201,14 @@ def judged_as_recorded(experiment: Experiment, recorded: object) -> Experiment:
 def trainer_moved_notice(recorded: str, experiment: Experiment) -> str:
     """Say once that a study's trainer directory moved and the study now records the new one.
 
-    :param str recorded: The directory the study recorded.
+    :param str recorded: The directory the study recorded, absolute or relative to the project
+        directory.
     :param Experiment experiment: The current config, naming the new directory.
-    :return str: The notice.
+    :return str: The notice, naming both directories absolutely.
     """
     return (
-        f"Trainer directory moved from {recorded} to {trainer_directory(experiment)}; "
-        "the study now records the new place."
+        f"Trainer directory moved from {_named_trainer_directory(experiment, recorded)} to "
+        f"{trainer_directory(experiment)}; the study now records the new place."
     )
 
 
