@@ -500,16 +500,18 @@ class ExperimentBusyError(McpToolError):
             super().__init__(f"experiment {experiment_id!r} is busy. {EXPERIMENT_LOCK_HELD}")
             return
         if in_original:
-            # The copy shares the state directory, which runs one sweep per experiment id.
+            # The state directory, shared with the original or copied from it, records the
+            # original's run, and runs one sweep per experiment id.
             then = (
-                f"That run needs operator recovery: ask the operator to {recover_run_step(run_id)}."
+                "This server's record of it needs operator recovery: ask the operator to "
+                f"{recover_run_step(run_id)}."
                 if recovery_required
                 else "Wait for it to end with await_run before launching here."
             )
             super().__init__(
-                f"experiment {experiment_id!r} already has a running sweep (run_id {run_id!r}) "
+                f"experiment {experiment_id!r} has an unfinished run (run_id {run_id!r}) "
                 f"in the project it was launched in; entry {experiment_id!r} names a copy of that "
-                f"project, which shares this server's state directory. {then}"
+                f"project, and this server's state directory records that run. {then}"
             )
             return
         if recovery_required:
