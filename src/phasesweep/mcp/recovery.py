@@ -14,6 +14,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import (
     _check_published_phase_studies,
     _check_study_artifact_root,
+    refuse_copy_of_running_sweep,
 )
 from phasesweep.engine.cleanup import RecoveryPass
 from phasesweep.engine.errors import (
@@ -647,9 +648,9 @@ def _load_recovery_studies(
     :param _RecoveryNeeds needs: Recovery decisions that may require published-history checks.
     :param bool confirm: The caller holds the experiment lock for a confirmed
         recovery, so a partial final journal record may be repaired.
-    :raises RunRecoveryError: The ledger is refused, a phase study belongs to
-        another artifact root, or required storage or published studies cannot
-        be read.
+    :raises RunRecoveryError: The ledger is refused, the tree is a copy of one whose sweep is
+        running, a phase study belongs to another artifact root, or required storage or
+        published studies cannot be read.
     :return tuple[ValidatedLedger, dict[str, tuple[optuna.Study, ...]]]: The validated ledger,
         and every loadable study of each phase, oldest first, keyed by phase name.
     """
@@ -658,6 +659,7 @@ def _load_recovery_studies(
     recovery_step = " Repair the storage ledger, then run the same recover-run command again."
     try:
         ledger = validate_ledger(config)
+        refuse_copy_of_running_sweep(config, ledger.recorded_root)
         if confirm:
             repair_incomplete_journal_record(ledger)
         loaded_studies = open_existing_studies(ledger)
@@ -782,7 +784,7 @@ def _recover_trial_evidence(
     ):
         # Publication records trainer cleanup before mirroring. A hard exit during the
         # mirror can leave a tracking operation registered under this run.
-        validate_ledger(config)
+        refuse_copy_of_running_sweep(config, validate_ledger(config).recorded_root)
         recovery.registry(tracking_only=True, generation_id=run_id)
         evidence.registered_attempts_reconciled = len(recovery.registered)
     if confirm and needs.stored_snapshot is not None:

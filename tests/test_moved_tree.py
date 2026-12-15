@@ -44,19 +44,21 @@ def _config_text(
     execution: str = "cwd: .",
     env: str = "",
     workdir: str = "./runs",
+    phase: str = "depth",
 ) -> str:
     """Spell a config that names its tree, trainer and ledger relative to itself.
 
     :param str experiment: Experiment name.
-    :param str storage: The ``storage`` value.
+    :param str storage: The ``storage`` value as YAML, so ``null`` keeps no ledger.
     :param str execution: The body of the ``execution`` block, one line.
     :param str env: Extra top-level YAML, such as an ``env`` block.
     :param str workdir: The ``workdir`` value, defaults to ``./runs`` beside the config.
+    :param str phase: The one phase's name, defaults to ``depth``.
     :return str: The YAML text.
     """
     return f"""\
 experiment: {experiment}
-storage: "{storage}"
+storage: {storage}
 provenance: {{revision: moved-tree-v1}}
 workdir: {workdir}
 execution: {{{execution}}}
@@ -76,7 +78,7 @@ metric:
     checkpoint: toy_formula
     expected_step: 100
 phases:
-  - name: depth
+  - name: {phase}
     gpu_policy: none
     n_trials: 2
     sampler: {{type: random, seed: 0}}
@@ -329,13 +331,22 @@ def test_a_copied_tree_with_its_own_journal_continues_as_a_fork(tmp_path: Path) 
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "storage,phase,fork",
+    [
+        ("auto", "depth", "RERUN of trial 1"),
+        ("null", "depth", "2 trials to run"),
+        ("auto", "width", "2 trials to run"),
+    ],
+    ids=["journal", "storage-null", "renamed-phase"],
+)
 def test_a_copy_of_a_tree_whose_sweep_is_running_is_refused_until_that_sweep_stops(
-    tmp_path: Path, runs: PhasesweepRuns
+    tmp_path: Path, runs: PhasesweepRuns, storage: str, phase: str, fork: str
 ) -> None:
-    """While a sweep runs in the original, a copy with its journal inside refuses ``run`` and ``prune --confirm`` without stopping that sweep's trainer or writing its records, then forks once the sweep ends."""
+    """While a sweep runs in the original, a copy refuses ``run`` and ``prune --confirm`` without stopping that sweep's trainer or writing its records, whether or not its config loads a copied study, then forks once the sweep ends."""
     gate = tmp_path / "gate"
     original = tmp_path / "proj"
-    config = _project(original, gate)
+    config = _project(original, gate, storage=storage)
     (gate / "hold-1").touch()
     live = runs.spawn(config)
     deadline = time.monotonic() + 60
@@ -344,17 +355,22 @@ def test_a_copy_of_a_tree_whose_sweep_is_running_is_refused_until_that_sweep_sto
         time.sleep(0.05)
     copy = tmp_path / "copy"
     shutil.copytree(original, copy)
+    (copy / "experiment.yaml").write_text(
+        _config_text(storage=storage, phase=phase), encoding="utf-8"
+    )
     tree = copy / "runs" / "t"
     records = {
-        name: (tree / name).read_bytes() for name in ("study.journal", "artifact_root_binding.json")
+        path: path.read_bytes()
+        for path in (tree / "study.journal", tree / "artifact_root_binding.json")
+        if path.exists()
     }
     concurrent = ("--set", "allow_concurrent_sweeps=true")
     # One trial, so the separate study's trial 1 is not held at the original's gate.
-    one_trial = ("--set", "experiment=u", "--set", "phases[depth].n_trials=1")
+    one_trial = ("--set", "experiment=u", "--set", f"phases[{phase}].n_trials=1")
 
     claimed = _refused(_phasesweep(copy, "run", "experiment.yaml", *concurrent))
     pruned = _refused(_phasesweep(copy, "prune", "experiment.yaml", "--confirm"))
-    unchanged = {name: (tree / name).read_bytes() for name in records}
+    unchanged = {path: path.read_bytes() for path in records}
     separate = _ok(_phasesweep(copy, "run", "experiment.yaml", *concurrent, *one_trial))
     (gate / "hold-1").unlink()
     assert live.wait(timeout=60) == 0, runs.log.read_text()
@@ -362,14 +378,14 @@ def test_a_copy_of_a_tree_whose_sweep_is_running_is_refused_until_that_sweep_sto
 
     refusal = (
         f"A sweep is running in artifact root '{original / 'runs' / 't'}', which this tree was "
-        "copied from, and this copy's ledger names that sweep's running trainers. fix: Rerun "
+        "copied from, so this copy's records may name that sweep's running trainers. fix: Rerun "
         "here once that sweep has stopped, or set a new `experiment` name"
     )
     assert refusal in claimed and refusal in pruned
-    assert unchanged == records
+    assert tree / "artifact_root_binding.json" in records and unchanged == records
     assert "INTERRUPTED" not in runs.log.read_text()
     assert "1 trial to run" in separate
-    assert "RERUN of trial 1" in forked
+    assert fork in forked
     assert _bound_root(copy) == str(copy / "runs" / "t")
 
 

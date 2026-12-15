@@ -329,6 +329,36 @@ def _sweep_running_in(root: str) -> bool:
         return True
 
 
+def refuse_copy_of_running_sweep(experiment: Experiment, recorded_root: str | None) -> None:
+    """Refuse to write to or recover in a copy of a tree while a sweep runs in that tree.
+
+    A copy taken while that sweep runs holds attempt records, and any ledger, naming its
+    running trainers as the copy's own interrupted attempts, which recovering them would stop.
+    A copy taken while the original was idle is refused too, since telling the two apart needs
+    every copied study and the attempt registry read before the claim. The copy carries its
+    original's binding until a write records its own, so the binding names the original
+    whatever studies the config loads, or with no ledger at all. That write passes this
+    refusal and moves the binding last (:func:`phasesweep.engine.ledger._record_roots`), so
+    once the binding names the copy, its records name no running sweep's trainers.
+
+    :param Experiment experiment: Config presenting the tree.
+    :param str | None recorded_root: The root the tree's binding records, from
+        :func:`_check_artifact_root_binding`.
+    :raises ArtifactRootConflictError: A process holds the experiment lock of the tree still
+        standing at the recorded root.
+    """
+    offered = _artifact_root_identity(experiment)
+    if recorded_root is None or recorded_root == offered:
+        return
+    if _tree_still_at(recorded_root, offered) and _sweep_running_in(recorded_root):
+        raise ArtifactRootConflictError(
+            f"A sweep is running in artifact root {recorded_root!r}, which this tree was copied "
+            "from, so this copy's records may name that sweep's running trainers.",
+            action=OperatorAction.RETRY,
+            remediation=f"Rerun here once that sweep has stopped, or {FRESH_STUDY}.",
+        )
+
+
 def _check_study_artifact_root(
     study: optuna.Study, experiment: Experiment, *, bound: bool
 ) -> StudyRoot:
@@ -336,18 +366,17 @@ def _check_study_artifact_root(
 
     A study records the root it publishes into. A different one is this tree before a move,
     or a copy taken over as a sweep of its own, when the ledger lies inside the tree, which
-    only this tree reaches. While a sweep runs in the tree still at the recorded root, the
-    copied ledger names that sweep's running trainers, which this tree's first write would
-    stop, so the copy waits for it. A different root is also a move when the tree presenting
-    the study is bound and no tree is left at the recorded root. Otherwise two trees claim
-    one ledger.
+    only this tree reaches; a copy whose original's sweep is running was refused already
+    (:func:`refuse_copy_of_running_sweep`). A different root is also a move when the tree
+    presenting the study is bound and no tree is left at the recorded root. Otherwise two
+    trees claim one ledger.
 
     :param optuna.Study study: Phase study whose recorded root is checked.
     :param Experiment experiment: Config supplying the artifact root.
     :param bool bound: Whether the tree presenting the study holds its binding.
     :return StudyRoot: How the recorded root relates to this config's tree.
-    :raises ArtifactRootConflictError: The study records another tree's root, a sweep runs in
-        the tree this one was copied from, or the study holds trials but records no root.
+    :raises ArtifactRootConflictError: The study records another tree's root, or holds trials
+        but records no root.
     """
     if ARTIFACT_ROOT_ATTR not in study.user_attrs:
         trial_count = len(study.get_trials(deepcopy=False))
@@ -361,16 +390,9 @@ def _check_study_artifact_root(
     recorded = study.user_attrs[ARTIFACT_ROOT_ATTR]
     if recorded == offered:
         return "bound"
-    if isinstance(recorded, str) and ledger_in_tree(experiment):
-        if _tree_still_at(recorded, offered) and _sweep_running_in(recorded):
-            raise ArtifactRootConflictError(
-                f"A sweep is running in artifact root {recorded!r}, which this tree was copied "
-                "from, and this copy's ledger names that sweep's running trainers.",
-                action=OperatorAction.RETRY,
-                remediation=f"Rerun here once that sweep has stopped, or {FRESH_STUDY}.",
-            )
-        return "moved"
-    if isinstance(recorded, str) and bound and not _tree_still_at(recorded, offered):
+    if isinstance(recorded, str) and (
+        ledger_in_tree(experiment) or (bound and not _tree_still_at(recorded, offered))
+    ):
         return "moved"
     raise ArtifactRootConflictError(
         f"Study {study.study_name!r} publishes into artifact root {recorded!r}, but this "

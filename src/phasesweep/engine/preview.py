@@ -27,6 +27,7 @@ from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
     _check_published_phase_studies,
     _check_study_artifact_root,
+    refuse_copy_of_running_sweep,
 )
 from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
 from phasesweep.engine.errors import (
@@ -357,17 +358,18 @@ def _preview_ledger(
     :param Experiment experiment: Parsed experiment being previewed.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param bool active: Whether another operation held the experiment lock when probed.
-    :raises PhaseSweepError: A launch would refuse the recorded studies.
+    :raises PhaseSweepError: A launch would refuse the tree or the recorded studies.
     :return RecordedStudies | None: Each phase's studies and plans, or ``None`` if unreadable.
     """
+    recorded_root = _check_artifact_root_binding(experiment)
+    refuse_copy_of_running_sweep(experiment, recorded_root)
     recorded = _read_recorded_phases(experiment, active=active)
     if recorded is None:
         return None
     studies = recorded.studies
     _check_published_phase_studies(experiment, studies, from_phase=from_phase)
-    bound = _check_artifact_root_binding(experiment) is not None
     for bound_study in (study for every in studies.values() for study in every):
-        _check_study_artifact_root(bound_study, experiment, bound=bound)
+        _check_study_artifact_root(bound_study, experiment, bound=recorded_root is not None)
     resume_ops._preflight_missing_reached_phase_environments(
         experiment, studies, from_phase=from_phase
     )

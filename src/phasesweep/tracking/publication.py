@@ -1532,8 +1532,8 @@ def sync_tracking(
         or a local record is unreadable.
     :raises TrackingTargetUnavailableError: The target check refused summary creation or a
         creation search at a changed address.
-    :raises ArtifactRootConflictError: The tree records another owner or another format;
-        nothing is written.
+    :raises ArtifactRootConflictError: The tree records another owner or another format, or is
+        a copy of one whose sweep is running; nothing is written.
     :raises StudySchemaMismatchError: The ledger holds unsupported study state; nothing is written.
     :raises StudyStorageUnavailableError: An unbound tree's ledger cannot be inspected.
     :raises ProcessCleanupUncertainError: A tracking worker's cleanup is uncertain.
@@ -1542,6 +1542,7 @@ def sync_tracking(
     :return dict[str, int]: Remaining pending and delivered counts in that scope.
     """
     from phasesweep.config.common import _validate_safe_name
+    from phasesweep.engine.artifact_roots import refuse_copy_of_running_sweep
     from phasesweep.engine.cleanup import RecoveryPass
     from phasesweep.engine.ledger import validate_ledger
     from phasesweep.engine.locking import _experiment_lock
@@ -1560,6 +1561,7 @@ def sync_tracking(
     with signal_handler_scope(), _experiment_lock(experiment):
         # Refuse a tree this checkout cannot own before anything here writes to it.
         ledger = validate_ledger(experiment)
+        refuse_copy_of_running_sweep(experiment, ledger.recorded_root)
         # A later run registers its own workers even when they send an earlier run's records.
         RecoveryPass(experiment, confirm=True).registry(tracking_only=True)
         root = tracking_root(experiment)
