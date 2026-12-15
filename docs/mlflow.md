@@ -160,7 +160,7 @@ Creation searches generation and attempt identity tags before sending a request.
 
 A rebuilt delivery retains the generation's original timestamp and cannot replace a newer reading's shared state. See [how PhaseSweep reconstructs published and interrupted runs](invariants.md#30-managed-run-status-follows-the-retained-attempt-outcome).
 
-Restore a malformed delivery record before retrying its outcome. It stops a run's batch before the first request. Training and individual attempt uploads can continue. `sync-tracking --generation` reads the attempt records in scope and sends valid ones before reporting a refusal. See the [tracking output layout](runtime.md#output-layout) for records and cleanup receipts.
+Restore a malformed delivery record before retrying its outcome. It stops a run's batch before the first request. Training and individual attempt uploads can continue. `sync-tracking --generation` reads the attempt records in scope, and a malformed one there stops it before the first request. See the [tracking output layout](runtime.md#output-layout) for records and cleanup receipts.
 
 ## Databricks status
 
