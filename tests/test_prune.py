@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
 import re
 import stat
+import time
 import uuid
 from pathlib import Path
 from unittest.mock import patch
@@ -39,8 +41,9 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
+    _trial_attempt_dir,
 )
-from phasesweep.errors import PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
     JsonEnvelopeExtractor,
@@ -50,6 +53,7 @@ from phasesweep.evidence.models import (
     RequiredFileGate,
 )
 from phasesweep.prune_report import _render_prune_plan
+from phasesweep.runtime.process import read_attempt_lifecycle
 from tests.conftest import (
     add_synthetic_trial,
     addressed_phase_study,
@@ -65,6 +69,7 @@ from tests.conftest import (
 )
 from tests.ledger_fixtures import tree_changes, tree_snapshot
 from tests.plan_helpers import plan_lines
+from tests.recovery_helpers import runner_once
 
 pytestmark = pytest.mark.integration
 
@@ -319,6 +324,7 @@ def test_two_measured_studies_of_one_reading_name_their_winners_by_study(tmp_pat
         experiment,
         experiment.phases[0],
         [current, earlier],
+        [current, earlier],
         prune_ops._recorded_winner_directories(experiment, []),
         set(),
         [],
@@ -382,6 +388,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     plan = prune_ops._phase_plan(
         experiment,
         experiment.phases[0],
+        [study, sibling],
         [study, sibling],
         prune_ops._recorded_winner_directories(experiment, []),
         set(),
@@ -1240,6 +1247,12 @@ def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(
             with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
                 attempt(edited)
             assert str(refused.value) == refusal
+    # The run in progress may be the one that re-reads them, so the preview waits for it.
+    with _experiment_lock(edited), pytest.raises(prune_ops.PruneRefusedError) as waiting:
+        prune_ops.plan_prune(edited, active=True)
+    assert str(waiting.value) == refusal
+    assert waiting.value.action is OperatorAction.RETRY
+    assert waiting.value.remediation == "Run prune again once the active run ends."
     assert all(directory.is_dir() for directory in directories.values())
 
     assert run_experiment(edited)["p"].metric == -3
@@ -1386,6 +1399,110 @@ def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
     assert run_experiment(corrected)["child"].metric == 0
     _prune(corrected)
     assert run_experiment(corrected)["child"].metric == 0
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["idle", "during a run"])
+def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    busy: bool,
+) -> None:
+    """A trainer that finished after its runner was killed holds a score only the next run reads.
+
+    The runner is killed while trial 0 trains and after trials 1 and 2 complete; trial 0 and
+    trial 3 finish afterwards. A corrected goal and a new checkpoint gate make the next run
+    re-read every trial and select trial 1. Prune and its preview refuse, as the dry run does,
+    naming the phase and deleting nothing, and after the run they name prune keeps its winner.
+    While another operation holds the lock, the preview says that operation has yet to read the
+    result and exits 75 to be run again, instead of naming a run that would be refused.
+    """
+    release, later = tmp_path / "release", tmp_path / "later"
+    write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, os, time
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", type=Path, required=True)
+        ap.add_argument("--x", type=int, required=True)
+        args = ap.parse_args()
+        trial = int(os.environ["PHASESWEEP_TRIAL_ID"])
+        if trial == 3:
+            Path({str(later)!r}).touch()
+        while trial in (0, 3) and not Path({str(release)!r}).exists():
+            time.sleep(0.02)
+        args.out.write_text(json.dumps({{"loss": [4.0, 1.0, 2.0, 3.0][trial]}}))
+        (args.out.parent / "ckpt.bin").write_bytes(b"w")
+        """,
+    )
+    grid = _experiment(
+        tmp_path,
+        n_trials=4,
+        n_jobs=2,
+        gpu_policy="none",
+        allow_no_gpu_isolation=True,
+        search_space={"x": IntParam(type="int", low=0, high=3)},
+        sampler=Sampler(type="grid", seed=0),
+    )
+    original = grid.model_copy(
+        update={"metric": grid.metric.model_copy(update={"goal": "maximize"})}
+    )
+    with runner_once(write_experiment_config(tmp_path / "experiment.yaml", original), later):
+        pass  # killed: each guardian, in a session of its own, still records its trainer's exit
+    release.touch()
+    rows = _rows(original)
+    assert [row.state.name for row in rows] == ["RUNNING", "COMPLETE", "COMPLETE", "RUNNING"]
+    for row in (rows[0], rows[3]):
+        attempt_dir = _trial_attempt_dir(row, _experiment_dir(original))
+        assert attempt_dir is not None
+        deadline = time.monotonic() + 15
+        while (
+            lifecycle := read_attempt_lifecycle(
+                attempt_dir, expected_attempt_id=str(row.user_attrs[ATTEMPT_ID_ATTR])
+            )
+        ) is None or lifecycle.state != "exited":
+            assert time.monotonic() < deadline, "the guardian never recorded the exit"
+            time.sleep(0.05)
+    gated = original.phases[0].model_copy(
+        update={"gates": [RequiredFileGate(type="required_file", path="ckpt.bin")]}
+    )
+    corrected = original.model_copy(update={"phases": [gated], "metric": grid.metric})
+    directories = sorted(_experiment_dir(corrected).glob("p/trial_*"))
+    assert len(directories) == 4
+
+    with pytest.raises(PhaseSweepError, match="completed trainer evidence awaiting recovery"):
+        run_experiment(corrected, dry_run=True)
+    for attempt in (prune_ops.plan_prune, _prune):
+        with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+            attempt(corrected)
+        assert str(refused.value) == (
+            "Phase 'p' has a trial whose training finished and whose result no run has read "
+            "yet, so prune cannot tell which trial the next run selects."
+        )
+        assert refused.value.remediation == "Run this config first, then prune."
+    config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
+    with _experiment_lock(corrected) if busy else contextlib.nullcontext():
+        assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == (75 if busy else 1)
+    reported = capsys.readouterr().err.splitlines()
+    if busy:
+        assert reported[-2:] == [
+            "phasesweep: Phase 'p' has a trial whose training finished and whose result the "
+            "active operation has not read yet, so prune cannot tell which trial the next run "
+            "selects.",
+            "fix: Run prune again once the active run has recorded that trial's result, which "
+            "`phasesweep status --trials` with the same config shows.",
+        ]
+    else:
+        assert reported[-2:] == [
+            "fix: Run this config first, then prune.",
+            f"phasesweep run {config}",
+        ]
+    assert sorted(_experiment_dir(corrected).glob("p/trial_*")) == directories
+
+    assert run_experiment(corrected)["p"].trial_number == 1
+    assert _directory(rows[1]) not in {entry.path for entry in _prune(corrected).deletions}
+    assert run_experiment(corrected)["p"].metric == 1
 
 
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:

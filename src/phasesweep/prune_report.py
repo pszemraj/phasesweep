@@ -176,11 +176,14 @@ def prune_command(
     :param str config: The config path as typed.
     :param str command: The shell-quoted ``prune ... --confirm`` command.
     :param str rerun: The shell-quoted ``run`` command for the same config.
-    :param bool | None busy: Whether a run holds the experiment's lock, for the report.
+    :param bool | None busy: Whether a run holds the experiment's lock, for the report and for
+        the step of a refusal that waits on a run.
     :param bool confirm: Delete the directories instead of only reporting them.
     :raises ExperimentLockBusyError: With ``confirm``, another operation holds the lock.
     :raises PruneReadingChangedError: The next run of this config re-reads finished trials; the
         step ends with ``rerun`` on its own line.
+    :raises PhaseSweepError: While a run holds the lock, the same wait, whose step is to prune
+        again after that run.
     """
     width, color = prose_width(sys.stdout), use_color(sys.stdout)
 
@@ -206,7 +209,7 @@ def prune_command(
 
     try:
         if not confirm:
-            show(plan_prune(experiment))
+            show(plan_prune(experiment, active=busy is True))
             return
         plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
     except PruneReadingChangedError as exc:

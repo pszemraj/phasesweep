@@ -28,7 +28,7 @@ from phasesweep.engine.artifact_roots import (
     _check_published_phase_studies,
     _check_study_artifact_root,
 )
-from phasesweep.engine.cleanup import project_stale_trials
+from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     ReplayWithoutFeasibleTrialError,
@@ -235,14 +235,8 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
     for phase in experiment.phases:
         projected = project_stale_trials(experiment, phase.name, studies[phase.name])
         if projected.evidence_pending and active:
-            raise PhaseSweepError(
-                f"Phase {phase.name!r} has a trial whose training finished and whose result the "
-                "active operation has not read yet, so the dry run cannot count its trials.",
-                action=OperatorAction.RETRY,
-                remediation=(
-                    "Run the dry run again once the active run has recorded that trial's result, "
-                    "which `phasesweep status --trials` with the same config shows."
-                ),
+            raise unread_result_refusal(
+                phase.name, command="the dry run", unable="cannot count its trials"
             )
         if projected.evidence_pending:
             raise PhaseSweepError(

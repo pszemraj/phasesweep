@@ -34,6 +34,7 @@ from phasesweep.config.io import describe_validation_error, load_experiment_byte
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import selection_bounds
+from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
 from phasesweep.engine.errors import PublicationIntegrityError, StudyFingerprintMismatchError
 from phasesweep.engine.evidence import (
     _preserve_shared_measurements,
@@ -408,6 +409,7 @@ def _read_rows(
     experiment: Experiment,
     phase: Phase,
     studies: Sequence[optuna.Study],
+    recovered: Sequence[optuna.Study],
     configs: Sequence[Experiment],
 ) -> _PhaseRows:
     """Collect which directories each study's rows name, owe work in, or select.
@@ -415,6 +417,8 @@ def _read_rows(
     :param Experiment experiment: Current config, whose phase target and bounds apply.
     :param Phase phase: The phase.
     :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
+    :param Sequence[optuna.Study] recovered: The same studies, in the same order, as the next
+        run's recovery leaves them, which its selection reads.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
     :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
@@ -452,7 +456,7 @@ def _read_rows(
         )
         <= 1
     )
-    for study, reading in zip(studies, readings, strict=True):
+    for study, settled, reading in zip(studies, recovered, readings, strict=True):
         key = current if reading is None else json_text(reading)
         # An interrupted re-read can commit rows before claiming a generation.
         # A shorter snapshot cannot supply the bounds for an interrupted extension.
@@ -488,7 +492,7 @@ def _read_rows(
             ):
                 found.gate_values.setdefault(attempt_id, set()).update(values)
         for config in rank_with:
-            ranking = rank_study(study, config, config.phase(phase.name))
+            ranking = rank_study(settled, config, config.phase(phase.name))
             if key == current:
                 label = "current winner" if one_current else f"winner of study {study.study_name}"
             elif config is experiment:
@@ -535,6 +539,7 @@ def _phase_plan(
     experiment: Experiment,
     phase: Phase,
     studies: Sequence[optuna.Study],
+    recovered: Sequence[optuna.Study],
     winners: Mapping[str, str],
     kept_links: set[Path],
     configs: Sequence[Experiment],
@@ -546,6 +551,7 @@ def _phase_plan(
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
+    :param Sequence[optuna.Study] recovered: Those studies as the next run's recovery leaves them.
     :param Mapping[str, str] winners: Generation of a winner record naming each directory.
     :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
@@ -553,7 +559,7 @@ def _phase_plan(
     :return PhasePrune: The phase's entries and leftovers.
     """
     phase_dir = _phase_dir(experiment, phase.name)
-    found = _read_rows(experiment, phase, studies, configs)
+    found = _read_rows(experiment, phase, studies, recovered, configs)
     if adopted is not None and found.unresolved is None:
         ranking = rank_study(adopted, experiment, phase)
         # The projection renumbers the rows it takes from each source study.
@@ -657,6 +663,44 @@ def _phase_plan(
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
 
 
+def _recovered_studies(
+    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]], *, active: bool
+) -> dict[str, Sequence[optuna.Study]]:
+    """Settle each configured phase's stale rows in memory, as the next run's recovery does before it selects.
+
+    The dry run plans from the same projection. A row its run left RUNNING can hold a draw
+    position the next run adopts past, so judging the capture as it stands would cut the
+    carried trials short at that row.
+
+    :param Experiment experiment: Current config, naming the artifact root of the attempt records.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase from the
+        prune's ledger capture.
+    :param bool active: Whether another operation holds the experiment's lock, which then reads
+        any finished trainer's result itself.
+    :raises PruneReadingChangedError: A trainer finished and no run has read its result, so
+        only that run knows the score that may win.
+    :raises PhaseSweepError: The same, while the active operation has yet to read it.
+    :raises ProcessCleanupUncertainError: A stale trial's lifecycle record is unreadable.
+    :return dict[str, Sequence[optuna.Study]]: Every phase's studies, the configured phases'
+        with their stale rows settled.
+    """
+    recovered = dict(studies)
+    for phase in experiment.phases:
+        projection = project_stale_trials(experiment, phase.name, studies[phase.name])
+        if projection.evidence_pending and active:
+            raise unread_result_refusal(
+                phase.name, command="prune", unable="cannot tell which trial the next run selects"
+            )
+        if projection.evidence_pending:
+            raise PruneReadingChangedError(
+                f"Phase {phase.name!r} has a trial whose training finished and whose result no "
+                "run has read yet, so prune cannot tell which trial the next run selects.",
+                remediation="Run this config first, then prune.",
+            )
+        recovered[phase.name] = projection.studies
+    return recovered
+
+
 def _project_carried_readings(
     experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
 ) -> dict[str, optuna.Study]:
@@ -666,8 +710,8 @@ def _project_carried_readings(
     supply the same projection. Its winner is determined by which rows the next run selects from.
 
     :param Experiment experiment: Current config.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase from the
-        prune's ledger capture.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
+        run's recovery leaves it (:func:`_recovered_studies`).
     :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown, or
         its study depends on a parent winner the next run selects first while another study of
         the phase holds finished trials or the addressed one would re-read.
@@ -719,14 +763,22 @@ def _project_carried_readings(
     return carried
 
 
-def plan_prune(experiment: Experiment) -> PrunePlan:
+def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     """Judge every trial directory of every configured phase from one lock-free ledger capture, writing nothing.
 
     :param Experiment experiment: Current config.
+    :param bool active: Whether another operation holds the experiment's lock, as a preview
+        probes it, defaults to False. That run may be the one a refusal would ask for, so every
+        refusal that waits on a run then says to prune again after it.
     :raises PruneRefusedError: The experiment keeps no ledger, the historical winner scan cannot
         complete, a phase's ``.pruning`` is not a directory, a kept link depends on a stopped
-        prune's leftover, or a deletion holds the study journal.
-    :raises PruneReadingChangedError: The next run of this config re-reads finished trials.
+        prune's leftover, a deletion holds the study journal, or with ``active`` the next run
+        must re-read finished trials or select a parent winner first.
+    :raises PruneReadingChangedError: Without ``active``, the next run of this config re-reads
+        finished trials, or reads a finished trainer's result first.
+    :raises PhaseSweepError: With ``active``, the active operation has yet to read a finished
+        trainer's result.
+    :raises ProcessCleanupUncertainError: A stale trial's lifecycle record is unreadable.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: Every phase's entries and leftovers.
     """
@@ -756,7 +808,21 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     # Prune starts no trainer, so it judges the studies as status does, in the trainer
     # directory they record rather than the one prune was started in.
     judge = _identity_judge(experiment, _read_generation_selection(experiment).latest_id, studies)
-    carried = _project_carried_readings(judge, studies)
+    # What the next run selects is judged after its recovery; which directories rows name and
+    # owe work in is read from the rows as recorded.
+    recovered = _recovered_studies(experiment, studies, active=active)
+    try:
+        carried = _project_carried_readings(judge, recovered)
+    except PruneReadingChangedError as exc:
+        if not active:
+            raise
+        # A run of this config started now is refused while one holds the lock, and the one in
+        # progress may be the run that re-reads or selects first.
+        raise PruneRefusedError(
+            str(exc),
+            action=OperatorAction.RETRY,
+            remediation="Run prune again once the active run ends.",
+        ) from exc
     for phase_name, readings in studies.items():
         for study in readings:
             paths = trial_read_paths(recorded_gates(recorded_reading(study)))
@@ -769,6 +835,7 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             experiment,
             phase,
             studies[phase.name],
+            recovered[phase.name],
             winners,
             kept_links,
             by_phase[phase.name],
