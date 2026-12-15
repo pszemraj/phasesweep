@@ -301,7 +301,8 @@ class BindingCheck(NamedTuple):
     #: The artifact root the binding records, or ``None`` when it records nothing yet.
     recorded_root: str | None
     #: The storage refusal that stands unless the journal the config names holds a study
-    #: publishing into ``recorded_root``; set when only that journal's place matched the binding.
+    #: publishing into ``recorded_root`` or the tree's present root; set when only that journal's
+    #: place matched the binding.
     unconfirmed: ArtifactRootConflictError | None
 
 
@@ -318,7 +319,7 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingCheck:
     journal whose old project is gone, so the match by place is returned unconfirmed:
     :func:`phasesweep.engine.ledger.validate_ledger`, which every command's ledger read passes
     through, accepts it only when the journal it replays holds a study publishing into the
-    recorded root.
+    recorded root, or into the present one after an interrupted move pass.
 
     :param Experiment experiment: Config whose experiment and storage must agree.
     :return BindingCheck: The recorded root and, for a match by place, the refusal it

@@ -53,7 +53,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import (
-    _study_roots,
+    moved_tree_roots,
     read_every_phase_study,
     record_moves,
     resolved_ledger_path,
@@ -848,8 +848,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             )
     # An interrupted re-read may have only a ledger, including its gate paths.
     studies = read_every_phase_study(ledger, by_phase)
-    if ledger.recorded_root is not None and ledger.recorded_root != ledger.artifact_root:
-        _study_roots(studies, experiment, bound=True)
+    moved_tree_roots(ledger, studies)
     # Prune starts no trainer, so it judges the studies as status does, in the trainer
     # directory they record rather than the one prune was started in.
     judge = _identity_judge(experiment, _read_generation_selection(experiment).latest_id, studies)

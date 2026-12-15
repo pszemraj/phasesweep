@@ -603,24 +603,39 @@ def _recorded_cwd_step(
     """Name the recorded trainer directory in the step of a refusal that changed it.
 
     A refused change of directory is one whose recorded directory still exists (a moved one
-    continues), so naming it gives a step that can always be followed.
+    continues), so naming it gives a step that can be followed. A relative name that became an
+    absolute one is the exception: either the trainer was started outside the project
+    directory, where the named directory is the one to return to, or the ``workdir`` moved to
+    another parent, under which the name resolves to a directory the trainer never ran in. The
+    records cannot tell the two apart once the tree's move is recorded, so the step says both.
 
     :param Experiment experiment: The current config, whose project directory anchors a
         relative name.
     :param Sequence[tuple[str, object, object]] changes: The changed keys with old and new values.
     :return str | None: The step, or ``None`` when the trainer directory did not change.
     """
-    recorded = next((old for path, old, _new in changes if path == "execution.cwd"), None)
+    recorded, current = next(
+        ((old, new) for path, old, new in changes if path == "execution.cwd"), (None, None)
+    )
     if not isinstance(recorded, str):
         return None
     directory = with_trainer_directory(experiment, recorded).execution.cwd
+    relocated = (
+        " If the `workdir` moved instead, move it back, or move the project so the two lie as "
+        "they did: the study names the trainer directory relative to the directory that holds "
+        "the `workdir`."
+        if isinstance(current, str)
+        and Path(current).is_absolute()
+        and not Path(recorded).is_absolute()
+        else ""
+    )
     if experiment.execution.cwd is None:
         return (
             "execution.cwd is unset, so the trainer runs where phasesweep is started: run from "
-            f"{directory}, or set execution.cwd to it."
+            f"{directory}, or set execution.cwd to it.{relocated}"
         )
     others = _RECORDED_VALUES + " and " if len(changes) > 1 else ""
-    return restore_or_new_study(f"{others}execution.cwd to {directory}")
+    return restore_or_new_study(f"{others}execution.cwd to {directory}") + relocated
 
 
 def _changed_payload_keys(

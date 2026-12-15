@@ -18,7 +18,9 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment
+from phasesweep.engine.artifact_roots import _claim_study_artifact_root
 from phasesweep.engine.fingerprints import _execution_identity
+from phasesweep.engine.ledger import open_existing_studies, validate_ledger
 from phasesweep.mcp.runs import handle_in_tree
 from phasesweep.mcp.server import GetRunResultsResult
 from tests.conftest import console_script, copy_fake_train, write_trainer
@@ -374,6 +376,31 @@ def test_a_renamed_project_with_its_journal_beside_the_tree_continues(
     assert "1 trial to run" in resumed
     for output in (status, winners, report, resumed):
         assert "Artifact tree moved" not in output
+
+
+@pytest.mark.integration
+def test_a_renamed_project_continues_after_its_move_reached_only_its_studies(
+    tmp_path: Path,
+) -> None:
+    """A first write interrupted after a renamed project's studies took its new root, and before its binding did, leaves a tree the next run continues and finishes recording."""
+    old = tmp_path / "proj"
+    config = _project(old, tmp_path / "gate", storage=_BESIDE_TREE)
+    _ok(_phasesweep(old, "run", str(config)))
+    new = tmp_path / "renamed"
+    old.rename(new)
+    ledger = validate_ledger(load_experiment(new / "experiment.yaml"))
+    for studies in open_existing_studies(ledger).values():
+        for study in studies:
+            _claim_study_artifact_root(study, ledger.artifact_root)
+    assert _bound_root(new) == str(old / "runs" / "t")
+
+    status = _ok(_phasesweep(new, "status", "experiment.yaml", "--trials"))
+    resumed = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+
+    assert "depth: 2 of 2 trials" in status
+    assert resumed.count(_notice(old, new)) == 1
+    assert "1 trial to run" in resumed and "2 already finished" in resumed
+    assert _bound_root(new) == str(new / "runs" / "t")
 
 
 @pytest.mark.integration
@@ -764,6 +791,33 @@ def test_a_workdir_moved_to_another_parent_is_refused_from_another_trainer_direc
     for refused in (first, again):
         assert 'Changed: execution.cwd: "proj" -> "' in refused
         assert "Trainer directory moved" not in refused and "COMPLETE" not in refused
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "workdir", ["./runs", "../runs"], ids=["inside-the-project", "beside-the-project"]
+)
+def test_a_workdir_moved_alone_to_another_parent_is_refused_until_it_is_moved_back(
+    tmp_path: Path, workdir: str
+) -> None:
+    """A sweep whose ``workdir`` alone moved under another parent is refused with the step to move it back, trains nothing, and continues with its finished trials once it is back."""
+    project = tmp_path / "home" / "proj"
+    config = _project(project, tmp_path / "gate", workdir=workdir)
+    _ok(_phasesweep(project, "run", str(config)))
+    old = (project / workdir).resolve()
+    new = tmp_path / "mnt" / "runs"
+    new.parent.mkdir()
+    old.rename(new)
+    config.write_text(_config_text(workdir=str(new)), encoding="utf-8")
+
+    refused = _refused(_phasesweep(project, "run", str(config), *_TOP_UP))
+    new.rename(old)
+    config.write_text(_config_text(workdir=workdir), encoding="utf-8")
+    resumed = _ok(_phasesweep(project, "run", str(config), *_TOP_UP))
+
+    assert "Changed: execution.cwd: " in refused and "COMPLETE" not in refused
+    assert "If the `workdir` moved instead, move it back, or move the project" in refused
+    assert "1 trial to run" in resumed and "2 already finished" in resumed
 
 
 #: A second phase, inheriting the depth winner, appended to the phases list that ends a config.

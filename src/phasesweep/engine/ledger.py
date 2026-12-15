@@ -814,15 +814,21 @@ def resolved_ledger_path(experiment: Experiment) -> Path | None:
     return None if url is None else journal_file_path(url)
 
 
-def _journal_records_root(journal: JournalCapture | None, root: str | None) -> bool:
-    """Say whether a replayed journal holds a study publishing into an artifact root.
+def _journal_records_root(journal: JournalCapture | None, *roots: str | None) -> bool:
+    """Say whether a replayed journal holds a study publishing into one of a tree's roots.
+
+    A move is recorded on the studies before the binding (:func:`_record_roots`), so after an
+    interrupted pass the tree's studies name the root it has now while its binding still names
+    the earlier one; either root shows the journal is the tree's.
 
     :param JournalCapture | None journal: The format scan's replay, or ``None`` without a journal.
-    :param str | None root: The artifact root a tree's binding records.
-    :return bool: Whether any study records ``root`` as its artifact root.
+    :param str | None roots: The artifact root the tree's binding records and the one the
+        config offers; ``None`` names no root.
+    :return bool: Whether any study records one of ``roots`` as its artifact root.
     """
+    named = tuple(root for root in roots if root is not None)
     return journal is not None and any(
-        study.user_attrs.get(ARTIFACT_ROOT_ATTR) == root
+        study.user_attrs.get(ARTIFACT_ROOT_ATTR) in named
         for study in journal.storage.get_all_studies()
     )
 
@@ -833,8 +839,8 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     An unreadable ledger is fatal on an unbound tree; on a bound tree it is recorded on the
     handle so frozen publications stay readable. A binding the journal matched only by its
     place beside the recorded root stands only when the replayed journal holds a study
-    publishing into that root; a journal that cannot be replayed proves nothing, so the
-    binding's storage refusal stands.
+    publishing into that root or the tree's present one (:func:`_journal_records_root`); a
+    journal that cannot be replayed proves nothing, so the binding's storage refusal stands.
 
     :param Experiment experiment: Experiment whose tree and ledger must agree.
     :return ValidatedLedger: The handle.
@@ -871,7 +877,9 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
             cause,
         )
         return replace(ledger, format_scan_failure=exc)
-    if binding.unconfirmed is not None and not _journal_records_root(journal, recorded_root):
+    if binding.unconfirmed is not None and not _journal_records_root(
+        journal, recorded_root, ledger.artifact_root
+    ):
         raise binding.unconfirmed
     return replace(ledger, journal=journal)
 
@@ -1000,6 +1008,25 @@ def _study_roots(
     ]
 
 
+def moved_tree_roots(
+    ledger: ValidatedLedger, loaded: Mapping[str, Sequence[optuna.Study]]
+) -> list[tuple[optuna.Study, StudyRoot]] | None:
+    """Judge every study's recorded root when the tree's binding names another place, writing nothing.
+
+    A confirmed prune records the move from these verdicts (:func:`record_moves`) and its
+    report only reads them, so both refuse the same trees.
+
+    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
+    :param Mapping[str, Sequence[optuna.Study]] loaded: Each phase's studies.
+    :raises ArtifactRootConflictError: A study publishes into another tree.
+    :return list[tuple[optuna.Study, StudyRoot]] | None: Each study with its verdict, or
+        ``None`` when the tree is where its binding says or holds no binding.
+    """
+    if ledger.recorded_root is None or ledger.recorded_root == ledger.artifact_root:
+        return None
+    return _study_roots(loaded, ledger.experiment, bound=True)
+
+
 def _record_roots(
     experiment: Experiment,
     roots: Sequence[tuple[optuna.Study, StudyRoot]],
@@ -1059,10 +1086,9 @@ def record_moves(ledger: ValidatedLedger) -> None:
     refuse_copy_of_running_sweep(ledger.experiment, ledger.recorded_root)
     repair_incomplete_journal_record(ledger)
     loaded = open_existing_studies(ledger)
-    recorded_root = ledger.recorded_root
-    if recorded_root is not None and recorded_root != ledger.artifact_root:
-        roots = _study_roots(loaded, ledger.experiment, bound=True)
-        _record_roots(ledger.experiment, roots, recorded_root)
+    roots = moved_tree_roots(ledger, loaded)
+    if roots is not None:
+        _record_roots(ledger.experiment, roots, ledger.recorded_root)
     if ledger.experiment.execution.cwd is not None:
         _record_trainer_moves(ledger.experiment, loaded)
 
