@@ -1135,7 +1135,7 @@ def _run_phase(
             _stamp_identity(study, chosen)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
-    adopted = adopt_kept_attempts(
+    adopt_kept_attempts(
         experiment,
         phase,
         study,
@@ -1157,8 +1157,9 @@ def _run_phase(
         note = new_study_note(experiment, phase, inherited, others)
         if note is not None:
             report.info("%s  %s", phase.name, note)
-    if phase.inherits or adopted.total:
-        _validate_selection_evidence(experiment, {phase.name: study})
+    # Every phase checks the study it selects from once adoption has added its candidates; the
+    # run's preflight checked root studies before that, so only this check notes pruned trials.
+    _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
     if others:
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
@@ -1295,7 +1296,9 @@ def _run_phase(
                             before_launch=False,
                         )
                         if between.total:
-                            _validate_selection_evidence(experiment, {phase.name: study})
+                            _validate_selection_evidence(
+                                experiment, {phase.name: study}, note_pruned=False
+                            )
                             state = _load_phase_policy_state(study, experiment)
                             run.resume_from(state)
                             adopted_trials = study.get_trials(deepcopy=False)

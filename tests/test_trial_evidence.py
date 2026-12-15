@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import shutil
 from pathlib import Path
@@ -506,6 +507,32 @@ def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(
     trials = phase_trials(topup)
     assert [trial.number for trial in trials] == [0, 1, 2]
     assert trials[1].value == trials[0].value
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry_run", "run"])
+def test_a_recorded_study_that_rereads_a_kept_trial_notes_its_pruned_trials_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, dry_run: bool
+) -> None:
+    """A study checked before any phase runs, then given a kept trial, notes its pruned trials once.
+
+    The run and its dry run check the recorded study before any phase starts and again once it
+    holds the trial another reading trained; the phase itself reports what has no directory.
+    """
+    experiment = _evidence_experiment(tmp_path, n_trials=2)
+    run_experiment(experiment)
+    shutil.rmtree(_losing_trial_dir(experiment, 1))
+    topup = _evidence_experiment(tmp_path, n_trials=3)
+    other_reading = topup.model_copy(
+        update={"metric": topup.metric.model_copy(update={"goal": "maximize"})}
+    )
+    run_experiment(other_reading)
+    note = "1 finished trial has no directory (trial 1); it ranks by its recorded value"
+    caplog.set_level(logging.INFO, logger="phasesweep")
+    caplog.clear()
+
+    run_experiment(topup, dry_run=dry_run)
+
+    assert caplog.text.count(note) == 1, caplog.text
 
 
 def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> None:

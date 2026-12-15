@@ -339,7 +339,7 @@ def test_verification_refuses_evidence_replaced_by_an_outside_link_with_identica
     )
 
     with pytest.raises(TrialEvidenceMissingError) as selection:
-        evidence_ops._validate_selection_evidence(experiment, {"p": study})
+        evidence_ops._validate_selection_evidence(experiment, {"p": study}, note_pruned=False)
     with pytest.raises(TrialEvidenceMissingError) as winner:
         evidence_ops._verify_winner_evidence(
             experiment, experiment.phases[0], select_winner(study, experiment, phase_name="p")

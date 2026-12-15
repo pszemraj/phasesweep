@@ -880,19 +880,26 @@ def _selection_evidence(
 def _validate_selection_evidence(
     experiment: Experiment,
     studies: Mapping[str, optuna.Study],
+    *,
+    note_pruned: bool,
 ) -> None:
-    """Require on-disk evidence for the trials that could win, logging pruned ones per phase.
+    """Require on-disk evidence for the trials that could win, optionally noting pruned ones.
+
+    A run and its dry run check a phase's study before any phase starts and again inside the
+    phase, so only the phase's own check notes what has no directory, once per command.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Mapping[str, optuna.Study] studies: Phase studies a run would select from, keyed by
         phase name.
+    :param bool note_pruned: Log each phase's :func:`pruned_trials_note`; set only by the
+        phase's own check.
     :raises TrialEvidenceMissingError: A candidate's evidence is present but no longer the
         recorded evidence, or the trial a phase would select has no directory.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
     for phase_name, study in studies.items():
         pruned = _selection_evidence(experiment, experiment.phase(phase_name), study)
-        if pruned:
+        if pruned and note_pruned:
             report.info("%s  %s", phase_name, pruned_trials_note(pruned))
 
 

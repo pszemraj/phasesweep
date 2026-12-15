@@ -457,8 +457,8 @@ def _preview_phase(
             phase_fingerprint=phase_fingerprint,
             verify_evidence=False,
         )
-        if phase.inherits:
-            _validate_selection_evidence(experiment, {phase.name: study})
+        # As in a run, the phase's own check notes pruned trials; the preflight checked silently.
+        _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
         if isinstance(resumed, Winner):
             out.verdict = (
                 f"accepted a partial result at {finished} of {phase.n_trials} trials: "
@@ -662,13 +662,13 @@ def _preview_adoption(
     finished = len(_finished_trials(trials))
     if plan.adoption.carried:
         try:
-            _validate_selection_evidence(experiment, {phase.name: plan.failed})
+            _validate_selection_evidence(experiment, {phase.name: plan.failed}, note_pruned=True)
         except TrialEvidenceMissingError as exc:
             if not placeholder:
                 raise
             log.warning(PhaseWarning(phase.name, f"is refused if every re-read fails: {exc}"))
     elif source is not None and source.get_trials(deepcopy=False):
-        _validate_selection_evidence(experiment, {phase.name: source})
+        _validate_selection_evidence(experiment, {phase.name: source}, note_pruned=True)
     if plan.partial or high_or_unknown == 0:
         reached = (
             f"accepted a partial result at {finished} of {phase.n_trials} trials"
