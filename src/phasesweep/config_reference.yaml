@@ -9,7 +9,7 @@
 # Local extractor and gate paths are relative, nonempty and free of NUL and .. segments. stdout.log and stderr.log are the captured streams of the attempt read.
 # Other paths name files in the trial directory. One read for a value or digest must resolve inside it, so a symlink out of it fails the read or gate.
 # JSON evidence is parsed strictly: duplicate names or NaN and Infinity tokens invalidate the file. A JSON key is a dotted path of nonempty object keys.
-# YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats.
+# YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats. validate warns about such trainer strings.
 # Numeric keys accept numeric strings, reject booleans and must be finite. Bounds are inclusive, and a lower bound may not exceed its upper bound.
 # Values passed to the trainer unchanged (trainer_config, fixed_overrides, choices, repeats.values) keep their YAML type, so quote what must stay a string.
 # Settings that select a phase's study: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#resolve-a-changed-study-or-trainer-environment
@@ -47,7 +47,7 @@ metric: object (required)
   extractor: JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor | MlflowExtractor | WandbExtractor (required)
 
   # Viability ceiling in the metric's units: a larger value makes the attempt infeasible. It keeps its real value for the sampler but cannot win.
-  # Use a bound to refuse a degenerate score, such as a loss of exactly 0 from a leaked evaluation set. It never ranks or steers the search.
+  # Use a bound to refuse a degenerate score, such as a loss of exactly 0 from a leaked evaluation set. It never ranks; only tpe steers by it.
   # Warning: an infeasible attempt counts toward phases[].max_consecutive_failures, so a bound inside the ordinary spread can abort the phase.
   max: float | null = null
 
@@ -60,6 +60,7 @@ metric: object (required)
 # A key may appear in one of fixed_overrides, search_space and repeats.key only, and no key across them and inherited keys may be a dotted prefix of another.
 # A key parents export with different origins must be fixed in fixed_overrides or be repeats.key. A key an inherited phase sampled cannot be searched again.
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
+# grid needs a step on every float parameter, no log parameter and at most 4096 combinations, repeat values included, even with allow_partial_grid.
 # On storage null a grid's n_trials is at most the grid size, and a fixed configuration (empty search_space, no repeats) needs n_trials 1.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
 # On persistent storage, validate, the dry run and launch refuse n_trials above the grid size plus failed attempts. A fixed configuration is a one-cell grid.
@@ -106,12 +107,11 @@ phases: list[object] (required)
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)
-        # Variant categorical: pick one of an explicit list of values. grid enumerates every choice, and cmaes rejects this variant.
+        # Variant categorical: pick one of an explicit list of values. grid enumerates every choice.
         type: "categorical" (required)
 
         # Nonempty list of null, boolean, integer, finite float or string values, distinct under Python equality, so [1, 1.0] and [0, false] fail.
         # Under override_format argparse and hydra the choices must also be distinct as command-line values, so [1, "1"] fails under argparse.
-        # Warning: validate and run --dry-run warn about a string choice that Python reads as a finite float, such as a bare 1e-3.
         choices: list[null | bool | int | float | string] (required)
 
         # Variant float: sample a float between low and high. The trainer receives a Python float, unrounded by samplers other than grid even with a step.
@@ -123,12 +123,11 @@ phases: list[object] (required)
         # Inclusive upper bound, in trainer-defined units.
         high: float (required)
 
-        # Sample on a logarithmic scale. It needs low above 0 and no step, and grid rejects it.
+        # Sample on a logarithmic scale. It needs low above 0 and no step.
         log: bool = false
 
         # Spacing between allowed values, greater than 0. high - low must be a whole number of steps, compared on Python's shortest decimal spelling.
-        # So 0.0 to 1.0 by 0.1 is valid. grid requires a step and rounds each point to 12 decimals.
-        # Under that rounding, points that collapse, leave low to high, or drift off low + i * step fail config load.
+        # So 0.0 to 1.0 by 0.1 is valid. grid rounds each point to 12 decimals, and points that then collapse, leave low to high or drift off low + i * step fail.
         # Unset: continuous sampling.
         step: float | null = null
 
@@ -161,14 +160,14 @@ phases: list[object] (required)
       values: list[bool | int | float | string | null] (required)
 
       # How a group's member metrics combine into the value it ranks by: mean or median. Changing it keeps the study and reselects, as a bound does.
-      # Median groups get no noise band, so the tie check judges only exact ties and cost_key is unavailable.
+      # Median groups get no noise band, so the tie check judges only exact ties.
       reduce: "mean" | "median" = "mean"
 
     # Sampling strategy and its parameters. Omit the block for the defaults.
     sampler: object = {}
       # Optuna strategy. tpe fits a surrogate model after its random startup trials, random samples independently, grid shuffles configurations, and cmaes runs CMA-ES.
       # Requires: cmaes only with float and int parameters, and the cmaes package, which the config load error names when it is missing.
-      # Requires: grid only with no log parameter, a step on every float, and at most 4096 combinations, repeat values included, even with allow_partial_grid.
+      # Warning: cmaes ignores feasibility, so it can keep sampling where metric bounds or constraints fail. validate and run --dry-run warn when it meets them.
       # Warning: random draws are independent and with replacement, seeded or not, so a value can repeat or never be drawn. Use grid to cover every value.
       # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#interrupted-trials-rerun for draw positions and reproducibility.
       type: "tpe" | "random" | "grid" | "cmaes" = "tpe"
@@ -176,7 +175,7 @@ phases: list[object] (required)
       # Sampler seed, an integer from 0 to 4294967295, independent of any trainer seed.
       # Requires: set when the phase draws with random, tpe or cmaes on persistent storage.
       # Seeded random, tpe and cmaes draws also use the phase namespace <experiment>::<phase>, so renaming either changes them.
-      # For grid the seed alone fixes the configuration order, which decides which points a partial grid runs.
+      # For grid the seed alone fixes the configuration order.
       # Unset: random, tpe and cmaes draw unseeded, and grid orders as seed 0 does.
       seed: int | null = null
 
@@ -193,8 +192,8 @@ phases: list[object] (required)
     # whole_node needs n_jobs 1 and explicit gpu_ids for CUDA, including a macOS preview of a Linux device pool.
     # none forbids gpu_ids, and with n_jobs above 1 it needs allow_no_gpu_isolation true.
     # macOS previews use gpu_ids or env.CUDA_VISIBLE_DEVICES without inventory checks. Launches refuse gpu_ids and discover MPS on Apple silicon, none on Intel.
-    # On Linux, without gpu_ids the pool is discovered from env.CUDA_VISIBLE_DEVICES, else the controller's ambient CUDA_VISIBLE_DEVICES, else nvidia-smi.
-    # On Linux, validate, the dry run and the launch fail on a gpu_ids or env.CUDA_VISIBLE_DEVICES entry that is not an index nvidia-smi lists.
+    # On Linux the pool is gpu_ids, else env.CUDA_VISIBLE_DEVICES, else the ambient CUDA_VISIBLE_DEVICES, else nvidia-smi. A lease replaces env.CUDA_VISIBLE_DEVICES.
+    # On Linux, validate, the dry run and the launch fail on a gpu_ids entry, or in discovery an env.CUDA_VISIBLE_DEVICES entry, that nvidia-smi does not list.
     # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#gpu-isolation
 
     # Number of trials run at the same time, an integer >= 1. Under single_per_trial each takes its own device lease, so extra trials queue for a smaller pool.
@@ -217,7 +216,7 @@ phases: list[object] (required)
     gpu_ids: list[int] | null = null
 
     # Let a phase run without GPU host locks or CUDA isolation where PhaseSweep would refuse.
-    # It does nothing when GPUs are detected, when gpu_ids is set, or under whole_node. With no GPU found, n_jobs above 1 needs it.
+    # Except under none, it does nothing when GPUs are detected, when gpu_ids is set, or under whole_node. With no GPU found, n_jobs above 1 needs it.
     # Any n_jobs needs it when the driver lists hardware but nvidia-smi lists none and no devices are configured or selected in the environment.
     # A CUDA_VISIBLE_DEVICES of "" or -1, from env or the ambient environment, disables CUDA for single_per_trial trainers and needs no opt-in.
     # Warning: true can let trainers see every GPU without host locks.
@@ -243,12 +242,13 @@ phases: list[object] (required)
     # Permit timeout_seconds_per_trial null. true alone changes nothing, because the 72-hour default applies until that key is null.
     allow_unbounded_trials: bool = false
 
-    # Wallclock budget for the phase, in seconds, > 0. Its clock starts after the resume checks and GPU discovery, before the first trial.
-    # A phase with no work left never starts the clock.
+    # Wallclock budget for the phase, in seconds, > 0. Its clock starts as the phase begins, before kept-attempt re-reads and GPU discovery.
+    # A phase with no work left is never stopped by it.
     timeout_seconds_per_phase: float | null = null
 
     # Accept a feasible winner from fewer than n_trials attempts when a phase or run deadline leaves the phase incomplete, and persist that decision.
-    # false fails the run as a timeout. A per-trial timeout alone never enables it. Replaying a stored partial result also needs it true.
+    # false fails the run as a timeout. So does a deadline that cuts a persistent study's read of a trial that finished training, whatever this is set to.
+    # A per-trial timeout alone never enables it. Replaying a stored partial result also needs it true.
     allow_incomplete_on_timeout: bool = false
 
     # ---------- Phase gates ----------
@@ -267,7 +267,7 @@ phases: list[object] (required)
         source: "file" | "directory" | "json" (required)
 
         # Trial path, which names a directory when source is directory. There . names the trial directory itself.
-        # Warning: . counts the files PhaseSweep writes there, the trainer input.
+        # Warning: . counts the files PhaseSweep writes there, such as the trainer input.
         path: string (required)
 
         # JSON key of the byte count, for example artifact.bytes.
@@ -307,7 +307,7 @@ phases: list[object] (required)
         max: float | null = null
 
       # Variant mlflow_required: require metrics, params and tags in the objective's shared capture, failing the trial during evidence extraction.
-      # The error names the missing key and lists the available keys of that kind. Every name is nonempty.
+      # The error names the missing key and lists the available keys of that kind. Every name is nonempty and outside the phasesweep. namespace PhaseSweep writes.
       # Requires: the mlflow block, and at least one name across metrics, params and tags.
       - type: "mlflow_required" (required)
 
@@ -346,10 +346,10 @@ phases: list[object] (required)
 # override_format decides how trainer_config, with the phase's overrides applied, reaches the trainer, and which trial_command placeholder carries it:
 #   yaml_file  {config_path}     trainer_config.yaml, complete, with keys sorted at every level.
 #   json_file  {overrides_path}  overrides.json, with dotted keys expanded into nested objects. Values must be strict JSON.
-#   argparse   {overrides}       flattened leaves as shell-quoted --key=value tokens: null as None, a boolean as true or false, a string as written.
+#   argparse   {overrides}       flattened leaves as shell-quoted --key=value tokens: null as None, a string as written.
 #   hydra      {overrides}       flattened leaves as shell-quoted key=value tokens, strings double-quoted. A string with ${ or a control character fails.
-# Argparse and Hydra tokens are sorted by dotted key. A float renders with Python's str() and a list as [a,b], recursively.
-# trial_command may not carry another format's placeholder, and yaml_file always needs its own.
+# Argparse and Hydra tokens are sorted by dotted key. A boolean renders as true or false, a float with Python's str() and a list as [a,b], recursively.
+# trial_command placeholders take no format spec or conversion, and it may not carry another format's placeholder. yaml_file always needs its own.
 # The other formats need theirs once a phase has an inherited, fixed, sampled or repeat key, or trainer_config is nonempty.
 # Under argparse and hydra every flattened leaf must render: no mapping inside a list, no empty mapping, no dotted literal key colliding with a nested mapping.
 
@@ -362,6 +362,7 @@ trainer_config: map[string, any] = {}
 
 # How the trainer receives its inputs, as the section rules above describe.
 # Warning: argparse passes a boolean as --key=true or --key=false, which a plain store_true flag rejects. validate and run --dry-run name every boolean value.
+# Warning: an nargs or typed argparse flag does not read --key=[a,b] as a list or --key=None as None. validate and run --dry-run name each such value.
 override_format: "yaml_file" | "argparse" | "hydra" | "json_file" = "yaml_file"
 
 # ---------- Storage and provenance ----------
@@ -396,7 +397,7 @@ constraints: list[object] = []
   # Nonempty constraint name, distinct from the other names metric.name lists, which labels the measured value in published results.
   - name: string (required)
 
-    # Scalar reader, selected by type. A json_envelope or wandb reader here must leave evaluation_axis at its default.
+    # Scalar reader, selected by type.
     extractor: JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor | MlflowExtractor | WandbExtractor (required)
 
     # Upper bound on the measured value, in its units. At least one of max and min is set.
@@ -501,7 +502,7 @@ execution: object = {}
 # ---------- Run deadline ----------
 
 # Wallclock budget for one phasesweep run invocation, in seconds, > 0. Its clock starts once the ledger is claimed and restarts at every invocation.
-# It also caps W&B evidence reads and MLflow resolution, run creation and capture, but not MLflow result uploads.
+# It also caps W&B evidence reads and MLflow resolution, run creation and capture, but not uploads after the first trial.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#timeouts-cleanup-and-continuation
 timeout_seconds_per_run: float | null = null
 
@@ -528,7 +529,7 @@ JsonExtractor:
 
 JsonEnvelopeExtractor:
   # Variant json_envelope: read an attempt-bound result envelope, as phasesweep.report_objective() writes it.
-  # It must report schema_version 1, status complete, and the generation ID, attempt ID and overrides_sha256 PhaseSweep gave the attempt, or the read fails.
+  # It must report schema_version 1, status complete, and this attempt's generation ID, attempt ID and overrides_sha256, or an earlier attempt's two IDs.
   # It also reports a nonempty evaluation.checkpoint, an integer evaluation.step >= 0 and a finite objective.value. Extra top-level keys are allowed.
   # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#reporting-an-objective
   type: "json_envelope" (required)
@@ -586,10 +587,10 @@ MlflowExtractor:
   type: "mlflow" (required)
 
   # Exact nonempty metric name as the trainer logs it, for example eval_loss or eval/loss, with no alias, summary fallback or fuzzy match.
-  # A metric missing from a finished first attempt fails the read.
+  # A metric missing from a finished first attempt fails the read. A name starting with phasesweep., the namespace PhaseSweep writes, fails config load.
   metric_key: string (required)
 
-  # Which point of the metric history is used: last, min, max, or the point at step. It must be finite.
+  # Which history point is used: last (the highest step), min, max, or the point at step. min and max need every point finite, the others the selected one.
   # last and step record the point's step for evaluation_point; min and max leave it n/a, since their step is where the best value fell.
   # Requires: step set exactly when select is step.
   select: "last" | "min" | "max" | "step" (required)

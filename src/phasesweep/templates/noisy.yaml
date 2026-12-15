@@ -65,7 +65,7 @@ phases:
   - name: learning_rate
     gpu_policy: none
     comment: "Eight learning rates evenly spaced on a log scale, one trial each; read the trend across them."
-    # Eight values and eight trials: a grid runs every value once. Grid takes explicit values, so
+    # Eight values and eight trials: a grid runs every value once. Grid has no log scale, so
     # the log spacing is in the list (each value is about 1.39 times the one before it). For a
     # range instead, a seeded random phase over a float with log: true draws values evenly across
     # orders of magnitude. More values give a clearer trend, at one trial each.
