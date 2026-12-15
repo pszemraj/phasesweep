@@ -1558,9 +1558,18 @@ class AdoptionPlan:
 
     #: Rows adopted before the first launch, by kind.
     adoption: Adoption
+    #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
+    #: that re-reads more: a run also adopts between launches, so these are what it reads.
+    whole_run: Adoption
     #: The study at its first launch when every re-read measures, and when every one fails.
     complete: optuna.Study
     failed: optuna.Study
+    #: The study after the whole walk when every re-read and launch fails, so its measured rows
+    #: are every kept trial the run can select, including those adopted between launches.
+    walked: optuna.Study
+    #: Whether the kept trials the run adopts depend on how its launches end: failed launches
+    #: can complete a failure streak that a kept failure then trips, ending the walk early.
+    launch_dependent: bool
     #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
     #: Extra retry slots if the projected launches fail, by re-read outcome.
@@ -1668,8 +1677,9 @@ def plan_adoption(
                     adoption.count(step, experiment, phase)
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
             partial = carry_partial_decision(left, replay)
-            projections.append((left, adoption, 0, 0, partial))
+            projections.append((left, adoption, adoption, left, 0, 0, partial))
             continue
+        whole_run = Adoption()
         first: optuna.Study | None = None
         last: Adopt | None = None
         abort: JsonObject | None = None
@@ -1691,6 +1701,7 @@ def plan_adoption(
             assumed=assumed,
         ):
             if isinstance(step, Adopt):
+                whole_run.count(step, experiment, phase)
                 if first is None:
                     adoption.count(step, experiment, phase)
                     last = step
@@ -1732,14 +1743,22 @@ def plan_adoption(
                 conditional = conditional_member_retries(
                     phase, target, max(0, target - before_launch)
                 )
-        projections.append((first, adoption, launches, conditional, False))
-    (complete, adoption, low, low_retries, partial), (failed, _, high, high_retries, _) = (
-        projections
-    )
+        projections.append((first, adoption, whole_run, mirror, launches, conditional, False))
+    (
+        (complete, adoption, measured_run, _, low, low_retries, partial),
+        (failed, _, failed_run, walked, high, high_retries, _),
+    ) = projections
     return AdoptionPlan(
         adoption=adoption,
+        # A re-read in either projection is pending.
+        whole_run=max(measured_run, failed_run, key=lambda run: run.rereads),
         complete=complete,
         failed=failed,
+        walked=walked,
+        # A launched slot had no kept trial to take, nor has its retry, so without re-reads both
+        # projections adopt the same kept trials until the one whose launches fail stops at an
+        # abort; only then do their counts differ.
+        launch_dependent=measured_run.total != failed_run.total,
         launches=(low, high),
         conditional_reruns=(low_retries, high_retries),
         partial=partial,
@@ -1846,16 +1865,16 @@ def pending_reread(
     projected = addressed_adoption(experiment, phase, study_name, studies)
     if projected is None:
         return None
-    plan = projected.plan
-    finished = plan.adoption.rereads + plan.adoption.carried
+    reused = projected.plan.whole_run
+    finished = reused.rereads + reused.carried
     if not finished:
         # Failed and interrupted rows alone leave the next run no finished trial to reuse.
         return None
-    if not plan.adoption.rereads and not unsettled:
+    if not reused.rereads and not unsettled:
         # Every score is recorded, so the run selects from the carried rows and refuses as
         # ``run --dry-run`` does when the winner's evidence is gone or changed.
         try:
-            _selection_evidence(experiment, phase, plan.failed)
+            _selection_evidence(experiment, phase, projected.plan.failed)
         except TrialEvidenceMissingError as exc:
             return exc
     return _pending_notice(finished, tuple(projected.changes), phase.name, unsettled)
@@ -1899,6 +1918,6 @@ def addressed_adoption(
         )
         if plan is None:
             return None
-        changes = plan.adoption.reading_changes(reading_settings(experiment, phase))
+        changes = plan.whole_run.reading_changes(reading_settings(experiment, phase))
         return AddressedAdoption(plan, changes)
     return None

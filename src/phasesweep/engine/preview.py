@@ -297,7 +297,7 @@ def _addressed_study(
         plan = plan_adoption(experiment, phase, inherited, study, siblings, study_name=name)
     if plan is not None:
         remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-        if plan.adoption.total or plan.partial or plan.launches != (remaining, remaining):
+        if plan.whole_run.total or plan.partial or plan.launches != (remaining, remaining):
             return name, study, plan
     if not trials:
         note = new_study_note(
@@ -578,10 +578,11 @@ def _preview_adoption(
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
-    if plan.adoption.total:
-        reading = plan.adoption.changed_reading(reading_settings(experiment, phase))
+    if plan.whole_run.total:
+        # The note names every row the run adopts, between launches too.
+        reading = plan.whole_run.changed_reading(reading_settings(experiment, phase))
         out.notes.append(
-            f"{reading}would {plan.adoption.describe(planned=True)}; no kept trial would retrain"
+            f"{reading}would {plan.whole_run.describe(planned=True)}; no kept trial would retrain"
         )
     study = plan.complete
     low = min(plan.launches)

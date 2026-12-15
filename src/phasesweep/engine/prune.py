@@ -704,7 +704,7 @@ def _recovered_studies(
 def _project_carried_readings(
     experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
 ) -> dict[str, optuna.Study]:
-    """Project the trials the next run carries before selecting or launching new trials.
+    """Project the trials the next run carries, before its first launch and between launches.
 
     A target change can carry only part of a source study, and several source studies can
     supply the same projection. Its winner is determined by which rows the next run selects from.
@@ -712,9 +712,10 @@ def _project_carried_readings(
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
         run's recovery leaves it (:func:`_recovered_studies`).
-    :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown, or
-        its study depends on a parent winner the next run selects first while another study of
-        the phase holds finished trials or the addressed one would re-read.
+    :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown,
+        before or after a launch, carries trials only if its launches do not trip the failure
+        streak first, or its study depends on a parent winner the next run selects first while
+        another study of the phase holds finished trials or the addressed one would re-read.
     :return dict[str, optuna.Study]: Phases with adopted rows whose scores are known.
     """
     names, unresolved = addressed_study_names(experiment, studies)
@@ -727,7 +728,8 @@ def _project_carried_readings(
             # The run refuses a mismatched training identity, so it re-reads nothing.
             with contextlib.suppress(StudyFingerprintMismatchError):
                 projected = addressed_adoption(experiment, phase, name, phase_studies)
-        rereads = 0 if projected is None else projected.plan.adoption.rereads
+        # The run also adopts between launches, so a re-read anywhere in it is pending.
+        rereads = 0 if projected is None else projected.plan.whole_run.rereads
         if parents := unresolved.get(phase.name, ()):
             # As status and the dry run say, those parents' next winners choose the study this
             # phase reads. Prune judges only the addressed study and the studies sharing its
@@ -748,10 +750,19 @@ def _project_carried_readings(
                     "trial directories that phase needs.",
                     remediation="Run this config first, then prune.",
                 )
-        if projected is None or not projected.plan.adoption.total:
+        if projected is None:
             continue
         if not rereads:
-            carried[phase.name] = projected.plan.failed
+            if projected.plan.launch_dependent:
+                raise PruneReadingChangedError(
+                    f"Phase {phase.name!r} carries some finished trials only if its new trials "
+                    "do not first trip max_consecutive_failures, so prune cannot tell which "
+                    "trial the next run selects.",
+                    remediation="Run this config first, then prune.",
+                )
+            if projected.plan.whole_run.total:
+                # Rows carried between launches can win too, so the whole walk is judged.
+                carried[phase.name] = projected.plan.walked
             continue
         changes = format_changed_keys(projected.changes) or "reading settings"
         raise PruneReadingChangedError(
