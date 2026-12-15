@@ -126,7 +126,7 @@ from phasesweep.mcp.runs import (
     RunState,
     RunStore,
     handle_in_tree,
-    holds_run_or_prior_generation,
+    holds_run_generation,
     write_status_file_if_absent,
 )
 from phasesweep.mcp.snapshots import (
@@ -1004,7 +1004,7 @@ class PhaseSweepMCP:
                     busy.run_id,
                     recovery_required=busy.run_id in recovery_required_run_ids,
                     in_original=not handle_in_tree(busy, reg.artifact_root)
-                    and holds_run_or_prior_generation(busy, reg.artifact_root),
+                    and holds_run_generation(busy, reg.artifact_root),
                 )
             # Read before the lock probe, so any generation claimed after this read belongs to
             # a sweep that took the lock after the probe and is newer than this run. A missing
@@ -1127,7 +1127,7 @@ class PhaseSweepMCP:
             current = registry.get(handle.experiment_id)
             if handle_in_tree(handle, current.artifact_root):
                 allowed = current.allow_cancel
-            elif holds_run_or_prior_generation(handle, current.artifact_root):
+            elif holds_run_generation(handle, current.artifact_root):
                 raise RunOfAnotherProjectError(run_id, handle.experiment_id)
             else:
                 unserved, allowed = "gone", handle.allow_cancel

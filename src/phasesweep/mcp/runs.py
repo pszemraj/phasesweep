@@ -338,7 +338,8 @@ def holds_run_or_prior_generation(handle: RunHandle, artifact_root: str) -> bool
     """Tell whether a tree holds the run's generation or the one current at its launch.
 
     A runner killed before its claim leaves no generation of its own, so the one current at its
-    launch is what marks its tree, when there was one.
+    launch is what marks its tree, when there was one. Every copy taken before the run holds
+    that one too, so it proves only the tree standing where the run launched.
 
     :param RunHandle handle: The run, whose id and ``prior_generation_id`` name the generations.
     :param str artifact_root: Resolved artifact root of the tree in question.
@@ -357,8 +358,8 @@ def handle_in_tree(handle: RunHandle, artifact_root: str) -> bool:
     the run's generation too, but the run's runner and trainers are the original's. A tree
     elsewhere that holds the generation is the run's once no tree holding it stands at the
     launch root, because the tree moved there; a new project at the old path holds none. A
-    run killed before its claim has no generation, so a tree elsewhere holding the one current
-    at its launch is the run's on the same terms: the project moved before the run claimed.
+    run killed before its claim has no generation, and the one current at its launch is also in
+    every copy taken before the run, so no tree elsewhere is that run's.
 
     :param RunHandle handle: The run.
     :param str artifact_root: Resolved artifact root of the tree in question.
@@ -367,13 +368,9 @@ def handle_in_tree(handle: RunHandle, artifact_root: str) -> bool:
     launched = handle.artifact_root
     if launched == artifact_root:
         return True
-    if holds_run_generation(handle, artifact_root):
-        original = holds_run_generation(handle, launched)
-    elif holds_run_or_prior_generation(handle, artifact_root):
-        original = holds_run_or_prior_generation(handle, launched)
-    else:
-        return False
-    return not (_tree_still_at(launched, artifact_root) and original)
+    return holds_run_generation(handle, artifact_root) and not (
+        _tree_still_at(launched, artifact_root) and holds_run_generation(handle, launched)
+    )
 
 
 @dataclass

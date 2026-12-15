@@ -64,6 +64,7 @@ from phasesweep.mcp.runs import (
     TerminalStatus,
     UnsupportedStateFormatError,
     handle_in_tree,
+    holds_run_generation,
     holds_run_or_prior_generation,
     write_status_file,
 )
@@ -429,8 +430,10 @@ def _moved_config_dir(
     project standing at the old path, is refused here, because opening the tree it names would
     create the experiment lock there and settle another sweep's trials. A runner killed before
     its claim leaves its tree holding the generation current at launch, if there was one. With
-    a catalog, the entry's tree is the run's on the terms of :func:`handle_in_tree`, and a
-    refusal names the rerun without ``--catalog`` whenever that proof holds where it launched.
+    a catalog, the entry's tree is the run's on the terms of :func:`handle_in_tree`, which a run
+    killed before its claim meets only where it launched; a refusal names the rerun without
+    ``--catalog`` whenever the proof above holds there, and otherwise the project holding the
+    run's generation or, failing that, the way back to that place.
 
     :param Path state_dir: The MCP state directory the run belongs to.
     :param RunHandle handle: The run being recovered.
@@ -501,7 +504,7 @@ def _moved_config_dir(
         ) from None
     if handle_in_tree(handle, entry.artifact_root):
         return entry.config_path.parent
-    if holds_run_or_prior_generation(handle, entry.artifact_root):
+    if holds_run_generation(handle, entry.artifact_root):
         # Recovering the copy would stop the trainers its records name, the original's.
         raise RunRecoveryError(
             f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
@@ -513,17 +516,12 @@ def _moved_config_dir(
                 "catalog whose entry names the project holding that tree."
             ),
         )
-    prior = handle.prior_generation_id
     if in_place:
         step = in_place_step
-    elif prior is not None:
-        step = (
-            f"Point the entry's config at the project that holds generation {run_id}, or {prior} "
-            "for a run killed before its claim, then rerun."
-        )
     else:
-        # A first run killed before its claim leaves its tree holding no generation, so no tree
-        # away from the launch root can be proven its own.
+        # A run killed before its claim leaves no generation of its own, and the one current at
+        # its launch is in every copy taken before the run, so no tree away from the launch root
+        # can be proven its own.
         step = (
             f"Point the entry's config at the project that holds generation {run_id}, then "
             "rerun. If none does, the run was killed before its claim, which leaves nothing to "
