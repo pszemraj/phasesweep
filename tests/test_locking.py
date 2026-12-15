@@ -26,6 +26,7 @@ from phasesweep.engine.locking import (
     _run_lock_paths,
     experiment_is_busy,
 )
+from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.run import run_experiment
 from phasesweep.errors import OPERATOR_STEPS, OperatorAction, PhaseSweepError, operator_step
 from phasesweep.mcp.errors import McpToolError
@@ -518,7 +519,7 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     capsys: pytest.CaptureFixture[str],
     component: str,
 ) -> None:
-    """A tree bound while its drive was mounted: previews, launch, recovery, `status`, the prune report, a confirmed prune and sync-tracking name the broken link on the artifact root, an explicit journal's directory or the journal file itself, exit 1 as `run` does, and create nothing at its target."""
+    """A tree bound while its drive was mounted: previews, launch, recovery, `status`, the prune report, a confirmed prune and sync-tracking name the broken link on the artifact root, an explicit journal's directory or the journal file itself, exit 1 as `run` does, and create nothing at its target; the dry run warns of a hidden tree and refuses a standing one, whose trials it cannot count."""
     workdir = tmp_path / "disk" / "runs"
     ledgers = tmp_path / "ledgers"
     explicit = component.startswith("journal")
@@ -562,7 +563,8 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     shutil.rmtree(link.parent / volume)
     detail = f"symlink {link} -> {target} has a missing target"
 
-    for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+    dry_run = ["run", str(config), "--dry-run"]
+    for argv in [["validate", str(config)], *([] if explicit else [dry_run])]:
         result = invoke_cli(argv)
         output = " ".join(result.output.split())
         assert "a launch would be refused" in output
@@ -574,6 +576,7 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
 
     recover = ["mcp", "recover-run", "--state-dir", str(registry.state_dir), "--run-id", "dangling"]
     commands = [
+        *([dry_run] if explicit else []),
         ["run", str(config)],
         [*recover, "--confirm"],
         ["prune", str(config), "--confirm"],
@@ -588,6 +591,88 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
         assert "Traceback" not in stderr
         assert link.readlink() == target
         assert not (link.parent / volume).exists(), argv
+
+
+@pytest.mark.parametrize("gone", ["directory", "journal"])
+def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    gone: str,
+) -> None:
+    """A run tree whose explicit journal lay on a drive that is not mounted, with no link on its path, its directory gone or the journal alone: `status`, the prune report, the dry run, `run`, a confirmed prune and sync-tracking exit 1 naming the journal and the step to restore it, `show-winners` still reads the publication, and nothing is created at the empty mount point."""
+    drive = tmp_path / "drive"
+    journal = (
+        drive / "ledgers" / "study.journal" if gone == "directory" else drive / "study.journal"
+    )
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        storage=f"journal:///{journal}",
+        trainer=write_constant_trainer(tmp_path),
+        n_trials=1,
+    )
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    tracked = write_experiment_config(
+        tmp_path / "tracked.yaml",
+        experiment.model_copy(
+            update={
+                "metric": Metric(
+                    name="loss",
+                    goal="minimize",
+                    extractor={"type": "mlflow", "metric_key": "loss", "select": "last"},
+                ),
+                "mlflow": MlflowSettings(
+                    tracking_uri="http://127.0.0.1:9", experiment_name="phasesweep"
+                ),
+            }
+        ),
+    )
+    run_experiment(experiment)
+    missing = runtime_files.journal_file_path(f"journal:///{journal}")
+    fact = (
+        f"artifact root {_artifact_root_identity(experiment)} was started with {missing}, "
+        "which is missing."
+    )
+    drive.rename(tmp_path / "unmounted")
+    drive.mkdir()
+
+    result = invoke_cli(["validate", str(config)])
+    assert result.exit_code == 0, result.output
+    assert f"a launch would be refused: Cannot use storage ledger: {fact}" in " ".join(
+        result.output.split()
+    )
+    for argv in (
+        ["status", str(config)],
+        ["status", str(config), "--trials"],
+        ["prune", str(config)],
+        ["run", str(config), "--dry-run"],
+        ["run", str(config)],
+        ["prune", str(config), "--confirm"],
+        ["sync-tracking", str(tracked)],
+    ):
+        assert invoke_cli_boundary(argv, monkeypatch) == 1, argv
+        stderr = " ".join(capsys.readouterr().err.split())
+        assert fact in stderr, argv
+        assert f"fix: Mount or restore what holds {missing}, then retry." in stderr, argv
+        assert "Traceback" not in stderr, argv
+        assert not any(drive.iterdir()), argv
+    assert invoke_cli_boundary(["show-winners", str(config)], monkeypatch) == 0
+
+
+def test_a_bound_tree_whose_journal_was_never_written_runs(tmp_path: Path) -> None:
+    """A run stopped after binding its tree and before its first study leaves the journal's directory without a journal, and the next run continues instead of calling the journal missing."""
+    journal = tmp_path / "ledgers" / "study.journal"
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        storage=f"journal:///{journal}",
+        trainer=write_constant_trainer(tmp_path),
+        n_trials=1,
+    )
+    with _experiment_lock(experiment):
+        claim_ledger(validate_ledger(experiment))
+    assert journal.parent.is_dir() and not journal.exists()
+    run_experiment(experiment)
+    assert published_generation_id(experiment) is not None
 
 
 @pytest.mark.parametrize(

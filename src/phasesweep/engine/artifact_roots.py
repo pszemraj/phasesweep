@@ -6,6 +6,7 @@ import hashlib
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from stat import S_ISDIR, S_ISREG
 from typing import Literal, NamedTuple
 
 import optuna
@@ -23,6 +24,7 @@ from phasesweep.engine.paths import (
     _artifact_root_binding_path,
     _artifact_root_identity,
     _experiment_dir,
+    _generation_path,
 )
 from phasesweep.engine.publication import published_trial_ref, usable_publication
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
@@ -277,6 +279,58 @@ def _artifact_path_mode(path: Path) -> int:
         return 0
     except PermissionError as exc:
         raise _artifact_access_refusal(exc, path) from exc
+
+
+def study_started(experiment: Experiment) -> bool:
+    """Say whether the configured artifact root holds evidence of a started study.
+
+    :param Experiment experiment: Config locating the tree and its journal.
+    :raises ArtifactRootConflictError: Access to the tree or the journal is denied.
+    :return bool: Whether the root is a directory holding its binding, a current-generation
+        pointer or the journal.
+    """
+    storage = experiment.resolved_storage
+    return S_ISDIR(_artifact_path_mode(_experiment_dir(experiment))) and any(
+        S_ISREG(_artifact_path_mode(path))
+        for path in (
+            _artifact_root_binding_path(experiment),
+            _generation_path(experiment),
+            *(() if storage is None else (journal_file_path(storage),)),
+        )
+    )
+
+
+def absent_tree_journal(experiment: Experiment) -> Path | None:
+    """Name the journal a tree's records show existed, when it is no longer there.
+
+    The ledger claim creates the journal's directory before it binds the tree, and a run opens
+    its first study, which creates the journal, before it claims a generation. So the directory
+    of the journal a tree's binding names existed, and with a current-generation pointer so did
+    the journal: either gone, as when it lies on a drive that is not mounted, puts the tree's
+    trials out of reach rather than shows there are none. A bound tree without a generation
+    whose journal file alone is missing is a run stopped before its first study, which the next
+    run continues. A binding naming another journal is refused with its own step
+    (:func:`_check_artifact_root_binding`).
+
+    :param Experiment experiment: Config whose tree and journal are checked.
+    :return Path | None: The journal, or ``None`` when it stands, the tree names another journal
+        or none, or a path cannot be inspected.
+    """
+    storage = experiment.resolved_storage
+    if storage is None:
+        return None
+    try:
+        binding = _read_artifact_root_binding(
+            _artifact_root_binding_path(experiment), record="Artifact root"
+        )
+        if binding.get("storage_key") != _storage_key(_ledger_locator(experiment)):
+            return None
+        journal = journal_file_path(storage)
+        shown = journal if entry_exists(_generation_path(experiment)) else journal.parent
+        return None if entry_exists(shown) else journal
+    except (OSError, ValueError):
+        # The read that needs an unreadable binding or path refuses it with its own step.
+        return None
 
 
 def _read_artifact_root_binding(path: Path, *, record: str) -> JsonObject:

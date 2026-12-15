@@ -17,7 +17,9 @@ from phasesweep.config.io import ConfigError
 from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
+    absent_tree_journal,
     refuse_copy_sharing_original,
+    study_started,
 )
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
@@ -169,16 +171,19 @@ def probe_launch_locks(experiment: Experiment) -> bool:
     return experiment_is_busy(experiment)
 
 
-def dangling_launch_link(experiment: Experiment) -> PhaseSweepError | None:
-    """Name, creating nothing, a dangling link on the configured artifact or journal path.
+def unreachable_launch_path(experiment: Experiment) -> PhaseSweepError | None:
+    """Name, creating nothing, a configured artifact or journal path that cannot be reached.
 
     Each configured path is checked in full before it is resolved: resolved through a dangling
     link, as on a drive that is not mounted, it names the link's missing target, where creating
     it would make an empty tree or journal directory and reading it finds nothing. The journal
-    file is part of its path.
+    file is part of its path. A started tree's journal that is simply gone
+    (:func:`absent_tree_journal`), as when its path lies on such a drive with no link on it, is
+    refused the same way: read, it holds no trials, and a run would create its directory there.
 
     :param Experiment experiment: Experiment whose configured paths are checked.
-    :return PhaseSweepError | None: The refusal naming the link and its target, or ``None``.
+    :return PhaseSweepError | None: The refusal naming the link and its target, or the missing
+        journal and the step to restore it, or ``None``.
     """
     path = Path(experiment.workdir).expanduser().absolute() / experiment.experiment
     detail = broken_symlink_detail(Path(path.anchor), path.relative_to(path.anchor))
@@ -195,6 +200,14 @@ def dangling_launch_link(experiment: Experiment) -> PhaseSweepError | None:
             return PhaseSweepError(
                 f"Cannot use storage ledger: {detail}.", action=OperatorAction.RESTORE_TREE
             )
+    journal = absent_tree_journal(experiment)
+    if journal is not None:
+        return PhaseSweepError(
+            f"Cannot use storage ledger: artifact root {_artifact_root_identity(experiment)} "
+            f"was started with {journal}, which is missing.",
+            action=OperatorAction.RESTORE_LEDGER,
+            remediation=f"Mount or restore what holds {journal}, then retry.",
+        )
     return None
 
 
@@ -203,18 +216,18 @@ def unwritable_launch_directory(
 ) -> PhaseSweepError | None:
     """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
 
-    A dangling link on either configured path is refused first
-    (:func:`dangling_launch_link`), since creating the workdir or an explicit journal's
-    directory through it would silently create the link's target on a different disk.
+    A path that cannot be reached is refused first (:func:`unreachable_launch_path`), since
+    creating the workdir or an explicit journal's directory through a dangling link, or a
+    started tree's missing journal directory, would silently create it on a different disk.
 
     :param Experiment experiment: Experiment about to launch.
     :param bool check_access: Whether to predict permission failures for a read-only probe.
     :raises ConfigError: A file occupies a required directory path.
     :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
     """
-    dangling = dangling_launch_link(experiment)
-    if dangling is not None:
-        return dangling
+    unreachable = unreachable_launch_path(experiment)
+    if unreachable is not None:
+        return unreachable
     root = Path(_artifact_root_identity(experiment))
     # The artifact root first, as the launch creates it first.
     directories = {path.parent for path in _run_lock_paths(experiment)}
@@ -276,16 +289,23 @@ def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
     same way. A copy sharing what it writes or signals with its standing original is refused
     before its original's lock or sweep is probed, as the launch's lock refuses it: ``validate``
     warns of that refusal, and a dry run, which cannot count such a tree's trials, is refused.
+    So is a dry run of a started tree whose journal cannot be reached
+    (:func:`unreachable_launch_path`), whose trials would count as none.
 
     :param Experiment experiment: Experiment whose locks are probed.
     :param bool counts: Whether the caller prints trial counts after the warning, as a dry run
         does and ``validate`` does not.
     :raises ConfigError: A file occupies a required directory path.
     :raises ArtifactRootConflictError: With ``counts``, the tree is a copy refused from its
-        binding (:func:`refuse_copy_sharing_original`).
+        binding (:func:`refuse_copy_sharing_original`), or access to it is denied.
+    :raises PhaseSweepError: With ``counts``, a started tree's journal cannot be reached.
     :return bool | None: Whether another process holds either lock, ``None`` when the probe
         could not run.
     """
+    unreachable = unreachable_launch_path(experiment)
+    if counts and unreachable is not None and study_started(experiment):
+        # ``status`` refuses the same tree (:func:`phasesweep.engine.read.require_study`).
+        raise unreachable
     try:
         # A file in a directory's place is a config error even if another launch check fails.
         refusal = unwritable_launch_directory(experiment)
@@ -560,12 +580,13 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
     The artifact root and the journal's directory are created first, so the lock files have
     somewhere to live. Every command that writes takes this lock, so three refusals that hold
     whatever any lock holder does are made here first. Creating the configured paths through a
-    dangling link would make an empty tree or journal directory at its target, under the mount
-    point of a drive that is not mounted (:func:`unwritable_launch_directory`). A copy whose
-    writes or signals would reach its standing original is refused from its own binding
-    (:func:`refuse_copy_sharing_original`), before it waits on a journal lock its original's
-    sweep holds or meets the sweep guard; the ledger read under the lock makes the same
-    judgement again. A root holding no binding where the journal holds trials run in it lost
+    dangling link, or a started tree's missing journal directory, would make an empty tree or
+    journal directory under the mount point of a drive that is not mounted
+    (:func:`unwritable_launch_directory`). A copy whose writes or signals would reach its
+    standing original is refused from its own binding (:func:`refuse_copy_sharing_original`),
+    before it waits on a journal lock its original's sweep holds or meets the sweep guard; the
+    ledger read under the lock makes the same judgement again. A root holding no binding where
+    the journal holds trials run in it lost
     its tree to a move, and creating it would leave an empty tree there that later commands
     take for the moved tree's original (:func:`refuse_missing_tree`). Only a root this call
     creates gets its ignore files here; an existing one gets them once the ledger claim finds
@@ -580,8 +601,8 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
         original, the tree is missing while its journal holds trials run in it, or the root or
         its lock cannot be created.
     :raises StudyStorageUnavailableError: The lock beside the journal cannot be opened.
-    :raises PhaseSweepError: A link on the journal's path dangles, or the journal's directory
-        cannot be created.
+    :raises PhaseSweepError: A link on the journal's path dangles, a started tree's journal is
+        missing, or the journal's directory cannot be created.
     :return Iterator[None]: Context holding the locks.
     """
     refusal = unwritable_launch_directory(experiment, check_access=False)

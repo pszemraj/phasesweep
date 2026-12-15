@@ -117,7 +117,7 @@ A live `get_run_results` can show winners already recorded for the represented g
 
 | Field | Interpretation |
 | --- | --- |
-| `result_source` | `current_shared_study` for a live read of the shared study, `frozen_run_snapshot` for a terminal run's own snapshot, `terminal_snapshot_unavailable` for a stopped run without a readable snapshot, whose counts are then null. |
+| `result_source` | `current_shared_study` for a live read of the shared study, `frozen_run_snapshot` for a terminal run's own snapshot, `terminal_snapshot_unavailable` for a stopped run without a readable snapshot, whose counts are then null. A run whose journal could not be reached when it stopped, as when its drive went away mid-run, has no snapshot, and a live read of a journal that cannot be reached is refused, rather than either reporting no trials. |
 | `current_generation_id`, `published_generation_id` | The current and last-success pointers at the live read or at snapshot capture; either can name another run's generation. |
 | `represented_generation_id` | Generation whose winners and completeness the response describes; null when no generation can be represented. |
 | `run_wrote_generation` | For a run ID, whether the run has written its own generation. If it has not, the `*_this_run` counters are zero. For an [experiment ID](#sweeps-started-outside-mcp), whether a current generation exists. Null when the terminal snapshot is unavailable. |
@@ -238,6 +238,7 @@ An experiment-ID read has the following limits.
 - `sync-tracking` and confirmed `prune` also hold the experiment lock, so status can report `running` during maintenance.
 - Overrides that move the output root, such as `--set workdir=...`, put the sweep where the catalog entry cannot see it. A shared journal lock still blocks conflicting launches. If the generation's recorded workdir points elsewhere, restore it to the published root before reading results.
 - A server that cannot read the artifact root's lock file refuses these reads and asks the operator to restore access.
+- A sweep whose journal cannot be reached, behind a dangling link or missing, as on a drive that is not mounted, is refused by these reads and `get_latest_run`, which ask the operator to restore the ledger, rather than reported as holding no trials, as CLI `status` refuses it; `launch_run` refuses it before spawning.
 
 ### PID namespaces
 

@@ -101,6 +101,7 @@ from phasesweep.mcp.outside_sweeps import (
     outside_sweep_entry,
     outside_winners,
     probe_outside_sweep,
+    require_reachable_journal,
 )
 from phasesweep.mcp.redaction import (
     ResultSource,
@@ -687,6 +688,7 @@ class PhaseSweepMCP:
         if snapshot is None:
             experiment = self._load_run_experiment(handle, config_dir)
             if source == "current_shared_study":
+                require_reachable_journal(handle.run_id, experiment)
                 try:
                     live_status, views = read_result(
                         experiment, generation_id=handle.run_id, comparison_experiment=comparison

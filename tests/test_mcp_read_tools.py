@@ -41,7 +41,7 @@ from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
 )
-from phasesweep.errors import FRESH_FORMAT_STUDY
+from phasesweep.errors import FRESH_FORMAT_STUDY, PhaseSweepError
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
@@ -1238,6 +1238,53 @@ def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path)
         assert f"uses format {version - 1}; this PhaseSweep reads format {version}" in message
         assert FRESH_FORMAT_STUDY in message
         assert str(tmp_path) not in message
+
+
+@pytest.mark.parametrize("path", ["link", "plain"])
+def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """A published CLI sweep whose explicit journal lies on a drive that is not mounted, behind a link or not, is refused by every experiment-ID read without paths rather than read as holding no trials, and its launch is refused before spawning or creating anything there; a live MCP run's read and its terminal snapshot refuse it too, rather than freeze no trials."""
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    if path == "link":
+        (tmp_path / "ledgers").symlink_to(volume, target_is_directory=True)
+        journal = tmp_path / "ledgers" / "drift.journal"
+    else:
+        journal = volume / "ledgers" / "drift.journal"
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path)).model_copy(
+        update={"storage": f"journal:///{journal}"}
+    )
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    run_experiment(experiment)
+    app, _registry, store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+    spawned = patch_popen_capture(monkeypatch)
+    volume.rename(tmp_path / "unmounted")
+
+    for tool, id_key in (
+        ("get_latest_run", "experiment_id"),
+        ("get_run_status", "run_id"),
+        ("get_run_results", "run_id"),
+        ("await_run", "run_id"),
+    ):
+        response = call_mcp_tool(app, tool, {id_key: "srv"})
+        assert response.isError, tool
+        message = str(response.content)
+        assert "its persistent study state is unavailable" in message, tool
+        assert "Ask the operator to restore the ledger" in message, tool
+        assert str(tmp_path) not in message, tool
+    launched = call_mcp_tool(app, "launch_run", {"experiment_id": "srv"})
+    assert launched.isError
+    assert str(tmp_path) not in str(launched.content)
+    assert not spawned
+    with pytest.raises(PhaseSweepError, match="Cannot use storage ledger"):
+        capture_result_snapshot(experiment)
+    stage_live_run(store, "srv-live", config, "srv")
+    with pytest.raises(RunPersistentStateUnavailableError):
+        app.status(run_id="srv-live")
+    assert not volume.exists()
 
 
 def test_another_roots_journal_lock_does_not_identify_a_cli_sweep(tmp_path: Path) -> None:

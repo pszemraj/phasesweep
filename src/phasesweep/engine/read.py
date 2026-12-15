@@ -12,14 +12,13 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from stat import S_ISDIR, S_ISREG
 from typing import Literal, TypeAlias
 
 import optuna
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, _validate_safe_name
 from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
-from phasesweep.engine.artifact_roots import _artifact_path_mode
+from phasesweep.engine.artifact_roots import study_started
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.code_state import (
@@ -56,7 +55,7 @@ from phasesweep.engine.ledger import (
     resolved_ledger_path,
     validate_ledger,
 )
-from phasesweep.engine.locking import dangling_launch_link
+from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.optuna import (
     _PhaseTrialStats,
     _trial_count_state,
@@ -66,7 +65,6 @@ from phasesweep.engine.optuna import (
     winning_trial,
 )
 from phasesweep.engine.paths import (
-    _artifact_root_binding_path,
     _experiment_dir,
     _generation_dir,
     _generation_path,
@@ -582,9 +580,10 @@ def _represented_winners(
 def require_study(experiment: Experiment, *, reads_ledger: bool = True) -> None:
     """Require evidence of a started study at the configured artifact root.
 
-    A link to a drive that is not mounted hides a tree that was run, or, on an explicit
-    journal's path, the trials of a tree that still stands. A caller that reads the ledger is
-    refused with the link, since an unreachable journal otherwise reads as one with no trials.
+    A drive that is not mounted hides a tree that was run behind a link, or the trials of a
+    tree that still stands when its explicit journal lies there, behind a link or not. A caller
+    that reads the ledger is refused with the link or the missing journal, since an unreachable
+    journal otherwise reads as one with no trials (:func:`unreachable_launch_path`).
 
     :param Experiment experiment: Config locating the study.
     :param bool reads_ledger: Whether the caller goes on to read the ledger; a read of the
@@ -592,27 +591,19 @@ def require_study(experiment: Experiment, *, reads_ledger: bool = True) -> None:
     :raises ArtifactRootConflictError: Access to the study path is denied, a link on the
         artifact root's path dangles, or the tree is missing while its journal holds trials
         run in it (:func:`refuse_missing_tree`).
-    :raises PhaseSweepError: A link on the journal's path dangles.
+    :raises PhaseSweepError: A link on the journal's path dangles, or the started tree's
+        journal is missing.
     :raises StudyStorageUnavailableError: No study has initialized this root.
     """
-    ledger_path = resolved_ledger_path(experiment)
-    artifact_root = _experiment_dir(experiment)
-    started = S_ISDIR(_artifact_path_mode(artifact_root)) and any(
-        S_ISREG(_artifact_path_mode(path))
-        for path in (
-            _artifact_root_binding_path(experiment),
-            _generation_path(experiment),
-            *((ledger_path,) if ledger_path is not None else ()),
-        )
-    )
+    started = study_started(experiment)
     if reads_ledger or not started:
-        dangling = dangling_launch_link(experiment)
-        if dangling is not None:
-            raise dangling
+        unreachable = unreachable_launch_path(experiment)
+        if unreachable is not None:
+            raise unreachable
     if not started:
         refuse_missing_tree(experiment)
         raise StudyStorageUnavailableError(
-            f"No study directory at {artifact_root} contains a started study.",
+            f"No study directory at {_experiment_dir(experiment)} contains a started study.",
             action=OperatorAction.FIX_CONFIG,
             remediation=(
                 "Use the same config and --set overrides as the run that created the study. "

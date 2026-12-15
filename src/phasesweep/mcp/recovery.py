@@ -31,7 +31,7 @@ from phasesweep.engine.ledger import (
     repair_incomplete_journal_record,
     validate_ledger,
 )
-from phasesweep.engine.locking import _experiment_lock, dangling_launch_link
+from phasesweep.engine.locking import _experiment_lock, unreachable_launch_path
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
@@ -407,13 +407,14 @@ def _refuse_dangling_tree(store: RunStore, handle: RunHandle) -> None:
 
     :param RunStore store: The run's MCP state.
     :param RunHandle handle: The run being recovered.
-    :raises RunRecoveryError: A link on the recorded config's artifact or journal path dangles.
+    :raises RunRecoveryError: A link on the recorded config's artifact or journal path dangles,
+        or its bound tree's journal directory is missing (:func:`unreachable_launch_path`).
     """
     try:
         config = store.load_config_snapshot(handle)
     except (OSError, ValueError):
         return
-    dangling = dangling_launch_link(config)
+    dangling = unreachable_launch_path(config)
     if dangling is not None:
         raise RunRecoveryError.rewrap(dangling, str(dangling)) from None
 

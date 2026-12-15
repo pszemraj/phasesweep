@@ -14,6 +14,7 @@ from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.confound import ConfoundCheck, ConfoundVerdict
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 from phasesweep.engine.ledger import validate_ledger
+from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.paths import _generation_record_path
 from phasesweep.engine.read import (
     CostAdvisoryStatus,
@@ -506,8 +507,13 @@ def capture_result_snapshot(
         generation, so the snapshot represents none while still counting its trials.
     :param Mapping[str, Winner] | None engine_winners: The engine's winners from its terminal
         report; ``None`` reads the generation's winner files instead.
+    :raises PhaseSweepError: The run's journal cannot be reached, as when its drive went away
+        mid-run, so a snapshot would freeze its trials as none.
     :return JsonObject: The snapshot as JSON.
     """
+    unreachable = unreachable_launch_path(experiment)
+    if unreachable is not None:
+        raise unreachable
     if generation_id is not None:
         lifecycle = read_yaml_or_none(_generation_record_path(experiment, generation_id))
         if lifecycle is not None and (

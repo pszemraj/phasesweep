@@ -217,7 +217,7 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     tmp_path: Path, damage: str
 ) -> None:
     """A readable publication cannot authorize training against missing history."""
-    from phasesweep.errors import ProcessCleanupUncertainError
+    from phasesweep.errors import PhaseSweepError, ProcessCleanupUncertainError
 
     experiment = make_experiment(
         persistent=tmp_path,
@@ -248,9 +248,16 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     assert tree_snapshot(tmp_path) == before
     generation = _generation_path(experiment).read_bytes()
     pointer = _last_successful_generation_path(experiment).read_bytes()
-    error = ProcessCleanupUncertainError if damage == "corrupt" else PublishedStudyMissingError
+    error = {
+        # The tree's generation shows its journal existed, so the launch refuses before the lock.
+        "missing": PhaseSweepError,
+        "corrupt": ProcessCleanupUncertainError,
+        "rolled-back": PublishedStudyMissingError,
+    }[damage]
     with pytest.raises(error) as refused:
         run_experiment(experiment)
+    if damage == "missing":
+        assert f"was started with {journal.resolve()}, which is missing" in str(refused.value)
     if damage == "rolled-back":
         assert "below the published completion boundary" in str(refused.value)
     assert _generation_path(experiment).read_bytes() == generation

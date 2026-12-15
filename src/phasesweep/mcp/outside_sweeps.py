@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from phasesweep.config.common import VisibleParamsPolicy
+from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import _read_artifact_root_binding
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
@@ -23,7 +24,11 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
+from phasesweep.engine.locking import (
+    BUSY_PROBE_ERRORS,
+    experiment_is_busy,
+    unreachable_launch_path,
+)
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
     _artifact_root_identity,
@@ -157,17 +162,35 @@ def _outside_sweep_is_busy(entry: RegisteredExperiment) -> bool:
         raise LockProbeUnavailableError(entry.id) from None
 
 
+def require_reachable_journal(run_id: str, experiment: Experiment) -> None:
+    """Refuse a live read of a journal that cannot be reached, which CLI ``status`` refuses too.
+
+    Read anyway, a journal behind a dangling link or missing from a started tree holds no
+    trials (:func:`phasesweep.engine.locking.unreachable_launch_path`).
+
+    :param str run_id: The run id, or the experiment id naming a sweep on disk.
+    :param Experiment experiment: The config whose journal the read uses.
+    :raises RunPersistentStateUnavailableError: The journal cannot be reached.
+    """
+    unreachable = unreachable_launch_path(experiment)
+    if unreachable is not None:
+        log.info("persistent state read failed for run=%s: %s", run_id, unreachable)
+        raise RunPersistentStateUnavailableError(run_id)
+
+
 def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     """Read the current-generation pointer, checking the writer's lock on either side.
 
     A held lock on either probe reports a running sweep, even if a writer starts or ends
-    during the pointer read.
+    during the pointer read. A sweep found whose journal cannot be reached is refused, as the
+    reads that follow would find no trials in it.
 
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed, so a running
         sweep would read as stopped.
     :raises McpToolError: The artifact root uses another format.
-    :raises RunPersistentStateUnavailableError: The binding is unreadable or malformed.
+    :raises RunPersistentStateUnavailableError: The binding is unreadable or malformed, or the
+        journal of a sweep found cannot be reached.
     :return OutsideSweep: The probe and the pointer.
     """
     busy = _outside_sweep_is_busy(entry)
@@ -185,7 +208,10 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
         log.info("artifact-root binding read failed for experiment=%s: %s", entry.id, exc)
         raise RunPersistentStateUnavailableError(entry.id) from None
     selection = _read_generation_selection(entry.experiment)
-    return OutsideSweep(entry, _outside_sweep_is_busy(entry) or busy, selection)
+    sweep = OutsideSweep(entry, _outside_sweep_is_busy(entry) or busy, selection)
+    if sweep.found:
+        require_reachable_journal(entry.id, entry.experiment)
+    return sweep
 
 
 def newest_outside_sweep(
@@ -267,6 +293,8 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             experiment, visible_params_at_launch = generation.experiment, generation.visible_params
             if _artifact_root_identity(experiment) != entry.artifact_root:
                 raise WinnerIntegrityError("The recorded workdir points to another artifact root")
+            # The recorded config can name another journal than the catalog's, as with --set.
+            require_reachable_journal(entry.id, experiment)
             live_status, views = read_result(
                 experiment,
                 generation_id=current,
