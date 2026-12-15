@@ -692,7 +692,7 @@ def test_registry_reads_its_attempt_after_repairing_a_partial_journal_record(
 def test_registry_discards_attempt_whose_journal_ledger_is_gone_without_recreating_it(
     tmp_path: Path,
 ) -> None:
-    """A deleted journal locator is confirmed absent, and inspecting it creates nothing.
+    """A deleted journal of the tree is confirmed absent, and inspecting it creates nothing.
 
     ``open_registry_study`` documents this directly: Optuna's own loader would
     create the missing file before reporting the study absent from it, leaving
@@ -700,25 +700,22 @@ def test_registry_discards_attempt_whose_journal_ledger_is_gone_without_recreati
     already proves the study is gone, and the journal snapshot reader never
     constructs anything that could bring it into existence.
     """
-
-    def _exp(db_name: str) -> Experiment:
-        return make_experiment(
-            experiment="gone-ledger",
-            workdir=tmp_path / "runs",
-            storage=f"journal:///{tmp_path / db_name}",
-            n_trials=1,
-        )
-
     gone = tmp_path / "gone.journal"
+    experiment = make_experiment(
+        experiment="gone-ledger",
+        workdir=tmp_path / "runs",
+        storage=f"journal:///{gone}",
+        n_trials=1,
+    )
     _study, _trial_dir, _number, attempt_dir = fabricate_registered_attempt(
-        _exp("gone.journal"), "p", attempt_id="gone-attempt"
+        experiment, "p", attempt_id="gone-attempt"
     )
     write_attempt_lifecycle(attempt_dir, attempt_id="gone-attempt", state="allocated")
-    entry_path = _attempts_dir(_exp("gone.journal")) / "gone-attempt.json"
+    entry_path = _attempts_dir(experiment) / "gone-attempt.json"
     gone.unlink()
 
     report = _PreflightCleanupReport()
-    _preflight_active_attempts(_exp("current.journal"), report, confirm=True)
+    _preflight_active_attempts(experiment, report, confirm=True)
 
     assert not entry_path.exists()
     assert not gone.exists()
@@ -910,45 +907,6 @@ def test_registry_settlement_keeps_the_allocation_environment_across_an_interrup
     assert report.recovered_attempt_ids == {"env-attempt"}
 
 
-def test_relative_registry_storage_recovers_from_the_registration_cwd(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Changing cwd cannot redirect stale-trial repair into a new database."""
-    registration_cwd = tmp_path / "registration"
-    recovery_cwd = tmp_path / "recovery"
-    registration_cwd.mkdir()
-    recovery_cwd.mkdir()
-    monkeypatch.chdir(registration_cwd)
-    experiment = make_experiment(
-        experiment="relative-registry",
-        workdir=tmp_path / "runs",
-        storage="journal:///studies.journal",
-        n_trials=1,
-    )
-    _study, _, stale_number, attempt_dir = fabricate_registered_attempt(
-        experiment, "p", attempt_id="relative-attempt"
-    )
-    write_attempt_lifecycle(attempt_dir, attempt_id="relative-attempt", state="allocated")
-
-    monkeypatch.chdir(recovery_cwd)
-    report = _PreflightCleanupReport()
-    _preflight_active_attempts(experiment, report, confirm=True)
-
-    # The journal backend reopens its file on every read, so a handle built on
-    # the relative URL would now follow the new cwd; read the original ledger
-    # through its absolute path instead.
-    registered_ledger = f"journal:///{registration_cwd / 'studies.journal'}"
-    study = optuna.load_study(
-        study_name=study_name(experiment),
-        storage=engine_ledger._resolve_storage(registered_ledger),
-    )
-    assert study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.FAIL
-    assert report.recovered_attempt_ids == {"relative-attempt"}
-    assert not (recovery_cwd / "studies.journal").exists()
-    assert not list(_attempts_dir(experiment).glob("*.json"))
-
-
 @pytest.mark.integration
 def test_registry_repairs_partial_allocation_before_attempt_attr(tmp_path: Path) -> None:
     """A registry entry survives an Optuna failure before the first trial attr."""
@@ -1096,36 +1054,51 @@ poll_wandb_summary(base_url="https://example.test", entity="e", project="p",
             cleanup_stale_trial_process(identity)
 
 
-def test_storage_change_cannot_hide_stale_attempt_from_recovery(tmp_path: Path) -> None:
-    """A registered attempt is repaired through its *recorded* storage URL.
-
-    The current config points at a different storage; the registry entry keeps
-    the producing study reachable so its RUNNING trial is still failed.
-    """
+@pytest.mark.parametrize("change", ["storage", "cwd"])
+def test_a_run_naming_another_journal_is_refused_before_the_registry_settles_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A run whose config names another journal than the tree's, by a changed `storage` or a cwd-relative one read from another directory, is refused before the registry is read: the registered trial stays RUNNING in the tree's journal with its entry, and no journal appears at the other place; recovery under the tree's config then settles it there."""
     trainer = write_trainer(tmp_path, "print('x=1.0')")
+    registration, elsewhere = tmp_path / "registration", tmp_path / "elsewhere"
+    registration.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(registration)
 
-    def _exp(db_name: str) -> Experiment:
+    def _exp(storage: str) -> Experiment:
         return make_experiment(
             experiment="movedstorage",
             workdir=tmp_path / "runs",
-            storage=f"journal:///{tmp_path / db_name}",
+            storage=storage,
             trainer=trainer,
             n_trials=1,
         )
 
-    old_exp = _exp("old.journal")
-    old_study, _trial_dir, stale_number, attempt_dir = fabricate_registered_attempt(
-        old_exp, "p", attempt_id="moved-attempt"
+    bound = _exp("journal:///studies.journal")
+    study, _trial_dir, stale_number, attempt_dir = fabricate_registered_attempt(
+        bound, "p", attempt_id="moved-attempt"
     )
     write_attempt_lifecycle(attempt_dir, attempt_id="moved-attempt", state="allocated")
+    entry_path = _attempts_dir(bound) / "moved-attempt.json"
+    other_journal = (
+        tmp_path / "other.journal" if change == "storage" else elsewhere / "studies.journal"
+    )
+    if change == "cwd":
+        monkeypatch.chdir(elsewhere)
 
-    report = _PreflightCleanupReport()
-    _preflight_active_attempts(_exp("new.journal"), report, confirm=True)
-
-    assert old_study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.FAIL
-    assert not list((tmp_path / "runs" / "movedstorage" / "attempts").glob("*.json"))
     with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        run_experiment(_exp("new.journal"))
+        run_experiment(_exp(f"journal:///{other_journal}") if change == "storage" else bound)
+
+    # The journal backend reopens its file on every read, so the handle built on the relative
+    # URL reads the tree's journal only from the directory it was registered in.
+    monkeypatch.chdir(registration)
+    assert study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.RUNNING
+    assert entry_path.is_file() and not other_journal.exists()
+    report = _PreflightCleanupReport()
+    _preflight_active_attempts(bound, report, confirm=True)
+    assert study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.FAIL
+    assert report.recovered_attempt_ids == {"moved-attempt"}
+    assert not entry_path.exists()
 
 
 @pytest.mark.parametrize("failure_site", ["lifecycle", "registry"])

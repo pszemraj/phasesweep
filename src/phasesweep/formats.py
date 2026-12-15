@@ -40,7 +40,7 @@ CONFOUND_SCHEMA_VERSION = 8
 EVIDENCE_BASELINE_SCHEMA_VERSION = 9
 # Retained evidence is indexed by configured path and named by its recorded file digest.
 RETAINED_EVIDENCE_SCHEMA_VERSION = 2
-ATTEMPT_REGISTRY_SCHEMA_VERSION = 6
+ATTEMPT_REGISTRY_SCHEMA_VERSION = 7
 TRACKING_RECEIPT_SCHEMA_VERSION = 1
 # The MLflow address and experiment ID the tree's runs were last found at.
 SOURCE_SCHEMA_VERSION = 3

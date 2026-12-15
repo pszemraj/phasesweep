@@ -66,11 +66,7 @@ from phasesweep.errors import (
     operator_step,
 )
 from phasesweep.formats import ATTEMPT_REGISTRY_SCHEMA_VERSION, TRACKING_RECEIPT_SCHEMA_VERSION
-from phasesweep.runtime.files import (
-    journal_file_path,
-    private_atomic_write_text,
-    storage_locator,
-)
+from phasesweep.runtime.files import private_atomic_write_text, storage_locator
 from phasesweep.runtime.json import json_required, json_text, strict_json_loads, versioned_object
 from phasesweep.runtime.process import (
     AttemptLifecycle,
@@ -324,7 +320,6 @@ def _register_active_attempt(
             "experiment": experiment.experiment,
             "phase": phase_name,
             "study_name": study_name,
-            "storage_locator": storage_locator(experiment.resolved_storage),
             "trial_number": trial_number,
             "trial_dir": str(trial_dir),
             "attempt_dir": str(attempt_dir),
@@ -389,18 +384,18 @@ def _unusable_entry_error(
 
 
 class _RegisteredAttempt(NamedTuple):
-    """An attempt and, for a trainer, the study and journal it belongs to."""
+    """An attempt and, for a trainer, the study it belongs to in the tree's journal."""
 
     record: _AttemptRecord
     study_name: str | None = None
-    storage_url: str | None = None
 
 
 def _load_attempt_entry(entry_path: Path, experiment: Experiment) -> _RegisteredAttempt:
     """Validate registry data once and return the typed recovery inputs.
 
     The entry records the absolute directories of its launch. They lie at fixed places in the
-    tree, which may have moved since, so they are found under where the tree is now.
+    tree, which may have moved or been copied since, so they are found under where the tree is
+    now. The entry names no journal: its trial lives in the journal this tree is bound to.
 
     :param Path entry_path: Registry entry file to parse.
     :param Experiment experiment: Experiment whose tree holds the entry.
@@ -440,11 +435,6 @@ def _load_attempt_entry(entry_path: Path, experiment: Experiment) -> _Registered
             )
         if kind != "trial" or not generation_id or "experiment" not in payload:
             raise ValueError
-        storage_url = json_required(
-            payload["storage_locator"], str, type(None), label="storage_locator"
-        )
-        if storage_url is not None:
-            journal_file_path(storage_url)
         trial_dir = Path(json_required(payload["trial_dir"], str, label="trial_dir")).name
         # The phase and attempt ID become path components under the current tree.
         if (
@@ -465,7 +455,6 @@ def _load_attempt_entry(entry_path: Path, experiment: Experiment) -> _Registered
                 json_required(payload["trial_number"], int, label="trial_number"),
             ),
             json_required(payload["study_name"], str, label="study_name"),
-            storage_url,
         )
     except (KeyError, ValueError) as exc:
         label = "Tracking operation" if kind == "tracking" else "Attempt"
@@ -685,17 +674,22 @@ def _registry_attempt_fail_stale_trial(
     *,
     confirm: bool,
 ) -> str:
-    """Resolve a registered attempt's process and settle its trial through the saved storage locator.
+    """Resolve a registered attempt's process and settle its trial in the journal the tree is bound to.
+
+    The caller validated ``experiment``'s ledger against the tree's binding, so its storage is
+    that journal. A copy of the tree settles its copied trial there, in its own journal, and
+    never in the journal of the tree it was copied from.
 
     :param _RegisteredAttempt entry: Validated attempt and owning study.
     :param Path entry_path: Entry file, used only for diagnostics.
     :param _PreflightCleanupReport report: Collector of process actions and settlements.
-    :param Experiment experiment: Current artifact namespace and polling settings.
+    :param Experiment experiment: Validated config naming the tree, its journal and the polling
+        settings.
     :param bool confirm: Clean the process and settle the trial; False only inspects.
     :return str: ``"inspected"`` without ``confirm``; ``"reaped"`` when the stale RUNNING
         trial became terminal; ``"recovered"`` when an interrupted pass already recorded that,
         or for a tracking operation; ``"terminal"`` when nothing needed to change;
-        ``"unreachable"`` when the recorded storage could not be read, or ``"pending"`` when
+        ``"unreachable"`` when the journal could not be read, or ``"pending"`` when
         completed training awaits extraction; the last two keep the entry for retry.
     :raises StudySchemaMismatchError: The registry and trial record conflicting generation
         identities, or the ledger holds unsupported PhaseSweep study state.
@@ -704,7 +698,7 @@ def _registry_attempt_fail_stale_trial(
     :raises StudyStorageUnavailableError: A settlement could not be recorded.
     """
     # The entry alone identifies the attempt, so it resolves even when the producing phase has
-    # left the config or its storage is unreachable.
+    # left the config or the journal is unreachable.
     record = entry.record
     if not record.attempt_dir.is_dir():
         raise ProcessCleanupUncertainError(
@@ -715,11 +709,11 @@ def _registry_attempt_fail_stale_trial(
     study: optuna.Study | None = None
     trial: optuna.trial.FrozenTrial | None = None
     unreachable = False
+    journal = storage_locator(experiment.resolved_storage)
     # An in-memory study dies with its orchestrator, whose own reconciliation settles it.
-    if confirm and entry.storage_url is not None:
-        assert entry.study_name is not None
+    if confirm and entry.study_name is not None and journal is not None:
         try:
-            study = open_registry_study(entry.storage_url, entry.study_name)
+            study = open_registry_study(journal, entry.study_name)
             trials = [] if study is None else study.get_trials(deepcopy=False)
         except StudySchemaMismatchError:
             raise
@@ -787,8 +781,8 @@ def _registry_attempt_fail_stale_trial(
         log.warning(
             PhaseWarning(
                 record.phase_name,
-                f"Attempt registry entry {entry_path} references storage that cannot be "
-                "read right now; the stale trial will be retried on a later run.",
+                f"Attempt registry entry {entry_path}: the storage ledger cannot be read right "
+                "now; the stale trial will be retried on a later run.",
                 trial=record.trial_number,
             )
         )
@@ -818,9 +812,10 @@ def _preflight_active_attempts(
     tracking_only: bool = False,
     generation_id: str | None = None,
 ) -> dict[str, str]:
-    """Resolve registered attempts independently of the current phase graph and storage URL.
+    """Resolve registered attempts independently of the current phase graph, settling trials in the tree's own journal.
 
-    :param Experiment experiment: Experiment whose registry is scanned.
+    :param Experiment experiment: Experiment whose registry is scanned, its ledger already
+        validated against the tree's binding.
     :param _PreflightCleanupReport report: Shared cleanup-evidence collector.
     :param bool confirm: Clean processes, repair studies, and retire resolved entries.
         False inspects evidence without signals or writes. Tracking entries require a

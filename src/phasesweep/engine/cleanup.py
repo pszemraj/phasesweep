@@ -240,7 +240,7 @@ class RecoveryPass:
             self.report.inspection_messages = {}
 
     def registry(self, *, tracking_only: bool = False, generation_id: str | None = None) -> None:
-        """Resolve every registered attempt, whichever phase or storage it names, before any study.
+        """Resolve every registered attempt, whichever phase it names, in the tree's own journal, before any study.
 
         :param bool tracking_only: Resolve only tracking operations, defaults to False.
         :param str | None generation_id: Resolve only this generation's entries, defaults to all.

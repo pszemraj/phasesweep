@@ -644,6 +644,54 @@ def test_a_copy_of_a_tree_whose_sweep_is_running_is_refused_until_that_sweep_sto
     assert _bound_root(copy) == str(copy / "runs" / "t")
 
 
+def _tree_bytes(root: Path) -> dict[Path, bytes]:
+    """Read every file under a directory.
+
+    :param Path root: The directory.
+    :return dict[Path, bytes]: Each file's contents, by its path relative to ``root``.
+    """
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.mark.integration
+def test_a_copys_recovery_leaves_the_originals_finished_trial_to_the_original(
+    tmp_path: Path, runs: PhasesweepRuns
+) -> None:
+    """A copy taken while a trial trains, run after its runner was killed and the trainer then finished, settles that trial only in its own journal: the original's tree stays byte for byte, and the original's next run records the trial from its own files without launching it again."""
+    gate = tmp_path / "gate"
+    original = tmp_path / "proj"
+    config = _project(original, gate)
+    (gate / "hold-1").touch()
+    live = runs.spawn(config)
+    deadline = time.monotonic() + 60
+    while not (gate / "reached-1").exists():
+        assert live.poll() is None and time.monotonic() < deadline, runs.log.read_text()
+        time.sleep(0.05)
+    copy = tmp_path / "copy"
+    shutil.copytree(original, copy)
+    # The orchestrator alone dies, before it records the trial; its trainer then finishes.
+    os.kill(live.pid, signal.SIGKILL)
+    live.wait(timeout=60)
+    (gate / "hold-1").unlink()
+    (entry,) = (original / "runs" / "t" / "attempts").glob("*.json")
+    lifecycle = (
+        original / "runs" / "t" / "depth" / "attempts" / entry.stem / "attempt_lifecycle.json"
+    )
+    while json.loads(lifecycle.read_text(encoding="utf-8"))["state"] != "exited":
+        assert time.monotonic() < deadline, lifecycle.read_text(encoding="utf-8")
+        time.sleep(0.05)
+    before = _tree_bytes(original)
+
+    forked = _ok(_phasesweep(copy, "run", "experiment.yaml"))
+    unchanged = _tree_bytes(original) == before
+    resumed = _ok(_phasesweep(original, "run", "experiment.yaml"))
+
+    assert unchanged
+    assert "RERUN of trial 1" in forked
+    assert "trial 1 COMPLETE" in resumed and "No trial launched" in resumed
+    assert "RERUN" not in resumed
+
+
 def test_the_trainer_directory_is_recorded_relative_to_the_workdirs_parent(
     tmp_path: Path,
 ) -> None:

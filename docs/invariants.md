@@ -8,7 +8,7 @@ Module paths below drop the `phasesweep.` prefix; test paths are relative to the
 
 ### Lock and ledger order
 
-`engine.ledger` alone constructs Optuna storage. Its configured-ledger handles prove the preceding checks ran. `open_registry_study` instead validates and repairs the ledger named by a registered attempt. [Development](development.md#quality-gates) describes the contract checks.
+`engine.ledger` alone constructs Optuna storage. Its configured-ledger handles prove the preceding checks ran. `open_registry_study` instead validates and repairs the tree's own ledger for a registered attempt ([invariant 49](#49-a-trees-recovery-writes-only-the-journal-the-tree-is-bound-to)). [Development](development.md#quality-gates) describes the contract checks.
 
 ```mermaid
 flowchart TD
@@ -126,6 +126,14 @@ Recovery validates the binding and format before opening any study and checks ea
 
 **Tests:** `tests/test_stale_reaper.py::test_recovery_refuses_a_study_bound_to_another_artifact_root`
 
+#### 49. A tree's recovery writes only the journal the tree is bound to
+
+A registered attempt's trial is settled in the config's journal, which validation has just matched to the tree's binding, and never in a journal a record names. An attempt-registry entry names no journal, since the absolute path it would record goes stale with every move and, in a copy, names the original's journal: a copy taken while a trial trained, run before its original, would otherwise judge the copy's files and record that trial's outcome in the original's ledger, discarding a result the original's own files hold. A copy whose journal is inside it therefore settles the copied attempt in its own journal and leaves the original's tree byte for byte, and each tree settles the trial from its own files, whichever runs first. A config naming another journal than the binding's is refused before the registry is read. An in-memory config settles nothing through the registry; its run's own reconciliation does.
+
+**Held by:** `engine.attempts._registry_attempt_fail_stale_trial`, which opens `runtime.files.storage_locator` of the config's `resolved_storage` through `engine.ledger.open_registry_study`; `engine.attempts._load_attempt_entry`, which reads no journal from the entry; every caller validating first: `engine.guards._preflight_existing_studies` on a `ClaimedLedger`, `mcp.recovery._recover_trial_evidence` after `mcp.recovery._load_recovery_studies` or `engine.ledger.validate_ledger`, and `tracking.publication.sync_tracking` after `engine.ledger.validate_ledger`
+
+**Tests:** `tests/test_moved_tree.py::test_a_copys_recovery_leaves_the_originals_finished_trial_to_the_original`, `tests/test_stale_reaper.py::test_a_run_naming_another_journal_is_refused_before_the_registry_settles_anything`
+
 #### 43. An interrupted state write leaves a record every reader accepts
 
 Every state record is written by staging its complete text in a new file beside it, fsyncing the stage, then replacing the record with it or, for a record that must not already exist, hard-linking the stage to the record's name, and finally fsyncing the directory, which logs a failure rather than raising it because the change is already visible. A kill or power cut at any point leaves the old record, or none, or the complete new one, beside at most a stray `.phasesweep-*.tmp` or `.<name>.*.tmp` stage that no reader lists. Readers accept a record whatever its mode or link count, so the two links a crash between the hard link and the stage's removal leaves block no later read or create. On a filesystem without hard links, as exFAT and FAT on a portable drive are, a record that must not already exist is published by renaming the stage once its name is seen absent. A crash still leaves none or the complete one; two creators in the same instant are told apart only by the lock they hold, which every record in an artifact tree is written under.
@@ -138,9 +146,9 @@ Every state record is written by staging its complete text in a new file beside 
 
 #### 8. Attempts are registered before launch
 
-The attempt registry is scanned before anything else in the continuation preflight, and each attempt is durably registered before its trainer is launched. Each trainer entry records the producing phase and study names and an absolute storage locator, so the registry still resolves the attempt after a phase rename, a storage-URL change, or a change of working directory. Managed MLflow setup uses `tracking.session.call_tracking` for both creation and lookup. Each worker owns its lifecycle and cleanup. The trainer stays allocated until launch, so recovery retries a draw interrupted during setup or the GPU wait (`tests/test_mlflow_terminal_delivery.py::test_managed_creation_before_launch_recovers_the_unlaunched_draw`).
+The attempt registry is scanned before anything else in the continuation preflight, and each attempt is durably registered before its trainer is launched. Each trainer entry records the producing phase and study names, so the registry still resolves the attempt after a phase rename, and names no journal: its trial is settled in the journal the tree is bound to ([invariant 49](#49-a-trees-recovery-writes-only-the-journal-the-tree-is-bound-to)). Managed MLflow setup uses `tracking.session.call_tracking` for both creation and lookup. Each worker owns its lifecycle and cleanup. The trainer stays allocated until launch, so recovery retries a draw interrupted during setup or the GPU wait (`tests/test_mlflow_terminal_delivery.py::test_managed_creation_before_launch_recovers_the_unlaunched_draw`).
 
-**Held by:** `engine.attempts._preflight_active_attempts`, run first by `engine.cleanup.RecoveryPass.registry`, the one recovery pass `engine.guards._preflight_existing_studies` and `mcp.recovery.recover_run` both drive; then `engine.attempts._register_active_attempt`, called in `engine.phase` before the GPU lease and the launch, which freezes the locator from `runtime.files.storage_locator` into the entry
+**Held by:** `engine.attempts._preflight_active_attempts`, run first by `engine.cleanup.RecoveryPass.registry`, the one recovery pass `engine.guards._preflight_existing_studies` and `mcp.recovery.recover_run` both drive; then `engine.attempts._register_active_attempt`, called in `engine.phase` before the GPU lease and the launch
 
 **Tests:** `tests/test_stale_reaper.py::test_unpersistable_attempt_refuses_to_launch_its_trainer`
 

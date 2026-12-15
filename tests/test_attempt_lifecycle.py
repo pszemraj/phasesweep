@@ -90,10 +90,10 @@ def test_unreadable_ledger_blocks_stale_guardian_cancellation(
         reaper, "_stop_stale_guardian", lambda _: pytest.fail("guardian received a signal")
     )
 
-    def unreadable(storage_url: str, study_name: str) -> None:
+    def unreadable(locator: str, study_name: str) -> None:
         """Fail the registry's owning study read.
 
-        :param str storage_url: Recorded storage locator.
+        :param str locator: The tree's journal.
         :param str study_name: Recorded owning study.
         :raises OSError: The ledger cannot answer.
         """

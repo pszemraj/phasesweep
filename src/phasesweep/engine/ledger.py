@@ -648,11 +648,13 @@ def open_existing_studies(ledger: ValidatedLedger) -> dict[str, tuple[optuna.Stu
 
 
 def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
-    """Scan, repair and open live the study a recovery-registry entry names.
+    """Scan, repair and open live the study a recovery-registry entry names, in the tree's journal.
 
-    The caller holds the experiment lock. A missing journal or study creates nothing.
+    The caller holds the experiment lock and validated the tree's binding, which names this
+    journal. A missing journal or study creates nothing.
 
-    :param str locator: Journal URL the entry records.
+    :param str locator: The journal the tree is bound to, as
+        :func:`phasesweep.runtime.files.storage_locator` spells it.
     :param str study_name: Study the entry names.
     :return optuna.Study | None: The live study, or ``None`` when the journal holds none.
     :raises StudySchemaMismatchError: The ledger holds a PhaseSweep study of another format.
