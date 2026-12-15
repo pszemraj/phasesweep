@@ -566,7 +566,7 @@ def _phase_plan(
     :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
     :param Sequence[optuna.Study] adopted: The addressed study at each point where the next run
-        checks the trial it would select while carrying recorded trials, the whole walk last
+        can check the trial it would select while carrying recorded trials, the whole walk last
         (``AdoptionPlan.checked``), defaults to none.
     :return PhasePrune: The phase's entries and leftovers.
     """
@@ -574,7 +574,9 @@ def _phase_plan(
     found = _read_rows(experiment, phase, studies, recovered, configs)
     if found.unresolved is None:
         # The run refuses at any check whose selection has no directory, even one a trial it
-        # carries later would overtake, so each check's selection is kept, the final one first.
+        # carries later would overtake. It checks after the trials it carries between two launch
+        # batches, wherever those batches fall, so the leader after every carried trial is kept,
+        # the final one first.
         for index, study in enumerate(reversed(adopted)):
             ranking = rank_study(study, experiment, phase)
             # The projection renumbers the rows it takes from each source study.
@@ -589,8 +591,8 @@ def _phase_plan(
             found.keep_selection(
                 ranking,
                 names,
-                "selected part-way through carrying recorded trials",
-                "member of a repeat group selected part-way through carrying recorded trials",
+                "leads part-way through carrying recorded trials",
+                "member of a repeat group that leads part-way through carrying recorded trials",
             )
     measurements = _shared_measurements(studies)
     launches_by_directory = directory_launches(found.attempts, _experiment_dir(experiment))

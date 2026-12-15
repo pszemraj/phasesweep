@@ -1650,7 +1650,7 @@ def test_prune_keeps_a_carried_trial_the_next_run_selects_before_a_later_carry(
     grown = _experiment(tmp_path, n_trials=len(order), search_space=space, **grid)
 
     kept = {entry.path: entry.kept for entry in _prune(grown).phases[0].entries}
-    assert kept[directories[2]] == "selected part-way through carrying recorded trials"
+    assert kept[directories[2]] == "leads part-way through carrying recorded trials"
     assert run_experiment(grown)["p"].metric == 1
     assert [row.params["x"] for row in _rows(grown)] == order
 

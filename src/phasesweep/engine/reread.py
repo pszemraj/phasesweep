@@ -1564,10 +1564,12 @@ class AdoptionPlan:
     #: The study at its first launch when every re-read measures, and when every one fails.
     complete: optuna.Study
     failed: optuna.Study
-    #: The study wherever the run checks the trial it would select, when every re-read and
-    #: launch fails: :attr:`failed`, then after each adoption between launches, then after the
-    #: whole walk. A launch that measures either wins a check or leaves the selection on a kept
-    #: trial, so their selections are every kept trial a check can select.
+    #: The study wherever the run can check the trial it would select, when every re-read and
+    #: launch fails: :attr:`failed`, then after each adoption that follows a launch, then after
+    #: the whole walk. The run checks once after the adoptions between two launch batches; every
+    #: adoption is held here so the set does not depend on where those batches fall. A launch
+    #: that measures either wins a check or leaves the selection on a kept trial, so these
+    #: selections are every kept trial a check can select.
     checked: tuple[optuna.Study, ...]
     #: Whether the kept trials the run adopts depend on how its launches end: failed launches
     #: can complete a failure streak that a kept failure then trips, ending the walk early.
