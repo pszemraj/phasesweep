@@ -27,7 +27,7 @@ from phasesweep.engine.errors import (
     PublicationIntegrityError,
     PublishedStudyMissingError,
     ReplayWithoutFeasibleTrialError,
-    ResumeBoundsChangedError,
+    ResumeSelectionChangedError,
     ResumeWinnerMissingError,
     RetiringRaise,
     StudyFingerprintMismatchError,
@@ -384,13 +384,14 @@ def _fingerprint_wording(error: PhaseSweepError, run_id: str) -> str:
 def _resume_wording(error: PhaseSweepError, _run_id: str) -> str:
     """Name the launch that runs a skipped phase whose winner cannot be reused.
 
-    :param PhaseSweepError error: A missing winner, or one selected under other bounds.
+    :param PhaseSweepError error: A missing winner, or one selected under bounds, a
+        ``repeats.reduce`` or reading settings the config has since changed.
     :param str _run_id: Unused.
     :return str: The remediation.
     """
     why = (
-        "was selected under other metric or constraint bounds"
-        if isinstance(error, ResumeBoundsChangedError)
+        f"was selected under {error.selected_under}"
+        if isinstance(error, ResumeSelectionChangedError)
         else "has no published winner"
     )
     return (
@@ -844,7 +845,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(ExperimentLockBusyError, "experiment_busy", _busy_wording),
     _Route(ConcurrentSweepError, "experiment_busy", _sweeps_running_wording),
     _Route(ArtifactRootConflictError, "artifact_root_conflict", _artifact_root_wording),
-    _Route(ResumeBoundsChangedError, "resume_refused", _resume_wording, _skipped_phase),
+    _Route(ResumeSelectionChangedError, "resume_refused", _resume_wording, _skipped_phase),
     _Route(ResumeWinnerMissingError, "resume_refused", _resume_wording, _skipped_phase),
     _Route(StudyFingerprintMismatchError, "fingerprint_mismatch", _fingerprint_wording),
     _Route(StudySchemaMismatchError, "study_schema_mismatch", _schema_wording),

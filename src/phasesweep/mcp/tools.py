@@ -31,7 +31,7 @@ from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     PublicationAccessError,
     PublicationIntegrityError,
-    ResumeBoundsChangedError,
+    ResumeSelectionChangedError,
     ResumeWinnerMissingError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
@@ -48,7 +48,7 @@ from phasesweep.engine.read import (
     generation_config_matches,
     read_result,
 )
-from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
+from phasesweep.engine.resume import _preflight_skipped_winners, resume_start, selection_restart
 from phasesweep.mcp.errors import (
     CHECK_CATALOG_COMMAND,
     CatalogEntryInvalidError,
@@ -1242,9 +1242,9 @@ class PhaseSweepMCP:
             if isinstance(exc, ResumeWinnerMissingError):
                 step = relaunch_step(resume_start(reg.experiment, phase_name), "so it runs first")
                 return ResumeNotReadyError(reg.id, from_phase, phase_name, step=step)
-            if isinstance(exc, ResumeBoundsChangedError):
-                step = relaunch_step(*bounds_restart(reg.experiment, phase_name))
-                reason = "was selected under different metric or constraint bounds"
+            if isinstance(exc, ResumeSelectionChangedError):
+                step = relaunch_step(*selection_restart(reg.experiment, phase_name))
+                reason = f"was selected under {exc.selected_under}"
                 return ResumeNotReadyError(reg.id, from_phase, phase_name, reason, step=step)
             if isinstance(
                 exc, (RuntimeError, KeyError, TypeError, ValueError, AttributeError, OSError)

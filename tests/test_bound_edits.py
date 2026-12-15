@@ -17,7 +17,7 @@ from phasesweep.config.search import CategoricalParam, Repeats, Sampler
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     PhaseTrialsInfeasibleError,
-    ResumeBoundsChangedError,
+    ResumeSelectionChangedError,
 )
 from phasesweep.engine.optuna import _suggest_all
 from phasesweep.engine.paths import _experiment_dir, _generations_dir
@@ -178,7 +178,7 @@ def test_from_phase_requires_reselection_when_bounds_change(
 
     for dry_run in (True, False):
         with pytest.raises(
-            ResumeBoundsChangedError, match="Skipped phase 'p' was selected under different"
+            ResumeSelectionChangedError, match="Skipped phase 'p' was selected under different"
         ) as refused:
             run_experiment(current, from_phase="q", dry_run=dry_run)
         assert refused.value.remediation == (
@@ -240,7 +240,7 @@ def test_a_changed_reducer_reselects_the_recorded_groups_without_retraining(
     assert _launches(tmp_path) == 7
 
     median = experiment("median")
-    with pytest.raises(ResumeBoundsChangedError) as refused:
+    with pytest.raises(ResumeSelectionChangedError) as refused:
         run_experiment(median, from_phase="q")
     assert str(refused.value) == (
         "Skipped phase 'p' was selected under repeats.reduce 'mean', not the configured 'median'."

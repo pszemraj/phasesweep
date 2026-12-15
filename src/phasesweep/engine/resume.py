@@ -24,7 +24,7 @@ from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseTimeoutError,
     ReplayWithoutFeasibleTrialError,
-    ResumeBoundsChangedError,
+    ResumeSelectionChangedError,
     ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
@@ -102,7 +102,8 @@ def _preflight_skipped_winners(
         or incomplete.
     :raises StudyFingerprintMismatchError: A skipped phase's winner fingerprint
         disagrees with the current config.
-    :raises ResumeBoundsChangedError: The current bounds require reselecting a skipped winner.
+    :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce`` or reading
+        settings require reselecting a skipped winner.
     :raises TrialEvidenceMissingError: A skipped winner's source trial evidence
         is missing or changed.
     :raises PublicationAccessError: The recorded publication cannot be read as
@@ -158,11 +159,11 @@ def resume_start(experiment: Experiment, phase_name: str) -> str | None:
     return None if phase_name == experiment.phases[0].name else phase_name
 
 
-def bounds_restart(experiment: Experiment, phase_name: str) -> tuple[str | None, str]:
-    """Name where to resume after changed bounds or a changed reducer refused a skipped winner, and what that does.
+def selection_restart(experiment: Experiment, phase_name: str) -> tuple[str | None, str]:
+    """Name where to resume after a changed selection input refused a skipped winner, and what that does.
 
     :param Experiment experiment: The experiment being resumed.
-    :param str phase_name: The skipped phase whose winner the changed bounds refused.
+    :param str phase_name: The skipped phase whose winner the change refused.
     :return tuple[str | None, str]: The phase to resume from, ``None`` for a run with no resume
         point, and a clause saying what that run does.
     """
@@ -200,8 +201,8 @@ def _load_winner(
     :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
         partial-result policy, or carries a ``repeats`` block that is not the phase's axis.
     :raises StudyFingerprintMismatchError: The winner was produced by a different config.
-    :raises ResumeBoundsChangedError: The current bounds or ``repeats.reduce`` require reselecting
-        the winner.
+    :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce`` or reading
+        settings require reselecting the winner.
     :raises TrialEvidenceMissingError: The winner's source trial evidence is missing or changed.
     :return Winner: The accepted winner; a copy fingerprinted in the current trainer directory
         when it was accepted in the recorded one that moved.
@@ -261,10 +262,10 @@ def _load_winner(
                 == stored_fp
             )
         if reading_changed:
-            raise StudyFingerprintMismatchError(
+            raise ResumeSelectionChangedError(
                 f"Skipped phase {phase.name!r} was selected under different reading settings.",
-                action=OperatorAction.FIX_CONFIG,
                 remediation=f"Run with `--from-phase {phase.name}` to re-read the phase's kept trials.",
+                changed=("different reading settings",),
             )
         # A winner file records only the hash, so the refusal can name no changed key. MCP shows
         # the step without the message, so the step names the winner it means.
@@ -318,7 +319,8 @@ def _load_winner(
             stored_env_digest,
             None if trial is None else json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str),
         )
-    # Bounds and the reducer only rank finished trials, so a change to either reselects.
+    # Bounds and the reducer only rank finished trials, so a change to either reselects. Each
+    # clause holds only config literals, because MCP states it to the agent as the CLI does.
     changed = []
     if publication.bounds != selection_bounds(experiment.metric, experiment.constraints):
         changed.append("different metric or constraint bounds")
@@ -327,15 +329,16 @@ def _load_winner(
         if recorded != configured:
             changed.append(f"repeats.reduce {recorded!r}, not the configured {configured!r}")
     if changed:
-        start, purpose = bounds_restart(experiment, phase.name)
+        start, purpose = selection_restart(experiment, phase.name)
         step = (
             f"Run without --from-phase {purpose}."
             if start is None
             else f"Run with `--from-phase {start}` {purpose}."
         )
-        raise ResumeBoundsChangedError(
+        raise ResumeSelectionChangedError(
             f"Skipped phase {phase.name!r} was selected under {' and '.join(changed)}.",
             remediation=step,
+            changed=tuple(changed),
         )
     evidence_ops._verify_winner_evidence(experiment, phase, winner)
     if stored_fp != carried_fp:

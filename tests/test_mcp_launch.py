@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import IO
+from typing import IO, Literal
 from unittest.mock import Mock
 
 import pytest
@@ -22,8 +22,9 @@ from click.testing import CliRunner
 import phasesweep.engine.publication as publication_ops
 import phasesweep.mcp.tools as mcp_tools
 from phasesweep.cli import cli as cli_main
-from phasesweep.config.models import Phase
-from phasesweep.config.search import FloatParam, IntParam, Sampler
+from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import FloatParam, IntParam, Repeats, Sampler
+from phasesweep.engine.errors import ResumeSelectionChangedError
 from phasesweep.engine.locking import _experiment_lock, sweep_marker
 from phasesweep.engine.paths import (
     _artifact_root_identity,
@@ -41,6 +42,7 @@ from phasesweep.mcp.errors import (
     RunStateUnknownError,
     SweepsRunningError,
 )
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
 from phasesweep.mcp.runs import RunStore, UnreadableRecord
@@ -330,6 +332,63 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
 
     validate.assert_called_once()
     assert store.launch_inventory()[0] == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("change", "cause"),
+    [
+        pytest.param("reducer", "repeats.reduce 'mean', not the configured 'median'", id="reducer"),
+        pytest.param("reading", "different reading settings", id="reading"),
+    ],
+)
+def test_resume_refusal_names_the_changed_selection_input(
+    tmp_path: Path, change: str, cause: str
+) -> None:
+    """A skipped winner refused over one changed selection input names that input, at the launch gate with the skipped phase's from_phase and in a runner's failure."""
+    trainer = write_constant_trainer(tmp_path)
+
+    def experiment(reduce: Literal["mean", "median"], goal: str) -> Experiment:
+        p = Phase(
+            name="p",
+            n_trials=2,
+            sampler=Sampler(type="grid"),
+            repeats=Repeats(key="seed", values=[1, 2], reduce=reduce),
+        )
+        q = Phase(
+            name="q",
+            inherits=["p"],
+            n_trials=1,
+            sampler=Sampler(type="grid"),
+            fixed_overrides={"wd": 0.1},
+        )
+        return drift_experiment(tmp_path, trainer, goal=goal, phases=[p, q])
+
+    run_experiment(experiment("mean", "minimize"))
+    changed = (
+        experiment("median", "minimize") if change == "reducer" else experiment("mean", "maximize")
+    )
+    config = write_experiment_config(tmp_path / "srv.yaml", changed)
+    app, _registry, store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+
+    with pytest.raises(ResumeNotReadyError) as gate:
+        app.launch("srv", from_phase="q")
+    assert str(gate.value) == (
+        f"cannot resume 'srv' from phase 'q': earlier phase 'p' was selected under {cause}. "
+        "Call launch_run with from_phase='p' to reselect from the phase's recorded trials."
+    )
+    assert store.launch_inventory()[0] == []
+
+    with pytest.raises(ResumeSelectionChangedError) as refused:
+        run_experiment(changed, from_phase="q", dry_run=True)
+    remediation = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )["remediation"]
+    assert isinstance(remediation, str)
+    assert remediation.startswith(f"A phase this launch skipped was selected under {cause}.")
+    assert "bounds" not in remediation
 
 
 @pytest.mark.parametrize(

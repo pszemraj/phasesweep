@@ -35,7 +35,7 @@ from phasesweep.engine.errors import (
     PublicationIntegrityError,
     PublishedStudyMissingError,
     ReplayWithoutFeasibleTrialError,
-    ResumeBoundsChangedError,
+    ResumeSelectionChangedError,
     ResumeWinnerMissingError,
     RetiringRaise,
     RunRequestError,
@@ -232,6 +232,9 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
         TrialTargetRefusedError: {"phase": "p", "n_trials_at_least": 7},
         PhaseAbortRefusedError: {"phase": "p"},
         PhaseTimeoutError: {"budget_key": "timeout_seconds_per_run"},
+        ResumeSelectionChangedError: {
+            "changed": ("repeats.reduce 'mean', not the configured 'median'",)
+        },
     }
     remediations: dict[str, set[str]] = {}
     for error_type, code, *_ in _FAILURE_CODES:
@@ -574,7 +577,7 @@ _RAISED: list[BaseException] = [
         ArtifactRootConflictError("m", action=action)
         for action in (_A.FRESH_NAMESPACE, _A.FIX_CONFIG, _A.RESTORE_TREE, _A.INSPECT_LOGS)
     ),
-    ResumeBoundsChangedError("m"),
+    ResumeSelectionChangedError("m", changed=("different metric or constraint bounds",)),
     ResumeWinnerMissingError("m"),
     StudyFingerprintMismatchError("m"),
     StudyFingerprintMismatchError("m", action=_A.FIX_CONFIG),

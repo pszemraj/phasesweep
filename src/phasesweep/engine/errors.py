@@ -23,10 +23,37 @@ class StudyFingerprintMismatchError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
 
-class ResumeBoundsChangedError(StudyFingerprintMismatchError):
-    """A resume would skip a phase whose winner was selected under different bounds."""
+class ResumeSelectionChangedError(StudyFingerprintMismatchError):
+    """A resume would skip a phase whose winner was selected under bounds, a ``repeats.reduce`` or reading settings the config has since changed."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        changed: tuple[str, ...],
+    ) -> None:
+        """Create the refusal with what changed, which its MCP wording names as the message does.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param tuple[str, ...] changed: Each selection input the config changed since the
+            selection, as a clause after "selected under" that names no path or environment
+            value, such as ``different metric or constraint bounds``.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.changed = changed
+
+    @property
+    def selected_under(self) -> str:
+        """Join the changed selection inputs into the one clause the CLI and MCP both state.
+
+        :return str: Such as ``repeats.reduce 'mean', not the configured 'median'``.
+        """
+        return " and ".join(self.changed)
 
 
 class StudySchemaMismatchError(PhaseSweepError):
