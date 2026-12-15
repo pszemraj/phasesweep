@@ -12,8 +12,6 @@ from typing import Annotated, Literal, Self
 
 from pydantic import (
     Field,
-    JsonValue,
-    SkipValidation,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -23,6 +21,7 @@ from phasesweep.config.common import (
     ConfigFloat,
     ConfigInt,
     ConfigPath,
+    TrainerValues,
     _find_prefix_collisions,
     _Frozen,
     _validate_safe_name,
@@ -602,9 +601,7 @@ class Phase(_Frozen):
         default_factory=list,
         description="Phase names whose winners become fixed overrides for this phase.",
     )
-    # The override-format validator names the key and the fix; pydantic's own JsonValue check
-    # would refuse first with a bare "not a valid JSON value".
-    fixed_overrides: dict[str, SkipValidation[JsonValue]] = Field(
+    fixed_overrides: TrainerValues = Field(
         default_factory=dict,
         description="Hard-coded overrides applied to every trial in this phase.",
     )
@@ -1017,8 +1014,7 @@ class Experiment(_Frozen):
             "{trial_dir}, {trial_id}, {phase}, {run_name}."
         )
     )
-    # Values skip pydantic's check for the reason given at Phase.fixed_overrides.
-    trainer_config: dict[str, SkipValidation[JsonValue]] = Field(
+    trainer_config: TrainerValues = Field(
         default_factory=dict,
         description=(
             "Base trainer configuration embedded in this PhaseSweep YAML. In the default "

@@ -9,7 +9,7 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from phasesweep.config.common import CONFIG_DIR_CONTEXT
+from phasesweep.config.common import CONFIG_DIR_CONTEXT, unshared
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import loc_to_path
 from phasesweep.runtime.terminal import command_line
@@ -94,42 +94,19 @@ def _construct_str_strict(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> str
 _StrictMappingLoader.add_constructor("tag:yaml.org,2002:str", _construct_str_strict)
 
 
-def _unshared(value: object, ancestors: frozenset[int]) -> object:
-    """Copy each mapping and sequence so no two positions in a parsed document hold one object.
-
-    PyYAML builds an alias, and every value a merge key ``<<`` copies, as the anchored object
-    itself, so a consumer that copies the config and edits one position would edit the other too.
-    YAML means an alias as a repeat of the anchored values, which a copy at each position gives.
-    A sequence or mapping that holds one of its own ancestors stays as written, so validation
-    refuses that recursive value by its position.
-
-    :param object value: Parsed YAML value.
-    :param frozenset[int] ancestors: Identities of the containers enclosing ``value``.
-    :return object: The value with fresh dicts and lists and the same keys and scalars.
-    """
-    if id(value) in ancestors:
-        return value
-    if isinstance(value, dict):
-        inner = ancestors | {id(value)}
-        return {key: _unshared(item, inner) for key, item in value.items()}
-    if isinstance(value, list):
-        inner = ancestors | {id(value)}
-        return [_unshared(item, inner) for item in value]
-    return value
-
-
 def load_yaml_document(text: str) -> object:
     """Parse one safe YAML document with unique keys and UTF-8-compatible strings.
 
-    Every config, snapshot and ``--set`` value is parsed here, so no two positions of a loaded
-    config share a mutable object (:func:`_unshared`).
+    Every config, snapshot and ``--set`` value is parsed here. ``--set`` edits the parsed mapping
+    in place before any model copies it, so the parse already holds no mapping or list at two
+    positions (:func:`~phasesweep.config.common.unshared`).
 
     :param str text: YAML document to parse.
     :raises yaml.YAMLError: Invalid YAML, duplicate keys, or non-UTF-8 strings.
-    :return object: Parsed YAML value, with no mapping or sequence at two positions.
+    :return object: Parsed YAML value, with no mapping or list at two positions.
     """
     value: object = yaml.load(text, Loader=_StrictMappingLoader)
-    return _unshared(value, frozenset())
+    return unshared(value)
 
 
 def describe_yaml_error(exc: yaml.YAMLError, text: str) -> str:

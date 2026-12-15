@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import optuna
@@ -389,12 +390,48 @@ _ALIASED_OPTIMIZER = """
     """
 
 
-def test_a_yaml_alias_loads_as_a_copy_of_the_anchored_values(tmp_path: Path) -> None:
-    """Editing an anchored value that only its alias's path receives changes the study identity, and an override of the anchored path leaves the aliased one at its base value in the trainer input."""
-    first, edited = (
-        load_experiment(write_yaml(tmp_path, _ALIASED_OPTIMIZER.format(lr=lr)))
-        for lr in (0.001, 0.002)
+def _yaml_aliased_optimizer(tmp_path: Path, lr: float) -> Experiment:
+    """Load an experiment whose ``ema_optimizer`` is a YAML alias of ``optimizer``.
+
+    :param Path tmp_path: Directory for the config file.
+    :param float lr: The anchored learning rate.
+    :return Experiment: The loaded experiment.
+    """
+    return load_experiment(write_yaml(tmp_path, _ALIASED_OPTIMIZER.format(lr=lr)))
+
+
+def _python_shared_optimizer(tmp_path: Path, lr: float) -> Experiment:
+    """Build the same experiment in Python, with one dict at both keys.
+
+    :param Path tmp_path: Unused; the YAML builder's directory.
+    :param float lr: The shared dict's learning rate.
+    :return Experiment: The constructed experiment.
+    """
+    optimizer: dict[str, JsonValue] = {"lr": lr, "weight_decay": 0.1}
+    return make_experiment(
+        trial_command="train --config {config_path}",
+        override_format="yaml_file",
+        trainer_config={"optimizer": optimizer, "ema_optimizer": optimizer},
+        phases=[
+            Phase(
+                name="p",
+                n_trials=1,
+                search_space={
+                    "optimizer.lr": FloatParam(type="float", low=0.0001, high=0.01, log=True)
+                },
+            )
+        ],
     )
+
+
+@pytest.mark.parametrize(
+    "build", [_yaml_aliased_optimizer, _python_shared_optimizer], ids=["yaml_alias", "python_dict"]
+)
+def test_a_mapping_at_two_trainer_config_positions_is_held_as_two_copies(
+    tmp_path: Path, build: Callable[[Path, float], Experiment]
+) -> None:
+    """Editing a mapping that a YAML alias or a Python caller places at two keys, one of them searched, changes the study identity, and an override of the searched path leaves the other position at its base value in the trainer input."""
+    first, edited = (build(tmp_path, lr) for lr in (0.001, 0.002))
 
     assert _phase_fingerprint(edited, edited.phases[0], {}) != _phase_fingerprint(
         first, first.phases[0], {}
