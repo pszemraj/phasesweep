@@ -63,6 +63,7 @@ from phasesweep.engine.state import (
     _unique_trial_outcomes,
 )
 from phasesweep.errors import (
+    FRESH_STUDY,
     OTHER_FORMAT_STEP,
     OperatorAction,
     PhaseSweepError,
@@ -80,6 +81,7 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import defer_shutdown_signals
+from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
 
@@ -841,6 +843,64 @@ def _journal_records_root(journal: JournalCapture | None, *roots: str | None) ->
     )
 
 
+def _missing_tree_refusal(
+    experiment: Experiment, journal: JournalCapture | None
+) -> ArtifactRootConflictError | None:
+    """Name the tree a journal describes at an artifact root that holds no binding.
+
+    A tree is bound before any study (:func:`claim_ledger`), so trials in a study recording
+    this root while the root holds no binding are a tree moved or deleted from it. Creating
+    or binding the root then would leave an empty tree that every later command takes for
+    the original of the moved one.
+
+    :param Experiment experiment: Config offering the artifact root, which holds no binding.
+    :param JournalCapture | None journal: The journal's replay, or ``None`` without a journal.
+    :return ArtifactRootConflictError | None: The refusal, or ``None`` when no study recording
+        this root holds a trial.
+    """
+    storage = experiment.resolved_storage
+    if journal is None or storage is None:
+        return None
+    root = _artifact_root_identity(experiment)
+    trials = sum(
+        len(journal.storage.get_all_trials(study._study_id, deepcopy=False))
+        for study in journal.storage.get_all_studies()
+        if study.user_attrs.get(ARTIFACT_ROOT_ATTR) == root
+    )
+    if not trials:
+        return None
+    return ArtifactRootConflictError(
+        f"Artifact tree {root} is missing, but its journal {journal_file_path(storage)} holds "
+        f"{plural(trials, 'trial')} run in it.",
+        action=OperatorAction.RESTORE_TREE,
+        remediation=(
+            "Move the tree back, or set `workdir` to the directory that holds it now; if it was "
+            f"deleted, {FRESH_STUDY}."
+        ),
+    )
+
+
+def refuse_missing_tree(experiment: Experiment) -> None:
+    """Refuse, writing nothing, an artifact root holding no binding where its journal describes a tree.
+
+    For a command that has not replayed the journal: the experiment lock before it creates
+    the root, and a read before it concludes that nothing ran there. A journal that cannot be
+    read is left to the ledger read, which refuses it with its own step.
+
+    :param Experiment experiment: Config offering the artifact root, which holds no binding.
+    :raises ArtifactRootConflictError: A study recording this root holds trials.
+    """
+    if experiment.resolved_storage is None:
+        return
+    try:
+        journal = _journal_snapshot(experiment.resolved_storage)
+    except StudyStorageUnavailableError:
+        return
+    refusal = _missing_tree_refusal(experiment, journal)
+    if refusal is not None:
+        raise refusal
+
+
 def _unproven_place_match(
     match: PlaceMatch, recorded_root: str | None
 ) -> ArtifactRootConflictError:
@@ -874,12 +934,13 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     place beside the recorded root stands only when the replayed journal holds a study
     publishing into that root or the tree's present one (:func:`_journal_records_root`); a
     journal that cannot be replayed proves nothing, so the binding's storage refusal stands
-    (:func:`_unproven_place_match`).
+    (:func:`_unproven_place_match`). An unbound root whose journal holds trials run in it is
+    a tree moved or deleted from there (:func:`_missing_tree_refusal`).
 
     :param Experiment experiment: Experiment whose tree and ledger must agree.
     :return ValidatedLedger: The handle.
-    :raises ArtifactRootConflictError: The tree records another owner, is unreadable, or holds
-        unmarked PhaseSweep state.
+    :raises ArtifactRootConflictError: The tree records another owner, is unreadable, holds
+        unmarked PhaseSweep state, or is missing while its journal holds trials run in it.
     :raises StudySchemaMismatchError: The ledger holds a PhaseSweep study of another format.
     :raises StudyStorageUnavailableError: An unbound tree's ledger could not be read.
     """
@@ -911,6 +972,8 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
             cause,
         )
         return replace(ledger, format_scan_failure=exc)
+    if recorded_root is None and (missing := _missing_tree_refusal(experiment, journal)):
+        raise missing
     if binding.by_place is not None and not _journal_records_root(
         journal, recorded_root, ledger.artifact_root
     ):

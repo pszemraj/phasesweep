@@ -25,7 +25,7 @@ from phasesweep.engine.errors import (
     ExperimentLockBusyError,
     StudyStorageUnavailableError,
 )
-from phasesweep.engine.ledger import ensure_ledger_directory
+from phasesweep.engine.ledger import ensure_ledger_directory, refuse_missing_tree
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step, with_fix
 from phasesweep.runtime.files import (
@@ -558,16 +558,18 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
     """Hold an experiment's lock in its artifact root and, with a journal, its lock beside the journal.
 
     The artifact root and the journal's directory are created first, so the lock files have
-    somewhere to live. Every command that writes takes this lock, so two refusals that hold
+    somewhere to live. Every command that writes takes this lock, so three refusals that hold
     whatever any lock holder does are made here first. Creating the configured paths through a
     dangling link would make an empty tree or journal directory at its target, under the mount
     point of a drive that is not mounted (:func:`unwritable_launch_directory`). A copy whose
     writes or signals would reach its standing original is refused from its own binding
     (:func:`refuse_copy_sharing_original`), before it waits on a journal lock its original's
     sweep holds or meets the sweep guard; the ledger read under the lock makes the same
-    judgement again. Only a root this call creates gets its ignore files here; an existing one
-    gets them once the ledger claim finds it this experiment's. A root holding nothing but
-    these files reads as never run.
+    judgement again. A root holding no binding where the journal holds trials run in it lost
+    its tree to a move, and creating it would leave an empty tree there that later commands
+    take for the moved tree's original (:func:`refuse_missing_tree`). Only a root this call
+    creates gets its ignore files here; an existing one gets them once the ledger claim finds
+    it this experiment's. A root holding nothing but these files reads as never run.
 
     :param Experiment experiment: Experiment whose locks are taken.
     :raises ConfigError: A file occupies a required directory path.
@@ -575,7 +577,8 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
         outlasts a ``status`` probe.
     :raises ArtifactRootConflictError: A link on the artifact root's path dangles, the tree's
         binding is refused or marks a copy sharing what it writes or signals with its standing
-        original, or the root or its lock cannot be created.
+        original, the tree is missing while its journal holds trials run in it, or the root or
+        its lock cannot be created.
     :raises StudyStorageUnavailableError: The lock beside the journal cannot be opened.
     :raises PhaseSweepError: A link on the journal's path dangles, or the journal's directory
         cannot be created.
@@ -584,7 +587,10 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
     refusal = unwritable_launch_directory(experiment, check_access=False)
     if refusal is not None:
         raise refusal
-    refuse_copy_sharing_original(experiment, _check_artifact_root_binding(experiment).recorded_root)
+    recorded_root = _check_artifact_root_binding(experiment).recorded_root
+    refuse_copy_sharing_original(experiment, recorded_root)
+    if recorded_root is None:
+        refuse_missing_tree(experiment)
     root = Path(_artifact_root_identity(experiment))
     paths = _run_lock_paths(experiment)
     try:

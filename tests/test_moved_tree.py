@@ -1288,6 +1288,42 @@ def test_a_workdir_or_project_moved_out_of_their_layout_continues_from_the_same_
 
 
 @pytest.mark.integration
+def test_commands_left_at_a_moved_workdir_create_nothing_there_so_the_corrected_one_continues(
+    tmp_path: Path,
+) -> None:
+    """With an outside journal, a run, dry run, ``status`` and ``prune`` still naming the old ``workdir`` after ``./runs`` moved are refused with the missing tree and the step, writing nothing at the old place or in the journal, so the run with ``workdir`` corrected continues with every finished trial."""
+    journal = tmp_path / "ext" / "phases.journal"
+    project = tmp_path / "proj"
+    config = _project(project, tmp_path / "gate", storage=f"journal:///{journal}")
+    _ok(_phasesweep(project, "run", str(config)))
+    (tmp_path / "drive").mkdir()
+    (project / "runs").rename(tmp_path / "drive" / "runs")
+    before = journal.read_bytes()
+
+    launched = _phasesweep(project, "run", "experiment.yaml", *_TOP_UP)
+    refusals = [
+        _refused(_phasesweep(project, *command, "experiment.yaml"))
+        for command in (("run", "--dry-run"), ("status",), ("prune",))
+    ]
+
+    assert launched.returncode == 1
+    for refused in (_refused(launched), *refusals):
+        assert (
+            f"Artifact tree {project / 'runs' / 't'} is missing, but its journal {journal} "
+            "holds 2 trials run in it. fix: Move the tree back, or set `workdir` to the "
+            "directory that holds it now"
+        ) in refused
+    assert not (project / "runs").exists() and journal.read_bytes() == before
+    config.write_text(
+        _config_text(storage=f"journal:///{journal}", workdir=str(tmp_path / "drive" / "runs")),
+        encoding="utf-8",
+    )
+    resumed = _ok(_phasesweep(project, "run", "experiment.yaml", *_TOP_UP))
+    assert resumed.count(f"Artifact tree moved from {project / 'runs' / 't'} to") == 1
+    assert "1 trial to run" in resumed and "2 already finished" in resumed
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("reached", ["studies", "binding"])
 def test_a_runs_directory_moved_out_continues_after_its_move_reached_only_some_records(
     tmp_path: Path, reached: str

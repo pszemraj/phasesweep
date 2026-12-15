@@ -52,6 +52,7 @@ from phasesweep.engine.ledger import (
     log_storage_read_failure,
     phase_trial_stats,
     read_every_phase_study,
+    refuse_missing_tree,
     resolved_ledger_path,
     validate_ledger,
 )
@@ -588,8 +589,9 @@ def require_study(experiment: Experiment, *, reads_ledger: bool = True) -> None:
     :param Experiment experiment: Config locating the study.
     :param bool reads_ledger: Whether the caller goes on to read the ledger; a read of the
         publication alone needs no journal.
-    :raises ArtifactRootConflictError: Access to the study path is denied, or a link on the
-        artifact root's path dangles.
+    :raises ArtifactRootConflictError: Access to the study path is denied, a link on the
+        artifact root's path dangles, or the tree is missing while its journal holds trials
+        run in it (:func:`refuse_missing_tree`).
     :raises PhaseSweepError: A link on the journal's path dangles.
     :raises StudyStorageUnavailableError: No study has initialized this root.
     """
@@ -608,6 +610,7 @@ def require_study(experiment: Experiment, *, reads_ledger: bool = True) -> None:
         if dangling is not None:
             raise dangling
     if not started:
+        refuse_missing_tree(experiment)
         raise StudyStorageUnavailableError(
             f"No study directory at {artifact_root} contains a started study.",
             action=OperatorAction.FIX_CONFIG,
