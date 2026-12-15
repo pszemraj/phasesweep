@@ -22,7 +22,7 @@ from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import _claim_study_artifact_root
 from phasesweep.engine.fingerprints import _execution_identity
-from phasesweep.engine.ledger import open_existing_studies, validate_ledger
+from phasesweep.engine.ledger import claim_ledger, open_existing_studies, validate_ledger
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.runs import RunStore, handle_in_tree
@@ -197,6 +197,20 @@ def _notice(old: Path, new: Path) -> str:
     )
 
 
+def _shares_journal(copy: Path, original: Path) -> str:
+    """Spell the refusal of a copy whose journal lies outside it while its original stands.
+
+    :param Path copy: The copy's project directory.
+    :param Path original: The original's project directory.
+    :return str: The refusal and its step, as :func:`_refused` collapses them.
+    """
+    return (
+        f"Artifact root '{copy / 'runs' / 't'}' is a copy of '{original / 'runs' / 't'}', "
+        "which still stands, and its journal lies outside the copy, so the studies in it are "
+        "that tree's. fix: Continue that sweep from its own project, or set a new `experiment` name"
+    )
+
+
 @pytest.fixture
 def runs(tmp_path: Path) -> Iterator[PhasesweepRuns]:
     """Spawned runs, killed with their trainers at teardown."""
@@ -295,7 +309,7 @@ def test_reads_after_a_move_write_nothing_and_a_confirmed_prune_records_it(
 def test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy(
     tmp_path: Path, old_name: str, new_name: str
 ) -> None:
-    """A tree moved away from an unmoved ``storage:`` ledger continues; a copy claiming it is refused."""
+    """A tree moved away from an unmoved ``storage:`` ledger continues; a copy taken before the move is refused, by the studies the moved tree recorded once no tree stands at the copy's recorded root."""
     ledger = tmp_path / "ledger" / "studies.journal"
     old = tmp_path / old_name
     config = _project(old, tmp_path / "gate", storage=f"journal:///{ledger}")
@@ -309,10 +323,15 @@ def test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy(
     refused = _refused(_phasesweep(copy, "run", "experiment.yaml", *_TOP_UP))
 
     assert moved.count(_notice(old, new)) == 1 and "1 trial to run" in moved
-    assert (
-        f"publishes into artifact root '{new / 'runs' / 't'}', "
-        f"but this config offers '{copy / 'runs' / 't'}'."
-    ) in refused
+    # A case-insensitive filesystem still finds the renamed original at the copy's recorded root.
+    if (old / "runs" / "t").exists():
+        assert _shares_journal(copy, old) in refused
+    else:
+        assert (
+            f"publishes into artifact root '{new / 'runs' / 't'}', "
+            f"but this config offers '{copy / 'runs' / 't'}'. "
+            "fix: Continue that sweep from its own project"
+        ) in refused
     assert _bound_root(copy) == str(old / "runs" / "t")
 
 
@@ -438,11 +457,7 @@ def test_a_copied_project_with_its_journal_beside_the_tree_reads_and_refuses_eve
     assert "depth: 2 of 2 trials" in status
     assert f"# trial_dir: {copy / 'runs' / 't' / 'depth'}/trial_0000" in winners
     for refused in refusals:
-        assert (
-            f"publishes into artifact root '{original / 'runs' / 't'}', "
-            f"but this config offers '{copy / 'runs' / 't'}'. "
-            "fix: Continue that sweep from its own project, or set a new `experiment` name"
-        ) in refused
+        assert _shares_journal(copy, original) in refused
     assert _bound_root(copy) == str(original / "runs" / "t")
     assert "1 trial to run" in kept and "Artifact tree moved" not in kept
 
@@ -566,12 +581,50 @@ def test_a_copy_of_a_running_sweep_with_its_journal_outside_its_tree_is_sent_bac
     for result in during:
         assert result.returncode == 1, result.args
         assert refusal in " ".join((result.stdout + result.stderr).split())
-    assert (
-        f"publishes into artifact root '{original / 'runs' / 't'}', but this config offers "
-        f"'{copy / 'runs' / 't'}'. fix: Continue that sweep from its own project, or set a new "
-        "`experiment` name"
-    ) in after
+    assert _shares_journal(copy, original) in after
     assert "1 trial to run" in kept
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("journal_holds", ["interrupted-phase", "no-study"])
+def test_a_copy_sharing_its_originals_journal_is_refused_whatever_phases_it_names(
+    tmp_path: Path, runs: PhasesweepRuns, journal_holds: str
+) -> None:
+    """A copy of an idle project whose explicit journal lies outside both trees, its phase renamed so it loads none of the original's studies, refuses a dry run, `run` and `prune --confirm` with the step to continue from the original and leaves the journal's bytes alone, whether the original was interrupted in that phase or its first run stopped after claiming the tree and before creating a study; the original then continues with its finished trials."""
+    gate = tmp_path / "gate"
+    original = tmp_path / "proj"
+    storage = f"journal:///{tmp_path / 'shared' / 'phases.journal'}"
+    config = _project(original, gate, storage=storage)
+    if journal_holds == "interrupted-phase":
+        _interrupt_trial_1(runs, config, gate)
+    else:
+        claim_ledger(validate_ledger(load_experiment(config)))
+    copy = tmp_path / "copy"
+    shutil.copytree(original, copy)
+    (copy / "experiment.yaml").write_text(
+        _config_text(storage=storage, phase="width"), encoding="utf-8"
+    )
+    shared = _tree_bytes(tmp_path / "shared")
+
+    refusals = [
+        _refused(_phasesweep(copy, *command))
+        for command in (
+            ("run", "experiment.yaml", "--dry-run"),
+            ("run", "experiment.yaml"),
+            ("prune", "experiment.yaml", "--confirm"),
+        )
+    ]
+    unchanged = _tree_bytes(tmp_path / "shared") == shared
+    resumed = _ok(_phasesweep(original, "run", "experiment.yaml"))
+
+    for refused in refusals:
+        assert _shares_journal(copy, original) in refused
+    assert unchanged
+    assert _bound_root(copy) == str(original / "runs" / "t")
+    if journal_holds == "interrupted-phase":
+        assert "1 of them a rerun, 1 at a time, 1 already finished" in resumed
+    else:
+        assert "2 trials to run" in resumed
 
 
 @pytest.mark.integration

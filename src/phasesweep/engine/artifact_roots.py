@@ -510,14 +510,16 @@ def refuse_copy_sharing_original(experiment: Experiment, recorded_root: str | No
     once the binding names the copy, its records name neither the original's trainers nor its
     runs. Only a copy with no ledger or one inside it, and no MLflow records, forks once that
     sweep stops. Any other copy's journal, the original's explicit one or a copy of the one
-    beside its tree, holds studies naming the original's tree, which stays refused
-    (:func:`_check_study_artifact_root`).
+    beside its tree, lies outside the copy and holds the original's studies, so the copy is
+    refused for as long as the original stands, running or idle. Its studies cannot decide
+    this: a config whose phases load none of them would write its own into that journal.
 
     :param Experiment experiment: Config presenting the tree.
     :param str | None recorded_root: The root the tree's binding records, from
         :func:`_check_artifact_root_binding`.
     :raises ArtifactRootConflictError: A tree still stands at the recorded root, and a sweep or
-        one of its trainers runs there, or this copy holds MLflow records naming its runs.
+        one of its trainers runs there, or this copy holds MLflow records naming its runs, or
+        its journal lies outside it.
     :raises UnsafeLockPathError: The lock directory holding the sweep markers is unusable.
     """
     offered = _artifact_root_identity(experiment)
@@ -560,6 +562,14 @@ def refuse_copy_sharing_original(experiment: Experiment, recorded_root: str | No
             ),
             copy_shares="mlflow_runs",
         )
+    if experiment.resolved_storage is not None and not ledger_in_tree(experiment):
+        raise ArtifactRootConflictError(
+            f"Artifact root {offered!r} is a copy of {recorded_root!r}, which still stands, and "
+            "its journal lies outside the copy, so the studies in it are that tree's.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=_CONTINUE_ORIGINAL_STEP,
+            copy_shares="journal",
+        )
 
 
 def _check_study_artifact_root(
@@ -569,13 +579,15 @@ def _check_study_artifact_root(
 
     A study records the root it publishes into. A different one is this tree before a move,
     or a copy taken over as a sweep of its own, when the ledger lies inside the tree, which
-    only this tree reaches; a copy whose original's sweep is running was refused already
+    only this tree reaches; a copy whose original's sweep is running, or whose journal lies
+    outside it while its original stands, was refused already
     (:func:`refuse_copy_sharing_original`). A different root is also a move when the tree
     presenting the study is bound and no tree is left at the recorded root. Otherwise two
-    trees claim one ledger. A bound tree is then a copy sharing its standing original's
-    explicit journal, where restoring the original's config would still run the trainer from
-    the copy, so the step is to continue from the original's own project; an unbound one is a
-    config whose ``workdir`` or ``experiment`` changed, so the step restores them.
+    trees claim one ledger. A bound tree is then a copy whose original moved away and
+    recorded its new root, or a project sharing an explicit journal with another that
+    recorded this study first; restoring this config would still run the trainer from here,
+    so the step is to continue from that sweep's own project. An unbound one is a config
+    whose ``workdir`` or ``experiment`` changed, so the step restores them.
 
     :param optuna.Study study: Phase study whose recorded root is checked.
     :param Experiment experiment: Config supplying the artifact root.

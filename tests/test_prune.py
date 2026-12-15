@@ -180,7 +180,7 @@ def test_report_only_changes_nothing_and_prints_the_confirm_command(
 
 @pytest.mark.parametrize(
     ("ledger", "refusal"),
-    [({}, "publishes into artifact root"), ({"storage": "auto"}, "trainer it started, is running")],
+    [({}, "lies outside the copy"), ({"storage": "auto"}, "trainer it started, is running")],
     ids=["sharing-the-originals-journal", "of-a-running-sweep"],
 )
 def test_report_refuses_a_copy_of_a_standing_tree_as_confirm_does(
@@ -188,7 +188,7 @@ def test_report_refuses_a_copy_of_a_standing_tree_as_confirm_does(
 ) -> None:
     """A copied tree's report refuses as ``--confirm`` does when it records the copy's move.
 
-    With the journal outside both trees the studies publish into the original's; with one in
+    With the journal outside both trees the copy shares the original's; with one in
     each tree the original's sweep runs. Neither refusal changes the copy.
     """
     original = _experiment(tmp_path, **ledger)

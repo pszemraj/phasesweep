@@ -63,8 +63,8 @@ class StudySchemaMismatchError(PhaseSweepError):
 
 
 #: What a copy of a standing tree would reach through a write: the running trainers its
-#: records may name, the journal outside it where its studies publish into the original, or
-#: the original's MLflow runs its tracking records name.
+#: records may name, the journal outside it that holds the original's studies, or the
+#: original's MLflow runs its tracking records name.
 CopyShares: TypeAlias = Literal["trainers", "journal", "mlflow_runs"]
 
 
