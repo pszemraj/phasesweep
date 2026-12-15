@@ -445,8 +445,12 @@ def phase_notes(phase: Phase) -> list[str]:
     if repeats is not None:
         notes.append(f"repeats: {repeats.key}×{len(repeats.values)} ({repeats.reduce})")
     if phase.sampler.type == "grid" and phase_draws(phase):
+        # An unset seed shuffles as seed 0 does (engine/grid_order.py), so the order is fixed.
+        shuffler = (
+            "sampler.seed" if phase.sampler.seed is not None else "seed 0 (sampler.seed unset)"
+        )
         notes.append(
-            "grid order: configurations are shuffled by sampler.seed, not listed choice order."
+            f"grid order: configurations are shuffled by {shuffler}, not listed choice order."
             + (" Repeat values stay consecutive in their listed order." if repeats else "")
         )
     return notes

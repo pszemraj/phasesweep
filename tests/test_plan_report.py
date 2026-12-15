@@ -154,7 +154,8 @@ def test_the_phases_table_sizes_its_columns_from_the_phases_and_packs_when_narro
         "    phase          trials  sampler     at a time  gpu   inherits",
         "    depth               2  grid        1          none",
         "      searches n_layers: 4, 8",
-        "      grid order: configurations are shuffled by sampler.seed, not listed choice order.",
+        "      grid order: configurations are shuffled by seed 0 (sampler.seed unset), not listed choice",
+        "      order.",
         "    learning_rate      12  tpe seed 0  1          none  depth",
         "      searches lr: float from 1e-05 to 0.01, log scale",
     ]
@@ -164,13 +165,44 @@ def test_the_phases_table_sizes_its_columns_from_the_phases_and_packs_when_narro
         "                   gpu none",
         "      searches n_layers: 4, 8",
         "      grid order: configurations are shuffled by",
-        "      sampler.seed, not listed choice order.",
+        "      seed 0 (sampler.seed unset), not listed",
+        "      choice order.",
         "    learning_rate  12 trials  tpe seed 0",
         "                   1 at a time  gpu none",
         "                   inherits depth",
         "      searches lr: float from 1e-05 to 0.01, log",
         "      scale",
     ]
+
+
+@pytest.mark.parametrize(
+    ("seed", "note"),
+    [
+        (
+            None,
+            "      grid order: configurations are shuffled by seed 0 (sampler.seed unset), "
+            "not listed choice order.",
+        ),
+        (
+            7,
+            "      grid order: configurations are shuffled by sampler.seed, not listed choice order.",
+        ),
+    ],
+)
+def test_the_grid_order_note_names_the_seed_that_shuffles_the_grid(
+    tmp_path: Path, seed: int | None, note: str
+) -> None:
+    """A grid phase without ``sampler.seed`` is said to shuffle by seed 0, the order it runs in."""
+    phase = Phase(
+        name="depth",
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="grid", seed=seed),
+        search_space={"n_layers": CategoricalParam(type="categorical", choices=[4, 8])},
+    )
+    report = PlanReport(make_experiment(persistent=tmp_path, phases=[phase]), "validate")
+
+    assert note in _section(report.render(120, color=False), "  phases")
 
 
 @pytest.mark.parametrize(
