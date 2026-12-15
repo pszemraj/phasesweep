@@ -16,6 +16,7 @@ from phasesweep.engine.errors import (
     PublishedStudyMissingError,
     StudyStorageUnavailableError,
 )
+from phasesweep.engine.fingerprints import anchor_trainer_directory
 from phasesweep.engine.optuna import published_history_issue
 from phasesweep.engine.paths import (
     ARTIFACT_ROOT_BINDING_FILENAME,
@@ -409,13 +410,27 @@ def _write_artifact_root_binding(experiment: Experiment) -> None:
         ) from exc
 
 
-def _claim_study_artifact_root(study: optuna.Study, offered: str) -> None:
+def _claim_study_artifact_root(
+    study: optuna.Study, experiment: Experiment, *, trainer: Path | None
+) -> None:
     """Record the artifact root an already-checked study publishes into.
+
+    The root anchors the study's relative trainer-directory name, so a name that means a
+    directory only beside the earlier root is named for the new one first
+    (:func:`phasesweep.engine.fingerprints.anchor_trainer_directory`). A study whose name the
+    command cannot place without knowing the trainer directory keeps its earlier root, which
+    readers take as a moved tree, as after an interrupted move pass; the next command that
+    knows the trainer directory records it.
 
     :param optuna.Study study: Phase study that :func:`_check_study_artifact_root`
         just reported as claimable or moved.
-    :param str offered: Resolved artifact root this config publishes into.
+    :param Experiment experiment: Config whose resolved artifact root the study publishes into.
+    :param Path | None trainer: The directory the trainer runs in, or ``None`` for a command
+        that starts no trainer with ``execution.cwd`` unset.
     """
+    if not anchor_trainer_directory(study, experiment, trainer):
+        return
+    offered = _artifact_root_identity(experiment)
     study.set_user_attr(ARTIFACT_ROOT_ATTR, offered)
     log.info("Bound study %s to artifact root %s", study.study_name, offered)
 

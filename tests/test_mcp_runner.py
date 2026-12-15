@@ -31,11 +31,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.paths import (
-    _artifact_root_identity,
-    _generation_path,
-    _generation_summary_path,
-)
+from phasesweep.engine.paths import _generation_path, _generation_summary_path
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
@@ -572,7 +568,7 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert isinstance(experiment, Experiment)
     phase = experiment.phases[0]
     study = new_phase_study(experiment, phase.name)
-    _claim_study_artifact_root(study, _artifact_root_identity(experiment))
+    _claim_study_artifact_root(study, experiment, trainer=None)
     trial = study.ask()
     attempt_id = "terminal-identity-attempt"
     generation_id = "earlier-generation"

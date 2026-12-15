@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 
@@ -32,6 +33,18 @@ from phasesweep.runtime.json import (
 )
 
 
+class GenerationConfig(NamedTuple):
+    """A generation's config snapshot, anchored where its tree is now."""
+
+    #: The producing config, its ``workdir`` the parent of the tree that holds the snapshot.
+    experiment: Experiment
+    #: Parameter visibility at launch, ``None`` for an invocation without an MCP policy.
+    visible_params: VisibleParamsPolicy | None
+    #: The artifact root the snapshot's own ``workdir`` named, which anchors its relative
+    #: trainer-directory name (:func:`phasesweep.engine.fingerprints.resolve_trainer_directory`).
+    recorded_root: str
+
+
 def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Experiment:
     """Load a generation's configuration snapshot, checked against its reproducibility record.
 
@@ -40,19 +53,16 @@ def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Expe
     :raises WinnerIntegrityError: The snapshot or record is absent, unreadable or mismatched.
     :return Experiment: The producing configuration.
     """
-    return _load_generation_provenance(artifact_root, generation_id)[0]
+    return _load_generation_provenance(artifact_root, generation_id).experiment
 
 
-def _load_generation_provenance(
-    artifact_root: Path, generation_id: str
-) -> tuple[Experiment, VisibleParamsPolicy | None]:
-    """Load a generation's anchored config and its parameter visibility at launch.
+def _load_generation_provenance(artifact_root: Path, generation_id: str) -> GenerationConfig:
+    """Load a generation's anchored config, its parameter visibility at launch and its root.
 
     :param Path artifact_root: Experiment artifact directory.
     :param str generation_id: Generation to load.
     :raises WinnerIntegrityError: The snapshot or provenance is absent, unreadable or invalid.
-    :return tuple[Experiment, VisibleParamsPolicy | None]: Producing config and launch policy,
-        ``None`` when the invocation had no MCP parameter policy.
+    :return GenerationConfig: Producing config, launch policy and the root it recorded.
     """
     path = path_ops._generation_config_snapshot_path(artifact_root, generation_id)
     record_path = path_ops._generation_reproducibility_path(artifact_root, generation_id)
@@ -82,15 +92,17 @@ def _load_generation_provenance(
                     "visible_params_at_launch must be null, none, all or a list of names"
                 )
         # The snapshot names the workdir its run used, and the trainer directory relative to the
-        # directory holding it; the tree may have moved since, so both resolve where it is now.
+        # directory holding it; the tree may have moved since, so both resolve where it is now,
+        # and the root the run used is kept for judging which directory the name meant.
         experiment = load_experiment_snapshot(
             path,
             json_required(snapshot["sha256"], str, label="sha256"),
             source=str(path),
             config_dir=artifact_root.parent.parent,
         )
+        recorded_root = path_ops._artifact_root_identity(experiment)
         experiment = experiment.model_copy(update={"workdir": str(artifact_root.parent)})
-        return experiment, visible_params
+        return GenerationConfig(experiment, visible_params, recorded_root)
     except (KeyError, OSError, ValueError) as exc:
         raise WinnerIntegrityError(
             f"Cannot read configuration snapshot for generation {generation_id!r} at {path}: {exc}"

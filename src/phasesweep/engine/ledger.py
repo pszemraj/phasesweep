@@ -38,7 +38,11 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
 )
-from phasesweep.engine.fingerprints import record_trainer_move, trainer_moved_notice
+from phasesweep.engine.fingerprints import (
+    record_trainer_move,
+    trainer_directory,
+    trainer_moved_notice,
+)
 from phasesweep.engine.optuna import (
     _build_sampler,
     _phase_namespace,
@@ -997,7 +1001,7 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         ) from exc
     if recorded_root is None:
         _write_artifact_root_binding(experiment)
-    _record_roots(experiment, roots, recorded_root)
+    _record_roots(experiment, roots, recorded_root, trainer=trainer_directory(experiment))
     _record_trainer_moves(experiment, loaded)
     return ClaimedLedger(
         experiment=experiment,
@@ -1061,20 +1065,26 @@ def _record_roots(
     experiment: Experiment,
     roots: Sequence[tuple[optuna.Study, StudyRoot]],
     recorded_root: str | None,
+    *,
+    trainer: Path | None,
 ) -> None:
     """Record where the tree is now on studies naming no root or an earlier one, then on its binding.
 
     A moved tree's binding is rewritten and the move said once. The binding goes last, so an
-    interrupted pass leaves it naming the earlier root and the next write repeats the pass.
+    interrupted pass leaves it naming the earlier root and the next write repeats the pass. A
+    study whose trainer directory only a known trainer directory places keeps its earlier root
+    (:func:`_claim_study_artifact_root`), which the next write that knows it records.
 
     :param Experiment experiment: Config supplying the artifact root.
     :param Sequence[tuple[optuna.Study, StudyRoot]] roots: Live studies with their verdicts.
     :param str | None recorded_root: The root the tree's binding recorded before this write.
+    :param Path | None trainer: The directory the trainer runs in, or ``None`` when the command
+        does not know it.
     """
     offered = _artifact_root_identity(experiment)
     for study, verdict in roots:
         if verdict != "bound":
-            _claim_study_artifact_root(study, offered)
+            _claim_study_artifact_root(study, experiment, trainer=trainer)
     if recorded_root is not None and recorded_root != offered:
         _write_artifact_root_binding(experiment)
         log.warning("%s", moved_tree_notice(recorded_root, offered))
@@ -1091,13 +1101,15 @@ def _record_trainer_moves(
     :param Experiment experiment: The current config.
     :param Mapping[str, Sequence[optuna.Study]] loaded: Each phase's live studies.
     """
+    current = trainer_directory(experiment)
     moved = [
-        recorded
+        directory
         for studies in loaded.values()
         for study in studies
-        if (recorded := record_trainer_move(study, experiment)) is not None
+        if (directory := record_trainer_move(study, experiment)) is not None
     ]
-    if moved:
+    # A directory named anew under its own path, such as after a case-only rename, did not move.
+    if moved := [directory for directory in moved if directory != current]:
         log.warning("%s", trainer_moved_notice(moved[0], experiment))
 
 
@@ -1106,7 +1118,9 @@ def record_moves(ledger: ValidatedLedger) -> None:
 
     For a command that launches no trainer: with ``execution.cwd`` unset, the directory it was
     started in says nothing about where the trainer runs, so the next run's claim records that
-    move instead. The caller holds the experiment lock.
+    move instead, and a study whose trainer directory only the trainer directory places keeps
+    its earlier root for that claim too (:func:`_record_roots`). The caller holds the
+    experiment lock.
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
     :raises ArtifactRootConflictError: The tree is a copy of one whose sweep is running, or a
@@ -1117,9 +1131,10 @@ def record_moves(ledger: ValidatedLedger) -> None:
     repair_incomplete_journal_record(ledger)
     loaded = open_existing_studies(ledger)
     roots = moved_tree_roots(ledger, loaded)
+    trainer = ledger.experiment.execution.resolved_cwd()
     if roots is not None:
-        _record_roots(ledger.experiment, roots, ledger.recorded_root)
-    if ledger.experiment.execution.cwd is not None:
+        _record_roots(ledger.experiment, roots, ledger.recorded_root, trainer=trainer)
+    if trainer is not None:
         _record_trainer_moves(ledger.experiment, loaded)
 
 
@@ -1144,7 +1159,9 @@ def open_phase_study(ledger: ClaimedLedger, phase: Phase, study_name: str) -> op
         ledger.memory_storage is None
         and _check_study_artifact_root(study, ledger.experiment, bound=True) != "bound"
     ):
-        _claim_study_artifact_root(study, ledger.artifact_root)
+        _claim_study_artifact_root(
+            study, ledger.experiment, trainer=trainer_directory(ledger.experiment)
+        )
     return study
 
 

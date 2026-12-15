@@ -234,22 +234,26 @@ def _load_winner(
     stored_fp, stored_env_digest = winner.phase_fingerprint, winner.trainer_env_digest
     assert stored_fp is not None and stored_env_digest is not None, "publication decoding sets both"
     previous: Experiment | None = None
+    recorded_root: str | None = None
     if stored_fp != current_fp and experiment.persistent:
         # A snapshot that no longer loads as a config says nothing about the mismatch.
         snapshot_path = path_ops._generation_config_snapshot_path(
             path_ops._experiment_dir(experiment), publication.generation_id
         )
         with contextlib.suppress(ValueError):
-            previous = load_experiment_bytes(
+            snapshot = load_experiment_bytes(
                 publication.config_snapshot,
                 snapshot_path,
                 config_dir=fingerprint_ops.project_directory(experiment),
-            ).model_copy(update={"workdir": experiment.workdir})
+            )
+            # The root the snapshot's own run used anchors its relative trainer directory.
+            recorded_root = path_ops._artifact_root_identity(snapshot)
+            previous = snapshot.model_copy(update={"workdir": experiment.workdir})
     judge = experiment
     if previous is not None:
         # The winner is judged in the trainer directory it ran in when that one moved since.
         recorded_directory = fingerprint_ops._execution_identity(previous)["cwd"]
-        judge = fingerprint_ops.judged_as_recorded(experiment, recorded_directory)
+        judge = fingerprint_ops.judged_as_recorded(experiment, recorded_directory, recorded_root)
         current_fp = fingerprint_ops._phase_fingerprint(judge, phase, inherited_winners)
     if stored_fp != current_fp:
         reading_changed = False

@@ -46,6 +46,7 @@ from phasesweep.engine.fingerprints import (
     new_study_note,
     phase_study_name,
     reading_settings,
+    study_recorded_root,
 )
 from phasesweep.engine.growth import describe_gains
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
@@ -440,6 +441,7 @@ def _preview_phase(
             experiment,
             phase,
             _inherited_override_payload(phase, inherited_winners),
+            recorded_root=study_recorded_root(study),
         )
         phase_fingerprint = verdict.fingerprint
         if verdict.gained:
@@ -778,6 +780,7 @@ def replay_study_names(
                     experiment,
                     phase,
                     inherited,
+                    recorded_root=study_recorded_root(study),
                 ).fingerprint,
                 verify_evidence=False,
             )

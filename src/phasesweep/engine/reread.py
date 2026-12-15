@@ -59,6 +59,7 @@ from phasesweep.engine.fingerprints import (
     recorded_gates,
     recorded_reading,
     same_extraction,
+    study_recorded_root,
 )
 from phasesweep.engine.optuna import (
     _counted_outcome,
@@ -215,7 +216,13 @@ def adoption_identity(
         )
         try:
             verdict = _judge_record(
-                candidate, trials, study.study_name, experiment, phase, inherited
+                candidate,
+                trials,
+                study.study_name,
+                experiment,
+                phase,
+                inherited,
+                recorded_root=study_recorded_root(study),
             )
         except StudyFingerprintMismatchError as exc:
             refusal = refusal or exc
@@ -282,7 +289,9 @@ def _compatible_studies(
     for other in others:
         if other.study_name == study.study_name or (identity := _recorded_identity(other)) is None:
             continue
-        judged = judged_as_recorded(experiment, _recorded_trainer_directory(identity))
+        judged = judged_as_recorded(
+            experiment, _recorded_trainer_directory(identity), study_recorded_root(other)
+        )
         payload = _identity_payload(judged, phase, inherited)
         source = _with_search_space(
             {**identity["payload"], READING_KEY: payload[READING_KEY]},
@@ -1651,6 +1660,7 @@ def plan_adoption(
                 experiment,
                 phase,
                 inherited,
+                recorded_root=study_recorded_root(study),
             )
             record = judged.record or record
     if record is None:

@@ -42,6 +42,8 @@ from phasesweep.engine.fingerprints import (
     _recorded_config_matches,
     _recorded_trainer_directory,
     judged_as_recorded,
+    read_trainer_directory,
+    study_recorded_root,
     with_trainer_directory,
 )
 from phasesweep.engine.growth import recorded_growth
@@ -71,7 +73,11 @@ from phasesweep.engine.paths import (
     _phase_dir,
 )
 from phasesweep.engine.preview import replay_study_names
-from phasesweep.engine.provenance import _load_generation_experiment
+from phasesweep.engine.provenance import (
+    GenerationConfig,
+    _load_generation_experiment,
+    _load_generation_provenance,
+)
 from phasesweep.engine.publication import (
     PublicationPointer,
     ValidatedPublication,
@@ -379,7 +385,7 @@ def generation_config_matches(
     fingerprint: object,
     *,
     phase_count: int,
-    load: Callable[[str], Experiment] | None = None,
+    load: Callable[[str], GenerationConfig] | None = None,
 ) -> bool | None:
     """Compare a read's current config with the generation's producing phase prefix.
 
@@ -387,28 +393,31 @@ def generation_config_matches(
     for a read would be wherever the read runs, though that changes no trial, config or winner.
     So a read takes the directory the generation recorded; ``run`` keeps its own invocation
     directory, where its trainer would run. A recorded directory that moved is taken as well
-    (:func:`judged_as_recorded`), as ``run`` continues in the new one.
+    (:func:`judged_as_recorded`, beside the root the generation's own ``workdir`` named), as
+    ``run`` continues in the new one.
 
     :param Experiment comparison: The current config.
     :param str | None generation_id: Represented generation, if any.
     :param object fingerprint: The recorded semantic fingerprint.
     :param int phase_count: Number of phases in the producing plan.
-    :param Callable[[str], Experiment] | None load: Snapshot loader, defaulting to the current tree.
+    :param Callable[[str], GenerationConfig] | None load: Snapshot loader, defaulting to the
+        current tree.
     :return bool | None: Agreement, or unknown when a move cannot be distinguished from an edit.
     """
     if generation_id is None or fingerprint is None:
         return None
     if load is None:
-        load = partial(_load_generation_experiment, _experiment_dir(comparison))
+        load = partial(_load_generation_provenance, _experiment_dir(comparison))
     try:
-        recorded = _execution_identity(load(generation_id))["cwd"]
+        generation = load(generation_id)
     except WinnerIntegrityError:
         # An exact match still proves agreement without access to the artifact volume.
         return _recorded_config_matches(comparison, fingerprint, phase_count=phase_count) or None
+    recorded = _execution_identity(generation.experiment)["cwd"]
     if comparison.execution.cwd is None:
         comparison = with_trainer_directory(comparison, recorded)
     else:
-        comparison = judged_as_recorded(comparison, recorded)
+        comparison = judged_as_recorded(comparison, recorded, generation.recorded_root)
     return _recorded_config_matches(comparison, fingerprint, phase_count=phase_count)
 
 
@@ -422,7 +431,10 @@ def _identity_judge(
     Neither starts a trainer, so with ``execution.cwd`` unset the directory it was started in
     is not the trainer's. A confirmed prune under a set ``execution.cwd`` records a move in the
     studies without replacing the generation snapshot, so their common directory is used even
-    if the old path has since been reused.
+    if the old path has since been reused. Each recorded name is read beside the root its record
+    carries (:func:`read_trainer_directory`), so studies that name one directory from two roots,
+    as a move pass leaves them, share it; a name only the trainer directory could place is
+    taken as recorded, which judges that record as written.
 
     :param Experiment experiment: The current config.
     :param str | None latest_generation_id: The latest generation, or ``None`` before any.
@@ -440,17 +452,23 @@ def _identity_judge(
                 if record is not None and isinstance(
                     cwd := _recorded_trainer_directory(record), str
                 ):
-                    directories.add(cwd)
+                    directories.add(
+                        read_trainer_directory(experiment, cwd, study_recorded_root(study))
+                    )
     if len(directories) == 1:
         recorded = Path(directories.pop())
     else:
         try:
-            snapshot = _load_generation_experiment(
+            snapshot = _load_generation_provenance(
                 _experiment_dir(experiment), latest_generation_id
             )
         except WinnerIntegrityError:
             return experiment
-        recorded = Path(_execution_identity(snapshot)["cwd"])
+        recorded = Path(
+            read_trainer_directory(
+                experiment, _execution_identity(snapshot.experiment)["cwd"], snapshot.recorded_root
+            )
+        )
     if recorded.is_absolute() and not recorded.exists():
         return experiment
     return with_trainer_directory(experiment, str(recorded))
@@ -486,7 +504,16 @@ def _represented_winners(
     validated = publication.validated
     # ``experiment`` describes the winners; ``comparison`` judges drift.
     comparison = comparison_experiment or experiment
-    producing_config = cache(partial(_load_generation_experiment, _experiment_dir(experiment)))
+    producing_generation = cache(partial(_load_generation_provenance, _experiment_dir(experiment)))
+
+    def producing_config(generation_id: str) -> Experiment:
+        """Return a generation's producing config, loaded once per read.
+
+        :param str generation_id: The generation.
+        :return Experiment: Its config snapshot, anchored where the tree is now.
+        """
+        return producing_generation(generation_id).experiment
+
     chosen: list[PhaseWinnerView] = []
     for name in phase_names:
         view_generation = represented_generation_id
@@ -509,7 +536,11 @@ def _represented_winners(
             fingerprint = _experiment_semantic_fingerprint(producing)
             phase_count = len(producing.phases)
         config_matches = generation_config_matches(
-            comparison, view_generation, fingerprint, phase_count=phase_count, load=producing_config
+            comparison,
+            view_generation,
+            fingerprint,
+            phase_count=phase_count,
+            load=producing_generation,
         )
         # Advice needs ``experiment`` to be the winner's producing config.
         advice_matches = (
@@ -1175,7 +1206,7 @@ def _read_status(
         represented_generation_id,
         stored_fingerprint,
         phase_count=len(result_phase_plan),
-        load=partial(_load_generation_experiment, _experiment_dir(experiment)),
+        load=partial(_load_generation_provenance, _experiment_dir(experiment)),
     )
 
     # A generation can choose a winner while the journal is being read. Capture all

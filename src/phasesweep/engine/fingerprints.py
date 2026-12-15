@@ -8,7 +8,7 @@ import platform
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, TypedDict, overload
 
 import optuna
 from pydantic import TypeAdapter
@@ -27,7 +27,9 @@ from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.growth import _GrowthVerdict, _search_space_growth, describe_gains
 from phasesweep.engine.optuna import _draw_positions, _phase_namespace
+from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.state import (
+    ARTIFACT_ROOT_ATTR,
     PHASE_IDENTITY_ATTR,
     PhaseIdentityRecord,
     SearchSpaceEntry,
@@ -115,6 +117,19 @@ def project_directory(experiment: Experiment) -> Path:
     return Path(experiment.workdir).expanduser().resolve().parent
 
 
+def _directory_identity(directory: Path, base: Path) -> str:
+    """Name a trainer directory as a study identity holds it, under a given project directory.
+
+    :param Path directory: The resolved trainer directory.
+    :param Path base: The resolved project directory.
+    :return str: The POSIX path relative to ``base`` (``.`` for ``base`` itself), or the
+        absolute path.
+    """
+    if directory.is_relative_to(base):
+        return directory.relative_to(base).as_posix()
+    return str(directory)
+
+
 def _trainer_directory_identity(experiment: Experiment) -> str:
     """Name the trainer directory as the study identity holds it.
 
@@ -126,11 +141,82 @@ def _trainer_directory_identity(experiment: Experiment) -> str:
     :return str: The POSIX path relative to the project directory (``.`` for the directory
         itself), or the absolute path.
     """
-    directory = trainer_directory(experiment)
-    base = project_directory(experiment)
-    if directory.is_relative_to(base):
-        return directory.relative_to(base).as_posix()
-    return str(directory)
+    return _directory_identity(trainer_directory(experiment), project_directory(experiment))
+
+
+def study_recorded_root(study: optuna.Study) -> object:
+    """Read the artifact root a study records, which anchors its relative trainer-directory name.
+
+    :param optuna.Study study: A phase study.
+    :return object: The recorded root, or ``None`` when the study records none yet.
+    """
+    return study.user_attrs.get(ARTIFACT_ROOT_ATTR)
+
+
+def _same_directory(first: Path, second: Path) -> bool:
+    """Say whether two paths name one existing directory.
+
+    :param Path first: A path.
+    :param Path second: Another path.
+    :return bool: Whether both exist and are the same filesystem entry.
+    """
+    try:
+        return first.samefile(second)
+    except OSError:
+        return False
+
+
+@overload
+def resolve_trainer_directory(
+    experiment: Experiment, name: str, recorded_root: object, trainer: Path
+) -> Path: ...
+
+
+@overload
+def resolve_trainer_directory(
+    experiment: Experiment, name: str, recorded_root: object, trainer: None
+) -> Path | None: ...
+
+
+def resolve_trainer_directory(
+    experiment: Experiment, name: str, recorded_root: object, trainer: Path | None
+) -> Path | None:
+    """Return the directory a recorded trainer-directory name stands for.
+
+    An absolute name is itself. A relative one was recorded under the project directory of the
+    artifact root its study records (the parent of that root's ``workdir``), which is today's
+    only while the root is. Once the roots differ, the name stands under one of the two: after
+    a project moved as a whole the trainer directory moved with the tree and stands under
+    today's project directory, and after the ``workdir`` moved alone it stayed under the
+    recorded root's. When only one of the two exists, it is that one. When neither does, the
+    directory is gone, which is a move either way, and it is the recorded root's, where the
+    study recorded it, so a notice or step never names a place that never held it. When both
+    exist, only the trainer directory tells the two moves apart, since the trainer still runs
+    in it: the one it is, else today's. A command that starts no trainer with
+    ``execution.cwd`` unset does not know the trainer directory, so with both standing the
+    name is undetermined.
+
+    :param Experiment experiment: The current config, whose project directory is today's.
+    :param str name: The recorded name, as :func:`_trainer_directory_identity` gave it.
+    :param object recorded_root: The artifact root the same study records, or ``None``.
+    :param Path | None trainer: The directory the trainer runs in, or ``None`` when the command
+        does not know it.
+    :return Path | None: The directory, or ``None`` when undetermined.
+    """
+    path = Path(name)
+    if path.is_absolute():
+        return path
+    here = project_directory(experiment) / path
+    if not isinstance(recorded_root, str) or recorded_root == _artifact_root_identity(experiment):
+        return here
+    there = Path(recorded_root).parent.parent / path
+    if not here.exists():
+        return there
+    if not there.exists() or _same_directory(here, there):
+        return here
+    if trainer is None:
+        return None
+    return there if _same_directory(there, trainer) else here
 
 
 def _named_trainer_directory(experiment: Experiment, identity: str) -> Path:
@@ -156,40 +242,42 @@ def with_trainer_directory(experiment: Experiment, identity: str) -> Experiment:
     return experiment.model_copy(update={"execution": execution})
 
 
-def moved_trainer_directory(experiment: Experiment, recorded: object) -> str | None:
-    """Name a recorded trainer directory that was moved, renamed or deleted since it was recorded.
+def moved_trainer_directory(
+    experiment: Experiment, recorded: object, recorded_root: object
+) -> Path | None:
+    """Return the directory a record names when it was moved, renamed or deleted since.
 
-    A recorded name, absolute or relative to the project directory, follows a move when the
-    directory it names no longer exists, or still resolves to the current directory under its
-    old spelling on a case-insensitive filesystem. A relative name changes when the trainer
-    directory moved apart from the workdir, as a renamed project beside its workdir does. An
-    existing different directory is another start. A relative name was recorded under the
-    project directory of its day, which is today's only while the trainer directory is still
-    named relative to it: once the trainer directory lies outside today's project directory,
-    the workdir moved to another parent, under which the name says nothing, so it is not a move.
+    The record names the directory :func:`resolve_trainer_directory` resolves for the current
+    trainer directory. A name equal to the current one is no move. A named directory that no
+    longer exists was moved, renamed or deleted. One that still exists is a move only when it
+    is the current trainer directory under another name: a case-only rename, or the same
+    directory named from the new project directory after the ``workdir`` moved alone. Any
+    other existing directory is another start.
 
     :param Experiment experiment: The current config.
     :param object recorded: The trainer directory a record names, as
         :func:`_trainer_directory_identity` gave it.
-    :return str | None: The recorded name when it moved, else ``None``.
+    :param object recorded_root: The artifact root the same record's study records, which
+        anchors a relative name.
+    :return Path | None: The directory the record named, when it moved; else ``None``.
     """
-    if not isinstance(recorded, str):
+    if not isinstance(recorded, str) or recorded == _trainer_directory_identity(experiment):
         return None
-    current = _trainer_directory_identity(experiment)
-    if recorded == current or (not Path(recorded).is_absolute() and Path(current).is_absolute()):
-        return None
-    directory = _named_trainer_directory(experiment, recorded)
+    trainer = trainer_directory(experiment)
+    directory = resolve_trainer_directory(experiment, recorded, recorded_root, trainer)
     if directory.exists():
         try:
-            if not directory.samefile(trainer_directory(experiment)):
+            if not directory.samefile(trainer):
                 return None
         except OSError:
             # Keep the recorded-directory diagnostic when the current place is unavailable.
             return None
-    return recorded
+    return directory
 
 
-def judged_as_recorded(experiment: Experiment, recorded: object) -> Experiment:
+def judged_as_recorded(
+    experiment: Experiment, recorded: object, recorded_root: object
+) -> Experiment:
     """Return the config a record is judged with: in its own trainer directory when that moved.
 
     A moved directory accounts for nothing a trial measured, so a record made there is compared
@@ -197,49 +285,117 @@ def judged_as_recorded(experiment: Experiment, recorded: object) -> Experiment:
 
     :param Experiment experiment: The current config.
     :param object recorded: The trainer directory the record names.
-    :return Experiment: ``experiment``, or a copy in the recorded directory when it moved.
+    :param object recorded_root: The artifact root that anchors a relative name: the root the
+        record's study records, or the one a generation snapshot's ``workdir`` gave.
+    :return Experiment: ``experiment``, or a copy whose trainer directory has the recorded name
+        when it moved.
     """
-    moved = moved_trainer_directory(experiment, recorded)
-    return experiment if moved is None else with_trainer_directory(experiment, moved)
+    if (
+        not isinstance(recorded, str)
+        or moved_trainer_directory(experiment, recorded, recorded_root) is None
+    ):
+        return experiment
+    return with_trainer_directory(experiment, recorded)
 
 
-def trainer_moved_notice(recorded: str, experiment: Experiment) -> str:
+def trainer_moved_notice(moved_from: Path, experiment: Experiment) -> str:
     """Say once that a study's trainer directory moved and the study now records the new one.
 
-    :param str recorded: The directory the study recorded, absolute or relative to the project
-        directory.
+    :param Path moved_from: The directory the study recorded (:func:`moved_trainer_directory`).
     :param Experiment experiment: The current config, naming the new directory.
     :return str: The notice, naming both directories absolutely.
     """
     return (
-        f"Trainer directory moved from {_named_trainer_directory(experiment, recorded)} to "
-        f"{trainer_directory(experiment)}; the study now records the new place."
+        f"Trainer directory moved from {moved_from} to {trainer_directory(experiment)}; the "
+        "study now records the new place."
     )
 
 
-def record_trainer_move(study: optuna.Study, experiment: Experiment) -> str | None:
+def record_trainer_move(study: optuna.Study, experiment: Experiment) -> Path | None:
     """Record the current trainer directory in a study whose identity names a moved one.
+
+    A study still recording an earlier artifact root is left to the pass that records the root
+    (:func:`anchor_trainer_directory`), since a relative name stamped now would be read beside
+    the earlier root.
 
     :param optuna.Study study: A live study.
     :param Experiment experiment: The current config.
-    :return str | None: The directory the study recorded before, when it moved; else ``None``.
+    :return Path | None: The directory the study recorded before, when it moved; else ``None``.
     """
     record = _recorded_identity(study)
-    if record is None:
+    root = study_recorded_root(study)
+    if record is None or (isinstance(root, str) and root != _artifact_root_identity(experiment)):
         return None
-    moved = moved_trainer_directory(experiment, _recorded_trainer_directory(record))
+    moved = moved_trainer_directory(experiment, _recorded_trainer_directory(record), root)
     if moved is None:
         return None
+    _stamp_trainer_directory(study, record, _trainer_directory_identity(experiment))
+    return moved
+
+
+def anchor_trainer_directory(
+    study: optuna.Study, experiment: Experiment, trainer: Path | None
+) -> bool:
+    """Name a study's trainer directory for today's artifact root, before the study records it.
+
+    A relative name means a directory only beside the root the study records
+    (:func:`resolve_trainer_directory`). When that root is about to become today's and the name
+    stands under the recorded root's project directory, the name today's layout gives that
+    directory is stamped first, so an interruption between the two writes leaves a name that
+    resolves to the same directory under either root. A name today's project directory already
+    anchors needs nothing. When the command does not know the trainer directory and both
+    places stand, which one the name means is undetermined, so the study keeps its root and
+    name until a command that knows the trainer directory records them.
+
+    :param optuna.Study study: A study about to record today's root.
+    :param Experiment experiment: The current config.
+    :param Path | None trainer: The directory the trainer runs in, or ``None`` when the command
+        does not know it.
+    :return bool: Whether the study may record today's root; ``False`` while its name is
+        undetermined.
+    """
+    record = _recorded_identity(study)
+    name = None if record is None else _recorded_trainer_directory(record)
+    if record is None or not isinstance(name, str) or Path(name).is_absolute():
+        return True
+    directory = resolve_trainer_directory(experiment, name, study_recorded_root(study), trainer)
+    if directory is None:
+        return False
+    base = project_directory(experiment)
+    if directory != base / name:
+        _stamp_trainer_directory(study, record, _directory_identity(directory, base))
+    return True
+
+
+def read_trainer_directory(experiment: Experiment, name: str, recorded_root: object) -> str:
+    """Name, for a command that starts no trainer, the directory a recorded name stands for.
+
+    :param Experiment experiment: The current config.
+    :param str name: The recorded name.
+    :param object recorded_root: The artifact root that anchors a relative name.
+    :return str: A relative name's directory named under today's project directory
+        (:func:`_trainer_directory_identity`); an absolute name, or one still undetermined,
+        as recorded, so a read judges the record as it was written.
+    """
+    directory = resolve_trainer_directory(experiment, name, recorded_root, None)
+    if directory is None or Path(name).is_absolute():
+        return name
+    return _directory_identity(directory, project_directory(experiment))
+
+
+def _stamp_trainer_directory(study: optuna.Study, record: PhaseIdentityRecord, name: str) -> None:
+    """Record another trainer-directory name in a study's identity, keeping everything else.
+
+    :param optuna.Study study: A live study.
+    :param PhaseIdentityRecord record: Its recorded identity.
+    :param str name: The trainer directory's new name.
+    """
     payload = record["payload"]
     execution = json_object(payload["execution"])
-    current: JsonObject = {
-        **payload,
-        "execution": {**execution, "cwd": _trainer_directory_identity(experiment)},
-    }
+    current: JsonObject = {**payload, "execution": {**execution, "cwd": name}}
     _stamp_identity(
         study, _identity_record(canonical_json_sha256(current), current, record["search_spaces"])
     )
-    return moved
 
 
 def _recorded_trainer_directory(record: PhaseIdentityRecord) -> object:
@@ -599,66 +755,41 @@ _RECORDED_VALUES = "the recorded value(s)"
 
 
 def _recorded_cwd_step(
-    experiment: Experiment, changes: Sequence[tuple[str, object, object]]
+    experiment: Experiment, changes: Sequence[tuple[str, object, object]], recorded_root: object
 ) -> str | None:
     """Name the recorded trainer directory in the step of a refusal that changed it.
 
-    A refused change of directory is one whose recorded directory still exists (a moved one
-    continues), so naming it gives a step that can be followed. A relative name that became an
-    absolute one is the exception. The trainer was started outside the project directory, where
-    the named directory is the one to return to; or the project left the ``workdir``'s side, so
-    the named directory is gone; or the ``workdir`` moved to another parent, under which the
-    name resolves to a directory the trainer never ran in. The records cannot tell these apart
-    once the tree's move is recorded, so the step states the layout the study recorded and
-    never sends the trainer to the named directory without saying when moving the ``workdir``
-    or the project back is the step instead.
+    A refused change of directory is one whose recorded directory still exists and is not the
+    one the trainer would run in (:func:`moved_trainer_directory`), so the step names that
+    directory, resolved as the judge resolves it, and running the trainer there continues.
+    The directory that holds the ``workdir`` stands for as long as the tree does, so a project
+    that moved away and left its ``workdir`` behind is refused like a trainer started elsewhere;
+    the step for that directory also says how such a project continues.
 
-    :param Experiment experiment: The current config, whose project directory anchors a
-        relative name.
+    :param Experiment experiment: The current config.
     :param Sequence[tuple[str, object, object]] changes: The changed keys with old and new values.
+    :param object recorded_root: The artifact root the study records, which anchors a relative
+        name.
     :return str | None: The step, or ``None`` when the trainer directory did not change.
     """
-    recorded, current = next(
-        ((old, new) for path, old, new in changes if path == "execution.cwd"), (None, None)
-    )
+    recorded = next((old for path, old, _new in changes if path == "execution.cwd"), None)
     if not isinstance(recorded, str):
         return None
-    directory = with_trainer_directory(experiment, recorded).execution.cwd
-    if (
-        isinstance(current, str)
-        and Path(current).is_absolute()
-        and not Path(recorded).is_absolute()
-    ):
-        layout = (
-            f"The study names the trainer directory {recorded!r} relative to the directory that "
-            "holds the `workdir`."
-        )
-        if len(changes) > 1:
-            layout = f"Restore {_RECORDED_VALUES}. {layout}"
-        if directory is None or not Path(directory).is_dir():
-            return (
-                f"{layout} Move the project so that the trainer runs in {directory}, or the "
-                f"`workdir` back to where it lay, or {FRESH_STUDY}."
-            )
-        if experiment.execution.cwd is None:
-            # Started from another directory is the usual cause, so its step leads.
-            return (
-                "execution.cwd is unset, so the trainer runs where phasesweep is started: run "
-                f"from {directory}, or set execution.cwd to it. If the `workdir` or the project "
-                "moved since the study started, move it back instead: the study names the "
-                "trainer directory relative to the directory that holds the `workdir`."
-            )
-        return (
-            f"{layout} If the trainer ran in {directory} before, restore execution.cwd to it; "
-            f"if the `workdir` or the project moved instead, move it back. Or {FRESH_STUDY}."
-        )
+    directory = resolve_trainer_directory(
+        experiment, recorded, recorded_root, trainer_directory(experiment)
+    )
+    left_behind = (
+        " If the project moved away from its `workdir`, move the `workdir` along with it instead."
+        if directory == project_directory(experiment)
+        else ""
+    )
     if experiment.execution.cwd is None:
         return (
             "execution.cwd is unset, so the trainer runs where phasesweep is started: run from "
-            f"{directory}, or set execution.cwd to it."
+            f"{directory}, or set execution.cwd to it, or {FRESH_STUDY}.{left_behind}"
         )
     others = _RECORDED_VALUES + " and " if len(changes) > 1 else ""
-    return restore_or_new_study(f"{others}execution.cwd to {directory}")
+    return restore_or_new_study(f"{others}execution.cwd to {directory}") + left_behind
 
 
 def _changed_payload_keys(
@@ -916,6 +1047,7 @@ def _verify_fingerprint(
         experiment,
         phase,
         _inherited_override_payload(phase, inherited_winners),
+        recorded_root=study_recorded_root(study),
     )
     if verdict.record is not None:
         if verdict.rebound_from is not None:
@@ -961,6 +1093,8 @@ def _judge_record(
     experiment: Experiment,
     phase: Phase,
     inherited: Mapping[str, object],
+    *,
+    recorded_root: object,
 ) -> _IdentityVerdict:
     """Judge the current config against a recorded identity and its trials, writing nothing.
 
@@ -973,6 +1107,8 @@ def _judge_record(
     :param Experiment experiment: Current experiment config.
     :param Phase phase: Phase the record belongs to.
     :param Mapping[str, object] inherited: The parent layer.
+    :param object recorded_root: The artifact root the record's study records
+        (:func:`study_recorded_root`), which anchors a relative trainer-directory name.
     :raises StudyFingerprintMismatchError: Trials without a record, or a change they cannot
         continue under.
     :return _IdentityVerdict: The current fingerprint and the record to write, if any.
@@ -980,7 +1116,9 @@ def _judge_record(
     if record is not None:
         # A read judges a moved trainer directory as the record's own; a run's claim has
         # already recorded the new one (``record_trainer_move``).
-        experiment = judged_as_recorded(experiment, _recorded_trainer_directory(record))
+        experiment = judged_as_recorded(
+            experiment, _recorded_trainer_directory(record), recorded_root
+        )
     payload = _identity_payload(experiment, phase, inherited)
     fingerprint = canonical_json_sha256(payload)
     space = _payload_search_space(payload)
@@ -1030,6 +1168,7 @@ def _judge_record(
         recorded=base_payload,
         payload=payload,
         growth=growth,
+        recorded_root=recorded_root,
     )
 
 
@@ -1108,6 +1247,7 @@ def _verify_recorded_identity(study: optuna.Study, experiment: Experiment, phase
         experiment,
         phase,
         _recorded_inheritance(record),
+        recorded_root=study_recorded_root(study),
     )
 
 
@@ -1148,7 +1288,8 @@ def _mismatch_refusal(
     existing: str,
     recorded: JsonObject,
     payload: JsonObject,
-    growth: Mapping[str, _GrowthVerdict] | None = None,
+    growth: Mapping[str, _GrowthVerdict] | None,
+    recorded_root: object,
 ) -> StudyFingerprintMismatchError:
     """Build the refusal of a populated study whose recorded fingerprint differs from ``payload``.
 
@@ -1159,11 +1300,13 @@ def _mismatch_refusal(
     :param JsonObject recorded: The payload of the config the study's trials ran under.
     :param JsonObject payload: The current payload, whose digest differs from ``existing``.
     :param Mapping[str, _GrowthVerdict] | None growth: A verdict per changed key when only the
-        search space changed.
+        search space changed, else ``None``.
+    :param object recorded_root: The artifact root the study records, which anchors a relative
+        trainer-directory name.
     :return StudyFingerprintMismatchError: The refusal, naming the keys that changed.
     """
     changes = _changed_payload_keys(recorded, payload)
-    cwd_step = _recorded_cwd_step(experiment, changes)
+    cwd_step = _recorded_cwd_step(experiment, changes, recorded_root)
     cwd_unset = experiment.execution.cwd is None and cwd_step is not None
     refused = None if growth is None else _growth_refusal(phase, growth)
     # Equal payloads with different digests: only the digests can be shown.

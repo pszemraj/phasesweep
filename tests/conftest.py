@@ -1179,7 +1179,9 @@ def fresh_identity(
     :param Mapping[str, object] inherited: The parent layer.
     :return PhaseIdentityRecord: The record.
     """
-    record = _judge_record(None, (), "fresh", experiment, phase, inherited).record
+    record = _judge_record(
+        None, (), "fresh", experiment, phase, inherited, recorded_root=None
+    ).record
     assert record is not None
     return record
 

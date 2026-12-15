@@ -263,9 +263,8 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
         snapshot = capture_pre_generation_result_snapshot(catalog_experiment)
     else:
         try:
-            experiment, visible_params_at_launch = _load_generation_provenance(
-                _experiment_dir(catalog_experiment), current
-            )
+            generation = _load_generation_provenance(_experiment_dir(catalog_experiment), current)
+            experiment, visible_params_at_launch = generation.experiment, generation.visible_params
             if _artifact_root_identity(experiment) != entry.artifact_root:
                 raise WinnerIntegrityError("The recorded workdir points to another artifact root")
             live_status, views = read_result(
@@ -291,7 +290,7 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
                 current,
                 _experiment_semantic_fingerprint(experiment, phase_count=plan_length),
                 phase_count=plan_length,
-                load=lambda _: experiment,
+                load=lambda _: generation,
             )
             snapshot = snapshot.model_copy(
                 update={
