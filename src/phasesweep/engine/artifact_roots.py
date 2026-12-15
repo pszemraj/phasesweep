@@ -199,17 +199,17 @@ def _binding_mismatch(
 ) -> ArtifactRootConflictError:
     """Name which recorded field of an artifact root's binding differs.
 
-    The config's ``storage`` line is unchanged when a project left its journal beside the
-    recorded root (:func:`_journal_beside`), so restoring it is no step: a copy is sent back to
-    its standing original, and a tree moved away from that journal is given the ``storage``
-    value that names it.
+    The config's ``storage`` line is unchanged when a tree left its journal beside the recorded
+    root (:func:`_journal_beside`), so restoring it is no step: a copy is sent back to its
+    standing original, and a tree moved away from that journal is given the ``storage`` value
+    that names it.
 
     :param Path path: Binding file that was read.
     :param JsonObject raw: The parsed binding.
     :param Mapping[str, object] expected: The binding this config would write.
     :param Experiment experiment: Config whose experiment and storage are checked.
-    :param Path | None beside: The journal still standing where the binding's journal lay
-        beside its recorded root, defaults to None.
+    :param Path | None beside: The journal standing where the binding's journal lay beside its
+        recorded root, which the caller found to hold the tree's studies, defaults to None.
     :return ArtifactRootConflictError: The refusal, with the step that fits its cause.
     """
     root = expected["artifact_root"]
@@ -300,10 +300,24 @@ class BindingCheck(NamedTuple):
 
     #: The artifact root the binding records, or ``None`` when it records nothing yet.
     recorded_root: str | None
-    #: The storage refusal that stands unless the journal the config names holds a study
-    #: publishing into ``recorded_root`` or the tree's present root; set when only that journal's
-    #: place matched the binding.
-    unconfirmed: ArtifactRootConflictError | None
+    #: Set when only the place of the journal the config names matched the binding.
+    by_place: PlaceMatch | None
+
+
+class PlaceMatch(NamedTuple):
+    """A binding matched only by where its journal lay beside the recorded root.
+
+    The match stands when the journal the config names holds a study publishing into the
+    recorded root or the tree's present one, which the caller that replays journals decides
+    (:func:`phasesweep.engine.ledger.validate_ledger`).
+    """
+
+    #: The storage refusal for a journal that holds none of the tree's studies.
+    refusal: ArtifactRootConflictError
+    #: What stands where the binding's journal lay, or ``None`` when that place is vacated.
+    left_behind: Path | None
+    #: The refusal naming ``left_behind``, for when that journal is the one holding the studies.
+    left_behind_refusal: ArtifactRootConflictError | None
 
 
 def _check_artifact_root_binding(experiment: Experiment) -> BindingCheck:
@@ -312,17 +326,18 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingCheck:
     The binding records where the tree was when it was last written. A different place is a
     tree that was moved or renamed with its contents, or copied: what it holds is the same
     experiment's, so only the experiment and the ledger are compared. A journal beside the tree
-    is spelled by its absolute place, which a project moved whole changes; the binding matches
-    it by place only when nothing stands where it lay beside the recorded root
-    (:func:`_journal_beside`), since a tree moved away from its journal, or copied beside a
-    standing original, leaves one there. That leaves a tree moved next to another project's
-    journal whose old project is gone, so the match by place is returned unconfirmed:
+    is spelled by its absolute place, which a project moved whole changes, so the binding also
+    matches a journal lying where it lay relative to the recorded root (:func:`_journal_beside`).
+    The place shows nothing about whose journal it is: a tree moved alone into another project
+    finds that project's journal there. So the match is returned unconfirmed, and
     :func:`phasesweep.engine.ledger.validate_ledger`, which every command's ledger read passes
     through, accepts it only when the journal it replays holds a study publishing into the
-    recorded root, or into the present one after an interrupted move pass.
+    recorded root, or into the present one after an interrupted move pass. Whether anything
+    stands at the old place decides nothing: a new project created at a renamed project's old
+    path puts another sweep's journal there.
 
     :param Experiment experiment: Config whose experiment and storage must agree.
-    :return BindingCheck: The recorded root and, for a match by place, the refusal it
+    :return BindingCheck: The recorded root and, for a match by place, the refusals it
         stands under.
     :raises ArtifactRootConflictError: The binding is unreadable, malformed or names another
         owner, or the root holds unmarked PhaseSweep state.
@@ -359,15 +374,22 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingCheck:
         and stored_key != expected["storage_key"]
         else None
     )
-    unconfirmed = None
-    if beside is not None and _artifact_path_mode(beside) == 0:
-        unconfirmed = _binding_mismatch(path, raw, expected, experiment)
+    by_place = None
+    if beside is not None:
+        standing = beside if _artifact_path_mode(beside) else None
+        by_place = PlaceMatch(
+            _binding_mismatch(path, raw, expected, experiment),
+            standing,
+            None
+            if standing is None
+            else _binding_mismatch(path, raw, expected, experiment, beside=standing),
+        )
         expected = expected | {"storage_key": stored_key}
     if not isinstance(recorded, str) or raw | {"artifact_root": expected["artifact_root"]} != (
         expected
     ):
-        raise _binding_mismatch(path, raw, expected, experiment, beside=beside)
-    return BindingCheck(recorded, unconfirmed)
+        raise _binding_mismatch(path, raw, expected, experiment)
+    return BindingCheck(recorded, by_place)
 
 
 def _write_artifact_root_binding(experiment: Experiment) -> None:
@@ -444,10 +466,9 @@ def refuse_copy_of_running_sweep(experiment: Experiment, recorded_root: str | No
     whatever studies the config loads, or with no ledger at all. That write passes this
     refusal and moves the binding last (:func:`phasesweep.engine.ledger._record_roots`), so
     once the binding names the copy, its records name no running sweep's trainers. Only a copy
-    with no ledger or one inside it forks once that sweep stops. A copy reaching here with a
-    ledger outside it shares its original's explicit journal, since a copied journal beside the
-    tree fails the binding first (:func:`_check_artifact_root_binding`), and that journal's
-    studies name the original's tree, which stays refused (:func:`_check_study_artifact_root`).
+    with no ledger or one inside it forks once that sweep stops. Any other copy's journal, the
+    original's explicit one or a copy of the one beside its tree, holds studies naming the
+    original's tree, which stays refused (:func:`_check_study_artifact_root`).
 
     :param Experiment experiment: Config presenting the tree.
     :param str | None recorded_root: The root the tree's binding records, from

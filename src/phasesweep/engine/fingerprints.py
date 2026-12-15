@@ -35,6 +35,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
 )
 from phasesweep.errors import (
+    FRESH_STUDY,
     NEW_STUDY_STEP,
     OperatorAction,
     rename_step,
@@ -604,10 +605,13 @@ def _recorded_cwd_step(
 
     A refused change of directory is one whose recorded directory still exists (a moved one
     continues), so naming it gives a step that can be followed. A relative name that became an
-    absolute one is the exception: either the trainer was started outside the project
-    directory, where the named directory is the one to return to, or the ``workdir`` moved to
-    another parent, under which the name resolves to a directory the trainer never ran in. The
-    records cannot tell the two apart once the tree's move is recorded, so the step says both.
+    absolute one is the exception. The trainer was started outside the project directory, where
+    the named directory is the one to return to; or the project left the ``workdir``'s side, so
+    the named directory is gone; or the ``workdir`` moved to another parent, under which the
+    name resolves to a directory the trainer never ran in. The records cannot tell these apart
+    once the tree's move is recorded, so the step states the layout the study recorded and
+    never sends the trainer to the named directory without saying when moving the ``workdir``
+    or the project back is the step instead.
 
     :param Experiment experiment: The current config, whose project directory anchors a
         relative name.
@@ -620,22 +624,41 @@ def _recorded_cwd_step(
     if not isinstance(recorded, str):
         return None
     directory = with_trainer_directory(experiment, recorded).execution.cwd
-    relocated = (
-        " If the `workdir` moved instead, move it back, or move the project so the two lie as "
-        "they did: the study names the trainer directory relative to the directory that holds "
-        "the `workdir`."
-        if isinstance(current, str)
+    if (
+        isinstance(current, str)
         and Path(current).is_absolute()
         and not Path(recorded).is_absolute()
-        else ""
-    )
+    ):
+        layout = (
+            f"The study names the trainer directory {recorded!r} relative to the directory that "
+            "holds the `workdir`."
+        )
+        if len(changes) > 1:
+            layout = f"Restore {_RECORDED_VALUES}. {layout}"
+        if directory is None or not Path(directory).is_dir():
+            return (
+                f"{layout} Move the project to {directory}, or the `workdir` back to where it "
+                f"lay, or {FRESH_STUDY}."
+            )
+        if experiment.execution.cwd is None:
+            # Started from another directory is the usual cause, so its step leads.
+            return (
+                "execution.cwd is unset, so the trainer runs where phasesweep is started: run "
+                f"from {directory}, or set execution.cwd to it. If the `workdir` or the project "
+                "moved since the study started, move it back instead: the study names the "
+                "trainer directory relative to the directory that holds the `workdir`."
+            )
+        return (
+            f"{layout} If the trainer ran in {directory} before, restore execution.cwd to it; "
+            f"if the `workdir` or the project moved instead, move it back. Or {FRESH_STUDY}."
+        )
     if experiment.execution.cwd is None:
         return (
             "execution.cwd is unset, so the trainer runs where phasesweep is started: run from "
-            f"{directory}, or set execution.cwd to it.{relocated}"
+            f"{directory}, or set execution.cwd to it."
         )
     others = _RECORDED_VALUES + " and " if len(changes) > 1 else ""
-    return restore_or_new_study(f"{others}execution.cwd to {directory}") + relocated
+    return restore_or_new_study(f"{others}execution.cwd to {directory}")
 
 
 def _changed_payload_keys(

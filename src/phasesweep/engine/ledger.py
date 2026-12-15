@@ -22,6 +22,7 @@ from optuna.storages.journal._file import BaseJournalFileLock
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import phase_draws
 from phasesweep.engine.artifact_roots import (
+    PlaceMatch,
     StudyRoot,
     _check_artifact_root_binding,
     _check_published_phase_studies,
@@ -68,6 +69,7 @@ from phasesweep.errors import (
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.runtime.files import (
     journal_file_path,
+    local_storage_url,
     try_flock,
     unlock_file,
     write_artifact_ignores,
@@ -833,6 +835,31 @@ def _journal_records_root(journal: JournalCapture | None, *roots: str | None) ->
     )
 
 
+def _unproven_place_match(
+    match: PlaceMatch, recorded_root: str | None
+) -> ArtifactRootConflictError:
+    """Pick the refusal for a tree whose config names a journal holding none of its studies.
+
+    What stands where the binding's journal lay is named, with the ``storage`` value that
+    continues the sweep there, only when it is a journal holding a study that publishes into
+    the recorded root. Anything else there, such as the journal of a new project created at a
+    renamed project's old path, would bind the tree to another sweep's ledger once named.
+
+    :param PlaceMatch match: The binding's match by place.
+    :param str | None recorded_root: The artifact root the binding records.
+    :return ArtifactRootConflictError: The refusal naming the tree's journal, or the storage
+        refusal that names none.
+    """
+    if match.left_behind is not None and match.left_behind_refusal is not None:
+        try:
+            left_behind = _journal_snapshot(local_storage_url(match.left_behind))
+        except StudyStorageUnavailableError:
+            left_behind = None
+        if _journal_records_root(left_behind, recorded_root):
+            return match.left_behind_refusal
+    return match.refusal
+
+
 def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     """Check artifact-root ownership, then the ledger's format, without writes.
 
@@ -840,7 +867,8 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     handle so frozen publications stay readable. A binding the journal matched only by its
     place beside the recorded root stands only when the replayed journal holds a study
     publishing into that root or the tree's present one (:func:`_journal_records_root`); a
-    journal that cannot be replayed proves nothing, so the binding's storage refusal stands.
+    journal that cannot be replayed proves nothing, so the binding's storage refusal stands
+    (:func:`_unproven_place_match`).
 
     :param Experiment experiment: Experiment whose tree and ledger must agree.
     :return ValidatedLedger: The handle.
@@ -864,8 +892,8 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     try:
         journal = _scan_ledger_format(ledger.storage_url)
     except StudyStorageUnavailableError as exc:
-        if binding.unconfirmed is not None:
-            raise binding.unconfirmed from exc
+        if binding.by_place is not None:
+            raise _unproven_place_match(binding.by_place, recorded_root) from exc
         if recorded_root is None:
             raise
         cause = exc.__cause__ or exc
@@ -877,10 +905,10 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
             cause,
         )
         return replace(ledger, format_scan_failure=exc)
-    if binding.unconfirmed is not None and not _journal_records_root(
+    if binding.by_place is not None and not _journal_records_root(
         journal, recorded_root, ledger.artifact_root
     ):
-        raise binding.unconfirmed
+        raise _unproven_place_match(binding.by_place, recorded_root)
     return replace(ledger, journal=journal)
 
 
