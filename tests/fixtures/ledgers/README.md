@@ -4,7 +4,7 @@
 
 ```text
 manifest.json          inventory record: backend, modes, expected verdicts, provenance
-ledger/study.journal   journal ledger
+ledger/study.journal   journal ledger, beside the experiment lock file the claiming run left
 artifact_root/t/...    the artifact tree that claimed that ledger
 ```
 
