@@ -3,6 +3,7 @@
 import importlib
 import pkgutil
 import re
+import shutil
 import signal
 from pathlib import Path
 from typing import get_args
@@ -68,6 +69,7 @@ from phasesweep.mcp.runs import DamagedStateError
 from phasesweep.runtime.files import PlatformCapabilityError, UnsafeLockPathError
 from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
+from phasesweep.tracking.session import SOURCE_FILE, tracking_root
 from tests.conftest import cli_refusal_text, make_experiment
 
 
@@ -183,6 +185,47 @@ def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) ->
     for text in (str(primary), str(with_cause)):
         assert str(tmp_path) not in text
         assert "gone-trainer" not in text
+
+
+@pytest.mark.parametrize(
+    ("shares", "why"),
+    [
+        ("journal", "its studies are in that project's journal"),
+        ("mlflow_runs", "its MLflow records name that project's runs"),
+    ],
+    ids=["journal", "mlflow-records"],
+)
+def test_a_copy_refused_for_good_is_sent_to_its_original_projects_entry(
+    tmp_path: Path, shares: str, why: str
+) -> None:
+    """A copy of a standing project whose journal lies outside it, or which holds MLflow records, is refused for as long as that project stands, and the agent is told it is a copy and to continue through that project's own catalog entry, with no path and no claim that a key changed."""
+    storage = (
+        f"journal:///{tmp_path / 'shared' / 'study.journal'}" if shares == "journal" else "auto"
+    )
+    run_experiment(make_experiment(workdir=tmp_path / "proj", storage=storage, n_trials=1))
+    shutil.copytree(tmp_path / "proj", tmp_path / "copy")
+    copy = make_experiment(workdir=tmp_path / "copy", storage=storage, n_trials=1)
+    if shares == "mlflow_runs":
+        # The record a tree's first MLflow run follows; the copy carries the original's.
+        tracking_root(copy).mkdir(parents=True)
+        (tracking_root(copy) / SOURCE_FILE).write_text("{}", encoding="utf-8")
+    with pytest.raises(ArtifactRootConflictError) as refused:
+        run_experiment(copy)
+
+    failure = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert refused.value.copy_shares == shares
+    assert (failure["code"], failure["actor"], failure["retryable"]) == (
+        "artifact_root_conflict",
+        "operator",
+        False,
+    )
+    assert failure["remediation"] == (
+        f"This experiment's artifact tree is a copy of a project that still stands, and {why}. "
+        "Continue that sweep through the catalog entry of that project, or ask the operator to "
+        "set a new `experiment` name to start a fresh study, then launch again."
+    )
 
 
 #: PhaseSweepError subclasses no MCP run, launch, read or recovery can raise, with the reason.

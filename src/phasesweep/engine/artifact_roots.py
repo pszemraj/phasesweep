@@ -541,11 +541,13 @@ def refuse_copy_sharing_original(experiment: Experiment, recorded_root: str | No
                 remediation=(
                     f"Rerun here once that sweep and its trainers have stopped, or {FRESH_STUDY}."
                 ),
+                copy_shares="trainers",
             )
         raise ArtifactRootConflictError(
             message,
             action=OperatorAction.FIX_CONFIG,
             remediation=_CONTINUE_ORIGINAL_STEP,
+            copy_shares="mlflow_runs" if holds_runs else "journal",
         )
     if holds_runs:
         raise ArtifactRootConflictError(
@@ -556,6 +558,7 @@ def refuse_copy_sharing_original(experiment: Experiment, recorded_root: str | No
                 f"Continue that sweep from its own project, or {FRESH_STUDY}; for this copy to "
                 "replace it, move that tree away first."
             ),
+            copy_shares="mlflow_runs",
         )
 
 
@@ -606,6 +609,7 @@ def _check_study_artifact_root(
         else restore_or_new_study(
             "the `workdir` and `experiment` that give the recorded artifact root"
         ),
+        copy_shares="journal" if bound else None,
     )
 
 

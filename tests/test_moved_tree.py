@@ -777,6 +777,76 @@ def test_a_copy_is_refused_while_a_trainer_of_its_killed_original_runs(
     assert "RERUN" not in resumed
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("controller", "storage", "refusal"),
+    [
+        (
+            "running",
+            "auto",
+            "A sweep, or a trainer it started, is running in the tree this experiment's artifact "
+            "tree was copied from. Launch again once they stop, or ask the operator to set a new "
+            "`experiment` name to start a fresh study.",
+        ),
+        (
+            "running",
+            "journal:///../shared/phases.journal",
+            "This experiment's artifact tree is a copy of a project that still stands, and its "
+            "studies are in that project's journal. Continue that sweep through the catalog entry "
+            "of that project, or ask the operator to set a new `experiment` name to start a fresh "
+            "study, then launch again.",
+        ),
+        (
+            "killed",
+            "auto",
+            "A sweep, or a trainer it started, is running in the tree this experiment's artifact "
+            "tree was copied from. Launch again once they stop, or ask the operator to set a new "
+            "`experiment` name to start a fresh study.",
+        ),
+    ],
+    ids=["cli-sweep", "cli-sweep-shared-journal", "orphaned-trainer"],
+)
+def test_a_launch_through_a_copys_catalog_gets_the_copy_refusal_while_its_original_runs(
+    tmp_path: Path, runs: PhasesweepRuns, controller: str, storage: str, refusal: str
+) -> None:
+    """While a CLI sweep, or only a trainer its killed controller started, runs in the original, a launch through the copy's catalog is refused as a copy before the lock probe and the sweep guard, with no path, and starts no runner."""
+    gate = tmp_path / "gate"
+    original = tmp_path / "proj"
+    config = _project(original, gate, storage=storage)
+    (gate / "hold-1").touch()
+    live = runs.spawn(config)
+    deadline = time.monotonic() + 60
+    while not (gate / "reached-1").exists():
+        assert live.poll() is None and time.monotonic() < deadline, runs.log.read_text()
+        time.sleep(0.05)
+    if controller == "killed":
+        os.kill(live.pid, signal.SIGKILL)
+        live.wait(timeout=60)
+    copy = tmp_path / "copy"
+    shutil.copytree(original, copy)
+    app, _, store = make_mcp_app(
+        write_mcp_catalog(tmp_path, {"srv": copy / "experiment.yaml"}, allow={"launch": True})
+    )
+
+    with pytest.raises(McpToolError) as refused:
+        app.launch("srv")
+    launched = store.launch_inventory()
+    (gate / "hold-1").unlink()
+    if controller == "running":
+        assert live.wait(timeout=60) == 0, runs.log.read_text()
+    else:
+        (entry,) = (original / "runs" / "t" / "attempts").glob("*.json")
+        lifecycle = (
+            original / "runs" / "t" / "depth" / "attempts" / entry.stem / "attempt_lifecycle.json"
+        )
+        while json.loads(lifecycle.read_text(encoding="utf-8"))["state"] != "exited":
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+    assert str(refused.value) == refusal
+    assert launched == ([], set())
+
+
 def test_the_trainer_directory_is_recorded_relative_to_the_workdirs_parent(
     tmp_path: Path,
 ) -> None:

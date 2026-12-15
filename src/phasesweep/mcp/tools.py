@@ -39,6 +39,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.locking import (
     BUSY_PROBE_ERRORS,
+    copy_refusal,
     probe_launch_locks,
     running_sweeps,
     unwritable_launch_directory,
@@ -88,6 +89,7 @@ from phasesweep.mcp.failures import (
     EXPERIMENT_TREE_UNWRITABLE,
     LOCK_DIR_UNUSABLE,
     cleanup_uncertain_payload,
+    copy_wording,
     diagnose,
     failure_payload,
     response_failure,
@@ -939,8 +941,9 @@ class PhaseSweepMCP:
         :raises LaunchInProgressError: Another launch holds the launch lock.
         :raises ExperimentBusyError: The experiment already has a live run, or another process
             holds its lock.
-        :raises McpToolError: A required directory is unusable or the experiment's lock file
-            is unreadable, so the runner would fail its preflight.
+        :raises McpToolError: The entry's tree is a copy whose writes its standing original
+            would meet, a required directory is unusable, or the experiment's lock file is
+            unreadable, so the runner would fail its preflight.
         :raises SweepsRunningError: Another sweep runs on this machine, or another of this
             state's runs is live, and the experiment's config does not set
             ``allow_concurrent_sweeps``.
@@ -1007,6 +1010,17 @@ class PhaseSweepMCP:
             # a sweep that took the lock after the probe and is newer than this run. A missing
             # or damaged pointer reads as no generation and never stops the launch.
             prior_generation_id = _read_generation_selection(reg.experiment).current_id
+            # The runner's lock refuses a copy before it waits on its original's lock or meets
+            # the sweep guard, so neither is what this launch reports.
+            try:
+                copied = copy_refusal(reg.experiment)
+            except BUSY_PROBE_ERRORS as exc:
+                log.info("sweep marker probe failed for experiment=%s: %s", experiment_id, exc)
+                raise McpToolError(LOCK_DIR_UNUSABLE) from None
+            refused_copy = None if copied is None else copy_wording(copied)
+            if refused_copy is not None:
+                log.info("launch refused for experiment=%s: %s", experiment_id, copied)
+                raise McpToolError(refused_copy)
             # A CLI sweep or a lock directory the runner cannot use would fail the runner at
             # preflight after this call reported it running; the runner's own acquisition
             # still covers a lock taken between this probe and its start.

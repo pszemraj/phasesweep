@@ -62,10 +62,34 @@ class StudySchemaMismatchError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
 
+#: What a copy of a standing tree would reach through a write: the running trainers its
+#: records may name, the journal outside it where its studies publish into the original, or
+#: the original's MLflow runs its tracking records name.
+CopyShares: TypeAlias = Literal["trainers", "journal", "mlflow_runs"]
+
+
 class ArtifactRootConflictError(PhaseSweepError):
     """A study or artifact tree names a different owner or format."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        copy_shares: CopyShares | None = None,
+    ) -> None:
+        """Create the conflict, marking a refused copy of a standing tree for its MCP wording.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param CopyShares | None copy_shares: For a copy of a tree that still stands, what a
+            write from it would reach; ``None`` for any other conflict.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.copy_shares = copy_shares
 
 
 class LaunchEnvironmentError(PhaseSweepError):

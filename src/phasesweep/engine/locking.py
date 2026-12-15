@@ -169,20 +169,16 @@ def probe_launch_locks(experiment: Experiment) -> bool:
     return experiment_is_busy(experiment)
 
 
-def unwritable_launch_directory(
-    experiment: Experiment, *, check_access: bool = True
-) -> PhaseSweepError | None:
-    """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
+def dangling_launch_link(experiment: Experiment) -> PhaseSweepError | None:
+    """Name, creating nothing, a dangling link on the configured artifact or journal path.
 
-    Check each configured path in full before resolving it. Otherwise creating the workdir or
-    an explicit journal's directory can silently create a broken link's target on a different
-    disk. The journal file is part of its path: resolved through a dangling link, its directory
-    is the link target's.
+    Each configured path is checked in full before it is resolved: resolved through a dangling
+    link, as on a drive that is not mounted, it names the link's missing target, where creating
+    it would make an empty tree or journal directory and reading it finds nothing. The journal
+    file is part of its path.
 
-    :param Experiment experiment: Experiment about to launch.
-    :param bool check_access: Whether to predict permission failures for a read-only probe.
-    :raises ConfigError: A file occupies a required directory path.
-    :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
+    :param Experiment experiment: Experiment whose configured paths are checked.
+    :return PhaseSweepError | None: The refusal naming the link and its target, or ``None``.
     """
     path = Path(experiment.workdir).expanduser().absolute() / experiment.experiment
     detail = broken_symlink_detail(Path(path.anchor), path.relative_to(path.anchor))
@@ -199,6 +195,26 @@ def unwritable_launch_directory(
             return PhaseSweepError(
                 f"Cannot use storage ledger: {detail}.", action=OperatorAction.RESTORE_TREE
             )
+    return None
+
+
+def unwritable_launch_directory(
+    experiment: Experiment, *, check_access: bool = True
+) -> PhaseSweepError | None:
+    """Name, creating nothing, the refusal a launch meets where it creates its experiment locks.
+
+    A dangling link on either configured path is refused first
+    (:func:`dangling_launch_link`), since creating the workdir or an explicit journal's
+    directory through it would silently create the link's target on a different disk.
+
+    :param Experiment experiment: Experiment about to launch.
+    :param bool check_access: Whether to predict permission failures for a read-only probe.
+    :raises ConfigError: A file occupies a required directory path.
+    :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
+    """
+    dangling = dangling_launch_link(experiment)
+    if dangling is not None:
+        return dangling
     root = Path(_artifact_root_identity(experiment))
     # The artifact root first, as the launch creates it first.
     directories = {path.parent for path in _run_lock_paths(experiment)}

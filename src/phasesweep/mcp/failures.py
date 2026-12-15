@@ -335,13 +335,46 @@ def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
     return EXPERIMENT_LOCK_HELD
 
 
+def copy_wording(error: ArtifactRootConflictError) -> str | None:
+    """Tell the agent, with no path, that the entry's tree is a copy of a standing project.
+
+    A run's failure and a launch refused before its spawn both give it.
+
+    :param ArtifactRootConflictError error: The conflict, marked where it is raised when it
+        refuses a copy.
+    :return str | None: The way out, or ``None`` for a conflict that is not a copy's.
+    """
+    if error.copy_shares == "trainers":
+        return (
+            "A sweep, or a trainer it started, is running in the tree this experiment's artifact "
+            f"tree was copied from. Launch again once they stop, or ask the operator to "
+            f"{FRESH_STUDY}."
+        )
+    if error.copy_shares is None:
+        return None
+    # The copy's catalog entry names a copy; the original's own entry runs that sweep.
+    why = (
+        "its studies are in that project's journal"
+        if error.copy_shares == "journal"
+        else "its MLflow records name that project's runs"
+    )
+    return (
+        "This experiment's artifact tree is a copy of a project that still stands, and "
+        f"{why}. Continue that sweep through the catalog entry of that project, or ask the "
+        f"operator to {FRESH_STUDY}, then launch again."
+    )
+
+
 def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Name the repair for an unreadable, concurrently modified, unsupported or differently owned tree, or a copy of a running sweep's tree.
+    """Name the repair for an unreadable, concurrently modified, unsupported or differently owned tree, or a copy of a project that still stands.
 
     :param PhaseSweepError error: The conflict whose action identifies the repair.
     :param str run_id: Run whose log names the tree's files.
     :return str: The remediation.
     """
+    copied = copy_wording(error) if isinstance(error, ArtifactRootConflictError) else None
+    if copied is not None:
+        return copied
     if error.action is OperatorAction.RESTORE_TREE:
         return "The experiment's artifact tree cannot be read or bound. " + _relaunch(
             f"restore its files and permissions {_logged(run_id)}"
@@ -353,12 +386,6 @@ def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
     if error.action is OperatorAction.FRESH_NAMESPACE:
         return "The artifact tree or ledger holds unsupported study state. " + _relaunch(
             FRESH_FORMAT_STUDY
-        )
-    if error.action is OperatorAction.RETRY:
-        return (
-            "A sweep, or a trainer it started, is running in the tree this experiment's artifact "
-            f"tree was copied from. Launch again once they stop, or ask the operator to "
-            f"{FRESH_STUDY}."
         )
     return (
         "The experiment's artifact tree or ledger was created under another `experiment`, "

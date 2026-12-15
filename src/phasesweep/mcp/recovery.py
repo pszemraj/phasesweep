@@ -31,7 +31,7 @@ from phasesweep.engine.ledger import (
     repair_incomplete_journal_record,
     validate_ledger,
 )
-from phasesweep.engine.locking import _experiment_lock
+from phasesweep.engine.locking import _experiment_lock, dangling_launch_link
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.paths import _experiment_dir, _generation_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
@@ -257,14 +257,18 @@ def recover_run(
         )
     # A live runner holds the experiment lock, so it is refused before the lock is taken.
     _require_dead_runner(identity, run_id, view=view)
-    config_dir = _moved_config_dir(
-        state_dir,
-        handle,
-        catalog,
-        claimed_none=needs.terminal_status is not None
-        and needs.terminal_status.get("generation_unavailable_reason")
-        == "engine_generation_not_claimed",
-    )
+    try:
+        config_dir = _moved_config_dir(
+            state_dir,
+            handle,
+            catalog,
+            claimed_none=needs.terminal_status is not None
+            and needs.terminal_status.get("generation_unavailable_reason")
+            == "engine_generation_not_claimed",
+        )
+    except RunRecoveryError:
+        _refuse_dangling_tree(store, handle)
+        raise
     try:
         config = store.load_config_snapshot(handle, config_dir)
     except (OSError, ValueError) as exc:
@@ -391,6 +395,25 @@ def recover_run(
         # can repair; any other exception is a defect and reaches the CLI's
         # internal-error boundary with its traceback.
         raise RunRecoveryError.rewrap(exc, str(exc)) from None
+
+
+def _refuse_dangling_tree(store: RunStore, handle: RunHandle) -> None:
+    """Refuse with the dangling link a run's tree lies behind, as on a drive that is not mounted.
+
+    Such a tree holds no generation and no config path is gone, so the link, not a moved or
+    replaced project, is what the operator repairs.
+
+    :param RunStore store: The run's MCP state.
+    :param RunHandle handle: The run being recovered.
+    :raises RunRecoveryError: A link on the recorded config's artifact or journal path dangles.
+    """
+    try:
+        config = store.load_config_snapshot(handle)
+    except (OSError, ValueError):
+        return
+    dangling = dangling_launch_link(config)
+    if dangling is not None:
+        raise RunRecoveryError.rewrap(dangling, str(dangling)) from None
 
 
 def _moved_config_dir(

@@ -55,6 +55,7 @@ from phasesweep.engine.ledger import (
     resolved_ledger_path,
     validate_ledger,
 )
+from phasesweep.engine.locking import dangling_launch_link
 from phasesweep.engine.optuna import (
     _PhaseTrialStats,
     _trial_count_state,
@@ -578,7 +579,9 @@ def require_study(experiment: Experiment) -> None:
     """Require evidence of a started study at the configured artifact root.
 
     :param Experiment experiment: Config locating the study.
-    :raises ArtifactRootConflictError: Access to the study path is denied.
+    :raises ArtifactRootConflictError: Access to the study path is denied, or a link on the
+        artifact root's path dangles.
+    :raises PhaseSweepError: A link on the journal's path dangles.
     :raises StudyStorageUnavailableError: No study has initialized this root.
     """
     ledger_path = resolved_ledger_path(experiment)
@@ -591,6 +594,10 @@ def require_study(experiment: Experiment) -> None:
             *((ledger_path,) if ledger_path is not None else ()),
         )
     ):
+        # A tree behind a link to a drive that is not mounted was run; the link is the cause.
+        dangling = dangling_launch_link(experiment)
+        if dangling is not None:
+            raise dangling
         raise StudyStorageUnavailableError(
             f"No study directory at {artifact_root} contains a started study.",
             action=OperatorAction.FIX_CONFIG,
