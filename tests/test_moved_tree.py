@@ -1172,6 +1172,38 @@ def test_a_refused_trainer_directory_stays_refused_after_a_retry_and_a_confirmed
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    "execution,command",
+    [("cwd: .", "run"), ("cwd: .", "prune"), ("inherit_env: none", "run")],
+    ids=["set-run", "set-prune", "unset-run"],
+)
+def test_a_command_from_another_checkout_leaves_the_one_that_ran_the_sweep_able_to_continue(
+    tmp_path: Path, execution: str, command: str
+) -> None:
+    """After a ``./runs`` workdir moved alone, a refused ``run`` or a confirmed ``prune`` from another checkout records no trainer directory for the studies, so the checkout that ran the sweep still continues, and the refusal's step names that checkout and the other place the name could mean."""
+    project = tmp_path / "x" / "proj"
+    config = _project(project, tmp_path / "gate", execution=execution)
+    _ok(_phasesweep(project, "run", str(config)))
+    elsewhere = tmp_path / "mnt"
+    elsewhere.mkdir()
+    (project / "runs").rename(elsewhere / "runs")
+    moved = {"execution": execution, "workdir": str(elsewhere / "runs")}
+    config.write_text(_config_text(**moved), encoding="utf-8")
+    other = _project(tmp_path / "x" / "other", tmp_path / "gate", **moved)
+
+    if command == "run":
+        refused = _refused(_phasesweep(other.parent, "run", str(other), *_TOP_UP))
+        assert "Changed: execution.cwd: " in refused and "COMPLETE" not in refused
+        assert f"{project}, or set" in refused
+        assert f"that directory is {elsewhere} instead." in refused
+    else:
+        _phasesweep(other.parent, "prune", str(other), "--confirm")
+    resumed = _ok(_phasesweep(project, "run", str(config), *_TOP_UP))
+
+    assert "1 trial to run" in resumed and "2 already finished" in resumed
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("moved", ["workdir-inside", "workdir-beside", "project-beside"])
 def test_a_workdir_or_project_moved_out_of_their_layout_continues_from_the_same_trainer(
     tmp_path: Path, moved: str

@@ -8,7 +8,7 @@ import platform
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, TypedDict, overload
+from typing import Literal, TypedDict
 
 import optuna
 from pydantic import TypeAdapter
@@ -166,16 +166,21 @@ def _same_directory(first: Path, second: Path) -> bool:
         return False
 
 
-@overload
-def resolve_trainer_directory(
-    experiment: Experiment, name: str, recorded_root: object, trainer: Path
-) -> Path: ...
+def _trainer_directory_places(
+    experiment: Experiment, name: Path, recorded_root: object
+) -> tuple[Path, Path]:
+    """Return where a relative trainer-directory name stands under today's root and the recorded one.
 
-
-@overload
-def resolve_trainer_directory(
-    experiment: Experiment, name: str, recorded_root: object, trainer: None
-) -> Path | None: ...
+    :param Experiment experiment: The current config, whose project directory is today's.
+    :param Path name: The recorded relative name.
+    :param object recorded_root: The artifact root the same study records, or ``None``.
+    :return tuple[Path, Path]: The directory under today's project directory, then the one under
+        the recorded root's; one path while the study records today's root or none.
+    """
+    here = project_directory(experiment) / name
+    if not isinstance(recorded_root, str) or recorded_root == _artifact_root_identity(experiment):
+        return here, here
+    return here, Path(recorded_root).parent.parent / name
 
 
 def resolve_trainer_directory(
@@ -192,9 +197,9 @@ def resolve_trainer_directory(
     directory is gone, which is a move either way, and it is the recorded root's, where the
     study recorded it, so a notice or step never names a place that never held it. When both
     exist, only the trainer directory tells the two moves apart, since the trainer still runs
-    in it: the one it is, else today's. A command that starts no trainer with
-    ``execution.cwd`` unset does not know the trainer directory, so with both standing the
-    name is undetermined.
+    in it: the name is whichever of the two it is. With the trainer in neither, or unknown to a
+    command that starts no trainer with ``execution.cwd`` unset, the name is undetermined: a
+    guess recorded by a command started elsewhere would refuse the project that ran the sweep.
 
     :param Experiment experiment: The current config, whose project directory is today's.
     :param str name: The recorded name, as :func:`_trainer_directory_identity` gave it.
@@ -206,17 +211,16 @@ def resolve_trainer_directory(
     path = Path(name)
     if path.is_absolute():
         return path
-    here = project_directory(experiment) / path
-    if not isinstance(recorded_root, str) or recorded_root == _artifact_root_identity(experiment):
+    here, there = _trainer_directory_places(experiment, path, recorded_root)
+    if here == there:
         return here
-    there = Path(recorded_root).parent.parent / path
     if not here.exists():
         return there
     if not there.exists() or _same_directory(here, there):
         return here
     if trainer is None:
         return None
-    return there if _same_directory(there, trainer) else here
+    return next((place for place in (there, here) if _same_directory(place, trainer)), None)
 
 
 def _named_trainer_directory(experiment: Experiment, identity: str) -> Path:
@@ -252,7 +256,8 @@ def moved_trainer_directory(
     longer exists was moved, renamed or deleted. One that still exists is a move only when it
     is the current trainer directory under another name: a case-only rename, or the same
     directory named from the new project directory after the ``workdir`` moved alone. Any
-    other existing directory is another start.
+    other existing directory is another start, and so is a name left undetermined, whose two
+    places both stand without the trainer.
 
     :param Experiment experiment: The current config.
     :param object recorded: The trainer directory a record names, as
@@ -265,6 +270,8 @@ def moved_trainer_directory(
         return None
     trainer = trainer_directory(experiment)
     directory = resolve_trainer_directory(experiment, recorded, recorded_root, trainer)
+    if directory is None:
+        return None
     if directory.exists():
         try:
             if not directory.samefile(trainer):
@@ -343,9 +350,11 @@ def anchor_trainer_directory(
     stands under the recorded root's project directory, the name today's layout gives that
     directory is stamped first, so an interruption between the two writes leaves a name that
     resolves to the same directory under either root. A name today's project directory already
-    anchors needs nothing. When the command does not know the trainer directory and both
-    places stand, which one the name means is undetermined, so the study keeps its root and
-    name until a command that knows the trainer directory records them.
+    anchors needs nothing. When both places stand and the trainer runs in neither, or the
+    command does not know the trainer directory, which one the name means is undetermined, so
+    the study keeps its root and name until a command whose trainer runs in one of the two
+    records them. A command started elsewhere is refused for its trainer directory either way,
+    and must not settle the name for the project that ran the sweep.
 
     :param optuna.Study study: A study about to record today's root.
     :param Experiment experiment: The current config.
@@ -764,7 +773,9 @@ def _recorded_cwd_step(
     directory, resolved as the judge resolves it, and running the trainer there continues.
     The directory that holds the ``workdir`` stands for as long as the tree does, so a project
     that moved away and left its ``workdir`` behind is refused like a trainer started elsewhere;
-    the step for that directory also says how such a project continues.
+    the step for that directory also says how such a project continues. A name left
+    undetermined, with a directory at both of its places and the trainer in neither, gets the
+    recorded root's directory, where the study recorded it, and today's as the other candidate.
 
     :param Experiment experiment: The current config.
     :param Sequence[tuple[str, object, object]] changes: The changed keys with old and new values.
@@ -778,18 +789,23 @@ def _recorded_cwd_step(
     directory = resolve_trainer_directory(
         experiment, recorded, recorded_root, trainer_directory(experiment)
     )
-    left_behind = (
-        " If the project moved away from its `workdir`, move the `workdir` along with it instead."
-        if directory == project_directory(experiment)
-        else ""
-    )
+    if directory is None:
+        here, directory = _trainer_directory_places(experiment, Path(recorded), recorded_root)
+        hint = f" If the project moved along with its `workdir`, that directory is {here} instead."
+    elif directory == project_directory(experiment):
+        hint = (
+            " If the project moved away from its `workdir`, move the `workdir` along with it "
+            "instead."
+        )
+    else:
+        hint = ""
     if experiment.execution.cwd is None:
         return (
             "execution.cwd is unset, so the trainer runs where phasesweep is started: run from "
-            f"{directory}, or set execution.cwd to it, or {FRESH_STUDY}.{left_behind}"
+            f"{directory}, or set execution.cwd to it, or {FRESH_STUDY}.{hint}"
         )
     others = _RECORDED_VALUES + " and " if len(changes) > 1 else ""
-    return restore_or_new_study(f"{others}execution.cwd to {directory}") + left_behind
+    return restore_or_new_study(f"{others}execution.cwd to {directory}") + hint
 
 
 def _changed_payload_keys(
