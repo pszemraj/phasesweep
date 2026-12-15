@@ -476,13 +476,34 @@ def closest(key: str) -> tuple[str, ...]:
     return tuple(suggestions[:limit])
 
 
+def _with_variant_heads(entries: tuple[ReferenceEntry, ...]) -> tuple[ReferenceEntry, ...]:
+    """Put each variant's ``type`` entry above the first of its fields that ``entries`` holds without it.
+
+    A variant's opening comment, which describes it and states what it requires, sits on its ``type`` entry.
+
+    :param tuple[ReferenceEntry, ...] entries: Matching entries in file order.
+    :return tuple[ReferenceEntry, ...]: The entries, each variant's ``type`` entry once, in file order.
+    """
+    by_path = {entry.path: entry for entry in packaged_reference().entries}
+    shown = {entry.path for entry in entries}
+    out: list[ReferenceEntry] = []
+    for entry in entries:
+        for marker in _TAG.finditer(entry.path):
+            head = by_path.get(f"{entry.path[: marker.end()]}.type")
+            if head is not None and head.path not in shown:
+                out.append(head)
+                shown.add(head.path)
+        out.append(entry)
+    return tuple(out)
+
+
 def lookup_or_suggest(key: str) -> tuple[tuple[ReferenceEntry, ...], tuple[str, ...]]:
-    """Find entries for a supplied key, suggesting alternatives only on a miss.
+    """Find entries for a supplied key, with each matched variant's ``type`` entry, suggesting alternatives only on a miss.
 
     :param str key: User-typed key; an empty normalized path matches nothing.
     :return tuple[tuple[ReferenceEntry, ...], tuple[str, ...]]: Entries and suggestions.
     """
-    entries = lookup(key) if plain_path(key) else ()
+    entries = _with_variant_heads(lookup(key)) if plain_path(key) else ()
     return entries, () if entries else closest(key)
 
 

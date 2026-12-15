@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from phasesweep import report_objective
+from phasesweep.cli import cli
 from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.runtime.json import JsonObject
@@ -217,3 +220,34 @@ def test_report_objective_cli_uses_the_same_envelope_writer(
         "progress": {"tokens": 2_048_000, "epochs": 1.5},
     }
     assert type(payload["evaluation"]["progress"]["tokens"]) is int
+
+
+@pytest.mark.parametrize(("text", "value"), [("-1.25", -1.25), ("-1e-3", -0.001), ("-0", -0.0)])
+def test_report_objective_cli_reads_a_negative_value(
+    reporting_environment: Path, text: str, value: float
+) -> None:
+    """A maximized log-likelihood or reward is negative, and the command reads it as VALUE."""
+    invoke_cli(["report-objective", text, *_CLI_OBJECTIVE[2:]])
+
+    reported = json.loads(reporting_environment.read_text())["objective"]["value"]
+    assert (reported, math.copysign(1.0, reported)) == (value, math.copysign(1.0, value))
+
+
+@pytest.mark.parametrize(
+    ("arguments", "named"),
+    [
+        (["report-objective", "-inf", *_CLI_OBJECTIVE[2:]], "finite"),
+        ([*_CLI_OBJECTIVE[:-1], "-1"], "--step"),
+        ([*_CLI_OBJECTIVE, "--progres", "tokens=1"], "--progres"),
+    ],
+)
+def test_report_objective_cli_still_refuses_what_is_not_a_value(
+    reporting_environment: Path, arguments: list[str], named: str
+) -> None:
+    """A non-finite value, a negative ``--step`` and a misspelled option stay usage errors that name them."""
+    runner = CliRunner()
+    result = runner.invoke(cli, arguments)
+
+    assert result.exit_code == 2, result.output
+    assert named in result.output
+    assert not reporting_environment.exists()

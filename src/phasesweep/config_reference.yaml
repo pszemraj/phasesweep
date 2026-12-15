@@ -94,8 +94,8 @@ phases: list[object] (required)
     inherits: list[string] = []
 
     # Fixed trainer-defined values for every trial of the phase, keyed by dotted paths of nonempty A-Z a-z 0-9 _ - segments, for example optimizer.lr.
-    # Under argparse and hydra a value is null, a boolean, an integer, a finite float, a string, or a list of those nested to any depth.
-    # yaml_file and json_file also take string-keyed mappings. No format takes a non-finite number or an unquoted YAML date, and strings expand no placeholders.
+    # A value is null, a boolean, an integer, a finite float, a string, or a list of those nested to any depth, never an unquoted YAML date.
+    # yaml_file and json_file also take string-keyed mappings, which replace the trainer's whole value at the key. Strings expand no placeholders.
     # Recommended: when comparing hyperparameters, fix batch size, seed, data split and the training budget here, because PhaseSweep does not equalize training.
     fixed_overrides: map[string, any] = {}
 

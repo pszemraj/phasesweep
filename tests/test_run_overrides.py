@@ -656,6 +656,46 @@ def test_set_bracket_addresses_a_search_space_key_that_contains_dots(
 
 
 @pytest.mark.parametrize(
+    ("setting", "corrected", "value"),
+    [
+        (
+            "phases[lr].fixed_overrides.optimizer.weight_decay=0.0123",
+            "phases[lr].fixed_overrides[optimizer.weight_decay]",
+            "0.0123",
+        ),
+        (
+            "phases[lr].search_space.model.n_layers.choices=[6, 8]",
+            "phases[lr].search_space[model.n_layers].choices",
+            "[6, 8]",
+        ),
+    ],
+)
+def test_set_refuses_a_dotted_trainer_key_split_into_nested_mappings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    setting: str,
+    corrected: str,
+    value: str,
+) -> None:
+    """A dotted step that would create a fixed_overrides or search_space key is refused with the bracket form.
+
+    Created there, ``optimizer`` would hold ``{weight_decay: ...}`` and replace the trainer's whole
+    ``optimizer``, dropping its ``lr``. The corrected setting the refusal prints is accepted.
+    """
+    path = _two_phase_config(tmp_path)
+
+    message = _refused(path, monkeypatch, capsys, setting)
+
+    assert f"--set '{corrected}=VALUE'" in message
+    assert value not in message
+    experiment = _derived(path, monkeypatch, f"{corrected}={value}")
+    dotted = corrected.rsplit("[", 1)[1].split("]", 1)[0]
+    phase = experiment.phases[0]
+    assert dotted in (phase.search_space if "search_space" in corrected else phase.fixed_overrides)
+
+
+@pytest.mark.parametrize(
     ("setting", "created"),
     [
         ("phases[0].n_trial=2", "phases[0].n_trial"),

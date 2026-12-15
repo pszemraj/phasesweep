@@ -28,6 +28,23 @@ def test_top_level_help_shows_the_whole_sync_tracking_summary() -> None:
     assert all(len(line) <= 80 for line in output.splitlines())
 
 
+def test_help_names_the_first_step_and_the_exit_statuses_a_caller_acts_on() -> None:
+    """The group help points at ``init``; run, sync-tracking and prune say what 75 and a signal exit mean."""
+
+    def help_text(*command: str) -> str:
+        result = CliRunner().invoke(cli, [*command, "--help"], terminal_width=80)
+        assert result.exit_code == 0
+        assert all(len(line) <= 80 for line in result.output.splitlines() if "https://" not in line)
+        return " ".join(result.output.split())
+
+    assert "Start with phasesweep init" in help_text()
+    for command in ("run", "sync-tracking", "prune"):
+        assert "Exit status 75" in help_text(command), command
+        assert "run the same command again" in help_text(command), command
+    assert "128+N" in help_text("run")
+    assert "resumes" in help_text("run")
+
+
 def test_sync_tracking_help_names_the_omitted_generation_scope() -> None:
     """The generation filter's help describes the default synchronization scope."""
     result = CliRunner().invoke(cli, ["sync-tracking", "--help"])

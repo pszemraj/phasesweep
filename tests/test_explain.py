@@ -10,12 +10,16 @@ from click.testing import CliRunner
 import phasesweep.config.reference as reference
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.reference import (
+    first_sentence,
+    lookup,
     packaged_reference,
+    plain_path,
     reference_notes,
     top_level_entries,
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.terminal import command_line
+from tests.conftest import invoke_cli, invoke_cli_boundary, terminal_stream
 
 
 def _explain(*args: str) -> tuple[int, str, str]:
@@ -90,6 +94,41 @@ def test_explain_without_a_key_lists_each_section_and_top_level_key() -> None:
     assert "config_reference.yaml" not in out
 
 
+@pytest.mark.parametrize("columns", [80, 60])
+@pytest.mark.parametrize("key", [None, "phases"])
+def test_explain_index_fits_the_terminal_and_keeps_every_key_and_signature(
+    monkeypatch: pytest.MonkeyPatch, columns: int, key: str | None
+) -> None:
+    """On a terminal the index fits its width, cutting only summaries; redirected, it keeps 72-column summaries.
+
+    A key and signature wider than the line overrun it whole, and a URL stays whole.
+    """
+    argv = ["explain"] if key is None else ["explain", key]
+    if key is None:
+        entries = top_level_entries()
+        heads = {entry.path: f"  {entry.path} " for entry in entries}
+    else:
+        entries = tuple(entry for entry in lookup(key) if plain_path(entry.path).count(".") == 1)
+        heads = {entry.path: f"{entry.path}: {entry.signature}" for entry in entries}
+    redirected = invoke_cli(argv).output.splitlines()
+    for entry in entries:
+        assert any(first_sentence(entry, 72) in line for line in redirected), entry.path
+
+    with terminal_stream("stdout", columns) as terminal:
+        assert invoke_cli_boundary(argv, monkeypatch) == 0
+
+    lines = terminal.text.splitlines()
+    for entry in entries:
+        (row,) = [line for line in lines if line.startswith(heads[entry.path])]
+        assert entry.signature in row, entry.path
+    for line in lines:
+        whole = "https://" in line or any(
+            line.startswith(heads[entry.path]) and line.endswith(entry.signature)
+            for entry in entries
+        )
+        assert len(line) <= columns or whole, line
+
+
 def test_explain_notes_prints_the_general_notes_and_not_the_title() -> None:
     """``--notes`` prints the header block that applies to every key, one line per note."""
     code, out, err = _explain("--notes")
@@ -124,6 +163,34 @@ def test_explain_a_subtree_prints_each_entry_with_indented_comments() -> None:
     assert first[0] == f"phases[].sampler: {expected[0].signature}"
     assert first[1:] == [f"  {comment}" for comment in expected[0].comments]
     assert blocks[1].startswith("phases[].sampler.type: ")
+
+
+def test_explain_a_variant_field_prints_its_variant_entry_above_it() -> None:
+    """A field of a variant shows that variant's ``type`` entry, which holds its requirements, once per variant."""
+    code, out, err = _explain("phases[].gates[].metrics")
+
+    assert code == 0 and not err
+    blocks = out.rstrip("\n").split("\n\n")
+    assert len(blocks) == 3
+    assert blocks[1].startswith(
+        'phases[].gates[][type=mlflow_required].type: "mlflow_required" (required)\n'
+    )
+    assert "Requires: the mlflow block, and at least one name across metrics" in blocks[1]
+    assert blocks[2].startswith("phases[].gates[][type=mlflow_required].metrics: ")
+    entries = PhaseSweepMCP.explain_config("phases[].gates[].metrics")["entries"]
+    assert isinstance(entries, list)
+    assert [entry["path"] for entry in entries if isinstance(entry, dict)] == [
+        "phases[].gates[][type=mlflow_required].type",
+        "phases[].gates[][type=mlflow_required].metrics",
+    ]
+
+    paths = [line.split(": ", 1)[0] for line in _explain("phases[].gates[].path")[1].splitlines()]
+    fields = [path for path in paths if path.endswith("].path")]
+    assert len(fields) >= 2
+    assert [path for path in paths if path.endswith("].type")] == [
+        path.removesuffix(".path") + ".type" for path in fields
+    ]
+    assert paths.index(fields[0].removesuffix(".path") + ".type") < paths.index(fields[0])
 
 
 def test_explain_resolves_a_dotted_search_parameter_name() -> None:
@@ -173,10 +240,11 @@ def test_explain_prints_the_packaged_section_rules_and_shared_block_descriptions
     blocks = out.rstrip("\n").split("\n\n")
     assert blocks[0].startswith("Section Constraints:\n")
     assert blocks[1].startswith("Shared block WandbTarget:\n")
-    assert blocks[2].startswith(
+    assert blocks[2].startswith('constraints[].extractor[type=wandb].type: "wandb" (required)\n')
+    assert blocks[3].startswith(
         "constraints[].extractor[type=wandb].timeout_seconds: float = 600.0\n"
     )
-    assert len(blocks) == 3
+    assert len(blocks) == 4
     rules = PhaseSweepMCP.explain_config("phases[].gates[].entity")["rules"]
     assert [(group["kind"], group["name"]) for group in rules] == [
         ("section", "Phase gates"),

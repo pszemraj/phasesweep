@@ -8,7 +8,7 @@ Field types, defaults and validation constraints are in [config_reference.yaml](
 
 The reference links to development docs. `phasesweep explain`, MCP `explain_config` and generated templates use the installed release tag, or `main` for development and editable installs.
 
-`phasesweep explain` lists the top-level keys. Use `phasesweep explain --notes` for file-wide conventions and `phasesweep explain KEY` for the key's nested fields and applicable shared rules. Configuration errors suggest relevant lookups, and `phasesweep explain` with an unknown key suggests the closest documented names. MCP offers the same reference through [`explain_config`](mcp.md#tool-workflow).
+`phasesweep explain` lists the top-level keys. Use `phasesweep explain --notes` for file-wide conventions and `phasesweep explain KEY` for the key's nested fields and applicable shared rules; a field of one variant, such as `phases[].gates[].metrics`, comes after that variant's `type` entry, which states what the variant requires. Configuration errors suggest relevant lookups, and `phasesweep explain` with an unknown key suggests the closest documented names. MCP offers the same reference through [`explain_config`](mcp.md#tool-workflow).
 
 `phasesweep explain phases` lists the immediate phase fields compactly. Narrow it with a path such as `phasesweep explain 'phases[].sampler'`; `phases.sampler` and `phases.0.sampler` are equivalent. Dotted trainer keys also resolve, for example `phasesweep explain 'phases[].search_space.optimizer.lr'`. Quote keys containing brackets so the shell does not expand them.
 
@@ -151,7 +151,7 @@ A `KEY` is a path of steps:
 
 Inside `[...]`, write `\]` for a literal `]` and `\\` for a literal `\`. On a list, digits inside brackets are a position, so a phase whose name is all digits is addressed by position. A malformed bracket, an unknown name, an index past the end, a non-numeric dotted step on a list (`phases.lr`) and a step into a scalar or `null` value are refused when `--set` is read. These path errors quote the argument's key, name the failing step and link to this section. Quote the argument in the shell, because `[` and `]` are glob characters.
 
-A mapping key that the config does not have is created, so an absent optional block can be filled in and `trainer_config` takes any new key. An assignment changes only the addressed path, even when a YAML anchor shares the same mapping or list with another part of the config. If validation fails at or below a key an assignment created, which is what a misspelled schema key produces, the error adds a note naming that `--set` argument's key and the key it created. A block written as `null` is not absent: replace it whole, as in `--set 'phases[NAME].repeats={key: seed, values: [0, 1]}'`.
+A mapping key that the config does not have is created, so an absent optional block can be filled in and `trainer_config` takes any new key. A phase's `fixed_overrides` and `search_space` take whole trainer keys, so there a dotted step that would create a key with more steps after it is refused, and the refusal prints the bracket form: `phases[NAME].fixed_overrides.optimizer.weight_decay` would add a key `optimizer` whose mapping replaces the trainer's whole `optimizer`, while `phases[NAME].fixed_overrides[optimizer.weight_decay]` sets that one value. An assignment changes only the addressed path, even when a YAML anchor shares the same mapping or list with another part of the config. If validation fails at or below a key an assignment created, which is what a misspelled schema key produces, the error adds a note naming that `--set` argument's key and the key it created. A block written as `null` is not absent: replace it whole, as in `--set 'phases[NAME].repeats={key: seed, values: [0, 1]}'`.
 
 Paths inside `--set` retain the YAML file's directory as their base, including `--set workdir=...`. To derive an independent run from a config with an explicit journal, use `--set storage=auto` or a fresh journal path with a fresh artifact root. See [inspection commands](runtime.md#inspection-commands) for how to check the resulting paths.
 
@@ -545,7 +545,7 @@ phasesweep report-objective 0.123 --name validation_loss --split validation \
   --policy final --checkpoint final.pt --step 1000
 ```
 
-A repeatable `--progress tokens=2048000` reports what `progress=` does from Python. The command has no equivalent of `extra`, and outside a trial it exits 1 with the same message. A negative value goes after `--`, as in `phasesweep report-objective --name validation_loss --split validation --policy final --checkpoint final.pt --step 1000 -- -0.123`.
+A repeatable `--progress tokens=2048000` reports what `progress=` does from Python. The command has no equivalent of `extra`, and outside a trial it exits 1 with the same message. A negative value is written as it is, as in `phasesweep report-objective -0.123 --name loglik --split validation --policy final --checkpoint final.pt --step 1000`.
 
 ### Multi-process and multi-GPU trainers
 

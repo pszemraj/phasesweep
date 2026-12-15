@@ -1129,7 +1129,9 @@ def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
     assert "phases[].sampler.type" in paths
     low = app.explain_config("phases.search_space.lr.low")["entries"]
     assert [entry["path"] for entry in low] == [
+        "phases[].search_space.<key>[type=float].type",
         "phases[].search_space.<key>[type=float].low",
+        "phases[].search_space.<key>[type=int].type",
         "phases[].search_space.<key>[type=int].low",
     ]
     missing = app.explain_config("inherit_env")

@@ -129,9 +129,11 @@ from phasesweep.runtime.shutdown import (
 )
 from phasesweep.runtime.terminal import (
     INDENT,
+    MIN_TEXT_WIDTH,
     command_line,
     display_path,
     fit_lines,
+    pack,
     paint,
     path_word,
     plural,
@@ -154,8 +156,10 @@ CONFIG_OVERRIDES = click.option(
     metavar="KEY=VALUE",
     help=(
         "Override a config value with a YAML VALUE; repeatable. KEY is dot-separated "
+        "(env.NOTE); select a phase as phases[NAME] or phases[0]. A key that contains a dot "
+        "goes in brackets: phases[NAME].fixed_overrides[optimizer.lr]."
         # The \b paragraph keeps the URL unwrapped, so a terminal never breaks it mid-word.
-        f"(env.NOTE); select a phase as phases[NAME] or phases[0].\n\n\b\n{SET_SYNTAX}"
+        f"\n\n\b\n{SET_SYNTAX}"
     ),
 )
 MCP_CATALOG = click.option(
@@ -173,6 +177,12 @@ _FAILURE_EXIT = 1  # the run itself failed
 _INTERNAL_EXIT = 70  # sysexits EX_SOFTWARE: a phasesweep bug
 _RETRY_EXIT = 75  # sysexits EX_TEMPFAIL: the same command can succeed later, unchanged
 _ABORT_EXIT = 130  # 128 + SIGINT
+
+#: How the help of a command that can exit ``_RETRY_EXIT`` opens its exit-status sentence.
+_RETRY_HELP = (
+    f"Exit status {_RETRY_EXIT} means run the same command again later, once the blocker its "
+    "message names clears"
+)
 
 # Column limits for the `explain` listing.
 _SIGNATURE_COLUMN_CAP = 40
@@ -210,7 +220,11 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[Consol
 
 @click.group(
     context_settings=CONTEXT_SETTINGS,
-    help="Phase-chained hyperparameter sweeps driven by a YAML file.",
+    help=(
+        "Phase-chained hyperparameter sweeps driven by a YAML file.\n\n"
+        "Start with phasesweep init, which writes a runnable template experiment and prints "
+        "the commands that validate and run it."
+    ),
 )
 @click.version_option(package_name="phasesweep")
 def cli() -> None:
@@ -490,7 +504,10 @@ def init(template: str, list_templates: bool, output: str) -> None:
 
 @cli.command(
     "report-objective",
-    context_settings=CONTEXT_SETTINGS,
+    # A negative VALUE, such as a maximized log-likelihood, would otherwise parse as an unknown
+    # option. An unknown option still fails: it becomes VALUE, which is not a number, or an extra
+    # argument, which Click refuses.
+    context_settings={**CONTEXT_SETTINGS, "ignore_unknown_options": True},
     help="Publish a JSON-envelope objective from inside a PhaseSweep trial.",
     short_help="Publish this trial's objective.",
 )
@@ -574,7 +591,9 @@ def report_objective_cmd(
     help=(
         "Run configured phases. --from-phase skips earlier phases and needs only the "
         "winners the remaining phases inherit. The full log is run.log in the experiment's "
-        "directory."
+        "directory.\n\n"
+        f"{_RETRY_HELP}, such as a lock another run holds; 128+N means signal N stopped the "
+        "run, and running it again resumes a persistent study."
     ),
     short_help="Run configured phases.",
 )
@@ -856,11 +875,13 @@ def explain(key: str | None, notes: bool) -> None:
     if plain_path(key) == "phases":
         # The compact index carries only the rules over the whole phase list.
         _render_rules(entries[:1])
+        room = prose_width(sys.stdout)
+        limit = _SUMMARY_WIDTH if room is None else max(room - len(INDENT), MIN_TEXT_WIDTH)
         for entry in entries:
             if plain_path(entry.path).count(".") == 1:
                 click.echo(f"{entry.path}: {entry.signature}")
-                click.echo(f"  {first_sentence(entry, _SUMMARY_WIDTH)}")
-        click.echo("Narrow with a key: phasesweep explain 'phases[].search_space'")
+                click.echo(f"{INDENT}{first_sentence(entry, limit)}")
+        _echo_pointer("Narrow with a key:", "phasesweep explain 'phases[].search_space'")
         return
     _render_rules(entries)
     for index, entry in enumerate(entries):
@@ -900,28 +921,62 @@ def _render_rules(entries: Sequence[ReferenceEntry]) -> None:
 
 
 def _render_reference_index() -> None:
-    """Print each section's top-level keys with signature, summary and sub-key count."""
+    """Print each section's top-level keys with signature, summary and sub-key count.
+
+    Redirected, each summary is cut at ``_SUMMARY_WIDTH``. On a terminal it is cut to the room
+    the key and signature columns leave; when a row within the signature cap would keep fewer
+    than ``MIN_TEXT_WIDTH`` columns, every summary goes on the line under its key instead, as
+    does one beside an overflowing signature. A key and signature are never cut.
+    """
     entries = top_level_entries()
     width = max(len(entry.path) for entry in entries)
     # A signature longer than the cap overflows its column instead of widening every row.
     sig_width = max(len(e.signature) for e in entries if len(e.signature) <= _SIGNATURE_COLUMN_CAP)
-    section = None
+    rows: list[tuple[ReferenceEntry, str, str]] = []
     for entry in entries:
+        count = len(lookup(entry.path)) - 1
+        suffix = f" ({plural(count, 'sub-key')})" if count else ""
+        rows.append((entry, f"  {entry.path:<{width}}  {entry.signature:<{sig_width}}  ", suffix))
+    room = prose_width(sys.stdout)
+    beside = room is not None and all(
+        room - len(row) - len(suffix) >= MIN_TEXT_WIDTH
+        for entry, row, suffix in rows
+        if len(entry.signature) <= _SIGNATURE_COLUMN_CAP
+    )
+    below = INDENT * 2
+    section = None
+    for entry, row, suffix in rows:
         if entry.section != section:
             if section is not None:
                 click.echo()
             click.echo(entry.section)
             section = entry.section
-        count = len(lookup(entry.path)) - 1
-        suffix = f" ({plural(count, 'sub-key')})" if count else ""
-        summary = first_sentence(entry, _SUMMARY_WIDTH)
-        click.echo(f"  {entry.path:<{width}}  {entry.signature:<{sig_width}}  {summary}{suffix}")
+        if room is None:
+            click.echo(f"{row}{first_sentence(entry, _SUMMARY_WIDTH)}{suffix}")
+        elif beside and (limit := room - len(row) - len(suffix)) >= MIN_TEXT_WIDTH:
+            click.echo(f"{row}{first_sentence(entry, limit)}{suffix}")
+        else:
+            limit = max(room - len(below) - len(suffix), MIN_TEXT_WIDTH)
+            click.echo(f"{row.rstrip()}\n{below}{first_sentence(entry, limit)}{suffix}")
     click.echo()
-    click.echo("Narrow with a key, for example: phasesweep explain 'phases[].sampler'")
-    click.echo(
-        "General notes on the config file, paths, YAML typing and the study fingerprint: "
-        "phasesweep explain --notes"
+    _echo_pointer("Narrow with a key, for example:", "phasesweep explain 'phases[].sampler'")
+    _echo_pointer(
+        "General notes on the config file, paths, YAML typing and the study fingerprint:",
+        "phasesweep explain --notes",
     )
+
+
+def _echo_pointer(text: str, command: str) -> None:
+    """Print prose that ends in a command to run, wrapped on a terminal with the command whole.
+
+    :param str text: The prose before the command.
+    :param str command: The command, which a terminal line break never splits.
+    """
+    room = prose_width(sys.stdout)
+    if room is None:
+        click.echo(f"{text} {command}")
+        return
+    click.echo("\n".join(pack([*text.split(), command], room, separator=" ")))
 
 
 def _winner_code_text(state: CodeState | None, experiment: Experiment) -> str:
@@ -1219,7 +1274,8 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     context_settings=CONTEXT_SETTINGS,
     help=(
         "Report the trial directories no later run continues in or selects, with their sizes; "
-        "--confirm deletes them. Each deleted trial keeps its recorded value and rank."
+        "--confirm deletes them. Each deleted trial keeps its recorded value and rank.\n\n"
+        f"{_RETRY_HELP}, such as a run that holds the experiment's lock."
     ),
     short_help="Delete trial directories no later run needs.",
 )
@@ -1250,7 +1306,10 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
 @cli.command(
     "sync-tracking",
     context_settings=CONTEXT_SETTINGS,
-    help="Reconcile MLflow run creations and retry uploads without training or selecting winners.",
+    help=(
+        "Reconcile MLflow run creations and retry uploads without training or selecting "
+        f"winners.\n\n{_RETRY_HELP}, such as an MLflow server that gave no answer."
+    ),
     short_help="Reconcile and retry MLflow uploads.",
 )
 @click.argument("config_path", metavar="CONFIG", type=CONFIG_PATH)
