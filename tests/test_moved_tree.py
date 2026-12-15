@@ -348,7 +348,7 @@ _BESIDE_TREE = "journal:///./runs/phases.journal"
 def test_a_renamed_project_with_its_journal_beside_the_tree_continues(
     tmp_path: Path, runs: PhasesweepRuns
 ) -> None:
-    """A renamed project whose journal sits beside its tree reruns its interrupted trial without retraining a finished one, says so once, and every command reads it; a copy beside the standing original is refused."""
+    """A renamed project whose journal sits beside its tree reruns its interrupted trial without retraining a finished one, says so once, and every command reads it."""
     gate = tmp_path / "gate"
     old = tmp_path / "proj"
     config = _project(old, gate, storage=_BESIDE_TREE)
@@ -374,24 +374,94 @@ def test_a_renamed_project_with_its_journal_beside_the_tree_continues(
     assert "1 trial to run" in resumed
     for output in (status, winners, report, resumed):
         assert "Artifact tree moved" not in output
-    copy = tmp_path / "copy"
-    shutil.copytree(new, copy)
-    refused = _refused(_phasesweep(copy, "run", "experiment.yaml"))
-    assert (
-        f"publishes into artifact root '{new / 'runs' / 't'}', "
-        f"but this config offers '{copy / 'runs' / 't'}'. fix: Restore the `workdir`, "
-        "`experiment` and `storage` of the sweep at the recorded artifact root"
-    ) in refused
 
 
 @pytest.mark.integration
-def test_a_copy_beside_a_running_sweep_with_its_journal_beside_the_tree_is_not_told_to_retry(
+def test_a_copied_project_with_its_journal_beside_the_tree_is_refused_by_every_command(
+    tmp_path: Path,
+) -> None:
+    """A copy of a project whose journal sits beside its tree, made while the original stands, is refused alike by `status`, `show-winners`, a dry run, a `prune` report, `prune --confirm` and `run`, with the step to continue from the original, which still continues."""
+    original = tmp_path / "proj"
+    config = _project(original, tmp_path / "gate", storage=_BESIDE_TREE)
+    _ok(_phasesweep(original, "run", str(config)))
+    copy = tmp_path / "copy"
+    shutil.copytree(original, copy)
+
+    refusals = [
+        _refused(_phasesweep(copy, *command))
+        for command in (
+            ("status", "experiment.yaml"),
+            ("show-winners", "experiment.yaml"),
+            ("run", "experiment.yaml", "--dry-run", *_TOP_UP),
+            ("prune", "experiment.yaml"),
+            ("prune", "experiment.yaml", "--confirm"),
+            ("run", "experiment.yaml", *_TOP_UP),
+        )
+    ]
+    kept = _ok(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
+
+    for refused in refusals:
+        assert (
+            f"Artifact root '{copy / 'runs' / 't'}' is a copy of '{original / 'runs' / 't'}', "
+            f"which still stands with its storage ledger {original / 'runs' / 'phases.journal'}. "
+            "fix: Continue that sweep from its own project, or set a new `experiment` name"
+        ) in refused
+    assert "1 trial to run" in kept and "Artifact tree moved" not in kept
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("old_project", ["standing", "deleted"])
+def test_a_tree_moved_next_to_another_projects_journal_is_refused_without_retraining(
+    tmp_path: Path, runs: PhasesweepRuns, old_project: str
+) -> None:
+    """An interrupted sweep's tree and config moved into another project, whose own journal sits at the same place beside its tree, are refused by `status`, a dry run and `run`, which retrain nothing; with the old project standing the refusal names the old journal, and the `storage` value it prints continues the sweep."""
+    gate = tmp_path / "gate"
+    old = tmp_path / "old"
+    config = _project(old, gate, storage=_BESIDE_TREE)
+    _interrupt_trial_1(runs, config, gate)
+    new = tmp_path / "new"
+    _ok(_phasesweep(new, "run", str(_project(new, gate, experiment="o", storage=_BESIDE_TREE))))
+    (old / "runs" / "t").rename(new / "runs" / "t")
+    config.rename(new / "t.yaml")
+    if old_project == "deleted":
+        shutil.rmtree(old)
+    depth = new / "runs" / "t" / "depth"
+    trials = sorted(depth.glob("trial_*"))
+
+    refusals = [
+        _refused(_phasesweep(new, *command))
+        for command in (("status", "t.yaml"), ("run", "t.yaml", "--dry-run"), ("run", "t.yaml"))
+    ]
+
+    assert sorted(depth.glob("trial_*")) == trials
+    journal = old / "runs" / "phases.journal"
+    if old_project == "deleted":
+        for refused in refusals:
+            assert (
+                f"Artifact root '{new / 'runs' / 't'}' was created with a different storage "
+                "ledger than this config names."
+            ) in refused
+    else:
+        for refused in refusals:
+            assert (
+                f"Artifact root '{new / 'runs' / 't'}' was moved away from its storage ledger "
+                f"{journal}. fix: Set `storage: journal:///{journal}` to continue its sweep, or "
+                "set a new `experiment` name"
+            ) in refused
+        resumed = _ok(_phasesweep(new, "run", "t.yaml", "--set", f"storage=journal:///{journal}"))
+        assert resumed.count(_notice(old, new)) == 1
+        assert "1 of them a rerun, 1 at a time, 1 already finished" in resumed
+        assert len(list(depth.glob("trial_00000__*"))) == 1
+
+
+@pytest.mark.integration
+def test_a_copy_sharing_a_running_sweeps_explicit_journal_is_sent_back_to_the_original(
     tmp_path: Path, runs: PhasesweepRuns
 ) -> None:
-    """A copy taken while the original's sweep runs, whose copied journal sits beside its tree, is refused without the retry exit, since its studies keep naming the original after that sweep stops."""
+    """A copy taken while the original's sweep runs, sharing the original's journal outside both trees, is refused by a dry run without the retry exit while that sweep runs, since the journal's studies keep naming the original after it stops, and by `run` after it stops, both with the step to continue from the original."""
     gate = tmp_path / "gate"
     original = tmp_path / "proj"
-    config = _project(original, gate, storage=_BESIDE_TREE)
+    config = _project(original, gate, storage="journal:///../shared/phases.journal")
     (gate / "hold-1").touch()
     live = runs.spawn(config)
     deadline = time.monotonic() + 60
@@ -401,7 +471,10 @@ def test_a_copy_beside_a_running_sweep_with_its_journal_beside_the_tree_is_not_t
     copy = tmp_path / "copy"
     shutil.copytree(original, copy)
 
-    during = _phasesweep(copy, "run", "experiment.yaml", "--set", "allow_concurrent_sweeps=true")
+    # A run would wait on the shared journal's lock first; the dry run takes no lock.
+    during = _phasesweep(
+        copy, "run", "experiment.yaml", "--dry-run", "--set", "allow_concurrent_sweeps=true"
+    )
     (gate / "hold-1").unlink()
     assert live.wait(timeout=60) == 0, runs.log.read_text()
     after = _refused(_phasesweep(copy, "run", "experiment.yaml"))
@@ -412,14 +485,18 @@ def test_a_copy_beside_a_running_sweep_with_its_journal_beside_the_tree_is_not_t
         "copied from, so this copy's records may name that sweep's running trainers. fix: "
         "Continue that sweep from its own project, or set a new `experiment` name"
     ) in " ".join((during.stdout + during.stderr).split())
-    assert f"publishes into artifact root '{original / 'runs' / 't'}'" in after
+    assert (
+        f"publishes into artifact root '{original / 'runs' / 't'}', but this config offers "
+        f"'{copy / 'runs' / 't'}'. fix: Continue that sweep from its own project, or set a new "
+        "`experiment` name"
+    ) in after
 
 
 @pytest.mark.integration
 def test_a_project_moved_away_from_the_journal_beside_it_is_refused_until_storage_names_it(
     tmp_path: Path, runs: PhasesweepRuns
 ) -> None:
-    """A project moved while the journal beside it stays behind is refused by `run`, `status` and a dry run, creates no journal at the new place, and continues its sweep once `storage` names the old journal."""
+    """A project moved while the journal beside it stays behind is refused by `run`, `status` and a dry run naming that journal, creates no journal at the new place, and continues its sweep with the `storage` value the refusal prints."""
     gate = tmp_path / "gate"
     old = tmp_path / "a" / "proj"
     config = _project(old, gate, storage="journal:///../shared/phases.journal")
@@ -436,13 +513,15 @@ def test_a_project_moved_away_from_the_journal_beside_it_is_refused_until_storag
             ("run", "experiment.yaml", "--dry-run"),
         )
     ]
-    restored = ("--set", f"storage=journal:///{tmp_path / 'a' / 'shared' / 'phases.journal'}")
-    resumed = _ok(_phasesweep(new, "run", "experiment.yaml", *restored))
+    journal = tmp_path / "a" / "shared" / "phases.journal"
+    resumed = _ok(
+        _phasesweep(new, "run", "experiment.yaml", "--set", f"storage=journal:///{journal}")
+    )
 
     for refused in refusals:
         assert (
-            f"Artifact root '{new / 'runs' / 't'}' was created with a different storage ledger "
-            "than this config names. fix: Restore the `storage` this tree was created with"
+            f"Artifact root '{new / 'runs' / 't'}' was moved away from its storage ledger "
+            f"{journal}. fix: Set `storage: journal:///{journal}` to continue its sweep"
         ) in refused
     assert not (tmp_path / "b" / "shared" / "phases.journal").exists()
     assert resumed.count(_notice(old, new)) == 1
@@ -665,6 +744,26 @@ def test_a_renamed_project_beside_its_workdir_continues(
     assert "1 trial to run" in resumed
     for output in (status, winners, report, resumed):
         assert "Trainer directory moved" not in output and "execution.cwd" not in output
+
+
+@pytest.mark.integration
+def test_a_workdir_moved_to_another_parent_is_refused_from_another_trainer_directory(
+    tmp_path: Path,
+) -> None:
+    """A sweep whose `workdir` was its project's sibling, moved under another parent and continued from another project while the first still stands, is refused for its changed `execution.cwd` on every run instead of reported as a moved trainer directory."""
+    home = tmp_path / "home"
+    config = _project(home / "proj", tmp_path / "gate", workdir="../runs")
+    _ok(_phasesweep(home / "proj", "run", str(config)))
+    (tmp_path / "mnt").mkdir()
+    (home / "runs").rename(tmp_path / "mnt" / "runs")
+    other = _project(home / "proj2", tmp_path / "gate", workdir=str(tmp_path / "mnt" / "runs"))
+
+    first = _refused(_phasesweep(home / "proj2", "run", str(other), *_TOP_UP))
+    again = _refused(_phasesweep(home / "proj2", "run", str(other), *_TOP_UP))
+
+    for refused in (first, again):
+        assert 'Changed: execution.cwd: "proj" -> "' in refused
+        assert "Trainer directory moved" not in refused and "COMPLETE" not in refused
 
 
 #: A second phase, inheriting the depth winner, appended to the phases list that ends a config.

@@ -361,7 +361,8 @@ def _preview_ledger(
     :raises PhaseSweepError: A launch would refuse the tree or the recorded studies.
     :return RecordedStudies | None: Each phase's studies and plans, or ``None`` if unreadable.
     """
-    recorded_root = _check_artifact_root_binding(experiment)
+    # A binding matched only by its journal's place is confirmed when the ledger is read below.
+    recorded_root = _check_artifact_root_binding(experiment).recorded_root
     refuse_copy_of_running_sweep(experiment, recorded_root)
     recorded = _read_recorded_phases(experiment, active=active)
     if recorded is None:

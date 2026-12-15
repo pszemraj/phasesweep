@@ -49,6 +49,7 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.state import (
+    ARTIFACT_ROOT_ATTR,
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     STUDY_SCHEMA_ATTR,
@@ -813,11 +814,27 @@ def resolved_ledger_path(experiment: Experiment) -> Path | None:
     return None if url is None else journal_file_path(url)
 
 
+def _journal_records_root(journal: JournalCapture | None, root: str | None) -> bool:
+    """Say whether a replayed journal holds a study publishing into an artifact root.
+
+    :param JournalCapture | None journal: The format scan's replay, or ``None`` without a journal.
+    :param str | None root: The artifact root a tree's binding records.
+    :return bool: Whether any study records ``root`` as its artifact root.
+    """
+    return journal is not None and any(
+        study.user_attrs.get(ARTIFACT_ROOT_ATTR) == root
+        for study in journal.storage.get_all_studies()
+    )
+
+
 def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     """Check artifact-root ownership, then the ledger's format, without writes.
 
     An unreadable ledger is fatal on an unbound tree; on a bound tree it is recorded on the
-    handle so frozen publications stay readable.
+    handle so frozen publications stay readable. A binding the journal matched only by its
+    place beside the recorded root stands only when the replayed journal holds a study
+    publishing into that root; a journal that cannot be replayed proves nothing, so the
+    binding's storage refusal stands.
 
     :param Experiment experiment: Experiment whose tree and ledger must agree.
     :return ValidatedLedger: The handle.
@@ -826,7 +843,8 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     :raises StudySchemaMismatchError: The ledger holds a PhaseSweep study of another format.
     :raises StudyStorageUnavailableError: An unbound tree's ledger could not be read.
     """
-    recorded_root = _check_artifact_root_binding(experiment)
+    binding = _check_artifact_root_binding(experiment)
+    recorded_root = binding.recorded_root
     ledger = ValidatedLedger(
         experiment=experiment,
         storage_url=experiment.resolved_storage,
@@ -838,8 +856,10 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     if ledger.storage_url is None:
         return ledger
     try:
-        return replace(ledger, journal=_scan_ledger_format(ledger.storage_url))
+        journal = _scan_ledger_format(ledger.storage_url)
     except StudyStorageUnavailableError as exc:
+        if binding.unconfirmed is not None:
+            raise binding.unconfirmed from exc
         if recorded_root is None:
             raise
         cause = exc.__cause__ or exc
@@ -851,6 +871,9 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
             cause,
         )
         return replace(ledger, format_scan_failure=exc)
+    if binding.unconfirmed is not None and not _journal_records_root(journal, recorded_root):
+        raise binding.unconfirmed
+    return replace(ledger, journal=journal)
 
 
 # mkdir fails with these when the configured path itself is unusable.
@@ -914,7 +937,7 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
     _check_published_phase_studies(experiment, loaded, from_phase=from_phase)
     roots = _study_roots(loaded, experiment, bound=ledger.recorded_root is not None)
     offered = _artifact_root_identity(experiment)
-    recorded_root = _check_artifact_root_binding(experiment)
+    recorded_root = _check_artifact_root_binding(experiment).recorded_root
     if recorded_root != ledger.recorded_root or offered != ledger.artifact_root:
         moved = "" if offered == ledger.artifact_root else f" at {offered!r}"
         raise ArtifactRootConflictError(

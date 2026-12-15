@@ -162,7 +162,10 @@ def moved_trainer_directory(experiment: Experiment, recorded: object) -> str | N
     directory it names no longer exists, or still resolves to the current directory under its
     old spelling on a case-insensitive filesystem. A relative name changes when the trainer
     directory moved apart from the workdir, as a renamed project beside its workdir does. An
-    existing different directory is another start.
+    existing different directory is another start. A relative name was recorded under the
+    project directory of its day, which is today's only while the trainer directory is still
+    named relative to it: once the trainer directory lies outside today's project directory,
+    the workdir moved to another parent, under which the name says nothing, so it is not a move.
 
     :param Experiment experiment: The current config.
     :param object recorded: The trainer directory a record names, as
@@ -171,7 +174,8 @@ def moved_trainer_directory(experiment: Experiment, recorded: object) -> str | N
     """
     if not isinstance(recorded, str):
         return None
-    if recorded == _trainer_directory_identity(experiment):
+    current = _trainer_directory_identity(experiment)
+    if recorded == current or (not Path(recorded).is_absolute() and Path(current).is_absolute()):
         return None
     directory = _named_trainer_directory(experiment, recorded)
     if directory.exists():

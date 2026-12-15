@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import optuna
 
@@ -51,6 +50,9 @@ from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
 
+#: The step for a copy whose original still stands: the copy's records are that sweep's.
+_CONTINUE_ORIGINAL_STEP = f"Continue that sweep from its own project, or {FRESH_STUDY}."
+
 
 def ledger_in_tree(experiment: Experiment) -> bool:
     """Say whether the experiment's journal lies inside its artifact tree, and so moves with it.
@@ -91,31 +93,24 @@ def _storage_key(locator: str | None) -> str | None:
     return None if locator is None else hashlib.sha256(locator.encode("utf-8")).hexdigest()
 
 
-def _ledger_kept_beside(experiment: Experiment, recorded_root: str, stored_key: object) -> bool:
-    """Say whether a binding names this config's journal as it was before the project moved.
+def _journal_beside(experiment: Experiment, recorded_root: str, stored_key: object) -> Path | None:
+    """Find where a binding's journal lay beside its recorded root, as this config's lies now.
 
     A journal outside the tree is spelled by its absolute place, so moving a project that holds
     both the tree and a journal beside it changes that spelling. The journal's place relative to
-    the tree now, applied to the recorded root, gives the spelling it had there; matching the
-    stored key means the ledger moved with the tree, provided the journal is at the place the
-    config now names. A journal left behind is not there, so the binding keeps refusing with
-    the step to restore the ``storage`` the tree was created with, and no journal is created
-    at the new place. A copy whose original still stands passes here too and is refused by the
-    root its studies record (:func:`_check_study_artifact_root`).
+    the tree now, applied to the recorded root, gives the place it had there. The stored key
+    spelling that place shows only that the tree was created with a journal there, not that the
+    journal the config names now is that one: :func:`_check_artifact_root_binding` decides.
 
     :param Experiment experiment: Config presenting the tree.
     :param str recorded_root: The root the binding records, other than the one offered.
     :param object stored_key: The binding's ``storage_key``.
-    :raises ArtifactRootConflictError: The current user cannot inspect the journal's place.
-    :return bool: Whether the stored key is this journal's at the recorded root and the
-        journal is a file where the config names it.
+    :return Path | None: That place, when the stored key spells it; else ``None``.
     """
     storage = experiment.resolved_storage
     if storage is None or ledger_in_tree(experiment):
-        return False
+        return None
     journal = journal_file_path(storage)
-    if not stat.S_ISREG(_artifact_path_mode(journal)):
-        return False
     # A walk up the parents, since Python 3.11's relative_to cannot step out of the tree.
     shared = next(
         (
@@ -127,10 +122,10 @@ def _ledger_kept_beside(experiment: Experiment, recorded_root: str, stored_key: 
     )
     recorded = Path(recorded_root)
     if shared is None or shared[0] > len(recorded.parents):
-        return False
+        return None
     up, ancestor = shared
     beside = recorded.parents[up - 1] / journal.relative_to(ancestor)
-    return stored_key == _storage_key(local_storage_url(beside))
+    return beside if stored_key == _storage_key(local_storage_url(beside)) else None
 
 
 def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
@@ -195,14 +190,26 @@ def _root_durable_state_entry(experiment: Experiment) -> str | None:
 
 
 def _binding_mismatch(
-    path: Path, raw: JsonObject, expected: Mapping[str, object], experiment: Experiment
+    path: Path,
+    raw: JsonObject,
+    expected: Mapping[str, object],
+    experiment: Experiment,
+    *,
+    beside: Path | None = None,
 ) -> ArtifactRootConflictError:
     """Name which recorded field of an artifact root's binding differs.
+
+    The config's ``storage`` line is unchanged when a project left its journal beside the
+    recorded root (:func:`_journal_beside`), so restoring it is no step: a copy is sent back to
+    its standing original, and a tree moved away from that journal is given the ``storage``
+    value that names it.
 
     :param Path path: Binding file that was read.
     :param JsonObject raw: The parsed binding.
     :param Mapping[str, object] expected: The binding this config would write.
     :param Experiment experiment: Config whose experiment and storage are checked.
+    :param Path | None beside: The journal still standing where the binding's journal lay
+        beside its recorded root, defaults to None.
     :return ArtifactRootConflictError: The refusal, with the step that fits its cause.
     """
     root = expected["artifact_root"]
@@ -219,6 +226,22 @@ def _binding_mismatch(
             f"Artifact-root binding {path} is malformed: it records fields this PhaseSweep "
             "does not write.",
             action=OperatorAction.RESTORE_TREE,
+        )
+    recorded = raw.get("artifact_root")
+    if names == ["`storage`"] and beside is not None and isinstance(recorded, str):
+        if _tree_still_at(recorded, str(root)):
+            return ArtifactRootConflictError(
+                f"Artifact root {root!r} is a copy of {recorded!r}, which still stands with its "
+                f"storage ledger {beside}.",
+                action=OperatorAction.FIX_CONFIG,
+                remediation=_CONTINUE_ORIGINAL_STEP,
+            )
+        return ArtifactRootConflictError(
+            f"Artifact root {root!r} was moved away from its storage ledger {beside}.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                f"Set `storage: journal:///{beside}` to continue its sweep, or {FRESH_STUDY}."
+            ),
         )
     return ArtifactRootConflictError(
         f"Artifact root {root!r} was created {', and '.join(causes)}.",
@@ -272,17 +295,34 @@ def _read_artifact_root_binding(path: Path, *, record: str) -> JsonObject:
     )
 
 
-def _check_artifact_root_binding(experiment: Experiment) -> str | None:
-    """Check a tree's experiment and ledger ownership without reading the ledger.
+class BindingCheck(NamedTuple):
+    """What a tree's binding records, as :func:`_check_artifact_root_binding` judged it."""
+
+    #: The artifact root the binding records, or ``None`` when it records nothing yet.
+    recorded_root: str | None
+    #: The storage refusal that stands unless the journal the config names holds a study
+    #: publishing into ``recorded_root``; set when only that journal's place matched the binding.
+    unconfirmed: ArtifactRootConflictError | None
+
+
+def _check_artifact_root_binding(experiment: Experiment) -> BindingCheck:
+    """Check a tree's experiment and ledger ownership from its binding, reading no ledger.
 
     The binding records where the tree was when it was last written. A different place is a
     tree that was moved or renamed with its contents, or copied: what it holds is the same
-    experiment's, so only the experiment and the ledger are compared, the ledger as it was
-    spelled there when it moved beside the tree (:func:`_ledger_kept_beside`).
+    experiment's, so only the experiment and the ledger are compared. A journal beside the tree
+    is spelled by its absolute place, which a project moved whole changes; the binding matches
+    it by place only when nothing stands where it lay beside the recorded root
+    (:func:`_journal_beside`), since a tree moved away from its journal, or copied beside a
+    standing original, leaves one there. That leaves a tree moved next to another project's
+    journal whose old project is gone, so the match by place is returned unconfirmed:
+    :func:`phasesweep.engine.ledger.validate_ledger`, which every command's ledger read passes
+    through, accepts it only when the journal it replays holds a study publishing into the
+    recorded root.
 
     :param Experiment experiment: Config whose experiment and storage must agree.
-    :return str | None: The artifact root the tree's binding records, or ``None`` when it
-        records nothing yet.
+    :return BindingCheck: The recorded root and, for a match by place, the refusal it
+        stands under.
     :raises ArtifactRootConflictError: The binding is unreadable, malformed or names another
         owner, or the root holds unmarked PhaseSweep state.
     """
@@ -299,7 +339,7 @@ def _check_artifact_root_binding(experiment: Experiment) -> str | None:
                 f"Artifact root {expected['artifact_root']!r} contains unmarked "
                 f"PhaseSweep state entry {durable_entry!r} but no supported format marker.",
             ) from None
-        return None
+        return BindingCheck(None, None)
     except PermissionError as exc:
         raise _artifact_access_refusal(exc, path) from exc
     except RecordFormatError as exc:
@@ -311,18 +351,22 @@ def _check_artifact_root_binding(experiment: Experiment) -> str | None:
         ) from exc
     recorded = raw.get("artifact_root")
     stored_key = raw.get("storage_key")
-    if (
-        isinstance(recorded, str)
+    beside = (
+        _journal_beside(experiment, recorded, stored_key)
+        if isinstance(recorded, str)
         and recorded != expected["artifact_root"]
         and stored_key != expected["storage_key"]
-        and _ledger_kept_beside(experiment, recorded, stored_key)
-    ):
+        else None
+    )
+    unconfirmed = None
+    if beside is not None and _artifact_path_mode(beside) == 0:
+        unconfirmed = _binding_mismatch(path, raw, expected, experiment)
         expected = expected | {"storage_key": stored_key}
     if not isinstance(recorded, str) or raw | {"artifact_root": expected["artifact_root"]} != (
         expected
     ):
-        raise _binding_mismatch(path, raw, expected, experiment)
-    return recorded
+        raise _binding_mismatch(path, raw, expected, experiment, beside=beside)
+    return BindingCheck(recorded, unconfirmed)
 
 
 def _write_artifact_root_binding(experiment: Experiment) -> None:
@@ -399,8 +443,10 @@ def refuse_copy_of_running_sweep(experiment: Experiment, recorded_root: str | No
     whatever studies the config loads, or with no ledger at all. That write passes this
     refusal and moves the binding last (:func:`phasesweep.engine.ledger._record_roots`), so
     once the binding names the copy, its records name no running sweep's trainers. Only a copy
-    with no ledger or one inside it forks once that sweep stops; any other ledger's studies
-    name the original's tree, which stays refused (:func:`_check_study_artifact_root`).
+    with no ledger or one inside it forks once that sweep stops. A copy reaching here with a
+    ledger outside it shares its original's explicit journal, since a copied journal beside the
+    tree fails the binding first (:func:`_check_artifact_root_binding`), and that journal's
+    studies name the original's tree, which stays refused (:func:`_check_study_artifact_root`).
 
     :param Experiment experiment: Config presenting the tree.
     :param str | None recorded_root: The root the tree's binding records, from
@@ -425,7 +471,7 @@ def refuse_copy_of_running_sweep(experiment: Experiment, recorded_root: str | No
         raise ArtifactRootConflictError(
             message,
             action=OperatorAction.FIX_CONFIG,
-            remediation=f"Continue that sweep from its own project, or {FRESH_STUDY}.",
+            remediation=_CONTINUE_ORIGINAL_STEP,
         )
 
 
@@ -439,8 +485,10 @@ def _check_study_artifact_root(
     only this tree reaches; a copy whose original's sweep is running was refused already
     (:func:`refuse_copy_of_running_sweep`). A different root is also a move when the tree
     presenting the study is bound and no tree is left at the recorded root. Otherwise two
-    trees claim one ledger, or a copied project's copied ledger names the standing original,
-    so the step restores the original's ``storage`` as well as its tree.
+    trees claim one ledger. A bound tree is then a copy sharing its standing original's
+    explicit journal, where restoring the original's config would still run the trainer from
+    the copy, so the step is to continue from the original's own project; an unbound one is a
+    config whose ``workdir`` or ``experiment`` changed, so the step restores them.
 
     :param optuna.Study study: Phase study whose recorded root is checked.
     :param Experiment experiment: Config supplying the artifact root.
@@ -469,8 +517,10 @@ def _check_study_artifact_root(
         f"Study {study.study_name!r} publishes into artifact root {recorded!r}, but this "
         f"config offers {offered!r}.",
         action=OperatorAction.FIX_CONFIG,
-        remediation=restore_or_new_study(
-            "the `workdir`, `experiment` and `storage` of the sweep at the recorded artifact root"
+        remediation=_CONTINUE_ORIGINAL_STEP
+        if bound
+        else restore_or_new_study(
+            "the `workdir` and `experiment` that give the recorded artifact root"
         ),
     )
 
