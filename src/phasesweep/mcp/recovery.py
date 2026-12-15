@@ -33,7 +33,7 @@ from phasesweep.engine.ledger import (
 )
 from phasesweep.engine.locking import _experiment_lock, dangling_launch_link
 from phasesweep.engine.optuna import _trial_count_state
-from phasesweep.engine.paths import _experiment_dir, _generation_dir
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
@@ -64,7 +64,7 @@ from phasesweep.mcp.runs import (
     TerminalStatus,
     UnsupportedStateFormatError,
     handle_in_tree,
-    holds_run_generation,
+    holds_run_or_prior_generation,
     write_status_file,
 )
 from phasesweep.mcp.snapshots import (
@@ -188,7 +188,8 @@ def recover_run(
     :param bool confirm: Perform recovery instead of reporting the proposed actions.
     :param Callable emit: Report operator messages as each recovery step completes.
     :param Path | None catalog: The catalog that lists the run's experiment where its project
-        is now, needed only after the project moved, defaults to None.
+        is now, needed after the project moved and for a first run killed before its claim,
+        defaults to None.
     :raises RunRecoveryError: The run cannot be inspected or safely recovered.
     :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass.
     """
@@ -427,7 +428,9 @@ def _moved_config_dir(
     or the one current at its launch, or the run claimed none: a config that is gone, or a new
     project standing at the old path, is refused here, because opening the tree it names would
     create the experiment lock there and settle another sweep's trials. A runner killed before
-    its claim leaves its tree holding the generation current at launch, if there was one.
+    its claim leaves its tree holding the generation current at launch, if there was one. With
+    a catalog, the entry's tree is the run's on the terms of :func:`handle_in_tree`, and a
+    refusal names the rerun without ``--catalog`` whenever that proof holds where it launched.
 
     :param Path state_dir: The MCP state directory the run belongs to.
     :param RunHandle handle: The run being recovered.
@@ -439,17 +442,15 @@ def _moved_config_dir(
         recorded at launch.
     """
     run_id = handle.run_id
+    config = Path(handle.config_path)
+    in_place = config.exists() and (
+        claimed_none or holds_run_or_prior_generation(handle, handle.artifact_root)
+    )
     if catalog is None:
-        config = Path(handle.config_path)
-        prior = handle.prior_generation_id
+        if in_place:
+            return None
         if not config.exists():
             detail = f"Run {run_id}'s config {config} no longer exists."
-        elif (
-            claimed_none
-            or holds_run_generation(handle, handle.artifact_root)
-            or (prior is not None and _generation_dir(Path(handle.artifact_root), prior).is_dir())
-        ):
-            return None
         else:
             detail = (
                 f"Run {run_id}'s artifact tree {handle.artifact_root} holds no generation "
@@ -474,6 +475,12 @@ def _moved_config_dir(
                 "the run's project where it is now."
             ),
         )
+    # A refusal for an entry removed or repointed since the launch sends the operator back
+    # without --catalog while the run's project provably stands where it launched.
+    in_place_step = (
+        f"Rerun without `--catalog`: the run's project is still at {config.parent}, where the "
+        "run launched it."
+    )
     try:
         entry = Registry.load(catalog, bound_state_dir=state_dir).get(handle.experiment_id)
     except CatalogError as exc:
@@ -484,35 +491,51 @@ def _moved_config_dir(
         raise RunRecoveryError(
             f"Catalog {catalog} has no loadable entry {handle.experiment_id!r} for run {run_id}.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=(
+            remediation=in_place_step
+            if in_place
+            else (
                 f"Pass the catalog that lists {handle.experiment_id!r}, or run "
                 f"`{command_line('mcp', 'check', '--catalog', str(catalog))}` "
                 "to see why its entry fails."
             ),
         ) from None
-    if not handle_in_tree(handle, entry.artifact_root):
-        if holds_run_generation(handle, entry.artifact_root):
-            # Recovering the copy would stop the trainers its records name, the original's.
-            raise RunRecoveryError(
-                f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
-                f"{entry.artifact_root}, a copy of run {run_id}'s tree {handle.artifact_root}, "
-                "which still stands.",
-                action=OperatorAction.FIX_CONFIG,
-                remediation=(
-                    "Recover the run in its own tree: rerun without `--catalog`, or with the "
-                    "catalog whose entry names the project holding that tree."
-                ),
-            )
+    if handle_in_tree(handle, entry.artifact_root):
+        return entry.config_path.parent
+    if holds_run_or_prior_generation(handle, entry.artifact_root):
+        # Recovering the copy would stop the trainers its records name, the original's.
         raise RunRecoveryError(
             f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
-            f"{entry.artifact_root}, which does not hold run {run_id}.",
+            f"{entry.artifact_root}, a copy of run {run_id}'s tree {handle.artifact_root}, "
+            "which still stands.",
             action=OperatorAction.FIX_CONFIG,
             remediation=(
-                f"Point the entry's config at the project that holds the run's tree "
-                f"(generation {run_id}), then rerun."
+                "Recover the run in its own tree: rerun without `--catalog`, or with the "
+                "catalog whose entry names the project holding that tree."
             ),
         )
-    return entry.config_path.parent
+    prior = handle.prior_generation_id
+    if in_place:
+        step = in_place_step
+    elif prior is not None:
+        step = (
+            f"Point the entry's config at the project that holds generation {run_id}, or {prior} "
+            "for a run killed before its claim, then rerun."
+        )
+    else:
+        # A first run killed before its claim leaves its tree holding no generation, so no tree
+        # away from the launch root can be proven its own.
+        step = (
+            f"Point the entry's config at the project that holds generation {run_id}, then "
+            "rerun. If none does, the run was killed before its claim, which leaves nothing to "
+            "prove a moved project is its own: move the project back to where the run launched "
+            f"it, with its config at {config}, and rerun with a catalog whose entry names it there."
+        )
+    raise RunRecoveryError(
+        f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
+        f"{entry.artifact_root}, which does not hold run {run_id}.",
+        action=OperatorAction.FIX_CONFIG,
+        remediation=step,
+    )
 
 
 def _recover_pre_spawn_orphan(

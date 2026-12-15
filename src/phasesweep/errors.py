@@ -72,12 +72,22 @@ class PhaseSweepError(RuntimeError):
 def recover_run_command(run_id: str = "RUN_ID") -> str:
     """Spell the ``phasesweep mcp recover-run`` command in backticks and what its placeholders mean.
 
+    The command names the catalog, so recovery finds the run's project where its entry names
+    it, moved or not. Without one, a first run killed before its claim leaves nothing that
+    tells its unmoved project from a new one at a renamed project's old path, and is refused.
+
     :param str run_id: Run to recover, defaults to the placeholder ``RUN_ID``.
-    :return str: The command, then a parenthesis naming ``STATE_DIR`` and any ``RUN_ID``.
+    :return str: The command, then a parenthesis naming ``CATALOG``, ``STATE_DIR`` and any
+        ``RUN_ID``.
     """
-    command = command_line("mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id)
+    command = command_line(
+        "mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id, "--catalog", "CATALOG"
+    )
     run = ", RUN_ID the run's id" if run_id == "RUN_ID" else ""
-    return f"`{command}` (STATE_DIR is the MCP catalog's `state_dir`{run})"
+    return (
+        f"`{command}` (CATALOG is the MCP catalog whose entry names the run's project, STATE_DIR "
+        f"its `state_dir`{run})"
+    )
 
 
 RERUN_CLEANUP_RECOVERY = (

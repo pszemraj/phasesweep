@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shlex
 from collections.abc import Callable
 from functools import partial
@@ -383,6 +384,44 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     launched = app.launch("srv")
     assert launched["state"] == "running"
     assert captured["cmd"]
+
+
+def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_claim(
+    tmp_path: Path,
+) -> None:
+    """A first run killed before its claim leaves no generation, and the step a status read relays recovers it when followed as written: preview, then ``--confirm``, through the catalog naming the project."""
+    config, app, registry, store = side_effect_app(tmp_path)
+    run_id = "srv-killed-before-claim"
+    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
+
+    remediation = app.status(run_id=run_id)["run"]["failure"]["remediation"]
+
+    (command,) = re.findall(r"`(phasesweep mcp recover-run [^`]*)`", remediation)
+    assert (
+        f"`{command}` (CATALOG is the MCP catalog whose entry names the run's project, STATE_DIR "
+        "its `state_dir`) on the server host, outside any sandbox, then repeat it with "
+        "`--confirm`" in remediation
+    )
+    placeholders = {"STATE_DIR": str(registry.state_dir), "CATALOG": str(registry.catalog_path)}
+    argv = [placeholders.get(word, word) for word in shlex.split(command)]
+    assert argv == [
+        "phasesweep",
+        "mcp",
+        "recover-run",
+        "--state-dir",
+        str(registry.state_dir),
+        "--run-id",
+        run_id,
+        "--catalog",
+        str(registry.catalog_path),
+    ]
+    for confirm in (False, True):
+        followed = recover_run_cli(
+            registry.state_dir, run_id, confirm=confirm, catalog=registry.catalog_path
+        )
+        assert followed.exit_code == 0, followed.output
+    assert store.status_path(run_id).is_file()
+    assert app.status(run_id=run_id)["run"]["recovery_required"] is False
 
 
 def test_recover_run_preview_ends_with_its_confirm_command_and_skips_zero_counts(

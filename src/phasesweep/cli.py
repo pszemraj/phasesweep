@@ -1481,8 +1481,9 @@ def mcp() -> None:
     metavar="PATH",
     type=CONFIG_PATH,
     help=(
-        "MCP catalog whose entry names the run's project where it is now; needed only after "
-        "the project moved. Omitted: the config path recorded at launch."
+        "MCP catalog whose entry names the run's project where it is now. Omitted: the config "
+        "path recorded at launch, refused unless its tree holds the run's generation or the "
+        "one current at launch."
     ),
 )
 @click.option(
@@ -1495,7 +1496,7 @@ def mcp_recover_run(state_dir: Path, run_id: str, catalog: Path | None, confirm:
 
     :param Path state_dir: MCP state directory containing the run metadata.
     :param str run_id: Identifier of the run to recover.
-    :param Path | None catalog: Catalog locating a moved project, or ``None``.
+    :param Path | None catalog: Catalog naming the run's project where it is now, or ``None``.
     :param bool confirm: Whether to perform recovery instead of only reporting actions.
     :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass, after its workers
         stopped and the command that finishes the recovery printed.

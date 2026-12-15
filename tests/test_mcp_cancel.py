@@ -148,7 +148,10 @@ def test_cancel_refusal_for_a_dead_runner_names_recovery_not_a_signal(
 
     message = str(denied.value)
     assert "kill" not in message
-    assert f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}" in message
+    assert (
+        f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog CATALOG"
+        in message
+    )
     assert app.status(run_id=run_id)["run"]["recovery_required"] is True
 
 
@@ -458,6 +461,6 @@ def test_a_cancel_that_leaves_recovery_names_the_operators_step(tmp_path: Path) 
     for failure in (status["failure"], results["failure"], cancelled["failure"]):
         assert failure["code"] == "result_snapshot_unavailable"
         assert (
-            f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}"
+            f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog CATALOG"
             in failure["remediation"]
         )

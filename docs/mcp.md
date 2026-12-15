@@ -207,12 +207,12 @@ Run recovery in an operator shell on the machine that holds the catalog. Confirm
 
 With MLflow, recovery checks registered tracking workers before finalizing the snapshot and settling the run. If it cannot confirm worker cleanup while reading evidence, looking up a run or sending results, the command fails and leaves the run awaiting another pass, even when the runner wrote a status. After a reboot, the next launch checks the worker during preflight. Confirmation reports delivered and pending MLflow records. See [result delivery and recovery](mlflow.md#result-delivery-and-recovery) for how to send the remainder.
 
-Set `run_id` to the durable ID named in the recovery remedy.
+Set `run_id` to the durable ID named in the recovery remedy, and pass the catalog whose entry names the run's project where it is now, as the remedy does: recovery opens the run's tree there, moved or not. Without `--catalog` it uses the config recorded at launch only while that tree holds the run's generation or the one current at its launch, so the first run of an experiment killed before it claimed a generation needs the catalog. If such a run's project was then renamed, nothing in it proves it the run's: move it back to where the run launched it and recover it there.
 
 ```bash
 run_id=tiny_lm-0123456789abcdef0123456789abcdef
-phasesweep mcp recover-run --state-dir /absolute/path/to/phasesweep-mcp-state --run-id "$run_id"
-phasesweep mcp recover-run --state-dir /absolute/path/to/phasesweep-mcp-state --run-id "$run_id" --confirm
+phasesweep mcp recover-run --state-dir /absolute/path/to/phasesweep-mcp-state --run-id "$run_id" --catalog /absolute/path/to/catalog.yaml
+phasesweep mcp recover-run --state-dir /absolute/path/to/phasesweep-mcp-state --run-id "$run_id" --catalog /absolute/path/to/catalog.yaml --confirm
 ```
 
 Run the preview first: without `--confirm` the command only reports the actions, leaving out any with a count of zero, and ends with the `--confirm` command that performs them. The preview identifies each trial group by attempt, phase, trial, PID and PGID, then says whether confirmation would terminate, reconcile or refuse it. The preview counts finished trainers whose results it will read; confirmation counts only the results it recorded. Waiting for a trainer to exit successfully can keep its result. Confirmation rechecks [process identity](invariants.md#22-a-pid-alone-is-never-authority). If the runner is still alive, stop it with `cancel_run` when permitted or follow the host instruction. A process stuck in uninterruptible I/O can ignore SIGKILL until the I/O ends.

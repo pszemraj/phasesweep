@@ -1634,3 +1634,100 @@ def test_recover_run_without_its_catalog_recovers_a_runner_killed_before_its_cla
 
     assert recovered.exit_code == 0, recovered.output
     assert store.status_path(run_id).exists()
+
+
+@pytest.mark.integration
+def test_recover_run_with_its_catalog_finds_a_renamed_project_by_the_generation_current_at_launch(
+    tmp_path: Path,
+) -> None:
+    """A run killed before its claim is found in its renamed project by the generation current at its launch; a catalog naming a copy of the standing project, or another project, is refused with the step to rerun without ``--catalog``, which works."""
+    project = tmp_path / "proj"
+    config = _project(project, tmp_path / "gate")
+    _ok(_phasesweep(project, "run", str(config)))
+    (prior,) = (path.name for path in (project / "runs" / "t" / "generations").iterdir())
+    _app, registry, store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
+    run_id = "srv-killed-before-claim"
+    handle = make_dead_run_handle(
+        run_id=run_id,
+        experiment_id="srv",
+        config_sha256=hashlib.sha256(config.read_bytes()).hexdigest(),
+        config_path=str(config),
+    )
+    store.create(replace(handle, prior_generation_id=prior))
+    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    copy = tmp_path / "copy"
+    shutil.copytree(project, copy)
+    other = tmp_path / "other"
+    _project(other, tmp_path / "gate")
+    refusals = {
+        copy: (
+            f"names artifact tree {copy / 'runs' / 't'}, a copy of run {run_id}'s tree "
+            f"{project / 'runs' / 't'}, which still stands.",
+            "Recover the run in its own tree: rerun without `--catalog`",
+        ),
+        other: (
+            f"names artifact tree {other / 'runs' / 't'}, which does not hold run {run_id}.",
+            f"Rerun without `--catalog`: the run's project is still at {project}, where the run "
+            "launched it.",
+        ),
+    }
+
+    for elsewhere, expected in refusals.items():
+        catalog = write_mcp_catalog(
+            tmp_path, {"srv": elsewhere / "experiment.yaml"}, filename=f"{elsewhere.name}.yaml"
+        )
+        refused = recover_run_cli(registry.state_dir, run_id, confirm=True, catalog=catalog)
+        text = " ".join(refused.output.split())
+        assert refused.exit_code == 1, text
+        assert all(part in text for part in expected), text
+    followed = recover_run_cli(registry.state_dir, run_id)
+    assert followed.exit_code == 0, followed.output
+    assert not store.status_path(run_id).exists()
+
+    renamed = tmp_path / "proj-renamed"
+    project.rename(renamed)
+    catalog = write_mcp_catalog(
+        tmp_path, {"srv": renamed / "experiment.yaml"}, filename="renamed.yaml"
+    )
+    recovered = recover_run_cli(registry.state_dir, run_id, confirm=True, catalog=catalog)
+
+    assert recovered.exit_code == 0, recovered.output
+    assert store.status_path(run_id).is_file()
+    assert not project.exists()
+
+
+def test_recover_run_sends_a_first_run_killed_before_its_claim_back_to_where_it_launched(
+    tmp_path: Path,
+) -> None:
+    """A first run killed before its claim leaves its renamed project holding no generation that proves it the run's, so recovery through the catalog naming it is refused with the way out, and moving the project back recovers the run there."""
+    project = tmp_path / "proj"
+    config = _project(project, tmp_path / "gate")
+    _app, registry, store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
+    run_id = "srv-first-killed-before-claim"
+    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
+    renamed = tmp_path / "proj-renamed"
+    project.rename(renamed)
+    catalog = write_mcp_catalog(
+        tmp_path, {"srv": renamed / "experiment.yaml"}, filename="renamed.yaml"
+    )
+
+    refused = recover_run_cli(registry.state_dir, run_id, confirm=True, catalog=catalog)
+
+    text = " ".join(refused.output.split())
+    assert refused.exit_code == 1, text
+    assert (
+        f"names artifact tree {renamed / 'runs' / 't'}, which does not hold run {run_id}." in text
+    )
+    assert (
+        "move the project back to where the run launched it, with its config at "
+        f"{config}, and rerun with a catalog whose entry names it there." in text
+    )
+    assert not store.status_path(run_id).exists()
+
+    renamed.rename(project)
+    recovered = recover_run_cli(
+        registry.state_dir, run_id, confirm=True, catalog=registry.catalog_path
+    )
+
+    assert recovered.exit_code == 0, recovered.output
+    assert store.status_path(run_id).is_file()

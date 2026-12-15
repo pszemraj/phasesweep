@@ -737,7 +737,11 @@ def test_cli_boundary_renders_action_once(
     assert fix_line.startswith("fix: ")
     assert fix_line.count(remedy) == 1
     if action is OperatorAction.RUN_RECOVER_RUN:
-        assert "for an MCP run `phasesweep mcp recover-run --state-dir STATE_DIR" in fix_line
+        assert (
+            "for an MCP run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id RUN_ID "
+            "--catalog CATALOG` (CATALOG is the MCP catalog whose entry names the run's project, "
+            "STATE_DIR its `state_dir`, RUN_ID the run's id)" in fix_line
+        )
 
 
 @pytest.mark.parametrize(
