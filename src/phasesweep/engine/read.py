@@ -575,10 +575,16 @@ def _represented_winners(
     return chosen
 
 
-def require_study(experiment: Experiment) -> None:
+def require_study(experiment: Experiment, *, reads_ledger: bool = True) -> None:
     """Require evidence of a started study at the configured artifact root.
 
+    A link to a drive that is not mounted hides a tree that was run, or, on an explicit
+    journal's path, the trials of a tree that still stands. A caller that reads the ledger is
+    refused with the link, since an unreachable journal otherwise reads as one with no trials.
+
     :param Experiment experiment: Config locating the study.
+    :param bool reads_ledger: Whether the caller goes on to read the ledger; a read of the
+        publication alone needs no journal.
     :raises ArtifactRootConflictError: Access to the study path is denied, or a link on the
         artifact root's path dangles.
     :raises PhaseSweepError: A link on the journal's path dangles.
@@ -586,18 +592,19 @@ def require_study(experiment: Experiment) -> None:
     """
     ledger_path = resolved_ledger_path(experiment)
     artifact_root = _experiment_dir(experiment)
-    if not S_ISDIR(_artifact_path_mode(artifact_root)) or not any(
+    started = S_ISDIR(_artifact_path_mode(artifact_root)) and any(
         S_ISREG(_artifact_path_mode(path))
         for path in (
             _artifact_root_binding_path(experiment),
             _generation_path(experiment),
             *((ledger_path,) if ledger_path is not None else ()),
         )
-    ):
-        # A tree behind a link to a drive that is not mounted was run; the link is the cause.
+    )
+    if reads_ledger or not started:
         dangling = dangling_launch_link(experiment)
         if dangling is not None:
             raise dangling
+    if not started:
         raise StudyStorageUnavailableError(
             f"No study directory at {artifact_root} contains a started study.",
             action=OperatorAction.FIX_CONFIG,
@@ -986,7 +993,8 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
     :return WinnersRead: The winners and the labels around them, in plan order.
     """
-    require_study(experiment)
+    # Published winners stay readable while an explicit journal's drive is not mounted.
+    require_study(experiment, reads_ledger=False)
     ledger = validate_ledger(experiment)
     selection = _read_generation_selection(experiment)
     generation_id, publication = selection.latest_id, selection.publication

@@ -518,7 +518,7 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     capsys: pytest.CaptureFixture[str],
     component: str,
 ) -> None:
-    """A tree bound while its drive was mounted: previews, launch, recovery, a confirmed prune and sync-tracking, and with the tree behind the link `status` and the prune report, name the broken link on the artifact root, an explicit journal's directory or the journal file itself, exit 1 as `run` does, and create nothing at its target."""
+    """A tree bound while its drive was mounted: previews, launch, recovery, `status`, the prune report, a confirmed prune and sync-tracking name the broken link on the artifact root, an explicit journal's directory or the journal file itself, exit 1 as `run` does, and create nothing at its target."""
     workdir = tmp_path / "disk" / "runs"
     ledgers = tmp_path / "ledgers"
     explicit = component.startswith("journal")
@@ -578,10 +578,9 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
         [*recover, "--confirm"],
         ["prune", str(config), "--confirm"],
         ["sync-tracking", str(tracked)],
+        ["status", str(config)],
+        ["prune", str(config)],
     ]
-    if not explicit:
-        # With the tree behind the link, the started-study check reads names it, not a run.
-        commands += [["status", str(config)], ["prune", str(config)]]
     for argv in commands:
         assert invoke_cli_boundary(argv, monkeypatch) == 1, argv
         stderr = " ".join(capsys.readouterr().err.split())
