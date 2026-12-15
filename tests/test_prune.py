@@ -180,7 +180,7 @@ def test_report_only_changes_nothing_and_prints_the_confirm_command(
 
 @pytest.mark.parametrize(
     ("ledger", "refusal"),
-    [({}, "publishes into artifact root"), ({"storage": "auto"}, "A sweep is running")],
+    [({}, "publishes into artifact root"), ({"storage": "auto"}, "trainer it started, is running")],
     ids=["sharing-the-originals-journal", "of-a-running-sweep"],
 )
 def test_report_refuses_a_copy_of_a_standing_tree_as_confirm_does(

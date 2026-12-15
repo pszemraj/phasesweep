@@ -356,8 +356,9 @@ def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
         )
     if error.action is OperatorAction.RETRY:
         return (
-            "A sweep is running in the tree this experiment's artifact tree was copied from. "
-            f"Launch again once it stops, or ask the operator to {FRESH_STUDY}."
+            "A sweep, or a trainer it started, is running in the tree this experiment's artifact "
+            f"tree was copied from. Launch again once they stop, or ask the operator to "
+            f"{FRESH_STUDY}."
         )
     return (
         "The experiment's artifact tree or ledger was created under another `experiment`, "

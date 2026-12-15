@@ -32,7 +32,7 @@ from pydantic import ValidationError
 
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.artifact_roots import refuse_copy_of_running_sweep
+from phasesweep.engine.artifact_roots import refuse_copy_sharing_original
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
@@ -817,8 +817,9 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         finished trials, or reads a finished trainer's result first.
     :raises PhaseSweepError: With ``active``, the active operation has yet to read a finished
         trainer's result.
-    :raises ArtifactRootConflictError: The tree is a copy of one whose sweep is running, or a
-        copied tree's study publishes into another tree, as a confirmed prune refuses them.
+    :raises ArtifactRootConflictError: The tree is a copy sharing what it writes or signals with
+        its standing original, or a copied tree's study publishes into another tree, as a
+        confirmed prune refuses them.
     :raises ProcessCleanupUncertainError: A stale trial's lifecycle record is unreadable.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: Every phase's entries and leftovers.
@@ -834,10 +835,11 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             ),
         )
     ledger = validate_ledger(experiment)
-    # A confirmed prune first records a moved tree (:func:`record_moves`), refusing a copy of a
-    # running sweep and a study that publishes into another tree; the report refuses alike,
-    # writing nothing, rather than print a `--confirm` command that then fails.
-    refuse_copy_of_running_sweep(experiment, ledger.recorded_root)
+    # A confirmed prune first records a moved tree (:func:`record_moves`), refusing a copy that
+    # shares what it writes or signals with its original and a study that publishes into
+    # another tree; the report refuses alike, writing nothing, rather than print a `--confirm`
+    # command that then fails.
+    refuse_copy_sharing_original(experiment, ledger.recorded_root)
     configs = [experiment]
     winners = _recorded_winner_directories(experiment, configs)
     artifact_paths: dict[str, set[ReadPath]] = {}

@@ -456,59 +456,106 @@ def _tree_still_at(root: str, offered: str) -> bool:
 
 
 def _sweep_running_in(root: str) -> bool:
-    """Say whether a process holds the experiment lock of the tree at a recorded root.
+    """Say whether a sweep, or a trainer it started, runs in the tree at a recorded root.
+
+    A run holds the tree's experiment lock; a trainer whose controller died holds only the
+    sweep's marker, which records the root (:func:`phasesweep.engine.locking.sweep_marker_held`).
 
     :param str root: Recorded artifact root, where another tree still stands.
-    :return bool: Whether its lock is held, or the lock cannot be probed.
+    :raises UnsafeLockPathError: The lock directory holding the sweep markers is unusable.
+    :return bool: Whether its lock or a marker recording it is held, or a lock or marker
+        cannot be probed.
     """
     # The lock module imports the ledger module, which imports this one.
-    from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_lock_held
+    from phasesweep.engine.locking import experiment_lock_held, sweep_marker_held
 
     try:
-        return experiment_lock_held(Path(root))
-    except BUSY_PROBE_ERRORS:
+        return experiment_lock_held(Path(root)) or sweep_marker_held(root)
+    except OSError:
         return True
 
 
-def refuse_copy_of_running_sweep(experiment: Experiment, recorded_root: str | None) -> None:
-    """Refuse to write to or recover in a copy of a tree while a sweep runs in that tree.
+def _holds_mlflow_runs(experiment: Experiment) -> bool:
+    """Say whether the tree records the MLflow experiment its runs are in.
 
-    A copy taken while that sweep runs holds attempt records, and any ledger, naming its
-    running trainers as the copy's own interrupted attempts, which recovering them would stop.
-    A copy taken while the original was idle is refused too, since telling the two apart needs
-    every copied study and the attempt registry read before the claim. The copy carries its
+    The record is written before the tree's first MLflow run is created, so a tree without it
+    names no run, whatever its config says now.
+
+    :param Experiment experiment: Config presenting the tree.
+    :return bool: Whether the source record is there, or its place cannot be inspected.
+    """
+    # The tracking session module reads trees through the engine, which imports this one.
+    from phasesweep.tracking.session import SOURCE_FILE, tracking_root
+
+    try:
+        return entry_exists(tracking_root(experiment) / SOURCE_FILE)
+    except OSError:
+        return True
+
+
+def refuse_copy_sharing_original(experiment: Experiment, recorded_root: str | None) -> None:
+    """Refuse to write to or recover in a copy of a tree that shares what it writes or signals.
+
+    A copy becomes a sweep of its own only when nothing it writes or signals is shared with
+    its original, which still stands at the recorded root. While a sweep, or a trainer it
+    started, runs there, the copy's attempt records, and any ledger, may name those trainers
+    as the copy's own interrupted attempts, which recovering them would stop. A copy taken
+    while the original was idle is refused too, since telling the two apart needs every
+    copied study and the attempt registry read before the claim. A copy holding MLflow records
+    names its original's runs, which any delivery from it would retag and end, so it is
+    refused for as long as the original stands, running or idle. The copy carries its
     original's binding until a write records its own, so the binding names the original
     whatever studies the config loads, or with no ledger at all. That write passes this
     refusal and moves the binding last (:func:`phasesweep.engine.ledger._record_roots`), so
-    once the binding names the copy, its records name no running sweep's trainers. Only a copy
-    with no ledger or one inside it forks once that sweep stops. Any other copy's journal, the
-    original's explicit one or a copy of the one beside its tree, holds studies naming the
-    original's tree, which stays refused (:func:`_check_study_artifact_root`).
+    once the binding names the copy, its records name neither the original's trainers nor its
+    runs. Only a copy with no ledger or one inside it, and no MLflow records, forks once that
+    sweep stops. Any other copy's journal, the original's explicit one or a copy of the one
+    beside its tree, holds studies naming the original's tree, which stays refused
+    (:func:`_check_study_artifact_root`).
 
     :param Experiment experiment: Config presenting the tree.
     :param str | None recorded_root: The root the tree's binding records, from
         :func:`_check_artifact_root_binding`.
-    :raises ArtifactRootConflictError: A process holds the experiment lock of the tree still
-        standing at the recorded root.
+    :raises ArtifactRootConflictError: A tree still stands at the recorded root, and a sweep or
+        one of its trainers runs there, or this copy holds MLflow records naming its runs.
+    :raises UnsafeLockPathError: The lock directory holding the sweep markers is unusable.
     """
     offered = _artifact_root_identity(experiment)
-    if recorded_root is None or recorded_root == offered:
+    if (
+        recorded_root is None
+        or recorded_root == offered
+        or not _tree_still_at(recorded_root, offered)
+    ):
         return
-    if _tree_still_at(recorded_root, offered) and _sweep_running_in(recorded_root):
+    holds_runs = _holds_mlflow_runs(experiment)
+    if _sweep_running_in(recorded_root):
         message = (
-            f"A sweep is running in artifact root {recorded_root!r}, which this tree was copied "
-            "from, so this copy's records may name that sweep's running trainers."
+            f"A sweep, or a trainer it started, is running in artifact root {recorded_root!r}, "
+            "which this tree was copied from, so this copy's records may name that sweep's "
+            "running trainers."
         )
-        if experiment.resolved_storage is None or ledger_in_tree(experiment):
+        if not holds_runs and (experiment.resolved_storage is None or ledger_in_tree(experiment)):
             raise ArtifactRootConflictError(
                 message,
                 action=OperatorAction.RETRY,
-                remediation=f"Rerun here once that sweep has stopped, or {FRESH_STUDY}.",
+                remediation=(
+                    f"Rerun here once that sweep and its trainers have stopped, or {FRESH_STUDY}."
+                ),
             )
         raise ArtifactRootConflictError(
             message,
             action=OperatorAction.FIX_CONFIG,
             remediation=_CONTINUE_ORIGINAL_STEP,
+        )
+    if holds_runs:
+        raise ArtifactRootConflictError(
+            f"Artifact root {offered!r} is a copy of {recorded_root!r}, which still stands, and "
+            "its MLflow records name that tree's runs, which a write here would retag.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                f"Continue that sweep from its own project, or {FRESH_STUDY}; for this copy to "
+                "replace it, move that tree away first."
+            ),
         )
 
 
@@ -520,7 +567,7 @@ def _check_study_artifact_root(
     A study records the root it publishes into. A different one is this tree before a move,
     or a copy taken over as a sweep of its own, when the ledger lies inside the tree, which
     only this tree reaches; a copy whose original's sweep is running was refused already
-    (:func:`refuse_copy_of_running_sweep`). A different root is also a move when the tree
+    (:func:`refuse_copy_sharing_original`). A different root is also a move when the tree
     presenting the study is bound and no tree is left at the recorded root. Otherwise two
     trees claim one ledger. A bound tree is then a copy sharing its standing original's
     explicit journal, where restoring the original's config would still run the trainer from

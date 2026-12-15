@@ -513,13 +513,18 @@ def test_a_tree_moved_next_to_another_projects_journal_is_refused_without_retrai
 
 
 @pytest.mark.integration
-def test_a_copy_sharing_a_running_sweeps_explicit_journal_is_sent_back_to_the_original(
-    tmp_path: Path, runs: PhasesweepRuns
+@pytest.mark.parametrize(
+    "storage",
+    ["journal:///../shared/phases.journal", _BESIDE_TREE],
+    ids=["shared-journal", "journal-beside"],
+)
+def test_a_copy_of_a_running_sweep_with_its_journal_outside_its_tree_is_sent_back_to_the_original(
+    tmp_path: Path, runs: PhasesweepRuns, storage: str
 ) -> None:
-    """A copy taken while the original's sweep runs, sharing the original's journal outside both trees, is refused by a dry run without the retry exit while that sweep runs, since the journal's studies keep naming the original after it stops, and by `run` after it stops, both with the step to continue from the original."""
+    """A copy taken while the original's sweep runs, its journal outside its tree, is refused without the retry exit while that sweep runs, since its studies keep naming the original after it stops: `status` gives that refusal in place of a rerun, and a dry run, `run` and `prune --confirm` refuse with it before the journal's lock or the sweep guard; `run` after the sweep stops meets the same step, and the original continues."""
     gate = tmp_path / "gate"
     original = tmp_path / "proj"
-    config = _project(original, gate, storage="journal:///../shared/phases.journal")
+    config = _project(original, gate, storage=storage)
     (gate / "hold-1").touch()
     live = runs.spawn(config)
     deadline = time.monotonic() + 60
@@ -529,25 +534,37 @@ def test_a_copy_sharing_a_running_sweeps_explicit_journal_is_sent_back_to_the_or
     copy = tmp_path / "copy"
     shutil.copytree(original, copy)
 
-    # A run would wait on the shared journal's lock first; the dry run takes no lock.
-    during = _phasesweep(
-        copy, "run", "experiment.yaml", "--dry-run", "--set", "allow_concurrent_sweeps=true"
-    )
+    status = _ok(_phasesweep(copy, "status", "experiment.yaml", "--trials"))
+    during = [
+        _phasesweep(copy, *command)
+        for command in (
+            ("run", "experiment.yaml", "--dry-run"),
+            ("run", "experiment.yaml"),
+            ("prune", "experiment.yaml", "--confirm"),
+        )
+    ]
     (gate / "hold-1").unlink()
     assert live.wait(timeout=60) == 0, runs.log.read_text()
     after = _refused(_phasesweep(copy, "run", "experiment.yaml"))
+    kept = _ok(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
 
-    assert during.returncode == 1
-    assert (
-        f"A sweep is running in artifact root '{original / 'runs' / 't'}', which this tree was "
-        "copied from, so this copy's records may name that sweep's running trainers. fix: "
-        "Continue that sweep from its own project, or set a new `experiment` name"
-    ) in " ".join((during.stdout + during.stderr).split())
+    refusal = (
+        f"A sweep, or a trainer it started, is running in artifact root "
+        f"'{original / 'runs' / 't'}', which this tree was copied from, so this copy's records "
+        "may name that sweep's running trainers. fix: Continue that sweep from its own project, "
+        "or set a new `experiment` name"
+    )
+    assert f"# {refusal.replace(' fix: ', ' # fix: ')}" in status
+    assert "No run is active" not in status and "phasesweep run" not in status
+    for result in during:
+        assert result.returncode == 1, result.args
+        assert refusal in " ".join((result.stdout + result.stderr).split())
     assert (
         f"publishes into artifact root '{original / 'runs' / 't'}', but this config offers "
         f"'{copy / 'runs' / 't'}'. fix: Continue that sweep from its own project, or set a new "
         "`experiment` name"
     ) in after
+    assert "1 trial to run" in kept
 
 
 @pytest.mark.integration
@@ -633,9 +650,10 @@ def test_a_copy_of_a_tree_whose_sweep_is_running_is_refused_until_that_sweep_sto
     forked = _ok(_phasesweep(copy, "run", "experiment.yaml"))
 
     refusal = (
-        f"A sweep is running in artifact root '{original / 'runs' / 't'}', which this tree was "
-        "copied from, so this copy's records may name that sweep's running trainers. fix: Rerun "
-        "here once that sweep has stopped, or set a new `experiment` name"
+        f"A sweep, or a trainer it started, is running in artifact root "
+        f"'{original / 'runs' / 't'}', which this tree was copied from, so this copy's records "
+        "may name that sweep's running trainers. fix: Rerun here once that sweep and its "
+        "trainers have stopped, or set a new `experiment` name"
     )
     assert refusal in claimed and refusal in pruned
     assert tree / "artifact_root_binding.json" in records and unchanged == records
@@ -688,6 +706,65 @@ def test_a_copys_recovery_leaves_the_originals_finished_trial_to_the_original(
     resumed = _ok(_phasesweep(original, "run", "experiment.yaml"))
 
     assert unchanged
+    assert "RERUN of trial 1" in forked
+    assert "trial 1 COMPLETE" in resumed and "No trial launched" in resumed
+    assert "RERUN" not in resumed
+
+
+@pytest.mark.integration
+def test_a_copy_is_refused_while_a_trainer_of_its_killed_original_runs(
+    tmp_path: Path, runs: PhasesweepRuns
+) -> None:
+    """A copy of a tree whose controller was killed while its trainer trains says so in `status` in place of a rerun and in `validate`, and refuses a dry run and `run` with that step before the sweep guard, and with `allow_concurrent_sweeps: true` too, never signalling that trainer, which finishes; then the step works: the copy forks and the original records the trial from its own files without launching it again."""
+    gate = tmp_path / "gate"
+    original = tmp_path / "proj"
+    config = _project(original, gate)
+    (gate / "hold-1").touch()
+    live = runs.spawn(config)
+    deadline = time.monotonic() + 60
+    while not (gate / "reached-1").exists():
+        assert live.poll() is None and time.monotonic() < deadline, runs.log.read_text()
+        time.sleep(0.05)
+    # The controller alone dies; its trainer keeps training under its guardian.
+    os.kill(live.pid, signal.SIGKILL)
+    live.wait(timeout=60)
+    copy = tmp_path / "copy"
+    shutil.copytree(original, copy)
+
+    status = _ok(_phasesweep(copy, "status", "experiment.yaml"))
+    validated = _ok(_phasesweep(copy, "validate", "experiment.yaml"))
+    previewed = _phasesweep(copy, "run", "experiment.yaml", "--dry-run")
+    guarded = _phasesweep(copy, "run", "experiment.yaml")
+    refused = _refused(
+        _phasesweep(copy, "run", "experiment.yaml", "--set", "allow_concurrent_sweeps=true")
+    )
+    (gate / "hold-1").unlink()
+    (entry,) = (original / "runs" / "t" / "attempts").glob("*.json")
+    lifecycle = (
+        original / "runs" / "t" / "depth" / "attempts" / entry.stem / "attempt_lifecycle.json"
+    )
+    while (ended := json.loads(lifecycle.read_text(encoding="utf-8")))["state"] != "exited":
+        assert time.monotonic() < deadline, ended
+        time.sleep(0.05)
+    forked = _ok(_phasesweep(copy, "run", "experiment.yaml"))
+    resumed = _ok(_phasesweep(original, "run", "experiment.yaml"))
+
+    refusal = (
+        f"A sweep, or a trainer it started, is running in artifact root "
+        f"'{original / 'runs' / 't'}', which this tree was copied from, so this copy's records "
+        "may name that sweep's running trainers. fix: Rerun here once that sweep and its "
+        "trainers have stopped, or set a new `experiment` name"
+    )
+    assert f"# {refusal.replace(' fix: ', ' # fix: ')}" in status
+    assert "No run is active" not in status
+    assert f"a launch would be refused: {refusal}" in validated
+    assert "allow_concurrent_sweeps" not in validated
+    for result in (previewed, guarded):
+        assert result.returncode == 75, result.args
+        output = " ".join((result.stdout + result.stderr).split())
+        assert output.count(refusal) == 1 and "allow_concurrent_sweeps" not in output
+    assert refusal in refused
+    assert (ended["ended_by"], ended["return_code"]) == ("trainer", 0)
     assert "RERUN of trial 1" in forked
     assert "trial 1 COMPLETE" in resumed and "No trial launched" in resumed
     assert "RERUN" not in resumed

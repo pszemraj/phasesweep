@@ -48,9 +48,15 @@ from phasesweep.engine.code_state import (
     patch_path,
     study_code_states,
 )
+from phasesweep.engine.errors import ArtifactRootConflictError
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.ledger import validate_ledger
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy, preview_busy
+from phasesweep.engine.locking import (
+    BUSY_PROBE_ERRORS,
+    copy_refusal,
+    experiment_is_busy,
+    preview_busy,
+)
 from phasesweep.engine.paths import (
     _experiment_dir,
     _run_log_path,
@@ -1147,6 +1153,19 @@ def _status_run_is_active(config: Experiment) -> bool | None:
         return None
 
 
+def _copy_refusal(config: Experiment) -> ArtifactRootConflictError | None:
+    """Judge, writing nothing, whether a write here is refused as a copy of a standing original.
+
+    :param Experiment config: Experiment whose tree is judged.
+    :return ArtifactRootConflictError | None: The refusal any write here meets first, or
+        ``None``, also when the sweep markers could not be probed.
+    """
+    try:
+        return copy_refusal(config)
+    except BUSY_PROBE_ERRORS:
+        return None
+
+
 #: What status says instead of a command that would start a second run, while one is active.
 _RUN_ACTIVE_COMMENT = (
     "# A run is active on this experiment; counts and winners are as of this read."
@@ -1186,10 +1205,16 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     config = _command_config(config_path, settings=settings)
     require_study(config)
     run_command = config_command("run", config_path, settings)
+    # In a copy whose writes are refused, the refusal replaces every step that writes here.
+    copied = _copy_refusal(config)
     # One probe serves every comment: flock cannot test a lock without taking it.
     active = _status_run_is_active(config)
     # A live run's own summary run has no record until its closeout, so only an idle read asks.
-    unsaved = unsaved_tracking_comment(config, config_path, settings) if active is False else None
+    unsaved = (
+        unsaved_tracking_comment(config, config_path, settings)
+        if active is False and copied is None
+        else None
+    )
     if show_trials:
         tables = read_trial_tables(config, latest=True)
         running = tables.unsettled_trials
@@ -1198,16 +1223,20 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         running = inspection.unsettled_trials
 
     def kept(refusal: PhaseRefusal | None) -> PhaseRefusal | None:
-        """Drop a notice that only asks for a run while a run is active.
+        """Drop a notice that only asks for a run while a run is active or would be refused.
 
         :param PhaseRefusal | None refusal: A phase's refusal or notice.
-        :return PhaseRefusal | None: The refusal, or None when the active run settles it.
+        :return PhaseRefusal | None: The refusal, or None when the active run settles it or no
+            run here can.
         """
         asks_for_run = isinstance(refusal, (PendingParentNotice, PendingRereadNotice))
-        return None if active and asks_for_run else refusal
+        return None if (active or copied) and asks_for_run else refusal
 
     width = terminal_width(sys.stdout)
-    if active:
+    if copied is not None:
+        # A lock held here is the original's, through a journal the two trees share.
+        click.echo("\n".join(refusal_lines(copied, width if show_trials else None, indent="# ")))
+    elif active:
         click.echo(_RUN_ACTIVE_COMMENT)
     elif running and active is False:
         click.echo(unsettled_running_comment(running, run_command, width if show_trials else None))
@@ -1254,7 +1283,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     trial_data_available = not config.persistent or all(
         phase.get("trial_data_available") is True for phase in phase_payloads
     )
-    if retained and active is False and not refusals and trial_data_available:
+    if retained and active is False and copied is None and not refusals and trial_data_available:
         step = unpublished_winner_step(config, inspection.studies)
         click.echo(
             f"# Winner retained but not published{'.' if step.cause is None else f'; {step.cause}'}"

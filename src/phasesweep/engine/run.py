@@ -186,7 +186,9 @@ def run_experiment(
             return _run_experiment_inner(
                 experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
             )
-    # Refuse obstructed paths before reading the binding. The lock operation diagnoses access.
+    # The fresh-tree checks below read the binding before the lock, so the lock's refusal of an
+    # obstructed path (:func:`locking_ops._experiment_lock`) is made here first; the lock
+    # operation diagnoses access.
     refusal = locking_ops.unwritable_launch_directory(experiment, check_access=False)
     if refusal is not None:
         raise refusal

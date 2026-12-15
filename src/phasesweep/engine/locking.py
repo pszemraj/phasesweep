@@ -15,6 +15,10 @@ from typing import IO
 
 from phasesweep.config.io import ConfigError
 from phasesweep.config.models import Experiment
+from phasesweep.engine.artifact_roots import (
+    _check_artifact_root_binding,
+    refuse_copy_sharing_original,
+)
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     ConcurrentSweepError,
@@ -225,25 +229,57 @@ def unwritable_launch_directory(
     return None
 
 
+def copy_refusal(experiment: Experiment) -> ArtifactRootConflictError | None:
+    """Judge, writing nothing, whether a write is refused as a copy of a standing original.
+
+    A binding a write would refuse is left to the ledger read, which refuses it with its own
+    step; ``validate`` reads no binding.
+
+    :param Experiment experiment: Experiment whose tree is judged.
+    :raises UnsafeLockPathError: The lock directory holding the sweep markers is unusable.
+    :return ArtifactRootConflictError | None: The refusal any write meets first
+        (:func:`refuse_copy_sharing_original`), or ``None``.
+    """
+    try:
+        recorded_root = _check_artifact_root_binding(experiment).recorded_root
+    except PhaseSweepError:
+        return None
+    try:
+        refuse_copy_sharing_original(experiment, recorded_root)
+    except ArtifactRootConflictError as exc:
+        return exc
+    return None
+
+
 def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
     """Probe an experiment's locks and the sweep guard for a preview, warning instead of refusing.
 
     An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it
     with the step the launch's own refusal would print; they report a launch that could not
     write its artifact root or journal directory, or that the sweep guard would refuse, the
-    same way.
+    same way. A copy sharing what it writes or signals with its standing original is refused
+    before its original's lock or sweep is probed, as the launch's lock refuses it: ``validate``
+    warns of that refusal, and a dry run, which cannot count such a tree's trials, is refused.
 
     :param Experiment experiment: Experiment whose locks are probed.
     :param bool counts: Whether the caller prints trial counts after the warning, as a dry run
         does and ``validate`` does not.
     :raises ConfigError: A file occupies a required directory path.
+    :raises ArtifactRootConflictError: With ``counts``, the tree is a copy refused from its
+        binding (:func:`refuse_copy_sharing_original`).
     :return bool | None: Whether another process holds either lock, ``None`` when the probe
         could not run.
     """
     try:
         # A file in a directory's place is a config error even if another launch check fails.
         refusal = unwritable_launch_directory(experiment)
-        if probe_launch_locks(experiment):
+        # The launch's lock refuses such a copy first (:func:`_experiment_lock`), so a lock or a
+        # sweep its original holds is not what the preview reports.
+        copied = None if refusal is not None else copy_refusal(experiment)
+        if copied is not None and counts:
+            # The dry run's ledger read refuses it too; a warning would print the error twice.
+            raise copied
+        if copied is None and probe_launch_locks(experiment):
             log.warning(
                 "another operation is active. Counts below assume a restart from this "
                 "snapshot. In-flight trials can still finish without a rerun."
@@ -251,7 +287,7 @@ def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
                 else "another operation is active. A run started now is refused until it ends."
             )
             return True
-        refusal = refusal or concurrent_sweep_refusal(experiment)
+        refusal = refusal or copied or concurrent_sweep_refusal(experiment)
     except BUSY_PROBE_ERRORS as exc:
         step = operator_step(exc) if isinstance(exc, PhaseSweepError) else None
         log.warning("%s", with_fix(BUSY_PROBE_FAILED % exc, step))
@@ -325,13 +361,32 @@ def _probe_sweep_marker(path: Path, *, remove_stale: bool) -> RunningSweep | Non
     return None
 
 
+def _held_sweep_markers(*, own: Path | None, remove_stale: bool) -> Iterator[RunningSweep]:
+    """Probe every sweep marker in the lock directory, creating nothing.
+
+    Each marker is probed with a shared lock, which only its sweep's exclusive lock refuses,
+    so two probers never take each other for a sweep.
+
+    :param Path | None own: The caller's own marker, left out.
+    :param bool remove_stale: Remove markers no sweep or guardian holds; reads leave them for
+        the next sweep.
+    :raises UnsafeLockPathError: The lock directory is unusable.
+    :raises OSError: The lock directory or a marker cannot be read.
+    :return Iterator[RunningSweep]: The sweeps holding their markers, in marker-name order.
+    """
+    directory = lock_dir(create=False)
+    for path in sorted(directory.glob(f"{_SWEEP_MARKER_PREFIX}*{_SWEEP_MARKER_SUFFIX}")):
+        if path == own or not _SWEEP_MARKER_NAME.fullmatch(path.name):
+            continue
+        sweep = _probe_sweep_marker(path, remove_stale=remove_stale)
+        if sweep is not None:
+            yield sweep
+
+
 def running_sweeps(
     launching: Experiment, *, own: Path | None = None, remove_stale: bool = False
 ) -> list[RunningSweep]:
     """List the held sweep markers a launch of ``launching`` competes with, creating nothing.
-
-    Each marker is probed with a shared lock, which only its sweep's exclusive lock refuses,
-    so two probers never take each other for a sweep.
 
     A held marker of the launching experiment's own artifact root is left out. A live sweep
     there holds the experiment lock, which refuses the launch before the guard; with that lock
@@ -346,16 +401,28 @@ def running_sweeps(
     :raises OSError: The lock directory or a marker cannot be read.
     :return list[RunningSweep]: The running sweeps, in marker-name order.
     """
-    found: list[RunningSweep] = []
-    directory = lock_dir(create=False)
     root = _artifact_root_identity(launching)
-    for path in sorted(directory.glob(f"{_SWEEP_MARKER_PREFIX}*{_SWEEP_MARKER_SUFFIX}")):
-        if path == own or not _SWEEP_MARKER_NAME.fullmatch(path.name):
-            continue
-        sweep = _probe_sweep_marker(path, remove_stale=remove_stale)
-        if sweep is not None and sweep.artifact_root != root:
-            found.append(sweep)
-    return found
+    return [
+        sweep
+        for sweep in _held_sweep_markers(own=own, remove_stale=remove_stale)
+        if sweep.artifact_root != root
+    ]
+
+
+def sweep_marker_held(root: str) -> bool:
+    """Say whether a held sweep marker records an artifact root, creating nothing.
+
+    A sweep's trainers hold its marker (:func:`held_sweep_marker_fds`), so this stays true
+    while a trainer outlives the controller that released the experiment lock.
+
+    :param str root: The resolved artifact root.
+    :raises UnsafeLockPathError: The lock directory is unusable.
+    :raises OSError: The lock directory or a marker cannot be read.
+    :return bool: Whether a process holds a marker recording that root.
+    """
+    return any(
+        sweep.artifact_root == root for sweep in _held_sweep_markers(own=None, remove_stale=False)
+    )
 
 
 def concurrent_sweep_refusal(
@@ -475,18 +542,33 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
     """Hold an experiment's lock in its artifact root and, with a journal, its lock beside the journal.
 
     The artifact root and the journal's directory are created first, so the lock files have
-    somewhere to live. Only a root this call creates gets its ignore files here; an existing
-    one gets them once the ledger claim finds it this experiment's. A root holding nothing but
+    somewhere to live. Every command that writes takes this lock, so two refusals that hold
+    whatever any lock holder does are made here first. Creating the configured paths through a
+    dangling link would make an empty tree or journal directory at its target, under the mount
+    point of a drive that is not mounted (:func:`unwritable_launch_directory`). A copy whose
+    writes or signals would reach its standing original is refused from its own binding
+    (:func:`refuse_copy_sharing_original`), before it waits on a journal lock its original's
+    sweep holds or meets the sweep guard; the ledger read under the lock makes the same
+    judgement again. Only a root this call creates gets its ignore files here; an existing one
+    gets them once the ledger claim finds it this experiment's. A root holding nothing but
     these files reads as never run.
 
     :param Experiment experiment: Experiment whose locks are taken.
+    :raises ConfigError: A file occupies a required directory path.
     :raises ExperimentLockBusyError: Another process still holds a lock after a retry that
         outlasts a ``status`` probe.
-    :raises ArtifactRootConflictError: The artifact root or its lock cannot be created.
+    :raises ArtifactRootConflictError: A link on the artifact root's path dangles, the tree's
+        binding is refused or marks a copy sharing what it writes or signals with its standing
+        original, or the root or its lock cannot be created.
     :raises StudyStorageUnavailableError: The lock beside the journal cannot be opened.
-    :raises PhaseSweepError: The journal's directory cannot be created.
+    :raises PhaseSweepError: A link on the journal's path dangles, or the journal's directory
+        cannot be created.
     :return Iterator[None]: Context holding the locks.
     """
+    refusal = unwritable_launch_directory(experiment, check_access=False)
+    if refusal is not None:
+        raise refusal
+    refuse_copy_sharing_original(experiment, _check_artifact_root_binding(experiment).recorded_root)
     root = Path(_artifact_root_identity(experiment))
     paths = _run_lock_paths(experiment)
     try:

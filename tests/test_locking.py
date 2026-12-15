@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pwd
+import shutil
 import stat
 import subprocess
 import sys
@@ -15,9 +16,10 @@ from click.testing import CliRunner
 from pydantic import ValidationError
 
 from phasesweep.cli import cli as cli_main
-from phasesweep.config.models import Phase
+from phasesweep.config.models import Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import ExperimentLockBusyError
+from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.locking import (
     EXPERIMENT_LOCK_FILENAME,
     _experiment_lock,
@@ -31,6 +33,7 @@ from phasesweep.mcp.registry import check_catalog
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.scaffold import scaffold_catalog_text
 from phasesweep.runtime import files as runtime_files
+from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import (
     invoke_cli,
     invoke_cli_boundary,
@@ -46,6 +49,7 @@ from tests.mcp_helpers import (
     make_mcp_app,
     mcp_experiment_config_text,
     patch_popen_capture,
+    stage_dead_run,
     write_mcp_catalog,
     write_mcp_config_catalog,
 )
@@ -514,13 +518,28 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     capsys: pytest.CaptureFixture[str],
     component: str,
 ) -> None:
-    """Previews and launch name the broken link on the artifact root, an explicit journal's directory or the journal file itself, creating nothing at its target."""
+    """A tree bound while its drive was mounted: previews, launch, recovery, and with the tree in place a confirmed prune and sync-tracking, name the broken link on the artifact root, an explicit journal's directory or the journal file itself, exit 1 as `run` does, and create nothing at its target."""
     workdir = tmp_path / "disk" / "runs"
     ledgers = tmp_path / "ledgers"
     explicit = component.startswith("journal")
     storage = f"journal:///{ledgers / 'study.journal'}" if explicit else "auto"
     experiment = make_experiment(workdir=workdir, storage=storage)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    tracked = write_experiment_config(
+        tmp_path / "tracked.yaml",
+        experiment.model_copy(
+            update={
+                "metric": Metric(
+                    name="loss",
+                    goal="minimize",
+                    extractor={"type": "mlflow", "metric_key": "loss", "select": "last"},
+                ),
+                "mlflow": MlflowSettings(
+                    tracking_uri="http://127.0.0.1:9", experiment_name="phasesweep"
+                ),
+            }
+        ),
+    )
     catalog = write_mcp_catalog(tmp_path, {"exp": config}, allow={"launch": True})
     link = {
         "experiment": workdir / experiment.experiment,
@@ -533,6 +552,14 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     volume = Path("unmounted-volume")
     target = volume / "study.journal" if component == "journal-file" else volume
     link.symlink_to(target)
+    (link.parent / volume).mkdir()
+    if component == "journal-file":
+        (link.parent / target).touch()
+    with _experiment_lock(experiment):
+        claim_ledger(validate_ledger(experiment))
+    _app, registry, store = make_mcp_app(catalog)
+    stage_dead_run(store, "dangling", config, "exp", cleanup_uncertain=True)
+    shutil.rmtree(link.parent / volume)
     detail = f"symlink {link} -> {target} has a missing target"
 
     for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
@@ -545,12 +572,18 @@ def test_dangling_launch_directory_reports_its_link_and_target_before_launch(
     assert checked.exit_code == 2, checked.output
     assert detail in checked.output
 
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 1
-    stderr = capsys.readouterr().err
-    assert detail in stderr
-    assert "Traceback" not in stderr
-    assert link.readlink() == target
-    assert not (link.parent / volume).exists()
+    recover = ["mcp", "recover-run", "--state-dir", str(registry.state_dir), "--run-id", "dangling"]
+    commands = [["run", str(config)], [*recover, "--confirm"]]
+    if explicit:
+        # A tree behind the link fails the started-study check these two make before the lock.
+        commands += [["prune", str(config), "--confirm"], ["sync-tracking", str(tracked)]]
+    for argv in commands:
+        assert invoke_cli_boundary(argv, monkeypatch) == 1, argv
+        stderr = " ".join(capsys.readouterr().err.split())
+        assert detail in stderr, argv
+        assert "Traceback" not in stderr
+        assert link.readlink() == target
+        assert not (link.parent / volume).exists(), argv
 
 
 @pytest.mark.parametrize(

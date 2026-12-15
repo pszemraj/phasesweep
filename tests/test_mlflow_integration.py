@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 import http.client
 import http.server
+import shutil
 import signal
 import sys
 import threading
@@ -790,3 +791,57 @@ def test_another_address_of_the_same_server_continues_and_another_server_is_refu
         "experiment's runs at the new address."
     )
     assert read_status(moved)["phases"][0]["trials"]["COMPLETE"] == 2
+
+
+def _runs_as_recorded(client, experiment_id: str) -> dict[str, tuple[object, ...]]:
+    """Return each run in the experiment as its status, end time, tags and metrics."""
+    return {
+        run.info.run_id: (run.info.status, run.info.end_time, run.data.tags, run.data.metrics)
+        for run in client.search_runs([experiment_id], max_results=1000)
+    }
+
+
+def test_a_copy_holding_mlflow_records_is_refused_while_its_original_stands(local_server, tmp_path):
+    """A project copied with an MLflow tree whose journal is inside it refuses `run` and `sync-tracking` while the original stands, leaving every MLflow run and the original's tree as they were and reading its own trials; with the original moved away it continues as the moved sweep."""
+    from phasesweep.engine.errors import ArtifactRootConflictError
+
+    uri, client, experiment_id, _process = local_server
+    target = {"tracking_uri": uri, "experiment_name": None, "experiment_id": experiment_id}
+    config = _addressed_experiment(tmp_path / "proj", 2, **target).model_dump(mode="json")
+    run_experiment(Experiment.model_validate(config | {"storage": "auto"}))
+    shutil.copytree(tmp_path / "proj", tmp_path / "copy")
+    copied = Experiment.model_validate(
+        config
+        | {
+            "storage": "auto",
+            "workdir": str(tmp_path / "copy" / "work"),
+            "phases": [config["phases"][0] | {"n_trials": 3}],
+        }
+    )
+    runs = _runs_as_recorded(client, experiment_id)
+    tree = {path: path.read_bytes() for path in (tmp_path / "proj").rglob("*") if path.is_file()}
+
+    with pytest.raises(ArtifactRootConflictError) as refused:
+        run_experiment(copied)
+    with pytest.raises(ArtifactRootConflictError) as synced:
+        sync_tracking(copied)
+
+    assert _runs_as_recorded(client, experiment_id) == runs
+    assert {p: p.read_bytes() for p in (tmp_path / "proj").rglob("*") if p.is_file()} == tree
+    original_root = tmp_path / "proj" / "work" / copied.experiment
+    for refusal in (refused.value, synced.value):
+        assert str(refusal) == (
+            f"Artifact root '{tmp_path / 'copy' / 'work' / copied.experiment}' is a copy of "
+            f"'{original_root}', which still stands, and its MLflow records name that tree's "
+            "runs, which a write here would retag."
+        )
+        assert refusal.remediation == (
+            "Continue that sweep from its own project, or set a new `experiment` name to start "
+            "a fresh study; for this copy to replace it, move that tree away first."
+        )
+    assert read_status(copied)["phases"][0]["trials"]["COMPLETE"] == 2
+
+    (tmp_path / "proj").rename(tmp_path / "archived")
+    run_experiment(copied)
+    assert read_status(copied)["phases"][0]["trials"]["COMPLETE"] == 3
+    assert len(_runs_as_recorded(client, experiment_id)) > len(runs)

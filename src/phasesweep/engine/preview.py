@@ -27,7 +27,7 @@ from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
     _check_published_phase_studies,
     _check_study_artifact_root,
-    refuse_copy_of_running_sweep,
+    refuse_copy_sharing_original,
 )
 from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
 from phasesweep.engine.errors import (
@@ -364,7 +364,7 @@ def _preview_ledger(
     """
     # A binding matched only by its journal's place is confirmed when the ledger is read below.
     recorded_root = _check_artifact_root_binding(experiment).recorded_root
-    refuse_copy_of_running_sweep(experiment, recorded_root)
+    refuse_copy_sharing_original(experiment, recorded_root)
     recorded = _read_recorded_phases(experiment, active=active)
     if recorded is None:
         return None

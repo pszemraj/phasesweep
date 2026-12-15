@@ -30,7 +30,7 @@ from phasesweep.engine.artifact_roots import (
     _claim_study_artifact_root,
     _write_artifact_root_binding,
     moved_tree_notice,
-    refuse_copy_of_running_sweep,
+    refuse_copy_sharing_original,
 )
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
@@ -957,12 +957,12 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
     :raises PublishedStudyMissingError: A phase to execute lost its published trial.
     :raises PublicationAccessError: The last publication cannot be read.
     :raises PublicationIntegrityError: The last publication no longer validates.
-    :raises ArtifactRootConflictError: The tree is a copy of one whose sweep is running, a study
-        is bound to another root, the tree's ownership changed after validation, or its ignore
-        files could not be written.
+    :raises ArtifactRootConflictError: The tree is a copy sharing what it writes or signals
+        with its standing original, a study is bound to another root, the tree's ownership
+        changed after validation, or its ignore files could not be written.
     :raises PhaseSweepError: The ledger's directory could not be created.
     """
-    refuse_copy_of_running_sweep(ledger.experiment, ledger.recorded_root)
+    refuse_copy_sharing_original(ledger.experiment, ledger.recorded_root)
     if ledger.format_scan_failure is not None:
         assert ledger.storage_url is not None
         journal = _scan_ledger_format(ledger.storage_url)
@@ -1123,11 +1123,11 @@ def record_moves(ledger: ValidatedLedger) -> None:
     experiment lock.
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
-    :raises ArtifactRootConflictError: The tree is a copy of one whose sweep is running, or a
-        study publishes into another tree.
+    :raises ArtifactRootConflictError: The tree is a copy sharing what it writes or signals
+        with its standing original, or a study publishes into another tree.
     :raises StudyStorageUnavailableError: The ledger could not be read.
     """
-    refuse_copy_of_running_sweep(ledger.experiment, ledger.recorded_root)
+    refuse_copy_sharing_original(ledger.experiment, ledger.recorded_root)
     repair_incomplete_journal_record(ledger)
     loaded = open_existing_studies(ledger)
     roots = moved_tree_roots(ledger, loaded)
