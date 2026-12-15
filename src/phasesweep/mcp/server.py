@@ -1101,13 +1101,27 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
     return 0
 
 
+#: ``phasesweep-mcp --help``; the module docstring describes the adapter to developers instead.
+_SERVE_DESCRIPTION = (
+    "Serve PhaseSweep's MCP tools over stdio for the experiments a catalog lists. An MCP client "
+    "starts this command; check the catalog first with phasesweep mcp check --catalog PATH. "
+    "Exit status 2 means the catalog or the MCP package could not be loaded, as stderr says."
+)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Serve the catalog given on the ``phasesweep-mcp`` command line.
 
     :param list[str] | None argv: Arguments, defaults to ``sys.argv``.
     :return int: Exit code.
     """
-    parser = argparse.ArgumentParser(prog="phasesweep-mcp")
-    parser.add_argument("--catalog", required=True, type=Path)
+    parser = argparse.ArgumentParser(prog="phasesweep-mcp", description=_SERVE_DESCRIPTION)
+    parser.add_argument(
+        "--catalog",
+        required=True,
+        type=Path,
+        metavar="PATH",
+        help="operator-written MCP catalog that maps experiment ids to config files",
+    )
     args = parser.parse_args(argv)
     return serve(args.catalog)

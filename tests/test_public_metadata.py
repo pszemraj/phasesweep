@@ -55,6 +55,60 @@ def test_console_scripts_declare_importable_targets() -> None:
         assert callable(getattr(module, attribute)), f"{target} is not callable"
 
 
+@pytest.mark.parametrize(
+    "script", ["phasesweep-mcp", "phasesweep-fake-train", "phasesweep-mlflow-train"]
+)
+def test_argparse_console_scripts_describe_themselves_and_every_option(
+    capsys: pytest.CaptureFixture[str], script: str
+) -> None:
+    """``--help`` opens with a description and gives every option its own help text."""
+    module_name, _, attribute = CONSOLE_SCRIPTS[script].partition(":")
+    entry = getattr(importlib.import_module(module_name), attribute)
+
+    with pytest.raises(SystemExit) as raised:
+        entry(["--help"])
+
+    assert raised.value.code == 0
+    text = capsys.readouterr().out
+    usage, description, options = text.split("\n\n", 2)
+    assert usage.startswith(f"usage: {script} ")
+    assert description.strip() and not description.startswith("options:")
+    rows = re.split(r"\n(?=  -)", options.split("\n", 1)[1])
+    undescribed = [row for row in rows if len(re.split(r"\s{2,}", row.strip(), maxsplit=1)) < 2]
+    assert undescribed == []
+
+
+@pytest.mark.parametrize(
+    ("script", "argv", "status", "message"),
+    [
+        ("phasesweep-fake-train", ["--config", "{missing}"], 2, "cannot read trainer config"),
+        ("phasesweep-fake-train", [], 1, "report_objective() requires PHASESWEEP_OBJECTIVE_PATH"),
+        ("phasesweep-mlflow-train", ["--config", "{missing}"], 2, "cannot read trainer config"),
+    ],
+)
+def test_packaged_trainers_report_an_expected_failure_in_one_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    script: str,
+    argv: list[str],
+    status: int,
+    message: str,
+) -> None:
+    """A missing config file or a run outside a trial prints one ``error:`` line, not a traceback."""
+    monkeypatch.delenv("PHASESWEEP_OBJECTIVE_PATH", raising=False)
+    module_name, _, attribute = CONSOLE_SCRIPTS[script].partition(":")
+    entry = getattr(importlib.import_module(module_name), attribute)
+    missing = str(tmp_path / "nope.yaml")
+
+    assert entry([word.format(missing=missing) for word in argv]) == status
+
+    captured = capsys.readouterr()
+    (line,) = captured.err.splitlines()
+    assert line.startswith("error: ") and message in line
+    assert captured.out == ""
+
+
 def test_package_data_covers_shipped_resources() -> None:
     """Every non-Python file the package reads at run time is declared as package data."""
     declared = _pyproject()["tool"]["setuptools"]["package-data"]
