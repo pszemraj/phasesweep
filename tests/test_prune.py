@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 import re
+import shutil
 import stat
 import time
 import uuid
@@ -22,6 +23,7 @@ from phasesweep.config.models import Constraint, Experiment, Metric, Observation
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import (
+    ArtifactRootConflictError,
     PhaseTrialsFailedError,
     TrialEvidenceMissingError,
     TrialTargetRefusedError,
@@ -174,6 +176,34 @@ def test_report_only_changes_nothing_and_prints_the_confirm_command(
     refusal = capsys.readouterr().err
     assert "storage: null keeps no ledger" in refusal
     assert "reads each published winner's" in refusal
+
+
+@pytest.mark.parametrize(
+    ("ledger", "refusal"),
+    [({}, "publishes into artifact root"), ({"storage": "auto"}, "A sweep is running")],
+    ids=["sharing-the-originals-journal", "of-a-running-sweep"],
+)
+def test_report_refuses_a_copy_of_a_standing_tree_as_confirm_does(
+    tmp_path: Path, ledger: dict[str, str], refusal: str
+) -> None:
+    """A copied tree's report refuses as ``--confirm`` does when it records the copy's move.
+
+    With the journal outside both trees the studies publish into the original's; with one in
+    each tree the original's sweep runs. Neither refusal changes the copy.
+    """
+    original = _experiment(tmp_path, **ledger)
+    run_experiment(original)
+    shutil.copytree(tmp_path / "runs", tmp_path / "copy")
+    copy = _experiment(tmp_path, workdir=tmp_path / "copy", **ledger)
+    before = tree_snapshot(tmp_path / "copy")
+    with _experiment_lock(original) if ledger else contextlib.nullcontext():
+        refused = []
+        for attempt in (prune_ops.plan_prune, _prune):
+            with pytest.raises(ArtifactRootConflictError, match=refusal) as caught:
+                attempt(copy)
+            refused.append((str(caught.value), caught.value.remediation))
+    assert refused[0] == refused[1]
+    assert tree_changes(before, tree_snapshot(tmp_path / "copy")) == {}
 
 
 def test_report_identifies_the_directories_that_share_a_trial_number(
@@ -1590,6 +1620,39 @@ def test_prune_keeps_a_trial_the_next_run_carries_after_a_launch(tmp_path: Path)
     assert directories[2].is_dir()
     assert run_experiment(grown)["p"].metric == 2
     assert [row.params["x"] for row in _rows(grown)] == [3, 4, 2]
+
+
+@pytest.mark.parametrize(
+    ("seed", "order"),
+    [(2, [3, 2, 4, 1]), (32, [3, 4, 2, 5, 1])],
+    ids=["carried-before-the-first-launch", "carried-between-launches"],
+)
+def test_prune_keeps_a_carried_trial_the_next_run_selects_before_a_later_carry(
+    tmp_path: Path, seed: int, order: list[int]
+) -> None:
+    """A carried trial that leads one of the next run's selection checks keeps its directory.
+
+    After a mistaken maximize and a goal-only fix carrying ``x=3``, the next run over a grown
+    grid carries ``x=2`` before its first launch, or between launches, and checks its directory
+    there before ``x=1``, carried later, wins. Prune keeps ``x=2``; the run publishes ``x=1``.
+    """
+    three = {"x": IntParam(type="int", low=1, high=3)}
+    grid = {"sampler": Sampler(type="grid", seed=seed), "allow_partial_grid": True}
+    measured = _experiment(tmp_path, n_trials=3, search_space=three, **grid)
+    original = measured.model_copy(
+        update={"metric": measured.metric.model_copy(update={"goal": "maximize"})}
+    )
+    assert run_experiment(original)["p"].metric == 3
+    directories = {row.params["x"]: _directory(row) for row in _rows(original)}
+    corrected = _experiment(tmp_path, n_trials=1, search_space=three, **grid)
+    assert run_experiment(corrected)["p"].metric == 3
+    space = {"x": IntParam(type="int", low=1, high=len(order))}
+    grown = _experiment(tmp_path, n_trials=len(order), search_space=space, **grid)
+
+    kept = {entry.path: entry.kept for entry in _prune(grown).phases[0].entries}
+    assert kept[directories[2]] == "selected part-way through carrying recorded trials"
+    assert run_experiment(grown)["p"].metric == 1
+    assert [row.params["x"] for row in _rows(grown)] == order
 
 
 def test_prune_refuses_while_failed_launches_decide_which_trials_the_next_run_carries(
