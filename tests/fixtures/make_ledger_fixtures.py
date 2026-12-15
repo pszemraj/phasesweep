@@ -160,7 +160,7 @@ def _isolate_environment(sandbox: Path) -> None:
     os.environ["PHASESWEEP_LOCK_DIR"] = str(locks)
 
 
-def _git_describe(path: Path) -> str:
+def git_describe(path: Path) -> str:
     """Describe the git checkout a path belongs to.
 
     ``--dirty`` marks a checkout with uncommitted changes, whose bytes no
@@ -284,7 +284,7 @@ def _produced_by(source_root: Path) -> dict[str, str]:
     import optuna
 
     return {
-        "phasesweep_git": _git_describe(source_root),
+        "phasesweep_git": git_describe(source_root),
         "optuna": optuna.__version__,
         "sqlite": sqlite3.sqlite_version,
         "python": sys.version.split()[0],

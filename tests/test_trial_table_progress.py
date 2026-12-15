@@ -16,8 +16,7 @@ from phasesweep.engine.read import TrialTables, _trial_table
 from phasesweep.engine.state import DURATION_ATTR, TRIAL_DIR_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.runtime.json import JsonValue
 from phasesweep.trial_table import render_trial_tables
-from tests.conftest import make_experiment, trial_outcome
-from tests.test_trial_table import _metric
+from tests.conftest import eval_loss_metric, make_experiment, trial_outcome
 
 _STATE = optuna.trial.TrialState
 _SIGINT = "orchestrator interrupted by SIGINT"
@@ -71,7 +70,7 @@ def _heading_and_rows(
     study = optuna.create_study()
     for trial in trials:
         study.add_trial(trial)
-    experiment = make_experiment(phases=[phase], metric=_metric())
+    experiment = make_experiment(phases=[phase], metric=eval_loss_metric())
     table = _trial_table(experiment, phase, study, None)
     tables = TrialTables(
         experiment="t",

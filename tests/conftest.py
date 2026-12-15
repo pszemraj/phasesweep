@@ -429,6 +429,15 @@ def bounded_metric(**bounds: float) -> Metric:
     )
 
 
+def eval_loss_metric(goal: str = "minimize") -> Metric:
+    """Build the starter's ``eval_loss`` metric, read from a log_regex ``x=<value>`` line."""
+    return Metric(
+        name="eval_loss",
+        goal="maximize" if goal == "maximize" else "minimize",
+        extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
+    )
+
+
 def study_name(
     experiment: Experiment,
     phase_name: str = "p",

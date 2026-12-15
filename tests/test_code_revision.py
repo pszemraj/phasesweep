@@ -277,7 +277,7 @@ def test_code_state_ignores_a_repository_inherited_from_a_git_hook(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hermetic_git: None
 ) -> None:
     """Hook repository variables redirect neither the code state nor fixture provenance."""
-    from tests.fixtures.make_ledger_fixtures import _git_describe
+    from tests.fixtures.make_ledger_fixtures import git_describe
 
     trainer_head = _committed_repo(tmp_path / "trainer")
     expected_description = _git(tmp_path / "trainer", "describe", "--tags", "--always", "--dirty")
@@ -291,7 +291,7 @@ def test_code_state_ignores_a_repository_inherited_from_a_git_hook(
 
     state = _state(experiment)
     assert state is not None and (state["commit"], state["diff"]) == (trainer_head, None)
-    assert _git_describe(tmp_path / "trainer") == expected_description
+    assert git_describe(tmp_path / "trainer") == expected_description
 
 
 @pytest.mark.parametrize(

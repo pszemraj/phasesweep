@@ -69,8 +69,8 @@ from tests.conftest import (
 )
 from tests.tracking_helpers import (
     RunnerKilled,
-    _sent,
-    _summaries,
+    attempt_finish_statuses,
+    generation_finish_statuses,
     killed_sweep,
     leave_cleanup_uncertain_attempt,
     mlflow_binding,
@@ -292,7 +292,7 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
         _experiment_dir(experiment), created["generation_id"], created["attempt_id"]
     )
     assert session.read_binding(tracking_dir) == created
-    assert _sent(uploads, [created["attempt_id"]]) == ["KILLED"]
+    assert attempt_finish_statuses(uploads, [created["attempt_id"]]) == ["KILLED"]
     assert publication.delivery_counts(experiment).pending == 0
 
 
@@ -336,7 +336,9 @@ def test_interrupted_summary_creation_is_reconciled(
         assert publication.sync_tracking(experiment, previous) == counts
 
     expected = [(previous, "KILLED")] if appears_late else []
-    assert [(gid, state) for gid, state in _summaries(uploads) if gid == previous] == expected
+    assert [
+        (gid, state) for gid, state in generation_finish_statuses(uploads) if gid == previous
+    ] == expected
     assert publication.sync_tracking(experiment, previous) == counts
     assert experiment_status(experiment)["tracking_delivery"]["pending"] == 0
     assert not pending.exists()
@@ -934,7 +936,7 @@ def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
         run_experiment(experiment, terminal_callback=reports.append)
         # The run publishes whether or not it reruns a trial, so its summary run is finished.
         own = (reports[0].generation_id, "FINISHED")
-        assert sorted(_summaries(uploads)) == sorted([(generation, "KILLED"), own])
+        assert sorted(generation_finish_statuses(uploads)) == sorted([(generation, "KILLED"), own])
         uploads.clear()
         run_experiment(experiment)
         assert uploads == []
@@ -951,7 +953,7 @@ def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
             delivered = 1 if in_flight else 2
             assert publication.sync_tracking(experiment) == {"delivered": delivered, "pending": 0}
         publication.sync_tracking(experiment)
-        assert _summaries(uploads) == [(generation, "KILLED")]
+        assert generation_finish_statuses(uploads) == [(generation, "KILLED")]
     assert read_record(record)["projection"]["summary"]["error_class"] is None
 
 

@@ -72,7 +72,7 @@ def test_mlflow_http_server_uses_parent_death_hook_only_on_linux(
     process.terminate.assert_called_once_with()
     process.wait.assert_called_once_with(timeout=15)
     popen.assert_called_once()
-    hook = tracking_helpers._die_with_parent if platform == "linux" else None
+    hook = tracking_helpers.die_with_parent if platform == "linux" else None
     assert popen.call_args.kwargs.get("preexec_fn") is hook
 
 

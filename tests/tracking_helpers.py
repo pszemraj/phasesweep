@@ -85,7 +85,7 @@ def migrated_mlflow_store(factory: pytest.TempPathFactory) -> Path:
     return store
 
 
-def _die_with_parent():
+def die_with_parent():
     """Ask the kernel to stop the server if the pytest process that started it dies first."""
     import ctypes
 
@@ -130,7 +130,7 @@ def mlflow_http_server(tmp_path, store):
             env={**os.environ, **MLFLOW_SERVER_ENV},
             # On Linux a killed xdist worker triggers SIGTERM, which also lets the server stop its children.
             # On macOS the context manager's finally block is the only cleanup.
-            preexec_fn=_die_with_parent if sys.platform == "linux" else None,
+            preexec_fn=die_with_parent if sys.platform == "linux" else None,
         )
         try:
             stop = time.monotonic() + 45
@@ -558,13 +558,13 @@ def killed_sweep(
     return experiment, uploads, [trial.user_attrs[ATTEMPT_ID_ATTR] for trial in trials]
 
 
-def _sent(uploads, attempts):
+def attempt_finish_statuses(uploads, attempts):
     """Return the finish status of each upload to one of ``attempts``, in upload order."""
     names = {f"attempt-{attempt}" for attempt in attempts}
     return [request["finish"] for request in uploads if request["name"] in names]
 
 
-def _summaries(uploads):
+def generation_finish_statuses(uploads):
     """Return the generation and finish status of each summary-run upload, in upload order."""
     return [
         (request["projection"]["summary"]["generation_id"], request["finish"])

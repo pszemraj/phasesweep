@@ -50,7 +50,7 @@ from tests.conftest import (
 )
 from tests.tracking_helpers import (
     RunnerKilled,
-    _sent,
+    attempt_finish_statuses,
     hang_uploads_until_killed,
     killed_sweep,
     mlflow_run,
@@ -639,5 +639,5 @@ def test_a_run_killed_before_delivering_a_recovered_outcome_leaves_it_for_sync(
     run_experiment(experiment)
     publication.sync_tracking(experiment)
     publication.sync_tracking(experiment)
-    assert _sent(uploads, [attempt]) == ["KILLED"]
+    assert attempt_finish_statuses(uploads, [attempt]) == ["KILLED"]
     assert read_record(record)["state"] == "delivered"
