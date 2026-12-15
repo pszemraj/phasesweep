@@ -838,7 +838,10 @@ def test_a_workdir_or_project_moved_out_of_their_layout_is_refused_until_it_is_r
         project.rename(elsewhere / "proj")
         refused = _refused(_phasesweep(elsewhere / "proj", "run", "experiment.yaml", *_TOP_UP))
         (elsewhere / "proj").rename(project)
-        step = f"Move the project to {project}, or the `workdir` back to where it lay, or set"
+        step = (
+            f"Move the project so that the trainer runs in {project}, or the `workdir` back to "
+            "where it lay, or set"
+        )
     else:
         workdir = "./runs" if moved == "workdir-inside" else "../runs"
         config = _project(project, tmp_path / "gate", workdir=workdir)
@@ -853,8 +856,8 @@ def test_a_workdir_or_project_moved_out_of_their_layout_is_refused_until_it_is_r
             f"If the trainer ran in {elsewhere} before, restore execution.cwd to it; if the "
             "`workdir` or the project moved instead, move it back. Or set"
             if moved == "workdir-inside"
-            else f"Move the project to {elsewhere / 'proj'}, or the `workdir` back to where it "
-            "lay, or set"
+            else f"Move the project so that the trainer runs in {elsewhere / 'proj'}, or the "
+            "`workdir` back to where it lay, or set"
         )
     resumed = _ok(_phasesweep(project, "run", "experiment.yaml", *_TOP_UP))
 

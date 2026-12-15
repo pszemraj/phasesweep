@@ -637,8 +637,8 @@ def _recorded_cwd_step(
             layout = f"Restore {_RECORDED_VALUES}. {layout}"
         if directory is None or not Path(directory).is_dir():
             return (
-                f"{layout} Move the project to {directory}, or the `workdir` back to where it "
-                f"lay, or {FRESH_STUDY}."
+                f"{layout} Move the project so that the trainer runs in {directory}, or the "
+                f"`workdir` back to where it lay, or {FRESH_STUDY}."
             )
         if experiment.execution.cwd is None:
             # Started from another directory is the usual cause, so its step leads.
