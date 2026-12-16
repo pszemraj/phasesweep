@@ -203,7 +203,17 @@ def test_explain_resolves_a_dotted_search_parameter_name() -> None:
     assert "low:" in out
 
 
-@pytest.mark.parametrize("key", ["n_trials", "sampler.sed", "phases.sampler.typ", "inherit_env"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "n_trials",
+        "sampler.sed",
+        "phases.sampler.typ",
+        "inherit_env",
+        "phases[].observations",
+        "phases.0.observe",
+    ],
+)
 def test_every_suggestion_is_a_whole_command_that_a_shell_runs_and_explain_accepts(
     key: str,
 ) -> None:
@@ -217,6 +227,8 @@ def test_every_suggestion_is_a_whole_command_that_a_shell_runs_and_explain_accep
     assert suggestions
     if key == "inherit_env":
         assert suggestions == ["phasesweep explain execution.inherit_env"]
+    elif key in ("phases[].observations", "phases.0.observe"):
+        assert suggestions[0] == "phasesweep explain observe"
     elif key == "phases.sampler.typ":
         assert suggestions == [
             "phasesweep explain 'phases[].sampler.type'",

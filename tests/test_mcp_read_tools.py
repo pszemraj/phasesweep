@@ -1214,6 +1214,9 @@ def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
     missing = app.explain_config("inherit_env")
     assert not missing["found"]
     assert missing["closest"] == ["execution.inherit_env"]
+    misplaced = app.explain_config("phases[].observations")
+    assert not misplaced["found"]
+    assert misplaced["closest"][0] == "observe"
 
 
 def _cli_sweep(tmp_path: Path, **changes: object) -> tuple[PhaseSweepMCP, Experiment]:

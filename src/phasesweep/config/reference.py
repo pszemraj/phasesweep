@@ -441,7 +441,7 @@ def lookup(key: str) -> tuple[ReferenceEntry, ...]:
 
 
 def closest(key: str) -> tuple[str, ...]:
-    """Suggest up to three documented keys for a key that matched nothing, trying keys ending in its segments (``inherit_env``) before misspellings.
+    """Suggest up to three documented keys, trying suffixes and misplaced top-level keys or headings before misspellings.
 
     :param str key: The unmatched key as the user typed it.
     :return tuple[str, ...]: Distinct documented keys without variant tags, best first.
@@ -457,6 +457,12 @@ def closest(key: str) -> tuple[str, ...]:
         if len(segments) >= len(query) and segments[-len(query) :] == query
     ]
     if not ranked:
+        # A shared prefix can crowd out the intended key, e.g. phases[].observations
+        # looks closer to unrelated phase controls than to the index's Observations section.
+        for entry in top_level_entries():
+            if query[-1].casefold() in (entry.path, entry.section.casefold()):
+                ranked.append(_segments(entry.path))
+                break
         joined = {".".join(segments): segments for segments in by_segments}
         ranked.extend(
             joined[name]
