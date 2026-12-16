@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from phasesweep.config.common import CONFIG_DIR_CONTEXT, unshared
 from phasesweep.config.models import Experiment
-from phasesweep.config.reference import loc_to_path
+from phasesweep.config.reference import closest_for_unknown, loc_to_path
 from phasesweep.runtime.terminal import command_line
 
 
@@ -179,7 +179,7 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
     """Render one ``location: message`` line per error, without library URLs.
 
     :param ValidationError exc: Model validation failure.
-    :param bool hints: Append a backticked ``phasesweep explain KEY`` command for the first three distinct documented config keys; only an :class:`Experiment` failure has such keys.
+    :param bool hints: Append a backticked ``phasesweep explain KEY`` command for the first three distinct documented config keys, and name the closest documented key for an unknown one; only an :class:`Experiment` failure has such keys.
     :return str: The error lines, then any hint lines.
     """
     lines: list[str] = []
@@ -189,8 +189,15 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
         message = error["msg"].removeprefix("Value error, ")
         if error["type"] == "finite_number":
             message = f"must be finite; got {error['input']!r}"
-        lines.append(f"{location}: {message}" if location else message)
         path = loc_to_path(error["loc"]) if hints else None
+        if hints and error["type"] == "extra_forbidden":
+            # An unknown key is usually a documented one written at the wrong level or misspelt,
+            # and its parent's entry does not say where it belongs.
+            suggestion = closest_for_unknown(error["loc"])
+            if suggestion is not None:
+                message = f"{message}; closest key: {suggestion}"
+                path = suggestion
+        lines.append(f"{location}: {message}" if location else message)
         if path is not None and path not in paths:
             paths.append(path)
     return "\n".join([*lines, *(f"see: `{command_line('explain', path)}`" for path in paths[:3])])

@@ -669,6 +669,64 @@ def test_config_error_appends_explain_hint(
     assert "\n\nphases[].sampler.type: " in explained.output
 
 
+@pytest.mark.parametrize(
+    ("place", "closest"),
+    [
+        (("inherit_env",), "execution.inherit_env"),
+        (("phases", 0, "observe"), "observe"),
+        (("phases", 0, "n_trial"), "phases[].n_trials"),
+        (("execution", "env"), "env"),
+    ],
+    ids=["top-level", "inside-a-phase", "misspelt", "inside-execution"],
+)
+def test_an_unknown_key_names_the_documented_key_it_resembles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    place: tuple[str | int, ...],
+    closest: str,
+) -> None:
+    """A key at the wrong level or misspelt is refused with the documented key and its explain command."""
+
+    def misplace(data: dict) -> None:
+        target = data
+        for part in place[:-1]:
+            target = target.setdefault(part, {}) if isinstance(part, str) else target[part]
+        target[place[-1]] = []
+
+    config_path = tmp_path / "unknown_key.yaml"
+    config_path.write_text(_example_config_text(misplace))
+    monkeypatch.setenv("COLUMNS", "200")
+
+    assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
+    lines = capsys.readouterr().err.rstrip().splitlines()
+    location = ".".join(str(part) for part in place)
+    assert lines[-2].endswith(f"{location}: Extra inputs are not permitted; closest key: {closest}")
+    command = lines[-1].removeprefix("see: `phasesweep ").removesuffix("`")
+    assert command != lines[-1]
+    assert f"\n{closest}: " in "\n" + invoke_cli(shlex.split(command)).output
+
+
+def test_an_unknown_key_that_resembles_no_documented_key_gets_no_suggestion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A key that only shares its parent with documented keys keeps the parent's hint."""
+
+    def unknown(data: dict) -> None:
+        data["phases"][0]["zebra"] = 1
+
+    config_path = tmp_path / "unknown_key.yaml"
+    config_path.write_text(_example_config_text(unknown))
+    monkeypatch.setenv("COLUMNS", "200")
+
+    assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
+    lines = capsys.readouterr().err.rstrip().splitlines()
+    assert lines[-2].endswith("phases.0.zebra: Extra inputs are not permitted")
+    assert lines[-1] == "see: `phasesweep explain phases`"
+
+
 def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
     """Both previews name a held experiment lock without creating study state.
 
