@@ -1,6 +1,7 @@
 """Operator remediation for mixed refusals and uncertain attempt cleanup, and the agent's failure codes."""
 
 import importlib
+import os
 import pkgutil
 import re
 import shutil
@@ -185,6 +186,21 @@ def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) ->
     for text in (str(primary), str(with_cause)):
         assert str(tmp_path) not in text
         assert "gone-trainer" not in text
+
+
+def test_a_shared_experiment_lock_does_not_send_the_agent_back_to_retry(tmp_path: Path) -> None:
+    """A copy sharing the lock of an idle project needs an independent copy to continue."""
+    run_experiment(make_experiment(workdir=tmp_path / "proj", storage="auto", n_trials=1))
+    shutil.copytree(tmp_path / "proj", tmp_path / "copy", copy_function=os.link)
+    copy = make_experiment(workdir=tmp_path / "copy", storage="auto", n_trials=1)
+    with pytest.raises(ArtifactRootConflictError) as refused:
+        run_experiment(copy)
+    failure = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert failure["retryable"] is False
+    assert "without hard links" in failure["remediation"]
+    assert str(tmp_path) not in failure["remediation"]
 
 
 @pytest.mark.parametrize(

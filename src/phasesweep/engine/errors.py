@@ -64,8 +64,8 @@ class StudySchemaMismatchError(PhaseSweepError):
 
 #: What a copy of a standing tree would reach through a write: the running trainers its
 #: records may name, the journal outside it that holds the original's studies, or the
-#: original's MLflow runs its tracking records name.
-CopyShares: TypeAlias = Literal["trainers", "journal", "mlflow_runs"]
+#: original's MLflow runs its tracking records name, or the same experiment lock.
+CopyShares: TypeAlias = Literal["trainers", "journal", "mlflow_runs", "lock"]
 
 
 class ArtifactRootConflictError(PhaseSweepError):

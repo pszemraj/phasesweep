@@ -562,18 +562,18 @@ def refuse_copy_sharing_original(experiment: Experiment, recorded_root: str | No
     whatever studies the config loads, or with no ledger at all. That write passes this
     refusal and moves the binding last (:func:`phasesweep.engine.ledger._record_roots`), so
     once the binding names the copy, its records name neither the original's trainers nor its
-    runs. Only a copy with no ledger or one inside it, and no MLflow records, forks once that
-    sweep stops. Any other copy's journal, the original's explicit one or a copy of the one
-    beside its tree, lies outside the copy and holds the original's studies, so the copy is
-    refused for as long as the original stands, running or idle. Its studies cannot decide
-    this: a config whose phases load none of them would write its own into that journal.
+    runs. To fork once that sweep stops, the copy needs its own lock, no MLflow records and
+    either no ledger or one inside it. An outside journal, the original's explicit one or a
+    copy of the one beside its tree, holds the original's studies, so the copy is refused for
+    as long as the original stands. A config whose phases load none of those studies would
+    still write its own into that journal.
 
     :param Experiment experiment: Config presenting the tree.
     :param str | None recorded_root: The root the tree's binding records, from
         :func:`_check_artifact_root_binding`.
     :raises ArtifactRootConflictError: A tree still stands at the recorded root, and a sweep or
         one of its trainers runs there, or this copy holds MLflow records naming its runs, or
-        its journal lies outside it.
+        its journal lies outside it, or both trees name the same experiment lock.
     :raises UnsafeLockPathError: The lock directory holding the sweep markers is unusable.
     """
     offered = _artifact_root_identity(experiment)
@@ -583,14 +583,38 @@ def refuse_copy_sharing_original(experiment: Experiment, recorded_root: str | No
         or not _tree_still_at(recorded_root, offered)
     ):
         return
+    from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME
+
     holds_runs = _holds_mlflow_runs(experiment)
+    can_fork = not holds_runs and (
+        experiment.resolved_storage is None or ledger_in_tree(experiment)
+    )
+    if can_fork:
+        # Once we take a shared inode's lock, the second probe sees our own lock as a
+        # running original. Waiting cannot make that copy independent.
+        try:
+            shared_lock = (Path(offered) / EXPERIMENT_LOCK_FILENAME).samefile(
+                Path(recorded_root) / EXPERIMENT_LOCK_FILENAME
+            )
+        except OSError:
+            shared_lock = False
+        if shared_lock:
+            raise ArtifactRootConflictError(
+                f"Artifact roots {offered!r} and {recorded_root!r} use the same experiment lock.",
+                action=OperatorAction.FIX_CONFIG,
+                remediation=(
+                    "Continue from the original project, or copy the whole idle project "
+                    "without hard links and rerun in that copy."
+                ),
+                copy_shares="lock",
+            )
     if _sweep_running_in(recorded_root):
         message = (
             f"A sweep, or a trainer it started, is running in artifact root {recorded_root!r}, "
             "which this tree was copied from, so this copy's records may name that sweep's "
             "running trainers."
         )
-        if not holds_runs and (experiment.resolved_storage is None or ledger_in_tree(experiment)):
+        if can_fork:
             raise ArtifactRootConflictError(
                 message,
                 action=OperatorAction.RETRY,

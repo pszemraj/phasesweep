@@ -356,6 +356,12 @@ def copy_wording(error: ArtifactRootConflictError) -> str | None:
             f"tree was copied from. Launch again once they stop, or ask the operator to "
             f"{FRESH_STUDY}."
         )
+    if error.copy_shares == "lock":
+        return (
+            "This copy shares the original project's experiment lock. Continue through the "
+            "original project's catalog entry, or ask the operator to copy the whole idle "
+            "project without hard links and launch through that copy's entry."
+        )
     if error.copy_shares is None:
         return None
     # The copy's catalog entry names a copy; the original's own entry runs that sweep.

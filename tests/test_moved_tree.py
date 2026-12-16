@@ -371,6 +371,30 @@ def test_a_copied_tree_with_its_own_journal_continues_as_a_fork(tmp_path: Path) 
     assert _bound_root(original) == str(original / "runs" / "t")
 
 
+@pytest.mark.integration
+def test_a_copy_sharing_the_originals_lock_needs_an_independent_copy(tmp_path: Path) -> None:
+    """Waiting for an idle original cannot release the copy's own experiment lock."""
+    original = tmp_path / "proj"
+    config = _project(original, tmp_path / "gate")
+    _ok(_phasesweep(original, "run", str(config)))
+    backup = tmp_path / "backup"
+    shutil.copytree(original, backup, copy_function=os.link)
+    journal = original / "runs" / "t" / "study.journal"
+    before = journal.read_bytes()
+    _ok(_phasesweep(backup, "show-winners", "experiment.yaml"))
+    for flags in [(), ("--dry-run",)]:
+        result = _phasesweep(backup, "run", "experiment.yaml", *_TOP_UP, *flags)
+        output = _refused(result)
+        assert result.returncode == 1, output
+        assert "same experiment lock" in output and "without hard links" in output
+
+    independent = tmp_path / "independent"
+    shutil.copytree(backup, independent)
+    assert "1 trial to run" in _ok(_phasesweep(independent, "run", "experiment.yaml", *_TOP_UP))
+    assert journal.read_bytes() == before
+    assert _bound_root(independent) == str(independent / "runs" / "t")
+
+
 #: The shipped example's ledger: in the project, beside the tree rather than inside it.
 _BESIDE_TREE = "journal:///./runs/phases.journal"
 
