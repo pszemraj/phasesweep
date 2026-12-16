@@ -9,10 +9,12 @@ import shutil
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
+import optuna
 import pytest
 import yaml
 
@@ -695,6 +697,130 @@ def test_corrected_key_reads_the_managed_run_after_failed_delivery(local_server,
     assert run.data.metrics["phasesweep.objective"] == 0.25
     assert {"phasesweep.outcome", "phasesweep.status_before_delivery"}.isdisjoint(run.data.tags)
     assert run.data.tags["phasesweep.winner"] == "true"
+
+
+@pytest.mark.parametrize("tracker", ["answers", "silent"])
+def test_a_config_without_mlflow_settles_a_killed_runs_finished_trial_from_its_tracker(
+    local_server, harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
+) -> None:
+    """A run whose config names no MLflow tracker reads a killed run's finished MLflow trial where it was recorded: an answer settles it with its logged metric and the original config selects it, and no answer leaves it RUNNING behind the tracker-unreadable refusal, so a missing ``mlflow`` block never fails finished training."""
+    from phasesweep.engine.errors import TRACKER_UNREADABLE_STEP, TrackingTargetUnavailableError
+    from phasesweep.engine.paths import _experiment_dir
+    from phasesweep.engine.state import TRIAL_OUTCOME_ATTR, _trial_lifecycle
+    from phasesweep.tracking import mlflow as worker
+    from phasesweep.tracking.mlflow import OperationUnavailableError
+    from tests.conftest import addressed_phase_study
+
+    uri, _client, experiment_id, _process = local_server
+    gate = harness.gate
+    (gate / "hold").touch()
+    trainer = tmp_path / "trainer.py"
+    # The depth-2 trial is the best and is held until its controller is killed; every trial
+    # also prints its loss, which the config without a tracker reads.
+    trainer.write_text(
+        f"""import sys, time
+from pathlib import Path
+import yaml
+from phasesweep.examples.mlflow_train import main
+gate = Path({str(gate)!r})
+depth = yaml.safe_load(Path(sys.argv[2]).read_text())["model"]["depth"]
+if depth == 2 and (gate / "hold").exists():
+    (gate / "reached").touch()
+    while (gate / "hold").exists():
+        time.sleep(0.05)
+trained = main(sys.argv[1:])
+print(f"eval_loss={{(depth - 2) ** 2 + 9}}", flush=True)
+sys.exit(trained)
+""",
+        encoding="utf-8",
+    )
+    config: JsonObject = {
+        "experiment": "orphan",
+        "workdir": str(tmp_path / "runs"),
+        "storage": f"journal:///{tmp_path / 'study.journal'}",
+        "provenance": {"revision": "test-contract"},
+        "trial_command": f"{sys.executable} {trainer} --config {{config_path}}",
+        "trainer_config": {"model": {"depth": 1}, "optimizer": {"rate": 0}},
+        "execution": {"passthrough_env": _TRAINER_PASSTHROUGH},
+        "mlflow": {
+            "tracking_uri": uri,
+            "experiment_id": experiment_id,
+            "timeout_seconds": 15,
+            "poll_seconds": 0.05,
+        },
+        "metric": {
+            "name": "eval_loss",
+            "goal": "minimize",
+            "extractor": {"type": "mlflow", "metric_key": "eval/loss", "select": "last"},
+        },
+        "phases": [
+            {
+                "name": "depth",
+                "n_trials": 2,
+                "gpu_policy": "none",
+                "sampler": {"type": "grid"},
+                "search_space": {"model.depth": {"type": "categorical", "choices": [2, 0]}},
+            }
+        ],
+    }
+    original = Experiment.model_validate(config)
+    no_tracker = Experiment.model_validate(
+        config
+        | {
+            "mlflow": None,
+            "metric": {
+                "name": "eval_loss",
+                "goal": "minimize",
+                "extractor": {"type": "log_regex", "pattern": r"eval_loss=(?P<value>\S+)"},
+            },
+        }
+    )
+    root = _experiment_dir(original)
+
+    def held() -> list[optuna.trial.FrozenTrial]:
+        return [
+            trial
+            for trial in addressed_phase_study(original, "depth").get_trials(deepcopy=False)
+            if trial.params == {"model.depth": 2}
+        ]
+
+    harness.interrupt_when(
+        harness.config(original),
+        (gate / "reached").exists,
+        signal.SIGKILL,
+        waiting_for="the depth-2 trial to start training",
+    )
+    (gate / "hold").unlink()
+    deadline = time.monotonic() + 30
+    while (lifecycle := _trial_lifecycle(held()[0], root)) is None or lifecycle.state != "exited":
+        assert time.monotonic() < deadline, "the guardian never recorded the trainer's exit"
+        time.sleep(0.05)
+    assert lifecycle.return_code == 0
+    [orphan] = held()
+    assert orphan.state.name == "RUNNING" and TRIAL_OUTCOME_ATTR not in orphan.user_attrs
+
+    if tracker == "answers":
+        assert run_experiment(no_tracker)["depth"].params == {"model.depth": 2}
+        [settled] = held()
+        assert (settled.state.name, settled.value) == ("COMPLETE", 9.0)
+    else:
+        with monkeypatch.context() as patch:
+
+            def silent(*args: object, **kwargs: object) -> JsonObject:
+                raise OperationUnavailableError("tracking server unreachable")
+
+            patch.setattr(worker, "request_operation", silent)
+            with pytest.raises(TrackingTargetUnavailableError) as refused:
+                run_experiment(no_tracker)
+        assert str(refused.value).startswith(
+            "1 completed trial(s) finished training, but the tracker could not be read: "
+        )
+        assert refused.value.remediation == TRACKER_UNREADABLE_STEP
+        [pending] = held()
+        assert pending.state.name == "RUNNING" and TRIAL_OUTCOME_ATTR not in pending.user_attrs
+
+    winner = run_experiment(original)["depth"]
+    assert (winner.trial_number, winner.metric) == (orphan.number, 9.0)
 
 
 def _addressed_experiment(tmp_path: Path, n_trials: int, **mlflow: object) -> Experiment:

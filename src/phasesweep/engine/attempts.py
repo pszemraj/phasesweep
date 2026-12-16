@@ -1241,7 +1241,8 @@ def read_finished_attempt(
         run and environment.
     :param Experiment reading: The configuration whose extractors, constraints and gates apply.
     :param Experiment current: The invocation's configuration, for the MLflow address and
-        polling controls its recorded runs are read with.
+        polling controls its recorded runs are read with; the producing configuration's apply
+        when it names no MLflow tracker.
     :param float trainer_duration: The trainer's recorded wall-clock seconds.
     :param EvidenceBaseline baseline: The attempt's evidence baseline.
     :param Sequence[GateMeasurement] | None measurements: Recorded gate readings, or only the
@@ -1286,6 +1287,10 @@ def read_finished_attempt(
     if measurements is None:
         measurements = [GateMeasurement(trial, producing.phase(record.phase_name).gates, True)]
     artifacts = artifact_gate_verdicts(record, gates=gates, measurements=measurements)
+    # The recorded runs are read where the config now addresses them. A config that names no
+    # tracker says nothing about the training, so they are read where they were written, and a
+    # tracker that does not answer there leaves the evidence pending rather than failed.
+    tracker = current.mlflow if current.mlflow is not None else producing.mlflow
     ctx = TrialContext(
         phase=record.phase_name,
         trial_id=trial.number,
@@ -1294,8 +1299,7 @@ def read_finished_attempt(
         overrides_sha256=trainer_input["sha256"],
         trial_dir=record.trial_dir,
         attempt_dir=record.attempt_dir,
-        # The recorded runs are read where the config now addresses them.
-        mlflow_settings=None if current.mlflow is None else current.mlflow.target(),
+        mlflow_settings=None if tracker is None else tracker.target(),
         mlflow_query=compile_mlflow_query(reading, gates),
         wandb_query=compile_wandb_query(reading, gates),
         environment=environment,
@@ -1417,8 +1421,8 @@ def _recover_completed_trial(
     :param optuna.trial.FrozenTrial trial: Stale trial with retained trainer evidence.
     :param _FinishedTraining finished: The training :func:`_stale_trial_settlement` accepted.
     :param _AttemptRecord record: The trial's attempt.
-    :param Experiment current: Recovery invocation supplying the artifact root and MLflow
-        polling controls.
+    :param Experiment current: Recovery invocation supplying the artifact root, and the MLflow
+        address and polling controls when it names a tracker.
     :param _PreflightCleanupReport report: Collector for evidence the tracker gave no answer
         about.
     :return bool: True once the trial is settled, False when shutdown or an unreadable tracker
