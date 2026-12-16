@@ -1853,7 +1853,7 @@ def test_recover_run_through_a_copy_taken_before_the_run_is_refused_once_its_pro
 def test_recover_run_sends_a_run_killed_before_its_claim_back_to_where_it_launched(
     tmp_path: Path, later: bool
 ) -> None:
-    """A run killed before its claim leaves no generation of its own, and the one current at its launch is in every copy taken before it, so a catalog naming a copy, another project or the renamed project is refused with a step that works: rerun without ``--catalog`` while a later run's project stands where it launched, else move the project back and recover it there."""
+    """A run killed before its claim leaves no generation of its own, and the one current at its launch is in every copy taken before it, so a catalog naming a copy, another project or the renamed project is refused with a step that works: rerun without ``--catalog`` while a later run's project stands where it launched, else move the project back and recover it there, where a first run, which left no tree, is recovered once its empty directory says so."""
     config, registry, store, handle = _stage_killed_run(tmp_path, later=later)
     project, renamed = config.parent, tmp_path / "proj-renamed"
     shutil.copytree(project, tmp_path / "copy")
@@ -1877,6 +1877,8 @@ def test_recover_run_sends_a_run_killed_before_its_claim_back_to_where_it_launch
         texts[elsewhere] = " ".join(refused.output.split())
     unrecorded = not store.status_path(handle.run_id).exists()
     renamed.rename(project)
+    if not later:
+        (project / "runs" / "t").mkdir(parents=True)
     recovered = recover_run_cli(
         registry.state_dir, handle.run_id, confirm=True, catalog=registry.catalog_path
     )

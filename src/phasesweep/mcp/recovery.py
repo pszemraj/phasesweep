@@ -430,12 +430,12 @@ def _run_tree_stands(config: Experiment, handle: RunHandle, needs: _RecoveryNeed
 
     A confirmed pass locks the tree it settles, and the lock creates a missing root, which
     would leave an empty tree where the run's tree stood, taken by later commands for its
-    original. A missing root is refused when anything shows a tree stood there: a dangling link
-    on its path (:func:`unreachable_launch_path`), a journal holding trials run in it
-    (:func:`refuse_missing_tree`), the generation current at the run's launch, or trainer
-    cleanup the run's status leaves unconfirmed. Without any of them the runner stopped before
-    it created the tree, which is then neither locked nor created, and the ledger is read only
-    for its refusals of studies a missing tree cannot hold.
+    original. A missing root is refused here when something shows a tree stood there: a
+    dangling link on its path (:func:`unreachable_launch_path`), a journal holding trials run
+    in it (:func:`refuse_missing_tree`), the generation current at the run's launch, or
+    trainer cleanup the run's status leaves unconfirmed. Otherwise the tree is neither locked
+    nor created, the ledger is read for its refusals of studies a missing tree cannot hold,
+    and a run that still needs cleanup is refused after them (:func:`_missing_tree`).
 
     :param Experiment config: The run's config, addressing its tree where it is now.
     :param RunHandle handle: The run being recovered.
@@ -443,8 +443,7 @@ def _run_tree_stands(config: Experiment, handle: RunHandle, needs: _RecoveryNeed
     :raises RunRecoveryError: The root is missing and something shows a tree stood there.
     :return bool: Whether the root stands, so a confirmed pass takes the experiment lock.
     """
-    root = _artifact_root_identity(config)
-    if Path(root).is_dir():
+    if Path(_artifact_root_identity(config)).is_dir():
         return True
     try:
         unreachable = unreachable_launch_path(config)
@@ -454,17 +453,34 @@ def _run_tree_stands(config: Experiment, handle: RunHandle, needs: _RecoveryNeed
     except PhaseSweepError as exc:
         raise RunRecoveryError.rewrap(exc, str(exc)) from None
     if handle.prior_generation_id is not None or needs.terminal_cleanup_uncertain:
-        raise RunRecoveryError(
-            f"Run {handle.run_id}'s artifact tree {root} is missing.",
-            action=OperatorAction.RESTORE_TREE,
-            remediation=(
-                f"Move the tree back, or set `workdir` in the config of catalog entry "
-                f"{handle.experiment_id!r} to the directory that holds it now and rerun with "
-                f"`--catalog` naming that catalog. If the tree was deleted, create the empty "
-                f"directory {root} and rerun."
-            ),
-        )
+        raise _missing_tree(config, handle)
     return False
+
+
+def _missing_tree(config: Experiment, handle: RunHandle) -> RunRecoveryError:
+    """Build the refusal of a run whose cleanup needs a tree that is not where its config names it.
+
+    A runner killed mid-sweep leaves its attempts and RUNNING trials in its tree and nothing
+    in the state directory that tells a tree that then moved from one it never created.
+    Clearing such a run would let the next launch train the moved tree's finished trials again
+    in a new one, so the operator says which it is: the tree's place now, or the empty
+    directory of a run that never created one or lost it.
+
+    :param Experiment config: The run's config, addressing a root that does not stand.
+    :param RunHandle handle: The run being recovered.
+    :return RunRecoveryError: The refusal, with a step for each cause.
+    """
+    root = _artifact_root_identity(config)
+    return RunRecoveryError(
+        f"Run {handle.run_id}'s artifact tree {root} is missing.",
+        action=OperatorAction.RESTORE_TREE,
+        remediation=(
+            f"Move the tree back, or set `workdir` in the config of catalog entry "
+            f"{handle.experiment_id!r} to the directory that holds it now and rerun with "
+            f"`--catalog` naming that catalog. If the run never created the tree or it was "
+            f"deleted, create the empty directory {root} and rerun."
+        ),
+    )
 
 
 def _entry_holding_run(
@@ -897,9 +913,10 @@ def _recover_trial_evidence(
     :param _RecoveryNeeds needs: Decisions indicating whether trial cleanup is required.
     :param bool confirm: Reconcile registered attempts and trials when true; otherwise inspect
         the corresponding evidence for the preflight report.
-    :param bool tree_stands: The run's tree stands where ``config`` names it; otherwise its
-        runner stopped before creating it (:func:`_run_tree_stands`).
-    :raises RunRecoveryError: Required studies are unavailable or evidence cannot support cleanup.
+    :param bool tree_stands: The run's tree stands where ``config`` names it
+        (:func:`_run_tree_stands`).
+    :raises RunRecoveryError: Required studies are unavailable, evidence cannot support cleanup,
+        or the run needs cleanup and its tree is missing.
     :return _CleanupEvidence: Cleanup counts, run-attributable evidence, and registered attempts
         to retire.
     """
@@ -912,8 +929,7 @@ def _recover_trial_evidence(
     active_report = recovery.report
     evidence = _CleanupEvidence(reaped_ids, reaped_locations, recovery)
     # Only a standing tree is locked. Without one the ledger is still read for its refusals,
-    # which leave nothing to settle there (:func:`_run_tree_stands`), but neither repaired nor
-    # handed to MLflow delivery, whose records would live in the tree.
+    # but neither repaired nor handed to MLflow delivery, whose records would live in the tree.
     locked = confirm and tree_stands
     # The attempts the runner's terminal report named cleanup-uncertain.
     causal_attempt_ids = set(terminal.get("uncertain_attempt_ids") or ()) if terminal else set()
@@ -921,6 +937,10 @@ def _recover_trial_evidence(
     loaded_studies: dict[str, tuple[optuna.Study, ...]] = {}
     if needs.cleanup_needed:
         ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=locked)
+        if not tree_stands:
+            # The ledger names no other tree, and the attempts this cleanup reads are in the
+            # run's own.
+            raise _missing_tree(config, handle)
         recovery.registry()
         evidence.registered_attempts_reconciled = len(recovery.registered)
         # Preflight cannot know which entries a confirmed pass will reap, so every registered
