@@ -55,8 +55,8 @@ Before allocating the first trial, PhaseSweep resolves the experiment and binds 
 
 PhaseSweep records the address and resolved experiment ID in `<workdir>/<experiment>/tracking/source.json`. To continue the study after a change, keep the same experiment and its recorded runs.
 
-- Switch between `experiment_name` and the matching `experiment_id` freely. If the selector resolves to another experiment, use the recorded ID in the diagnostic.
-- A new `tracking_uri` works if the server can find a recorded run. The same check applies at an unchanged address because restarting the server in another directory can open an empty database. If the run is missing, serve the original store and retry. Recovery and re-reads keep finished training pending until the server can find it.
+- Switching between `experiment_name` and the matching `experiment_id` keeps the study. If the selector resolves to another experiment, use the recorded ID in the diagnostic.
+- Once a generation has a bound summary run, PhaseSweep checks for the most recently bound summary in that experiment. This applies even at an unchanged `tracking_uri` because restarting the server in another directory can open an empty database. A new address works if it serves the same store. If the run is missing, serve the original store and retry. Recovery and re-reads keep finished training pending until the server can find it.
 - A new `run_mode` applies to new attempts. Each existing run keeps its original ownership. Retries use the current polling settings. If the config no longer uses MLflow, recovery of finished training still uses the launching config's address and polling settings.
 
 Give the `mlflow` block precedence by leaving `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_ID`, and `MLFLOW_EXPERIMENT_NAME` out of `env`. If present, they must match the block, including its choice of experiment selector. When you change the selector or address, update or remove those duplicate values too. They do not bind the study to the old name or address. HTTP(S) comparison ignores scheme and host case and trailing slashes. Leave `MLFLOW_RUN_ID` to PhaseSweep.

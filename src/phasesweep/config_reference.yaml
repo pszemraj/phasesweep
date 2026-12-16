@@ -252,8 +252,8 @@ phases: list[object] (required)
     allow_incomplete_on_timeout: bool = false
 
     # ---------- Phase gates ----------
-    # Gates run after the trainer exits 0 and the objective and every constraint were read, in that order.
-    # Every gate runs and failures are joined into one message. A failed gate fails the attempt, even one a violated constraint already made infeasible.
+    # After exit 0, PhaseSweep reads the objective, then constraints, then gates in order. It reports gate failures together, even for an infeasible attempt.
+    # A phase or run deadline stops the remaining checks. With persistent storage the next run reads the finished trainer's results.
 
     # Hard checks on the attempt's evidence, selected by type. Each item is one gate.
     gates: list[artifact_size | json_equals | json_scalar_bound | mlflow_required | required_file | sha256 | wandb_summary_required] = []
@@ -371,7 +371,7 @@ override_format: "yaml_file" | "argparse" | "hydra" | "json_file" = "yaml_file"
 # Where the study ledger lives: null in memory, auto at <workdir>/<experiment>/study.journal, or a journal:///PATH file. Other URLs, such as SQLite, fail.
 # Three slashes start a relative path and four an absolute one, as in journal:///./runs/s.journal and journal:////tmp/s.journal. ~ expands after three slashes.
 # The scheme is lowercase journal and the URL names a file. A ? or # in the URL, or in a relative path's config directory, fails config load, so use auto then.
-# Warning: null cannot resume or top up a later invocation, and nothing it interrupts reruns. Every invocation runs the whole n_trials again.
+# Warning: null starts each phase it runs from scratch. --from-phase can still reuse published winners of earlier phases.
 storage: string | null = null
 
 # Directory for per-experiment generations, attempt directories, logs and winner files. Write . for the config file's directory; "" fails config load.
@@ -427,7 +427,7 @@ observe: list[object] = []
 # Native MLflow integration on one existing experiment: the source of the objective's metrics and the destination of PhaseSweep's result projections.
 # Requires: metric.extractor of type mlflow, and no W&B reader or gate anywhere. Local constraints and gates stay allowed.
 # Requires: the phasesweep[mlflow] extra, and credentials with write access in both the controller and the trainer environment.
-# Warning: validate and run --dry-run check neither the credentials nor the experiment. Each phase with trials left checks both before its first trial.
+# Warning: validate and run --dry-run do not contact MLflow. Launch checks the experiment and its recorded summary run even at an unchanged address.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md for run ownership, result delivery and sync-tracking.
 mlflow: object | null = null
   # MLflow tracking server: an http or https URL, databricks, or databricks://profile. Local file and sqlite URIs are rejected.
