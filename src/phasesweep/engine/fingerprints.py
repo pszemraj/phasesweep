@@ -52,6 +52,7 @@ from phasesweep.formats import (
 )
 from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
 from phasesweep.runtime.terminal import PhaseWarning, plural
+from phasesweep.tracking.models import MLFLOW_TARGET_ENV
 
 log = logging.getLogger(__name__)
 
@@ -513,7 +514,8 @@ def _trainer_core(experiment: Experiment, replaced: Collection[str]) -> JsonObje
     A ``trainer_config`` value an override replaces in every trial reaches no trainer, so it is
     left out and editing it changes nothing recorded. ``env`` leaves out every pass-through
     name, since the config declares its value never matters even when ``env`` sets it, as the
-    environment cohort does.
+    environment cohort does. When the MLflow block owns the target, matching entries in
+    ``env`` repeat the selector or address the launch check already resolves.
 
     The fragment is hashed into stored fingerprints, so changing its shape changes recorded hashes.
 
@@ -522,13 +524,15 @@ def _trainer_core(experiment: Experiment, replaced: Collection[str]) -> JsonObje
         (:func:`phasesweep.config.composition.replaced_keys`).
     :return JsonObject: The payload fragment.
     """
-    passthrough = set(experiment.execution.effective_passthrough_env())
+    excluded = set(experiment.execution.effective_passthrough_env())
+    if experiment.mlflow is not None:
+        excluded.update(MLFLOW_TARGET_ENV)
     core = {
         "trial_command": experiment.trial_command,
         "trainer_config": without_replaced(experiment.trainer_config, replaced),
         "override_format": experiment.override_format,
         "env": {
-            name: value for name, value in sorted(experiment.env.items()) if name not in passthrough
+            name: value for name, value in sorted(experiment.env.items()) if name not in excluded
         },
         "execution": _execution_identity(experiment),
         "provenance": dict(sorted(experiment.provenance.items())),

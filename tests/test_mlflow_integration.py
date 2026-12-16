@@ -869,6 +869,33 @@ def test_the_experiment_selector_spelling_does_not_split_a_study(local_server, t
     assert sync_tracking(by_id)["pending"] == 0
 
 
+def test_a_renamed_experiment_continues_when_env_repeats_the_target(local_server, tmp_path):
+    """The printed selector fix works even when env repeated the original experiment name."""
+    from phasesweep.engine.errors import TrackingTargetUnavailableError
+
+    uri, client, experiment_id, _process = local_server
+    name = client.get_experiment(experiment_id).name
+    config = _addressed_experiment(tmp_path, 1, tracking_uri=uri, experiment_name=name).model_dump()
+    config["env"] = {"MLFLOW_EXPERIMENT_NAME": name, "MLFLOW_TRACKING_URI": uri}
+    original = Experiment.model_validate(config)
+    run_experiment(original)
+    [first] = _attempt_runs(original)
+    client.rename_experiment(experiment_id, name + "-renamed")
+    config["phases"][0]["n_trials"] = 2
+    with pytest.raises(TrackingTargetUnavailableError) as refused:
+        run_experiment(Experiment.model_validate(config))
+    assert f"mlflow.experiment_id: '{experiment_id}'" in refused.value.remediation
+
+    config["mlflow"].update(experiment_name=None, experiment_id=experiment_id)
+    config["env"] = {"MLFLOW_EXPERIMENT_ID": experiment_id}
+    corrected = Experiment.model_validate(config)
+    run_experiment(corrected)
+    assert read_status(original)["published_config_matches_current"] is True
+    runs = _attempt_runs(corrected)
+    assert len(runs) == 2 and runs[0] == first
+    assert read_status(corrected)["phases"][0]["trials"]["COMPLETE"] == 2
+
+
 def test_a_study_continues_across_a_run_mode_change(local_server, tmp_path):
     """Recorded runs keep the mode they were bound with, and new attempts use the configured one."""
     uri, client, experiment_id, _process = local_server
