@@ -208,12 +208,19 @@ def unreachable_launch_path(experiment: Experiment) -> PhaseSweepError | None:
             )
     journal = absent_tree_journal(experiment)
     if journal is not None:
+        # A `storage:` path that names the journal outright still names the old place after
+        # the project moved with its journal; one inside the tree under `auto` moves with it.
+        moved = (
+            ""
+            if experiment.storage == "auto"
+            else " if the journal moved with the project, set `storage:` to its new path;"
+        )
         return PhaseSweepError(
             f"Cannot use storage ledger: artifact root {_artifact_root_identity(experiment)} "
             f"was started with {journal}, which is missing.",
             action=OperatorAction.RESTORE_LEDGER,
-            remediation=f"Mount or restore what holds {journal}, then retry; if it was deleted, "
-            f"{FRESH_STUDY}.",
+            remediation=f"Mount or restore what holds {journal}, then retry;{moved} if it was "
+            f"deleted, {FRESH_STUDY}.",
         )
     return None
 

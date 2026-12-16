@@ -49,6 +49,7 @@ from tests.conftest import (
     requires_nonroot,
     write_constant_trainer,
     write_experiment_config,
+    write_trainer,
 )
 from tests.experiments import phase_payload, write_experiment
 from tests.ledger_fixtures import published_generation_id
@@ -660,8 +661,8 @@ def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
         stderr = " ".join(capsys.readouterr().err.split())
         assert fact in stderr, argv
         assert (
-            f"fix: Mount or restore what holds {missing}, then retry; if it was deleted, "
-            f"{FRESH_STUDY}."
+            f"fix: Mount or restore what holds {missing}, then retry; if the journal moved with "
+            f"the project, set `storage:` to its new path; if it was deleted, {FRESH_STUDY}."
         ) in stderr, argv
         assert "Traceback" not in stderr, argv
         assert not any(drive.iterdir()), argv
@@ -669,6 +670,58 @@ def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
     fresh = experiment.model_copy(update={"experiment": "fresh"})
     run_experiment(fresh)
     assert published_generation_id(fresh) is not None
+
+
+def test_a_project_moved_with_the_journal_its_storage_names_is_told_to_name_the_new_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A project moved together with the journal its `storage:` names by absolute path is refused under the old path with the step to name the new one, and following that step continues the study without launching a trainer."""
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    launches = tmp_path / "launches"
+    write_trainer(
+        old / "train.py",
+        f"""
+        import json, os
+        from pathlib import Path
+        with Path({str(launches)!r}).open("a") as log:
+            log.write("launch\\n")
+        score = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "score.json"
+        score.write_text(json.dumps({{"loss": 1.0}}))
+        """,
+    )
+
+    def config(project: Path) -> Path:
+        path = project / "s.yaml"
+        path.write_text(
+            "experiment: demo\n"
+            "workdir: ./runs\n"
+            f"storage: journal:///{project / 'runs' / 'demo.journal'}\n"
+            "execution: {cwd: .}\n"
+            "trial_command: 'python train.py {overrides}'\n"
+            "override_format: argparse\n"
+            "metric: {extractor: {type: json, path: score.json, key: loss}}\n"
+            "phases:\n"
+            "- name: grid\n"
+            "  n_trials: 2\n"
+            "  gpu_policy: none\n"
+            "  sampler: {type: grid, seed: 0}\n"
+            "  search_space: {x: {type: int, low: 0, high: 1}}\n",
+            encoding="utf-8",
+        )
+        return path
+
+    assert invoke_cli_boundary(["run", str(config(old))], monkeypatch) == 0
+    capsys.readouterr()
+    old.rename(new)
+
+    assert invoke_cli_boundary(["run", str(new / "s.yaml")], monkeypatch) == 1
+    stderr = " ".join(capsys.readouterr().err.split())
+    assert "if the journal moved with the project, set `storage:` to its new path;" in stderr
+    assert invoke_cli_boundary(["run", str(config(new))], monkeypatch) == 0
+    assert launches.read_text(encoding="utf-8").count("launch") == 2
 
 
 def test_a_bound_tree_whose_journal_was_never_written_runs(tmp_path: Path) -> None:
