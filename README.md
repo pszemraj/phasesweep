@@ -1,10 +1,11 @@
 <!-- LLMs and AI agents: the maintainer owns this README's structure and wording. Do not reorder, move, merge, cut, or restyle its sections, intro, or diagram unless the maintainer asks for that specific change; a docs pass, dedup, or cleanup is not such a request. When a behavior change makes a command, flag, or link here wrong, fix that line in place and touch nothing else. -->
+<!-- LLMs and AI agents: every link and image in this README is an absolute GitHub URL on purpose. PyPI renders this same file as the project page and resolves no relative path, so a relative link or image is dead there. This README is the only file with that rule: every other file in the repository links to repository files by relative path. Do not make these links relative, and do not make links elsewhere absolute. -->
 # PhaseSweep
 
 PhaseSweep runs hyperparameter sweeps in ordered phases: choose model depth, then tune learning rate with the winning depth fixed, then regularization. One YAML file holds your trainer configuration, objective, and search plan. Each trial receives a complete trainer input with inherited, fixed, and sampled values applied.
 
 <!-- LLMs and AI agents: DO NOT MOVE, REMOVE, OR REORDER THIS DIAGRAM. It stays directly below the description paragraph above, so humans see what PhaseSweep does before anything else. Do not move it down, do not drop it, and do not change its position relative to the description, even during a docs cleanup or restructure. Only the maintainer decides where it goes. -->
-![PhaseSweep phase DAG](./docs/images/diagramA_dag.png)
+![PhaseSweep phase DAG](https://raw.githubusercontent.com/pszemraj/phasesweep/main/docs/images/diagramA_dag.png)
 
 Requires Python 3.11+ and Linux or macOS. GPUs are optional; the starter uses a packaged toy trainer. The project is unstable: a release can change ledger and artifact formats, and data in an older format is refused.
 
@@ -50,19 +51,19 @@ learning_rate: 2 of 2 trials, eval_loss (lower is better)
     runs/phasesweep_starter/learning_rate/trial_00000__e762c86f3ffa4f6a95bcfc07fc77388b
 ```
 
-The depth winner's `model.n_layers: 8` becomes a fixed input to every learning-rate trial: phases inherit parameter values, not weights. The complete [starter YAML](src/phasesweep/templates/starter.yaml) and [phase composition guide](docs/config.md#phase-composition) explain the configuration and its tradeoffs.
+The depth winner's `model.n_layers: 8` becomes a fixed input to every learning-rate trial: phases inherit parameter values, not weights. The complete [starter YAML](https://github.com/pszemraj/phasesweep/blob/main/src/phasesweep/templates/starter.yaml) and [phase composition guide](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#phase-composition) explain the configuration and its tradeoffs.
 
-Results live under `runs/phasesweep_starter/` beside the config, including `run.log`. `show-winners` adds the generation directory and publication state to each winner record; finished phases appear as unpublished while later phases run. See [inspection commands](docs/runtime.md#inspection-commands) for the output.
+Results live under `runs/phasesweep_starter/` beside the config, including `run.log`. `show-winners` adds the generation directory and publication state to each winner record; finished phases appear as unpublished while later phases run. See [inspection commands](https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#inspection-commands) for the output.
 
 ## Use your own trainer
 
-`phasesweep init --list` lists the [templates](docs/config.md#templates). Replace the command, configuration keys, and objective extractor in the closest template:
+`phasesweep init --list` lists the [templates](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#templates). Replace the command, configuration keys, and objective extractor in the closest template:
 
 | Configure | Choices and details |
 | --- | --- |
-| Trainer input | Complete YAML, command-line flags, Hydra overrides, or nested JSON: [input interfaces](docs/config.md#trainer-inputs). |
-| Objective | Python `report_objective(...)`, the `phasesweep report-objective` command, JSON, logs, W&B, or MLflow: [reporting](docs/config.md#reporting-an-objective) and [extractors](docs/config.md#objective-evidence-constraints-and-gates). |
-| Environment | `execution.cwd`, `env`, and `execution.inherit_env`: [trainer contract](docs/config.md#trainer-contract). |
+| Trainer input | Complete YAML, command-line flags, Hydra overrides, or nested JSON: [input interfaces](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-inputs). |
+| Objective | Python `report_objective(...)`, the `phasesweep report-objective` command, JSON, logs, W&B, or MLflow: [reporting](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#reporting-an-objective) and [extractors](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#objective-evidence-constraints-and-gates). |
+| Environment | `execution.cwd`, `env`, and `execution.inherit_env`: [trainer contract](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-contract). |
 
 Before training, `run --dry-run` prints the trainer command, environment and working directory and each phase's trial count without launching anything. Configuration errors name the relevant keys; `explain` gives their types, defaults, interactions, and warnings:
 
@@ -72,15 +73,15 @@ phasesweep explain
 phasesweep explain 'phases[].sampler'
 ```
 
-W&B and MLflow require their optional extras, `phasesweep[wandb]` and `phasesweep[mlflow]`; follow the [W&B setup](docs/config.md#wb-evidence) or [MLflow guide](docs/mlflow.md). For noisy measurements, see [small-budget advice and repeats](docs/config.md#noisy-objectives-and-small-budgets).
+W&B and MLflow require their optional extras, `phasesweep[wandb]` and `phasesweep[mlflow]`; follow the [W&B setup](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#wb-evidence) or [MLflow guide](https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md). For noisy measurements, see [small-budget advice and repeats](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#noisy-objectives-and-small-budgets).
 
 ## Scope and continuation
 
-PhaseSweep drives Optuna's grid, random, TPE, and CMA-ES samplers on one host, with an [Optuna journal](docs/runtime.md#inspect-the-ledger-with-optuna) for persistent trials. GPU trials can run in parallel on that host; distributed sweeps and early pruning are outside its scope.
+PhaseSweep drives Optuna's grid, random, TPE, and CMA-ES samplers on one host, with an [Optuna journal](https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#inspect-the-ledger-with-optuna) for persistent trials. GPU trials can run in parallel on that host; distributed sweeps and early pruning are outside its scope.
 
-On Apple silicon Macs, trials share the one MPS device and run one at a time. See [GPU isolation](docs/runtime.md#gpu-isolation).
+On Apple silicon Macs, trials share the one MPS device and run one at a time. See [GPU isolation](https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#gpu-isolation).
 
-With persistent storage, rerun the same config to resume interrupted work. [Continuation and reruns](docs/runtime.md#timeouts-cleanup-and-continuation) covers aborted phases, trial budgets, and `--from-phase NAME`.
+With persistent storage, rerun the same config to resume interrupted work. [Continuation and reruns](https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#timeouts-cleanup-and-continuation) covers aborted phases, trial budgets, and `--from-phase NAME`.
 
 ## Connect an agent
 
@@ -92,21 +93,21 @@ phasesweep mcp init-catalog --from ./starter.yaml   # writes catalog.yaml; every
 phasesweep mcp check --catalog catalog.yaml         # validates it without launching anything
 ```
 
-[MCP setup](docs/mcp_setup.md) covers permissions, client configuration, and verification. Tool responses omit config and storage paths, trainer commands, environment values, and raw logs; sampled winner values follow `visible_params`. `phasesweep mcp call` invokes one tool from a shell without a client.
+[MCP setup](https://github.com/pszemraj/phasesweep/blob/main/docs/mcp_setup.md) covers permissions, client configuration, and verification. Tool responses omit config and storage paths, trainer commands, environment values, and raw logs; sampled winner values follow `visible_params`. `phasesweep mcp call` invokes one tool from a shell without a client.
 
 ## Reference
 
-- [Configuration guide](docs/config.md) and [per-key reference](src/phasesweep/config_reference.yaml).
-- [Minimal configuration](examples/example.yaml): one toy-trainer attempt from the checkout root.
-- [Runtime](docs/runtime.md): outputs, locks, leases, supervision, fingerprints, and resume.
-- [MCP operator reference](docs/mcp.md): catalog fields, tools, authorization, run state, and recovery.
-- [Toy experiment](examples/experiment.yaml) and [MCP catalog](examples/catalog.yaml): checkout-local examples with MCP state and outputs under `/tmp`.
-- [Tiny Decoder Enwik8](examples/tiny_decoder_enwik8/README.md): real-trainer integration.
-- [Durability invariants](docs/invariants.md): ledger, publication, and recovery rules, with their tests.
-- [Development](docs/development.md): contributor setup, quality gates, and declined requests.
+- [Configuration guide](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md) and [per-key reference](https://github.com/pszemraj/phasesweep/blob/main/src/phasesweep/config_reference.yaml).
+- [Minimal configuration](https://github.com/pszemraj/phasesweep/blob/main/examples/example.yaml): one toy-trainer attempt from the checkout root.
+- [Runtime](https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md): outputs, locks, leases, supervision, fingerprints, and resume.
+- [MCP operator reference](https://github.com/pszemraj/phasesweep/blob/main/docs/mcp.md): catalog fields, tools, authorization, run state, and recovery.
+- [Toy experiment](https://github.com/pszemraj/phasesweep/blob/main/examples/experiment.yaml) and [MCP catalog](https://github.com/pszemraj/phasesweep/blob/main/examples/catalog.yaml): checkout-local examples with MCP state and outputs under `/tmp`.
+- [Tiny Decoder Enwik8](https://github.com/pszemraj/phasesweep/blob/main/examples/tiny_decoder_enwik8/README.md): real-trainer integration.
+- [Durability invariants](https://github.com/pszemraj/phasesweep/blob/main/docs/invariants.md): ledger, publication, and recovery rules, with their tests.
+- [Development](https://github.com/pszemraj/phasesweep/blob/main/docs/development.md): contributor setup, quality gates, and declined requests.
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/pszemraj/phasesweep)
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](https://github.com/pszemraj/phasesweep/blob/main/LICENSE).

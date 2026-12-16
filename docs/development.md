@@ -128,7 +128,7 @@ For a persisted format change, follow the [ledger fixture regeneration procedure
 
 ## PyPI releases
 
-Use relative paths for repository files and images, including the [README](../README.md) diagram. These links resolve in a checkout and on GitHub. PyPI renders the same README and may leave them unresolved.
+Use relative links for repository files in Markdown, with one exception. The root [README](../README.md) also supplies the package description on PyPI, which resolves no relative path, so its links to repository files and its phase diagram use absolute GitHub URLs. The [public metadata tests](../tests/test_public_metadata.py) require README link targets that do not depend on a checkout and keep the diagram directly below the introduction.
 
 Versions come from Git tags through setuptools-scm. The [`publish.yml` workflow](../.github/workflows/publish.yml) builds one wheel and one source distribution from the commit recorded by a published GitHub Release. The build restricts setuptools-scm's Git tag selection to that release's tag, so other tags on the same commit cannot determine the package version. It requires a stable `v`-prefixed PEP 440 tag whose commit is contained in `main`, then checks that both distributions contain the tag's normalized version and the project name `phasesweep`. GitHub prereleases are skipped, and prerelease version tags are rejected even for normal GitHub Releases.
 

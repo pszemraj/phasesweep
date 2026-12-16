@@ -142,18 +142,24 @@ def test_mcp_ssh_guide_checks_logind_user_overrides() -> None:
     } <= set(shlex.split(command))
 
 
-def test_readme_links_to_repository_files_are_relative() -> None:
-    """README links and images follow the same checkout as the source."""
+def test_readme_links_do_not_depend_on_a_checkout_path() -> None:
+    """README links and images are absolute URLs, since PyPI renders the file and resolves no relative path; one into this repository names a file the checkout has."""
     readme = PYPROJECT_PATH.parent / _pyproject()["project"]["readme"]
     targets = re.findall(r"\]\(([^)]+)\)", readme.read_text(encoding="utf-8"))
     assert targets
+    in_repository = {
+        "github.com": "/pszemraj/phasesweep/blob/main/",
+        "raw.githubusercontent.com": "/pszemraj/phasesweep/main/",
+    }
+    checked = 0
     for target in targets:
         link = urlsplit(target)
-        if link.hostname in {"github.com", "raw.githubusercontent.com"}:
-            assert not link.path.startswith("/pszemraj/phasesweep/"), target
-        if not link.scheme and link.path:
-            assert not Path(link.path).is_absolute(), target
-            assert (readme.parent / link.path).exists(), target
+        assert target.startswith("#") or link.scheme, target
+        prefix = in_repository.get(link.hostname or "")
+        if prefix is not None and link.path.startswith(prefix):
+            assert (readme.parent / link.path.removeprefix(prefix)).exists(), target
+            checked += 1
+    assert checked, "no README link into the repository was checked"
 
 
 def test_mcp_state_guide_distinguishes_marker_damage_from_a_format_change() -> None:
