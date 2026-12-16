@@ -261,7 +261,7 @@ def test_a_passed_json_gate_stands_when_another_gate_forced_a_retry(tmp_path: Pa
         trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
         retry = (trial / "strict.json").exists()
         if not retry:
-            (trial / "common.json").write_text(json.dumps({"ok": x != 1}))
+            (trial / "common.json").write_text(json.dumps({"ok": x != 1, "margin": 0.0}))
         (trial / "strict.json").write_text(json.dumps({"score": int(x != 0 or retry)}))
         print("loss=", 2 if retry else 0 if x == 0 else 1)
         """,
@@ -282,7 +282,8 @@ def test_a_passed_json_gate_stands_when_another_gate_forced_a_retry(tmp_path: Pa
         )
 
     original, copied, pruned = (tmp_path / name for name in ("original", "copied", "pruned"))
-    both = [_COMMON, _score(0.5)]
+    margin = JsonEqualsGate(type="json_equals", path="common.json", key="margin", value=0.0)
+    both = [_COMMON, margin, _score(0.5)]
     run_experiment(reading(original, 3, both))
     assert run_experiment(reading(original, 5, both))["p"].params == {"x": 2}
     shutil.copytree(original, copied)
@@ -291,10 +292,12 @@ def test_a_passed_json_gate_stands_when_another_gate_forced_a_retry(tmp_path: Pa
         reading(pruned, 5, both), planned=lambda plan: None, deleted=lambda path, size: None
     )
     assert [entry.params for entry in plan.deletions] == [{"x": 0}]
-    winner = run_experiment(reading(copied, 5, [_COMMON]))["p"]
+    # Both spellings of zero pass the same gate.
+    kept = [_COMMON, margin.model_copy(update={"value": -0.0})]
+    winner = run_experiment(reading(copied, 5, kept))["p"]
     assert (winner.params, winner.metric) == ({"x": 0}, 0)
     # The saved pass for a boolean cannot satisfy an integer comparison.
     with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
         run_experiment(reading(copied, 5, [_COMMON.model_copy(update={"value": 1})]))
     with pytest.raises(TrialEvidenceMissingError, match="would select trial .* is gone"):
-        run_experiment(reading(pruned, 5, [_COMMON]))
+        run_experiment(reading(pruned, 5, kept))
