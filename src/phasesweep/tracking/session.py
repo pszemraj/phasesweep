@@ -749,8 +749,8 @@ def _resolve_source(
 
     This is the one check of "same MLflow target". The selector's spelling and ``run_mode``
     are not part of it: a selector is the same experiment when it resolves to the recorded
-    experiment ID, and an address that differs from the recorded one is the same server when a
-    run the tree recorded is found there. ``source.json`` then records the configured address.
+    experiment ID. A local server can restart on the same port with another database, so
+    the store must still hold a run the tree recorded, even at the same address.
 
     :param Experiment experiment: MLflow-backed experiment.
     :param str generation_id: Current invocation identity.
@@ -765,11 +765,9 @@ def _resolve_source(
     with _PARENT_LOCK:
         recorded = _read_source(experiment)
         request: ResolveAction = {"action": "resolve"}
-        witness = None
-        if _moved(recorded, settings.tracking_uri):
-            witness = _recorded_run(experiment)
-            if witness is not None:
-                request["witness"] = witness
+        witness = _recorded_run(experiment)
+        if witness is not None:
+            request["witness"] = witness
         try:
             resolved = call_tracking(experiment, generation_id, request, environment, deadline)
         except OperationRejectedError as exc:
@@ -786,6 +784,12 @@ def _resolve_source(
             ) from exc
         experiment_id = json_required(resolved["experiment_id"], str, label="experiment_id")
         if witness is not None and resolved.get("witness_found") is not True:
+            if settings.tracking_uri == witness["tracking_uri"]:
+                raise TrackingTargetUnavailableError(
+                    f"MLflow at {settings.tracking_uri!r} no longer holds recorded run "
+                    f"{witness['run_id']}.",
+                    remediation="Serve the MLflow store that holds this experiment's runs and retry.",
+                )
             raise TrackingTargetUnavailableError(
                 f"MLflow at {settings.tracking_uri!r} does not hold run {witness['run_id']}, "
                 f"which this experiment recorded at {witness['tracking_uri']!r}, so it is "
@@ -837,34 +841,8 @@ def _read_source(experiment: Experiment) -> SourceRecord | None:
     }
 
 
-def target_moved(experiment: Experiment) -> bool:
-    """Tell whether the configured MLflow address differs from where the tree's runs were found.
-
-    :param Experiment experiment: MLflow-backed experiment.
-    :raises OSError: ``source.json`` cannot be read.
-    :raises ValueError: ``source.json`` does not use the current format.
-    :return bool: Whether a recorded address exists and differs, so a target check must
-        look a recorded run up before anything acts on the configured experiment.
-    """
-    assert experiment.mlflow is not None
-    return _moved(_read_source(experiment), experiment.mlflow.tracking_uri)
-
-
-def _moved(recorded: SourceRecord | None, configured: str) -> bool:
-    """Tell whether ``source.json`` records another address than the configured one.
-
-    An address spelled differently may reach the same server; this only says a recorded run
-    must be looked up there before the address is trusted.
-
-    :param SourceRecord | None recorded: The tree's ``source.json``, if written.
-    :param str configured: The configured ``tracking_uri``.
-    :return bool: Whether a recorded address exists and differs.
-    """
-    return recorded is not None and recorded["tracking_uri"] != configured
-
-
 def _recorded_run(experiment: Experiment) -> RunBinding | None:
-    """Pick a run the tree recorded, to look up at a configured address that differs.
+    """Pick a run the tree recorded to identify its MLflow store.
 
     :param Experiment experiment: MLflow-backed experiment.
     :raises OSError: A summary binding cannot be read.

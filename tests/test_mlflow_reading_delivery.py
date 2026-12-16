@@ -283,7 +283,7 @@ def test_sync_checks_the_target_before_binding_a_summary(
             raise OperationRejectedError("MLflow experiment is missing or deleted.")
         if failure == "no-answer":
             raise OperationUnavailableError("MLflow did not answer.")
-        return {"experiment_id": "2"}
+        return {"experiment_id": "2", "witness_found": True}
 
     with monkeypatch.context() as target:
         target.setattr(session, "request_operation", check_target)

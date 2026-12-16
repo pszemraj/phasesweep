@@ -919,6 +919,42 @@ def test_another_address_of_the_same_server_continues_and_another_server_is_refu
     assert read_status(moved)["phases"][0]["trials"]["COMPLETE"] == 2
 
 
+def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials(
+    offline_server, migrated_store, tmp_path
+):
+    """A second store with the same experiment ID cannot take a top-up or fail a re-read."""
+    from phasesweep.engine.errors import TrackingTargetUnavailableError
+
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+    first = _addressed_experiment(tmp_path, 1, tracking_uri=uri, experiment_name=name)
+    winner = run_experiment(first)["depth"]
+    more = _addressed_experiment(tmp_path, 2, tracking_uri=uri, experiment_name=name)
+    config = first.model_dump(mode="json")
+    config["metric"]["extractor"]["select"] = "min"
+    reread = Experiment.model_validate(config)
+    process.terminate()
+    process.wait(timeout=15)
+
+    port = urlsplit(uri).port
+    other = tmp_path / "other"
+    other.mkdir()
+    with mlflow_http_server(other, migrated_store, port=port) as (_, empty, _):
+        assert empty.create_experiment(name) == experiment_id
+        with pytest.raises(TrackingTargetUnavailableError, match="no longer holds recorded run"):
+            run_experiment(more)
+        with pytest.raises(TrackingTargetUnavailableError, match="serve the MLflow store"):
+            run_experiment(reread)
+        assert empty.search_runs([experiment_id]) == []
+
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    with mlflow_http_server(restored, tmp_path / "mlflow.db", port=port):
+        selected = run_experiment(reread)["depth"]
+        assert (selected.attempt_id, selected.metric) == (winner.attempt_id, winner.metric)
+        assert len(_attempt_runs(first)) == 1
+
+
 def _runs_as_recorded(client, experiment_id: str) -> dict[str, tuple[object, ...]]:
     """Return each run in the experiment as its status, end time, tags and metrics."""
     return {

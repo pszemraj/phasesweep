@@ -698,13 +698,8 @@ def test_worker_outcomes_reach_the_controller_as_distinct_exceptions(
 
 
 @pytest.mark.parametrize("configured", ["http://localhost:5000", "http://127.0.0.1:5001"])
-def test_a_recorded_run_missing_at_a_changed_address_is_unanswered(
-    tmp_path, monkeypatch, configured
-):
-    """A recorded run missing from a changed address leaves the read unanswered, naming both.
-
-    At the address it was recorded at, the same miss says the run is gone.
-    """
+def test_a_missing_recorded_run_leaves_capture_unanswered(tmp_path, monkeypatch, configured):
+    """A missing run can mean another store at either the same or a different address."""
     from mlflow.exceptions import MlflowException
     from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
 
@@ -728,14 +723,12 @@ def test_a_recorded_run_missing_at_a_changed_address_is_unanswered(
 
     response = mlflow_worker.respond(request)
 
+    assert response["status"] == "unavailable"
     if configured == binding["tracking_uri"]:
-        assert response == {
-            "status": "error",
-            "message": "MLflow capture failed (MlflowException: RESOURCE_DOES_NOT_EXIST); "
-            "the experiment or run no longer exists.",
-        }
+        assert response["message"].endswith(
+            "serve the MLflow store that holds this experiment's recorded runs."
+        )
     else:
-        assert response["status"] == "unavailable"
         assert response["message"].endswith(
             f"a run recorded at 'http://localhost:5000' is not on the server at {configured!r}; "
             "set `mlflow.tracking_uri` back to 'http://localhost:5000'."

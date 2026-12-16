@@ -1121,6 +1121,7 @@ def respond(request_path: Path) -> JsonObject:
         refused = next((e for e in error_chain(exc) if isinstance(e, ConnectionRefusedError)), None)
         not_found = code in {"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", 404}
         elsewhere = _recorded_elsewhere(request) if not_found else None
+        missing_capture = not_found and request["action"] == "capture"
         advice: str | None
         if refused is not None:
             cause = _failure_cause(refused)
@@ -1133,6 +1134,10 @@ def respond(request_path: Path) -> JsonObject:
                 f"a run recorded at {recorded!r} is not on the server at {configured!r}; "
                 f"set `mlflow.tracking_uri` back to {recorded!r}"
             )
+        elif missing_capture:
+            # A server restarted on the same port can be serving another database.
+            # An explicitly deleted run is a separate verdict in verify_remote.
+            advice = "serve the MLflow store that holds this experiment's recorded runs"
         elif not_found:
             advice = "the experiment or run no longer exists"
         elif code in {"INVALID_PARAMETER_VALUE", 400}:
@@ -1148,6 +1153,7 @@ def respond(request_path: Path) -> JsonObject:
         unanswered = (
             refused is not None
             or elsewhere is not None
+            or missing_capture
             or (isinstance(exc, RequestException) and exc.response is None)
             or (isinstance(exc, MlflowException) and code not in _ANSWERED_CODES)
         )

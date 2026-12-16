@@ -61,7 +61,6 @@ from phasesweep.tracking.session import (
     resolve_pending_creations,
     send_pending_text,
     summary_binding_path,
-    target_moved,
     tracking_root,
     write_record,
 )
@@ -1200,8 +1199,7 @@ def _deliver_outstanding(
     :param DeliveryTally tally: The delivery this pass belongs to.
     :param list[TrackingSyncRefusedError] errors: Collects local record failures.
     :param bool resolve: Check the target before the first request, for a caller that has not
-        checked it in this invocation, defaults to False. Without it the target is still checked
-        before a creation search when the address differs from the recorded one.
+        checked it in this invocation, defaults to False. A creation search always checks it.
     :param list[Path] | None own: A closing run's own saved records, defaults to None.
     :param bool published: The closing run ``skip`` names published its generation, defaults
         to False.
@@ -1233,9 +1231,9 @@ def _deliver_outstanding(
         environment = _environment_identity(experiment, experiment.phases[0].name).values
         experiment_id = None
         # A send reaches a recorded run by its ID and a summary creation checks the target
-        # itself, but a creation search acts on the configured experiment, so a moved address
-        # is checked for the tree's runs before one.
-        if resolve or (creations and target_moved(experiment)):
+        # itself, but a creation search acts on the configured experiment. A miss in
+        # another store would retire the intent even though the run exists.
+        if resolve or creations:
             owner = worker_generation or record_generation(creations[0])
             _, experiment_id = require_tracking_target(
                 experiment,
@@ -1549,7 +1547,7 @@ def sync_tracking(
     :raises TrackingSyncRefusedError: The config has no ``mlflow`` block, no deliveries exist,
         or a local record is unreadable.
     :raises TrackingTargetUnavailableError: The target check refused summary creation or a
-        creation search at a changed address.
+        creation search.
     :raises ArtifactRootConflictError: The tree records another owner or another format, or is
         a copy sharing what it writes or signals with its standing original; nothing is written.
     :raises StudySchemaMismatchError: The ledger holds unsupported study state; nothing is written.

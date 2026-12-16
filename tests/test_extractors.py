@@ -371,6 +371,7 @@ def test_wandb_worker_timeout_says_whether_the_run_answered(
         ("refused-context", True),
         ("denied", True),
         ("failed-run", False),
+        ("missing-run", True),
         ("deleted-run", False),
     ],
 )
@@ -411,8 +412,12 @@ def test_mlflow_capture_is_unreadable_only_when_mlflow_gave_no_answer(
             raise failure
         if server == "denied":
             raise MlflowException("private", error_code=databricks_pb2.PERMISSION_DENIED)
-        if server == "deleted-run":
+        if server == "missing-run":
             raise MlflowException("private", error_code=databricks_pb2.RESOURCE_DOES_NOT_EXIST)
+        if server == "deleted-run":
+            run = mlflow_run(binding)
+            run.info.lifecycle_stage = "deleted"
+            return run
         return mlflow_run(binding, status="FAILED")
 
     monkeypatch.setattr(

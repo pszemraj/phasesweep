@@ -153,8 +153,7 @@ class DeliveryRecord(TypedDict):
 class ResolveAction(TypedDict):
     """Controller request to resolve the configured experiment, and to look up ``witness``.
 
-    ``witness`` is a run the tree recorded at another address; the answer says whether the
-    configured server holds it.
+    The answer says whether the configured server holds the tree's recorded ``witness`` run.
     """
 
     action: Literal["resolve"]

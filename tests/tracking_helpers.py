@@ -13,11 +13,12 @@ import sys
 import threading
 import time
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
@@ -45,6 +46,9 @@ from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationOutcomeUnknownError, _capture
 from phasesweep.tracking.records import RunBinding, RunIdentity
 from tests.conftest import ManualClock, addressed_phase_study, console_script, install_manual_clock
+
+if TYPE_CHECKING:
+    from mlflow import MlflowClient
 
 # The suite opts MLflow out of usage telemetry in tests/conftest.py. The server takes the opt-out
 # whichever fixture starts first.
@@ -94,19 +98,23 @@ def die_with_parent():
 
 
 @contextmanager
-def mlflow_http_server(tmp_path, store):
+def mlflow_http_server(
+    tmp_path: Path, store: Path, *, port: int | None = None
+) -> Iterator[tuple[str, MlflowClient, subprocess.Popen[bytes]]]:
     """Serve MLflow on a free local port, with explicit SQLite and proxied artifact storage outside the tree.
 
     :param Path tmp_path: Directory for the store copy, the artifacts and ``server.log``.
     :param Path store: A migrated store from ``migrated_mlflow_store``.
+    :param int | None port: Reuse an earlier server's port, or choose a free one.
     :return: The server's URI, a client for it and its process.
     """
     from mlflow import MlflowClient
 
     shutil.copyfile(store, tmp_path / "mlflow.db")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    if port is None:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
     uri = f"http://127.0.0.1:{port}"
     with (tmp_path / "server.log").open("w") as log:
         process = subprocess.Popen(
@@ -346,6 +354,12 @@ def remote_mlflow_example(tmp_path, monkeypatch):
 
     def respond(request, **kwargs):
         if request["action"] == "resolve":
+            witness = request.get("witness")
+            if witness is not None:
+                return {
+                    "experiment_id": "1",
+                    "witness_found": witness["tracking_uri"] == request["settings"]["tracking_uri"],
+                }
             return {"experiment_id": "1"}
         if request["action"] == "create":
             return {**request["binding"], "run_id": "run-" + request["binding"]["attempt_id"]}
