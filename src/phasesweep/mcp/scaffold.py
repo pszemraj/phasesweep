@@ -110,9 +110,7 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
         root = xdg_home("XDG_STATE_HOME", Path.home() / ".local" / "state") / "phasesweep"
     state_dir = root / "mcp" / digest
     check_command = command_line("mcp", "check", "--catalog", str(output.resolve()))
-    catalog_docs = pin_documentation_links(
-        "https://github.com/pszemraj/phasesweep/blob/main/docs/mcp.md#the-catalog"
-    )
+    catalog_docs = pin_documentation_links("../../../docs/mcp.md#the-catalog")
     header = f"""\
 # MCP catalog scaffolded by `phasesweep mcp init-catalog`. Edit the entries, then run:
 #   {check_command}

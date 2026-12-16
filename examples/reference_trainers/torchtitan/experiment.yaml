@@ -1,4 +1,4 @@
-# Reference trainer: torchtitan's own Trainer (docs/development.md#reference-trainers).
+# Reference trainer: torchtitan's own Trainer (../../../docs/development.md#reference-trainers).
 # tests/test_reference_trainers.py runs it with --set workdir=<scratch>.
 
 experiment: torchtitan

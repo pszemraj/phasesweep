@@ -6,7 +6,7 @@ Field types, defaults and validation constraints are in [config_reference.yaml](
 
 ## Reference lookups
 
-The reference links to development docs. `phasesweep explain`, MCP `explain_config` and generated templates use the installed release tag, or `main` for development and editable installs.
+In a checkout, the reference and template links open the matching local guides. `phasesweep explain`, MCP `explain_config` and generated templates link to the installed release tag on GitHub, or to `main` for development and editable installs.
 
 `phasesweep explain` lists the top-level keys. Use `phasesweep explain --notes` for file-wide conventions and `phasesweep explain KEY` for the key's nested fields and applicable shared rules; a field of one variant, such as `phases[].gates[].metrics`, comes after that variant's `type` entry, which states what the variant requires. Configuration errors suggest relevant lookups, and `phasesweep explain` with an unknown key suggests the closest documented names. For example, asking about `phases[].observations` points to `observe` at the top level. MCP offers the same reference through [`explain_config`](mcp.md#tool-workflow).
 

@@ -142,13 +142,18 @@ def test_mcp_ssh_guide_checks_logind_user_overrides() -> None:
     } <= set(shlex.split(command))
 
 
-def test_readme_links_do_not_depend_on_a_checkout_path() -> None:
-    """Packaged README links and images retain their targets when rendered on PyPI."""
+def test_readme_links_to_repository_files_are_relative() -> None:
+    """README links and images follow the same checkout as the source."""
     readme = PYPROJECT_PATH.parent / _pyproject()["project"]["readme"]
     targets = re.findall(r"\]\(([^)]+)\)", readme.read_text(encoding="utf-8"))
     assert targets
     for target in targets:
-        assert target.startswith("#") or urlsplit(target).scheme, target
+        link = urlsplit(target)
+        if link.hostname in {"github.com", "raw.githubusercontent.com"}:
+            assert not link.path.startswith("/pszemraj/phasesweep/"), target
+        if not link.scheme and link.path:
+            assert not Path(link.path).is_absolute(), target
+            assert (readme.parent / link.path).exists(), target
 
 
 def test_mcp_state_guide_distinguishes_marker_damage_from_a_format_change() -> None:

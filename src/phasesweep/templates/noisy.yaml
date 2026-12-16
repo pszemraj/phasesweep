@@ -4,7 +4,7 @@
 # Compare eight log-spaced learning rates with one trial each. Use phasesweep status CONFIG --trials
 # or trials.csv to see whether nearby rates support the measured winner. Reading a trend assumes
 # a smooth response and similar noise across neighbors. For help deciding when to repeat a rate, see
-# https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#noisy-objectives-and-small-budgets
+# ../../../docs/config.md#noisy-objectives-and-small-budgets
 #
 # It runs as written on the packaged toy trainer, which adds seed noise when its config carries a
 # seed, so trainer_config pins seed 1. For your own trainer, replace trial_command, the

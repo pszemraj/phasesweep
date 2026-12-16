@@ -15,9 +15,7 @@ from phasesweep.config.search import CategoricalParam, FloatParam, IntParam
 from phasesweep.runtime.json import json_value
 from phasesweep.runtime.terminal import shell_word
 
-SET_SYNTAX = pin_documentation_links(
-    "Syntax: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#run-time-overrides"
-)
+SET_SYNTAX = pin_documentation_links("Syntax: ../../../docs/config.md#run-time-overrides")
 
 _INDEX = re.compile(r"[0-9]+")
 _SHOWN_LIMIT = 100

@@ -1,4 +1,4 @@
-# Reference trainer: raw PyTorch loop in the pattern of nanochat's base_train.py (docs/development.md#reference-trainers).
+# Reference trainer: raw PyTorch loop in the pattern of nanochat's base_train.py (../../../docs/development.md#reference-trainers).
 # tests/test_reference_trainers.py runs it with --set workdir=<scratch>.
 
 experiment: torch_loop

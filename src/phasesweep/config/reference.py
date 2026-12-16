@@ -25,7 +25,7 @@ _BRACKETS = re.compile(r"\[[^\]]*\]")
 _TAG = re.compile(r"\[type=[^\]]*\]")
 _TAG_NAME = re.compile(r"\[type=([^\]]*)\]")
 _MAP_KEY = "<key>"
-_DOC_URL = re.compile(r"https://github\.com/pszemraj/phasesweep/blob/[^/]+/")
+_DOC_ROOT = re.compile(r"(?:\.\./)+(?=docs/)")
 
 
 @dataclass(frozen=True)
@@ -318,14 +318,14 @@ def _editable_install() -> bool:
 
 
 def pin_documentation_links(text: str) -> str:
-    """Pin release documentation; use main for editable and development installs.
+    """Resolve checkout-relative guide links for use outside the repository.
 
-    :param str text: Packaged text containing project documentation URLs.
+    :param str text: Packaged text containing relative paths to the guides.
     :return str: Text with release-tag URLs, or main when no published revision is known.
     """
     released = re.fullmatch(r"\d+\.\d+\.\d+", __version__) is not None
     ref = f"v{__version__}" if released and not _editable_install() else "main"
-    return _DOC_URL.sub(
+    return _DOC_ROOT.sub(
         f"https://github.com/pszemraj/phasesweep/blob/{ref}/",
         text,
     )

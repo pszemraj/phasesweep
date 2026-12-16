@@ -2,7 +2,7 @@
 # Details on any key: phasesweep explain <key>, e.g. phasesweep explain 'phases[].sampler'
 # Run pip install "phasesweep[mlflow]" in the controller and trainer environments.
 # Start a tracking server and create phasesweep-native there before running.
-# Setup: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md#run-the-cpu-example-locally
+# Setup: ../../../docs/mlflow.md#run-the-cpu-example-locally
 experiment: native_mlflow
 storage: auto
 workdir: ./runs

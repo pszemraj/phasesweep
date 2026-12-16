@@ -128,7 +128,7 @@ For a persisted format change, follow the [ledger fixture regeneration procedure
 
 ## PyPI releases
 
-Use relative links for repository files in Markdown. The root [README](../README.md) also supplies the package description on PyPI, so its links to repository files and its phase diagram use absolute GitHub URLs. The [public metadata tests](../tests/test_public_metadata.py) require link targets that do not depend on a checkout and keep the diagram directly below the introduction.
+Use relative paths for repository files and images, including the [README](../README.md) diagram. These links resolve in a checkout and on GitHub. PyPI renders the same README and may leave them unresolved.
 
 Versions come from Git tags through setuptools-scm. The [`publish.yml` workflow](../.github/workflows/publish.yml) builds one wheel and one source distribution from the commit recorded by a published GitHub Release. The build restricts setuptools-scm's Git tag selection to that release's tag, so other tags on the same commit cannot determine the package version. It requires a stable `v`-prefixed PEP 440 tag whose commit is contained in `main`, then checks that both distributions contain the tag's normalized version and the project name `phasesweep`. GitHub prereleases are skipped, and prerelease version tags are rejected even for normal GitHub Releases.
 
@@ -319,7 +319,7 @@ A finding on a hand-made state is declined as a class and needs no entry of its 
 - **Per-item paired bootstrap.** This needs per-example data. [Repeat groups](runtime.md#repeat-groups) compare trial-level objectives.
 - **Cost tiebreak for near ties.** Selection ranks the configured objective with draw position as the tiebreak. [`cost_key`](config.md#repeats) advises a cheaper configuration separately.
 - **Visiting grid configurations in listed order.** A seeded configuration shuffle gives a partial or deadline-truncated search a spread across the space instead of one corner. Each configuration's repeat values stay consecutive in their listed order, so the shuffle does not scatter repeat groups.
-- **Rewriting raw package files and PyPI metadata to pin documentation URLs.** Those static files link to `main`; the installed `explain` and `init` surfaces select release-tag links at read time. Build-time rewriting would add a second link mechanism and a build hook solely to change the raw-file view; the installed surfaces already provide the version-aware links.
+- **Rewriting raw package files and PyPI metadata to pin documentation URLs.** The installed commands [resolve documentation links](config.md#reference-lookups) when they read packaged text. Rewriting files at build time would duplicate that work and require a build hook.
 - **Splitting `mcp/tools.py` by size alone.** Moving code without removing a responsibility or mechanism adds review scope without simplifying the implementation. A responsibility moves out as a unit when one is cohesive, as the read-time failure composition did into `mcp/failures.py`.
 - **A nonzero exit for an accepted incomplete winner or pending MLflow uploads.** `allow_incomplete_on_timeout` expressly accepts the incomplete result. [MLflow delivery](mlflow.md#result-delivery-and-recovery) is independent of the sweep outcome.
 - **Shorter trial directory names.** The name identifies both the trial number and the attempt that opened the directory. Scripts can use `trials.csv` from the [output tree](runtime.md#output-layout).

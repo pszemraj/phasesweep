@@ -1,4 +1,4 @@
-# Reference trainer: a hand-written loop on Hugging Face Accelerate (docs/development.md#reference-trainers).
+# Reference trainer: a hand-written loop on Hugging Face Accelerate (../../../docs/development.md#reference-trainers).
 # tests/test_reference_trainers.py runs it with --set workdir=<scratch>.
 
 experiment: accelerate_loop

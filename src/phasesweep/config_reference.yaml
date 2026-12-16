@@ -1,9 +1,9 @@
-# config_reference.yaml: every PhaseSweep experiment key in signature form (key: type = default), so it does not load. Start from examples/example.yaml.
+# config_reference.yaml: every PhaseSweep experiment key in signature form (key: type = default), so it does not load. Start from ../../examples/example.yaml.
 
 # Config file: the CONFIG argument of run, validate, status, show-winners, prune and sync-tracking, read once per invocation. No default file is searched.
-# Under MCP a catalog names the config, which the server rereads when edited: https://github.com/pszemraj/phasesweep/blob/main/docs/mcp.md#the-catalog
-# Precedence, lowest to highest: defaults, the YAML, then --set KEY=VALUE: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#run-time-overrides
-# No environment variable sets a key. Those PhaseSweep reads: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#environment-variables
+# Under MCP a catalog names the config, which the server rereads when edited: ../../docs/mcp.md#the-catalog
+# Precedence, lowest to highest: defaults, the YAML, then --set KEY=VALUE: ../../docs/config.md#run-time-overrides
+# No environment variable sets a key. Those PhaseSweep reads: ../../docs/runtime.md#environment-variables
 # The file is one UTF-8 YAML mapping. An unknown or duplicate key, or a value that breaks a constraint stated here, fails config load with an error naming it.
 # Paths: a relative workdir, journal path or execution.cwd resolves against the config file's directory, after symlinks. A leading ~ expands from HOME.
 # Local extractor and gate paths are relative, nonempty and free of NUL and .. segments. stdout.log and stderr.log are the captured streams of the attempt read.
@@ -12,7 +12,7 @@
 # YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats. validate warns about such trainer strings.
 # Numeric keys accept numeric strings, reject booleans and must be finite. Bounds are inclusive, and a lower bound may not exceed its upper bound.
 # Values passed to the trainer unchanged (trainer_config, fixed_overrides, choices, repeats.values) keep their YAML type, so quote what must stay a string.
-# Settings that select a phase's study: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#resolve-a-changed-study-or-trainer-environment
+# Settings that select a phase's study: ../../docs/runtime.md#resolve-a-changed-study-or-trainer-environment
 # Notation: a `| null = null` key may be omitted, which turns its feature off unless an Unset: line says otherwise. TitleCase types are shared blocks.
 
 # ---------- Experiment ----------
@@ -26,14 +26,14 @@ experiment: string (required)
 # {config_path}, {overrides} or {overrides_path} carries the trainer input, as override_format says, for example python train.py --config {config_path}.
 # {trial_dir}, {phase}, {trial_id} and {run_name} carry the absolute trial directory, phase, study trial number and run name. Write {{ and }} for literal braces.
 # Recommended: save checkpoints under {trial_dir} and load the latest at start. An interrupted attempt reruns this command there and otherwise restarts at step 0.
-# Warning: exit 0 can score an earlier attempt's result. Quoting and reruns: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-contract
+# Warning: exit 0 can score an earlier attempt's result. Quoting and reruns: ../../docs/config.md#trainer-contract
 trial_command: string (required)
 
 # ---------- Objective ----------
 # A read by metric.extractor that fails, or that yields a value that is not a finite number, fails the trial.
 
 # Primary objective: the scalar each trial reports and how trials rank. PhaseSweep does no pruning, evaluation scheduling or checkpoint selection.
-# Selection records advisory confound verdicts on the winner: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#confound-verdicts
+# Selection records advisory confound verdicts on the winner: ../../docs/runtime.md#confound-verdicts
 metric: object (required)
   # Nonempty name the objective is published under, for example validation_loss. The name goal is reserved.
   # Requires: distinct from every constraints[].name and observe[].name, which are distinct from each other too.
@@ -64,7 +64,7 @@ metric: object (required)
 # On storage null a grid's n_trials is at most the grid size, and a fixed configuration (empty search_space, no repeats) needs n_trials 1.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
 # On persistent storage, validate, the dry run and launch refuse n_trials above the grid size plus failed attempts. A fixed configuration is a one-cell grid.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#phase-composition
+# See: ../../docs/config.md#phase-composition
 
 # Ordered list of phase objects, at least one.
 phases: list[object] (required)
@@ -75,7 +75,7 @@ phases: list[object] (required)
     # Target number of finished attempts, an integer >= 1. COMPLETE, INFEASIBLE and FAIL attempts count, and interrupted ones do not.
     # When the target is reached with no eligible feasible attempt, the phase fails. Persistent storage refuses it below the finished attempts or an abort's target.
     # Recommended: one trial per configuration, spending the budget on more distinct values, such as 7 to 8 log-spaced learning rates.
-    # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
+    # See: ../../docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
     n_trials: int (required)
 
     # Free-text note on the phase. validate prints the current note, and show-winners the one stored with each winner's producing generation.
@@ -84,7 +84,7 @@ phases: list[object] (required)
     # Numeric sampled parameter whose smaller values cost less, for example model.depth.
     # With mean repeats, advise the cheapest configuration within the winner's standard error.
     # Requires: repeats.reduce mean and a numeric search_space parameter of this phase; numeric categorical choices may not include booleans.
-    # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#repeats for selection, result reads and replay.
+    # See: ../../docs/config.md#repeats for selection, result reads and replay.
     cost_key: string | null = null
 
     # Earlier phases whose winners' effective overrides, their inherited, fixed and sampled keys, become fixed inputs here. Nothing is inherited unless listed.
@@ -103,7 +103,7 @@ phases: list[object] (required)
     # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are. n_trials above 1 then only retries failed attempts.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
-    # Once the phase has trials, its space may only gain values: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#search-spaces-and-samplers
+    # Once the phase has trials, its space may only gain values: ../../docs/config.md#search-spaces-and-samplers
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)
@@ -150,7 +150,7 @@ phases: list[object] (required)
     # Warning: R repeat values multiply the phase's cost by R.
     # Recommended: keep repeats for a few discrete finalists whose gap is near the noise, a one-off seed audit, or a final configuration's spread.
     # Requires: sampler.type grid, or random with sampler.seed on any storage, and allow_partial_grid false.
-    # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#repeats
+    # See: ../../docs/config.md#repeats
     repeats: object | null = null
       # Dotted override key, under the fixed_overrides key rules, that receives the repeat value on every trial and is recorded as a param, for example seed.
       # The winner exports neither this key nor an inherited value it replaced, so a phase that inherits this one runs its own value or none.
@@ -169,7 +169,7 @@ phases: list[object] (required)
       # Requires: cmaes only with float and int parameters, and the cmaes package, which the config load error names when it is missing.
       # Warning: cmaes ignores feasibility, so it can keep sampling where metric bounds or constraints fail. validate and run --dry-run warn when it meets them.
       # Warning: random draws are independent and with replacement, seeded or not, so a value can repeat or never be drawn. Use grid to cover every value.
-      # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#interrupted-trials-rerun for draw positions and reproducibility.
+      # See: ../../docs/runtime.md#interrupted-trials-rerun for draw positions and reproducibility.
       type: "tpe" | "random" | "grid" | "cmaes" = "tpe"
 
       # Sampler seed, an integer from 0 to 4294967295, independent of any trainer seed.
@@ -194,7 +194,7 @@ phases: list[object] (required)
     # macOS previews use gpu_ids or env.CUDA_VISIBLE_DEVICES without inventory checks. Launches refuse gpu_ids and discover MPS on Apple silicon, none on Intel.
     # On Linux the pool is gpu_ids, else env.CUDA_VISIBLE_DEVICES, else the ambient CUDA_VISIBLE_DEVICES, else nvidia-smi. A lease replaces env.CUDA_VISIBLE_DEVICES.
     # On Linux, validate, the dry run and the launch fail on a gpu_ids entry, or in discovery an env.CUDA_VISIBLE_DEVICES entry, that nvidia-smi does not list.
-    # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#gpu-isolation
+    # See: ../../docs/runtime.md#gpu-isolation
 
     # Number of trials run at the same time, an integer >= 1. Under single_per_trial each takes its own device lease, so extra trials queue for a smaller pool.
     # validate, the dry run and the launch warn when it exceeds the device pool. With tpe, more than 1 turns on Optuna's constant_liar.
@@ -205,7 +205,7 @@ phases: list[object] (required)
     # whole_node gives the one running attempt every listed CUDA device, comma-joined, or the discovered MPS device; its device count is fingerprinted.
     # none binds no device and takes no lock. Set CUDA_VISIBLE_DEVICES in env, or name it in execution.inherit_env, when the trainer needs a restriction.
     # Warning: the trainer sees a leased GPU as its local cuda:0, so index devices locally.
-    # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#multi-process-and-multi-gpu-trainers for torchrun and accelerate launch trainers.
+    # See: ../../docs/config.md#multi-process-and-multi-gpu-trainers for torchrun and accelerate launch trainers.
     gpu_policy: "single_per_trial" | "whole_node" | "none" = "single_per_trial"
 
     # Explicit GPU indices as nvidia-smi numbers them, each an integer >= 0, used instead of discovery. An empty list is rejected.
@@ -225,7 +225,7 @@ phases: list[object] (required)
     # ---------- Phase limits ----------
     # The earliest of the per-trial, phase and run deadlines ends the work it covers. Cleanup and publication can run past a deadline.
     # A failure a phase or run deadline causes records the attempt as interrupted, which counts toward neither n_trials nor the streak.
-    # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#timeouts-cleanup-and-continuation
+    # See: ../../docs/runtime.md#timeouts-cleanup-and-continuation
 
     # Stop the phase after this many consecutive failed or infeasible attempts, an integer >= 1.
     # A feasible success resets the count, and an interrupted attempt leaves it unchanged.
@@ -378,7 +378,7 @@ storage: string | null = null
 # Warning: changing execution.cwd does not move it. Give trainer outputs a trial-specific path through trainer_config or trial_command.
 # Warning: a run deletes nothing under it, so have the trainer bound its own checkpoints. phasesweep prune CONFIG --confirm deletes what no later run needs.
 # Each trial records the git commit of execution.cwd, and its uncommitted diff to tracked files goes to an owner-only code/<digest>.patch.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#output-layout
+# See: ../../docs/runtime.md#output-layout
 workdir: string = "./runs"
 
 # Operator-defined identifiers of inputs outside this YAML and the trainer's git work tree, such as dataset_revision and dependency versions.
@@ -409,7 +409,7 @@ constraints: list[object] = []
 # ---------- Observations ----------
 # An observation is read after the trial is accepted and its objective located, so it never spends the budget acceptance needed.
 # A read that fails, or a value that is not a finite number, logs a warning and records nothing for that name, never failing the trial or changing selection.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#report-only-observations for where recorded values appear.
+# See: ../../docs/config.md#report-only-observations for where recorded values appear.
 
 # Report-only scalars recorded from each accepted trial. Each item is one observation.
 observe: list[object] = []
@@ -428,7 +428,7 @@ observe: list[object] = []
 # Requires: metric.extractor of type mlflow, and no W&B reader or gate anywhere. Local constraints and gates stay allowed.
 # Requires: the phasesweep[mlflow] extra, and credentials with write access in both the controller and the trainer environment.
 # Warning: validate and run --dry-run do not contact MLflow. Launch checks the experiment and its recorded summary run even at an unchanged address.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md for run ownership, result delivery and sync-tracking.
+# See: ../../docs/mlflow.md for run ownership, result delivery and sync-tracking.
 mlflow: object | null = null
   # MLflow tracking server: an http or https URL, databricks, or databricks://profile. Local file and sqlite URIs are rejected.
   # An http URL is checked and normalized as metric.extractor.base_url (wandb) is. A databricks profile with whitespace or a path is rejected.
@@ -447,7 +447,7 @@ mlflow: object | null = null
   # Log everything into that one run. To close and reopen it, save mlflow.active_run().info.run_id and pass the saved ID to mlflow.start_run(run_id=...).
   # Warning: MLflow consumes the environment ID on resume. Do not call mlflow.set_experiment() with another name or log into a separate run.
   # trainer: the trainer creates and ends its own run and calls phasesweep.tracking.bind_mlflow_run(run_id) inside it.
-  # See: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md#choose-run-ownership for Transformers and Lightning.
+  # See: ../../docs/mlflow.md#choose-run-ownership for Transformers and Lightning.
   run_mode: "managed" | "trainer" = "managed"
 
   # Seconds between polls while waiting for the attempt's run to finish, or for a run whose creation was not confirmed to appear. Greater than 0.
@@ -456,16 +456,16 @@ mlflow: object | null = null
   # Seconds each controller tracking operation may take, at least 1. It never limits training time.
   # Resolution, run creation, evidence capture and each result upload get a separate budget of this length. Phase and run deadlines also cap the first three.
   # Recommended: leave room for SDK startup and a slow server. The default suits most servers.
-  # See: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md#result-delivery-and-recovery for unconfirmed creations and timed-out uploads.
+  # See: ../../docs/mlflow.md#result-delivery-and-recovery for unconfirmed creations and timed-out uploads.
   timeout_seconds: float = 120.0
 
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
 # Before new trials, a mismatch in tracked env or inherit_env values or the mlflow target stops the run and names each difference.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-contract
+# See: ../../docs/config.md#trainer-contract
 
 # Explicit trainer environment values, as YAML strings. A name must be nonempty and free of = and NUL, and a value free of NUL.
-# The per-attempt PHASESWEEP_* names, listed in https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#trainer-contract, fail config load.
+# The per-attempt PHASESWEEP_* names, listed in ../../docs/config.md#trainer-contract, fail config load.
 # See: mlflow and metric.extractor.entity (wandb) for the tracking variables it may set.
 # Warning: config.snapshot.yaml and the ledger store env in plain text. Export secrets and list their names in execution.passthrough_env.
 # Recommended: set cache variables such as HF_HOME and TORCH_HOME here when the trainer needs them. PhaseSweep does not provision trainer caches.
@@ -477,7 +477,7 @@ execution: object = {}
   # validate checks the trainer directory. Launch and run --dry-run check it only for phases that would start trials, before any phase starts.
   # Unset: the directory phasesweep was started from, or the catalog entry's cwd under MCP. A study with trials refuses a run, not a read, from elsewhere.
   # Recommended: set it, or use absolute interpreter and script paths in trial_command, so the command resolves the same way from every invocation.
-  # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#source-checkout-preflight before running a trainer from a source checkout.
+  # See: ../../docs/config.md#source-checkout-preflight before running a trainer from a source checkout.
   cwd: string | null = null
 
   # Which ambient variables the trainer inherits: none, a list of names added to what none keeps, or all of them.
@@ -503,7 +503,7 @@ execution: object = {}
 
 # Wallclock budget for one phasesweep run invocation, in seconds, > 0. Its clock starts once the ledger is claimed and restarts at every invocation.
 # It also caps W&B evidence reads and MLflow resolution, run creation and capture, but not uploads after the first trial.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#timeouts-cleanup-and-continuation
+# See: ../../docs/runtime.md#timeouts-cleanup-and-continuation
 timeout_seconds_per_run: float | null = null
 
 # ---------- Other sweeps ----------
@@ -511,7 +511,7 @@ timeout_seconds_per_run: float | null = null
 # Let this sweep start while another sweep runs on the machine. Only the starting sweep's setting counts.
 # false refuses a real run, CLI or MCP, while another sweep holds its marker in the host lock directory, since both compete for the same GPUs and memory.
 # Recommended: with true, give Linux sweeps using GPU isolation separate gpu_ids.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#storage-and-locks
+# See: ../../docs/runtime.md#storage-and-locks
 allow_concurrent_sweeps: bool = false
 
 # ---------- Shared blocks ----------
@@ -531,7 +531,7 @@ JsonEnvelopeExtractor:
   # Variant json_envelope: read an attempt-bound result envelope, as phasesweep.report_objective() writes it.
   # It must report schema_version 1, status complete, and this attempt's generation ID, attempt ID and overrides_sha256, or an earlier attempt's two IDs.
   # It also reports a nonempty evaluation.checkpoint, an integer evaluation.step >= 0 and a finite objective.value. Extra top-level keys are allowed.
-  # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#reporting-an-objective
+  # See: ../../docs/config.md#reporting-an-objective
   type: "json_envelope" (required)
 
   # Envelope file. report_objective() writes the metric.extractor path, exported as PHASESWEEP_OBJECTIVE_PATH only for a json_envelope metric.extractor.
@@ -557,7 +557,7 @@ JsonEnvelopeExtractor:
   # Nonempty progress axis the sweep holds fixed, such as tokens for a fixed-token sweep, which the evaluation_point verdict compares.
   # step is the envelope's own evaluation.step. Any other name is read from evaluation.progress, where a position that is missing or not a finite number >= 0 fails.
   # Only used when: this is metric.extractor. A constraint or observation reader must leave it at its default, or config load fails.
-  # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#training-length-comparison
+  # See: ../../docs/config.md#training-length-comparison
   evaluation_axis: string = "step"
 
 LogRegexExtractor:
@@ -580,7 +580,7 @@ LogRegexExtractor:
   select: "last" | "first" | "min" | "max" = "last"
 
 # Requires: the top-level mlflow block.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md#select-metrics-and-require-evidence
+# See: ../../docs/mlflow.md#select-metrics-and-require-evidence
 MlflowExtractor:
   # Variant mlflow: read the native unscoped metric history of the attempt's MLflow run once it has finished. A model- or dataset-scoped point fails the read.
   # A run the trainer ended as FAILED or KILLED fails the read. Under run_mode trainer, an unfinished run is polled until mlflow.timeout_seconds runs out.
@@ -625,7 +625,7 @@ WandbExtractor:
 # Requires: the phasesweep[wandb] extra. The trainer's wandb.init() takes no project, entity, id or resume, and wandb.finish() follows the final log.
 # Requires: env.WANDB_BASE_URL, WANDB_ENTITY and WANDB_PROJECT, when set, match the target, and env has no WANDB_RUN_ID or WANDB_RESUME.
 # Requires: no WANDB_MODE of offline, dryrun or disabled and no WANDB_DISABLED of 1, true, yes or on, in any case, in env or, at launch, inherited.
-# See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#wb-evidence for the managed WANDB_* variables, run states and how a rerun is scored.
+# See: ../../docs/config.md#wb-evidence for the managed WANDB_* variables, run states and how a rerun is scored.
 WandbTarget:
   # W&B API endpoint: an http or https URL with a host. Scheme and host are lowercased and trailing slashes stripped. Credentials, a query or a fragment fail.
   base_url: string = "https://api.wandb.ai"
@@ -641,5 +641,5 @@ WandbTarget:
 
   # Seconds an attempt may spend capturing the finished summary, at least 1, startup included. The phase's longest applies, capped by phase and run deadlines.
   # Warning: a required numeric key missing from a populated, history-consistent summary costs the full polling budget.
-  # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#trial-execution-and-evidence for an unsettled summary and the position lookup.
+  # See: ../../docs/runtime.md#trial-execution-and-evidence for an unsettled summary and the position lookup.
   timeout_seconds: float = 600.0
