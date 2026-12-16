@@ -39,6 +39,7 @@ from phasesweep.tracking.mlflow import (
     OperationOutcomeUnknownError,
     OperationRejectedError,
     OperationUnavailableError,
+    holds_run,
     identity_tags,
     request_operation,
     verify_remote,
@@ -383,6 +384,9 @@ def bind_mlflow_run(run_id: str) -> None:
         raise ValueError("Trainer MLflow run belongs to a different experiment.")
     if run.info.status != "RUNNING":
         raise ValueError("Bind the trainer's MLflow run while it is still RUNNING.")
+    # A trainer can wait for a GPU after the controller checked its target.
+    if not holds_run(client, read_binding(directory.parent.parent, GENERATION_BINDING_FILE)):
+        raise ValueError("The MLflow store does not hold this generation's summary run.")
     tags = identity_tags(binding)
     if any(key in run.data.tags and run.data.tags[key] != value for key, value in tags.items()):
         raise ValueError("Trainer MLflow run already belongs to another attempt.")
@@ -527,6 +531,7 @@ def _create_bound(
     :param str | None worker_generation: Invocation registering the workers, defaulting to the
         identity's own generation.
     :raises OperationRejectedError: The worker reported that the request failed.
+    :raises TrackingTargetUnavailableError: The server lacks the tree's recorded summary run.
     :raises WorkerPreparationError: The worker cache could not be prepared; nothing was sent.
     :raises RuntimeError: The creation outcome is unresolved.
     :return RunBinding: Bound native run identity.
@@ -564,8 +569,11 @@ def _create_bound(
             "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "identity": identity,
         }
-        write_record(pending, record)
         request: CreateAction = {"action": "create", "binding": identity, "run_name": run_name}
+        witness = _recorded_run(experiment)
+        if witness is not None:
+            request["witness"] = witness
+        write_record(pending, record)
         try:
             created = call_tracking(
                 experiment,
@@ -581,6 +589,9 @@ def _create_bound(
         except (OperationOutcomeUnknownError, TimeoutError) as exc:
             cause = exc
             continue
+        if witness is not None and created.get("witness_found") is False:
+            unlink_durably(pending)
+            raise _missing_run(experiment, witness)
         binding = validate_binding(created)
         write_record(path, binding)
         unlink_durably(pending)
@@ -738,6 +749,32 @@ def resolve_pending_creations(
         tally.refused.discard(pending)
 
 
+def _missing_run(experiment: Experiment, witness: RunBinding) -> TrackingTargetUnavailableError:
+    """Name the store the operator needs to serve before a launch can proceed.
+
+    :param Experiment experiment: The configured target.
+    :param RunBinding witness: The recorded run missing from that target.
+    :return TrackingTargetUnavailableError: A refusal with the step that restores the target.
+    """
+    settings = experiment.mlflow
+    assert settings is not None
+    if settings.tracking_uri == witness["tracking_uri"]:
+        return TrackingTargetUnavailableError(
+            f"MLflow at {settings.tracking_uri!r} no longer holds recorded run "
+            f"{witness['run_id']}.",
+            remediation="Serve the MLflow store that holds this experiment's runs and retry.",
+        )
+    return TrackingTargetUnavailableError(
+        f"MLflow at {settings.tracking_uri!r} does not hold run {witness['run_id']}, "
+        f"which this experiment recorded at {witness['tracking_uri']!r}, so it is "
+        "another server or store.",
+        remediation=(
+            f"Set `mlflow.tracking_uri` back to {witness['tracking_uri']!r}, or serve "
+            "the store that holds this experiment's runs at the new address."
+        ),
+    )
+
+
 def _resolve_source(
     experiment: Experiment,
     *,
@@ -784,21 +821,7 @@ def _resolve_source(
             ) from exc
         experiment_id = json_required(resolved["experiment_id"], str, label="experiment_id")
         if witness is not None and resolved.get("witness_found") is not True:
-            if settings.tracking_uri == witness["tracking_uri"]:
-                raise TrackingTargetUnavailableError(
-                    f"MLflow at {settings.tracking_uri!r} no longer holds recorded run "
-                    f"{witness['run_id']}.",
-                    remediation="Serve the MLflow store that holds this experiment's runs and retry.",
-                )
-            raise TrackingTargetUnavailableError(
-                f"MLflow at {settings.tracking_uri!r} does not hold run {witness['run_id']}, "
-                f"which this experiment recorded at {witness['tracking_uri']!r}, so it is "
-                "another server or store.",
-                remediation=(
-                    f"Set `mlflow.tracking_uri` back to {witness['tracking_uri']!r}, or serve "
-                    "the store that holds this experiment's runs at the new address."
-                ),
-            )
+            raise _missing_run(experiment, witness)
         if recorded is not None and experiment_id != recorded["experiment_id"]:
             raise TrackingTargetUnavailableError(
                 f"The configured MLflow experiment ({_selector(experiment)}) resolves to "
@@ -1025,12 +1048,17 @@ def prepare_attempt(
     :param Mapping[str, Winner] inherited: Parent-phase winners fixed into this attempt.
     :param Mapping[str, str] environment: Composed trainer environment.
     :param float | None deadline: Existing phase/run deadline.
+    :raises TrackingTargetUnavailableError: The attempt would use another MLflow store.
     :return RunIdentity: Expected identity, a full binding with a run ID in managed mode.
     """
     from phasesweep.engine.paths import _experiment_dir
 
     assert experiment.mlflow is not None
     directory = attempt_tracking_dir(_experiment_dir(experiment), generation_id, attempt_id)
+    if experiment.mlflow.run_mode == "trainer":
+        require_tracking_target(
+            experiment, generation_id=generation_id, environment=environment, deadline=deadline
+        )
     parent = prepare_generation(
         experiment, generation_id=generation_id, environment=environment, deadline=deadline
     )

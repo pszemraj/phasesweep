@@ -166,6 +166,7 @@ class CreateAction(TypedDict):
     action: Literal["create"]
     binding: RunIdentity
     run_name: str
+    witness: NotRequired[RunBinding]
 
 
 class FindAction(TypedDict):

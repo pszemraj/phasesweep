@@ -33,6 +33,7 @@ from phasesweep.engine.errors import (
     PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
     StudyStorageUnavailableError,
+    TrackingTargetUnavailableError,
     phase_timeout,
     tracker_unreadable,
 )
@@ -592,7 +593,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     :raises TrialExecutionError: The subprocess returned non-zero or produced no metric.
     :raises PhaseSweepShutdown: Shutdown interrupted the trial or left training pending extraction.
     :raises ActiveAttemptPersistenceError: Attempt recovery metadata could not be persisted.
-    :raises _TrialLeftRunning: Cache preparation failed, or evidence or outcome could not be persisted or confirmed.
+    :raises _TrialLeftRunning: Tracker preparation was interrupted or the evidence or outcome could not be persisted or confirmed.
     :return float: The extracted metric value.
     """
     experiment = run.experiment
@@ -716,7 +717,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             except ProcessCleanupUncertainError as exc:
                 run.record_fatal(exc)
                 raise _TrialLeftRunning(exc) from exc
-            except WorkerPreparationError as exc:
+            except (WorkerPreparationError, TrackingTargetUnavailableError) as exc:
                 left_running = _TrialLeftRunning(exc)
                 run.record_fatal(left_running)
                 raise left_running from exc

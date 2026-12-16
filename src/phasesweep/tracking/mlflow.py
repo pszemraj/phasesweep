@@ -429,7 +429,7 @@ def _carries_identity(run: _SdkRun, binding: RunBinding) -> bool:
     return all(run.data.tags.get(k) == v for k, v in identity_tags(binding).items())
 
 
-def _holds(client: _SdkClient, binding: RunBinding) -> bool:
+def holds_run(client: _SdkClient, binding: RunBinding) -> bool:
     """Tell whether the server holds a recorded run, deleted or not, in its recorded experiment.
 
     Run IDs are unique across stores, so finding one with its PhaseSweep identity says the
@@ -560,7 +560,7 @@ def _creation_identity(client: _SdkClient, request: CreateRequest | FindRequest)
     return identity
 
 
-def _create(client: _SdkClient, request: CreateRequest) -> RunBinding:
+def _create(client: _SdkClient, request: CreateRequest) -> RunBinding | None:
     """Find or create the run carrying an exact identity, without SDK creation retries.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
@@ -569,13 +569,16 @@ def _create(client: _SdkClient, request: CreateRequest) -> RunBinding:
         or more than one run carries it.
     :raises OperationOutcomeUnknownError: The creation request failed without a server
         rejection, or the run it created fails verification.
-    :return RunBinding: Verified remote run binding.
+    :return RunBinding | None: Verified binding, or None when the store lacks the recorded run.
     """
     identity = _creation_identity(client, request)
     experiment_id = identity["experiment_id"]
     run = _identity_run(client, identity)
     created = run is None
     if run is None:
+        # The server can restart on another store between draws of the same phase.
+        if "witness" in request and not holds_run(client, request["witness"]):
+            return None
         tags = identity_tags(identity)
         parent_run_id = identity.get("parent_run_id")
         if parent_run_id:
@@ -1008,19 +1011,19 @@ def _dispatch(request: JsonObject) -> JsonObject:
     if action == "resolve":
         resolved: JsonObject = {"experiment_id": _resolve(client, settings)}
         if "witness" in request:
-            resolved["witness_found"] = _holds(client, validate_binding(request["witness"]))
+            resolved["witness_found"] = holds_run(client, validate_binding(request["witness"]))
         return resolved
     if action == "create":
-        created = _create(
-            client,
-            {
-                "action": "create",
-                "settings": settings,
-                "binding": validate_identity(request["binding"]),
-                "run_name": json_required(request["run_name"], str, label="run_name"),
-            },
-        )
-        return json_object(created)
+        creation: CreateRequest = {
+            "action": "create",
+            "settings": settings,
+            "binding": validate_identity(request["binding"]),
+            "run_name": json_required(request["run_name"], str, label="run_name"),
+        }
+        if "witness" in request:
+            creation["witness"] = validate_binding(request["witness"])
+        created = _create(client, creation)
+        return json_object(created) if created is not None else {"witness_found": False}
     if action == "find":
         found = _find(
             client,

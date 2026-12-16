@@ -955,6 +955,52 @@ def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials
         assert len(_attempt_runs(first)) == 1
 
 
+@pytest.mark.parametrize("mode", ["managed", "trainer"])
+def test_a_store_change_between_attempts_stops_before_launch(
+    offline_server, migrated_store, tmp_path, monkeypatch, mode
+):
+    """A second store on the same port cannot take the next draw of a running phase."""
+    from contextlib import ExitStack
+
+    from phasesweep.engine.errors import TrackingTargetUnavailableError
+    from phasesweep.tracking import session
+
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+    experiment = _addressed_experiment(
+        tmp_path, 2, tracking_uri=uri, experiment_name=name, run_mode=mode
+    )
+    port = urlsplit(uri).port
+    other = tmp_path / "other"
+    other.mkdir()
+    prepare = session.prepare_attempt
+    with ExitStack() as servers, monkeypatch.context() as patch:
+
+        def restart(*args, **kwargs):
+            if _attempt_runs(experiment):
+                process.terminate()
+                process.wait(timeout=15)
+                _, replacement, _ = servers.enter_context(
+                    mlflow_http_server(other, migrated_store, port=port)
+                )
+                assert replacement.create_experiment(name) == experiment_id
+            return prepare(*args, **kwargs)
+
+        patch.setattr(session, "prepare_attempt", restart)
+        with pytest.raises(TrackingTargetUnavailableError, match="recorded run"):
+            run_experiment(experiment)
+        assert client.search_runs([experiment_id]) == []
+
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    with mlflow_http_server(restored, tmp_path / "mlflow.db", port=port):
+        [first] = _attempt_runs(experiment)
+        run_experiment(experiment)
+        runs = _attempt_runs(experiment)
+        assert len(runs) == 2 and runs[0] == first
+        assert read_status(experiment)["phases"][0]["trials"]["COMPLETE"] == 2
+
+
 def _runs_as_recorded(client, experiment_id: str) -> dict[str, tuple[object, ...]]:
     """Return each run in the experiment as its status, end time, tags and metrics."""
     return {
