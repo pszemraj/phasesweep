@@ -76,6 +76,7 @@ from phasesweep.runtime.files import lock_dir_override_notice, require_supported
 from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
+    defer_shutdown_signals,
     service_pending_shutdown,
     signal_handler_scope,
 )
@@ -164,7 +165,7 @@ def run_experiment(
     :raises UnsafeProcessCleanupError: A trial's process group may still be alive.
     :raises ProcessCleanupUncertainError: Post-failure cleanup was not confirmed.
     :raises TrackingTargetUnavailableError: Completed training is pending on a silent tracker.
-    :raises PhaseSweepShutdown: A shutdown arrived during the run or its MLflow mirroring.
+    :raises PhaseSweepShutdown: A shutdown arrived before or during the run or its MLflow mirroring.
     :raises TrialEvidenceMissingError: A candidate's evidence or objective source changed.
     :raises ConfigError: A file occupies a required directory path.
     :raises RunRequestError: The supplied generation id already exists.
@@ -176,7 +177,9 @@ def run_experiment(
         phase is unknown.
     :raises ResumeWinnerMissingError: A skipped phase has no published winner.
     """
-    experiment = Experiment.model_validate(experiment)
+    # Raise outside validation callbacks that may discard an asynchronous exception.
+    with defer_shutdown_signals():
+        experiment = Experiment.model_validate(experiment)
     if from_phase is not None and from_phase not in {phase.name for phase in experiment.phases}:
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:

@@ -602,7 +602,8 @@ def restored_signal_ownership() -> Iterator[None]:
     Restores, in order: the shutdown signals blocked, so none is delivered to
     a half-restored handler set; the prior OS handlers; the prior kernel mask;
     and ``phasesweep.runtime.shutdown``'s ownership tokens, the owned signal set
-    the first ownership fixed, and the signal its handler is servicing.
+    the first ownership fixed, the signal its handler is servicing, and the
+    shutdown owed to the next run.
 
     :return Iterator[None]: Context in which PhaseSweep may take signal ownership.
     """
@@ -615,6 +616,7 @@ def restored_signal_ownership() -> Iterator[None]:
     prior_depth = shutdown._scope_depth
     prior_owned = shutdown._owned_signals
     prior_servicing = shutdown._servicing_signum
+    prior_owed = shutdown._owed_shutdown
     prior_handlers = {sig: signal.getsignal(sig) for sig in shutdown._SHUTDOWN_SIGNALS}
     prior_mask = restore_mask(signal.SIG_BLOCK, set())
     try:
@@ -628,6 +630,7 @@ def restored_signal_ownership() -> Iterator[None]:
         shutdown._scope_depth = prior_depth
         shutdown._owned_signals = prior_owned
         shutdown._servicing_signum = prior_servicing
+        shutdown._owed_shutdown = prior_owed
 
 
 @contextlib.contextmanager

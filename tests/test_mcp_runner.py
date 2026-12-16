@@ -21,6 +21,7 @@ import optuna
 import pytest
 import yaml
 
+import phasesweep.engine.locking as locking_ops
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine.artifact_roots import _claim_study_artifact_root
@@ -53,7 +54,7 @@ from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.next_steps import refusal_lines
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.process import write_attempt_lifecycle
-from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, install_signal_handlers
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
     console_script,
@@ -931,6 +932,25 @@ def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: P
     )
 
 
+_VALIDATE_EXPERIMENT = Experiment.model_validate
+
+
+def _validate_during_shutdown(
+    _cls: type[Experiment], value: object, *, context: dict[str, Path] | None = None
+) -> Experiment:
+    """Deliver SIGTERM to the installed handler inside config validation, then validate.
+
+    :param type[Experiment] _cls: The class the patched classmethod is bound to.
+    :param object value: The config being validated.
+    :param dict[str, Path] | None context: Pydantic validation context.
+    :return Experiment: The validated config.
+    """
+    # A validation callback can discard an asynchronously raised exception.
+    with contextlib.suppress(PhaseSweepShutdown):
+        signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+    return _VALIDATE_EXPERIMENT(value, context=context)
+
+
 @pytest.mark.signals_own_pid
 @pytest.mark.parametrize("entry_point", ["cli", "mcp"])
 def test_startup_shutdown_survives_config_validation(
@@ -938,19 +958,10 @@ def test_startup_shutdown_survives_config_validation(
 ) -> None:
     """A signal during config validation exits as cancelled before the engine starts."""
     config, _ = _constant_trial_config(tmp_path, "cancel_during_validation")
-    validate = Experiment.model_validate
     start_engine = Mock()
 
-    def validate_during_shutdown(
-        _cls: type[Experiment], value: object, *, context: dict[str, Path] | None = None
-    ) -> Experiment:
-        # A validation callback can discard an asynchronously raised exception.
-        with contextlib.suppress(PhaseSweepShutdown):
-            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
-        return validate(value, context=context)
-
     if entry_point == "cli":
-        monkeypatch.setattr(Experiment, "model_validate", classmethod(validate_during_shutdown))
+        monkeypatch.setattr(Experiment, "model_validate", classmethod(_validate_during_shutdown))
         monkeypatch.setattr("phasesweep.cli.run_experiment", start_engine)
         assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 128 + signal.SIGTERM
     else:
@@ -959,7 +970,9 @@ def test_startup_shutdown_survives_config_validation(
         def install_for_runner() -> None:
             # Preparing the launch receipt loads the config before the runner owns signals.
             install()
-            monkeypatch.setattr(Experiment, "model_validate", classmethod(validate_during_shutdown))
+            monkeypatch.setattr(
+                Experiment, "model_validate", classmethod(_validate_during_shutdown)
+            )
 
         monkeypatch.setattr(mcp_runner, "install_signal_handlers", install_for_runner)
         monkeypatch.setattr(mcp_runner, "run_experiment", start_engine)
@@ -975,6 +988,27 @@ def test_startup_shutdown_survives_config_validation(
         assert status["failure"]["stage"] == "preflight"
         assert "stopped by SIGTERM" in status["failure"]["remediation"]
     start_engine.assert_not_called()
+    assert not (tmp_path / "runs").exists()
+
+
+@pytest.mark.signals_own_pid
+def test_a_signal_during_the_engines_own_validation_stops_the_run_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signal during ``run_experiment``'s own config validation ends it with the signal's status before it reads the experiment tree."""
+    config, _ = _constant_trial_config(tmp_path, "cancel_during_engine_validation")
+    experiment = load_experiment(config)
+    read_tree = Mock(return_value=None)
+    monkeypatch.setattr(locking_ops, "unwritable_launch_directory", read_tree)
+    monkeypatch.setattr(Experiment, "model_validate", classmethod(_validate_during_shutdown))
+    # The CLI and the runner own the signals from before they load the config.
+    install_signal_handlers()
+
+    with pytest.raises(PhaseSweepShutdown) as caught:
+        run_experiment(experiment)
+
+    assert caught.value.code == 128 + signal.SIGTERM
+    read_tree.assert_not_called()
     assert not (tmp_path / "runs").exists()
 
 

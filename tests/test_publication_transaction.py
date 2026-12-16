@@ -374,7 +374,8 @@ def test_shutdown_signal_during_publication_is_absorbed_until_committed(
     The signal lands mid-transaction (during pre-commit validation); the
     publication must still commit and the shutdown must be delivered at the
     next checkpoint — never rewritten into a ``failed``/``publication_failed``
-    state for the committed generation.
+    state for the committed generation. Once delivered, it stops no later run
+    in the same process.
     """
     experiment = _stored_experiment(tmp_path)
 
@@ -401,6 +402,10 @@ def test_shutdown_signal_during_publication_is_absorbed_until_committed(
         assert _record_state(experiment, generation_id) == "published"
         assert _current_pointer_state(experiment) == "published"
         assert runtime_shutdown.service_pending_shutdown() is None
+
+        monkeypatch.setattr(publication_ops, "_validate_generation", original_validate)
+        run_experiment(experiment)
+        assert published_generation_id(experiment) == generation_id
     finally:
         runtime_shutdown._deferred_shutdown_signum = None
 

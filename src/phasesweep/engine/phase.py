@@ -969,11 +969,17 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
 
     :param _PhaseExecution run: The drained phase execution.
     :param str phase_fingerprint: Verified semantic fingerprint for the phase.
+    :raises PhaseSweepShutdown: A shutdown was serviced during the phase.
     :raises NoFeasibleTrialError: The phase aborted or no finished trial is feasible.
     :raises TimeoutError: The deadline left the phase incomplete without partial publication.
     :raises RuntimeError: Optuna returned short of the trial target without a timeout or abort.
     :return Winner: The selected phase winner.
     """
+    signum = servicing_shutdown_signal()
+    if signum is not None:
+        # The handler's own exit was discarded by the frame it interrupted, so later launches were
+        # refused while the loop ran on; the phase ends as that shutdown, not as a refusal.
+        raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ()))
     experiment = run.experiment
     phase = run.phase
     study = run.study

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -13,9 +14,11 @@ from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import optuna
 import pytest
 
 from phasesweep import run_experiment
+from phasesweep.engine import phase as phase_module
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.runtime import shutdown as runtime_shutdown
 from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE, fd_ready, run_supervised
@@ -555,6 +558,59 @@ def test_a_launch_while_a_shutdown_is_serviced_starts_no_process(
     lifecycle = json.loads((attempt_dir / ATTEMPT_LIFECYCLE_FILE).read_text())
     assert lifecycle["state"] == "exited"
     assert lifecycle["cleanup_confirmed"] is True
+
+
+@pytest.mark.integration
+def test_a_shutdown_serviced_before_a_run_stops_that_run_before_any_launch(
+    tmp_path: Path,
+) -> None:
+    """A shutdown serviced while no run is under way, its exit discarded, stops the next run's start with the signal's status and launches nothing; the run after that trains."""
+    # The CLI and the MCP runner own the signals from process start, before any run's scope.
+    install_signal_handlers()
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=1
+    )
+    # Stands in for a validation callback that discards the handler's exit.
+    with pytest.raises(PhaseSweepShutdown):
+        runtime_shutdown._shutdown_handler(signal.SIGTERM, None)
+
+    with pytest.raises(PhaseSweepShutdown) as stopped:
+        run_experiment(experiment)
+
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert not list(tmp_path.rglob("r.json"))
+    assert set(run_experiment(experiment)) == {"p"}
+    assert len(list(tmp_path.rglob("r.json"))) == 1
+
+
+@pytest.mark.integration
+def test_a_shutdown_discarded_between_trials_ends_its_run_and_not_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shutdown whose exit is discarded between two trials refuses the next launch and ends the run with the signal's status; the next run in the same process trains."""
+    install_signal_handlers()
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=2
+    )
+    after_trial = phase_module._after_trial
+
+    def discard_a_shutdown_after_the_first_trial(
+        run: phase_module._PhaseExecution, study: optuna.Study, trial: optuna.trial.FrozenTrial
+    ) -> None:
+        after_trial(run, study, trial)
+        if trial.number == 0:
+            with contextlib.suppress(PhaseSweepShutdown):
+                runtime_shutdown._shutdown_handler(signal.SIGTERM, None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(phase_module, "_after_trial", discard_a_shutdown_after_the_first_trial)
+        with pytest.raises(PhaseSweepShutdown) as stopped:
+            run_experiment(experiment)
+
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert len(list(tmp_path.rglob("r.json"))) == 1
+    assert set(run_experiment(experiment)) == {"p"}
+    assert len(list(tmp_path.rglob("r.json"))) == 2
 
 
 @pytest.mark.integration
