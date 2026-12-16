@@ -37,6 +37,7 @@ from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    FAILURE_REASON_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     PHASE_DECISION_ATTR,
     PHASE_IDENTITY_ATTR,
@@ -208,8 +209,7 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
 ) -> None:
     """An old retry budget can exceed what the reread grid is able to measure.
 
-    Each first attempt kept its file before its retry rewrote it, so it measures its cell and no
-    retry slot is taken: three kept attempts, not six.
+    Each retry rewrote its cell's file, so its retry slot takes it: five kept attempts, not six.
     """
     trainer, launches = _counting_trainer(tmp_path)
     typo = _experiment(tmp_path, trainer, _metric("los"))
@@ -237,23 +237,19 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     assert _launches(launches) == 5
 
-    for planned in (fixed, corrected):
-        with pytest.raises(TrialTargetRefusedError, match="allow at most 3") as refused:
-            run_experiment(planned)
-        assert refused.value.remediation == (
-            "Set phases[p].n_trials to 3, or add values to its search_space to run more."
-        )
-
-    measured = _experiment(
-        tmp_path, trainer, _metric("loss"), phases=[phase.model_copy(update={"n_trials": 3})]
+    with pytest.raises(TrialTargetRefusedError, match="allow at most 5") as refused:
+        run_experiment(fixed)
+    assert refused.value.remediation == (
+        "Set phases[p].n_trials to 5, or add values to its search_space to run more."
     )
-    assert run_experiment(measured)["p"].metric == 1.0
+
+    assert run_experiment(corrected)["p"].metric == 1.0
     assert _launches(launches) == 5
     assert addressed_phase_study(typo).user_attrs[TRIAL_TARGET_ATTR] == 6
-    assert addressed_phase_study(measured).user_attrs.get(TRIAL_TARGET_ATTR) != 6
-    copied = addressed_phase_study(measured).get_trials()
+    assert addressed_phase_study(corrected).user_attrs.get(TRIAL_TARGET_ATTR) != 6
+    copied = addressed_phase_study(corrected).get_trials()
     assert sorted(t.user_attrs[ATTEMPT_ID_ATTR] for t in copied) == sorted(
-        t.user_attrs[ATTEMPT_ID_ATTR] for t in source if RERUN_OF_ATTR not in t.user_attrs
+        t.user_attrs[ATTEMPT_ID_ATTR] for t in source[:-1]
     )
     assert addressed_phase_study(typo).get_trials()[-1].state == optuna.trial.TrialState.WAITING
 
@@ -450,9 +446,9 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
 def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
     tmp_path: Path, fixed: bool, private: bool
 ) -> None:
-    """A first attempt keeps its own score after a directory retry, from its private stream or from the copy of a shared JSON file it kept before the retry rewrote it.
+    """A directory retry keeps its own result and is taken only for a first attempt that fails.
 
-    No retry is taken, so the raised target is refused as a fresh study's.
+    A private stream keeps the first score, so the raised target is refused as a fresh study's.
 
     :param Path tmp_path: Scratch directory for the experiment and trainer.
     :param bool fixed: Retry a fixed configuration instead of a grid cell.
@@ -471,19 +467,32 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
         if private
         else _metric("loss")
     )
-    with pytest.raises(TrialTargetRefusedError):
-        run_experiment(_experiment(tmp_path, trainer, metric, phases=[retried]))
-    corrected = _experiment(tmp_path, trainer, metric, phases=[phase])
+    if private:
+        with pytest.raises(TrialTargetRefusedError):
+            run_experiment(_experiment(tmp_path, trainer, metric, phases=[retried]))
+    planned = phase if private else retried
+    corrected = _experiment(tmp_path, trainer, metric, phases=[planned])
     run_experiment(corrected)
     trials = addressed_phase_study(corrected).get_trials()
-    assert trials[0].state == optuna.trial.TrialState.COMPLETE
-    assert not [trial for trial in trials if RERUN_OF_ATTR in trial.user_attrs]
+    first = trials[0]
+    retries = [trial for trial in trials if RERUN_OF_ATTR in trial.user_attrs]
+    if private:
+        assert first.state == optuna.trial.TrialState.COMPLETE
+        assert not retries
+    else:
+        [retry] = retries
+        assert retry.user_attrs[RERUN_OF_ATTR] == first.number
+        assert retry.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
+        assert retry.state == optuna.trial.TrialState.COMPLETE
+        assert first.state == optuna.trial.TrialState.FAIL
+        assert "changed after this attempt finished" in first.user_attrs[FAILURE_REASON_ATTR]
 
     validate_trial_targets(corrected)
     run_experiment(corrected, dry_run=True)
     run_experiment(corrected)
+    too_many = planned.model_copy(update={"n_trials": planned.n_trials + 1})
     with pytest.raises(TrialTargetRefusedError):
-        validate_trial_targets(_experiment(tmp_path, trainer, metric, phases=[retried]))
+        validate_trial_targets(_experiment(tmp_path, trainer, metric, phases=[too_many]))
     assert _launches(launches) == target
 
 
@@ -491,7 +500,7 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
 def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
     tmp_path: Path,
 ) -> None:
-    """A reread from a sibling study scores an earlier attempt from the copy of its shared file it kept before a later retry overwrote that file, never from the retry's bytes.
+    """A later retry's shared file is unavailable to a reread from a sibling study.
 
     :param Path tmp_path: Scratch directory for the experiment and trainer.
     """
@@ -524,10 +533,11 @@ def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
             run_experiment(planned)
 
     corrected = _experiment(tmp_path, trainer, _metric("loss"))
-    assert run_experiment(corrected)["p"].metric == 1
+    assert run_experiment(corrected)["p"].metric == 2
     trials = addressed_phase_study(corrected).get_trials()
     assert len(trials) == len(addressed_phase_study(sibling).get_trials()) == 3
-    assert sorted(trial.value for trial in trials) == [1, 2, 3]
+    assert trials[0].state == optuna.trial.TrialState.FAIL
+    assert "changed after this attempt finished" in trials[0].user_attrs[FAILURE_REASON_ATTR]
     assert _launches(launches) == 4
 
 

@@ -141,43 +141,6 @@ def test_a_rerun_keeps_the_gate_file_another_reading_read_for_the_attempt_it_con
     assert winner(tmp_path / "rerun", rerun=True) == control == {"x": 0}
 
 
-@pytest.mark.parametrize("inserted", ["prune", "copy"])
-def test_an_attempt_no_reading_measured_rereads_its_own_value_after_a_rerun_and_a_prune_or_copy(
-    tmp_path: Path, inserted: str
-) -> None:
-    """A trial's first attempt that failed the only reading's gate, then rerun in its directory, re-reads COMPLETE with its own value under a reading without that gate after `prune --confirm` or a copy of the project, as it does without either: the copy selects the same trial with the same value, and the pruned tree refuses that trial as a winner whose directory is gone."""
-
-    def rerun(root: Path) -> Experiment:
-        run_experiment(_experiment(root, [_score(0.5)]))
-        extended = _experiment(root, [_score(0.5)], n_trials=3)
-        run_experiment(extended)
-        return extended
-
-    rerun(tmp_path / "control")
-    control = run_experiment(_experiment(tmp_path / "control", [], key="corrected"))["p"]
-    assert (control.params, control.metric) == ({"x": 0}, 0.0)
-    project = tmp_path / "project"
-    extended = rerun(project)
-    if inserted == "prune":
-        plan = prune_trial_directories(
-            extended, planned=lambda plan: None, deleted=lambda path, size: None
-        )
-        assert [entry.params for entry in plan.deletions] == [{"x": 0}]
-        with pytest.raises(
-            TrialEvidenceMissingError,
-            match=f"would select trial {control.trial_number}, whose directory .* is gone",
-        ):
-            run_experiment(_experiment(project, [], key="corrected"))
-    else:
-        shutil.copytree(project, tmp_path / "copy", symlinks=True)
-        copied = run_experiment(_experiment(tmp_path / "copy", [], key="corrected"))["p"]
-        assert (copied.trial_number, copied.params, copied.metric) == (
-            control.trial_number,
-            control.params,
-            control.metric,
-        )
-
-
 @pytest.mark.parametrize(
     ("gate", "copy"),
     [

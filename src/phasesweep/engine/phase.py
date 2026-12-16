@@ -66,7 +66,6 @@ from phasesweep.engine.progress import (
     _warn_deferred_extraction,
     log_trial_line,
 )
-from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
@@ -537,47 +536,41 @@ def _keep_earlier_attempt_files(
 
     The launch rewrites the trainer input and its trainer may rewrite any file here. Each
     attempt another reading measured keeps its recorded files and the value files of the
-    launching config and of the gates that measured it. The launch before this one keeps its
-    trainer input and the value files of the launching config and of its own, whether or not a
-    reading measured it, since a later reading can still re-read it; a trainer that did not exit
-    0 left nothing to re-read. Each later launch keeps the one before it, so every earlier
-    attempt keeps what a config named when its directory was reused.
+    launching config and of the gates that measured it, so that reading scores it as before.
+    The launch before this one keeps its trainer input whether or not a reading measured it,
+    since a launch after a move writes other bytes there and a later reading can still re-read
+    that attempt from the files this launch's trainer leaves as they were; a trainer that did
+    not exit 0 left nothing to re-read. An attempt no reading measured keeps no value file: one
+    this launch's trainer rewrites is this launch's result, which stands for the configuration.
 
     :param _PhaseExecution run: The phase execution about to launch.
     :param Path trial_dir: The trainer directory the launch reuses.
     :param Mapping[str, Sequence[DirectoryLaunch]] launches: Recorded launches by directory name.
     :param Mapping[str, ProducingAttempt] attempts: Producing rows across the phase's studies.
-    :raises WinnerIntegrityError: The configuration that launched the attempt before is unusable.
     :raises TrialPathError: A retained copy is unusable.
     :raises TrialEvidenceMissingError: A launch baseline needed for attribution is unreadable.
     :raises OSError: A file could not be inspected or copied.
     """
-    experiment, phase = run.experiment, run.phase
     with run.outcome_lock:
         if run.shared_measurements is None:
             run.shared_measurements = _shared_measurements(run.other_studies)
         shared = run.shared_measurements.get(trial_dir.name, _SharedFiles())
     recorded = set(shared.measurements)
-    values = {path.relative for path in read_paths(experiment, phase) if path.kind == "value"}
-    kept = {attempt_id: values | gates for attempt_id, gates in shared.gate_values.items()}
     for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:
         producing = attempts[launch.attempt_id].trial
         if _trainer_seconds(producing) is None:
             continue
-        config = _load_generation_experiment(_experiment_dir(experiment), launch.generation)
-        kept.setdefault(launch.attempt_id, set(values)).update(
-            path.relative
-            for path in read_paths(config, config.phase(phase.name))
-            if path.kind == "value"
-        )
         if (trainer_input := _trainer_input_measurement(producing, launch.attempt_id)) is not None:
             recorded.add(trainer_input)
     _preserve_shared_measurements(trial_dir, recorded)
-    for attempt_id, paths in sorted(kept.items()):
+    values = {
+        path.relative for path in read_paths(run.experiment, run.phase) if path.kind == "value"
+    }
+    for attempt_id, gate_values in sorted(shared.gate_values.items()):
         _preserve_attempt_files(
             trial_dir,
             attempt_id,
-            paths,
+            values | gate_values,
             next_launch_after(launches, trial_dir, attempts, attempt_id),
         )
 
