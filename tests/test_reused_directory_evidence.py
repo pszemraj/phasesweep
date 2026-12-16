@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric
+from phasesweep.config.models import Constraint, Experiment, Metric, Observation
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.prune import prune_trial_directories
@@ -40,6 +40,8 @@ rerun = (trial / "result.json").exists()
 if not rerun:
     (trial / "result.json").write_text(json.dumps({"loss": 2 - x, "corrected": x}))
     (trial / "common.json").write_text(json.dumps({"ok": True}))
+    (trial / "cost.json").write_text(json.dumps({"cost": x + 1}))
+    (trial / "speed.json").write_text(json.dumps({"speed": 10 - x}))
     (trial / "ckpt").mkdir()
     (trial / "ckpt" / "m.bin").write_bytes(b"z" * 64)
 (trial / "strict.json").write_text(json.dumps({"score": 0.9 if x == 1 or rerun else 0.45}))
@@ -92,6 +94,70 @@ def _experiment(
         n_trials=n_trials,
         gates=list(gates),
     )
+
+
+@pytest.mark.parametrize("first_read", ["at-training", "before-the-rerun", "after-the-rerun"])
+def test_a_copy_keeps_the_files_a_reading_measured_in_a_reused_directory(
+    tmp_path: Path, first_read: str
+) -> None:
+    """A new gate picks the same winner with the same measurements in a copy of the idle sweep."""
+    project = tmp_path / "project"
+    copied = tmp_path / "copy"
+
+    def reading(root: Path, gates: Sequence[Gate], n_trials: int = 2) -> Experiment:
+        cost = JsonExtractor(type="json", path="cost.json", key="cost")
+        speed = JsonExtractor(type="json", path="speed.json", key="speed")
+        return _experiment(root, gates, n_trials=n_trials, key="corrected").model_copy(
+            update={
+                "constraints": [Constraint(name="cost", max=2, extractor=cost)],
+                "observe": [Observation(name="speed", extractor=speed)],
+            }
+        )
+
+    strict = [_COMMON, _score(0.5)]
+    if first_read != "at-training":
+        run_experiment(_experiment(project, strict))
+    if first_read == "after-the-rerun":
+        run_experiment(reading(project, strict, n_trials=3))
+    first = run_experiment(reading(project, [_COMMON]))["p"]
+    assert first.params == {"x": 0}
+    if first_read != "after-the-rerun":
+        # Only the reading that measured the attempt knows the observation's file.
+        run_experiment(_experiment(project, strict, n_trials=3))
+    shutil.copytree(project, copied, symlinks=True)
+
+    for root in (project, copied):
+        gates = [_COMMON, RequiredFileGate(type="required_file", path="stdout.log")]
+        winner = run_experiment(reading(root, gates))["p"]
+        assert winner.params == first.params
+        assert winner.metric == 0
+        assert winner.constraints == {"cost": 1}
+        assert winner.observed == {"speed": 10}
+
+
+def test_a_copy_keeps_an_observation_file_even_when_the_reading_missed_its_key(
+    tmp_path: Path,
+) -> None:
+    """An omitted observation on a measured attempt still has a file a later reading can use."""
+    project = tmp_path / "project"
+    copied = tmp_path / "copy"
+    typo = JsonExtractor(type="json", path="speed.json", key="typo")
+    observe = [Observation(name="speed", extractor=typo)]
+    strict = [_score(0.5)]
+    run_experiment(_experiment(project, strict).model_copy(update={"observe": observe}))
+    run_experiment(_experiment(project, strict, n_trials=3).model_copy(update={"observe": observe}))
+    first = run_experiment(
+        _experiment(project, [], key="corrected").model_copy(update={"observe": observe})
+    )["p"]
+    assert first.params == {"x": 0}
+    assert first.observed == {}
+    shutil.copytree(project, copied, symlinks=True)
+
+    speed = Metric(goal="maximize", extractor=typo.model_copy(update={"key": "speed"}))
+    for root in (project, copied):
+        winner = run_experiment(_experiment(root, []).model_copy(update={"metric": speed}))["p"]
+        assert winner.params == first.params
+        assert winner.metric == 10
 
 
 @pytest.mark.parametrize("measured", ["before-the-rerun", "after-the-rerun"])

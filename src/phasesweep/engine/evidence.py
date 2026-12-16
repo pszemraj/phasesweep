@@ -193,6 +193,33 @@ def _trainer_input_measurement(
     return _SharedMeasurement(attempt_id, path, digest, size, trainer_input=True)
 
 
+def _measured_files(
+    attempt_id: str, provenance: JsonObject | None, observations: Iterable[JsonObject] = ()
+) -> set[_SharedMeasurement]:
+    """Identify the files a measurement read, including any observations still in memory.
+
+    :param str attempt_id: Attempt that supplied the measurement.
+    :param JsonObject | None provenance: Objective and constraint evidence, or None to keep only
+        observation sources before the directory's first reuse.
+    :param Iterable[JsonObject] observations: Local observation sources, absent from the ledger.
+    :return set[_SharedMeasurement]: Sources outside the attempt's own captured streams.
+    """
+    sources = list(observations)
+    if provenance is not None:
+        files = provenance.get("local_constraint_files", [])
+        objective = provenance["source"]
+        assert isinstance(files, list) and isinstance(objective, dict)
+        sources.extend(item for item in files if isinstance(item, dict))
+        if objective["kind"] == "file":
+            sources.append(objective)
+    measured = set()
+    for source in sources:
+        path, digest, size = _file_evidence_fields(source)
+        if not is_captured_stream(path):
+            measured.add(_SharedMeasurement(attempt_id, path, digest, size))
+    return measured
+
+
 def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, _SharedFiles]:
     """Index what measured attempts read from trainer directories a later launch may rewrite.
 
@@ -223,17 +250,7 @@ def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, _SharedFi
                 provenance = _trial_objective_provenance(trial)
             except (TrialEvidenceMissingError, ValueError):
                 continue
-            files = provenance.get("local_constraint_files", [])
-            objective = provenance["source"]
-            # _trial_objective_provenance validated both shapes.
-            assert isinstance(files, list) and isinstance(objective, dict)
-            sources = [item for item in files if isinstance(item, dict)]
-            if objective["kind"] == "file":
-                sources.append(objective)
-            for source in sources:
-                path, digest, size = _file_evidence_fields(source)
-                if not is_captured_stream(path):
-                    shared.measurements.add(_SharedMeasurement(attempt_id, path, digest, size))
+            shared.measurements.update(_measured_files(attempt_id, provenance))
     return by_directory
 
 

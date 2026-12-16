@@ -1332,6 +1332,7 @@ def read_finished_attempt(
             experiment=reading,
             executed=ExecutedTrial(ctx, ProcessResult(0, False, -1, trainer_duration)),
             gates=gates,
+            rereading=reader_generation_id is not None,
             deadline=deadline,
         )
     return result

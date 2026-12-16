@@ -66,6 +66,7 @@ from phasesweep.engine.progress import (
     _warn_deferred_extraction,
     log_trial_line,
 )
+from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
@@ -154,7 +155,7 @@ from phasesweep.errors import (
     UnsafeProcessCleanupError,
     as_sentence,
 )
-from phasesweep.evidence.baseline import read_paths
+from phasesweep.evidence.baseline import read_paths, trial_read_paths
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.run_report import phase_start, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
@@ -536,7 +537,7 @@ def _keep_earlier_attempt_files(
 
     The launch rewrites the trainer input and its trainer may rewrite any file here. Each
     attempt another reading measured keeps its recorded files and the value files of the
-    launching config and of the gates that measured it, so that reading scores it as before.
+    launching config, the producing reading's observations and the gates that measured it.
     The launch before this one keeps its trainer input whether or not a reading measured it,
     since a launch after a move writes other bytes there and a later reading can still re-read
     that attempt from the files this launch's trainer leaves as they were; a trainer that did
@@ -567,12 +568,18 @@ def _keep_earlier_attempt_files(
         path.relative for path in read_paths(run.experiment, run.phase) if path.kind == "value"
     }
     for attempt_id, gate_values in sorted(shared.gate_values.items()):
-        _preserve_attempt_files(
-            trial_dir,
-            attempt_id,
-            values | gate_values,
-            next_launch_after(launches, trial_dir, attempts, attempt_id),
-        )
+        paths = values | gate_values
+        later = next_launch_after(launches, trial_dir, attempts, attempt_id)
+        if later is None:
+            producing = attempts[attempt_id].trial
+            if producing.state == optuna.trial.TrialState.COMPLETE:
+                # Only the producing config names the observations its reading made.
+                original = _load_generation_experiment(
+                    _experiment_dir(run.experiment), producing.user_attrs[GENERATION_ID_ATTR]
+                )
+                observed = trial_read_paths(item.extractor for item in original.observe)
+                paths.update(path.relative for path in observed)
+        _preserve_attempt_files(trial_dir, attempt_id, paths, later)
 
 
 def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
