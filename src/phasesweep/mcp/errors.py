@@ -477,6 +477,27 @@ class RunPersistentStateUnavailableError(McpToolError):
         )
 
 
+class JournalLeftBehindByMoveError(McpToolError):
+    """Raised when a sweep on disk recorded its journal where its project stood before a move.
+
+    A generation's config records the journal's absolute place and re-roots only the tree
+    (:func:`phasesweep.engine.provenance._load_generation_provenance`), so a journal that moved
+    with its project is missing at that place, while CLI ``status`` finds it from the config.
+    """
+
+    def __init__(self, experiment_id: str) -> None:
+        """Say why the read refuses, where the operator reads the sweep, and what restores it.
+
+        :param str experiment_id: Catalog id passed as the run id.
+        """
+        super().__init__(
+            f"experiment {experiment_id!r} cannot be read by its ID: its project moved after its "
+            "last sweep, which recorded its journal at the old place. Ask the operator to read "
+            "it with `phasesweep status CONFIG`. This read works again after a run with trials "
+            "left to train; a rerun with nothing left to run does not restore it."
+        )
+
+
 class ExperimentBusyError(McpToolError):
     """Raised when a launch is attempted while a run is live or another process holds the lock."""
 

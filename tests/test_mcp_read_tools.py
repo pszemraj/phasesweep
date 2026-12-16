@@ -100,11 +100,14 @@ def _record_published_run_snapshot(
     tmp_path: Path,
     *,
     extractor: object | None = None,
+    journal: Path | None = None,
 ) -> tuple[str, Path, Path, Path]:
-    """Publish one generation whose id also has a completed MCP run snapshot."""
+    """Publish one generation whose id also has a completed MCP run snapshot, its journal at ``journal`` when given."""
     trainer = write_constant_trainer(tmp_path)
     config = tmp_path / "srv.yaml"
     experiment = drift_experiment(tmp_path, trainer, extractor=extractor)
+    if journal is not None:
+        experiment = experiment.model_copy(update={"storage": f"journal:///{journal}"})
     write_experiment_config(config, experiment)
     catalog = write_srv_catalog(tmp_path, config)
     _app, registry, store = make_mcp_app(catalog)
@@ -1244,7 +1247,7 @@ def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path)
 def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    """A published CLI sweep whose explicit journal lies on a drive that is not mounted, behind a link or not, is refused by every experiment-ID read without paths rather than read as holding no trials, and its launch is refused before spawning or creating anything there; a live MCP run's read and its terminal snapshot refuse it too, rather than freeze no trials."""
+    """A published CLI sweep whose explicit journal lies on a drive that is not mounted, behind a link or not, is refused by every experiment-ID read of its trials without paths rather than read as holding no trials, while ``get_latest_run`` reports its state from the pointer and ``cancel_run`` refuses it as a sweep the server did not start; its launch is refused before spawning or creating anything there, asking for a mount or a restore rather than write access; a live MCP run's read and its terminal snapshot refuse it too, rather than freeze no trials."""
     volume = tmp_path / "volume"
     volume.mkdir()
     if path == "link":
@@ -1263,20 +1266,22 @@ def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
     spawned = patch_popen_capture(monkeypatch)
     volume.rename(tmp_path / "unmounted")
 
-    for tool, id_key in (
-        ("get_latest_run", "experiment_id"),
-        ("get_run_status", "run_id"),
-        ("get_run_results", "run_id"),
-        ("await_run", "run_id"),
-    ):
-        response = call_mcp_tool(app, tool, {id_key: "srv"})
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    assert latest is not None and (latest.run_id, latest.state) == ("srv", "succeeded")
+    for tool in ("get_run_status", "get_run_results", "await_run"):
+        response = call_mcp_tool(app, tool, {"run_id": "srv"})
         assert response.isError, tool
         message = str(response.content)
         assert "its persistent study state is unavailable" in message, tool
         assert "Ask the operator to restore the ledger" in message, tool
         assert str(tmp_path) not in message, tool
+    with pytest.raises(OutsideSweepCancelRefusedError, match="nothing to cancel"):
+        app.cancel("srv")
     launched = call_mcp_tool(app, "launch_run", {"experiment_id": "srv"})
     assert launched.isError
+    assert "`storage` journal cannot be reached" in str(launched.content)
+    assert "mount or restore it, then launch again" in str(launched.content)
+    assert "write access" not in str(launched.content)
     assert str(tmp_path) not in str(launched.content)
     assert not spawned
     with pytest.raises(PhaseSweepError, match="Cannot use storage ledger"):
@@ -1284,6 +1289,36 @@ def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
     stage_live_run(store, "srv-live", config, "srv")
     with pytest.raises(RunPersistentStateUnavailableError):
         app.status(run_id="srv-live")
+    assert not volume.exists()
+
+
+def test_a_finished_mcp_run_reads_by_experiment_id_from_its_snapshot_while_its_journal_is_unreachable(
+    tmp_path: Path,
+) -> None:
+    """A finished MCP run whose explicit journal lies on a drive that is then unplugged is still the experiment's newest activity: ``get_latest_run`` reports it, and ``get_run_status`` and ``get_run_results`` by experiment id answer from its frozen snapshot, which needs no journal."""
+    volume = tmp_path / "volume"
+    run_id, _trainer, _config, catalog = _record_published_run_snapshot(
+        tmp_path, journal=volume / "ledgers" / "drift.journal"
+    )
+    app, _registry, _store = make_mcp_app(catalog)
+    volume.rename(tmp_path / "unmounted")
+
+    latest = GetLatestRunResult.model_validate(app.latest_run("srv")).run
+    status = GetRunStatusResult.model_validate(app.status(run_id="srv"))
+    results = GetRunResultsResult.model_validate(app.winners(run_id="srv"))
+
+    assert latest is not None and (latest.run_id, latest.state) == (run_id, "succeeded")
+    assert (status.run.run_id, status.result_source, status.is_published) == (
+        run_id,
+        "frozen_run_snapshot",
+        True,
+    )
+    assert status.phases[0].finished_trials_total == 1
+    assert (results.run_id, results.result_source) == (run_id, "frozen_run_snapshot")
+    assert results.all_phases_have_winners
+    # The catalog entry allows no cancellation, which only the run's own handle is asked.
+    with pytest.raises(PermissionDeniedError):
+        app.cancel("srv")
     assert not volume.exists()
 
 

@@ -994,6 +994,36 @@ def test_mcp_reads_a_run_whose_project_moved_with_its_catalog_entry(
     assert not handle_in_tree(handle, str(tmp_path / "elsewhere" / "runs" / "t"))
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "storage",
+    ["journal:///./runs/t/phases.journal", _BESIDE_TREE, "journal:///./journal/phases.journal"],
+    ids=["in-tree", "beside-tree", "in-project"],
+)
+def test_an_id_read_of_a_project_renamed_with_its_journal_names_the_cli_read_until_a_new_generation(
+    tmp_path: Path, storage: str
+) -> None:
+    """A CLI sweep whose project was renamed with its explicit journal is refused by MCP reads by experiment id, without paths, naming the move, `phasesweep status CONFIG` and the run that ends the refusal, while `status` reads it; a rerun that only replays its publication leaves the refusal, and one that trains a trial ends it."""
+    old = tmp_path / "proj"
+    config = _project(old, tmp_path / "gate", storage=storage)
+    _ok(_phasesweep(old, "run", str(config)))
+    new = tmp_path / "renamed"
+    old.rename(new)
+    app, _, _ = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": new / "experiment.yaml"}))
+    moved = "its project moved after its last sweep, which recorded its journal at the old place"
+
+    with pytest.raises(McpToolError, match=moved) as refused:
+        app.status("srv")
+    assert "`phasesweep status CONFIG`" in str(refused.value)
+    assert str(tmp_path) not in str(refused.value)
+    assert "depth: 2 of 2 trials" in _ok(_phasesweep(new, "status", "experiment.yaml", "--trials"))
+    assert "already publishes these winners" in _ok(_phasesweep(new, "run", "experiment.yaml"))
+    with pytest.raises(McpToolError, match=moved):
+        app.winners("srv")
+    _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
+    assert app.status("srv")["phases"][0]["finished_trials_total"] == 3
+
+
 def _copy_during_mcp_run(tmp_path: Path, gate: Path) -> tuple[PhaseSweepMCP, RunStore, str, Path]:
     """Launch an MCP run whose trial 0 trains until ``gate/hold-0`` goes, then copy its project.
 
@@ -1291,10 +1321,11 @@ def test_a_workdir_or_project_moved_out_of_their_layout_continues_from_the_same_
 def test_commands_left_at_a_moved_workdir_create_nothing_there_so_the_corrected_one_continues(
     tmp_path: Path,
 ) -> None:
-    """With an outside journal, a run, dry run, ``status`` and ``prune`` still naming the old ``workdir`` after ``./runs`` moved are refused with the missing tree and the step, writing nothing at the old place or in the journal, so the run with ``workdir`` corrected continues with every finished trial."""
+    """With an outside journal, a run, a ``--from-phase`` run, dry run, ``status`` and ``prune`` still naming the old ``workdir`` after ``./runs`` moved are refused with the missing tree and the step, writing nothing at the old place or in the journal, so the run with ``workdir`` corrected continues with every finished trial."""
     journal = tmp_path / "ext" / "phases.journal"
     project = tmp_path / "proj"
     config = _project(project, tmp_path / "gate", storage=f"journal:///{journal}")
+    config.write_text(config.read_text(encoding="utf-8") + _CHILD_PHASE, encoding="utf-8")
     _ok(_phasesweep(project, "run", str(config)))
     (tmp_path / "drive").mkdir()
     (project / "runs").rename(tmp_path / "drive" / "runs")
@@ -1302,20 +1333,26 @@ def test_commands_left_at_a_moved_workdir_create_nothing_there_so_the_corrected_
 
     launched = _phasesweep(project, "run", "experiment.yaml", *_TOP_UP)
     refusals = [
-        _refused(_phasesweep(project, *command, "experiment.yaml"))
-        for command in (("run", "--dry-run"), ("status",), ("prune",))
+        _refused(_phasesweep(project, *command))
+        for command in (
+            _FROM_LR,
+            ("run", "--dry-run", "experiment.yaml"),
+            ("status", "experiment.yaml"),
+            ("prune", "experiment.yaml"),
+        )
     ]
 
     assert launched.returncode == 1
     for refused in (_refused(launched), *refusals):
         assert (
             f"Artifact tree {project / 'runs' / 't'} is missing, but its journal {journal} "
-            "holds 2 trials run in it. fix: Move the tree back, or set `workdir` to the "
+            "holds 4 trials run in it. fix: Move the tree back, or set `workdir` to the "
             "directory that holds it now"
         ) in refused
     assert not (project / "runs").exists() and journal.read_bytes() == before
     config.write_text(
-        _config_text(storage=f"journal:///{journal}", workdir=str(tmp_path / "drive" / "runs")),
+        _config_text(storage=f"journal:///{journal}", workdir=str(tmp_path / "drive" / "runs"))
+        + _CHILD_PHASE,
         encoding="utf-8",
     )
     resumed = _ok(_phasesweep(project, "run", "experiment.yaml", *_TOP_UP))

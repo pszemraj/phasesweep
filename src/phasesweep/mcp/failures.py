@@ -252,6 +252,12 @@ EXPERIMENT_TREE_UNWRITABLE = (
     "This server cannot write under the experiment's `workdir` or beside its `storage` journal. "
     + _relaunch("restore this server's write access to both")
 )
+#: The way out of a configured path a launch cannot reach
+#: (:func:`phasesweep.engine.locking.unreachable_launch_path`), as on a drive that is not mounted.
+EXPERIMENT_PATH_UNREACHABLE = (
+    "The experiment's `workdir` or `storage` journal cannot be reached: a link on its path "
+    "dangles, or the journal of a sweep that ran is missing. " + _relaunch("mount or restore it")
+)
 
 
 def _logged(run_id: str) -> str:

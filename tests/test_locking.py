@@ -28,7 +28,13 @@ from phasesweep.engine.locking import (
 )
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.run import run_experiment
-from phasesweep.errors import OPERATOR_STEPS, OperatorAction, PhaseSweepError, operator_step
+from phasesweep.errors import (
+    FRESH_STUDY,
+    OPERATOR_STEPS,
+    OperatorAction,
+    PhaseSweepError,
+    operator_step,
+)
 from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.registry import check_catalog
 from phasesweep.mcp.runs import RunStore
@@ -600,7 +606,7 @@ def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
     capsys: pytest.CaptureFixture[str],
     gone: str,
 ) -> None:
-    """A run tree whose explicit journal lay on a drive that is not mounted, with no link on its path, its directory gone or the journal alone: `status`, the prune report, the dry run, `run`, a confirmed prune and sync-tracking exit 1 naming the journal and the step to restore it, `show-winners` still reads the publication, and nothing is created at the empty mount point."""
+    """A run tree whose explicit journal lay on a drive that is not mounted, with no link on its path, its directory gone or the journal alone: `status`, the prune report, the dry run, `run`, a confirmed prune and sync-tracking exit 1 naming the journal and the step to restore it or, if it was deleted, to set a new `experiment` name, `show-winners` still reads the publication, and nothing is created at the empty mount point; following that last step, with the same `storage`, starts a fresh study."""
     drive = tmp_path / "drive"
     journal = (
         drive / "ledgers" / "study.journal" if gone == "directory" else drive / "study.journal"
@@ -653,10 +659,16 @@ def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
         assert invoke_cli_boundary(argv, monkeypatch) == 1, argv
         stderr = " ".join(capsys.readouterr().err.split())
         assert fact in stderr, argv
-        assert f"fix: Mount or restore what holds {missing}, then retry." in stderr, argv
+        assert (
+            f"fix: Mount or restore what holds {missing}, then retry; if it was deleted, "
+            f"{FRESH_STUDY}."
+        ) in stderr, argv
         assert "Traceback" not in stderr, argv
         assert not any(drive.iterdir()), argv
     assert invoke_cli_boundary(["show-winners", str(config)], monkeypatch) == 0
+    fresh = experiment.model_copy(update={"experiment": "fresh"})
+    run_experiment(fresh)
+    assert published_generation_id(fresh) is not None
 
 
 def test_a_bound_tree_whose_journal_was_never_written_runs(tmp_path: Path) -> None:

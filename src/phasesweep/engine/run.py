@@ -195,6 +195,10 @@ def run_experiment(
     binding_path = path_ops._artifact_root_binding_path(experiment)
     environments_preflighted = _artifact_path_mode(binding_path) == 0
     if environments_preflighted:
+        if from_phase is not None:
+            # An unbound root publishes nothing, so a tree moved away from its journal would be
+            # told to run its skipped phases first; the lock refuses it below for any other run.
+            ledger_ops.refuse_missing_tree(experiment)
         resume_ops._preflight_skipped_winners(
             experiment, from_phase=from_phase, run_deadline=None, studies=None
         )

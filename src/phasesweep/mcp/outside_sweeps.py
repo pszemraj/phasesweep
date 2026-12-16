@@ -24,6 +24,7 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
+from phasesweep.engine.ledger import resolved_ledger_path
 from phasesweep.engine.locking import (
     BUSY_PROBE_ERRORS,
     experiment_is_busy,
@@ -44,6 +45,7 @@ from phasesweep.engine.read import (
 from phasesweep.errors import FRESH_FORMAT_STUDY
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
+    JournalLeftBehindByMoveError,
     LockProbeUnavailableError,
     McpToolError,
     NeverRunError,
@@ -182,15 +184,16 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
     """Read the current-generation pointer, checking the writer's lock on either side.
 
     A held lock on either probe reports a running sweep, even if a writer starts or ends
-    during the pointer read. A sweep found whose journal cannot be reached is refused, as the
-    reads that follow would find no trials in it.
+    during the pointer read. The probe reads the lock and the pointer only, never the journal,
+    so a sweep whose journal cannot be reached still has a state, and an MCP run that owns the
+    current generation still answers from its frozen snapshot; the reads of its trials refuse
+    that journal (:func:`require_reachable_journal`).
 
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed, so a running
         sweep would read as stopped.
     :raises McpToolError: The artifact root uses another format.
-    :raises RunPersistentStateUnavailableError: The binding is unreadable or malformed, or the
-        journal of a sweep found cannot be reached.
+    :raises RunPersistentStateUnavailableError: The binding is unreadable or malformed.
     :return OutsideSweep: The probe and the pointer.
     """
     busy = _outside_sweep_is_busy(entry)
@@ -208,10 +211,7 @@ def probe_outside_sweep(entry: RegisteredExperiment) -> OutsideSweep:
         log.info("artifact-root binding read failed for experiment=%s: %s", entry.id, exc)
         raise RunPersistentStateUnavailableError(entry.id) from None
     selection = _read_generation_selection(entry.experiment)
-    sweep = OutsideSweep(entry, _outside_sweep_is_busy(entry) or busy, selection)
-    if sweep.found:
-        require_reachable_journal(entry.id, entry.experiment)
-    return sweep
+    return OutsideSweep(entry, _outside_sweep_is_busy(entry) or busy, selection)
 
 
 def newest_outside_sweep(
@@ -274,8 +274,10 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: Nothing holds the lock and no generation was ever claimed.
+    :raises JournalLeftBehindByMoveError: The generation's config records its journal where the
+        project stood before it moved, and the catalog's config names it elsewhere now.
     :raises RunPersistentStateUnavailableError: The study or the generation's config is
-        unreadable.
+        unreadable, or the journal that config names cannot be reached.
     :return _OutsideRead: The read.
     """
     sweep = probe_outside_sweep(entry)
@@ -288,12 +290,19 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
         # Something holds the lock before any generation exists, so no study can be read yet.
         snapshot = capture_pre_generation_result_snapshot(catalog_experiment)
     else:
+        left_behind = False
         try:
             generation = _load_generation_provenance(_experiment_dir(catalog_experiment), current)
             experiment, visible_params_at_launch = generation.experiment, generation.visible_params
             if _artifact_root_identity(experiment) != entry.artifact_root:
                 raise WinnerIntegrityError("The recorded workdir points to another artifact root")
-            # The recorded config can name another journal than the catalog's, as with --set.
+            # The snapshot keeps the journal's absolute place while the tree is re-rooted, so
+            # after the project moved with its journal the read addresses the old place.
+            left_behind = generation.recorded_root != entry.artifact_root and resolved_ledger_path(
+                experiment
+            ) != resolved_ledger_path(catalog_experiment)
+            # The generation's own config names the journal holding its trials, which can
+            # differ from the catalog's, as with --set.
             require_reachable_journal(entry.id, experiment)
             live_status, views = read_result(
                 experiment,
@@ -303,11 +312,14 @@ def _read_outside_sweep(entry: RegisteredExperiment) -> _OutsideRead:
             )
         except (
             ArtifactRootConflictError,
+            RunPersistentStateUnavailableError,
             StudySchemaMismatchError,
             StudyStorageUnavailableError,
             WinnerIntegrityError,
         ) as exc:
             log.info("persistent state read failed for experiment=%s: %s", entry.id, exc)
+            if left_behind:
+                raise JournalLeftBehindByMoveError(entry.id) from None
             raise RunPersistentStateUnavailableError(entry.id) from None
         snapshot = run_result_snapshot(live_status, views, represented_config_fingerprint=None)
         if snapshot.status.published_config_matches_current is None:
@@ -336,6 +348,8 @@ def outside_status(entry: RegisteredExperiment) -> JsonObject:
     :param RegisteredExperiment entry: The experiment.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
+    :raises JournalLeftBehindByMoveError: Its generation recorded its journal before the
+        project moved.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.
     """
@@ -363,6 +377,8 @@ def outside_winners(
     :param Callable[[], VisibleParamsPolicy] current_policy: Policy getter evaluated after the result read.
     :raises LockProbeUnavailableError: The experiment's lock file cannot be probed.
     :raises NeverRunError: The experiment never ran.
+    :raises JournalLeftBehindByMoveError: Its generation recorded its journal before the
+        project moved.
     :raises RunPersistentStateUnavailableError: Its persistent state is unreadable.
     :return JsonObject: The payload, without ``catalog_status``.
     """

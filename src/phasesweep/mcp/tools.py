@@ -42,7 +42,8 @@ from phasesweep.engine.locking import (
     copy_refusal,
     probe_launch_locks,
     running_sweeps,
-    unwritable_launch_directory,
+    unreachable_launch_path,
+    unwritable_lock_directory,
 )
 from phasesweep.engine.read import (
     _read_generation_selection,
@@ -86,6 +87,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.failures import (
     EXPERIMENT_LOCK_UNREADABLE,
+    EXPERIMENT_PATH_UNREACHABLE,
     EXPERIMENT_TREE_UNWRITABLE,
     LOCK_DIR_UNUSABLE,
     cleanup_uncertain_payload,
@@ -1037,8 +1039,14 @@ class PhaseSweepMCP:
                 ) from None
             if lock_held:
                 raise ExperimentBusyError(experiment_id, None)
+            # The runner's lock refuses both in this order (``unwritable_launch_directory``); a
+            # path that cannot be reached needs a mount or a restore, not write access.
+            unreachable = unreachable_launch_path(reg.experiment)
+            if unreachable is not None:
+                log.info("launch refused for experiment=%s: %s", experiment_id, unreachable)
+                raise McpToolError(EXPERIMENT_PATH_UNREACHABLE)
             try:
-                unwritable = unwritable_launch_directory(reg.experiment)
+                unwritable = unwritable_lock_directory(reg.experiment)
             except ConfigError as exc:
                 raise McpToolError(str(exc)) from None
             if unwritable is not None:

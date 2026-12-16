@@ -29,7 +29,13 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.ledger import ensure_ledger_directory, refuse_missing_tree
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
-from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step, with_fix
+from phasesweep.errors import (
+    FRESH_STUDY,
+    OperatorAction,
+    PhaseSweepError,
+    operator_step,
+    with_fix,
+)
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
@@ -206,7 +212,8 @@ def unreachable_launch_path(experiment: Experiment) -> PhaseSweepError | None:
             f"Cannot use storage ledger: artifact root {_artifact_root_identity(experiment)} "
             f"was started with {journal}, which is missing.",
             action=OperatorAction.RESTORE_LEDGER,
-            remediation=f"Mount or restore what holds {journal}, then retry.",
+            remediation=f"Mount or restore what holds {journal}, then retry; if it was deleted, "
+            f"{FRESH_STUDY}.",
         )
     return None
 
@@ -218,16 +225,33 @@ def unwritable_launch_directory(
 
     A path that cannot be reached is refused first (:func:`unreachable_launch_path`), since
     creating the workdir or an explicit journal's directory through a dangling link, or a
-    started tree's missing journal directory, would silently create it on a different disk.
+    started tree's missing journal directory, would silently create it on a different disk;
+    then a directory this user cannot write (:func:`unwritable_lock_directory`).
 
     :param Experiment experiment: Experiment about to launch.
     :param bool check_access: Whether to predict permission failures for a read-only probe.
     :raises ConfigError: A file occupies a required directory path.
     :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
     """
-    unreachable = unreachable_launch_path(experiment)
-    if unreachable is not None:
-        return unreachable
+    return unreachable_launch_path(experiment) or unwritable_lock_directory(
+        experiment, check_access=check_access
+    )
+
+
+def unwritable_lock_directory(
+    experiment: Experiment, *, check_access: bool = True
+) -> PhaseSweepError | None:
+    """Name, creating nothing, the artifact root or journal directory a launch cannot write.
+
+    For a caller that has already found every configured path reachable
+    (:func:`unreachable_launch_path`) and words the two refusals apart, as MCP ``launch_run``
+    does; every other caller takes both through :func:`unwritable_launch_directory`.
+
+    :param Experiment experiment: Experiment about to launch, its paths reachable.
+    :param bool check_access: Whether to predict permission failures for a read-only probe.
+    :raises ConfigError: A file occupies a required directory path.
+    :return PhaseSweepError | None: The refusal, or ``None`` when it can write both directories.
+    """
     root = Path(_artifact_root_identity(experiment))
     # The artifact root first, as the launch creates it first.
     directories = {path.parent for path in _run_lock_paths(experiment)}
