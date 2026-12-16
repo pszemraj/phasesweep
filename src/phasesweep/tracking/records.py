@@ -63,8 +63,9 @@ class MlflowTarget(TypedDict):
 class SourceRecord(TypedDict):
     """``source.json``: where the tree's runs were last found, and the experiment they are in.
 
-    A configured address that differs is the same target when a recorded run is found there;
-    a configured selector is the same experiment when it resolves to ``experiment_id``.
+    A configured address that differs is the same target when a recorded run is found there.
+    A configured selector is the same experiment when it resolves to the experiment the tree's
+    newest summary run is in, or to ``experiment_id`` before a summary run is bound.
     """
 
     schema_version: int
@@ -153,7 +154,8 @@ class DeliveryRecord(TypedDict):
 class ResolveAction(TypedDict):
     """Controller request to resolve the configured experiment, and to look up ``witness``.
 
-    The answer says whether the configured server holds the tree's recorded ``witness`` run.
+    The answer says whether the configured server holds the tree's recorded ``witness`` run,
+    and carries the experiment ID whenever the configured experiment resolves there.
     """
 
     action: Literal["resolve"]
@@ -161,7 +163,11 @@ class ResolveAction(TypedDict):
 
 
 class CreateAction(TypedDict):
-    """Controller request to bind or create the run carrying an identity."""
+    """Controller request to bind or create the run carrying an identity.
+
+    ``witness`` is an attempt's generation summary run, which the store must hold before the
+    attempt's run is created there.
+    """
 
     action: Literal["create"]
     binding: RunIdentity

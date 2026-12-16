@@ -1009,12 +1009,17 @@ def _dispatch(request: JsonObject) -> JsonObject:
     client: _SdkClient = MlflowClient(tracking_uri=settings["tracking_uri"])
     action = request["action"]
     if action == "resolve":
-        resolved: JsonObject = {}
-        if "witness" in request:
-            resolved["witness_found"] = holds_run(client, validate_binding(request["witness"]))
-            if not resolved["witness_found"]:
-                return resolved
-        resolved["experiment_id"] = _resolve(client, settings)
+        if "witness" not in request:
+            return {"experiment_id": _resolve(client, settings)}
+        held = holds_run(client, validate_binding(request["witness"]))
+        resolved: JsonObject = {"witness_found": held}
+        try:
+            resolved["experiment_id"] = _resolve(client, settings)
+        except ValueError:
+            # A store without the tree's runs is answered either way: the controller continues
+            # in it only when the experiment resolves there, and otherwise names the store.
+            if held:
+                raise
         return resolved
     if action == "create":
         creation: CreateRequest = {

@@ -595,26 +595,29 @@ def _evidence_wording(error: PhaseSweepError, run_id: str) -> str:
 
 
 def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Separate a silent tracker, which a later launch outlasts, from a refused target.
+    """Separate a tracker that could not serve finished training, which a later launch can outlast, from a refused target.
 
-    :param PhaseSweepError error: The tracking failure; ``RETRY`` marks a silent tracker.
+    :param PhaseSweepError error: The tracking failure; ``RETRY`` marks a tracker that was silent or serves a store without a run the experiment recorded.
     :param str run_id: Run whose log names the refusal.
     :return str: The remediation.
     """
     if error.action is OperatorAction.RETRY:
         return (
-            "The experiment tracker did not answer; finished training is kept. Launch again once "
-            "it answers, or ask the operator to start it or fix its credentials or "
-            "`mlflow.tracking_uri`."
+            "The experiment tracker gave no usable answer about finished training, which is kept. "
+            "Launch again once it answers, or ask the operator to start it, fix its credentials "
+            "or `mlflow.tracking_uri`, or serve the store that holds this experiment's runs "
+            f"{_logged(run_id)}."
         )
     # The tracker answered, so it is reachable: the MLflow experiment the block names is missing
     # or deleted, or the block reaches another server or experiment than the one holding this
-    # experiment's runs. A new `experiment` name starts a tree with no recorded runs.
+    # experiment's runs. Runs gone for good need no new `experiment` name, which would retrain
+    # every finished trial: a launch continues in the store served at the recorded address.
     return (
         "The experiment tracker refused this experiment's target. Ask the operator to create or "
         f"restore the MLflow experiment the `mlflow` block names, or point that block back at "
-        f"the server and experiment that hold this experiment's earlier runs {_logged(run_id)}; "
-        "if those runs are gone for good, also set a new `experiment` name. Then launch again."
+        f"the server and experiment that hold this experiment's earlier runs {_logged(run_id)}. "
+        "If those runs are gone for good, an experiment created at the address that recorded "
+        "them takes the new runs, and finished trials keep their results. Then launch again."
     )
 
 

@@ -443,7 +443,9 @@ class TrackingTargetUnavailableError(PhaseSweepError):
 
 TRACKER_UNREADABLE_STEP = (
     "Run the same config again once the tracker serves the evidence. Finished training is kept. "
-    f"If access failed, check credentials and SDK installation. If the tracker is gone for good, {FRESH_STUDY}."
+    "If access failed, check credentials and SDK installation. If the tracker's records are gone "
+    "for good, run without the reading change that needs them, or, for training whose only "
+    f"result was there, {FRESH_STUDY}."
 )
 
 

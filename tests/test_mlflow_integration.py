@@ -949,7 +949,7 @@ def test_another_address_of_the_same_server_continues_and_another_server_is_refu
 def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials(
     offline_server, migrated_store, tmp_path
 ):
-    """A second store with the same experiment ID cannot take a top-up or fail a re-read."""
+    """A second store without the experiment cannot take a top-up, and none can fail a re-read."""
     from phasesweep.engine.errors import TrackingTargetUnavailableError
 
     uri, client, experiment_id, process = offline_server
@@ -971,10 +971,11 @@ def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials
             TrackingTargetUnavailableError, match="no longer holds recorded run"
         ) as refused:
             run_experiment(more)
-        assert "Serve the MLflow store" in refused.value.remediation
+        assert refused.value.remediation == (
+            "Serve the MLflow store that holds this experiment's runs and retry, or, if that "
+            "store is gone for good, create the experiment in the store served now and rerun."
+        )
         assert empty.create_experiment(name) == experiment_id
-        with pytest.raises(TrackingTargetUnavailableError, match="no longer holds recorded run"):
-            run_experiment(more)
         with pytest.raises(TrackingTargetUnavailableError, match="serve the MLflow store"):
             run_experiment(reread)
         assert empty.search_runs([experiment_id]) == []
@@ -985,6 +986,59 @@ def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials
         selected = run_experiment(reread)["depth"]
         assert (selected.attempt_id, selected.metric) == (winner.attempt_id, winner.metric)
         assert len(_attempt_runs(first)) == 1
+
+
+@pytest.mark.parametrize("same_id", [True, False])
+def test_a_lost_store_takes_a_top_up_once_the_experiment_is_created_again(
+    offline_server, migrated_store, tmp_path, caplog, same_id
+):
+    """A store gone for good continues in the recreated experiment without retraining a trial.
+
+    Finished trials keep their recorded results, and the first run says once that new runs
+    go to the store served now, whatever ID the recreated experiment got.
+    """
+    from phasesweep.tracking.session import SOURCE_FILE, read_record, tracking_root
+    from tests.conftest import addressed_phase_study
+
+    def trials(experiment: Experiment) -> list[tuple[int, dict[str, object], float | None]]:
+        study = addressed_phase_study(experiment, "depth")
+        return [(t.number, t.params, t.value) for t in study.get_trials(deepcopy=False)]
+
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+    first = _addressed_experiment(tmp_path, 2, tracking_uri=uri, experiment_name=name)
+    run_experiment(first)
+    finished, earlier = trials(first), _attempt_runs(first)
+    process.terminate()
+    process.wait(timeout=15)
+
+    lost = tmp_path / "lost"
+    lost.mkdir()
+    with mlflow_http_server(lost, migrated_store, port=urlsplit(uri).port) as (_, served, _):
+        if not same_id:
+            served.create_experiment("unrelated")
+        recreated = served.create_experiment(name)
+        assert (recreated == experiment_id) is same_id
+        with caplog.at_level("WARNING", logger="phasesweep"):
+            for n_trials in (3, 4):
+                target = {"tracking_uri": uri, "experiment_name": name}
+                run_experiment(_addressed_experiment(tmp_path, n_trials, **target))
+        new_runs = served.search_runs([recreated])
+
+    assert trials(first)[:2] == finished and len(trials(first)) == 4
+    runs = _attempt_runs(first)
+    assert runs[:2] == earlier and len(runs) == 4
+    assert {run["experiment_id"] for run in runs[2:]} == {recreated}
+    assert sorted(run.data.tags["phasesweep.phase"] for run in new_runs) == [
+        "depth",
+        "depth",
+        "generation",
+        "generation",
+    ]
+    assert read_record(tracking_root(first) / SOURCE_FILE)["experiment_id"] == recreated
+    notices = [r for r in caplog.records if "no longer holds this experiment's" in r.getMessage()]
+    assert len(notices) == 1
+    assert "trials already finished keep their recorded results" in notices[0].getMessage()
 
 
 @pytest.mark.parametrize(
@@ -1022,9 +1076,11 @@ def test_a_store_change_between_attempts_stops_before_launch(
             return prepare(*args, **kwargs)
 
         patch.setattr(session, "prepare_attempt", restart)
-        with pytest.raises(TrackingTargetUnavailableError, match="recorded run"):
+        with pytest.raises(TrackingTargetUnavailableError, match="recorded run") as refused:
             run_experiment(experiment)
         assert client.search_runs([experiment_id]) == []
+    way_on = "rerun to continue in" if provisioned else "create the experiment in"
+    assert f"gone for good, {way_on} the store served now" in str(refused.value.remediation)
 
     restored = tmp_path / "restored"
     restored.mkdir()

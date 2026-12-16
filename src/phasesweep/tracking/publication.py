@@ -1241,6 +1241,9 @@ def _deliver_outstanding(
                 environment=environment,
                 deadline=deadline,
                 resolve_only=True,
+                # sync-tracking registers under a record's generation but binds no summary run
+                # of its own, so it continues in a replacement store as a launch would.
+                own_summary=worker_generation is not None,
             )
         if creations:
             left = "left pending" if skip is None else "left by earlier runs"
