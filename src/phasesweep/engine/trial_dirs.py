@@ -385,6 +385,38 @@ def directory_history(
     )
 
 
+def next_launch_after(
+    launches: Mapping[str, Sequence[DirectoryLaunch]],
+    directory: Path,
+    attempts: Mapping[str, ProducingAttempt],
+    attempt_id: str,
+) -> EvidenceBaseline | str | None:
+    """Return what the launch after an attempt in its directory recorded, as a re-read of it resolves it.
+
+    :param Mapping[str, Sequence[DirectoryLaunch]] launches: Physical launches by directory name.
+    :param Path directory: Trainer directory the attempt trained in.
+    :param Mapping[str, ProducingAttempt] attempts: Producing trials by attempt ID.
+    :param str attempt_id: The attempt.
+    :return EvidenceBaseline | str | None: The first later launch's baseline, why the shared
+        files cannot be attributed, or ``None`` when no launch followed.
+    """
+    producing = attempts.get(attempt_id)
+    if producing is None:
+        return f"attempt {attempt_id!r} has no unambiguous producing row"
+    try:
+        history = directory_history(
+            launches,
+            directory,
+            producing.rows,
+            producing.trial,
+            attempts,
+            attempt_id=attempt_id,
+        )
+    except PhaseSweepError as exc:
+        return str(exc)
+    return history.next_launch
+
+
 def _rerun_chain(
     trials: Mapping[int, FrozenTrial],
     trial: FrozenTrial,

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
 import os
 import shutil
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import NamedTemporaryFile
@@ -21,6 +22,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
+from phasesweep.engine.fingerprints import recorded_gates, recorded_reading
 from phasesweep.engine.paths import _attempt_dir, _phase_dir
 from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
@@ -46,10 +48,12 @@ from phasesweep.errors import (
     as_sentence,
     short_digest,
 )
-from phasesweep.evidence.baseline import read_evidence_baseline
+from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline, trial_read_paths
 from phasesweep.evidence.evaluation import (
     EARLIER_FILE_SUFFIX,
+    StaleEvidenceError,
     TrialPathError,
+    _require_before_next_launch,
     extractor_config_fingerprint,
     resolve_evidence_file,
     retained_evidence_dir,
@@ -148,28 +152,61 @@ def _file_evidence_fields(source: Mapping[str, object]) -> tuple[str, str, int]:
 
 @dataclass(frozen=True)
 class _SharedMeasurement:
-    """A measured scalar that still refers to a reused trainer directory."""
+    """A file a measured attempt recorded by digest that still refers to a reused trainer directory."""
 
     attempt_id: str
     path: str
     digest: str
     size: int
+    #: The generated input PhaseSweep wrote for the attempt before its trainer started, which
+    #: an earlier attempt can never have written.
+    trainer_input: bool = False
 
 
-def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, set[_SharedMeasurement]]:
-    """Index scores in sibling reading studies whose files a retried trainer may replace.
+@dataclass
+class _SharedFiles:
+    """What the measured attempts that trained in one trainer directory read there."""
 
-    :param Sequence[optuna.Study] studies: Other studies of the phase.
-    :return dict[str, set[_SharedMeasurement]]: Referenced score files by trainer directory name.
+    #: Each objective and constraint file and trainer input, as the ledger records it.
+    measurements: set[_SharedMeasurement] = field(default_factory=set)
+    #: Every measured attempt by ID, with the value files that the JSON gates of the
+    #: readings that measured it read; no record holds their digests.
+    gate_values: dict[str, set[str]] = field(default_factory=dict)
+
+
+def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, _SharedFiles]:
+    """Index what measured attempts read from trainer directories a later launch may rewrite.
+
+    :param Sequence[optuna.Study] studies: Studies of the phase whose measurements are kept.
+    :return dict[str, _SharedFiles]: The files by trainer directory name.
     """
-    by_directory: dict[str, set[_SharedMeasurement]] = {}
+    by_directory: dict[str, _SharedFiles] = {}
     for study in studies:
+        gate_values = {
+            path.relative
+            for path in trial_read_paths(recorded_gates(recorded_reading(study)))
+            if path.kind == "value"
+        }
         for trial in study.get_trials(deepcopy=False):
             identity = _selection_candidate_identity(trial)
             if identity is None:
                 continue
             try:
                 directory = _required_trial_dir(trial).name
+            except ValueError:
+                continue
+            attempt_id = identity[1]
+            shared = by_directory.setdefault(directory, _SharedFiles())
+            shared.gate_values.setdefault(attempt_id, set()).update(gate_values)
+            # A launch rewrites the generated input, whose bytes name the tree where it now is.
+            with contextlib.suppress(TrialEvidenceMissingError):
+                path, digest, size = _trainer_input_fields(
+                    trial.user_attrs.get(TRAINER_INPUT_ATTR), subject=f"Trial {trial.number}"
+                )
+                shared.measurements.add(
+                    _SharedMeasurement(attempt_id, path, digest, size, trainer_input=True)
+                )
+            try:
                 provenance = _trial_objective_provenance(trial)
             except (TrialEvidenceMissingError, ValueError):
                 continue
@@ -183,8 +220,7 @@ def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, set[_Shar
             for source in sources:
                 path, digest, size = _file_evidence_fields(source)
                 if not is_captured_stream(path):
-                    measurement = _SharedMeasurement(identity[1], path, digest, size)
-                    by_directory.setdefault(directory, set()).add(measurement)
+                    shared.measurements.add(_SharedMeasurement(attempt_id, path, digest, size))
     return by_directory
 
 
@@ -214,13 +250,16 @@ def _preserve_shared_measurements(
         staged = None
         with source:
             directory = retained_evidence_dir(attempt_dir, measurement.path)
-            try:
-                baseline = read_evidence_baseline(attempt_dir)
-            except ValueError as exc:
-                raise TrialEvidenceMissingError(str(exc)) from exc
             name = measurement.digest
-            if written_before_launch(trial_dir, attempt_dir, baseline, measurement.path, original):
-                name += EARLIER_FILE_SUFFIX
+            if not measurement.trainer_input:
+                try:
+                    baseline = read_evidence_baseline(attempt_dir)
+                except ValueError as exc:
+                    raise TrialEvidenceMissingError(str(exc)) from exc
+                if written_before_launch(
+                    trial_dir, attempt_dir, baseline, measurement.path, original
+                ):
+                    name += EARLIER_FILE_SUFFIX
             destination = trial_file(
                 attempt_dir,
                 attempt_dir,
@@ -245,6 +284,54 @@ def _preserve_shared_measurements(
             finally:
                 if staged is not None:
                     staged.unlink(missing_ok=True)
+
+
+def _preserve_attempt_files(
+    trial_dir: Path,
+    attempt_id: str,
+    paths: Iterable[str],
+    next_launch: EvidenceBaseline | str | None,
+) -> list[Path]:
+    """Copy into an attempt's retained evidence each value file a re-read of it would read here now.
+
+    No record holds these files' digests, so a file counts as the attempt's by the rule its
+    re-read applies: the next launch in the directory left it as its baseline stamped it, or
+    no launch followed. A file a retained copy already supplies keeps that copy.
+
+    :param Path trial_dir: The trainer directory the attempt trained in.
+    :param str attempt_id: The measured attempt.
+    :param Iterable[str] paths: Configured value paths a reading of the attempt reads.
+    :param EvidenceBaseline | str | None next_launch: What the first later launch in the
+        directory recorded (:func:`phasesweep.engine.trial_dirs.next_launch_after`).
+    :raises TrialPathError: A retained copy of a path is unusable.
+    :raises TrialEvidenceMissingError: The launch baseline needed for attribution is unreadable.
+    :raises OSError: A file could not be inspected or copied.
+    :return list[Path]: The files that changed while being copied, which no copy holds.
+    """
+    attempt_dir = _attempt_dir(trial_dir.parent, attempt_id)
+    changed: list[Path] = []
+    for relative in sorted(set(paths)):
+        try:
+            source = trial_file(trial_dir, attempt_dir, relative)
+        except TrialPathError:
+            continue
+        if not source.is_file():
+            continue
+        digest = file_sha256(source)
+        # A reader takes the one copy a path has, so another retained copy wins.
+        if retained_evidence_files(attempt_dir, relative).keys() - {digest}:
+            # The retained version is authoritative only while it is readable and intact.
+            resolve_evidence_file(trial_dir, attempt_dir, relative)
+            continue
+        try:
+            _require_before_next_launch(next_launch, trial_dir, relative, source)
+        except StaleEvidenceError:
+            continue
+        measurement = _SharedMeasurement(attempt_id, relative, digest, source.stat().st_size)
+        _preserve_shared_measurements(trial_dir, [measurement])
+        if digest not in retained_evidence_files(attempt_dir, relative):
+            changed.append(source)
+    return changed
 
 
 def _validate_objective_provenance(provenance: Mapping[str, object], *, subject: str) -> None:
@@ -469,21 +556,13 @@ def _verify_recorded_file(
         )
 
 
-def _verify_trainer_input_evidence(
-    trial_dir: Path,
-    attempt_dir: Path,
-    record: object,
-    *,
-    subject: str,
-) -> None:
-    """Verify the generated input a trial recorded, independently of the current config.
+def _trainer_input_fields(record: object, *, subject: str) -> tuple[str, str, int]:
+    """Decode the generated input a trial recorded: its file name, digest and size.
 
-    :param Path trial_dir: The trial directory.
-    :param Path attempt_dir: The producing attempt's directory.
     :param object record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
     :param str subject: Trial label for a refusal.
-    :raises TrialEvidenceMissingError: The record is absent or malformed, or the file is
-        missing, outside the trial, or changed.
+    :raises TrialEvidenceMissingError: The record is absent or malformed.
+    :return tuple[str, str, int]: The file name in the trial directory, its digest and size.
     """
     try:
         record = versioned_object(
@@ -510,14 +589,37 @@ def _verify_trainer_input_evidence(
             f"{subject} has an invalid size or content identity in its "
             f"{TRAINER_INPUT_ATTR!r} record."
         )
+    return spec.filename, recorded_digest, recorded_size
+
+
+def _verify_trainer_input_evidence(
+    trial_dir: Path,
+    attempt_dir: Path,
+    record: object,
+    *,
+    subject: str,
+) -> None:
+    """Verify the generated input a trial recorded, independently of the current config.
+
+    A later launch in a reused directory rewrites the file, so the attempt's retained copy,
+    kept before that launch, is the one verified then.
+
+    :param Path trial_dir: The trial directory.
+    :param Path attempt_dir: The producing attempt's directory.
+    :param object record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
+    :param str subject: Trial label for a refusal.
+    :raises TrialEvidenceMissingError: The record is absent or malformed, or the file is
+        missing, outside the trial, or changed.
+    """
+    filename, digest, size = _trainer_input_fields(record, subject=subject)
     _verify_recorded_file(
         trial_dir,
         attempt_dir,
         filename,
         subject=subject,
         what=f"trainer input {filename!r}",
-        size=recorded_size,
-        digest=recorded_digest,
+        size=size,
+        digest=digest,
         verify_digest=True,
     )
 

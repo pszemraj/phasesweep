@@ -238,14 +238,23 @@ def resolve_evidence_file(
 
 
 def _require_before_next_launch(
-    ctx: TrialContext, relative: str, target: Path, *, tree_sha256: str | None = None
+    later: EvidenceBaseline | str | None,
+    trial_dir: Path,
+    relative: str,
+    target: Path,
+    *,
+    tree_sha256: str | None = None,
 ) -> None:
     """Refuse a shared file or tree that the next launch in the directory did not stamp as it is now.
 
     Stamps decide rather than times, since a one-second filesystem clock can date a change
-    made just after that launch before it.
+    made just after that launch before it. A re-read applies it to the attempt it reads, and
+    retention before a launch or a prune applies it to the attempt it copies for.
 
-    :param TrialContext ctx: Attempt being read, with the next launch's baseline.
+    :param EvidenceBaseline | str | None later: The baseline of the first later launch in the
+        attempt's directory (``TrialContext.next_launch``), why it cannot be read, or ``None``
+        when no launch followed.
+    :param Path trial_dir: The trial directory the attempt trained in.
     :param str relative: Configured trial-relative path.
     :param Path target: Location already resolved by the evidence reader.
     :param str | None tree_sha256: Digest of the tree a directory size gate measured, from
@@ -253,7 +262,6 @@ def _require_before_next_launch(
     :raises StaleEvidenceError: The path can no longer be attributed to this attempt.
     :raises OSError: The file could not be inspected.
     """
-    later = ctx.next_launch
     if later is None or is_captured_stream(relative):
         return
     if isinstance(later, str):
@@ -270,7 +278,7 @@ def _require_before_next_launch(
             f"`{relative}` cannot be attributed to this attempt: it could not be inspected when "
             "a later attempt reused its directory."
         )
-    trial_root = ctx.trial_dir.resolve()
+    trial_root = trial_dir.resolve()
     resolved = target.resolve()
     current = (
         resolved.relative_to(trial_root).as_posix()
@@ -345,7 +353,7 @@ def _evidence_file(ctx: TrialContext, relative: str, *, stale_check: bool = True
         earlier = target.suffix == EARLIER_FILE_SUFFIX
     else:
         if stale_check:
-            _require_before_next_launch(ctx, relative, target)
+            _require_before_next_launch(ctx.next_launch, ctx.trial_dir, relative, target)
         earlier = written_before_launch(
             ctx.trial_dir, ctx.attempt_dir, ctx.baseline, relative, target
         )
@@ -1498,7 +1506,11 @@ def _file_gate(
         walk = walk_directory(path) if directory else None
         if not retained:
             _require_before_next_launch(
-                ctx, gate.path, path, tree_sha256=None if walk is None else walk.sha256
+                ctx.next_launch,
+                ctx.trial_dir,
+                gate.path,
+                path,
+                tree_sha256=None if walk is None else walk.sha256,
             )
         digest = file_sha256(path) if isinstance(gate, Sha256Gate) else None
     except (TrialPathError, StaleEvidenceError) as exc:

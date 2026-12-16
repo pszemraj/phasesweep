@@ -37,9 +37,10 @@ from phasesweep.engine.errors import (
     tracker_unreadable,
 )
 from phasesweep.engine.evidence import (
+    _preserve_attempt_files,
     _preserve_shared_measurements,
     _shared_measurements,
-    _SharedMeasurement,
+    _SharedFiles,
     _validate_selection_evidence,
 )
 from phasesweep.engine.fingerprints import (
@@ -136,6 +137,7 @@ from phasesweep.engine.trial_dirs import (
     _trial_dir_for_attempt,
     directory_history,
     directory_launches,
+    next_launch_after,
     producing_attempts,
 )
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
@@ -147,6 +149,7 @@ from phasesweep.errors import (
     UnsafeProcessCleanupError,
     as_sentence,
 )
+from phasesweep.evidence.baseline import read_paths
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.run_report import phase_start, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
@@ -253,7 +256,7 @@ class _PhaseExecution:
     other_studies: Sequence[optuna.Study] = ()
     # Records the trainer code each trial launches under; None records nothing.
     code_state: CodeStateReader | None = None
-    shared_measurements: dict[str, set[_SharedMeasurement]] | None = None
+    shared_measurements: dict[str, _SharedFiles] | None = None
     completion_sequence: int = 0
     consecutive_failures: int = 0
     recorded_outcomes: dict[int, str] = field(default_factory=dict)
@@ -566,9 +569,14 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()
+        launches = (
+            directory_launches(attempts, root, directory=directory.path)
+            if reusing_directory
+            else {}
+        )
         if reusing_directory:
             earlier_attempts = directory_history(
-                directory_launches(attempts, root, directory=directory.path),
+                launches,
                 directory.path,
                 trials,
                 trials[trial.number],
@@ -620,9 +628,21 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             with run.outcome_lock:
                 if run.shared_measurements is None:
                     run.shared_measurements = _shared_measurements(run.other_studies)
-                measurements = run.shared_measurements.get(trial_dir.name)
-            if measurements:
-                _preserve_shared_measurements(trial_dir, measurements)
+                shared = run.shared_measurements.get(trial_dir.name)
+            if shared is not None:
+                # This launch rewrites the trainer input and its trainer may rewrite any file
+                # here, so the earlier attempts other readings measured keep theirs first.
+                _preserve_shared_measurements(trial_dir, shared.measurements)
+                values = {
+                    path.relative for path in read_paths(experiment, phase) if path.kind == "value"
+                }
+                for measured_attempt, gate_values in sorted(shared.gate_values.items()):
+                    _preserve_attempt_files(
+                        trial_dir,
+                        measured_attempt,
+                        values | gate_values,
+                        next_launch_after(launches, trial_dir, attempts, measured_attempt),
+                    )
         prepared_input = prepare_trainer_input(
             experiment=experiment,
             phase_name=phase.name,

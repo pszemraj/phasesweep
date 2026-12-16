@@ -32,17 +32,21 @@ from phasesweep.engine.state import (
     DURATION_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     OVERRIDES_ATTR,
+    RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     TRAINER_INPUT_ATTR,
+    _required_trial_dir,
     _trial_attempt_dir,
 )
 from phasesweep.evidence.models import (
     JsonExtractor,
+    JsonScalarBoundGate,
     LogRegexExtractor,
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
 from tests.conftest import (
+    addressed_phase_study,
     make_experiment,
     phase_trials,
     write_constant_trainer,
@@ -600,6 +604,57 @@ def test_topup_refuses_damaged_generated_trainer_input(
 
     assert len(phase_trials(topup)) == 1
     assert _pointer_bytes(topup) == pointer_before
+
+
+def test_a_rerun_in_a_moved_tree_keeps_the_trainer_input_another_reading_verifies(
+    tmp_path: Path,
+) -> None:
+    """A rerun after the project moved writes its trainer input, which names the new trial directory, over the input of an earlier attempt that another reading measured, and that reading still verifies the earlier attempt and runs again."""
+    trainer = write_trainer(
+        tmp_path / "train.py",
+        """
+        import json, sys
+        from pathlib import Path
+        import yaml
+        config = yaml.safe_load(Path(sys.argv[1]).read_text())
+        (Path(config["out_dir"]) / "metrics.json").write_text(json.dumps({"loss": config["x"]}))
+        """,
+    )
+
+    def project(root: Path, **phase: object) -> Experiment:
+        return make_experiment(
+            persistent=root,
+            trial_command=f"python {trainer} {{config_path}}",
+            override_format="yaml_file",
+            trainer_config={"out_dir": "{trial_dir}"},
+            metric=Metric(extractor=JsonExtractor(type="json", path="metrics.json", key="loss")),
+            search_space={"x": IntParam(type="int", low=1, high=2)},
+            sampler=Sampler(type="grid", seed=0),
+            **phase,
+        )
+
+    old, new = tmp_path / "a", tmp_path / "b"
+    assert run_experiment(project(old, n_trials=2))["p"].params == {"x": 1}
+    old.rename(new)
+    moved = project(new, n_trials=2)
+    root = _experiment_dir(moved)
+    rows = addressed_phase_study(moved).get_trials(deepcopy=False)
+    (loser,) = [row for row in rows if row.params == {"x": 2}]
+    bound = JsonScalarBoundGate(type="json_scalar_bound", path="metrics.json", key="loss", max=1.5)
+    gated = project(new, n_trials=3, gates=[bound])
+    assert run_experiment(gated)["p"].params == {"x": 1}
+    (rerun,) = [
+        row
+        for row in addressed_phase_study(gated).get_trials(deepcopy=False)
+        if row.user_attrs.get(RERUN_OF_ATTR) is not None
+    ]
+    loser_dir = _required_trial_dir(loser, root)
+    assert _required_trial_dir(rerun, root) == loser_dir
+    written = (loser_dir / "trainer_config.yaml").read_bytes()
+    assert hashlib.sha256(written).hexdigest() != loser.user_attrs[TRAINER_INPUT_ATTR]["sha256"]
+
+    run_experiment(moved, dry_run=True)
+    assert run_experiment(moved)["p"].params == {"x": 1}
 
 
 # --------------------------------------------------------------------------
