@@ -1567,12 +1567,28 @@ def _tool_arguments(ctx: click.Context, param: click.Parameter, value: str) -> J
     name="call",
     context_settings=CONTEXT_SETTINGS,
     help=(
-        "Call one MCP tool against a catalog in this process and print its result (JSON, or "
-        "get_guide's text) through the path `mcp serve` uses. "
-        f"TOOL is one of {', '.join(TOOL_NAMES)}. "
-        "JSON_ARGS is a JSON object of tool arguments, default {}. Exit status: 0 result, "
-        "1 tool error on stderr, 2 bad input or an unloadable catalog. "
-        "The call is real: launch_run starts a detached run."
+        "Call one MCP tool in this process using the same dispatch as `mcp serve`. "
+        "Start with get_guide, then list_experiments. "
+        "launch_run starts a real detached run. If each command gets its own PID sandbox, "
+        "launch from a host shell so the runner survives the command.\n\n"
+        "Replace demo with an id from list_experiments and RUN_ID with run_id from "
+        "launch_run or run.run_id from get_latest_run. "
+        "Pass JSON_ARGS as one quoted object. It defaults to {}.\n\n"
+        "\b\n"
+        "get_guide\n"
+        "list_experiments\n"
+        'inspect_experiment  \'{"experiment_id":"demo"}\'\n'
+        'explain_config      \'{"key":"phases[].sampler"}\'\n'
+        'launch_run          \'{"experiment_id":"demo"}\'\n'
+        'await_run           \'{"run_id":"RUN_ID"}\'\n'
+        'get_run_status      \'{"run_id":"RUN_ID"}\'\n'
+        'get_latest_run      \'{"experiment_id":"demo"}\'\n'
+        'get_run_results     \'{"run_id":"RUN_ID"}\'\n'
+        'cancel_run          \'{"run_id":"RUN_ID"}\'\n\n'
+        "Omit key to list config keys. launch_run also accepts from_phase. "
+        "await_run accepts timeout_seconds (5 to 600, default 20).\n\n"
+        "Exit status 0 prints JSON or get_guide's text, 1 reports a tool error on stderr, "
+        "and 2 means bad input or an unloadable catalog."
     ),
     short_help="Call one MCP tool from the shell.",
 )

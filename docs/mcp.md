@@ -76,7 +76,7 @@ Use `get_latest_run(experiment_id)` when reconnecting without the run ID, or to 
 }
 ```
 
-`await_run(run_id, timeout_seconds?)` defaults to 20 seconds and accepts 5 to 600. It returns the status payload and a `reason` of `recovery_required`, `terminal`, `phase_completed` (a phase gained a winner), or `timeout`. The `changed` flag tracks changes in state, recovery, trial counts and winner presence. Repeat while `run.state` is `running` and `run.recovery_required` is false, including after `phase_completed`. If recovery is required, stop monitoring and report `run.failure.remediation`.
+`await_run(run_id, timeout_seconds?)` defaults to 20 seconds and accepts 5 to 600. It returns the status payload and a `reason` of `recovery_required`, `terminal`, `phase_completed` (a phase gained a winner), or `timeout`. The `changed` flag tracks changes in state, recovery, trial counts and winner presence. Repeat while `run.state` is `running` and `run.recovery_required` is false, including after `phase_completed`. The terminal states are `succeeded`, `failed` and `cancelled`. If recovery is required, stop monitoring and report `run.failure.remediation`.
 
 Use `explain_config(key?)` for [configuration help](config.md#reference-lookups) without an experiment ID. It gives the key and its descendants with their section rules, including the full `phases` tree. Omit the key for top-level entries and general notes. An unknown key returns `found: false` and the `closest` keys. The tool describes the schema and exposes no experiment config values.
 
@@ -84,7 +84,7 @@ Use `explain_config(key?)` for [configuration help](config.md#reference-lookups)
 
 ### Calling a tool from a shell
 
-`phasesweep mcp call` runs one catalog tool in the calling process for scripting or debugging. See [connection verification](mcp_setup.md#4-verify-the-connection) for a shell call that lists the catalog. To inspect a specific experiment, pass its ID as a tool argument.
+`phasesweep mcp call` runs one catalog tool in the calling process for scripting or debugging. `phasesweep mcp call --help` shows the JSON arguments for each tool without a catalog or a running server. See [connection verification](mcp_setup.md#4-verify-the-connection) for a shell call that lists the catalog. To inspect a specific experiment, pass its ID as a tool argument.
 
 ```bash
 phasesweep mcp call inspect_experiment --catalog /absolute/path/to/catalog.yaml '{"experiment_id": "tiny_lm"}'

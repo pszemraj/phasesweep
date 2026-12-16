@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
 from importlib.machinery import ModuleSpec
 from pathlib import Path
 
@@ -54,6 +55,22 @@ def _mcp_call(catalog: Path, tool: str, *arguments: str) -> Result:
     return CliRunner().invoke(
         cli_main, ["mcp", "call", tool, "--catalog", str(catalog), *arguments]
     )
+
+
+def test_mcp_call_help_shows_valid_arguments_for_every_tool(tmp_path: Path) -> None:
+    """The shell examples pass the server's argument checks without dispatching any tool."""
+    from phasesweep.mcp.server import build_server
+
+    result = CliRunner().invoke(cli_main, ["mcp", "call", "--help"], terminal_width=60)
+    assert result.exit_code == 0
+    lines = [line.strip() for line in result.stdout.splitlines()]
+    server = build_server(make_mcp_app(_catalog(tmp_path))[0])
+    for tool in server._tool_manager.list_tools():
+        (example,) = [
+            line for line in lines if line == tool.name or line.startswith(f"{tool.name}  ")
+        ]
+        (payload,) = shlex.split(example)[1:] or ["{}"]
+        tool.fn_metadata.arg_model.model_validate_json(payload)
 
 
 def test_mcp_call_prints_the_guide_as_text(tmp_path: Path) -> None:

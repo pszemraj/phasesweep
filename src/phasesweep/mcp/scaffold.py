@@ -116,7 +116,9 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
     header = f"""\
 # MCP catalog scaffolded by `phasesweep mcp init-catalog`. Edit the entries, then run:
 #   {check_command}
-# Then point your MCP client at the absolute `phasesweep-mcp` executable with
+# From a shell, see `phasesweep mcp call --help` and start with
+#   {command_line("mcp", "call", "get_guide", "--catalog", str(output.resolve()))}
+# Or point your MCP client at the absolute `phasesweep-mcp` executable with
 # `--catalog` and this file's absolute path. Entry fields:
 # {catalog_docs}
 
