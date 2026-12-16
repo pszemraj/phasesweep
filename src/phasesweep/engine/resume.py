@@ -235,7 +235,7 @@ def _load_winner(
     assert stored_fp is not None and stored_env_digest is not None, "publication decoding sets both"
     previous: Experiment | None = None
     recorded_root: str | None = None
-    if stored_fp != current_fp and experiment.persistent:
+    if stored_fp != current_fp:
         # A snapshot that no longer loads as a config says nothing about the mismatch.
         snapshot_path = path_ops._generation_config_snapshot_path(
             path_ops._experiment_dir(experiment), publication.generation_id
@@ -263,9 +263,9 @@ def _load_winner(
         )
     if stored_fp != current_fp:
         reading_changed = False
-        if previous is not None:
-            # Restoring the published reading accounts for the whole mismatch when its
-            # fingerprint matches.
+        if previous is not None and experiment.persistent:
+            # A persistent study can re-read its trials when restoring the published reading
+            # accounts for the whole mismatch.
             reader, read_phase = fingerprint_ops.with_reading_of(judge, phase, previous)
             reading_changed = (
                 fingerprint_ops.fingerprint_as_recorded(

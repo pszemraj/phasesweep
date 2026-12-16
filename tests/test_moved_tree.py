@@ -1454,6 +1454,39 @@ def test_a_winner_carried_past_a_moved_trainer_directory_stays_usable(
     assert "nothing to run" in again and "already publishes these winners" in again
 
 
+@pytest.mark.integration
+def test_an_in_memory_winner_can_be_carried_after_its_workdir_moves(tmp_path: Path) -> None:
+    """A moved workdir keeps the published parent winner usable across processes without a ledger."""
+    project = tmp_path / "project"
+    config = _project(project, tmp_path / "gate", storage="null")
+    config.write_text(config.read_text(encoding="utf-8") + _CHILD_PHASE, encoding="utf-8")
+    _ok(_phasesweep(project, "run", config.name))
+
+    resume = ("run", config.name, "--from-phase", "lr")
+    assert "depth skipped: using its validated earlier winner" in _ok(
+        _phasesweep(project, *resume, "--dry-run")
+    )
+    trials = {path.name for path in (project / "runs" / "t" / "depth").glob("trial_*")}
+    assert len(trials) == 2
+
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    moved = (project / "runs").rename(disk / "runs")
+    relocated = (*resume, "--set", "workdir=../disk/runs")
+    changed = _refused(_phasesweep(project, *relocated, "--set", "metric.goal=maximize"))
+    assert "without --from-phase to start every phase again" in changed
+    for command in ((*relocated, "--dry-run"), relocated):
+        result = _ok(_phasesweep(project, *command))
+        assert "depth skipped: using its validated earlier winner" in result
+    assert {path.name for path in (moved / "t" / "depth").glob("trial_*")} == trials
+
+    # Carrying the winner into the new publication preserves it on the return trip.
+    moved.rename(project / "runs")
+    assert "depth skipped: using its validated earlier winner" in _ok(
+        _phasesweep(project, *resume, "--dry-run")
+    )
+
+
 #: Raises the second phase's budget to four trials, past the three a test's runs recorded.
 _LR_TO_4 = ("--set", "phases[lr].n_trials=4")
 
