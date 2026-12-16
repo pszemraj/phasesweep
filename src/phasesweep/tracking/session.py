@@ -819,9 +819,9 @@ def _resolve_source(
                     "Restore the experiment in MLflow if it was deleted."
                 ),
             ) from exc
-        experiment_id = json_required(resolved["experiment_id"], str, label="experiment_id")
         if witness is not None and resolved.get("witness_found") is not True:
             raise _missing_run(experiment, witness)
+        experiment_id = json_required(resolved["experiment_id"], str, label="experiment_id")
         if recorded is not None and experiment_id != recorded["experiment_id"]:
             raise TrackingTargetUnavailableError(
                 f"The configured MLflow experiment ({_selector(experiment)}) resolves to "
@@ -1089,12 +1089,24 @@ def prepare_attempt(
     )
     write_record(directory / EXPECTED_BINDING_FILE, identity)
     if experiment.mlflow.run_mode == "managed":
-        return _create_bound(
-            experiment,
-            identity,
-            directory / BINDING_FILE,
-            environment,
-            run_name=run_name,
-            deadline=deadline,
-        )
+        try:
+            return _create_bound(
+                experiment,
+                identity,
+                directory / BINDING_FILE,
+                environment,
+                run_name=run_name,
+                deadline=deadline,
+            )
+        except OperationRejectedError as exc:
+            # A renamed experiment or a restarted server can reject the selector before
+            # creation reaches the store check. A target refusal spends no trial slot.
+            if not gave_no_answer(exc):
+                require_tracking_target(
+                    experiment,
+                    generation_id=generation_id,
+                    environment=environment,
+                    deadline=deadline,
+                )
+            raise
     return identity

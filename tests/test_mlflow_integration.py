@@ -967,6 +967,11 @@ def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials
     other = tmp_path / "other"
     other.mkdir()
     with mlflow_http_server(other, migrated_store, port=port) as (_, empty, _):
+        with pytest.raises(
+            TrackingTargetUnavailableError, match="no longer holds recorded run"
+        ) as refused:
+            run_experiment(more)
+        assert "Serve the MLflow store" in refused.value.remediation
         assert empty.create_experiment(name) == experiment_id
         with pytest.raises(TrackingTargetUnavailableError, match="no longer holds recorded run"):
             run_experiment(more)
@@ -982,9 +987,11 @@ def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials
         assert len(_attempt_runs(first)) == 1
 
 
-@pytest.mark.parametrize("mode", ["managed", "trainer"])
+@pytest.mark.parametrize(
+    ("mode", "provisioned"), [("managed", True), ("trainer", True), ("managed", False)]
+)
 def test_a_store_change_between_attempts_stops_before_launch(
-    offline_server, migrated_store, tmp_path, monkeypatch, mode
+    offline_server, migrated_store, tmp_path, monkeypatch, mode, provisioned
 ):
     """A second store on the same port cannot take the next draw of a running phase."""
     from contextlib import ExitStack
@@ -1010,7 +1017,8 @@ def test_a_store_change_between_attempts_stops_before_launch(
                 _, replacement, _ = servers.enter_context(
                     mlflow_http_server(other, migrated_store, port=port)
                 )
-                assert replacement.create_experiment(name) == experiment_id
+                if provisioned:
+                    assert replacement.create_experiment(name) == experiment_id
             return prepare(*args, **kwargs)
 
         patch.setattr(session, "prepare_attempt", restart)

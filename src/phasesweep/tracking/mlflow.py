@@ -1009,9 +1009,12 @@ def _dispatch(request: JsonObject) -> JsonObject:
     client: _SdkClient = MlflowClient(tracking_uri=settings["tracking_uri"])
     action = request["action"]
     if action == "resolve":
-        resolved: JsonObject = {"experiment_id": _resolve(client, settings)}
+        resolved: JsonObject = {}
         if "witness" in request:
             resolved["witness_found"] = holds_run(client, validate_binding(request["witness"]))
+            if not resolved["witness_found"]:
+                return resolved
+        resolved["experiment_id"] = _resolve(client, settings)
         return resolved
     if action == "create":
         creation: CreateRequest = {
