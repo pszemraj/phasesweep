@@ -109,8 +109,14 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _trial_environment,
     _undrawn_cells,
+    _validate_environment_cohort,
 )
-from phasesweep.engine.trial import TrialResult, record_trial_result, result_verdict
+from phasesweep.engine.trial import (
+    EnvironmentIdentity,
+    TrialResult,
+    record_trial_result,
+    result_verdict,
+)
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_chain,
@@ -1417,7 +1423,7 @@ def adopt_kept_attempts(
     deadline: Deadline | None,
     reader_generation_id: str,
     *,
-    before_launch: bool,
+    launched_under: EnvironmentIdentity | None,
 ) -> Adoption:
     """Append the kept attempts that fill the study's next slots, re-reading finished ones.
 
@@ -1431,7 +1437,9 @@ def adopt_kept_attempts(
     :param Sequence[optuna.Study] others: The phase's other studies.
     :param Deadline | None deadline: The deadline a re-read stops at.
     :param str reader_generation_id: Generation that owns any tracker reader.
-    :param bool before_launch: Whether the run has accepted no target yet.
+    :param EnvironmentIdentity | None launched_under: The phase's launch environment, or
+        ``None`` before the first launch, when a replay needs no environment check.
+    :raises StudyFingerprintMismatchError: A kept trial would mix trainer environments after launch.
     :raises PhaseTimeoutError: The deadline stopped a read before its row was committed.
     :raises StudySchemaMismatchError: A kept success lacks its training record.
     :raises TrackingTargetUnavailableError: A tracker gave no answer for a finished attempt.
@@ -1446,7 +1454,7 @@ def adopt_kept_attempts(
     abort, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
     replay = (
         _partial_replay(experiment, phase, study, others, pool, draws)
-        if before_launch and others and retired
+        if launched_under is None and others and retired
         else None
     )
     if pool and abort is not None and replay is None:
@@ -1507,6 +1515,8 @@ def adopt_kept_attempts(
                 # No launch follows rows adopted before a carried boundary.
                 flush(replay is None)
             else:
+                if launched_under is not None:
+                    _validate_environment_cohort(study, launched_under, (step.row,))
                 held.append(step)
         # The kept attempts ran out, so any slot left launches.
         flush(replay is None and next_slot(mirror, phase) is not None)
@@ -1572,6 +1582,8 @@ class AdoptionPlan:
     #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
     #: that re-reads more: a run also adopts between launches, so these are what it reads.
     whole_run: Adoption
+    #: Kept rows projected after the first launch, excluding the simulated launches themselves.
+    later: tuple[optuna.trial.FrozenTrial, ...]
     #: The study at its first launch when every re-read measures, and when every one fails.
     complete: optuna.Study
     failed: optuna.Study
@@ -1668,6 +1680,7 @@ def plan_adoption(
     if record is None:
         return None
     projections = []
+    later: list[optuna.trial.FrozenTrial] = []
     replay = None
     for assumed in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL):
         mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
@@ -1724,7 +1737,9 @@ def plan_adoption(
                 if first is None:
                     adoption.count(step, experiment, phase)
                     last = step
-                elif assumed != _COMPLETE:
+                elif assumed == _COMPLETE:
+                    later.append(step.row)
+                else:
                     # Only the projection whose launches all fail is judged at each check.
                     between.append(mirror_study(experiment, phase, mirror, study_name=study_name))
                 abort = step.abort
@@ -1775,6 +1790,7 @@ def plan_adoption(
         adoption=adoption,
         # A re-read in either projection is pending.
         whole_run=max(measured_run, failed_run, key=lambda run: run.rereads),
+        later=tuple(later),
         complete=complete,
         failed=failed,
         checked=checked,

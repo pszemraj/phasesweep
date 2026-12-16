@@ -1401,7 +1401,11 @@ def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
     return f"{way_back}, {hand_over}or {FRESH_STUDY}."
 
 
-def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdentity) -> None:
+def _validate_environment_cohort(
+    study: optuna.Study,
+    current: EnvironmentIdentity,
+    later: Sequence[optuna.trial.FrozenTrial] = (),
+) -> None:
     """Refuse to allocate into a different or unknown environment cohort.
 
     Each trial is compared as the current config would compare it: names the config passes
@@ -1410,10 +1414,11 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
+    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort.
     """
-    trials = study.get_trials(deepcopy=False)
+    trials = [*study.get_trials(deepcopy=False), *later]
     if not trials:
         return
     mappings: dict[str, dict[str, str]] = {}
@@ -1442,6 +1447,25 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
             f"semantic trainer-environment identity: {missing}.",
         )
     if recorded != {current.digest}:
+        # A name tracked for only some trials cannot be restored by listing or unlisting it.
+        # Either choice would still disagree with one of the recorded environments.
+        if len(recorded) > 1 and mappings:
+            first, *others = (current.comparable(values) for values in mappings.values())
+            mixed = sorted(
+                {name for other in others for name in _environment_entries(first, other)}
+            )
+            if mixed:
+                names = _listed_names(mixed)
+                raise StudyFingerprintMismatchError(
+                    f"Study {study.study_name!r} has trials with different recorded trainer "
+                    f"environments for {names}.",
+                    action=OperatorAction.FIX_CONFIG,
+                    remediation=(
+                        f"Move {names} to execution.passthrough_env if "
+                        f"{'its value does' if len(mixed) == 1 else 'their values do'} not "
+                        f"change results, or {FRESH_STUDY}."
+                    ),
+                )
         change = _environment_difference(current, elsewhere)
         cohorts = (
             ""
@@ -1702,6 +1726,7 @@ def _launch_preflight(
     study: optuna.Study | None,
     *,
     recorded: Sequence[optuna.Study] = (),
+    later: Sequence[optuna.trial.FrozenTrial] = (),
 ) -> EnvironmentIdentity:
     """Refuse a phase launch whose trials could not start, before any trial is allocated.
 
@@ -1710,6 +1735,7 @@ def _launch_preflight(
     :param optuna.Study | None study: The phase's existing study, or ``None`` when it has none.
     :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
         recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
+    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials projected after the first launch.
     :return EnvironmentIdentity: The trainer environment the phase launches with.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: The study's trials ran under another environment.
@@ -1717,7 +1743,7 @@ def _launch_preflight(
     """
     identity = _environment_identity(experiment, phase_name)
     if study is not None:
-        _validate_environment_cohort(study, identity)
+        _validate_environment_cohort(study, identity, later)
     _require_launch_target(experiment, current=identity, recorded=recorded)
     return identity
 
@@ -1773,7 +1799,12 @@ def _reached_study_refusals(
                 else min(plan.launches) > 0
             )
             if needs_new_trials:
-                _launch_preflight(experiment, phase.name, study if plan is None else plan.complete)
+                _launch_preflight(
+                    experiment,
+                    phase.name,
+                    study if plan is None else plan.complete,
+                    later=() if plan is None else plan.later,
+                )
             # The phase's own check notes pruned trials, from the study it selects from.
             _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=False)
             if preview_plans is not None and plan is not None:

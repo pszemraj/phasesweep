@@ -685,7 +685,7 @@ def _preview_adoption(
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if low > 0:
         if phase.inherits or source is None:
-            _launch_preflight(experiment, phase.name, study)
+            _launch_preflight(experiment, phase.name, study, later=plan.later)
         check_gpus(experiment, phase, out)
     if low == high_or_unknown:
         out.study = study_name

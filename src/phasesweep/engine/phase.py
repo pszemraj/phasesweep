@@ -1215,7 +1215,7 @@ def _run_phase(
         others,
         deadline,
         generation.generation_id,
-        before_launch=True,
+        launched_under=None,
     )
     resumed = _judge_recorded_phase(
         experiment,
@@ -1366,7 +1366,7 @@ def _run_phase(
                             others,
                             deadline,
                             generation_id,
-                            before_launch=False,
+                            launched_under=run.environment_identity,
                         )
                         if between.total:
                             _validate_selection_evidence(

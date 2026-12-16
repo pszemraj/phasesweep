@@ -13,7 +13,7 @@ import pytest
 from optuna.samplers._base import _CONSTRAINTS_KEY
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric, Phase
+from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import (
@@ -21,6 +21,7 @@ from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     PhaseTimeoutError,
     PhaseTrialsFailedError,
+    StudyFingerprintMismatchError,
     TrialTargetRefusedError,
     phase_timeout,
 )
@@ -245,6 +246,37 @@ def test_grown_grid_reuses_a_later_donor_between_parallel_launches(
     assert sorted(row.params["x"] for row in rows) == [1, 2, 3, 4]
     assert donor.user_attrs[ATTEMPT_ID_ATTR] in [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows]
     assert read_status(target)["publication_integrity"] == "ok"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sibling", [False, True], ids=["one-study", "between-launches"])
+def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling: bool
+) -> None:
+    """An unchanged TZ logged by only some trials needs pass-through to continue the grid."""
+    monkeypatch.setenv("TZ", "UTC")
+    trainer, launches = _trainer(tmp_path)
+    pinned = ExecutionContext(inherit_env=["TZ"])
+    passed = ExecutionContext(passthrough_env=["TZ"])
+    run_experiment(
+        _config(tmp_path, trainer, _phase("grid", 1)).model_copy(update={"execution": pinned})
+    )
+    other = _config(tmp_path, trainer, _phase("grid", 2), "acc" if sibling else "loss")
+    run_experiment(other.model_copy(update={"execution": passed}))
+    grown = _phase("grid", 4).model_copy(
+        update={"search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])}}
+    )
+    target = _config(tmp_path, trainer, grown)
+    for dry in (True, False):
+        with pytest.raises(StudyFingerprintMismatchError) as refusal:
+            run_experiment(target.model_copy(update={"execution": pinned}), dry_run=dry)
+        assert "Move `TZ` to execution.passthrough_env" in refusal.value.remediation
+        assert _launches(launches) == 2
+
+    fixed = target.model_copy(update={"execution": passed})
+    assert run_experiment(fixed)["p"].params == {"x": 3}
+    assert sorted(row.params["x"] for row in addressed_phase_study(fixed).trials) == [1, 2, 3, 4]
+    assert _launches(launches) == 4
 
 
 @pytest.mark.integration
