@@ -405,7 +405,12 @@ def test_an_edit_between_two_trials_warns_at_launch_and_in_the_report_and_status
     table = invoke_cli(["status", str(config), "--trials"]).output.splitlines()
     header = next(line for line in table if line.split()[:1] == ["trial"])
     assert header.split()[-1] == "code"
-    rows = {line.split()[-6]: line.split()[-1] for line in table if line.endswith(("c1", "c2"))}
+    # The code column is a whole field: a directory line can end in the same two characters.
+    rows = {
+        fields[-6]: fields[-1]
+        for fields in (line.split() for line in table)
+        if fields[-1:] in (["c1"], ["c2"])
+    }
     assert rows == {"0": "c1", "1": "c2"}
     legend = table.index(f"  code c1: commit {head[:12]}")
     assert table[legend + 1 : legend + 3] == [
