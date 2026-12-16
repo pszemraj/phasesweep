@@ -13,7 +13,16 @@ from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import IO, Annotated, ClassVar, Literal, NotRequired, TypeAlias, TypeGuard
+from typing import (
+    IO,
+    TYPE_CHECKING,
+    Annotated,
+    ClassVar,
+    Literal,
+    NotRequired,
+    TypeAlias,
+    TypeGuard,
+)
 from uuid import UUID, uuid4
 
 from pydantic import (
@@ -62,6 +71,10 @@ from phasesweep.runtime.reaper import (
     same_pid_namespace,
 )
 from phasesweep.runtime.time import parse_utc_iso
+
+if TYPE_CHECKING:
+    # The registry builds on this module's run store.
+    from phasesweep.mcp.registry import RegisteredExperiment
 
 RunState = Literal["running", "succeeded", "failed", "cancelled"]
 RunLaunchState = Literal["launching", "spawned"]
@@ -579,14 +592,22 @@ class RunStore:
         """
         return self._logs_dir / f"{run_id}.config.yaml"
 
-    def load_config_snapshot(self, handle: RunHandle, config_dir: Path | None = None) -> Experiment:
+    def load_config_snapshot(
+        self, handle: RunHandle, entry: RegisteredExperiment | None = None
+    ) -> Experiment:
         """Load the run's config snapshot, verified against the digest its handle records.
 
-        Relative paths in the snapshot resolve against the cataloged config's directory.
+        Relative paths in the snapshot resolve against the cataloged config's directory. The
+        snapshot keeps the ``workdir`` of the launch, which names the old place once the
+        ``workdir`` moved alone or the project moved away from a ``workdir`` outside it, so
+        with the catalog entry whose tree is the run's it takes the entry's ``workdir``, as
+        :func:`phasesweep.engine.provenance._load_generation_provenance` re-roots a generation's
+        snapshot. The entry's own ``workdir``, not its resolved root's parent, keeps an
+        experiment directory that is itself a link addressed through that link.
 
         :param RunHandle handle: Run whose snapshot and digest are read.
-        :param Path | None config_dir: Where the cataloged config is now, when the run's tree
-            moved with it; defaults to the directory it had at launch.
+        :param RegisteredExperiment | None entry: The catalog entry whose tree is the run's
+            (:func:`handle_in_tree`), or ``None`` to read the snapshot as the run launched it.
         :raises OSError: If the snapshot cannot be read.
         :raises ValueError: If the snapshot is invalid, its digest differs or it resolves to
             a tree that does not hold the run.
@@ -596,8 +617,12 @@ class RunStore:
             self.config_snapshot_path(handle.run_id),
             handle.config_sha256,
             source=f"run snapshot {handle.run_id}",
-            config_dir=Path(handle.config_path).parent if config_dir is None else config_dir,
+            config_dir=(
+                Path(handle.config_path).parent if entry is None else entry.config_path.parent
+            ),
         )
+        if entry is not None:
+            experiment = experiment.model_copy(update={"workdir": entry.experiment.workdir})
         root = _artifact_root_identity(experiment)
         if not handle_in_tree(handle, root):
             raise ValueError(

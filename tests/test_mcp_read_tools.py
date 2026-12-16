@@ -66,6 +66,10 @@ from phasesweep.mcp.snapshots import (
 )
 from phasesweep.mcp.tool_names import TOOL_LIST_EXPERIMENTS
 from phasesweep.mcp.tools import PhaseSweepMCP
+from phasesweep.runtime.json import JsonObject
+from phasesweep.tracking import mlflow as worker
+from phasesweep.tracking import session
+from phasesweep.tracking.mlflow import OperationUnavailableError
 from tests.conftest import (
     isolated_module_build,
     make_experiment,
@@ -94,6 +98,7 @@ from tests.mcp_helpers import (
     write_srv_config,
 )
 from tests.recovery_helpers import stale_trial_rerun_config
+from tests.tracking_helpers import remote_mlflow_example
 
 
 def _record_published_run_snapshot(
@@ -630,6 +635,40 @@ def test_frozen_run_config_matches_after_the_project_moves_away_from_its_workdir
     offline.rename(data)
     restored = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
     assert restored.published_config_matches_current is True
+
+
+@pytest.mark.integration
+def test_a_finished_runs_status_counts_its_deliveries_where_its_moved_workdir_is(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a finished run's ``workdir`` moved alone and its config names the new place, a read by run ID counts the pending MLflow deliveries the moved tree holds."""
+    payload, _uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    payload.update(storage="auto", phases=payload["phases"][:1])
+    experiment = Experiment.model_validate(payload)
+    run_id = "srv-finished"
+    respond = session.request_operation
+
+    def unanswered(request: JsonObject, **kwargs: object) -> JsonObject:
+        if request["action"] in ("resolve", "create", "capture"):
+            return respond(request, **kwargs)
+        raise OperationUnavailableError("tracking server did not answer in time")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(session, "request_operation", unanswered)
+        outage.setattr(worker, "request_operation", unanswered)
+        run_experiment(experiment, generation_id=run_id)
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    app, _registry, store = make_mcp_app(write_srv_catalog(tmp_path, config))
+    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
+    write_run_status(store, run_id, returncode=0)
+    before = app.status(run_id)["tracking_delivery"]
+    moved = (tmp_path / "runs").rename(tmp_path / "elsewhere")
+    write_experiment_config(config, experiment.model_copy(update={"workdir": str(moved)}))
+
+    after = app.status(run_id)["tracking_delivery"]
+
+    assert before["pending"] > 0
+    assert (after["pending"], after["delivered"]) == (before["pending"], before["delivered"])
 
 
 @pytest.mark.parametrize("config_snapshot_damage", ["missing", "corrupt"])

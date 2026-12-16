@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import shlex
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -32,6 +34,7 @@ from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _attempt_dir,
     _attempts_dir,
+    _generation_dir,
     _generation_record_path,
     _trial_dir_for,
     _trials_csv_path,
@@ -66,6 +69,7 @@ from tests.conftest import (
     write_constant_trainer,
     write_experiment_config,
 )
+from tests.experiments import write_experiment
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     claim_run_generation,
@@ -392,7 +396,7 @@ def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_cla
     """A first run killed before its claim leaves no generation, and the step a status read relays recovers it when followed as written: preview, then ``--confirm``, through the catalog naming the project."""
     config, app, registry, store = side_effect_app(tmp_path)
     run_id = "srv-killed-before-claim"
-    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
+    handle = stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
 
     remediation = app.status(run_id=run_id)["run"]["failure"]["remediation"]
 
@@ -422,6 +426,115 @@ def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_cla
         assert followed.exit_code == 0, followed.output
     assert store.status_path(run_id).is_file()
     assert app.status(run_id=run_id)["run"]["recovery_required"] is False
+    # A runner killed before its experiment lock created no tree, and recovery creates none.
+    assert not Path(handle.artifact_root).exists()
+
+
+def _write_moved_tree_config(config: Path, *, workdir: str, storage: str) -> Path:
+    """Write the one-phase ``srv`` config whose tree and ledger the move tests relocate.
+
+    :param Path config: The config file, in an existing directory.
+    :param str workdir: The ``workdir`` value.
+    :param str storage: The ``storage`` value.
+    :return Path: The config file.
+    """
+    return write_experiment(config, experiment="srv", workdir=workdir, storage=storage)
+
+
+@pytest.mark.parametrize("move", ["workdir", "workdir-outside-journal", "project"])
+def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str
+) -> None:
+    """After the ``workdir`` moved alone, with its journal inside the tree or outside it, or the project moved away from a ``workdir`` outside it, the catalog whose entry names the tree where it is now recovers the run there: preview and confirm settle its RUNNING trial, and nothing is created where the run's recorded ``workdir`` points now."""
+    project = tmp_path / "a" / "proj"
+    project.mkdir(parents=True)
+    storage = (
+        f"journal:///{tmp_path / 'outside.journal'}"
+        if move == "workdir-outside-journal"
+        else "auto"
+    )
+    config = _write_moved_tree_config(
+        project / "srv.yaml", workdir="../runs" if move == "project" else "./runs", storage=storage
+    )
+    run_id = "srv-moved-tree"
+    _app, registry, store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=True, claimed=True)
+    trial_number = write_launched_stale_trial(config, cleanup_confirmed=False, generation_id=run_id)
+    record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
+    monkeypatch.setattr(
+        "phasesweep.engine.attempts.cleanup_stale_trial_process", Mock(return_value=True)
+    )
+    if move == "project":
+        tree, moved, recorded = tmp_path / "a" / "runs", tmp_path / "b" / "proj", tmp_path / "b"
+        moved.parent.mkdir()
+        project.rename(moved)
+    else:
+        tree, moved, recorded = tmp_path / "other" / "runs", project, project
+        tree.parent.mkdir()
+        (project / "runs").rename(tree)
+    config = _write_moved_tree_config(moved / "srv.yaml", workdir=str(tree), storage=storage)
+    catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+
+    preview = recover_run_cli(registry.state_dir, run_id, catalog=catalog)
+    confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True, catalog=catalog)
+
+    assert preview.exit_code == 0, preview.output
+    assert "settle 1 stale trial(s)" in preview.output
+    assert confirmed.exit_code == 0, confirmed.output
+    assert "settled 1 stale trial(s)" in confirmed.output
+    assert _load_phase_trial(config, trial_number).state == optuna.trial.TrialState.FAIL
+    assert not (recorded / "runs").exists()
+
+
+@pytest.mark.parametrize("step", ["workdir", "empty-directory"])
+def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    """A tree that held the generation current at the run's launch and is gone from the place the catalog entry still names is refused, creating nothing there, with a step for each cause: setting ``workdir`` recovers the run in the moved tree, and creating the empty directory recovers the run of a deleted one."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    config = _write_moved_tree_config(project / "srv.yaml", workdir="./runs", storage="auto")
+    run_id = "srv-later-run"
+    handle = replace(
+        make_dead_run_handle(
+            run_id=run_id,
+            experiment_id="srv",
+            config_sha256=hashlib.sha256(config.read_bytes()).hexdigest(),
+            config_path=str(config),
+        ),
+        prior_generation_id="srv-earlier-run",
+    )
+    store = RunStore(tmp_path / "state")
+    store.create(handle)
+    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    claim_run_generation(handle)
+    _generation_dir(Path(handle.artifact_root), "srv-earlier-run").mkdir()
+    store.mark_cleanup_uncertain(handle)
+    record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
+    catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    tree = tmp_path / "other" / "runs"
+    tree.parent.mkdir()
+    (project / "runs").rename(tree)
+
+    refused = recover_run_cli(tmp_path / "state", run_id, confirm=True, catalog=catalog)
+    created_by_refusal = (project / "runs").exists()
+    if step == "workdir":
+        _write_moved_tree_config(config, workdir=str(tree), storage="auto")
+    else:
+        Path(handle.artifact_root).mkdir(parents=True)
+    recovered = recover_run_cli(tmp_path / "state", run_id, confirm=True, catalog=catalog)
+
+    text = " ".join(refused.output.split())
+    assert refused.exit_code == 1, text
+    assert f"Run {run_id}'s artifact tree {project / 'runs' / 'srv'} is missing." in text
+    assert "set `workdir` in the config of catalog entry 'srv' to the directory that holds" in text
+    assert f"create the empty directory {project / 'runs' / 'srv'} and rerun" in text
+    assert not created_by_refusal
+    assert recovered.exit_code == 0, recovered.output
+    assert store.status_path(run_id).is_file()
+    assert (project / "runs").exists() == (step == "empty-directory")
 
 
 def test_recover_run_preview_ends_with_its_confirm_command_and_skips_zero_counts(

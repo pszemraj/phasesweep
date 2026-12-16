@@ -14,7 +14,6 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, VisibleParamsPolicy
@@ -674,21 +673,21 @@ class PhaseSweepMCP:
         handle = self._require_run_handle(run_id)
         view = self._runs.runner_view(handle)
         comparison: Experiment | None = None
-        # A tree that moved with its config is found where the catalog names it now.
-        config_dir: Path | None = None
+        # The run's tree is read where the entry whose tree it is names it now, after the
+        # project or its `workdir` moved alike.
+        located: RegisteredExperiment | None = None
         try:
             entry = registry.get(handle.experiment_id)
             if handle_in_tree(handle, entry.artifact_root):
                 comparison = entry.experiment
-                if entry.artifact_root != handle.artifact_root:
-                    config_dir = entry.config_path.parent
+                located = entry
         except UnknownExperimentError:
             pass
         experiment: Experiment | None = None
         observation = self._runs.observe(handle, view=view)
         snapshot, source = self._result_source(observation)
         if snapshot is None:
-            experiment = self._load_run_experiment(handle, config_dir)
+            experiment = self._load_run_experiment(handle, located)
             if source == "current_shared_study":
                 require_reachable_journal(handle.run_id, experiment)
                 try:
@@ -723,7 +722,7 @@ class PhaseSweepMCP:
             # A frozen result survives a missing config, but delivery and visibility still
             # need the config to identify the experiment it belongs to.
             with contextlib.suppress(RunSnapshotUnavailableError):
-                experiment = self._load_run_experiment(handle, config_dir)
+                experiment = self._load_run_experiment(handle, located)
         status = snapshot.status
         if source != "current_shared_study":
             matches = None
@@ -746,18 +745,20 @@ class PhaseSweepMCP:
             handle, view, observation, experiment, status, snapshot.winners, source, refusal
         )
 
-    def _load_run_experiment(self, handle: RunHandle, config_dir: Path | None) -> Experiment:
-        """Load the config snapshot a run was launched with.
+    def _load_run_experiment(
+        self, handle: RunHandle, located: RegisteredExperiment | None
+    ) -> Experiment:
+        """Load the config snapshot a run was launched with, addressing its tree where it is now.
 
         :param RunHandle handle: The run.
-        :param Path | None config_dir: The cataloged config's directory when the run's tree
-            moved with it, or ``None`` for the one it had at launch.
+        :param RegisteredExperiment | None located: The catalog entry whose tree is the run's,
+            or ``None`` to read the snapshot as the run launched it.
         :raises RunSnapshotUnavailableError: The snapshot is missing, invalid or does not match
             the handle's digest.
         :return Experiment: The run's config.
         """
         try:
-            return self._runs.load_config_snapshot(handle, config_dir)
+            return self._runs.load_config_snapshot(handle, located)
         except (OSError, ValueError) as exc:
             log.info("invalid config snapshot for run=%s: %s", handle.run_id, exc)
             raise RunSnapshotUnavailableError(handle.run_id) from None

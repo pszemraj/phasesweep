@@ -28,12 +28,13 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import (
     ValidatedLedger,
     open_existing_studies,
+    refuse_missing_tree,
     repair_incomplete_journal_record,
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock, unreachable_launch_path
 from phasesweep.engine.optuna import _trial_count_state
-from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
@@ -52,7 +53,7 @@ from phasesweep.mcp.errors import (
     live_runner_step,
 )
 from phasesweep.mcp.failures import failure_payload
-from phasesweep.mcp.registry import Registry
+from phasesweep.mcp.registry import RegisteredExperiment, Registry
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
     RUNNER_STOP_GRACE_SECONDS,
@@ -260,7 +261,7 @@ def recover_run(
     # A live runner holds the experiment lock, so it is refused before the lock is taken.
     _require_dead_runner(identity, run_id, view=view)
     try:
-        config_dir = _moved_config_dir(
+        entry = _entry_holding_run(
             state_dir,
             handle,
             catalog,
@@ -272,7 +273,7 @@ def recover_run(
         _refuse_dangling_tree(store, handle)
         raise
     try:
-        config = store.load_config_snapshot(handle, config_dir)
+        config = store.load_config_snapshot(handle, entry)
     except (OSError, ValueError) as exc:
         # The snapshot is pinned by digest, so a missing or altered one is restored, not rewritten.
         detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
@@ -280,8 +281,11 @@ def recover_run(
             f"run config snapshot {store.config_snapshot_path(run_id)} is unusable: {detail}.",
             action=OperatorAction.RESTORE_TREE,
         ) from None
+    tree_stands = _run_tree_stands(config, handle, needs)
     signals = signal_handler_scope() if confirm else contextlib.nullcontext()
-    recovery_lock = _experiment_lock(config) if confirm else contextlib.nullcontext()
+    recovery_lock = (
+        _experiment_lock(config) if confirm and tree_stands else contextlib.nullcontext()
+    )
     transition_lock = store.transition_lock(handle) if confirm else contextlib.nullcontext()
     try:
         with signals, recovery_lock, transition_lock:
@@ -299,7 +303,9 @@ def recover_run(
                 needs = _recovery_needs(store, handle, view)
             terminal_status = None if needs.terminal_status is None else dict(needs.terminal_status)
             publication_action, publication_summary = _publication_recovery_action(config, needs)
-            evidence = _recover_trial_evidence(store, handle, config, needs, confirm=confirm)
+            evidence = _recover_trial_evidence(
+                store, handle, config, needs, confirm=confirm, tree_stands=tree_stands
+            )
             if not confirm:
                 for message in (evidence.recovery.report.inspection_messages or {}).values():
                     emit(message)
@@ -419,22 +425,64 @@ def _refuse_dangling_tree(store: RunStore, handle: RunHandle) -> None:
         raise RunRecoveryError.rewrap(dangling, str(dangling)) from None
 
 
-def _moved_config_dir(
+def _run_tree_stands(config: Experiment, handle: RunHandle, needs: _RecoveryNeeds) -> bool:
+    """Say whether the run's tree stands where its config names it, refusing one that left.
+
+    A confirmed pass locks the tree it settles, and the lock creates a missing root, which
+    would leave an empty tree where the run's tree stood, taken by later commands for its
+    original. A missing root is refused when anything shows a tree stood there: a dangling link
+    on its path (:func:`unreachable_launch_path`), a journal holding trials run in it
+    (:func:`refuse_missing_tree`), the generation current at the run's launch, or trainer
+    cleanup the run's status leaves unconfirmed. Without any of them the runner stopped before
+    it created the tree, which is then neither locked nor created, and the ledger is read only
+    for its refusals of studies a missing tree cannot hold.
+
+    :param Experiment config: The run's config, addressing its tree where it is now.
+    :param RunHandle handle: The run being recovered.
+    :param _RecoveryNeeds needs: The run's recorded status and the cleanup it needs.
+    :raises RunRecoveryError: The root is missing and something shows a tree stood there.
+    :return bool: Whether the root stands, so a confirmed pass takes the experiment lock.
+    """
+    root = _artifact_root_identity(config)
+    if Path(root).is_dir():
+        return True
+    try:
+        unreachable = unreachable_launch_path(config)
+        if unreachable is not None:
+            raise unreachable
+        refuse_missing_tree(config)
+    except PhaseSweepError as exc:
+        raise RunRecoveryError.rewrap(exc, str(exc)) from None
+    if handle.prior_generation_id is not None or needs.terminal_cleanup_uncertain:
+        raise RunRecoveryError(
+            f"Run {handle.run_id}'s artifact tree {root} is missing.",
+            action=OperatorAction.RESTORE_TREE,
+            remediation=(
+                f"Move the tree back, or set `workdir` in the config of catalog entry "
+                f"{handle.experiment_id!r} to the directory that holds it now and rerun with "
+                f"`--catalog` naming that catalog. If the tree was deleted, create the empty "
+                f"directory {root} and rerun."
+            ),
+        )
+    return False
+
+
+def _entry_holding_run(
     state_dir: Path, handle: RunHandle, catalog: Path | None, *, claimed_none: bool
-) -> Path | None:
-    """Find the run's config where its project is now, before anything opens its tree.
+) -> RegisteredExperiment | None:
+    """Find the catalog entry whose tree is the run's where it is now, before anything opens it.
 
     The run records its config and tree where they were at launch, and nothing in the state
-    directory records where a moved project went, so the operator's catalog names it. Without
-    one, the recorded config is used only while the tree it names holds the run's generation
-    or the one current at its launch, or the run claimed none: a config that is gone, or a new
-    project standing at the old path, is refused here, because opening the tree it names would
-    create the experiment lock there and settle another sweep's trials. A runner killed before
-    its claim leaves its tree holding the generation current at launch, if there was one. With
-    a catalog, the entry's tree is the run's on the terms of :func:`handle_in_tree`, which a run
-    killed before its claim meets only where it launched; a refusal names the rerun without
-    ``--catalog`` whenever the proof above holds there, and otherwise the project holding the
-    run's generation or, failing that, the way back to that place.
+    directory records where a moved project or ``workdir`` went, so the operator's catalog names
+    it. Without one, the recorded config is used only while the tree it names holds the run's
+    generation or the one current at its launch, or the run claimed none: a config that is
+    gone, or a new project standing at the old path, is refused here, because opening the tree
+    it names would create the experiment lock there and settle another sweep's trials. A runner
+    killed before its claim leaves its tree holding the generation current at launch, if there
+    was one. With a catalog, the entry's tree is the run's on the terms of :func:`handle_in_tree`,
+    which a run killed before its claim meets only where it launched; a refusal names the rerun
+    without ``--catalog`` whenever the proof above holds there, and otherwise the project
+    holding the run's generation or, failing that, the way back to that place.
 
     :param Path state_dir: The MCP state directory the run belongs to.
     :param RunHandle handle: The run being recovered.
@@ -442,7 +490,8 @@ def _moved_config_dir(
     :param bool claimed_none: The run's status records that it claimed no generation.
     :raises RunRecoveryError: Without a catalog, the config is gone or its tree holds neither
         generation; with one, the catalog does not list an entry whose tree is the run's.
-    :return Path | None: The directory of the entry's config, or ``None`` to use the one
+    :return RegisteredExperiment | None: The entry whose config and ``workdir`` address the
+        run's tree (:meth:`RunStore.load_config_snapshot`), or ``None`` to use the config
         recorded at launch.
     """
     run_id = handle.run_id
@@ -476,7 +525,8 @@ def _moved_config_dir(
                     "CATALOG",
                 )
                 + f"`, where CATALOG is the catalog whose entry {handle.experiment_id!r} names "
-                "the run's project where it is now."
+                "the run's project, and in its `workdir` the run's artifact tree, where they are "
+                "now."
             ),
         )
     # A refusal for an entry removed or repointed since the launch sends the operator back
@@ -504,7 +554,7 @@ def _moved_config_dir(
             ),
         ) from None
     if handle_in_tree(handle, entry.artifact_root):
-        return entry.config_path.parent
+        return entry
     if holds_run_generation(handle, entry.artifact_root):
         # Recovering the copy would stop the trainers its records name, the original's.
         raise RunRecoveryError(
@@ -834,6 +884,7 @@ def _recover_trial_evidence(
     needs: _RecoveryNeeds,
     *,
     confirm: bool,
+    tree_stands: bool,
 ) -> _CleanupEvidence:
     """Collect attributable cleanup evidence, reconciling attempts and trials when confirmed.
 
@@ -846,6 +897,8 @@ def _recover_trial_evidence(
     :param _RecoveryNeeds needs: Decisions indicating whether trial cleanup is required.
     :param bool confirm: Reconcile registered attempts and trials when true; otherwise inspect
         the corresponding evidence for the preflight report.
+    :param bool tree_stands: The run's tree stands where ``config`` names it; otherwise its
+        runner stopped before creating it (:func:`_run_tree_stands`).
     :raises RunRecoveryError: Required studies are unavailable or evidence cannot support cleanup.
     :return _CleanupEvidence: Cleanup counts, run-attributable evidence, and registered attempts
         to retire.
@@ -858,12 +911,16 @@ def _recover_trial_evidence(
     recovery = RecoveryPass(config, confirm, retain_recovery_evidence=needs.cleanup_needed)
     active_report = recovery.report
     evidence = _CleanupEvidence(reaped_ids, reaped_locations, recovery)
+    # Only a standing tree is locked. Without one the ledger is still read for its refusals,
+    # which leave nothing to settle there (:func:`_run_tree_stands`), but neither repaired nor
+    # handed to MLflow delivery, whose records would live in the tree.
+    locked = confirm and tree_stands
     # The attempts the runner's terminal report named cleanup-uncertain.
     causal_attempt_ids = set(terminal.get("uncertain_attempt_ids") or ()) if terminal else set()
     inspected_studies = 0
     loaded_studies: dict[str, tuple[optuna.Study, ...]] = {}
     if needs.cleanup_needed:
-        ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=confirm)
+        ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=locked)
         recovery.registry()
         evidence.registered_attempts_reconciled = len(recovery.registered)
         # Preflight cannot know which entries a confirmed pass will reap, so every registered
@@ -886,14 +943,14 @@ def _recover_trial_evidence(
                 evidence.reaped_attempt_locations.update(previously_recovered)
                 recovery.settle(phase.name, study)
         finally:
-            if confirm and (
+            if locked and (
                 active_report.reaped_running_trials
                 or active_report.cleanup_recovered_trials
                 or recovery.attempts
                 or evidence.reaped_attempt_locations
             ):
                 recovery.refresh_trials_csv(loaded_studies)
-        if confirm:
+        if locked:
             evidence.ledger = ledger
         for attempt_id, record in recovery.attempts.items():
             if record.generation_id == run_id or attempt_id in causal_attempt_ids:
@@ -929,7 +986,7 @@ def _recover_trial_evidence(
         # Each settled result also adds what the frozen interrupted-rerun counters count of it.
         if captured and evidence.reaped_attempt_locations:
             if not loaded_studies:
-                _ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=confirm)
+                _ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=locked)
             root = _experiment_dir(config)
             for phase_name, studies in loaded_studies.items():
                 producers = producing_attempts(studies, root=root)
