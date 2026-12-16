@@ -599,8 +599,9 @@ class TrialContext:
     earlier_attempts: tuple[tuple[str, str], ...] = ()
     # Reading a terminal attempt uses a separately registered worker process.
     worker_process: tuple[str, Path] | None = None
-    # Artifact gates of an attempt whose trial directory is gone, with the verdict its
-    # measurement reached while the artifact existed (``engine.attempts.artifact_gate_verdicts``).
+    # Artifact gates of an attempt whose trial directory is gone or was reused by a later launch,
+    # with the verdict its measurement reached while the artifact was its own
+    # (``engine.attempts.artifact_gate_verdicts``).
     measured_gates: tuple[tuple[Gate, GateResult], ...] = field(default=(), compare=False)
 
     @property
@@ -1625,7 +1626,8 @@ def evaluate_gates(
     """Evaluate gates in order against a finished attempt.
 
     A gate in :attr:`TrialContext.measured_gates` keeps the verdict the attempt was measured
-    with, since the artifact it tests is gone with the trial directory.
+    with, since the artifact it tests is gone with the trial directory or may be a later
+    attempt's.
 
     :param TrialContext ctx: The attempt being read.
     :param list[Gate] gates: Gate configs.

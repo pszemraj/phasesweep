@@ -932,8 +932,9 @@ def _untested_artifact_gates(
         record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
     except ProcessCleanupUncertainError:
         return ()
+    # Only a gone directory leaves a gate untested, whether or not a later launch reused it.
     verdicts = artifact_gate_verdicts(
-        record, gates=phase.gates, measurements=candidate.measurements
+        record, gates=phase.gates, measurements=candidate.measurements, reused=False
     )
     return () if verdicts is None else verdicts.untested
 

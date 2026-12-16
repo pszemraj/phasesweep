@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import math
@@ -174,6 +173,26 @@ class _SharedFiles:
     gate_values: dict[str, set[str]] = field(default_factory=dict)
 
 
+def _trainer_input_measurement(
+    trial: optuna.trial.FrozenTrial, attempt_id: str
+) -> _SharedMeasurement | None:
+    """Return the generated input an attempt's row records, which a later launch rewrites.
+
+    Its bytes name the tree where it now is, so a launch after a move writes other bytes.
+
+    :param optuna.trial.FrozenTrial trial: A row holding the attempt.
+    :param str attempt_id: The attempt.
+    :return _SharedMeasurement | None: The input to keep, or ``None`` when the row records none.
+    """
+    try:
+        path, digest, size = _trainer_input_fields(
+            trial.user_attrs.get(TRAINER_INPUT_ATTR), subject=f"Trial {trial.number}"
+        )
+    except TrialEvidenceMissingError:
+        return None
+    return _SharedMeasurement(attempt_id, path, digest, size, trainer_input=True)
+
+
 def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, _SharedFiles]:
     """Index what measured attempts read from trainer directories a later launch may rewrite.
 
@@ -198,14 +217,8 @@ def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, _SharedFi
             attempt_id = identity[1]
             shared = by_directory.setdefault(directory, _SharedFiles())
             shared.gate_values.setdefault(attempt_id, set()).update(gate_values)
-            # A launch rewrites the generated input, whose bytes name the tree where it now is.
-            with contextlib.suppress(TrialEvidenceMissingError):
-                path, digest, size = _trainer_input_fields(
-                    trial.user_attrs.get(TRAINER_INPUT_ATTR), subject=f"Trial {trial.number}"
-                )
-                shared.measurements.add(
-                    _SharedMeasurement(attempt_id, path, digest, size, trainer_input=True)
-                )
+            if (trainer_input := _trainer_input_measurement(trial, attempt_id)) is not None:
+                shared.measurements.add(trainer_input)
             try:
                 provenance = _trial_objective_provenance(trial)
             except (TrialEvidenceMissingError, ValueError):
@@ -971,8 +984,8 @@ def _selection_evidence(
                 "winner needs its directory.",
                 remediation=(
                     f"Restore {gone} if it was moved. `prune` deletes for good: if an edited "
-                    "bound or constraint made this trial the selection, restore the earlier "
-                    f"bounds. Otherwise rename phase {phase.name!r} to retrain its trials "
+                    "bound, constraint, metric or gate made this trial the selection, undo that "
+                    f"edit. Otherwise rename phase {phase.name!r} to retrain its trials "
                     "in a new study (later phases keep theirs if it selects the same values)."
                 ),
             )

@@ -1090,11 +1090,12 @@ class GateMeasurement(NamedTuple):
 
 
 class ArtifactGateVerdicts(NamedTuple):
-    """A reading's artifact gates for a finished attempt whose trial directory is gone."""
+    """A reading's artifact gates for a finished attempt whose trial directory is gone or reused."""
 
     #: Gates the attempt's measurement judged under the same definition, with that verdict.
     measured: tuple[tuple[Gate, GateResult], ...]
-    #: Gates the measurement never judged, which fail since the artifact they test is gone.
+    #: Gates the measurement never judged whose artifact is gone with the trial directory,
+    #: which fail; empty while the directory stands.
     untested: tuple[Gate, ...]
 
 
@@ -1135,20 +1136,26 @@ def artifact_gate_verdicts(
     *,
     gates: Sequence[Gate],
     measurements: Sequence[GateMeasurement],
+    reused: bool,
 ) -> ArtifactGateVerdicts | None:
-    """Find the verdicts that survive removal of an attempt's trial directory.
+    """Find the verdicts that stand once an attempt's trial directory is gone or a later launch reused it.
 
-    Gates with retained files are read again. Otherwise the original measurement stands. A
-    later reading can supply a missing pass, but a failed re-read may itself have run after
-    pruning and says nothing about the original artifact.
+    Either way the artifact a gate tested may no longer be the one the attempt left, so prune
+    and reuse follow one rule. Gates with retained files are read again. Otherwise the original
+    measurement stands. A later reading can supply a missing pass, but a failed re-read may
+    itself have run after pruning or reuse and says nothing about the original artifact. A gate
+    no measurement judged fails while the directory is gone and, in a reused directory that
+    stands, is tested against the next launch's stamps.
 
     :param _AttemptRecord record: The attempt, with its trial directory.
     :param Sequence[Gate] gates: The gates of the current reading.
     :param Sequence[GateMeasurement] measurements: Rows for this physical attempt.
+    :param bool reused: A later launch reused the attempt's trial directory.
     :raises PhaseSweepError: The trial directory path could not be inspected.
     :raises OSError: The attempt's retained copies could not be inspected.
-    :return ArtifactGateVerdicts | None: Gates relying on the missing directory, or ``None``
-        when the trial directory is available or no gate tests a trainer artifact.
+    :return ArtifactGateVerdicts | None: The recorded verdicts that stand and the gates the
+        missing directory fails, or ``None`` when the attempt alone used its standing trial
+        directory or no gate tests a trainer artifact.
     """
     from phasesweep.engine.trial_dirs import _unavailable_trial_directory
     from phasesweep.evidence.baseline import artifact_path
@@ -1158,7 +1165,8 @@ def artifact_gate_verdicts(
     artifacts = [(gate, path) for gate in gates if (path := artifact_path(gate)) is not None]
     if not artifacts or record.trial_dir is None:
         return None
-    if _unavailable_trial_directory(record.trial_dir) is None:
+    gone = _unavailable_trial_directory(record.trial_dir) is not None
+    if not gone and not reused:
         return None
     judged: list[tuple[Gate, GateResult]] = []
     for row in sorted(measurements, key=lambda row: not row.original):
@@ -1176,10 +1184,10 @@ def artifact_gate_verdicts(
         if not directory and retained_evidence_files(record.attempt_dir, path):
             continue
         verdict = next((result for source, result in judged if source == gate), None)
-        if verdict is None:
-            untested.append(gate)
-        else:
+        if verdict is not None:
             measured.append((gate, verdict))
+        elif gone:
+            untested.append(gate)
     return ArtifactGateVerdicts(tuple(measured), tuple(untested))
 
 
@@ -1286,7 +1294,9 @@ def read_finished_attempt(
     gates = reading.phase(record.phase_name).gates
     if measurements is None:
         measurements = [GateMeasurement(trial, producing.phase(record.phase_name).gates, True)]
-    artifacts = artifact_gate_verdicts(record, gates=gates, measurements=measurements)
+    artifacts = artifact_gate_verdicts(
+        record, gates=gates, measurements=measurements, reused=history.next_launch is not None
+    )
     # The recorded runs are read where the config now addresses them. A config that names no
     # tracker says nothing about the training, so they are read where they were written, and a
     # tracker that does not answer there leaves the evidence pending rather than failed.

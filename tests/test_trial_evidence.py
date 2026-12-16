@@ -548,8 +548,8 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     pointer_before = _pointer_bytes(experiment)
     expected = f"phase 'p' would select trial 0, whose directory {str(pruned)!r} is gone"
     fix = (
-        f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound or "
-        "constraint made this trial the selection, restore the earlier bounds. Otherwise "
+        f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound, "
+        "constraint, metric or gate made this trial the selection, undo that edit. Otherwise "
         "rename phase 'p' to retrain its trials in a new study"
     )
 

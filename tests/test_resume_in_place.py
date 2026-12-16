@@ -57,10 +57,12 @@ from phasesweep.evidence.evaluation import (
 )
 from phasesweep.evidence.mlflow import observation_id
 from phasesweep.evidence.models import (
+    ArtifactSizeGate,
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
     MlflowExtractor,
+    RequiredFileGate,
 )
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
@@ -267,8 +269,8 @@ def test_a_resumed_log_is_scored_from_every_line(tmp_path: Path) -> None:
     }
 
 
-def test_a_reread_refuses_a_file_a_retry_rewrote_in_its_launch_second(tmp_path: Path) -> None:
-    """An earlier attempt's re-read refuses the file a retry rewrote even when the file's stamp predates the retry's recorded launch time, as on a filesystem with one-second timestamps; the retry scores it.
+def test_a_reread_refuses_an_artifact_a_retry_rewrote_in_its_launch_second(tmp_path: Path) -> None:
+    """An earlier attempt's re-read fails a new gate on an artifact a retry rewrote even when the file's stamp predates the retry's recorded launch time, as on a filesystem with one-second timestamps; the retry passes it.
 
     :param Path tmp_path: Scratch directory for the experiment and trainer.
     """
@@ -277,11 +279,18 @@ def test_a_reread_refuses_a_file_a_retry_rewrote_in_its_launch_second(tmp_path: 
         """
         import json, os
         from pathlib import Path
-        result = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json"
+        trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        result = trial / "r.json"
         result.write_text(json.dumps({"loss": 2 if result.exists() else 1}))
+        (trial / "model.bin").write_bytes(b"m" * 64)
         """,
     )
-    first = Phase(name="p", n_trials=1, gpu_policy="none")
+    first = Phase(
+        name="p",
+        n_trials=1,
+        gpu_policy="none",
+        gates=[RequiredFileGate(type="required_file", path="model.bin")],
+    )
     retried = first.model_copy(update={"n_trials": 2})
     typo = Metric(extractor=JsonExtractor(type="json", path="r.json", key="typo"))
     for phase in (first, retried):
@@ -295,16 +304,21 @@ def test_a_reread_refuses_a_file_a_retry_rewrote_in_its_launch_second(tmp_path: 
     )
     baseline = json.loads(record.read_text(encoding="utf-8"))
     # A one-second filesystem stamps a write in the retry's launch second before its launch time.
-    baseline["launched_at"] = (trial_dir / "r.json").stat().st_ctime_ns / 1e9 + 0.5
+    baseline["launched_at"] = (trial_dir / "model.bin").stat().st_ctime_ns / 1e9 + 0.5
     record.write_text(json.dumps(baseline), encoding="utf-8")
 
+    # A gate no reading judged for the earlier attempt is tested against the retry's stamps.
+    sized = ArtifactSizeGate(type="artifact_size", source="file", path="model.bin", min_bytes=1)
     corrected = make_experiment(
-        persistent=tmp_path, trainer=trainer, metric=_JSON_METRIC, phases=[retried]
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=_JSON_METRIC,
+        phases=[Phase(name="p", n_trials=2, gpu_policy="none", gates=[sized])],
     )
     assert run_experiment(corrected)["p"].metric == 2
     older, rerun = addressed_phase_study(corrected).get_trials()
     assert older.value is None
-    assert "changed after this attempt finished" in older.user_attrs[FAILURE_REASON_ATTR]
+    assert "model.bin` changed after this attempt finished" in older.user_attrs[FAILURE_REASON_ATTR]
     assert rerun.value == 2
 
 

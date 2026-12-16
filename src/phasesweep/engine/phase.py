@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -41,6 +41,7 @@ from phasesweep.engine.evidence import (
     _preserve_shared_measurements,
     _shared_measurements,
     _SharedFiles,
+    _trainer_input_measurement,
     _validate_selection_evidence,
 )
 from phasesweep.engine.fingerprints import (
@@ -65,9 +66,11 @@ from phasesweep.engine.progress import (
     _warn_deferred_extraction,
     log_trial_line,
 )
+from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
+    _trainer_seconds,
     adopt_kept_attempts,
     adoption_identity,
     launch_batch,
@@ -134,11 +137,14 @@ from phasesweep.engine.trial import (
     result_verdict,
 )
 from phasesweep.engine.trial_dirs import (
+    DirectoryLaunch,
+    ProducingAttempt,
     _trial_dir_for_attempt,
     directory_history,
     directory_launches,
     next_launch_after,
     producing_attempts,
+    started_launches,
 )
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import (
@@ -168,6 +174,8 @@ from phasesweep.runtime.shutdown import (
 from phasesweep.runtime.terminal import PhaseWarning, plural
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from phasesweep.tracking.session import DeliveryTally
 
 log = logging.getLogger("phasesweep.engine.phase")
@@ -519,6 +527,61 @@ def _persist_trial_evidence(run: _PhaseExecution, trial: optuna.Trial) -> Iterat
         raise error from exc
 
 
+def _keep_earlier_attempt_files(
+    run: _PhaseExecution,
+    trial_dir: Path,
+    launches: Mapping[str, Sequence[DirectoryLaunch]],
+    attempts: Mapping[str, ProducingAttempt],
+) -> None:
+    """Copy into earlier attempts' retained evidence what a later reading of them reads in a directory a launch reuses.
+
+    The launch rewrites the trainer input and its trainer may rewrite any file here. Each
+    attempt another reading measured keeps its recorded files and the value files of the
+    launching config and of the gates that measured it. The launch before this one keeps its
+    trainer input and the value files of the launching config and of its own, whether or not a
+    reading measured it, since a later reading can still re-read it; a trainer that did not exit
+    0 left nothing to re-read. Each later launch keeps the one before it, so every earlier
+    attempt keeps what a config named when its directory was reused.
+
+    :param _PhaseExecution run: The phase execution about to launch.
+    :param Path trial_dir: The trainer directory the launch reuses.
+    :param Mapping[str, Sequence[DirectoryLaunch]] launches: Recorded launches by directory name.
+    :param Mapping[str, ProducingAttempt] attempts: Producing rows across the phase's studies.
+    :raises WinnerIntegrityError: The configuration that launched the attempt before is unusable.
+    :raises TrialPathError: A retained copy is unusable.
+    :raises TrialEvidenceMissingError: A launch baseline needed for attribution is unreadable.
+    :raises OSError: A file could not be inspected or copied.
+    """
+    experiment, phase = run.experiment, run.phase
+    with run.outcome_lock:
+        if run.shared_measurements is None:
+            run.shared_measurements = _shared_measurements(run.other_studies)
+        shared = run.shared_measurements.get(trial_dir.name, _SharedFiles())
+    recorded = set(shared.measurements)
+    values = {path.relative for path in read_paths(experiment, phase) if path.kind == "value"}
+    kept = {attempt_id: values | gates for attempt_id, gates in shared.gate_values.items()}
+    for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:
+        producing = attempts[launch.attempt_id].trial
+        if _trainer_seconds(producing) is None:
+            continue
+        config = _load_generation_experiment(_experiment_dir(experiment), launch.generation)
+        kept.setdefault(launch.attempt_id, set(values)).update(
+            path.relative
+            for path in read_paths(config, config.phase(phase.name))
+            if path.kind == "value"
+        )
+        if (trainer_input := _trainer_input_measurement(producing, launch.attempt_id)) is not None:
+            recorded.add(trainer_input)
+    _preserve_shared_measurements(trial_dir, recorded)
+    for attempt_id, paths in sorted(kept.items()):
+        _preserve_attempt_files(
+            trial_dir,
+            attempt_id,
+            paths,
+            next_launch_after(launches, trial_dir, attempts, attempt_id),
+        )
+
+
 def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     """Sample, launch the trial subprocess, extract its result and return the metric.
 
@@ -624,25 +687,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     trial.set_user_attr(OVERRIDES_ATTR, json.dumps(overrides, default=str, sort_keys=True))
     try:
         _refuse_launch_after_deadline(run)
-        if reusing_directory and run.other_studies:
-            with run.outcome_lock:
-                if run.shared_measurements is None:
-                    run.shared_measurements = _shared_measurements(run.other_studies)
-                shared = run.shared_measurements.get(trial_dir.name)
-            if shared is not None:
-                # This launch rewrites the trainer input and its trainer may rewrite any file
-                # here, so the earlier attempts other readings measured keep theirs first.
-                _preserve_shared_measurements(trial_dir, shared.measurements)
-                values = {
-                    path.relative for path in read_paths(experiment, phase) if path.kind == "value"
-                }
-                for measured_attempt, gate_values in sorted(shared.gate_values.items()):
-                    _preserve_attempt_files(
-                        trial_dir,
-                        measured_attempt,
-                        values | gate_values,
-                        next_launch_after(launches, trial_dir, attempts, measured_attempt),
-                    )
+        if reusing_directory:
+            _keep_earlier_attempt_files(run, trial_dir, launches, attempts)
         prepared_input = prepare_trainer_input(
             experiment=experiment,
             phase_name=phase.name,
