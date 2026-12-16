@@ -451,23 +451,38 @@ def _write_moved_tree_config(config: Path, *, workdir: str, storage: str) -> Pat
     return write_experiment(config, experiment="srv", workdir=workdir, storage=storage)
 
 
-@pytest.mark.parametrize("move", ["workdir", "workdir-outside-journal", "project"])
+@pytest.mark.parametrize(
+    "move",
+    [
+        "workdir",
+        "workdir-outside-journal",
+        "workdir-explicit-inside",
+        "project",
+        "project-explicit-inside",
+        "project-explicit-beside",
+        "project-relative-outside",
+    ],
+)
 def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str
 ) -> None:
-    """After the ``workdir`` moved alone, with its journal inside the tree or outside it, or the project moved away from a ``workdir`` outside it, the catalog whose entry names the tree where it is now recovers the run there: preview and confirm settle its RUNNING trial, and nothing is created where the run's recorded ``workdir`` points now."""
+    """Recovery uses the catalog's current workdir and journal after a move and releases the next launch."""
     project = tmp_path / "a" / "proj"
     project.mkdir(parents=True)
-    storage = (
-        f"journal:///{tmp_path / 'outside.journal'}"
-        if move == "workdir-outside-journal"
-        else "auto"
-    )
+    journal_paths = {
+        "workdir-outside-journal": tmp_path / "outside.journal",
+        "workdir-explicit-inside": project / "runs" / "srv" / "study.journal",
+        "project-explicit-inside": project / "runs" / "srv" / "study.journal",
+        "project-explicit-beside": project / "runs" / "study.journal",
+        "project-relative-outside": Path("../outside.journal"),
+    }
+    journal = journal_paths.get(move)
+    storage = "auto" if journal is None else f"journal:///{journal}"
     config = _write_moved_tree_config(
         project / "srv.yaml", workdir="../runs" if move == "project" else "./runs", storage=storage
     )
     run_id = "srv-moved-tree"
-    _app, registry, store = make_mcp_app(
+    app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
     stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=True, claimed=True)
@@ -476,14 +491,35 @@ def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
     monkeypatch.setattr(
         "phasesweep.engine.attempts.cleanup_stale_trial_process", Mock(return_value=True)
     )
-    if move == "project":
-        tree, moved, recorded = tmp_path / "a" / "runs", tmp_path / "b" / "proj", tmp_path / "b"
+    if move.startswith("project"):
+        moved = tmp_path / "b" / "proj"
         moved.parent.mkdir()
         project.rename(moved)
+        tree = tmp_path / "a" / "runs" if move == "project" else moved / "runs"
+        absent_workdir = moved.parent / "runs" if move == "project" else project / "runs"
     else:
-        tree, moved, recorded = tmp_path / "other" / "runs", project, project
+        tree, moved = tmp_path / "other" / "runs", project
         tree.parent.mkdir()
         (project / "runs").rename(tree)
+        absent_workdir = project / "runs"
+    if journal is not None and journal.is_relative_to(project / "runs"):
+        storage = f"journal:///{tree / journal.relative_to(project / 'runs')}"
+    elif move == "project-relative-outside":
+        storage = "journal:///../../a/outside.journal"
+    if move == "workdir-explicit-inside":
+        other_journal = tmp_path / "other.journal"
+        other_journal.write_bytes((tree / "srv" / "study.journal").read_bytes())
+        wrong_config = _write_moved_tree_config(
+            moved / "srv.yaml", workdir=str(tree), storage=f"journal:///{other_journal}"
+        )
+        wrong_catalog = write_srv_catalog(tmp_path, wrong_config, allow=ALLOW_SIDE_EFFECTS)
+        for confirm in (False, True):
+            refused = recover_run_cli(
+                registry.state_dir, run_id, catalog=wrong_catalog, confirm=confirm
+            )
+            assert refused.exit_code == 1, refused.output
+            assert "different storage ledger" in " ".join(refused.output.split())
+        assert not store.status_path(run_id).exists()
     config = _write_moved_tree_config(moved / "srv.yaml", workdir=str(tree), storage=storage)
     catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
 
@@ -495,7 +531,11 @@ def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
     assert confirmed.exit_code == 0, confirmed.output
     assert "settled 1 stale trial(s)" in confirmed.output
     assert _load_phase_trial(config, trial_number).state == optuna.trial.TrialState.FAIL
-    assert not (recorded / "runs").exists()
+    assert not absent_workdir.exists()
+    assert app.status(run_id=run_id)["run"]["recovery_required"] is False
+    spawned = patch_popen_capture(monkeypatch)
+    assert app.launch("srv")["run_id"] != run_id
+    assert spawned
 
 
 @pytest.mark.parametrize("step", ["workdir", "empty-directory"])

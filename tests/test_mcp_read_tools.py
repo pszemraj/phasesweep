@@ -638,6 +638,35 @@ def test_frozen_run_config_matches_after_the_project_moves_away_from_its_workdir
 
 
 @pytest.mark.integration
+def test_live_run_id_reads_the_catalogs_relocated_explicit_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run-ID read uses the relocated tree and journal when the runner still holds its lease."""
+    original = tmp_path / "runs"
+    journal = original / "study.journal"
+    run_id, _trainer, config, catalog = _record_published_run_snapshot(tmp_path, journal=journal)
+    app, registry, store = make_mcp_app(catalog)
+    experiment = registry.get("srv").experiment
+    store.status_path(run_id).unlink()
+    monkeypatch.setattr(store, "runner_may_be_alive", lambda _handle, **_view: True)
+    moved = original.rename(tmp_path / "moved")
+    write_experiment_config(
+        config,
+        experiment.model_copy(
+            update={"workdir": str(moved), "storage": f"journal:///{moved / journal.name}"}
+        ),
+    )
+
+    results = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
+    status = GetRunStatusResult.model_validate(app.status(run_id=run_id))
+
+    assert results.result_source == status.result_source == "current_shared_study"
+    assert results.winner_count == 1
+    assert status.phases[0].finished_trials_total == 1
+    assert not original.exists()
+
+
+@pytest.mark.integration
 def test_a_finished_runs_status_counts_its_deliveries_where_its_moved_workdir_is(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

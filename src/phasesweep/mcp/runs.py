@@ -597,12 +597,10 @@ class RunStore:
     ) -> Experiment:
         """Load the run's config snapshot, verified against the digest its handle records.
 
-        Relative paths in the snapshot resolve against the cataloged config's directory. The
-        snapshot keeps the ``workdir`` of the launch, which names the old place once the
-        ``workdir`` moved alone or the project moved away from a ``workdir`` outside it, so
-        with the catalog entry whose tree is the run's it takes the entry's ``workdir``, as
-        :func:`phasesweep.engine.provenance._load_generation_provenance` re-roots a generation's
-        snapshot. The entry's own ``workdir``, not its resolved root's parent, keeps an
+        Relative paths in the snapshot resolve against the cataloged config's directory. With
+        the catalog entry whose tree is the run's, the snapshot takes the entry's ``workdir``
+        and ``storage`` so both still reach the run's records after a move. The engine checks
+        whether the journal belongs to the tree. Taking the entry's own ``workdir`` keeps an
         experiment directory that is itself a link addressed through that link.
 
         :param RunHandle handle: Run whose snapshot and digest are read.
@@ -622,7 +620,9 @@ class RunStore:
             ),
         )
         if entry is not None:
-            experiment = experiment.model_copy(update={"workdir": entry.experiment.workdir})
+            experiment = experiment.model_copy(
+                update={"workdir": entry.experiment.workdir, "storage": entry.experiment.storage}
+            )
         root = _artifact_root_identity(experiment)
         if not handle_in_tree(handle, root):
             raise ValueError(
