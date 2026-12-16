@@ -611,13 +611,14 @@ def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
     # The tracker answered, so it is reachable: the MLflow experiment the block names is missing
     # or deleted, or the block reaches another server or experiment than the one holding this
     # experiment's runs. Runs gone for good need no new `experiment` name, which would retrain
-    # every finished trial: a launch continues in the store served at the recorded address.
+    # every finished trial: the operator's `sync-tracking --new-store` gives their store up.
     return (
         "The experiment tracker refused this experiment's target. Ask the operator to create or "
         f"restore the MLflow experiment the `mlflow` block names, or point that block back at "
         f"the server and experiment that hold this experiment's earlier runs {_logged(run_id)}. "
-        "If those runs are gone for good, an experiment created at the address that recorded "
-        "them takes the new runs, and finished trials keep their results. Then launch again."
+        "If those runs are gone for good, ask the operator to run `phasesweep sync-tracking` "
+        "with `--new-store` on this experiment's config, so new runs go to the store served now "
+        "and finished trials keep their results. Then launch again."
     )
 
 

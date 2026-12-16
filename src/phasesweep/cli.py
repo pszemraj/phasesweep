@@ -1352,17 +1352,34 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
         "all generations when omitted."
     ),
 )
-def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[str, ...]) -> None:
+@click.option(
+    "--new-store",
+    is_flag=True,
+    help=(
+        "Declare that the MLflow store that held this experiment's runs is gone for good: new "
+        "runs go to the store the config reaches now and finished trials keep their recorded "
+        "results, but a later reading change that needs the earlier runs cannot be applied."
+    ),
+)
+def sync_tracking(
+    config_path: Path, generation_id: str | None, settings: tuple[str, ...], new_store: bool
+) -> None:
     """Reconcile pending native MLflow runs and retry result delivery, naming itself while any is left.
 
     :param Path config_path: Matching experiment configuration.
     :param str | None generation_id: Generation to synchronize, or ``None`` for all.
     :param tuple[str, ...] settings: The same config overrides used by the run.
+    :param bool new_store: Give up the store that held the experiment's runs first.
+    :raises click.UsageError: ``new_store`` is combined with a generation.
     :raises ClickException: The generation name or a delivery record is malformed.
     :raises PhaseSweepError: Nothing matching can be synchronized, or records remain pending;
         its step is a retry when MLflow gave no answer or a creation's window is still open,
         and fixing the causes when it refused.
     """
+    if new_store and generation_id is not None:
+        raise click.UsageError(
+            "--new-store applies to the whole experiment; it takes no --generation."
+        )
     from phasesweep.tracking.publication import require_mlflow_block
     from phasesweep.tracking.publication import sync_tracking as sync
     from phasesweep.tracking.session import (
@@ -1377,6 +1394,7 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
         "sync-tracking",
         config_path,
         settings,
+        # Giving a store up is declared once; a retry after it is the ordinary sync.
         *(() if generation_id is None else ("--generation", generation_id)),
     )
     tally = DeliveryTally()
@@ -1388,7 +1406,7 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
         # Every creation search starts after this, so a window open now was open at its search.
         started = time.time()
         try:
-            counts = sync(config, generation_id, tally=tally)
+            counts = sync(config, generation_id, tally=tally, new_store=new_store)
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
         except PhaseSweepShutdown:

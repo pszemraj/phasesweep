@@ -63,14 +63,16 @@ class MlflowTarget(TypedDict):
 class SourceRecord(TypedDict):
     """``source.json``: where the tree's runs were last found, and the experiment they are in.
 
-    A configured address that differs is the same target when a recorded run is found there.
-    A configured selector is the same experiment when it resolves to the experiment the tree's
-    newest summary run is in, or to ``experiment_id`` before a summary run is bound.
+    A configured address that differs is the same target when a recorded run is found there;
+    a configured selector is the same experiment when it resolves to ``experiment_id``.
     """
 
     schema_version: int
     tracking_uri: str
     experiment_id: str
+    given_up_run_id: NotRequired[str]
+    """The newest summary run, whose store ``sync-tracking --new-store`` gave up for good. While
+    that run stays the newest, the store at ``tracking_uri`` stands in for it."""
 
 
 class RunIdentity(TypedDict):
@@ -141,25 +143,32 @@ class Projection(TypedDict):
 
 
 class DeliveryRecord(TypedDict):
-    """A projection retained until its upload is acknowledged."""
+    """A projection retained until its upload is acknowledged, or dropped once its run is gone.
+
+    A ``dropped`` record's run no longer exists in the experiment's own store, so it is never
+    sent and counts neither as pending nor as delivered.
+    """
 
     schema_version: MlflowRecordSchemaVersion
     generation_id: str
     binding: RunBinding
     projection: Projection
     finish: str | None
-    state: Literal["pending", "delivered"]
+    state: Literal["pending", "delivered", "dropped"]
 
 
 class ResolveAction(TypedDict):
     """Controller request to resolve the configured experiment, and to look up ``witness``.
 
     The answer says whether the configured server holds the tree's recorded ``witness`` run,
-    and carries the experiment ID whenever the configured experiment resolves there.
+    and carries the experiment ID whenever the configured experiment resolves there. With
+    ``probe``, it also lists under ``absent`` the probed runs the server does not hold; a
+    deleted run is held.
     """
 
     action: Literal["resolve"]
     witness: NotRequired[RunBinding]
+    probe: NotRequired[list[RunBinding]]
 
 
 class CreateAction(TypedDict):

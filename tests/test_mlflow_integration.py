@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import http.client
 import http.server
+import json
+import os
 import shutil
 import signal
 import sys
@@ -941,7 +944,9 @@ def test_another_address_of_the_same_server_continues_and_another_server_is_refu
     assert f"which this experiment recorded at {alias!r}" in message
     assert refused.value.remediation == (
         f"Set `mlflow.tracking_uri` back to {alias!r}, or serve the store that holds this "
-        "experiment's runs at the new address."
+        "experiment's runs at the new address. If that store is gone for good, run "
+        "`phasesweep sync-tracking CONFIG --new-store` to continue in the store served now; "
+        "finished trials keep their recorded results."
     )
     assert read_status(moved)["phases"][0]["trials"]["COMPLETE"] == 2
 
@@ -972,8 +977,19 @@ def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials
         ) as refused:
             run_experiment(more)
         assert refused.value.remediation == (
-            "Serve the MLflow store that holds this experiment's runs and retry, or, if that "
-            "store is gone for good, create the experiment in the store served now and rerun."
+            "Serve the MLflow store that holds this experiment's runs and retry. If that store "
+            "is gone for good, create the experiment in the store served now, then run "
+            "`phasesweep sync-tracking CONFIG --new-store` to continue there; finished trials "
+            "keep their recorded results."
+        )
+        # MLflow assigns the ID of an experiment it creates, so an ID selector is pointed instead.
+        by_id = {"experiment_name": None, "experiment_id": experiment_id}
+        with pytest.raises(TrackingTargetUnavailableError) as refused:
+            run_experiment(_addressed_experiment(tmp_path, 2, tracking_uri=uri, **by_id))
+        assert (
+            "gone for good, set `mlflow.experiment_id` to an experiment of the store served now, "
+            "or select one by `mlflow.experiment_name`, then run "
+            "`phasesweep sync-tracking CONFIG --new-store`" in str(refused.value.remediation)
         )
         assert empty.create_experiment(name) == experiment_id
         with pytest.raises(TrackingTargetUnavailableError, match="serve the MLflow store"):
@@ -988,27 +1004,32 @@ def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials
         assert len(_attempt_runs(first)) == 1
 
 
-@pytest.mark.parametrize("same_id", [True, False])
-def test_a_lost_store_takes_a_top_up_once_the_experiment_is_created_again(
-    offline_server, migrated_store, tmp_path, caplog, same_id
-):
-    """A store gone for good continues in the recreated experiment without retraining a trial.
-
-    Finished trials keep their recorded results, and the first run says once that new runs
-    go to the store served now, whatever ID the recreated experiment got.
-    """
-    from phasesweep.tracking.session import SOURCE_FILE, read_record, tracking_root
+def _depth_trials(experiment: Experiment) -> list[tuple[int, dict[str, object], float | None]]:
+    """Return each trial of the ``depth`` phase as its number, parameters and value."""
     from tests.conftest import addressed_phase_study
 
-    def trials(experiment: Experiment) -> list[tuple[int, dict[str, object], float | None]]:
-        study = addressed_phase_study(experiment, "depth")
-        return [(t.number, t.params, t.value) for t in study.get_trials(deepcopy=False)]
+    study = addressed_phase_study(experiment, "depth")
+    return [(t.number, t.params, t.value) for t in study.get_trials(deepcopy=False)]
+
+
+@pytest.mark.parametrize("same_id", [True, False])
+def test_a_lost_store_takes_a_top_up_only_after_sync_tracking_gives_it_up(
+    offline_server, migrated_store, tmp_path, caplog, same_id
+):
+    """A recreated experiment in a new store takes new runs only after ``--new-store``.
+
+    Finished trials keep their recorded results and nothing retrains, whatever ID the recreated
+    experiment got; once a summary run is bound in the new store, the give-up record is dropped.
+    """
+    from phasesweep.engine.errors import TrackingTargetUnavailableError
+    from phasesweep.tracking.session import SOURCE_FILE, read_record, tracking_root
 
     uri, client, experiment_id, process = offline_server
     name = client.get_experiment(experiment_id).name
-    first = _addressed_experiment(tmp_path, 2, tracking_uri=uri, experiment_name=name)
+    target = {"tracking_uri": uri, "experiment_name": name}
+    first = _addressed_experiment(tmp_path, 2, **target)
     run_experiment(first)
-    finished, earlier = trials(first), _attempt_runs(first)
+    finished, earlier = _depth_trials(first), _attempt_runs(first)
     process.terminate()
     process.wait(timeout=15)
 
@@ -1019,13 +1040,22 @@ def test_a_lost_store_takes_a_top_up_once_the_experiment_is_created_again(
             served.create_experiment("unrelated")
         recreated = served.create_experiment(name)
         assert (recreated == experiment_id) is same_id
-        with caplog.at_level("WARNING", logger="phasesweep"):
-            for n_trials in (3, 4):
-                target = {"tracking_uri": uri, "experiment_name": name}
-                run_experiment(_addressed_experiment(tmp_path, n_trials, **target))
+        with pytest.raises(TrackingTargetUnavailableError) as refused:
+            run_experiment(_addressed_experiment(tmp_path, 3, **target))
+        assert "sync-tracking CONFIG --new-store" in str(refused.value.remediation)
+        assert served.search_runs([recreated]) == []
+
+        with caplog.at_level("INFO", logger="phasesweep"):
+            sync_tracking(first, new_store=True)
+        assert (
+            f"new runs of this experiment go to experiment {recreated} at {uri!r}; the trials "
+            "already finished keep their recorded results" in caplog.text
+        )
+        for n_trials in (3, 4):
+            run_experiment(_addressed_experiment(tmp_path, n_trials, **target))
         new_runs = served.search_runs([recreated])
 
-    assert trials(first)[:2] == finished and len(trials(first)) == 4
+    assert _depth_trials(first)[:2] == finished and len(_depth_trials(first)) == 4
     runs = _attempt_runs(first)
     assert runs[:2] == earlier and len(runs) == 4
     assert {run["experiment_id"] for run in runs[2:]} == {recreated}
@@ -1035,10 +1065,237 @@ def test_a_lost_store_takes_a_top_up_once_the_experiment_is_created_again(
         "generation",
         "generation",
     ]
-    assert read_record(tracking_root(first) / SOURCE_FILE)["experiment_id"] == recreated
-    notices = [r for r in caplog.records if "no longer holds this experiment's" in r.getMessage()]
-    assert len(notices) == 1
-    assert "trials already finished keep their recorded results" in notices[0].getMessage()
+    source = read_record(tracking_root(first) / SOURCE_FILE)
+    assert source["experiment_id"] == recreated and "given_up_run_id" not in source
+
+
+def test_another_store_with_the_experiment_at_the_recorded_address_takes_no_runs(
+    offline_server, migrated_store, tmp_path
+):
+    """A store served by mistake at the recorded address, holding the configured experiment, launches nothing; the original store continues."""
+    from phasesweep.engine.errors import TrackingTargetUnavailableError
+
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+    target = {"tracking_uri": uri, "experiment_name": name}
+    first = _addressed_experiment(tmp_path, 1, **target)
+    run_experiment(first)
+    process.terminate()
+    process.wait(timeout=15)
+
+    port = urlsplit(uri).port
+    other = tmp_path / "other"
+    other.mkdir()
+    with mlflow_http_server(other, migrated_store, port=port) as (_, served, _):
+        assert served.create_experiment(name) == experiment_id
+        with pytest.raises(TrackingTargetUnavailableError, match="no longer holds recorded run"):
+            run_experiment(_addressed_experiment(tmp_path, 2, **target))
+        assert served.search_runs([experiment_id]) == []
+    assert len(_depth_trials(first)) == 1
+
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    with mlflow_http_server(restored, tmp_path / "mlflow.db", port=port):
+        run_experiment(_addressed_experiment(tmp_path, 2, **target))
+    assert len(_depth_trials(first)) == 2 and len(_attempt_runs(first)) == 2
+
+
+def test_new_store_changes_nothing_while_the_store_holds_the_runs(local_server, tmp_path, caplog):
+    """``sync-tracking --new-store`` against the store that holds the newest summary run leaves ``source.json`` as it was."""
+    from phasesweep.tracking.session import SOURCE_FILE, tracking_root
+
+    uri, client, experiment_id, _process = local_server
+    name = client.get_experiment(experiment_id).name
+    experiment = _addressed_experiment(tmp_path, 1, tracking_uri=uri, experiment_name=name)
+    run_experiment(experiment)
+    source = tracking_root(experiment) / SOURCE_FILE
+    recorded = source.read_bytes()
+
+    with caplog.at_level("INFO", logger="phasesweep"):
+        sync_tracking(experiment, new_store=True)
+
+    assert source.read_bytes() == recorded
+    assert "so --new-store gives nothing up" in caplog.text
+
+
+def test_a_mistaken_new_store_is_withdrawn_once_the_original_store_is_served_again(
+    offline_server, migrated_store, tmp_path
+):
+    """A give-up made against a wrong store whose experiment has another ID does not hold once the store with the runs is back: it continues there, keeps every trial and drops ``given_up_run_id``."""
+    from phasesweep.tracking.session import SOURCE_FILE, read_record, tracking_root
+
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+    target = {"tracking_uri": uri, "experiment_name": name}
+    first = _addressed_experiment(tmp_path, 1, **target)
+    run_experiment(first)
+    finished = _depth_trials(first)
+    process.terminate()
+    process.wait(timeout=15)
+
+    port = urlsplit(uri).port
+    wrong = tmp_path / "wrong"
+    wrong.mkdir()
+    with mlflow_http_server(wrong, migrated_store, port=port) as (_, served, _):
+        served.create_experiment("unrelated")
+        assert served.create_experiment(name) != experiment_id
+        sync_tracking(first, new_store=True)
+    assert "given_up_run_id" in read_record(tracking_root(first) / SOURCE_FILE)
+
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    with mlflow_http_server(restored, tmp_path / "mlflow.db", port=port):
+        run_experiment(_addressed_experiment(tmp_path, 2, **target))
+
+    assert _depth_trials(first)[:1] == finished and len(_depth_trials(first)) == 2
+    assert {run["experiment_id"] for run in _attempt_runs(first)} == {experiment_id}
+    source = read_record(tracking_root(first) / SOURCE_FILE)
+    assert source["experiment_id"] == experiment_id and "given_up_run_id" not in source
+
+
+def test_records_for_runs_a_lost_store_held_are_dropped_once_it_is_given_up(
+    offline_server, migrated_store, tmp_path, monkeypatch
+):
+    """Records still owed to runs of a store gone for good are dropped after ``--new-store``: the sync ends with nothing pending, and so does a top-up whose winner ran in the lost store."""
+    from phasesweep.tracking import publication
+    from phasesweep.tracking.session import DELIVERY_DIR, read_record, tracking_root
+
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+    target = {"tracking_uri": uri, "experiment_name": name}
+    first = _addressed_experiment(tmp_path, 2, **target)
+    closeout = publication.deliver_closeout
+
+    def server_gone(*args, **kwargs):
+        process.terminate()
+        process.wait(timeout=15)
+        return closeout(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publication, "deliver_closeout", server_gone)
+        winner = run_experiment(first)["depth"]
+    assert delivery_counts(first).pending > 0
+
+    lost = tmp_path / "lost"
+    lost.mkdir()
+    with mlflow_http_server(lost, migrated_store, port=urlsplit(uri).port) as (_, served, _):
+        served.create_experiment(name)
+        assert sync_tracking(first, new_store=True)["pending"] == 0
+        topped_up = run_experiment(_addressed_experiment(tmp_path, 3, **target))["depth"]
+
+    assert topped_up.attempt_id == winner.attempt_id
+    assert delivery_counts(first).pending == 0
+    dropped = [
+        path.parent.parent.name
+        for path in tracking_root(first).glob(f"*/{DELIVERY_DIR}/winner-*.json")
+        if read_record(path)["state"] == "dropped"
+    ]
+    assert len(set(dropped)) == 2
+
+
+def test_a_store_given_up_at_another_address_drops_the_records_of_its_runs(
+    offline_server, migrated_store, tmp_path
+):
+    """After ``--new-store`` with the replacement server at another address, a top-up's records for runs of the lost store are dropped, so the top-up's summary run finishes and nothing stays pending."""
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+    run_experiment(_addressed_experiment(tmp_path, 2, tracking_uri=uri, experiment_name=name))
+    process.terminate()
+    process.wait(timeout=15)
+
+    lost = tmp_path / "lost"
+    lost.mkdir()
+    with mlflow_http_server(lost, migrated_store) as (moved, served, _):
+        recreated = served.create_experiment(name)
+        target = {"tracking_uri": moved, "experiment_name": name}
+        sync_tracking(_addressed_experiment(tmp_path, 2, **target), new_store=True)
+        topped_up = _addressed_experiment(tmp_path, 3, **target)
+        run_experiment(topped_up)
+        [summary] = [
+            run
+            for run in served.search_runs([recreated])
+            if run.data.tags["phasesweep.phase"] == "generation"
+        ]
+
+    assert summary.info.status == "FINISHED"
+    assert delivery_counts(topped_up).pending == 0
+
+
+def test_a_trial_interrupted_before_its_store_was_lost_reruns_in_a_fresh_directory(
+    offline_server, migrated_store, harness, tmp_path
+):
+    """A reboot that ends a run, its trainer and the MLflow store leaves a trial whose earlier run is gone; after ``--new-store`` its rerun starts at step 0 in a fresh directory, completes, and the old directory is left alone."""
+    from phasesweep.engine.errors import TrackingTargetUnavailableError
+    from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR
+    from tests.conftest import addressed_phase_study
+
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+    gate = harness.gate
+    (gate / "hold").touch()
+    trainer = tmp_path / "trainer.py"
+    trainer.write_text(
+        f"""import sys, time
+from pathlib import Path
+from phasesweep.examples.mlflow_train import main
+gate = Path({str(gate)!r})
+if (gate / "hold").exists():
+    (gate / "reached").touch()
+    while (gate / "hold").exists():
+        time.sleep(0.05)
+sys.exit(main(sys.argv[1:]))
+""",
+        encoding="utf-8",
+    )
+    from phasesweep.config.io import load_experiment
+
+    config = _addressed_experiment(tmp_path, 1, tracking_uri=uri, experiment_name=name)
+    path = harness.config(
+        Experiment.model_validate(
+            config.model_dump(mode="json")
+            | {"trial_command": f"{sys.executable} {trainer} --config {{config_path}}"}
+        )
+    )
+    # The run and the steps after it read one config, as the operator's commands do.
+    experiment = load_experiment(path)
+    run = harness.spawn(path)
+    deadline = time.monotonic() + 60
+    while not (gate / "reached").exists():
+        assert run.poll() is None and time.monotonic() < deadline, harness.log.read_text()
+        time.sleep(0.05)
+    identities = [
+        json.loads(path.read_text())
+        for path in Path(experiment.workdir or "").rglob("process_identity.json")
+    ]
+    # A reboot ends the controller and every process it started at once, so none records the
+    # trainer's end.
+    for stop in (signal.SIGSTOP, signal.SIGKILL):
+        for send, target in [
+            *((os.killpg, identity["pgid"]) for identity in identities),
+            *((os.kill, identity["guardian_pid"]) for identity in identities),
+            (os.killpg, run.pid),
+        ]:
+            with contextlib.suppress(ProcessLookupError):
+                send(target, stop)
+    run.wait(timeout=15)
+    (gate / "hold").unlink()
+    process.terminate()
+    process.wait(timeout=15)
+
+    lost = tmp_path / "lost"
+    lost.mkdir()
+    with mlflow_http_server(lost, migrated_store, port=urlsplit(uri).port) as (_, served, _):
+        served.create_experiment(name)
+        with pytest.raises(TrackingTargetUnavailableError, match="no longer holds recorded run"):
+            run_experiment(experiment)
+        sync_tracking(experiment, new_store=True)
+        run_experiment(experiment)
+
+    interrupted, rerun = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert rerun.state.name == "COMPLETE" and rerun.user_attrs[RERUN_OF_ATTR] == interrupted.number
+    earlier = Path(interrupted.user_attrs[TRIAL_DIR_ATTR])
+    assert Path(rerun.user_attrs[TRIAL_DIR_ATTR]) != earlier and earlier.is_dir()
+    assert delivery_counts(experiment).pending == 0
 
 
 @pytest.mark.parametrize(
@@ -1079,8 +1336,13 @@ def test_a_store_change_between_attempts_stops_before_launch(
         with pytest.raises(TrackingTargetUnavailableError, match="recorded run") as refused:
             run_experiment(experiment)
         assert client.search_runs([experiment_id]) == []
-    way_on = "rerun to continue in" if provisioned else "create the experiment in"
-    assert f"gone for good, {way_on} the store served now" in str(refused.value.remediation)
+    way_on = (
+        "run `phasesweep sync-tracking CONFIG --new-store` to continue in the store served now"
+        if provisioned
+        else "create the experiment in the store served now, then run "
+        "`phasesweep sync-tracking CONFIG --new-store` to continue there"
+    )
+    assert f"If that store is gone for good, {way_on};" in str(refused.value.remediation)
 
     restored = tmp_path / "restored"
     restored.mkdir()

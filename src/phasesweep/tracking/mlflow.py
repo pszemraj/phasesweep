@@ -1009,17 +1009,26 @@ def _dispatch(request: JsonObject) -> JsonObject:
     client: _SdkClient = MlflowClient(tracking_uri=settings["tracking_uri"])
     action = request["action"]
     if action == "resolve":
+        probe = request.get("probe", [])
+        if not isinstance(probe, list):
+            raise ValueError("MLflow resolve request has a malformed probe.")
+        resolved: JsonObject = {}
         if "witness" not in request:
-            return {"experiment_id": _resolve(client, settings)}
-        held = holds_run(client, validate_binding(request["witness"]))
-        resolved: JsonObject = {"witness_found": held}
-        try:
             resolved["experiment_id"] = _resolve(client, settings)
-        except ValueError:
-            # A store without the tree's runs is answered either way: the controller continues
-            # in it only when the experiment resolves there, and otherwise names the store.
-            if held:
-                raise
+        else:
+            held = holds_run(client, validate_binding(request["witness"]))
+            resolved["witness_found"] = held
+            try:
+                resolved["experiment_id"] = _resolve(client, settings)
+            except ValueError:
+                # A store without the tree's runs is refused unless it was given up; the answer
+                # still says whether the experiment resolves, which the refusal's step and a
+                # give-up need.
+                if held:
+                    raise
+        if probe:
+            runs = [validate_binding(item) for item in probe]
+            resolved["absent"] = [run["run_id"] for run in runs if not holds_run(client, run)]
         return resolved
     if action == "create":
         creation: CreateRequest = {

@@ -933,6 +933,25 @@ def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format
     )
 
 
+def test_sync_tracking_new_store_refuses_a_generation_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Giving a store up applies to the whole experiment, so `--new-store` with `--generation` is a usage error before anything is read."""
+    called: list[object] = []
+    monkeypatch.setattr(
+        "phasesweep.tracking.publication.sync_tracking", lambda *args, **kwargs: called.append(1)
+    )
+    config = tmp_path / "sweep.yaml"
+    config.write_text("{}", encoding="utf-8")
+
+    status = invoke_cli_boundary(
+        ["sync-tracking", str(config), "--new-store", "--generation", "g"], monkeypatch
+    )
+
+    assert status == 2 and called == []
+    assert "--new-store applies to the whole experiment" in capsys.readouterr().err
+
+
 def test_sync_tracking_aligns_a_phase_warning_in_the_phase_column(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

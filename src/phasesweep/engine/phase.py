@@ -143,6 +143,7 @@ from phasesweep.engine.trial_dirs import (
     _trial_dir_for_attempt,
     directory_history,
     directory_launches,
+    fresh_trial_directory,
     next_launch_after,
     producing_attempts,
     started_launches,
@@ -351,6 +352,36 @@ class _PhaseExecution:
             error = self.fatal_error
         if error is not None:
             raise error.with_traceback(error.__traceback__)
+
+
+@contextlib.contextmanager
+def _tracker_preparation(run: _PhaseExecution, trial: optuna.Trial) -> Iterator[None]:
+    """Stop the phase on a target refusal and fail the trial on any other tracker error.
+
+    :param _PhaseExecution run: The phase execution the trial belongs to.
+    :param optuna.Trial trial: The trial about to launch.
+    :raises _TrialLeftRunning: The target check refused, or worker cleanup is uncertain.
+    :raises _InterruptedTrialError: A request was cut at the optimize deadline.
+    :raises TrialExecutionError: The tracker refused this trial's request.
+    :return Iterator[None]: The guarded block.
+    """
+    try:
+        yield
+    except ProcessCleanupUncertainError as exc:
+        run.record_fatal(exc)
+        raise _TrialLeftRunning(exc) from exc
+    except (WorkerPreparationError, TrackingTargetUnavailableError) as exc:
+        left_running = _TrialLeftRunning(exc)
+        run.record_fatal(left_running)
+        raise left_running from exc
+    except (OSError, ValueError, RuntimeError) as exc:
+        _refuse_launch_during_shutdown()
+        reason = f"MLflow run preparation: {exc}"
+        log.warning(PhaseWarning(run.phase.name, reason, trial=trial.number))
+        trial.set_user_attr(FAILURE_REASON_ATTR, reason)
+        if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
+            raise _InterruptedTrialError(reason, report_reason=False) from exc
+        raise TrialExecutionError(reason) from exc
 
 
 def _refuse_launch_after_deadline(run: _PhaseExecution) -> None:
@@ -649,6 +680,29 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     except PhaseSweepError as exc:
         run.record_fatal(exc)
         raise _TrialLeftRunning(exc) from exc
+    if earlier_attempts and experiment.mlflow is not None:
+        from phasesweep.tracking.session import gone_earlier_runs
+
+        with _tracker_preparation(run, trial):
+            gone = gone_earlier_runs(
+                experiment,
+                earlier_attempts,
+                generation_id=run.generation_id,
+                environment=run.environment_identity.values,
+                deadline=run.optimize_deadline,
+            )
+        if gone:
+            # A capture in the directory merges every earlier attempt's run, so a run that is
+            # gone for good would leave this one unscorable.
+            directory = fresh_trial_directory(
+                experiment,
+                phase.name,
+                current,
+                attempt_id,
+                f"the MLflow run {gone[0]} of an earlier attempt in {directory.path} no longer "
+                "exists in this experiment's MLflow store",
+            )
+            reusing_directory, earlier_attempts, launches = False, (), {}
     trial_dir = directory.path
     opened_by = (directory.opener_number, directory.opener_attempt_id)
     attempt_dir = _attempt_dir(_phase_dir(experiment, phase.name), attempt_id)
@@ -702,7 +756,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         if experiment.mlflow is not None:
             from phasesweep.tracking.session import prepare_attempt
 
-            try:
+            with _tracker_preparation(run, trial):
                 prepare_attempt(
                     experiment,
                     phase=phase.name,
@@ -714,21 +768,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                     environment=run.environment_identity.values,
                     deadline=run.optimize_deadline,
                 )
-            except ProcessCleanupUncertainError as exc:
-                run.record_fatal(exc)
-                raise _TrialLeftRunning(exc) from exc
-            except (WorkerPreparationError, TrackingTargetUnavailableError) as exc:
-                left_running = _TrialLeftRunning(exc)
-                run.record_fatal(left_running)
-                raise left_running from exc
-            except (OSError, ValueError, RuntimeError) as exc:
-                _refuse_launch_during_shutdown()
-                reason = f"MLflow run preparation: {exc}"
-                log.warning(PhaseWarning(phase.name, reason, trial=trial.number))
-                trial.set_user_attr(FAILURE_REASON_ATTR, reason)
-                if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
-                    raise _InterruptedTrialError(reason, report_reason=False) from exc
-                raise TrialExecutionError(reason) from exc
         with run.gpu_pool.acquire(deadline=run.optimize_deadline) as gpu_assignment:
             if run.aborted:
                 raise _InterruptedTrialError(_UNLAUNCHED_ABORT_CAUSE, report_reason=False)

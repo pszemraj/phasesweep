@@ -623,8 +623,26 @@ def _trial_dir_for_attempt(
     unavailable = _unavailable_trial_directory(phase_dir / name)
     if unavailable is None:
         return TrialDirectory(phase_dir / name, opener.number, opener_attempt)
+    return fresh_trial_directory(experiment, phase_name, trial, attempt_id, unavailable)
+
+
+def fresh_trial_directory(
+    experiment: Experiment, phase_name: str, trial: FrozenTrial, attempt_id: str, reason: str
+) -> TrialDirectory:
+    """Open a fresh directory under the rerun's own names, where it starts at step 0.
+
+    A rerun that cannot continue its trial's directory leaves it alone; later reruns continue
+    the new one.
+
+    :param Experiment experiment: Configuration naming the phase directory.
+    :param str phase_name: Phase the attempt runs in.
+    :param FrozenTrial trial: The rerun about to launch.
+    :param str attempt_id: The new attempt, which names the directory.
+    :param str reason: Why the rerun cannot continue the earlier directory.
+    :return TrialDirectory: The fresh directory, opened by this trial and attempt.
+    """
     path = _trial_dir_for(experiment, phase_name, trial.number, attempt_id=attempt_id)
-    return TrialDirectory(path, trial.number, attempt_id, unavailable)
+    return TrialDirectory(path, trial.number, attempt_id, reason)
 
 
 def _unavailable_trial_directory(trial_dir: Path) -> str | None:
