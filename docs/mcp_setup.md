@@ -65,7 +65,7 @@ codex mcp list
 
 To keep a client from connecting the server at all, disable it in that client's own MCP settings.
 
-The client supplies the server's environment. If the runner cannot find the trainer program, set `PATH` in the client's server entry or in the experiment's [trainer environment](config.md#trainer-contract). You can also use an absolute program path such as `/absolute/path/to/python train.py --config {config_path}`. The runner log under `state_dir/logs/` names the failed program. A study started from a shell continues under the server unless a variable the experiment lists in `execution.inherit_env` differs; then match the [tracked trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment).
+The client supplies the server's environment. If the runner cannot find the trainer program, set `PATH` in the client's server entry or in the experiment's [trainer environment](config.md#trainer-contract). You can also use an absolute program path such as `/absolute/path/to/python train.py --config {config_path}`. The runner log under `state_dir/logs/` names the failed program. A study started from a shell continues under the server unless a variable the experiment lists in `execution.inherit_env` differs. Match the [tracked trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment) across launch contexts. Base variables such as `PATH` and `LANG` are compared only when listed.
 
 #### Over SSH
 
@@ -77,7 +77,7 @@ ssh -T HOST /absolute/path/to/phasesweep-mcp --catalog /absolute/path/to/catalog
 
 A relative `--catalog` resolves against the server's working directory, and a bare `phasesweep-mcp` runs only if the session's `PATH` finds it; otherwise the client sees only the connection close. A terminal (`ssh -t`) mixes the server's log lines and echoed input into the protocol stream and breaks it.
 
-`ssh -T HOST printenv PATH LANG` shows these values in the SSH session's environment. To set `PATH` for the server, use `ssh -T HOST env PATH=/absolute/path/to/env/bin:/usr/bin:/bin /absolute/path/to/phasesweep-mcp --catalog /absolute/path/to/catalog.yaml`. If you will also run the study from a shell, make sure any variable the experiment lists in `execution.inherit_env`, the [tracked environment](config.md#trainer-contract), matches across both launch contexts; the base variables such as `PATH` and `LANG` are not compared unless listed.
+`ssh -T HOST printenv PATH LANG` shows these values in the SSH session's environment. To set `PATH` for the server, use `ssh -T HOST env PATH=/absolute/path/to/env/bin:/usr/bin:/bin /absolute/path/to/phasesweep-mcp --catalog /absolute/path/to/catalog.yaml`. Match the [tracked trainer environment](#3-configure-your-client) across launch contexts.
 
 To verify, use the absolute `phasesweep` path and the same `env PATH=...` prefix if you set one for the server. Start the dry run from the [catalog entry's `cwd`](mcp.md#the-catalog).
 
