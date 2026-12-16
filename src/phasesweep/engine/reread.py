@@ -955,7 +955,7 @@ def _uncopied_value_files(
         record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
     except ProcessCleanupUncertainError:
         return ()
-    return uncopied_value_files(record, experiment, phase)
+    return uncopied_value_files(record, experiment)
 
 
 def _evidence_reader(

@@ -1168,7 +1168,8 @@ def artifact_gate_verdicts(
     gone = _unavailable_trial_directory(record.trial_dir) is not None
     if not gone and not reused:
         return None
-    judged: list[tuple[Gate, GateResult]] = []
+    # JSON equality gates distinguish true, 1 and 1.0 even though Python equates them.
+    judged: dict[str, GateResult] = {}
     for row in sorted(measurements, key=lambda row: not row.original):
         recorded = _recorded_gate_results(row.trial)
         if recorded is None or len(recorded) != len(row.definitions):
@@ -1176,14 +1177,16 @@ def artifact_gate_verdicts(
         pairs = list(zip(row.definitions, recorded, strict=True))
         if any(gate.type != result.gate_type for gate, result in pairs):
             continue
-        judged.extend((gate, result) for gate, result in pairs if row.original or result.passed)
+        for gate, result in pairs:
+            if row.original or result.passed:
+                judged.setdefault(gate.model_dump_json(), result)
     measured: list[tuple[Gate, GateResult]] = []
     untested: list[Gate] = []
     for gate, path in artifacts:
         directory = isinstance(gate, ArtifactSizeGate) and gate.source == "directory"
         if not directory and retained_evidence_files(record.attempt_dir, path):
             continue
-        verdict = next((result for source, result in judged if source == gate), None)
+        verdict = judged.get(gate.model_dump_json())
         if verdict is not None:
             measured.append((gate, verdict))
         elif gone:
@@ -1191,9 +1194,7 @@ def artifact_gate_verdicts(
     return ArtifactGateVerdicts(tuple(measured), tuple(untested))
 
 
-def uncopied_value_files(
-    record: _AttemptRecord, reading: Experiment, phase: Phase
-) -> tuple[str, ...]:
+def uncopied_value_files(record: _AttemptRecord, reading: Experiment) -> tuple[str, ...]:
     """Name the value files a reading reads that went with an attempt's trial directory.
 
     Prune keeps a copy of each file an earlier reading read, so a reading moved to another
@@ -1204,7 +1205,6 @@ def uncopied_value_files(
     :param _AttemptRecord record: The attempt, with its trial directory.
     :param Experiment reading: The configuration whose metric, constraints and observations
         are read.
-    :param Phase phase: The phase under that reading, whose JSON gate files are values too.
     :raises PhaseSweepError: The trial directory path could not be inspected.
     :raises OSError: The attempt's retained copies could not be inspected.
     :return tuple[str, ...]: The files with no copy, sorted; empty while the directory exists.
@@ -1218,7 +1218,7 @@ def uncopied_value_files(
     return tuple(
         sorted(
             path.relative
-            for path in read_paths(reading, phase, objective_envelope=False)
+            for path in read_paths(reading, None, objective_envelope=False)
             if path.kind == "value"
             and not retained_evidence_files(record.attempt_dir, path.relative)
         )

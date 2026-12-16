@@ -183,16 +183,15 @@ def _read_path(reader: ObjectiveExtractor | Gate) -> ReadPath | None:
 
 
 def artifact_path(gate: Gate) -> str | None:
-    """Return the trainer artifact a gate tests that is lost with the trial directory.
+    """Return the trainer path whose gate verdict can stand when the file or tree is gone.
 
     Prune retains captured streams in the attempt directory, so a later gate can test them.
 
     :param Gate gate: A configured phase gate.
-    :return str | None: The path of a presence, size, directory size or digest gate, else
-        ``None``.
+    :return str | None: The gate's trial-relative path, or ``None`` for streams and trackers.
     """
     path = _read_path(gate)
-    if path is None or path.kind == "value" or is_captured_stream(path.relative):
+    if path is None or is_captured_stream(path.relative):
         return None
     return path.relative
 
@@ -208,14 +207,14 @@ def trial_read_paths(readers: Iterable[ObjectiveExtractor | Gate]) -> set[ReadPa
 
 
 def read_paths(
-    experiment: Experiment, phase: Phase, *, objective_envelope: bool = True
+    experiment: Experiment, phase: Phase | None, *, objective_envelope: bool = True
 ) -> set[ReadPath]:
     """Collect every trial-directory path the configured readers and the phase's gates read.
 
     Captured streams are left out, since they live in the attempt directory.
 
     :param Experiment experiment: Metric, constraints and observations.
-    :param Phase phase: Gates of the phase the attempt runs in.
+    :param Phase | None phase: Phase supplying gates, or None when checking gate verdicts separately.
     :param bool objective_envelope: Include a ``json_envelope`` metric's path, defaults to True.
         A re-read takes the objective's envelope from where the producing config's
         ``report_objective`` wrote it, whatever path this config names; a constraint or
@@ -232,7 +231,7 @@ def read_paths(
         ),
         *(constraint.extractor for constraint in experiment.constraints),
         *(observation.extractor for observation in experiment.observe),
-        *phase.gates,
+        *(phase.gates if phase is not None else ()),
     ]
     return trial_read_paths(readers)
 

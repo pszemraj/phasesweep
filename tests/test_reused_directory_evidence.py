@@ -11,7 +11,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Metric, Observation
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import NoFeasibleTrialError, TrialEvidenceMissingError
 from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
@@ -19,6 +19,7 @@ from phasesweep.evidence.models import (
     JsonEqualsGate,
     JsonExtractor,
     JsonScalarBoundGate,
+    LogRegexExtractor,
     RequiredFileGate,
 )
 from phasesweep.runtime.json import JsonObject
@@ -247,3 +248,53 @@ def test_a_rerun_after_a_move_keeps_the_trainer_input_of_the_attempt_it_continue
     run_experiment(_experiment(new, [_score(0.5)], n_trials=3))
 
     assert run_experiment(_experiment(new, [], key="corrected"))["p"].params == {"x": 0}
+
+
+def test_a_passed_json_gate_stands_when_another_gate_forced_a_retry(tmp_path: Path) -> None:
+    """Removing the failed gate selects the first attempt's own log even after a copy or prune."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import json, os, sys
+        from pathlib import Path
+        x = int(sys.argv[1].split("=")[1])
+        trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        retry = (trial / "strict.json").exists()
+        if not retry:
+            (trial / "common.json").write_text(json.dumps({"ok": x != 1}))
+        (trial / "strict.json").write_text(json.dumps({"score": int(x != 0 or retry)}))
+        print("loss=", 2 if retry else 0 if x == 0 else 1)
+        """,
+    )
+
+    def reading(root: Path, target: int, gates: list[Gate]) -> Experiment:
+        return make_experiment(
+            persistent=root,
+            storage="auto",
+            trial_command=f"python {trainer} {{overrides}}",
+            metric=Metric(
+                extractor=LogRegexExtractor(type="log_regex", pattern=r"loss= (?P<value>\d+)")
+            ),
+            search_space={"x": IntParam(type="int", low=0, high=2)},
+            sampler=Sampler(type="grid", seed=0),
+            n_trials=target,
+            gates=gates,
+        )
+
+    original, copied, pruned = (tmp_path / name for name in ("original", "copied", "pruned"))
+    both = [_COMMON, _score(0.5)]
+    run_experiment(reading(original, 3, both))
+    assert run_experiment(reading(original, 5, both))["p"].params == {"x": 2}
+    shutil.copytree(original, copied)
+    original.rename(pruned)
+    plan = prune_trial_directories(
+        reading(pruned, 5, both), planned=lambda plan: None, deleted=lambda path, size: None
+    )
+    assert [entry.params for entry in plan.deletions] == [{"x": 0}]
+    winner = run_experiment(reading(copied, 5, [_COMMON]))["p"]
+    assert (winner.params, winner.metric) == ({"x": 0}, 0)
+    # The saved pass for a boolean cannot satisfy an integer comparison.
+    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+        run_experiment(reading(copied, 5, [_COMMON.model_copy(update={"value": 1})]))
+    with pytest.raises(TrialEvidenceMissingError, match="would select trial .* is gone"):
+        run_experiment(reading(pruned, 5, [_COMMON]))

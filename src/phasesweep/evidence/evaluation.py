@@ -1637,7 +1637,8 @@ def evaluate_gates(
     """
     results: list[GateResult] = []
     for gate in gates:
-        measured = next((result for judged, result in ctx.measured_gates if judged == gate), None)
+        # The verdicts are already paired with this reading's exact gate objects.
+        measured = next((result for judged, result in ctx.measured_gates if judged is gate), None)
         if deadline is not None and not (deadline > time.monotonic()):
             results.append(
                 GateResult(
