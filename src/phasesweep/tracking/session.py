@@ -672,16 +672,27 @@ def _settle_pending_creation(
     :return RunBinding | None: The bound run, or ``None`` when no run carries the identity.
     """
     expired = time.time() >= creation_window_end(experiment, pending)
-    # An expired request can no longer create its run, so one search answers it; polling would
-    # spend the time the create that follows needs.
-    request: FindAction = {
-        "action": "find",
-        "binding": identity,
-        "timeout_at": time.monotonic() if expired else timeout_at,
-    }
-    found = call_tracking(
-        experiment, worker_generation or identity["generation_id"], request, environment, deadline
-    )
+    source = _read_source(experiment)
+    found: JsonObject
+    if source is not None and identity["experiment_id"] != source["experiment_id"]:
+        # Only sync-tracking --new-store moves the tree to another experiment ID, so this request
+        # went to the store given up, and no run in the store served now can carry it.
+        found = {"found": False}
+    else:
+        # An expired request can no longer create its run, so one search answers it; polling
+        # would spend the time the create that follows needs.
+        request: FindAction = {
+            "action": "find",
+            "binding": identity,
+            "timeout_at": time.monotonic() if expired else timeout_at,
+        }
+        found = call_tracking(
+            experiment,
+            worker_generation or identity["generation_id"],
+            request,
+            environment,
+            deadline,
+        )
     if found.get("found") is True:
         binding: RunBinding | None = validate_binding(found.get("binding"))
     elif found.get("found") is False and "binding" not in found:

@@ -1221,6 +1221,58 @@ def test_a_store_given_up_at_another_address_drops_the_records_of_its_runs(
     assert delivery_counts(topped_up).pending == 0
 
 
+def test_a_creation_left_pending_in_a_store_given_up_is_retired_without_a_search(
+    offline_server, migrated_store, tmp_path, monkeypatch
+):
+    """A run creation that got no answer before the store was lost is retired without a search once ``--new-store`` moves the study to an experiment with another ID, so a plain sync then ends with nothing pending."""
+    from phasesweep.tracking import mlflow as worker
+    from phasesweep.tracking import session
+    from phasesweep.tracking.session import creation_window_end, pending_creation_records
+
+    uri, client, experiment_id, process = offline_server
+    name = client.get_experiment(experiment_id).name
+
+    def addressed(n_trials: int) -> Experiment:
+        # A short request window lets the unanswered creation expire within the test.
+        experiment = _addressed_experiment(
+            tmp_path, n_trials, tracking_uri=uri, experiment_name=name
+        )
+        assert experiment.mlflow is not None
+        return experiment.model_copy(
+            update={"mlflow": experiment.mlflow.model_copy(update={"timeout_seconds": 3})}
+        )
+
+    run_experiment(addressed(1))
+    respond = session.request_operation
+
+    def attempt_creation_unanswered(request, **kwargs):
+        if request["action"] == "create" and request["binding"]["phase"] != "generation":
+            raise TimeoutError("MLflow operation exceeded its deadline.")
+        return respond(request, **kwargs)
+
+    topped_up = addressed(2)
+    with monkeypatch.context() as patch:
+        patch.setattr(session, "request_operation", attempt_creation_unanswered)
+        patch.setattr(worker, "request_operation", attempt_creation_unanswered)
+        run_experiment(topped_up)
+    [intent] = pending_creation_records(topped_up)
+    window = creation_window_end(topped_up, intent)
+    process.terminate()
+    process.wait(timeout=15)
+
+    lost = tmp_path / "lost"
+    lost.mkdir()
+    with mlflow_http_server(lost, migrated_store, port=urlsplit(uri).port) as (_, served, _):
+        served.create_experiment("unrelated")
+        assert served.create_experiment(name) != experiment_id
+        time.sleep(max(0.0, window - time.time()))
+        sync_tracking(topped_up, new_store=True)
+        assert sync_tracking(topped_up)["pending"] == 0
+
+    assert pending_creation_records(topped_up) == []
+    assert not list(Path(topped_up.workdir or "").rglob("*.pending.json"))
+
+
 def test_a_trial_interrupted_before_its_store_was_lost_reruns_in_a_fresh_directory(
     offline_server, migrated_store, harness, tmp_path
 ):
