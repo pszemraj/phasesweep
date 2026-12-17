@@ -920,7 +920,11 @@ def pruned_trials_note(numbers: Sequence[int]) -> str:
 
 
 def _selection_evidence(
-    experiment: Experiment, phase: Phase, study: optuna.Study
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    *,
+    siblings: Sequence[optuna.Study] | None = None,
 ) -> tuple[int, ...]:
     """Verify the evidence of every trial that could win a phase's selection.
 
@@ -930,6 +934,7 @@ def _selection_evidence(
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The phase study a run would select from.
+    :param Sequence[optuna.Study] | None siblings: The phase's other studies, given for a projection held in memory apart from them, so a trial it carried under a new number resolves to the attempt that opened its directory; defaults to the studies stored beside ``study``.
     :raises TrialEvidenceMissingError: A selection-eligible trial records an unusable trial
         directory name; its directory exists but its attempt records, audit artifacts,
         generated trainer input, or recorded objective source are no longer in this tree; or
@@ -967,7 +972,8 @@ def _selection_evidence(
         expected_name = _expected_trial_dir_name(trials, trial)
         if expected_name != recorded:
             if attempts is None:
-                attempts = producing_attempts(phase_studies_for(study), root=phase_dir.parent)
+                studies = phase_studies_for(study) if siblings is None else (*siblings, study)
+                attempts = producing_attempts(studies, root=phase_dir.parent)
             expected_name = _expected_trial_dir_name(trials, trial, attempts=attempts)
         if expected_name != recorded:
             raise TrialEvidenceMissingError(
@@ -1014,6 +1020,7 @@ def _validate_selection_evidence(
     studies: Mapping[str, optuna.Study],
     *,
     note_pruned: bool,
+    siblings: Mapping[str, Sequence[optuna.Study]] | None = None,
 ) -> None:
     """Require on-disk evidence for the trials that could win, optionally noting pruned ones.
 
@@ -1025,12 +1032,18 @@ def _validate_selection_evidence(
         phase name.
     :param bool note_pruned: Log each phase's :func:`pruned_trials_note`; set only by the
         phase's own check.
+    :param Mapping[str, Sequence[optuna.Study]] | None siblings: Each projected phase's other studies, keyed by phase name (:func:`_selection_evidence`), defaults to none.
     :raises TrialEvidenceMissingError: A candidate's evidence is present but no longer the
         recorded evidence, or the trial a phase would select has no directory.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
     for phase_name, study in studies.items():
-        pruned = _selection_evidence(experiment, experiment.phase(phase_name), study)
+        pruned = _selection_evidence(
+            experiment,
+            experiment.phase(phase_name),
+            study,
+            siblings=None if siblings is None else siblings.get(phase_name),
+        )
         if pruned and note_pruned:
             report.info("%s  %s", phase_name, pruned_trials_note(pruned))
 

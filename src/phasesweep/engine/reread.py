@@ -1599,6 +1599,8 @@ class AdoptionPlan:
     conditional_reruns: tuple[int, int]
     #: Whether a compatible study's accepted partial boundary carries over.
     partial: bool
+    #: The phase's other studies the projections adopt from, which own the attempts they carry.
+    siblings: tuple[optuna.Study, ...]
 
 
 def _left_for_launch(
@@ -1797,6 +1799,7 @@ def plan_adoption(
         launches=(low, high),
         conditional_reruns=(low_retries, high_retries),
         partial=partial,
+        siblings=tuple(others),
     )
 
 
@@ -1909,7 +1912,9 @@ def pending_reread(
         # Every score is recorded, so the run selects from the carried rows and refuses as
         # ``run --dry-run`` does when the winner's evidence is gone or changed.
         try:
-            _selection_evidence(experiment, phase, projected.plan.failed)
+            _selection_evidence(
+                experiment, phase, projected.plan.failed, siblings=projected.plan.siblings
+            )
         except TrialEvidenceMissingError as exc:
             return exc
     return _pending_notice(finished, tuple(projected.changes), phase.name, unsettled)

@@ -666,7 +666,12 @@ def _preview_adoption(
     finished = len(_finished_trials(trials))
     if plan.adoption.carried:
         try:
-            _validate_selection_evidence(experiment, {phase.name: plan.failed}, note_pruned=True)
+            _validate_selection_evidence(
+                experiment,
+                {phase.name: plan.failed},
+                note_pruned=True,
+                siblings={phase.name: plan.siblings},
+            )
         except TrialEvidenceMissingError as exc:
             if not placeholder:
                 raise

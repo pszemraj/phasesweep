@@ -379,6 +379,38 @@ def test_fill_preview_counts_donors_outside_its_source(
 
 
 @pytest.mark.integration
+def test_preview_finds_the_directory_of_a_trial_carried_under_a_new_number(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A dry run resolves a carried trial's directory by the attempt that opened it, as the run does, when the new study numbers that trial differently."""
+    trainer, launches = _trainer(tmp_path)
+    phase = _phase("grid", 1)
+    run_experiment(_config(tmp_path, trainer, phase, "acc"))
+    run_experiment(_config(tmp_path, trainer, phase))
+    two = phase.model_copy(update={"n_trials": 2})
+    source = _config(tmp_path, trainer, two, "acc")
+    run_experiment(source)
+    grown = two.model_copy(
+        update={"search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])}}
+    )
+    run_experiment(_config(tmp_path, trainer, grown))
+    target = _config(tmp_path, trainer, grown.model_copy(update={"n_trials": 3}), "acc", "maximize")
+    caplog.set_level(logging.INFO)
+
+    run_experiment(target, dry_run=True)
+
+    assert "target met (3 of 3 trials recorded): would select from the re-read" in caplog.text
+    assert "does not name the attempt that opened it" not in caplog.text
+    assert "is refused" not in caplog.text
+    winner = run_experiment(target)["p"]
+    assert _launches(launches) == 3
+    # The source study's second trial is the new study's third.
+    carried = addressed_phase_study(target).trials[2].user_attrs[ATTEMPT_ID_ATTR]
+    assert carried == addressed_phase_study(source).trials[1].user_attrs[ATTEMPT_ID_ATTR]
+    assert (winner.metric, winner.params) == (101, {"x": 4})
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("scope", "allow_partial"), [("phase", False), ("phase", True), ("run", True)]
 )
