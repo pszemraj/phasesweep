@@ -469,12 +469,12 @@ class TargetCeilingRefusal(NamedTuple):
     remedy: str
     #: The most trials the phase can run: :func:`retry_target_ceiling`.
     at_most: int
-    #: Whether the ceiling equals the accepted target, the only target left.
+    #: Whether the ceiling equals the lowest target the study's records allow, the only one left.
     exact: bool
 
 
 def trial_target_refusal(
-    phase: Phase, *, finished: int, measured: int, accepted: int
+    phase: Phase, *, finished: int, measured: int, floor: int
 ) -> TargetCeilingRefusal | None:
     """Refuse a fixed-configuration or grid target above :func:`retry_target_ceiling`.
 
@@ -484,8 +484,8 @@ def trial_target_refusal(
     :param Phase phase: Phase whose ``n_trials`` is checked.
     :param int finished: Finished attempts its study already holds, interrupted ones left out.
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
-    :param int accepted: The target its study already accepted, 0 without one; a ceiling equal
-        to it is the only target the remedy can name.
+    :param int floor: The lowest target its study's records allow, 0 without a study; a ceiling
+        equal to it is the only target the remedy can name.
     :return TargetCeilingRefusal | None: Diagnosis, remedy and ceiling, or ``None`` when the
         target is allowed.
     """
@@ -496,12 +496,15 @@ def trial_target_refusal(
     name, target = phase.name, phase.n_trials
     if ceiling is None or target <= ceiling:
         return None
-    exact = f"Set phases[{name}].n_trials to {accepted}." if ceiling == accepted else None
-    bound = (ceiling, ceiling == accepted)
+    exact = f"Set phases[{name}].n_trials to {floor}." if ceiling == floor else None
+    bound = (ceiling, ceiling == floor)
     if phase_draws(phase):
         cardinality = ceiling - finished + measured
         repeat_note = _repeat_note(phase, cardinality)
-        remedy = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
+        # More trials than the grid holds need more cells, which is the route that keeps the
+        # finished ones.
+        lower = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
+        remedy = f"{lower[:-1]}, or add values to its search_space to run more."
         if finished == 0:
             return TargetCeilingRefusal(
                 f"phases[{name}].n_trials={target} exceeds the grid size "
@@ -603,9 +606,7 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
                 f"phases[{name}].sampler.type cmaes needs the cmaes package, which is not "
                 "installed; run `pip install cmaes`."
             ) from exc
-    if not persistent and (
-        refusal := trial_target_refusal(phase, finished=0, measured=0, accepted=0)
-    ):
+    if not persistent and (refusal := trial_target_refusal(phase, finished=0, measured=0, floor=0)):
         raise ValueError(f"{refusal.diagnosis} {refusal.remedy}")
     if sampler.type == "grid" and phase_draws(phase):
         cardinality = grid_cardinality(phase)

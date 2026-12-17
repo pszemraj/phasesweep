@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import phase_draws
+from phasesweep.engine.code_state import code_states_note
 from phasesweep.engine.confound import _flagged_checks
 from phasesweep.engine.state import InterruptedReruns, PhaseCounts, Winner
 from phasesweep.evidence.models import compile_wandb_query
@@ -306,6 +307,17 @@ def trackers_text(experiment: Experiment) -> str:
     return ", ".join(names) or "none"
 
 
+def gpu_text(phase: Phase) -> str:
+    """Name a phase's GPU policy with the device list the config sets, if any.
+
+    :param Phase phase: The phase.
+    :return str: For example ``none`` or ``whole_node ids 0,1``.
+    """
+    if phase.gpu_ids is not None:
+        return f"{phase.gpu_policy} ids {','.join(str(index) for index in phase.gpu_ids)}"
+    return phase.gpu_policy
+
+
 def _phase_plans(experiment: Experiment, room: int) -> list[str]:
     """Draw one line per phase, its columns sized from the displayed data.
 
@@ -321,17 +333,8 @@ def _phase_plans(experiment: Experiment, room: int) -> list[str]:
     name_width = max(len(phase.name) for phase in phases)
     trials_width = max(len(f"{phase.n_trials:,}") for phase in phases)
     jobs_width = max(len(f"{phase.n_jobs:,}") for phase in phases)
-    sampling: list[str] = []
-    gpus: list[str] = []
-    for phase in phases:
-        sampling.append(phase.sampler.type if phase_draws(phase) else "fixed")
-        # The GPU policy with the device list the config sets, if any.
-        gpu = f"gpu {phase.gpu_policy}"
-        if phase.gpu_ids is not None:
-            gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
-        elif phase.gpu_devices is not None:
-            gpu += f" devices {','.join(phase.gpu_devices)}"
-        gpus.append(gpu)
+    sampling = [phase.sampler.type if phase_draws(phase) else "fixed" for phase in phases]
+    gpus = [f"gpu {gpu_text(phase)}" for phase in phases]
     trials = [
         f"{phase.n_trials:>{trials_width},} {'trial' if phase.n_trials == 1 else 'trials'}"
         for phase in phases
@@ -470,7 +473,6 @@ def summary(
     counts: Mapping[str, PhaseCounts],
     winners: Mapping[str, Winner],
     from_phase: str | None,
-    written_root: str,
     written: Sequence[str],
     next_command: str,
     show_winners_command: str,
@@ -489,8 +491,7 @@ def summary(
         summary, which draws no phase block, still ends with the ways-out line when any carried one.
     :param str | None from_phase: The phase ``--from-phase`` started at; earlier phases are
         reported as skipped.
-    :param str written_root: The directory the written files are under, as shown.
-    :param Sequence[str] written: The files this run wrote, relative to ``written_root``.
+    :param Sequence[str] written: The files this run wrote, each as :func:`display_path` spells it.
     :param str next_command: The command that reads the result.
     :param str show_winners_command: The ``show-winners`` command a flagged winner and the
         closing ways-out line point to.
@@ -573,6 +574,10 @@ def summary(
         lines.extend(pad + line for line in drawn)
         if winner.confound is not None and (flagged := _flagged_checks(winner.confound)):
             lines.extend(note("flagged:", ", ".join(flagged), "warning"))
+            code = winner.confound["checks"]["code_revision"]
+            if code["verdict"] == "heterogeneous":
+                states = code_states_note(code["detail"]["states"], experiment)
+                lines.extend(note("code:", states, "warning"))
             details = paint("details:", "label", color=color)
             lines.append(f"{notes}{details} {show_winners_command}")
         for fact in winner.advisory_facts:
@@ -584,11 +589,9 @@ def summary(
                 pad + paint(display_path(path), "path", color=color) for path in counted.winner_dirs
             )
     if written:
-        heading = paint("Written under", "label", color=color) + " "
-        root = path_lines(
-            heading, written_root, width, visible=len("Written under "), under=INDENT, color=color
-        )
-        lines.extend(["", *root, *(INDENT + paint(path, "path", color=color) for path in written)])
+        # Each path is a line of its own, never wrapped, so a person or agent can copy it.
+        lines.extend(["", paint("Written", "label", color=color)])
+        lines.extend(INDENT + paint(path, "path", color=color) for path in written)
     return [*lines, "", next_line, *ways_out]
 
 

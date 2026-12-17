@@ -1,13 +1,10 @@
 # phasesweep template: eight log-spaced learning rates, one trial each, for a noisy objective, with a metric bound and observe
 # Details on any key: phasesweep explain <key>, e.g. phasesweep explain 'phases[].sampler'
 #
-# When one run's metric moves with the seed, the cheapest way to see past the noise is more distinct
-# values, not repeats. This template tries eight learning rates spaced evenly on a log scale, one
-# trial each. Neighboring rates act as replicates: noise shows as scatter around the trend, and the
-# best rate is where the trend bottoms out. Read the trend with phasesweep status CONFIG --trials
-# or in trials.csv. A winner that is an isolated dip among clearly worse neighbors is likely noise,
-# and the trend is the better guide. Background: the "Noisy objectives and small budgets" section of
-# https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#noisy-objectives-and-small-budgets
+# Compare eight log-spaced learning rates with one trial each. Use phasesweep status CONFIG --trials
+# or trials.csv to see whether nearby rates support the measured winner. Reading a trend assumes
+# a smooth response and similar noise across neighbors. For help deciding when to repeat a rate, see
+# ../../../docs/config.md#noisy-objectives-and-small-budgets
 #
 # It runs as written on the packaged toy trainer, which adds seed noise when its config carries a
 # seed, so trainer_config pins seed 1. For your own trainer, replace trial_command, the
@@ -65,7 +62,7 @@ phases:
   - name: learning_rate
     gpu_policy: none
     comment: "Eight learning rates evenly spaced on a log scale, one trial each; read the trend across them."
-    # Eight values and eight trials: a grid runs every value once. Grid takes explicit values, so
+    # Eight values and eight trials: a grid runs every value once. Grid has no log scale, so
     # the log spacing is in the list (each value is about 1.39 times the one before it). For a
     # range instead, a seeded random phase over a float with log: true draws values evenly across
     # orders of magnitude. More values give a clearer trend, at one trial each.

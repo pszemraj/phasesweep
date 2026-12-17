@@ -21,10 +21,11 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.evidence import _verify_winner_evidence
-from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trial_dir_for
-from phasesweep.engine.selection import _ranked_revision_sources
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trial_dir_for
+from phasesweep.engine.selection import _ranked_code_sources
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    CODE_STATE_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
     FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
@@ -404,6 +405,9 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
     assert f"reason: {str(outcome.cause).splitlines()[0]}" in interrupted_line
     (rerun_line,) = [line for line in lines if f"RERUN of trial {in_place.number}" in line]
     assert "reason:" not in rerun_line
+    # A rerun names a source's directory only when it runs there.
+    (fresh_start,) = [line for line in lines if f"trial {fresh.number}  RUNNING" in line]
+    assert "'s directory" not in fresh_start
     # The restart is a phase warning of the rerunning trial, drawn in the phase column.
     (restart,) = [
         r.msg
@@ -508,6 +512,42 @@ run_experiment(load_experiment(sys.argv[1]))
 
 
 @pytest.mark.integration
+def test_pruning_preserves_the_earlier_writer_of_a_reread_file(tmp_path: Path) -> None:
+    """Changing keys in a retained result keeps its attribution without affecting other files."""
+    first = '    (trial / "r.json").write_text(json.dumps({"loss": 2, "aux": 3}))'
+    later = """
+if not (trial / "r.json").exists():
+    (trial / "r.json").write_text(json.dumps({"loss": 1, "aux": 1}))
+(trial / "fresh.json").write_text(json.dumps({"aux": 1 if not (trial / "ckpt.txt").exists() else 3}))
+"""
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        _trainer(tmp_path, _CHECKPOINTING + first, later),
+        _JSON_METRIC,
+        observe=[
+            Observation(
+                name="fresh", extractor=JsonExtractor(type="json", path="fresh.json", key="aux")
+            )
+        ],
+    )
+    phase = experiment.phases[0].model_copy(update={"n_trials": 2})
+    experiment = experiment.model_copy(update={"phases": [phase]})
+    assert run_experiment(experiment)["p"].metric == 1
+    _, resumed, _ = phase_trials(experiment)
+    assert resumed.user_attrs[EARLIER_ATTEMPT_RESULT_ATTR] is True
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    invoke_cli(["prune", str(config), "--confirm"])
+    assert not Path(resumed.user_attrs[TRIAL_DIR_ATTR]).exists()
+    for path in ("r.json", "fresh.json"):
+        metric = Metric(extractor=JsonExtractor(type="json", path=path, key="aux"))
+        reading = experiment.model_copy(update={"metric": metric})
+        assert run_experiment(reading)["p"].metric == 1
+        rows = addressed_phase_study(reading).get_trials(deepcopy=False)
+        scored = next(row for row in rows if row.value == 3)
+        assert bool(scored.user_attrs.get(EARLIER_ATTEMPT_RESULT_ATTR)) == (path == "r.json")
+
+
+@pytest.mark.integration
 def test_log_regex_reads_only_the_reruns_own_stdout(tmp_path: Path) -> None:
     """A rerun's ``log_regex`` metric reads its own captured stdout, never what the interrupted attempt printed."""
     body = _trainer(tmp_path, '    print("x=0.1", flush=True)', 'print("x=0.7")')
@@ -548,8 +588,12 @@ def test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run(
         tmp_path, _trainer(tmp_path, first_body, _RESUMING), _JSON_METRIC
     )
 
+    caplog.set_level("INFO", logger="phasesweep.report")
     winner = run_experiment(experiment)["p"]
     assert not [message for message in caplog.messages if "overwrit" in message]
+    # The line names the directory and leaves what the trainer does there to the trainer.
+    (start,) = [message for message in caplog.messages if "trial 1  RUNNING" in message]
+    assert start.endswith("in trial 0's directory")
     first, rerun = phase_trials(experiment)
     assert EARLIER_ATTEMPT_RESULT_ATTR not in rerun.user_attrs
     # The rerun started from step 5, the checkpoint the stopped attempt left.
@@ -736,6 +780,31 @@ def test_a_rerun_refuses_a_directory_whose_source_cleanup_is_unconfirmed(tmp_pat
     ) == TrialDirectory(source_dir, 0, "a0")
 
 
+@pytest.mark.integration
+def test_a_reruns_rerun_names_the_trial_that_opened_its_directory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After two killed runners, the third attempt runs in the directory the first opened, and its start line names that trial, not the rerun between them."""
+    first, second = tmp_path / "first", tmp_path / "second"
+    body = f"""
+import json, os, time
+from pathlib import Path
+for marker in (Path({str(first)!r}), Path({str(second)!r})):
+    if not marker.exists():
+        marker.touch()
+        time.sleep(60)
+(Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json").write_text(json.dumps({{"loss": 1.0}}))
+"""
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC)
+    with runner_once(tmp_path / "experiment.yaml", second):
+        pass
+
+    caplog.set_level("INFO", logger="phasesweep.report")
+    assert run_experiment(experiment)["p"].trial_number == 2
+    (start,) = [message for message in caplog.messages if "trial 2  RUNNING" in message]
+    assert start.endswith("in trial 0's directory")
+
+
 def test_parallel_reruns_each_use_their_own_sources_directory(tmp_path: Path) -> None:
     """Reruns of different sources each continue their own source's directory, and an interrupted rerun's rerun keeps the original and is bound to the trial that opened it."""
     experiment = make_experiment(workdir=tmp_path / "runs")
@@ -773,9 +842,12 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
     waiting = _attempt_dir(fresh.parent, "a2")
     waiting.mkdir(parents=True)
     write_attempt_lifecycle(waiting, attempt_id="a2", state="allocated")
+    code = {"commit": "a" * 40, "tree": "1" * 64, "diff": None}
     trials = _trials(
-        _interrupted(0, original, "a0", **{GENERATION_ID_ATTR: "g0"}),
-        _interrupted(1, fresh, "a1", **{RERUN_OF_ATTR: 0, GENERATION_ID_ATTR: "g1"}),
+        _interrupted(0, original, "a0", **{GENERATION_ID_ATTR: "g0", CODE_STATE_ATTR: code}),
+        _interrupted(
+            1, fresh, "a1", **{RERUN_OF_ATTR: 0, GENERATION_ID_ATTR: "g1", CODE_STATE_ATTR: code}
+        ),
         _interrupted(2, fresh, "a2", **{RERUN_OF_ATTR: 1, GENERATION_ID_ATTR: "g2"}),
         _waiting_rerun(2),
         _waiting_rerun(3),
@@ -783,8 +855,9 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
 
     study = optuna.create_study()
     study.add_trials(trials.values())
-    attempts = producing_attempts((study,))
-    launches = directory_launches(attempts)
+    root = _experiment_dir(experiment)
+    attempts = producing_attempts((study,), root=root)
+    launches = directory_launches(attempts, root)
     assert not directory_history(
         launches, fresh, trials, trials[1], attempts, attempt_id="a1"
     ).earlier
@@ -795,8 +868,8 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
         ("g1", "a1"),
         ("g2", "a2"),
     )
-    assert _ranked_revision_sources(study, list(trials.values()), [trials[1], trials[2]]) == {
-        2: ["g1"]
+    assert _ranked_code_sources(study, list(trials.values()), [trials[1], trials[2]], root) == {
+        2: [code]
     }
     assert _trial_dir_for_attempt(
         experiment, "p", trials, trials[4], attempt_id="a4", recovered=frozenset({2})

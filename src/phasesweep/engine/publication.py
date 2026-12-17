@@ -23,7 +23,6 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.optuna import _study_phase, _TrialRef
-from phasesweep.engine.provenance import CodeRevision, _parse_code_revision
 from phasesweep.engine.repeats import RepeatsRecord, _check_repeats_axis, _validate_repeats_block
 from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
@@ -43,7 +42,7 @@ from phasesweep.runtime.files import file_sha256, read_bytes_below
 from phasesweep.runtime.json import (
     JsonObject,
     RecordFormatError,
-    finite_number,
+    json_float,
     json_map,
     json_object,
     json_required,
@@ -67,7 +66,6 @@ class GenerationProvenance(NamedTuple):
     inherits: Mapping[str, tuple[str, ...]]
     repeats: Mapping[str, Repeats | None]
     argparse_trainer_config: JsonObject | None
-    code_revision: CodeRevision | None
     config_snapshot: bytes
 
 
@@ -88,7 +86,6 @@ class ValidatedPublication:
     #: Every manifest-listed winner, decoded in full, keyed by the phase that exposes it.
     winners: Mapping[str, Winner]
     argparse_trainer_config: JsonObject | None
-    code_revision: CodeRevision | None
     config_snapshot: bytes
 
 
@@ -163,10 +160,11 @@ def _invalid(
 
 
 def _read_bytes(path: Path, root: Path, subject: str) -> bytes:
-    """Read a publication file below ``root``, refusing symlinks.
+    """Read a publication file below the experiment directory, refusing symlinks below it.
 
     :param Path path: File to read.
-    :param Path root: Directory the file must lie below.
+    :param Path root: The experiment directory, as :func:`path_ops._experiment_dir` names it;
+        a link there is followed, as the writers follow it.
     :param str subject: The file, named by role, never by path.
     :raises PublicationAccessError: The current user may not read the file.
     :raises OSError: The file is missing, a symlink, or cannot be read.
@@ -192,9 +190,9 @@ def _read_pointer_target(experiment: Experiment) -> _PointerTarget | None:
     try:
         payload = versioned_object(
             yaml.safe_load(
-                _read_bytes(pointer_path, pointer_path.parent, "last-success pointer").decode(
-                    "utf-8"
-                )
+                _read_bytes(
+                    pointer_path, path_ops._experiment_dir(experiment), "last-success pointer"
+                ).decode("utf-8")
             ),
             record="the last-success pointer",
             version=PUBLICATION_POINTER_SCHEMA_VERSION,
@@ -237,7 +235,9 @@ def _read_summary(
         f"{experiment.experiment!r} and this generation"
     )
     try:
-        content = _read_bytes(path, path.parent.parent, f"generation {generation_id!r} summary")
+        content = _read_bytes(
+            path, path_ops._experiment_dir(experiment), f"generation {generation_id!r} summary"
+        )
     except OSError as exc:
         raise _invalid(generation_id, unusable) from exc
     if anchor is not None and (len(content), hashlib.sha256(content).hexdigest()) != (
@@ -292,6 +292,32 @@ def _winner_measurements(
     return confound, observed, repeats
 
 
+def winner_trial_dirs(record: object) -> list[str]:
+    """Name the trial directories a winner record names: its own, then each repeat member's.
+
+    Publication validation and prune both read a record's directories here, so a name one of
+    them accepts the other accepts too.
+
+    :param object record: The parsed winner file.
+    :raises ValueError: The record is not a mapping, its repeats block holds no list of member
+        records, or a name is not one trial directory name inside the phase.
+    :return list[str]: The directory names, the winner's first.
+    """
+    if not isinstance(record, Mapping):
+        raise ValueError("not a mapping")
+    names = [path_ops._parse_trial_dir_name(record.get("trial_dir"), label="winner trial_dir")[0]]
+    repeats = record.get("repeats")
+    if repeats is None:
+        return names
+    members = repeats.get("members") if isinstance(repeats, Mapping) else None
+    if not isinstance(members, list) or not all(isinstance(item, Mapping) for item in members):
+        raise ValueError("no list of repeats member records")
+    return names + [
+        path_ops._parse_trial_dir_name(item.get("trial_dir"), label="repeats member trial_dir")[0]
+        for item in members
+    ]
+
+
 def _decode_winner(
     payload: Mapping[str, object], phase: str, *, experiment_name: str, metric_name: str | None
 ) -> Winner:
@@ -309,6 +335,11 @@ def _decode_winner(
     from phasesweep.engine.evidence import _validate_objective_provenance
 
     def invalid(reason: str) -> ValueError:
+        """Build a malformed-winner error that identifies the phase.
+
+        :param str reason: Invalid field or value to describe after the phase name.
+        :return ValueError: Error with the phase name prepended.
+        """
         return ValueError(f"winner for phase {phase!r} {reason}")
 
     block = payload.get("metric")
@@ -320,15 +351,9 @@ def _decode_winner(
             raise invalid("has no valid metric")
         metric_name = str(recorded[0])
     try:
-        metric = finite_number(block.get(metric_name), label="metric")
+        metric = json_float(block.get(metric_name), label="metric", finite=True)
     except ValueError as exc:
         raise invalid(f"has no valid metric ({exc})") from exc
-    try:
-        trial_dir, _number, _attempt = path_ops._parse_trial_dir_name(
-            payload.get("trial_dir"), label="winner trial_dir"
-        )
-    except ValueError as exc:
-        raise invalid(f"has {exc}") from exc
     # Carried winners retain their original execution identities.
     for id_field in ("generation_id", "attempt_id"):
         recorded_id = payload.get(id_field)
@@ -364,6 +389,11 @@ def _decode_winner(
         confound, observed, repeats = _winner_measurements(payload, source.trial_number, metric)
     except ValueError as exc:
         raise invalid(str(exc)) from exc
+    try:
+        # After the repeats block validated, so only a directory name can fail here.
+        trial_dir = winner_trial_dirs(payload)[0]
+    except ValueError as exc:
+        raise invalid(f"has {exc}") from exc
     records: dict[str, JsonObject] = {}
     for key in ("params", "effective_overrides", "completion", "trainer_input"):
         try:
@@ -466,7 +496,8 @@ def _validate_generation(
     """
     summary, summary_bytes = _read_summary(experiment, generation_id, anchor=anchor)
     fail = partial(_invalid, generation_id)
-    generation_dir = path_ops._generation_dir(path_ops._experiment_dir(experiment), generation_id)
+    artifact_root = path_ops._experiment_dir(experiment)
+    generation_dir = path_ops._generation_dir(artifact_root, generation_id)
 
     raw_artifacts: object = summary.get("artifacts")
     if not isinstance(raw_artifacts, list):
@@ -491,7 +522,7 @@ def _validate_generation(
             raise fail(f"duplicate artifact entry for winner {name!r}")
         listed[name] = entry
     provenance = _validate_generation_provenance_files(
-        generation_dir, generation_id, summary, listed_files
+        artifact_root, generation_id, summary, listed_files
     )
     metric = provenance.metric
     metric_name = json_required(metric["name"], str, label="name")
@@ -523,7 +554,7 @@ def _validate_generation(
         try:
             content = _read_bytes(
                 artifact_path,
-                generation_dir.parent,
+                artifact_root,
                 f"generation {generation_id!r} winner artifact for phase {name!r}",
             )
         except OSError as exc:
@@ -572,20 +603,19 @@ def _validate_generation(
         bounds=provenance.bounds,
         winners=winners,
         argparse_trainer_config=provenance.argparse_trainer_config,
-        code_revision=provenance.code_revision,
         config_snapshot=provenance.config_snapshot,
     )
 
 
 def _validate_generation_provenance_files(
-    generation_dir: Path,
+    artifact_root: Path,
     generation_id: str,
     summary: Mapping[str, object],
     listed_files: Mapping[str, Mapping[str, object]],
 ) -> GenerationProvenance:
     """Validate the config snapshot and reproducibility record against the manifest and summary.
 
-    :param Path generation_dir: The generation's namespace.
+    :param Path artifact_root: The experiment directory holding the generation.
     :param str generation_id: Generation being validated.
     :param Mapping[str, object] summary: The generation's summary.
     :param Mapping[str, Mapping[str, object]] listed_files: Manifest entries of the provenance
@@ -596,6 +626,7 @@ def _validate_generation_provenance_files(
     :return GenerationProvenance: The facts the files record.
     """
     fail = partial(_invalid, generation_id)
+    generation_dir = path_ops._generation_dir(artifact_root, generation_id)
     for kind, filename in _GENERATION_FILE_FILENAMES.items():
         if (generation_dir / filename).is_file() and kind not in listed_files:
             raise fail(f"namespace contains an unlisted {kind} artifact")
@@ -608,7 +639,7 @@ def _validate_generation_provenance_files(
         try:
             content = _read_bytes(
                 generation_dir / filename,
-                generation_dir.parent,
+                artifact_root,
                 f"generation {generation_id!r} {kind} artifact",
             )
         except OSError as exc:
@@ -649,10 +680,6 @@ def _validate_generation_provenance_files(
 
     if summary.get("config_fingerprint") != record.get("config_fingerprint"):
         raise fail("summary config fingerprint disagrees with the reproducibility artifact")
-    try:
-        code_revision = _parse_code_revision(record)
-    except ValueError as exc:
-        raise fail(f"reproducibility artifact has a malformed code_revision ({exc})") from exc
 
     snapshot_phases = snapshot.get("phases")
     if not isinstance(snapshot_phases, list) or any(
@@ -712,7 +739,6 @@ def _validate_generation_provenance_files(
         inherits=inherits,
         repeats=repeats,
         argparse_trainer_config=argparse_trainer_config,
-        code_revision=code_revision,
         config_snapshot=contents["config_snapshot"],
     )
 

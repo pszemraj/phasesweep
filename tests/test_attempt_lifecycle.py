@@ -9,7 +9,7 @@ import pytest
 from phasesweep.engine import attempts
 from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.paths import _attempts_dir
+from phasesweep.engine.paths import _attempts_dir, _experiment_dir
 from phasesweep.engine.state import _trial_interrupted
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import reaper
@@ -53,7 +53,7 @@ def test_the_recovery_projection_settles_a_finished_trainer_as_recovery_does(
     assert attempts._fail_stale_running_trial(
         stale.study,
         trial,
-        record=attempts._trial_attempt(trial, "p"),
+        record=attempts._trial_attempt(trial, "p", _experiment_dir(experiment)),
         experiment=experiment,
         report=attempts._PreflightCleanupReport(),
     )
@@ -90,10 +90,10 @@ def test_unreadable_ledger_blocks_stale_guardian_cancellation(
         reaper, "_stop_stale_guardian", lambda _: pytest.fail("guardian received a signal")
     )
 
-    def unreadable(storage_url: str, study_name: str) -> None:
+    def unreadable(locator: str, study_name: str) -> None:
         """Fail the registry's owning study read.
 
-        :param str storage_url: Recorded storage locator.
+        :param str locator: The tree's journal.
         :param str study_name: Recorded owning study.
         :raises OSError: The ledger cannot answer.
         """

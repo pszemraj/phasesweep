@@ -528,7 +528,10 @@ def test_the_printed_steps_clear_a_recovery_whose_target_check_worker_was_lost(
     assert entry.is_file()
     status = run.app.status(_RUN_ID)["run"]
     assert status["recovery_required"]
-    assert "phasesweep mcp recover-run --state-dir STATE_DIR" in status["failure"]["remediation"]
+    assert (
+        f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {_RUN_ID} --catalog CATALOG"
+        in status["failure"]["remediation"]
+    )
     assert (run.sent(), run.summaries()) == ([], [])
 
     retried = run.recover()

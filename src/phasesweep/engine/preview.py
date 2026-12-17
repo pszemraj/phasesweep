@@ -24,10 +24,12 @@ from phasesweep.config.search import (
     trial_target_refusal,
 )
 from phasesweep.engine.artifact_roots import (
+    _check_artifact_root_binding,
     _check_published_phase_studies,
     _check_study_artifact_root,
+    refuse_copy_sharing_original,
 )
-from phasesweep.engine.cleanup import project_stale_trials
+from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     ReplayWithoutFeasibleTrialError,
@@ -44,6 +46,7 @@ from phasesweep.engine.fingerprints import (
     new_study_note,
     phase_study_name,
     reading_settings,
+    study_recorded_root,
 )
 from phasesweep.engine.growth import describe_gains
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
@@ -55,7 +58,7 @@ from phasesweep.engine.optuna import (
     _trial_target,
     study_named,
 )
-from phasesweep.engine.paths import _phase_dir
+from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -70,11 +73,11 @@ from phasesweep.engine.state import (
     _recorded_identity,
 )
 from phasesweep.engine.study_policy import (
-    _accepted_trial_target,
     _launch_preflight,
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
+    _trial_target_floor,
     _validate_study_direction,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
@@ -234,14 +237,8 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
     for phase in experiment.phases:
         projected = project_stale_trials(experiment, phase.name, studies[phase.name])
         if projected.evidence_pending and active:
-            raise PhaseSweepError(
-                f"Phase {phase.name!r} has a trial whose training finished and whose result the "
-                "active operation has not read yet, so the dry run cannot count its trials.",
-                action=OperatorAction.RETRY,
-                remediation=(
-                    "Run the dry run again once the active run has recorded that trial's result, "
-                    "which `phasesweep status --trials` with the same config shows."
-                ),
+            raise unread_result_refusal(
+                phase.name, command="the dry run", unable="cannot count its trials"
             )
         if projected.evidence_pending:
             raise PhaseSweepError(
@@ -285,7 +282,7 @@ def _addressed_study(
             PhaseWarning(
                 phase.name,
                 f"study and launch count depend on the inherited values selected by {groups}. "
-                "Earlier trials may be reused",
+                "Its finished trials are kept if those values stay the same",
             )
         )
         return None
@@ -301,7 +298,7 @@ def _addressed_study(
         plan = plan_adoption(experiment, phase, inherited, study, siblings, study_name=name)
     if plan is not None:
         remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-        if plan.adoption.total or plan.partial or plan.launches != (remaining, remaining):
+        if plan.whole_run.total or plan.partial or plan.launches != (remaining, remaining):
             return name, study, plan
     if not trials:
         note = new_study_note(
@@ -348,7 +345,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
             phase,
             finished=len(_finished_trials(trials)),
             measured=len(_measured_draw_positions(trials)),
-            accepted=0 if study is None else _accepted_trial_target(study),
+            floor=0 if study is None else _trial_target_floor(study, experiment)[0],
         )
         if refusal is not None:
             raise target_above_ceiling(refusal, phase.name)
@@ -362,16 +359,19 @@ def _preview_ledger(
     :param Experiment experiment: Parsed experiment being previewed.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param bool active: Whether another operation held the experiment lock when probed.
-    :raises PhaseSweepError: A launch would refuse the recorded studies.
+    :raises PhaseSweepError: A launch would refuse the tree or the recorded studies.
     :return RecordedStudies | None: Each phase's studies and plans, or ``None`` if unreadable.
     """
+    # A binding matched only by its journal's place is confirmed when the ledger is read below.
+    recorded_root = _check_artifact_root_binding(experiment).recorded_root
+    refuse_copy_sharing_original(experiment, recorded_root)
     recorded = _read_recorded_phases(experiment, active=active)
     if recorded is None:
         return None
     studies = recorded.studies
     _check_published_phase_studies(experiment, studies, from_phase=from_phase)
     for bound_study in (study for every in studies.values() for study in every):
-        _check_study_artifact_root(bound_study, experiment)
+        _check_study_artifact_root(bound_study, experiment, bound=recorded_root is not None)
     resume_ops._preflight_missing_reached_phase_environments(
         experiment, studies, from_phase=from_phase
     )
@@ -441,6 +441,7 @@ def _preview_phase(
             experiment,
             phase,
             _inherited_override_payload(phase, inherited_winners),
+            recorded_root=study_recorded_root(study),
         )
         phase_fingerprint = verdict.fingerprint
         if verdict.gained:
@@ -449,7 +450,7 @@ def _preview_phase(
                 f"keeps its {plural(finished, 'finished trial')}."
             )
     if study is not None:
-        reruns = _pending_rerun_count(study, phase)
+        reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
         resumed = _judge_recorded_phase(
             experiment,
             phase,
@@ -459,8 +460,8 @@ def _preview_phase(
             phase_fingerprint=phase_fingerprint,
             verify_evidence=False,
         )
-        if phase.inherits:
-            _validate_selection_evidence(experiment, {phase.name: study})
+        # As in a run, the phase's own check notes pruned trials; the preflight checked silently.
+        _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
         if isinstance(resumed, Winner):
             out.verdict = (
                 f"accepted a partial result at {finished} of {phase.n_trials} trials: "
@@ -580,10 +581,11 @@ def _preview_adoption(
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
-    if plan.adoption.total:
-        reading = plan.adoption.changed_reading(reading_settings(experiment, phase))
+    if plan.whole_run.total:
+        # The note names every row the run adopts, between launches too.
+        reading = plan.whole_run.changed_reading(reading_settings(experiment, phase))
         out.notes.append(
-            f"{reading}would {plan.adoption.describe(planned=True)}; no kept trial would retrain"
+            f"{reading}would {plan.whole_run.describe(planned=True)}; no kept trial would retrain"
         )
     study = plan.complete
     low = min(plan.launches)
@@ -664,13 +666,18 @@ def _preview_adoption(
     finished = len(_finished_trials(trials))
     if plan.adoption.carried:
         try:
-            _validate_selection_evidence(experiment, {phase.name: plan.failed})
+            _validate_selection_evidence(
+                experiment,
+                {phase.name: plan.failed},
+                note_pruned=True,
+                siblings={phase.name: plan.siblings},
+            )
         except TrialEvidenceMissingError as exc:
             if not placeholder:
                 raise
             log.warning(PhaseWarning(phase.name, f"is refused if every re-read fails: {exc}"))
     elif source is not None and source.get_trials(deepcopy=False):
-        _validate_selection_evidence(experiment, {phase.name: source})
+        _validate_selection_evidence(experiment, {phase.name: source}, note_pruned=True)
     if plan.partial or high_or_unknown == 0:
         reached = (
             f"accepted a partial result at {finished} of {phase.n_trials} trials"
@@ -683,11 +690,11 @@ def _preview_adoption(
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if low > 0:
         if phase.inherits or source is None:
-            _launch_preflight(experiment, phase.name, study)
+            _launch_preflight(experiment, phase.name, study, later=plan.later)
         check_gpus(experiment, phase, out)
     if low == high_or_unknown:
         out.study = study_name
-        reruns = min(low, _pending_rerun_count(study, phase))
+        reruns = min(low, _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment)))
         return _preview_launches(
             experiment,
             phase,
@@ -778,6 +785,7 @@ def replay_study_names(
                     experiment,
                     phase,
                     inherited,
+                    recorded_root=study_recorded_root(study),
                 ).fingerprint,
                 verify_evidence=False,
             )

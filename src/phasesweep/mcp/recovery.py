@@ -14,6 +14,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import (
     _check_published_phase_studies,
     _check_study_artifact_root,
+    refuse_copy_sharing_original,
 )
 from phasesweep.engine.cleanup import RecoveryPass
 from phasesweep.engine.errors import (
@@ -27,11 +28,13 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import (
     ValidatedLedger,
     open_existing_studies,
+    refuse_missing_tree,
     repair_incomplete_journal_record,
     validate_ledger,
 )
-from phasesweep.engine.locking import _experiment_lock
+from phasesweep.engine.locking import _experiment_lock, unreachable_launch_path
 from phasesweep.engine.optuna import _trial_count_state
+from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
@@ -41,17 +44,29 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial_dirs import producing_attempts
 from phasesweep.errors import OperatorAction, PhaseSweepError
-from phasesweep.mcp.errors import LAUNCH_LOCK_BUSY, NEW_RUN_RESUMES, live_runner_step
+from phasesweep.mcp.errors import (
+    LAUNCH_LOCK_BUSY,
+    NEW_RUN_RESUMES,
+    CatalogError,
+    UnknownExperimentError,
+    foreign_runner_step,
+    live_runner_step,
+)
 from phasesweep.mcp.failures import failure_payload
+from phasesweep.mcp.registry import RegisteredExperiment, Registry
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
     RUNNER_STOP_GRACE_SECONDS,
+    DamagedStateError,
     ProcessIdentity,
     RunHandle,
     RunnerView,
     RunStore,
     TerminalStatus,
     UnsupportedStateFormatError,
+    handle_in_tree,
+    holds_run_generation,
+    holds_run_or_prior_generation,
     write_status_file,
 )
 from phasesweep.mcp.snapshots import (
@@ -60,14 +75,18 @@ from phasesweep.mcp.snapshots import (
     mark_result_snapshot_published,
     parse_result_snapshot,
 )
-from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
+from phasesweep.runtime.files import private_atomic_write_text
 from phasesweep.runtime.json import json_required, json_text
 from phasesweep.runtime.reaper import (
+    FOREIGN_NAMESPACE_STEP,
+    foreign_pid_namespace_reason,
     is_same_live_process,
     kill_stale_group,
     read_boot_id,
+    recorded_process_blocker,
 )
 from phasesweep.runtime.shutdown import signal_handler_scope
+from phasesweep.runtime.terminal import INDENT, command_line
 from phasesweep.runtime.time import utc_now_iso
 
 
@@ -75,6 +94,46 @@ class RunRecoveryError(PhaseSweepError):
     """An operator recovery request cannot be completed safely."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
+
+
+#: Why a run that stored no snapshot has no results, as the pass that settles it and every
+#: later one say it.
+_NO_SNAPSHOT = (
+    "it has no terminal result snapshot, and none is rebuilt from the shared study, which later "
+    "runs may have changed"
+)
+
+
+def confirm_command(state_dir: Path, run_id: str, catalog: Path | None) -> str:
+    """Spell the confirmed ``mcp recover-run`` command for one run, whole, for the operator to paste.
+
+    :param Path state_dir: The MCP state directory as the command resolved it.
+    :param str run_id: The run to recover.
+    :param Path | None catalog: The catalog that locates a moved project, or ``None``.
+    :return str: The shell-quoted command, ending with ``--confirm``.
+    """
+    located = () if catalog is None else ("--catalog", str(catalog))
+    return command_line(
+        "mcp",
+        "recover-run",
+        "--state-dir",
+        str(state_dir),
+        "--run-id",
+        run_id,
+        *located,
+        "--confirm",
+    )
+
+
+def _emit_confirm_step(emit: Callable[[str], None], command: str) -> None:
+    """Follow a preview with the command that performs it, whole on its own line.
+
+    :param Callable[[str], None] emit: Receives each output line.
+    :param str command: The confirmed command from :func:`confirm_command`.
+    """
+    emit("")
+    emit("Recover the run:")
+    emit(f"{INDENT}{command}")
 
 
 @dataclass(frozen=True)
@@ -115,8 +174,12 @@ def recover_run(
     *,
     confirm: bool,
     emit: Callable[[str], None],
+    catalog: Path | None = None,
 ) -> None:
     """Inspect or perform recovery while retaining its lock and write ordering.
+
+    A preview ends with the command that confirms it. A run with nothing left to clean up or
+    repair is reported as settled, by a preview and a confirmed pass alike.
 
     A confirmed pass can start evidence-read and MLflow workers, so it owns the shutdown
     signals as sync-tracking does: SIGTERM, SIGINT or SIGHUP stops those workers and ends the
@@ -126,6 +189,9 @@ def recover_run(
     :param str run_id: Run identity to recover.
     :param bool confirm: Perform recovery instead of reporting the proposed actions.
     :param Callable emit: Report operator messages as each recovery step completes.
+    :param Path | None catalog: The catalog that lists the run's experiment where its project
+        is now, needed after the project moved and for a first run killed before its claim,
+        defaults to None.
     :raises RunRecoveryError: The run cannot be inspected or safely recovered.
     :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass.
     """
@@ -147,36 +213,35 @@ def recover_run(
                 "catalog's directory."
             ),
         ) from None
-    except UnsafePrivatePathError as exc:
+    except DamagedStateError as exc:
         raise RunRecoveryError.rewrap(exc, str(exc)) from None
+    command = confirm_command(state_dir, run_id, catalog)
     handle = store.get(run_id)
     if handle is None or (handle.launch_state == "launching" and store.is_pre_spawn_orphan(run_id)):
-        _recover_pre_spawn_orphan(store, run_id, confirm=confirm, emit=emit)
+        _recover_pre_spawn_orphan(store, run_id, confirm=confirm, emit=emit, command=command)
         return
     handle = _resolve_launch_state(store, handle)
-    # One derivation of the runner serves every decision below: a runner
-    # proven absent from the host cannot come back, and a later reader's
-    # different view must not mix into this recovery.
+    # One derivation of the runner serves every decision below: a runner that
+    # let go of its lease cannot take it back, and a later reader's different
+    # view must not mix into this recovery.
     view = store.runner_view(handle)
     needs = _recovery_needs(store, handle, view)
     if (
         not needs.cleanup_needed
         and not needs.snapshot_finalize_needed
-        and not needs.snapshot_unavailable
+        and not needs.snapshot_recovery_required
     ):
-        emit("No cleanup uncertainty or terminal result repair is needed for this run.")
+        # Settled: a run without a stored snapshot stays without one, since its results are
+        # never rebuilt from the shared study.
+        emit(
+            f"Nothing is left to clean up for run {run_id}, and its results are unavailable: "
+            f"{_NO_SNAPSHOT}."
+            if needs.snapshot_unavailable
+            else "No cleanup uncertainty or terminal result repair is needed for this run."
+        )
         return
 
     identity = store.cleanup_identity(handle)
-    if view.visibility == "unobservable":
-        # The recorded PID, start time, and group are numbered in another PID
-        # namespace, where they name unrelated processes: neither a liveness
-        # check nor a signal would mean anything, so nothing is touched.
-        raise RunRecoveryError(
-            f"the runner of {run_id} cannot be inspected from here: {view.reason}",
-            action=OperatorAction.FIX_CONFIG,
-            remediation="Run this command from a host shell outside any sandbox or container.",
-        )
     current_boot = read_boot_id()
     # Without the boot id and, for a runner this host can probe, its start time, a recorded
     # PID may name a reused process, which cleanup must not signal.
@@ -196,7 +261,19 @@ def recover_run(
     # A live runner holds the experiment lock, so it is refused before the lock is taken.
     _require_dead_runner(identity, run_id, view=view)
     try:
-        config = store.load_config_snapshot(handle)
+        entry = _entry_holding_run(
+            state_dir,
+            handle,
+            catalog,
+            claimed_none=needs.terminal_status is not None
+            and needs.terminal_status.get("generation_unavailable_reason")
+            == "engine_generation_not_claimed",
+        )
+    except RunRecoveryError:
+        _refuse_dangling_tree(store, handle)
+        raise
+    try:
+        config = store.load_config_snapshot(handle, entry)
     except (OSError, ValueError) as exc:
         # The snapshot is pinned by digest, so a missing or altered one is restored, not rewritten.
         detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
@@ -204,8 +281,11 @@ def recover_run(
             f"run config snapshot {store.config_snapshot_path(run_id)} is unusable: {detail}.",
             action=OperatorAction.RESTORE_TREE,
         ) from None
+    tree_stands = _run_tree_stands(config, handle, needs)
     signals = signal_handler_scope() if confirm else contextlib.nullcontext()
-    recovery_lock = _experiment_lock(config) if confirm else contextlib.nullcontext()
+    recovery_lock = (
+        _experiment_lock(config) if confirm and tree_stands else contextlib.nullcontext()
+    )
     transition_lock = store.transition_lock(handle) if confirm else contextlib.nullcontext()
     try:
         with signals, recovery_lock, transition_lock:
@@ -223,11 +303,14 @@ def recover_run(
                 needs = _recovery_needs(store, handle, view)
             terminal_status = None if needs.terminal_status is None else dict(needs.terminal_status)
             publication_action, publication_summary = _publication_recovery_action(config, needs)
-            evidence = _recover_trial_evidence(store, handle, config, needs, confirm=confirm)
+            evidence = _recover_trial_evidence(
+                store, handle, config, needs, confirm=confirm, tree_stands=tree_stands
+            )
             if not confirm:
                 for message in (evidence.recovery.report.inspection_messages or {}).values():
                     emit(message)
                 emit(_preflight_message(run_id, needs, evidence, publication_action))
+                _emit_confirm_step(emit, command)
                 return
 
             synthesized = terminal_status is None
@@ -289,11 +372,10 @@ def recover_run(
                 write_status_file(store.status_path(run_id), terminal_status)
             if needs.cleanup_needed or keep_reservation:
                 store.clear_cleanup_uncertain(handle)
+            store.remove_settled_lease(handle)
             if needs.cleanup_needed:
-                emit(
-                    f"Cleared cleanup uncertainty for {run_id}; "
-                    f"{_cleanup_actions(evidence, trials=True, done=True)}."
-                )
+                done = _cleanup_actions(evidence, trials=True, done=True)
+                emit(f"Cleared cleanup uncertainty for {run_id}{f'; {done}' if done else ''}.")
             elif evidence.registered_attempts_reconciled:
                 emit(
                     f"For {run_id}: {_cleanup_actions(evidence, trials=False, done=True)}. "
@@ -323,8 +405,206 @@ def recover_run(
         raise RunRecoveryError.rewrap(exc, str(exc)) from None
 
 
+def _refuse_dangling_tree(store: RunStore, handle: RunHandle) -> None:
+    """Refuse with the dangling link a run's tree lies behind, as on a drive that is not mounted.
+
+    Such a tree holds no generation and no config path is gone, so the link, not a moved or
+    replaced project, is what the operator repairs.
+
+    :param RunStore store: The run's MCP state.
+    :param RunHandle handle: The run being recovered.
+    :raises RunRecoveryError: A link on the recorded config's artifact or journal path dangles,
+        or its bound tree's journal directory is missing (:func:`unreachable_launch_path`).
+    """
+    try:
+        config = store.load_config_snapshot(handle)
+    except (OSError, ValueError):
+        return
+    dangling = unreachable_launch_path(config)
+    if dangling is not None:
+        raise RunRecoveryError.rewrap(dangling, str(dangling)) from None
+
+
+def _run_tree_stands(config: Experiment, handle: RunHandle, needs: _RecoveryNeeds) -> bool:
+    """Say whether the run's tree stands where its config names it, refusing one that left.
+
+    A confirmed pass locks the tree it settles, and the lock creates a missing root, which
+    would leave an empty tree where the run's tree stood, taken by later commands for its
+    original. A missing root is refused here when something shows a tree stood there: a
+    dangling link on its path (:func:`unreachable_launch_path`), a journal holding trials run
+    in it (:func:`refuse_missing_tree`), the generation current at the run's launch, or
+    trainer cleanup the run's status leaves unconfirmed. Otherwise the tree is neither locked
+    nor created, the ledger is read for its refusals of studies a missing tree cannot hold,
+    and a run that still needs cleanup is refused after them (:func:`_missing_tree`).
+
+    :param Experiment config: The run's config, addressing its tree where it is now.
+    :param RunHandle handle: The run being recovered.
+    :param _RecoveryNeeds needs: The run's recorded status and the cleanup it needs.
+    :raises RunRecoveryError: The root is missing and something shows a tree stood there.
+    :return bool: Whether the root stands, so a confirmed pass takes the experiment lock.
+    """
+    if Path(_artifact_root_identity(config)).is_dir():
+        return True
+    try:
+        unreachable = unreachable_launch_path(config)
+        if unreachable is not None:
+            raise unreachable
+        refuse_missing_tree(config)
+    except PhaseSweepError as exc:
+        raise RunRecoveryError.rewrap(exc, str(exc)) from None
+    if handle.prior_generation_id is not None or needs.terminal_cleanup_uncertain:
+        raise _missing_tree(config, handle)
+    return False
+
+
+def _missing_tree(config: Experiment, handle: RunHandle) -> RunRecoveryError:
+    """Build the refusal of a run whose cleanup needs a tree that is not where its config names it.
+
+    A runner killed mid-sweep leaves its attempts and RUNNING trials in its tree and nothing
+    in the state directory that tells a tree that then moved from one it never created.
+    Clearing such a run would let the next launch train the moved tree's finished trials again
+    in a new one, so the operator says which it is: the tree's place now, or the empty
+    directory of a run that never created one or lost it.
+
+    :param Experiment config: The run's config, addressing a root that does not stand.
+    :param RunHandle handle: The run being recovered.
+    :return RunRecoveryError: The refusal, with a step for each cause.
+    """
+    root = _artifact_root_identity(config)
+    return RunRecoveryError(
+        f"Run {handle.run_id}'s artifact tree {root} is missing.",
+        action=OperatorAction.RESTORE_TREE,
+        remediation=(
+            f"Move the tree back, or set `workdir` in the config of catalog entry "
+            f"{handle.experiment_id!r} to the directory that holds it now and rerun with "
+            f"`--catalog` naming that catalog. If the run never created the tree or it was "
+            f"deleted, create the empty directory {root} and rerun."
+        ),
+    )
+
+
+def _entry_holding_run(
+    state_dir: Path, handle: RunHandle, catalog: Path | None, *, claimed_none: bool
+) -> RegisteredExperiment | None:
+    """Find the catalog entry whose tree is the run's where it is now, before anything opens it.
+
+    The run records its config and tree where they were at launch, and nothing in the state
+    directory records where a moved project or ``workdir`` went, so the operator's catalog names
+    it. Without one, the recorded config is used only while the tree it names holds the run's
+    generation or the one current at its launch, or the run claimed none: a config that is
+    gone, or a new project standing at the old path, is refused here, because opening the tree
+    it names would create the experiment lock there and settle another sweep's trials. A runner
+    killed before its claim leaves its tree holding the generation current at launch, if there
+    was one. With a catalog, the entry's tree is the run's on the terms of :func:`handle_in_tree`,
+    which a run killed before its claim meets only where it launched; a refusal names the rerun
+    without ``--catalog`` whenever the proof above holds there, and otherwise the project
+    holding the run's generation or, failing that, the way back to that place.
+
+    :param Path state_dir: The MCP state directory the run belongs to.
+    :param RunHandle handle: The run being recovered.
+    :param Path | None catalog: The catalog the operator passed, or ``None``.
+    :param bool claimed_none: The run's status records that it claimed no generation.
+    :raises RunRecoveryError: Without a catalog, the config is gone or its tree holds neither
+        generation; with one, the catalog does not list an entry whose tree is the run's.
+    :return RegisteredExperiment | None: The entry whose config and ``workdir`` address the
+        run's tree (:meth:`RunStore.load_config_snapshot`), or ``None`` to use the config
+        recorded at launch.
+    """
+    run_id = handle.run_id
+    config = Path(handle.config_path)
+    in_place = config.exists() and (
+        claimed_none or holds_run_or_prior_generation(handle, handle.artifact_root)
+    )
+    if catalog is None:
+        if in_place:
+            return None
+        if not config.exists():
+            detail = f"Run {run_id}'s config {config} no longer exists."
+        else:
+            detail = (
+                f"Run {run_id}'s artifact tree {handle.artifact_root} holds no generation "
+                f"{run_id}, so the project at {config.parent} may be another one."
+            )
+        raise RunRecoveryError(
+            detail,
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                "Run `"
+                + command_line(
+                    "mcp",
+                    "recover-run",
+                    "--state-dir",
+                    str(state_dir),
+                    "--run-id",
+                    run_id,
+                    "--catalog",
+                    "CATALOG",
+                )
+                + f"`, where CATALOG is the catalog whose entry {handle.experiment_id!r} names "
+                "the run's project, and in its `workdir` the run's artifact tree, where they are "
+                "now."
+            ),
+        )
+    # A refusal for an entry removed or repointed since the launch sends the operator back
+    # without --catalog while the run's project provably stands where it launched.
+    in_place_step = (
+        f"Rerun without `--catalog`: the run's project is still at {config.parent}, where the "
+        "run launched it."
+    )
+    try:
+        entry = Registry.load(catalog, bound_state_dir=state_dir).get(handle.experiment_id)
+    except CatalogError as exc:
+        raise RunRecoveryError(
+            str(exc), action=OperatorAction.FIX_CONFIG, remediation=exc.suggestion
+        ) from None
+    except UnknownExperimentError:
+        raise RunRecoveryError(
+            f"Catalog {catalog} has no loadable entry {handle.experiment_id!r} for run {run_id}.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=in_place_step
+            if in_place
+            else (
+                f"Pass the catalog that lists {handle.experiment_id!r}, or run "
+                f"`{command_line('mcp', 'check', '--catalog', str(catalog))}` "
+                "to see why its entry fails."
+            ),
+        ) from None
+    if handle_in_tree(handle, entry.artifact_root):
+        return entry
+    if holds_run_generation(handle, entry.artifact_root):
+        # Recovering the copy would stop the trainers its records name, the original's.
+        raise RunRecoveryError(
+            f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
+            f"{entry.artifact_root}, a copy of run {run_id}'s tree {handle.artifact_root}, "
+            "which still stands.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                "Recover the run in its own tree: rerun without `--catalog`, or with the "
+                "catalog whose entry names the project holding that tree."
+            ),
+        )
+    if in_place:
+        step = in_place_step
+    else:
+        # A run killed before its claim leaves no generation of its own, and the one current at
+        # its launch is in every copy taken before the run, so no tree away from the launch root
+        # can be proven its own.
+        step = (
+            f"Point the entry's config at the project that holds generation {run_id}, then "
+            "rerun. If none does, the run was killed before its claim, which leaves nothing to "
+            "prove a moved project is its own: move the project back to where the run launched "
+            f"it, with its config at {config}, and rerun with a catalog whose entry names it there."
+        )
+    raise RunRecoveryError(
+        f"Entry {handle.experiment_id!r} of catalog {catalog} names artifact tree "
+        f"{entry.artifact_root}, which does not hold run {run_id}.",
+        action=OperatorAction.FIX_CONFIG,
+        remediation=step,
+    )
+
+
 def _recover_pre_spawn_orphan(
-    store: RunStore, run_id: str, *, confirm: bool, emit: Callable[[str], None]
+    store: RunStore, run_id: str, *, confirm: bool, emit: Callable[[str], None], command: str
 ) -> None:
     """Inspect or remove an abandoned launch preparation.
 
@@ -336,6 +616,7 @@ def _recover_pre_spawn_orphan(
     :param str run_id: Identity of the possible pre-spawn orphan.
     :param bool confirm: Remove the orphan when true; otherwise only report the action.
     :param Callable[[str], None] emit: Callback that receives the operator-facing result.
+    :param str command: The confirmed command a preview ends with.
     :raises RunRecoveryError: A launch is in progress, the run is unknown, or removal fails.
     """
     with store.launch_lock() as acquired:
@@ -352,8 +633,9 @@ def _recover_pre_spawn_orphan(
                     log_action = f" Would preserve runner log {log_path} as {archive_path}."
                 emit(
                     f"Recovery preflight for {run_id}: would remove the abandoned launch "
-                    f"preparation.{log_action} Re-run with --confirm to perform that action."
+                    f"preparation.{log_action}"
                 )
+                _emit_confirm_step(emit, command)
                 return
             recovered_log = store.clear_pre_spawn_orphan(run_id, lease)
             log_result = (
@@ -407,7 +689,6 @@ def _recovery_needs(
     :param RunStore store: Existing run store used to inspect recovery markers.
     :param RunHandle handle: Resolved durable handle for the run.
     :param RunnerView view: This recovery's one derivation of the runner.
-    :raises RunRecoveryError: No immutable snapshot remains for a result that cannot be rebuilt.
     :return _RecoveryNeeds: Decisions and parsed terminal evidence used by later recovery steps.
     """
     observation = store.observe(handle, view=view)
@@ -442,12 +723,6 @@ def _recovery_needs(
         snapshot_recovery_required
         or (cleanup_uncertain and (cleanup_required or not complete_snapshot))
     )
-    if not cleanup_needed and snapshot_unavailable and not snapshot_recovery_required:
-        raise RunRecoveryError(
-            "this run has no terminal result snapshot, and its results cannot be rebuilt from "
-            "the shared study, which later runs may have changed.",
-            remediation="No further cleanup or result repair is available for this run.",
-        )
     return _RecoveryNeeds(
         terminal_status=terminal,
         stored_snapshot=stored_snapshot,
@@ -469,16 +744,37 @@ def _require_dead_runner(
     view: RunnerView,
     stop_group: bool = False,
 ) -> None:
-    """Refuse a live runner, then optionally stop its dead runner's process group.
+    """Refuse a live runner, then make sure a dead runner's process group is gone.
 
-    Only a runner this process can observe is probed or signalled.
+    Only a runner this process can observe is probed or signalled. One recorded in another
+    PID namespace is alive while it holds its lease; once it lets go, only the host's initial
+    namespace can prove the rest of its group gone, and nothing is signalled.
 
     :param ProcessIdentity identity: Recorded runner identity.
     :param str run_id: The run being recovered, named in a refusal.
     :param RunnerView view: This recovery's one derivation of the runner.
-    :param bool stop_group: Signal the dead runner's process group until it is gone.
-    :raises RunRecoveryError: The runner is live, or its group survives the signals.
+    :param bool stop_group: Signal an observable dead runner's process group until it is gone.
+    :raises RunRecoveryError: The runner is live, or its group survives or cannot be proven gone.
     """
+    if view.visibility == "unobservable":
+        raise RunRecoveryError(
+            "runner still appears live",
+            action=OperatorAction.RETRY,
+            remediation=f"{foreign_runner_step(run_id)} Then repeat this recover-run command.",
+        )
+    if view.visibility == "absent" and identity.pid is not None and identity.pid_namespace:
+        blocker = recorded_process_blocker(
+            identity.pid_namespace,
+            processes={identity.pid: identity.pid_starttime},
+            pgids=() if identity.pgid is None else (identity.pgid,),
+        )
+        if blocker is not None:
+            reason = foreign_pid_namespace_reason(identity.pid_namespace, blocker)
+            raise RunRecoveryError(
+                f"the runner group of {run_id} cannot be proven gone from here: {reason}",
+                action=OperatorAction.FIX_CONFIG,
+                remediation=FOREIGN_NAMESPACE_STEP,
+            )
     if view.visibility != "observable":
         return
     host_step = (
@@ -546,9 +842,9 @@ def _load_recovery_studies(
     :param _RecoveryNeeds needs: Recovery decisions that may require published-history checks.
     :param bool confirm: The caller holds the experiment lock for a confirmed
         recovery, so a partial final journal record may be repaired.
-    :raises RunRecoveryError: The ledger is refused, a phase study belongs to
-        another artifact root, or required storage or published studies cannot
-        be read.
+    :raises RunRecoveryError: The ledger is refused, the tree is a copy sharing what it writes
+        or signals with its standing original, a phase study belongs to another artifact root,
+        or required storage or published studies cannot be read.
     :return tuple[ValidatedLedger, dict[str, tuple[optuna.Study, ...]]]: The validated ledger,
         and every loadable study of each phase, oldest first, keyed by phase name.
     """
@@ -557,13 +853,16 @@ def _load_recovery_studies(
     recovery_step = " Repair the storage ledger, then run the same recover-run command again."
     try:
         ledger = validate_ledger(config)
+        refuse_copy_sharing_original(config, ledger.recorded_root)
         if confirm:
             repair_incomplete_journal_record(ledger)
         loaded_studies = open_existing_studies(ledger)
         try:
             for studies in loaded_studies.values():
                 for study in studies:
-                    _check_study_artifact_root(study, config)
+                    _check_study_artifact_root(
+                        study, config, bound=ledger.recorded_root is not None
+                    )
         except ArtifactRootConflictError as exc:
             # Only the filesystem can have moved the root away from the digest-pinned config.
             raise RunRecoveryError.rewrap(
@@ -601,6 +900,7 @@ def _recover_trial_evidence(
     needs: _RecoveryNeeds,
     *,
     confirm: bool,
+    tree_stands: bool,
 ) -> _CleanupEvidence:
     """Collect attributable cleanup evidence, reconciling attempts and trials when confirmed.
 
@@ -613,7 +913,10 @@ def _recover_trial_evidence(
     :param _RecoveryNeeds needs: Decisions indicating whether trial cleanup is required.
     :param bool confirm: Reconcile registered attempts and trials when true; otherwise inspect
         the corresponding evidence for the preflight report.
-    :raises RunRecoveryError: Required studies are unavailable or evidence cannot support cleanup.
+    :param bool tree_stands: The run's tree stands where ``config`` names it
+        (:func:`_run_tree_stands`).
+    :raises RunRecoveryError: Required studies are unavailable, evidence cannot support cleanup,
+        or the run needs cleanup and its tree is missing.
     :return _CleanupEvidence: Cleanup counts, run-attributable evidence, and registered attempts
         to retire.
     """
@@ -625,12 +928,19 @@ def _recover_trial_evidence(
     recovery = RecoveryPass(config, confirm, retain_recovery_evidence=needs.cleanup_needed)
     active_report = recovery.report
     evidence = _CleanupEvidence(reaped_ids, reaped_locations, recovery)
+    # Only a standing tree is locked. Without one the ledger is still read for its refusals,
+    # but neither repaired nor handed to MLflow delivery, whose records would live in the tree.
+    locked = confirm and tree_stands
     # The attempts the runner's terminal report named cleanup-uncertain.
     causal_attempt_ids = set(terminal.get("uncertain_attempt_ids") or ()) if terminal else set()
     inspected_studies = 0
     loaded_studies: dict[str, tuple[optuna.Study, ...]] = {}
     if needs.cleanup_needed:
-        ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=confirm)
+        ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=locked)
+        if not tree_stands:
+            # The ledger names no other tree, and the attempts this cleanup reads are in the
+            # run's own.
+            raise _missing_tree(config, handle)
         recovery.registry()
         evidence.registered_attempts_reconciled = len(recovery.registered)
         # Preflight cannot know which entries a confirmed pass will reap, so every registered
@@ -653,14 +963,14 @@ def _recover_trial_evidence(
                 evidence.reaped_attempt_locations.update(previously_recovered)
                 recovery.settle(phase.name, study)
         finally:
-            if confirm and (
+            if locked and (
                 active_report.reaped_running_trials
                 or active_report.cleanup_recovered_trials
                 or recovery.attempts
                 or evidence.reaped_attempt_locations
             ):
                 recovery.refresh_trials_csv(loaded_studies)
-        if confirm:
+        if locked:
             evidence.ledger = ledger
         for attempt_id, record in recovery.attempts.items():
             if record.generation_id == run_id or attempt_id in causal_attempt_ids:
@@ -679,7 +989,7 @@ def _recover_trial_evidence(
     ):
         # Publication records trainer cleanup before mirroring. A hard exit during the
         # mirror can leave a tracking operation registered under this run.
-        validate_ledger(config)
+        refuse_copy_sharing_original(config, validate_ledger(config).recorded_root)
         recovery.registry(tracking_only=True, generation_id=run_id)
         evidence.registered_attempts_reconciled = len(recovery.registered)
     if confirm and needs.stored_snapshot is not None:
@@ -696,9 +1006,10 @@ def _recover_trial_evidence(
         # Each settled result also adds what the frozen interrupted-rerun counters count of it.
         if captured and evidence.reaped_attempt_locations:
             if not loaded_studies:
-                _ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=confirm)
+                _ledger, loaded_studies = _load_recovery_studies(config, needs, confirm=locked)
+            root = _experiment_dir(config)
             for phase_name, studies in loaded_studies.items():
-                producers = producing_attempts(studies)
+                producers = producing_attempts(studies, root=root)
                 for attempt_id, owner in producers.items():
                     trial = owner.trial
                     if (
@@ -715,7 +1026,10 @@ def _recover_trial_evidence(
                             trial, config
                         )
                     evidence.reaped_attempt_reruns[attempt_id] = _interrupted_reruns(
-                        owner.rows.values(), producers=producers, counted={trial.number}
+                        owner.rows.values(),
+                        producers=producers,
+                        root=root,
+                        counted={trial.number},
                     )
     # An ownership read can fail before this run allocates a trial, so that failure needs no
     # run-owned trial once the registry and studies were inspected.
@@ -741,30 +1055,39 @@ def _recover_trial_evidence(
 def _cleanup_actions(evidence: _CleanupEvidence, *, trials: bool, done: bool) -> str:
     """Spell what a recovery pass does, or did, to the run's attempts, processes and trials.
 
+    A count of zero is left out, so the clause names only what the pass acts on.
+
     :param _CleanupEvidence evidence: Counts the pass collected.
     :param bool trials: The pass settles trials; otherwise it reconciles tracking operations only.
     :param bool done: Past tense, for a confirmed pass; otherwise the preview's plan.
-    :return str: A lower-case clause without a full stop.
+    :return str: A lower-case clause without a full stop, empty when every count is zero.
     """
-    reconcile, terminate, settle, keep, confirm = (
-        ("reconciled", "terminated", "settled", "kept", "confirmed")
+    reconcile, terminate, settle, confirm = (
+        ("reconciled", "terminated", "settled", "confirmed")
         if done
-        else ("reconcile", "terminate", "settle", "keep", "confirm")
+        else ("reconcile", "terminate", "settle", "confirm")
     )
     report = evidence.recovery.report
-    terminated = sum(report.process_actions.values())
-    if not trials:
-        return (
-            f"{reconcile} {evidence.registered_attempts_reconciled} registered MLflow tracking "
-            f"operation(s) and {terminate} {terminated} live process group(s)"
-        )
-    return (
-        f"{reconcile} {evidence.registered_attempts_reconciled} registered attempt(s), "
-        f"{terminate} {terminated} live process group(s), {settle} "
-        f"{report.reaped_running_trials} stale trial(s), "
-        f"{keep} {report.retained_results} completed trial result(s), and "
-        f"{confirm} {report.cleanup_recovered_trials} cleanup-uncertain trial(s)"
-    )
+    counts = [
+        (
+            evidence.registered_attempts_reconciled,
+            reconcile,
+            "registered attempt(s)" if trials else "registered MLflow tracking operation(s)",
+        ),
+        (sum(report.process_actions.values()), terminate, "live process group(s)"),
+    ]
+    if trials:
+        counts += [
+            (report.reaped_running_trials, settle, "stale trial(s)"),
+            (report.retained_results, "kept", "completed trial result(s)")
+            if done
+            else (report.results_to_read, "read results from", "finished trainer(s)"),
+            (report.cleanup_recovered_trials, confirm, "cleanup-uncertain trial(s)"),
+        ]
+    clauses = [f"{verb} {count} {noun}" for count, verb, noun in counts if count]
+    if len(clauses) > 2:
+        return f"{', '.join(clauses[:-1])}, and {clauses[-1]}"
+    return " and ".join(clauses)
 
 
 def _preflight_message(
@@ -776,14 +1099,12 @@ def _preflight_message(
     :param _RecoveryNeeds needs: Decisions determining which recovery actions are described.
     :param _CleanupEvidence evidence: Counts included for proposed attempt and trial recovery.
     :param str | None publication_action: Prepared-publication action, if one is required.
-    :return str: Preflight message instructing the operator to re-run with confirmation.
+    :return str: One sentence naming what a confirmed pass would do.
     """
     actions = []
     if needs.cleanup_needed:
-        actions.append(
-            "clean up the runner's process group, "
-            f"{_cleanup_actions(evidence, trials=True, done=False)}"
-        )
+        planned = _cleanup_actions(evidence, trials=True, done=False)
+        actions.append(f"clean up the runner's process group{f', {planned}' if planned else ''}")
     elif evidence.registered_attempts_reconciled:
         actions.append(_cleanup_actions(evidence, trials=False, done=False))
     if needs.snapshot_finalize_needed:
@@ -799,11 +1120,8 @@ def _preflight_message(
         else:
             actions.append("finalize the stored terminal snapshot with cleanup evidence")
     elif needs.snapshot_unavailable:
-        actions.append("record that the historical terminal snapshot is unavailable")
-    return (
-        f"Recovery preflight for {run_id}: would {' and '.join(actions)}. "
-        "Re-run with --confirm to perform those actions."
-    )
+        actions.append("record that the run has no terminal result snapshot")
+    return f"Recovery preflight for {run_id}: would {' and '.join(actions)}."
 
 
 def _persist_cleanup_recovery(
@@ -907,10 +1225,7 @@ def _finish_result_recovery(
         _finalize_stored_terminal_result_snapshot(store, run_id, terminal_status, evidence)
         emit(f"Finalized stored terminal result snapshot for {run_id}.")
     elif needs.snapshot_unavailable:
-        emit(
-            f"Historical terminal result snapshot for {run_id} is unavailable and was "
-            "not rebuilt from mutable shared state."
-        )
+        emit(f"Run {run_id}'s results are unavailable: {_NO_SNAPSHOT}.")
 
 
 def _finalize_stored_terminal_result_snapshot(

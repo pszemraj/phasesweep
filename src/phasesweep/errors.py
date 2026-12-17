@@ -72,12 +72,23 @@ class PhaseSweepError(RuntimeError):
 def recover_run_command(run_id: str = "RUN_ID") -> str:
     """Spell the ``phasesweep mcp recover-run`` command in backticks and what its placeholders mean.
 
+    The command names the catalog, so recovery finds the run's project and artifact tree where
+    its entry names them, moved or not. Without one, a first run killed before its claim leaves
+    nothing that tells its unmoved project from a new one at a renamed project's old path, and
+    is refused.
+
     :param str run_id: Run to recover, defaults to the placeholder ``RUN_ID``.
-    :return str: The command, then a parenthesis naming ``STATE_DIR`` and any ``RUN_ID``.
+    :return str: The command, then a parenthesis naming ``CATALOG``, ``STATE_DIR`` and any
+        ``RUN_ID``.
     """
-    command = command_line("mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id)
+    command = command_line(
+        "mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id, "--catalog", "CATALOG"
+    )
     run = ", RUN_ID the run's id" if run_id == "RUN_ID" else ""
-    return f"`{command}` (STATE_DIR is the MCP catalog's `state_dir`{run})"
+    return (
+        f"`{command}` (CATALOG is the MCP catalog whose entry names the run's project and "
+        f"`workdir` where they are now, STATE_DIR its `state_dir`{run})"
+    )
 
 
 RERUN_CLEANUP_RECOVERY = (
@@ -252,8 +263,9 @@ OPERATOR_STEPS: dict[OperatorAction, str] = {
     OperatorAction.RESTORE_LEDGER: "restore or repair the storage ledger and access to it",
     OperatorAction.RESTORE_TREE: "restore the files and permissions identified in the error",
     OperatorAction.PROVISION_LOCK_DIR: (
-        "point PHASESWEEP_LOCK_DIR at an existing writable directory shared by every shell, "
-        "MCP server, and sandbox on the host, or run on the host"
+        "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory this user can "
+        "write, a symlink to one included, and use that one path in every shell, MCP server, and "
+        "sandbox on the host, or run on the host"
     ),
     OperatorAction.RUN_RECOVER_RUN: RERUN_CLEANUP_RECOVERY,
     OperatorAction.FIX_CONFIG: "correct the experiment configuration or the environment it runs in",
@@ -326,3 +338,10 @@ class GpuConfigurationError(PhaseSweepError):
         super().__init__(*args, action=action, remediation=remediation)
         self.opt_in_cures = opt_in_cures
         self.nvidia_smi_blind = nvidia_smi_blind
+
+
+UNSET_CUDA_VISIBILITY_STEP = "unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices"
+
+
+class AmbientCudaVisibilityError(GpuConfigurationError):
+    """The controller's CUDA mask cannot be resolved on a GPU host."""

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import ctypes
 import os
+import signal
 import subprocess
 import sys
 from types import SimpleNamespace
 
 import pytest
 
+from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import darwin, reaper, supervisor
 
 
@@ -49,6 +51,59 @@ def test_darwin_zombie_is_not_a_live_runner(monkeypatch, darwin_reaper):
     monkeypatch.setattr(reaper, "read_process_info", lambda _pid: darwin.ProcessInfo(101, 123, "Z"))
     # A PID above Linux's largest pid_max has no task listing on the host running the test.
     assert not reaper.is_same_live_process(2**22 + 1, 101)
+
+
+@pytest.mark.parametrize("reaped", [True, False], ids=["reaped", "deadline"])
+def test_darwin_guardian_settle_waits_through_an_unreadable_exit(
+    monkeypatch, darwin_reaper, manual_clock, reaped
+):
+    """An unreadable guardian after SIGTERM must be proven gone before recovery reads its verdict."""
+    guardian_pid = 123
+    identity = reaper.StaleProcessIdentity(
+        schema_version=PROCESS_IDENTITY_SCHEMA_VERSION,
+        attempt_id="attempt",
+        pid=456,
+        pgid=456,
+        proc_starttime=102,
+        boot_id="boot",
+        pid_namespace="darwin",
+        guardian_pid=guardian_pid,
+        guardian_starttime=101,
+    )
+    clock = manual_clock(reaper)
+    deadline = 0.12
+    signals = []
+    verdict_reads = []
+
+    def kill(pid, signum):
+        assert pid == guardian_pid
+        if signum == 0:
+            if reaped and clock.now > 0:
+                raise ProcessLookupError
+        else:
+            signals.append(signum)
+
+    def read_verdict():
+        verdict_reads.append(clock.now)
+        return True
+
+    monkeypatch.setattr(reaper.os, "kill", kill)
+    monkeypatch.setattr(reaper, "read_boot_id", lambda: identity.boot_id)
+    monkeypatch.setattr(reaper, "guardian_exit_timeout", lambda: deadline)
+    monkeypatch.setattr(
+        reaper,
+        "read_process_info",
+        lambda pid: None if signals else darwin.ProcessInfo(101, pid, "R"),
+    )
+
+    assert reaper.cleanup_stale_trial_process(identity, guardian_completed=read_verdict) is reaped
+    assert signals == [signal.SIGTERM]
+    if reaped:
+        assert 0 < clock.now < deadline
+        assert verdict_reads == [clock.now]
+    else:
+        assert clock.now >= deadline
+        assert not verdict_reads
 
 
 def test_group_probe_fails_closed_without_procfs(monkeypatch):

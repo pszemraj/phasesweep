@@ -23,10 +23,37 @@ class StudyFingerprintMismatchError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
 
-class ResumeBoundsChangedError(StudyFingerprintMismatchError):
-    """A resume would skip a phase whose winner was selected under different bounds."""
+class ResumeSelectionChangedError(StudyFingerprintMismatchError):
+    """A resume would skip a phase whose winner was selected under bounds, a ``repeats.reduce`` or reading settings the config has since changed."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        changed: tuple[str, ...],
+    ) -> None:
+        """Create the refusal with what changed, which its MCP wording names as the message does.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param tuple[str, ...] changed: Each selection input the config changed since the
+            selection, as a clause after "selected under" that names no path or environment
+            value, such as ``different metric or constraint bounds``.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.changed = changed
+
+    @property
+    def selected_under(self) -> str:
+        """Join the changed selection inputs into the one clause the CLI and MCP both state.
+
+        :return str: Such as ``repeats.reduce 'mean', not the configured 'median'``.
+        """
+        return " and ".join(self.changed)
 
 
 class StudySchemaMismatchError(PhaseSweepError):
@@ -35,10 +62,34 @@ class StudySchemaMismatchError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
 
+#: What a copy of a standing tree would reach through a write: the running trainers its
+#: records may name, the journal outside it that holds the original's studies, or the
+#: original's MLflow runs its tracking records name, or the same experiment lock.
+CopyShares: TypeAlias = Literal["trainers", "journal", "mlflow_runs", "lock"]
+
+
 class ArtifactRootConflictError(PhaseSweepError):
     """A study or artifact tree names a different owner or format."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        copy_shares: CopyShares | None = None,
+    ) -> None:
+        """Create the conflict, marking a refused copy of a standing tree for its MCP wording.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param CopyShares | None copy_shares: For a copy of a tree that still stands, what a
+            write from it would reach; ``None`` for any other conflict.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.copy_shares = copy_shares
 
 
 class LaunchEnvironmentError(PhaseSweepError):
@@ -234,6 +285,54 @@ class ExperimentLockBusyError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
 
 
+#: Why one sweep at a time is the default, which every refusal of a second sweep states.
+CONCURRENT_SWEEPS_COMPETE = "two sweeps compete for the same GPUs and memory"
+#: The config change that lets a sweep start beside others, after "set".
+CONCURRENT_SWEEPS_OPT_IN = "`allow_concurrent_sweeps: true` in this config"
+
+
+class ConcurrentSweepError(PhaseSweepError):
+    """Another sweep holds its marker on this machine, and this config does not opt in."""
+
+    default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        experiments: tuple[str, ...] = (),
+    ) -> None:
+        """Create the refusal with the running experiments its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param tuple[str, ...] experiments: Experiment of each running sweep, as its marker
+            names it.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.experiments = experiments
+
+    @classmethod
+    def naming(cls, experiments: tuple[str, ...]) -> ConcurrentSweepError:
+        """Name the running sweeps and the two ways out.
+
+        :param tuple[str, ...] experiments: Experiment of each running sweep.
+        :return ConcurrentSweepError: The refusal.
+        """
+        named = ", ".join(repr(name) for name in experiments)
+        one = len(experiments) == 1
+        return cls(
+            f"Another sweep is running on this machine "
+            f"({'experiment' if one else 'experiments'} {named}); {CONCURRENT_SWEEPS_COMPETE}.",
+            remediation=(
+                f"Wait for {'it' if one else 'them'} to finish, or set {CONCURRENT_SWEEPS_OPT_IN}."
+            ),
+            experiments=experiments,
+        )
+
+
 TimeoutBudgetKey: TypeAlias = Literal["timeout_seconds_per_run", "timeout_seconds_per_phase"]
 
 
@@ -325,7 +424,7 @@ def target_above_ceiling(refusal: TargetCeilingRefusal, phase: str) -> TrialTarg
     :param TargetCeilingRefusal refusal: The diagnosis, remedy and ceiling.
     :param str phase: The refused phase.
     :return TrialTargetRefusedError: The refusal, carrying the ceiling and, when it equals the
-        accepted target, that target as its lower bound too.
+        lowest target the study's records allow, that target as its lower bound too.
     """
     return TrialTargetRefusedError(
         refusal.diagnosis,
@@ -337,14 +436,16 @@ def target_above_ceiling(refusal: TargetCeilingRefusal, phase: str) -> TrialTarg
 
 
 class TrackingTargetUnavailableError(PhaseSweepError):
-    """A tracker gave no answer that new work or finished training needs."""
+    """A tracker gave no answer that new work or finished training needs, or is not where the tree's runs are."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
 TRACKER_UNREADABLE_STEP = (
     "Run the same config again once the tracker serves the evidence. Finished training is kept. "
-    f"If access failed, check credentials and SDK installation. If the tracker is gone for good, {FRESH_STUDY}."
+    "If access failed, check credentials and SDK installation. If the tracker's records are gone "
+    "for good, run without the reading change that needs them, or, for training whose only "
+    f"result was there, {FRESH_STUDY}."
 )
 
 

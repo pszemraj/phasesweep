@@ -12,6 +12,7 @@ module and is checked unchanged before every reuse and at module teardown.
 
 from __future__ import annotations
 
+import logging
 import shlex
 import signal
 from collections.abc import Iterator
@@ -30,6 +31,7 @@ from phasesweep.engine.optuna import _draw_positions, _trial_run_state
 from phasesweep.engine.read import read_result
 from phasesweep.engine.state import (
     RERUN_OF_ATTR,
+    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     _finished_trials,
     _parsed_trial_outcome,
@@ -43,6 +45,7 @@ from tests.conftest import (
     phase_trials,
 )
 from tests.ledger_fixtures import TreeEntry, tree_changes, tree_snapshot
+from tests.plan_helpers import plan_lines, plan_total
 from tests.recovery_helpers import RerunHarness
 
 pytestmark = pytest.mark.integration
@@ -370,6 +373,53 @@ def test_model_samplers_top_up_real_runs_exactly(
     run_experiment(topped)
 
     assert _assert_matches_control(topped, control) == []
+
+
+def test_a_lowered_target_counts_only_the_reruns_it_launches(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two parallel trials stopped by SIGINT under a target then lowered to one: the preview and the launch report count and announce the one rerun the run launches, and the other trial keeps its queued rerun and its directory for a raised target."""
+    phase = Phase(
+        name="p",
+        n_trials=4,
+        n_jobs=2,
+        gpu_policy="none",
+        allow_no_gpu_isolation=True,
+        sampler=Sampler(type="random", seed=0),
+        search_space={"optimizer.lr": _LR},
+    )
+    experiment = harness.experiment("lowered", phase)
+    config = harness.config(experiment)
+    reached = [harness.gate / f"reached-{trial}" for trial in (0, 1)]
+    for trial in (0, 1):
+        (harness.gate / f"hold-{trial}").touch()
+    harness.interrupt_when(
+        config,
+        lambda: all(path.exists() for path in reached),
+        signal.SIGINT,
+        waiting_for="trials 0 and 1 started",
+    )
+    harness.release()
+    lowered = harness.experiment("lowered", phase.model_copy(update={"n_trials": 1}))
+    caplog.set_level(logging.INFO)
+
+    run_experiment(lowered, dry_run=True)
+    assert plan_lines(caplog)[0] == "p  would launch 1 trial, 1 of them a rerun"
+    assert plan_total(caplog) == "would launch 1 trial (1 rerun) across 1 phase"
+    caplog.clear()
+    run_experiment(lowered)
+
+    assert "p  1 trial to run, 1 of them a rerun, 2 at a time" in caplog.messages
+    reruns = [m.partition("RERUN of trial ")[2] for m in caplog.messages if "RERUN of" in m]
+    assert [rerun.split()[0] for rerun in reruns] == ["0"]
+    trials = phase_trials(lowered)
+    assert [(t.state.name, t.user_attrs.get(RERUN_OF_ATTR)) for t in trials] == [
+        ("FAIL", None),
+        ("FAIL", None),
+        ("COMPLETE", 0),
+        ("WAITING", 1),
+    ]
+    assert Path(trials[1].user_attrs[TRIAL_DIR_ATTR]).is_dir()
 
 
 _NO_RUN_ACTIVE = (

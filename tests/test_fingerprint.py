@@ -5,12 +5,14 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import optuna
 import pytest
+import yaml
 
-from phasesweep import run_experiment
+from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import FloatParam, IntParam, Sampler
 from phasesweep.engine.errors import (
@@ -20,8 +22,10 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     TrialTargetRefusedError,
 )
+from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint, _phase_fingerprint
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import _resolve_storage
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
     _experiment_dir,
@@ -48,9 +52,11 @@ from phasesweep.errors import (
 from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
 )
+from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.files import (
     file_url_path,
 )
+from phasesweep.runtime.json import JsonValue
 from tests.conftest import (
     ClockFactory,
     add_synthetic_trial,
@@ -61,6 +67,7 @@ from tests.conftest import (
     study_name,
     write_constant_trainer,
     write_trainer,
+    write_yaml,
 )
 from tests.ledger_fixtures import materialize, published_generation_id, tree_snapshot
 
@@ -243,6 +250,24 @@ def test_passthrough_token_rotation_resumes_persistent_study(
 
 
 @pytest.mark.integration
+def test_a_changed_configured_credential_is_named_without_its_values(tmp_path: Path) -> None:
+    """A changed-config refusal names an ``env`` entry that looks like a credential, hiding both values."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, env={"PS_API_KEY": "first-made-up-key"}, n_trials=1
+    )
+    run_experiment(experiment)
+    rotated = experiment.model_copy(update={"env": {"PS_API_KEY": "second-made-up-key"}})
+
+    with pytest.raises(StudyFingerprintMismatchError) as caught:
+        run_experiment(_with_trial_target(rotated, 2))
+
+    message = str(caught.value)
+    assert "Changed: env.PS_API_KEY: <hidden> -> <hidden>." in message
+    assert "made-up-key" not in message
+
+
+@pytest.mark.integration
 def test_populated_study_without_environment_identity_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -267,7 +292,8 @@ def test_populated_study_without_environment_identity_fails_closed(
 
 
 @pytest.mark.integration
-def test_persistent_trial_target_cannot_move_backward(tmp_path: Path) -> None:
+def test_a_target_below_the_finished_trials_is_refused_with_their_count(tmp_path: Path) -> None:
+    """A target below the trials already finished is refused, naming how many finished."""
     trainer = write_constant_trainer(tmp_path)
     storage = f"journal:///{tmp_path / 'studies.journal'}"
     experiment = make_experiment(
@@ -280,14 +306,145 @@ def test_persistent_trial_target_cannot_move_backward(tmp_path: Path) -> None:
     winner_before = winner_path.read_bytes()
 
     lowered = _with_trial_target(experiment, 1)
-    with pytest.raises(TrialTargetRefusedError, match="accepted a target of 3"):
+    with pytest.raises(TrialTargetRefusedError) as refused:
         run_experiment(lowered)
+    assert (
+        str(refused.value)
+        == "Phase 'p' already has 3 finished trials; the config requests n_trials=1."
+    )
+    assert refused.value.remediation == "Set phases[p].n_trials to at least 3."
 
     study = optuna.load_study(study_name=study_name(experiment), storage=_resolve_storage(storage))
-    assert study.user_attrs[TRIAL_TARGET_ATTR] == 3
     assert len(study.trials) == 3
     assert winners["p"].completion["finished_trials"] == 3
     assert winner_path.read_bytes() == winner_before
+
+
+@pytest.mark.integration
+def test_a_target_lowered_after_an_interruption_runs_only_the_rest(tmp_path: Path) -> None:
+    """A launch records its n_trials before any trial finishes, so after an interruption a lower target that still covers the finished trials continues the study."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, n_trials=3, sampler=Sampler(type="random", seed=0)
+    )
+    run_experiment(experiment)
+    # A launch toward six trials interrupted after the third leaves this record.
+    addressed_phase_study(experiment).set_user_attr(TRIAL_TARGET_ATTR, 6)
+
+    winners = run_experiment(_with_trial_target(experiment, 4))
+
+    assert len(addressed_phase_study(experiment).get_trials(deepcopy=False)) == 4
+    assert winners["p"].completion["finished_trials"] == 4
+
+
+@pytest.mark.integration
+def test_a_base_value_every_trial_overrides_is_outside_the_study_identity(tmp_path: Path) -> None:
+    """A trainer_config value a phase searches or inherits in every trial reaches none of its trials, so editing it continues every study and keeps the published result current; a base value a trial receives still refuses."""
+    trainer = write_constant_trainer(tmp_path)
+
+    def experiment(trainer_config: dict[str, JsonValue]) -> Experiment:
+        phases = [
+            Phase(
+                name="arch",
+                n_trials=1,
+                sampler=Sampler(type="random", seed=0),
+                search_space={"model.depth": IntParam(type="int", low=1, high=4)},
+            ),
+            Phase(
+                name="lr",
+                n_trials=1,
+                inherits=["arch"],
+                sampler=Sampler(type="random", seed=1),
+                search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-3, log=True)},
+            ),
+        ]
+        return make_experiment(
+            persistent=tmp_path, trainer=trainer, trainer_config=trainer_config, phases=phases
+        )
+
+    original = experiment({"model": {"depth": 2, "width": 8}, "lr": 0.01})
+    first = run_experiment(original)
+    edited = experiment({"model": {"depth": 3, "width": 8}, "lr": 0.01})
+
+    assert run_experiment(edited) == first
+    assert [len(phase_study(edited, name).trials) for name in ("arch", "lr")] == [1, 1]
+    assert _experiment_semantic_fingerprint(edited) == _experiment_semantic_fingerprint(original)
+    with pytest.raises(StudyFingerprintMismatchError) as refused:
+        run_experiment(experiment({"model": {"depth": 2, "width": 8}, "lr": 0.5}))
+    assert "Changed: trainer_config.lr: 0.01 -> 0.5." in str(refused.value)
+
+
+_ALIASED_OPTIMIZER = """
+    experiment: aliased
+    trial_command: "train --config {{config_path}}"
+    trainer_config:
+      optimizer: &opt {{lr: {lr}, weight_decay: 0.1}}
+      ema_optimizer: *opt
+    metric:
+      extractor: {{type: log_regex, pattern: "loss=(?P<value>.*)"}}
+    phases:
+      - name: p
+        n_trials: 1
+        search_space:
+          optimizer.lr: {{type: float, low: 0.0001, high: 0.01, log: true}}
+    """
+
+
+def _yaml_aliased_optimizer(tmp_path: Path, lr: float) -> Experiment:
+    """Load an experiment whose ``ema_optimizer`` is a YAML alias of ``optimizer``.
+
+    :param Path tmp_path: Directory for the config file.
+    :param float lr: The anchored learning rate.
+    :return Experiment: The loaded experiment.
+    """
+    return load_experiment(write_yaml(tmp_path, _ALIASED_OPTIMIZER.format(lr=lr)))
+
+
+def _python_shared_optimizer(tmp_path: Path, lr: float) -> Experiment:
+    """Build the same experiment in Python, with one dict at both keys.
+
+    :param Path tmp_path: Unused; the YAML builder's directory.
+    :param float lr: The shared dict's learning rate.
+    :return Experiment: The constructed experiment.
+    """
+    optimizer: dict[str, JsonValue] = {"lr": lr, "weight_decay": 0.1}
+    return make_experiment(
+        trial_command="train --config {config_path}",
+        override_format="yaml_file",
+        trainer_config={"optimizer": optimizer, "ema_optimizer": optimizer},
+        phases=[
+            Phase(
+                name="p",
+                n_trials=1,
+                search_space={
+                    "optimizer.lr": FloatParam(type="float", low=0.0001, high=0.01, log=True)
+                },
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "build", [_yaml_aliased_optimizer, _python_shared_optimizer], ids=["yaml_alias", "python_dict"]
+)
+def test_a_mapping_at_two_trainer_config_positions_is_held_as_two_copies(
+    tmp_path: Path, build: Callable[[Path, float], Experiment]
+) -> None:
+    """Editing a mapping that a YAML alias or a Python caller places at two keys, one of them searched, changes the study identity, and an override of the searched path leaves the other position at its base value in the trainer input."""
+    first, edited = (build(tmp_path, lr) for lr in (0.001, 0.002))
+
+    assert _phase_fingerprint(edited, edited.phases[0], {}) != _phase_fingerprint(
+        first, first.phases[0], {}
+    )
+    assert _experiment_semantic_fingerprint(edited) != _experiment_semantic_fingerprint(first)
+    composed = compose_trainer_input(
+        first.trainer_config, {"optimizer.lr": 0.005}, first.override_format
+    )
+    assert isinstance(composed, str)
+    assert yaml.safe_load(composed) == {
+        "optimizer": {"lr": 0.005, "weight_decay": 0.1},
+        "ema_optimizer": {"lr": 0.001, "weight_decay": 0.1},
+    }
 
 
 @pytest.mark.integration
@@ -351,7 +508,8 @@ def test_retargeted_experiment_symlink_is_rejected_before_claim(
     with pytest.raises(ArtifactRootConflictError, match="publishes into artifact root"):
         run_experiment(retargeted)
 
-    assert list(retargeted_root.iterdir()) == []
+    # The refused run's lock is all it leaves in the root the link now names.
+    assert sorted(path.name for path in retargeted_root.iterdir()) == [EXPERIMENT_LOCK_FILENAME]
     assert (original_root / "artifact_root_binding.json").read_bytes() == original_binding
 
 
@@ -542,6 +700,55 @@ def test_from_phase_rejects_stale_parent_winner(
         "Restore the config that produced the winner of `arch`, or run "
     )
     assert "Re-run phase" not in str(excinfo.value)
+
+
+@pytest.mark.integration
+def test_from_phase_keeps_a_skipped_winner_whose_passthrough_values_changed(
+    tmp_path: Path,
+) -> None:
+    """``TMPDIR`` and listed pass-through names stay out of the phase fingerprint even when ``env`` sets them, so new values keep the skipped parent's winner."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = _two_phase_experiment(
+        workdir=tmp_path / "runs",
+        trainer=trainer,
+        storage=f"journal:///{tmp_path / 'studies.journal'}",
+    ).model_copy(
+        update={
+            "env": {"TMPDIR": str(tmp_path), "PS_PROXY": "first", "MODE": "train"},
+            "execution": ExecutionContext(passthrough_env=["PS_PROXY"]),
+        }
+    )
+    published = run_experiment(experiment)
+    env = {**experiment.env, "TMPDIR": str(tmp_path / "runs"), "PS_PROXY": "second"}
+
+    resumed = run_experiment(experiment.model_copy(update={"env": env}), from_phase="lr")
+
+    assert resumed["arch"] == published["arch"]
+
+
+@pytest.mark.integration
+def test_from_phase_names_the_run_that_keeps_a_winner_after_an_env_name_moves_to_passthrough(
+    tmp_path: Path,
+) -> None:
+    """Moving an ``env`` name to pass-through changes the hash a skipped phase's winner stored, so the refusal names the run from that phase, which keeps its trial and winner."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = _two_phase_experiment(
+        workdir=tmp_path / "runs",
+        trainer=trainer,
+        storage=f"journal:///{tmp_path / 'studies.journal'}",
+    ).model_copy(update={"env": {"MODE": "train"}})
+    published = run_experiment(experiment)
+    moved = experiment.model_copy(update={"execution": ExecutionContext(passthrough_env=["MODE"])})
+
+    with pytest.raises(StudyFingerprintMismatchError, match="different config") as refused:
+        run_experiment(moved, from_phase="lr")
+
+    assert (
+        "or an `env` name moved to `execution.passthrough_env`, run from `arch` "
+        "(`--from-phase arch`)."
+    ) in operator_step(refused.value)
+    rerun = run_experiment(moved, from_phase="arch")
+    assert rerun["arch"].attempt_id == published["arch"].attempt_id
 
 
 @pytest.mark.integration

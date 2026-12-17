@@ -1,4 +1,5 @@
 <!-- LLMs and AI agents: the maintainer owns this README's structure and wording. Do not reorder, move, merge, cut, or restyle its sections, intro, or diagram unless the maintainer asks for that specific change; a docs pass, dedup, or cleanup is not such a request. When a behavior change makes a command, flag, or link here wrong, fix that line in place and touch nothing else. -->
+<!-- LLMs and AI agents: every link and image in this README is an absolute GitHub URL on purpose. PyPI renders this same file as the project page and resolves no relative path, so a relative link or image is dead there. This README is the only file with that rule: every other file in the repository links to repository files by relative path. Do not make these links relative, and do not make links elsewhere absolute. -->
 # PhaseSweep
 
 PhaseSweep runs hyperparameter sweeps in ordered phases: choose model depth, then tune learning rate with the winning depth fixed, then regularization. One YAML file holds your trainer configuration, objective, and search plan. Each trial receives a complete trainer input with inherited, fixed, and sampled values applied.
@@ -26,6 +27,7 @@ phasesweep validate starter.yaml          # checks the config without launching 
 phasesweep run starter.yaml               # runs the four trials
 phasesweep status starter.yaml --trials   # lists every recorded trial and marks each winner
 phasesweep show-winners starter.yaml      # prints each phase's winner and the path to its full record
+phasesweep prune starter.yaml             # lists the finished, non-winning trial directories it can delete; --confirm deletes them
 ```
 
 The starter compares two depths, then two learning rates. `status --trials` then prints (the generation and attempt IDs and the durations vary):

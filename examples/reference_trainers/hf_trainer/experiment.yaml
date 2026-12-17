@@ -1,4 +1,4 @@
-# Reference trainer: Hugging Face Trainer on a tiny random-init GPT-2 (docs/development.md#reference-trainers).
+# Reference trainer: Hugging Face Trainer on a tiny random-init GPT-2 (../../../docs/development.md#reference-trainers).
 # tests/test_reference_trainers.py runs it with --set workdir=<scratch>.
 
 experiment: hf_trainer

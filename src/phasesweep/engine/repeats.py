@@ -19,7 +19,7 @@ from phasesweep.engine.state import (
     _unreplaced_attempts,
     _validate_observed_block,
 )
-from phasesweep.runtime.json import JsonObject, finite_number, json_object, nonempty_text
+from phasesweep.runtime.json import JsonObject, json_float, json_object, nonempty_text
 
 if TYPE_CHECKING:
     from optuna import Study
@@ -218,7 +218,9 @@ class EvidenceMember:
 def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | None:
     """Return the repeat axis that groups a study's trials: the one it recorded, else the configured one.
 
-    The recorded axis wins so that an edit to ``repeats`` cannot regroup trials already run.
+    The recorded axis wins so that an edit to ``repeats`` cannot regroup trials already run. The
+    reducer only ranks complete groups, so a study's identity leaves it out and the configured
+    one applies; a study no phase addresses ranks by the default.
 
     :param Study | None study: The phase's study, or ``None`` when it has none yet.
     :param Phase | None phase: The configured phase, or ``None`` for a study no phase addresses.
@@ -235,7 +237,10 @@ def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | 
     if not isinstance(recorded, dict) or recorded.get("repeats") is None:
         return None
     sampler = Sampler.model_validate(recorded.get("sampler"))
-    return repeat_axis(Repeats.model_validate(recorded["repeats"]), sampler.type)
+    repeats = Repeats.model_validate(recorded["repeats"])
+    if phase is not None and phase.repeats is not None:
+        repeats = repeats.model_copy(update={"reduce": phase.repeats.reduce})
+    return repeat_axis(repeats, sampler.type)
 
 
 def repeat_axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None:
@@ -501,15 +506,15 @@ def _validate_member(data: object) -> RepeatMember:
     return {
         "trial_number": number,
         "repeat": repeat,
-        "metric": finite_number(data["metric"], label="repeats member metric"),
+        "metric": json_float(data["metric"], label="repeats member metric", finite=True),
         "generation_id": nonempty_text(data["generation_id"], label="repeats member generation_id"),
         "attempt_id": nonempty_text(data["attempt_id"], label="repeats member attempt_id"),
         "trial_dir": _parse_trial_dir_name(data["trial_dir"], label="repeats member trial_dir")[0],
         "objective_provenance": provenance,
         "trainer_input": trainer_input,
         "constraints": {
-            nonempty_text(name, label="repeats member constraint name"): finite_number(
-                value, label="repeats member constraint value"
+            nonempty_text(name, label="repeats member constraint name"): json_float(
+                value, label="repeats member constraint value", finite=True
             )
             for name, value in constraints.items()
         },
@@ -584,11 +589,15 @@ def _scalar_identity(value: RepeatValue) -> tuple[type, RepeatValue]:
     return (type(value), value)
 
 
-def _check_repeats_axis(record: RepeatsRecord | None, configured: Repeats | None) -> None:
-    """Match a validated group to its configured repeat key, reducer, and values.
+def _check_repeats_axis(
+    record: RepeatsRecord | None, configured: Repeats | None, *, ranking: bool = True
+) -> None:
+    """Match a validated group to its configured repeat key, values and, with ``ranking``, reducer.
 
     :param RepeatsRecord | None record: The validated block.
     :param Repeats | None configured: The phase's configured ``repeats``.
+    :param bool ranking: Also match the reducer, which only ranks the members and which a caller
+        that reselects on a changed reducer judges itself, defaults to True.
     :raises ValueError: The record and the configuration disagree on repeats.
     """
     if record is None and configured is None:
@@ -601,7 +610,7 @@ def _check_repeats_axis(record: RepeatsRecord | None, configured: Repeats | None
         raise ValueError(
             f"repeats key {record['key']!r} is not the configured repeats.key {configured.key!r}"
         )
-    if record["reduce"] != configured.reduce:
+    if ranking and record["reduce"] != configured.reduce:
         raise ValueError(
             f"repeats reduce {record['reduce']!r} is not the configured "
             f"repeats.reduce {configured.reduce!r}"

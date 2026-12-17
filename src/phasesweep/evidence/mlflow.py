@@ -98,6 +98,9 @@ def select_observation(
 ) -> Observation:
     """Reduce an unordered, complete native history without using summary ordering.
 
+    Two NaNs at the same step and timestamp represent one observation. Finiteness
+    is checked on the selected point for last/step and on all candidates for min/max.
+
     :param Sequence[Mapping[str, object]] history: Public MLflow metric records.
     :param MlflowExtractor spec: Explicit within-run selection policy.
     :raises ValueError: Missing, ambiguous, scoped, or invalid observations.
@@ -110,8 +113,12 @@ def select_observation(
         step, timestamp = history_position(record)
         number = json_float(record.get("value"), label=spec.metric_key)
         position = (step, timestamp)
-        if position in points and points[position]["value"] != number:
-            raise ValueError("MLflow history has conflicting values at the same step/timestamp.")
+        if position in points:
+            previous = points[position]["value"]
+            if previous != number and not (math.isnan(previous) and math.isnan(number)):
+                raise ValueError(
+                    "MLflow history has conflicting values at the same step/timestamp."
+                )
         points[position] = {"value": number, "step": step, "timestamp": timestamp}
     candidates = list(points.values())
     if spec.select == "step":

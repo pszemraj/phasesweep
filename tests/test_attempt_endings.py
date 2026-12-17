@@ -21,6 +21,7 @@ from phasesweep.engine.attempts import _stale_trial_settlement
 from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -220,7 +221,9 @@ def test_a_shutdown_after_the_trainer_exits_settles_the_trial_as_recovery_would(
             recorded = run.study._storage.get_trial(trial._trial_id)
             projected: RecoveredTrialState | None
             try:
-                projected = _stale_trial_settlement(recorded, None).state
+                projected = _stale_trial_settlement(
+                    recorded, None, _experiment_dir(run.experiment)
+                ).state
             except ProcessCleanupUncertainError:
                 projected = None
             verdicts.append((live, projected))
@@ -276,7 +279,9 @@ class _Landing:
         run, trial = self.live
         recorded = run.study._storage.get_trial(trial._trial_id)
         try:
-            self.settled = _stale_trial_settlement(recorded, None).state
+            self.settled = _stale_trial_settlement(
+                recorded, None, _experiment_dir(run.experiment)
+            ).state
         except ProcessCleanupUncertainError:
             self.settled = None
         raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
@@ -371,7 +376,7 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
         pass  # killed: the guardian, in a session of its own, still records the exit
     (stale,) = phase_trials(experiment)
     attempt = stale.user_attrs[ATTEMPT_ID_ATTR]
-    attempt_dir = _trial_attempt_dir(stale)
+    attempt_dir = _trial_attempt_dir(stale, _experiment_dir(experiment))
     assert attempt_dir is not None
     deadline = time.monotonic() + 15
     while (

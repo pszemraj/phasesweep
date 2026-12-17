@@ -20,7 +20,8 @@ execution:
 
 # This trainer ships inside the installed PhaseSweep package as the
 # phasesweep-fake-train console script. Replace it with your own command after
-# the local smoke test.
+# the local smoke test. What a trainer must do, including where to save checkpoints
+# so an interrupted trial continues: phasesweep explain trial_command
 trial_command: "phasesweep-fake-train --config {config_path}"
 
 # This is the trainer's ordinary base configuration. PhaseSweep copies it for

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
-from phasesweep.errors import UnsafeProcessCleanupError
+from phasesweep.errors import UnsafeProcessCleanupError, operator_step, with_fix
 from phasesweep.evidence.baseline import (
     EVIDENCE_BASELINE_FILE,
     DirectoryStamp,
@@ -64,13 +64,14 @@ from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
     canonical_json_sha256,
-    finite_nonnegative,
     json_float,
     json_object,
     json_path,
+    number_or_none,
     strict_json_loads,
     versioned_object,
 )
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.runtime.time import utc_now_iso
 
@@ -166,12 +167,15 @@ def trial_file(
     return path
 
 
+EARLIER_FILE_SUFFIX = ".earlier"
+
+
 def retained_evidence_dir(attempt_dir: Path, relative: str) -> Path:
     """Locate this attempt's saved measurement bytes for a configured file path.
 
     :param Path attempt_dir: Producing attempt's audit directory.
     :param str relative: Configured path, relative to the trial directory.
-    :return Path: Directory whose filenames are the original file digests.
+    :return Path: Directory of files named by digest, with a suffix for an earlier writer.
     """
     path_key = hashlib.sha256(Path(relative).as_posix().encode()).hexdigest()
     return attempt_dir / f"retained-evidence-v{RETAINED_EVIDENCE_SCHEMA_VERSION}" / path_key
@@ -187,18 +191,27 @@ def retained_evidence_files(attempt_dir: Path, relative: str) -> dict[str, Path]
     """
     directory = retained_evidence_dir(attempt_dir, relative)
     try:
-        candidates = [entry for entry in directory.iterdir() if is_sha256_hex(entry.name)]
+        candidates = {
+            digest: entry
+            for entry in directory.iterdir()
+            if is_sha256_hex(digest := entry.name.removesuffix(EARLIER_FILE_SUFFIX))
+        }
     except FileNotFoundError:
         return {}
-    for path in candidates:
+    for path in candidates.values():
         trial_file(attempt_dir, attempt_dir, path.relative_to(attempt_dir))
         if not path.is_file():
             raise TrialPathError(f"Retained evidence at {path} is not a regular file.")
-    return {path.name: path for path in candidates}
+    return candidates
 
 
 def resolve_evidence_file(
-    trial_dir: Path, attempt_dir: Path, relative: str, *, digest: str | None = None
+    trial_dir: Path,
+    attempt_dir: Path,
+    relative: str,
+    *,
+    digest: str | None = None,
+    check: Literal["contained", "links"] = "contained",
 ) -> tuple[Path, bool]:
     """Locate the file supplying a measurement, preferring the attempt's retained copy.
 
@@ -207,6 +220,7 @@ def resolve_evidence_file(
     :param str relative: Configured path of the measured file.
     :param str | None digest: Recorded digest when verifying a frozen measurement; only the
         copy with that digest is used.
+    :param str check: The link check for the original path when no retained copy is used.
     :raises TrialPathError: The retained copy or configured path cannot be used.
     :return tuple[Path, bool]: The path to read and whether it is a retained copy.
     """
@@ -214,7 +228,7 @@ def resolve_evidence_file(
     if digest is not None and digest in held:
         return held[digest], True
     if digest is not None or not held:
-        return trial_file(trial_dir, attempt_dir, relative), False
+        return trial_file(trial_dir, attempt_dir, relative, check=check), False
     if len(held) != 1:
         raise TrialPathError(f"Several retained files claim {relative!r} in {attempt_dir}.")
     name, retained = next(iter(held.items()))
@@ -224,14 +238,23 @@ def resolve_evidence_file(
 
 
 def _require_before_next_launch(
-    ctx: TrialContext, relative: str, target: Path, *, tree_sha256: str | None = None
+    later: EvidenceBaseline | str | None,
+    trial_dir: Path,
+    relative: str,
+    target: Path,
+    *,
+    tree_sha256: str | None = None,
 ) -> None:
     """Refuse a shared file or tree that the next launch in the directory did not stamp as it is now.
 
     Stamps decide rather than times, since a one-second filesystem clock can date a change
-    made just after that launch before it.
+    made just after that launch before it. A re-read applies it to the attempt it reads, and
+    retention before a launch or a prune applies it to the attempt it copies for.
 
-    :param TrialContext ctx: Attempt being read, with the next launch's baseline.
+    :param EvidenceBaseline | str | None later: The baseline of the first later launch in the
+        attempt's directory (``TrialContext.next_launch``), why it cannot be read, or ``None``
+        when no launch followed.
+    :param Path trial_dir: The trial directory the attempt trained in.
     :param str relative: Configured trial-relative path.
     :param Path target: Location already resolved by the evidence reader.
     :param str | None tree_sha256: Digest of the tree a directory size gate measured, from
@@ -239,7 +262,6 @@ def _require_before_next_launch(
     :raises StaleEvidenceError: The path can no longer be attributed to this attempt.
     :raises OSError: The file could not be inspected.
     """
-    later = ctx.next_launch
     if later is None or is_captured_stream(relative):
         return
     if isinstance(later, str):
@@ -256,7 +278,7 @@ def _require_before_next_launch(
             f"`{relative}` cannot be attributed to this attempt: it could not be inspected when "
             "a later attempt reused its directory."
         )
-    trial_root = ctx.trial_dir.resolve()
+    trial_root = trial_dir.resolve()
     resolved = target.resolve()
     current = (
         resolved.relative_to(trial_root).as_posix()
@@ -276,13 +298,21 @@ def _require_before_next_launch(
         )
 
 
-def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bool:
+def written_before_launch(
+    trial_dir: Path,
+    attempt_dir: Path,
+    baseline: EvidenceBaseline | None,
+    relative: str,
+    target: Path,
+) -> bool:
     """Say whether a value file an attempt reads was written by an earlier attempt of its trial.
 
     A stamped file is compared with its stamp; any other target with the baseline file's
     write time, which assumes the trial and attempt directories share a clock.
 
-    :param TrialContext ctx: Attempt whose launch baseline identifies earlier writes.
+    :param Path trial_dir: Directory containing the trainer's files.
+    :param Path attempt_dir: Directory containing the launch baseline.
+    :param EvidenceBaseline | None baseline: The attempt's stamps before launch.
     :param str relative: Configured trial-relative path.
     :param Path target: Current location of evidence after containment checks.
     :raises OSError: The current file or the baseline record could not be inspected.
@@ -290,18 +320,17 @@ def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bo
     """
     if is_captured_stream(relative):
         return False
-    baseline = ctx.baseline
     if baseline is None or not baseline.reused:
         return False
     info = target.stat()
-    current = target.resolve().relative_to(ctx.trial_dir.resolve()).as_posix()
+    current = target.resolve().relative_to(trial_dir.resolve()).as_posix()
     recorded = baseline.files.values()
     prior = next((s for s in recorded if isinstance(s, FileStamp) and s.path == current), None)
     if prior is not None:
         return prior.unchanged(info)
     if current == baseline.files.get(relative) or current in recorded:
         return False
-    launch_stamp = (ctx.attempt_dir / EVIDENCE_BASELINE_FILE).stat().st_mtime_ns
+    launch_stamp = (attempt_dir / EVIDENCE_BASELINE_FILE).stat().st_mtime_ns
     return not (info.st_mtime_ns > launch_stamp or info.st_ctime_ns >= launch_stamp)
 
 
@@ -320,11 +349,16 @@ def _evidence_file(ctx: TrialContext, relative: str, *, stale_check: bool = True
     target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative)
     if not target.is_file():
         raise FileNotFoundError(target)
-    if not retained:
+    if retained:
+        earlier = target.suffix == EARLIER_FILE_SUFFIX
+    else:
         if stale_check:
-            _require_before_next_launch(ctx, relative, target)
-        if _written_before_launch(ctx, relative, target):
-            ctx.earlier_files.append(relative)
+            _require_before_next_launch(ctx.next_launch, ctx.trial_dir, relative, target)
+        earlier = written_before_launch(
+            ctx.trial_dir, ctx.attempt_dir, ctx.baseline, relative, target
+        )
+    if earlier:
+        ctx.earlier_files.append(relative)
     return target
 
 
@@ -472,6 +506,24 @@ def _non_finite_text(constant: str) -> str:
     return f"holds {constant}, which is not a finite number; a diverged run writes it"
 
 
+def _missing_file_step(ctx: TrialContext, trainer_step: str) -> str:
+    """Choose what a missing-file diagnostic says would have made the file exist.
+
+    After a prune only the files an earlier reading read remain, as retained copies, so a
+    missing trial directory explains the missing file and the trainer does not.
+
+    :param TrialContext ctx: The attempt being read.
+    :param str trainer_step: What the trainer must do for the file to exist.
+    :return str: The trainer's step, or the prune rule when the trial directory is gone.
+    """
+    if ctx.trial_dir.is_dir():
+        return trainer_step
+    return (
+        "the trial directory is gone, and `phasesweep prune` keeps copies only of the files "
+        "an earlier reading read"
+    )
+
+
 @contextmanager
 def _trial_json_read_errors(
     ctx: TrialContext, relative: str, target: Path, *, noun: str, trainer_step: str
@@ -498,7 +550,8 @@ def _trial_json_read_errors(
             if noun == "JSON"
             else f"{noun} not found: {target}"
         )
-        raise _read_failure(ctx, relative, exc)(f"{missing} ({trainer_step})") from exc
+        step = _missing_file_step(ctx, trainer_step)
+        raise _read_failure(ctx, relative, exc)(f"{missing} ({step})") from exc
     except UnicodeError as exc:
         raise _read_failure(ctx, relative, exc)(
             f"{noun} at {target} is not valid UTF-8: {exc}"
@@ -546,6 +599,10 @@ class TrialContext:
     earlier_attempts: tuple[tuple[str, str], ...] = ()
     # Reading a terminal attempt uses a separately registered worker process.
     worker_process: tuple[str, Path] | None = None
+    # Artifact gates of an attempt whose trial directory is gone or was reused by a later launch,
+    # with the verdict its measurement reached while the artifact was its own
+    # (``engine.attempts.artifact_gate_verdicts``).
+    measured_gates: tuple[tuple[Gate, GateResult], ...] = field(default=(), compare=False)
 
     @property
     def process_slot(self) -> tuple[str, Path]:
@@ -682,7 +739,9 @@ def _extract_json_envelope(
         raise ExtractorError(
             f"JSON envelope at {target} does not match attempt {ctx.attempt_id!r}."
         )
-    if data.get("overrides_sha256") != ctx.overrides_sha256:
+    # The digest covers the trainer input with ``{trial_dir}`` expanded, so an earlier attempt's
+    # differs once the tree has moved; its own identity, from the trial's lineage, names it.
+    if not earlier and data.get("overrides_sha256") != ctx.overrides_sha256:
         raise ExtractorError(
             f"JSON envelope at {target} does not match this attempt's resolved overrides."
         )
@@ -732,8 +791,9 @@ def _extract_json_envelope(
         position: int | float | None = step
     else:
         reported = evaluation.get("progress")
-        position = finite_nonnegative(
-            reported.get(cfg.evaluation_axis) if isinstance(reported, dict) else None
+        position = number_or_none(
+            reported.get(cfg.evaluation_axis) if isinstance(reported, dict) else None,
+            nonnegative=True,
         )
         if position is None:
             raise ExtractorError(
@@ -789,9 +849,13 @@ def _extract_log_regex(
     except (TrialPathError, StaleEvidenceError) as exc:
         raise ExtractorError(str(exc)) from exc
     except FileNotFoundError as exc:
+        step = _missing_file_step(
+            ctx,
+            f"the trainer must write `{cfg.file}` under PHASESWEEP_TRIAL_DIR; `stdout.log` and "
+            "`stderr.log` are written automatically",
+        )
         raise _read_failure(ctx, cfg.file, exc)(
-            f"Log file not found: {exc.args[0]} (the trainer must write `{cfg.file}` under "
-            "PHASESWEEP_TRIAL_DIR; `stdout.log` and `stderr.log` are written automatically)"
+            f"Log file not found: {exc.args[0]} ({step})"
         ) from exc
     except OSError as exc:
         raise ExtractorError(f"Could not read log file {cfg.file!r}: {exc}") from exc
@@ -1046,8 +1110,12 @@ def _capture_wandb(
             raise EvidenceUnreadableError(WANDB_SDK_MISSING) from exc
         except ValueError as exc:
             raise ExtractorError(f"Invalid W&B numeric evidence for {target}: {exc}") from exc
-        except (ExtractorError, UnsafeProcessCleanupError):
+        except (ExtractorError, UnsafeProcessCleanupError, WorkerPreparationError):
             raise
+        except OSError as exc:
+            raise EvidenceUnreadableError(
+                f"Could not read W&B worker evidence for {target}: {exc}."
+            ) from exc
         except RuntimeError as exc:
             raise EvidenceUnreadableError(f"W&B evidence worker failed for {target}.") from exc
     except DeadlineExceededError:
@@ -1146,9 +1214,16 @@ def locate_objective_position(
             environment=ctx.environment,
             deadline=deadline,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, WorkerPreparationError) as exc:
         log.warning(
-            PhaseWarning(ctx.phase, f"objective position not recorded: {exc}", trial=ctx.trial_id)
+            PhaseWarning(
+                ctx.phase,
+                with_fix(
+                    f"objective position not recorded: {exc}",
+                    operator_step(exc) if isinstance(exc, WorkerPreparationError) else None,
+                ),
+                trial=ctx.trial_id,
+            )
         )
         progress["value"] = None
 
@@ -1156,12 +1231,13 @@ def locate_objective_position(
 def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[RunBinding]:
     """Collect the bound runs of the earlier attempts that trained in the trial's directory.
 
-    An earlier attempt that never bound a run logged nothing to merge.
+    An earlier attempt that never bound a run logged nothing to merge. Its trainer-input digest
+    is not compared: it covers ``{trial_dir}`` expanded, which a moved tree changes.
 
     :param TrialContext ctx: Attempt naming its earlier attempts, oldest first.
     :param RunIdentity binding: This attempt's verified binding, or its launch identity when
         its trainer bound no run.
-    :raises ValueError: An earlier binding is unreadable or names another target or trial input.
+    :raises ValueError: An earlier binding is unreadable or names another target or trial.
     :return list[RunBinding]: The earlier bindings, oldest first.
     """
     from phasesweep.tracking.session import BINDING_FILE, attempt_tracking_dir, read_binding
@@ -1174,11 +1250,9 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[Ru
         prior = read_binding(directory)
         if (
             prior["attempt_id"] != attempt_id
-            or prior["tracking_uri"] != binding["tracking_uri"]
             or prior["experiment_id"] != binding["experiment_id"]
             or prior["experiment"] != binding["experiment"]
             or prior["phase"] != binding["phase"]
-            or prior["overrides_sha256"] != binding["overrides_sha256"]
         ):
             raise ValueError(
                 f"MLflow binding of earlier attempt {attempt_id} names another target or trial."
@@ -1270,7 +1344,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
             raise ExtractorError(str(exc)) from exc
         raise MlflowObjectiveMissingError(str(exc)) from exc
     except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included
-        if isinstance(exc, UnsafeProcessCleanupError):
+        if isinstance(exc, (UnsafeProcessCleanupError, WorkerPreparationError)):
             raise
         if not gave_no_answer(exc):
             raise ExtractorError(str(exc)) from exc
@@ -1405,8 +1479,8 @@ def _file_gate(
 ) -> GateResult:
     """Check the presence, digest or size of a file or directory the trainer left.
 
-    Presence and size gates follow links out of the trial; a digest gate reads only a file
-    inside it.
+    A file gate uses retained evidence when available. On the original path, presence and size
+    gates follow links out of the trial while a digest gate requires containment.
 
     :param TrialContext ctx: The attempt being read.
     :param RequiredFileGate | Sha256Gate | ArtifactSizeGate gate: A gate that reads no value.
@@ -1415,20 +1489,30 @@ def _file_gate(
     directory = isinstance(gate, ArtifactSizeGate) and gate.source == "directory"
     kind = "directory" if directory else "file"
     try:
-        path = trial_file(
-            ctx.trial_dir,
-            ctx.attempt_dir,
-            gate.path,
-            check="contained" if isinstance(gate, Sha256Gate) else "links",
-            directory=directory,
-        )
+        if directory:
+            path = trial_file(
+                ctx.trial_dir, ctx.attempt_dir, gate.path, check="links", directory=True
+            )
+            retained = False
+        else:
+            path, retained = resolve_evidence_file(
+                ctx.trial_dir,
+                ctx.attempt_dir,
+                gate.path,
+                check="contained" if isinstance(gate, Sha256Gate) else "links",
+            )
         info = path.stat()
         if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
             return GateResult(gate.type, False, f"{gate.path} is not a {kind}")
         walk = walk_directory(path) if directory else None
-        _require_before_next_launch(
-            ctx, gate.path, path, tree_sha256=None if walk is None else walk.sha256
-        )
+        if not retained:
+            _require_before_next_launch(
+                ctx.next_launch,
+                ctx.trial_dir,
+                gate.path,
+                path,
+                tree_sha256=None if walk is None else walk.sha256,
+            )
         digest = file_sha256(path) if isinstance(gate, Sha256Gate) else None
     except (TrialPathError, StaleEvidenceError) as exc:
         return GateResult(gate.type, False, str(exc))
@@ -1541,6 +1625,10 @@ def evaluate_gates(
 ) -> list[GateResult]:
     """Evaluate gates in order against a finished attempt.
 
+    A gate in :attr:`TrialContext.measured_gates` keeps the verdict the attempt was measured
+    with, since the artifact it tests is gone with the trial directory or may be a later
+    attempt's.
+
     :param TrialContext ctx: The attempt being read.
     :param list[Gate] gates: Gate configs.
     :param float | None deadline: Absolute ``time.monotonic()`` deadline; once past, each
@@ -1549,6 +1637,8 @@ def evaluate_gates(
     """
     results: list[GateResult] = []
     for gate in gates:
+        # The verdicts are already paired with this reading's exact gate objects.
+        measured = next((result for judged, result in ctx.measured_gates if judged is gate), None)
         if deadline is not None and not (deadline > time.monotonic()):
             results.append(
                 GateResult(
@@ -1558,6 +1648,8 @@ def evaluate_gates(
                     deadline_exhausted=True,
                 )
             )
+        elif measured is not None:
+            results.append(measured)
         elif isinstance(gate, RequiredFileGate | Sha256Gate) or (
             isinstance(gate, ArtifactSizeGate) and gate.source != "json"
         ):

@@ -18,7 +18,7 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Constraint, Experiment, Metric, Phase
+from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine import preview as preview_ops
 from phasesweep.engine import reread as reread_ops
@@ -141,7 +141,7 @@ def test_reread_uses_recorded_trainer_exit_after_evidence_worker_timeout(tmp_pat
     original = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
     assert run_experiment(original)["p"].metric == 4
     [measured] = addressed_phase_study(original).trials
-    attempt_dir = _trial_attempt_dir(measured)
+    attempt_dir = _trial_attempt_dir(measured, _experiment_dir(original))
     assert attempt_dir is not None
     write_attempt_lifecycle(
         attempt_dir,
@@ -239,7 +239,9 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
 
     with pytest.raises(TrialTargetRefusedError, match="allow at most 5") as refused:
         run_experiment(fixed)
-    assert refused.value.remediation == "Set phases[p].n_trials to 5."
+    assert refused.value.remediation == (
+        "Set phases[p].n_trials to 5, or add values to its search_space to run more."
+    )
 
     assert run_experiment(corrected)["p"].metric == 1.0
     assert _launches(launches) == 5
@@ -658,6 +660,16 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     assert winners["c"].effective_overrides == {"x": 4, "y": 0}
 
 
+def test_status_announces_no_re_read_when_no_trainer_finished(tmp_path: Path) -> None:
+    """Trials whose trainer failed give a changed reading nothing to reuse, so status names no pending re-read."""
+    trainer = write_trainer(tmp_path / "trainer.py", "raise SystemExit(1)")
+    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+        run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
+    changed = _experiment(tmp_path, trainer, _metric("acc"))
+
+    assert inspect_status(changed, validate_ledger(changed)).refusals == {}
+
+
 def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     tmp_path: Path,
 ) -> None:
@@ -668,6 +680,29 @@ def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     both = _experiment(tmp_path, trainer, _metric("acc"), trainer_config={"y": 5})
     with pytest.raises(StudyFingerprintMismatchError, match="trainer_config"):
         run_experiment(both)
+    assert _launches(launches) == 3
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["changed-values", "moved-from-env"])
+def test_a_changed_reader_beside_a_passthrough_change_re_reads_without_retraining(
+    tmp_path: Path, moved: bool
+) -> None:
+    """Pass-through values say nothing about what a trial trained, so a changed reading re-reads every kept trial when ``env`` changes ``TMPDIR`` or a listed pass-through value, or a tracked ``env`` name moves to pass-through."""
+    trainer, launches = _counting_trainer(tmp_path)
+    passthrough = ExecutionContext(passthrough_env=["PS_PROXY"])
+    if moved:
+        before: dict[str, object] = {"env": {"PS_PROXY": "first"}}
+        after: dict[str, object] = {"execution": passthrough}
+    else:
+        before = {"env": {"TMPDIR": str(tmp_path), "PS_PROXY": "first"}, "execution": passthrough}
+        after = {
+            "env": {"TMPDIR": str(tmp_path / "runs"), "PS_PROXY": "second"},
+            "execution": passthrough,
+        }
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), **before))
+
+    run_experiment(_experiment(tmp_path, trainer, _metric("acc"), **after))
+
     assert _launches(launches) == 3
 
 
@@ -855,12 +890,17 @@ def test_preview_checks_the_inherited_fills_trainer_cohort(
     trainer, _ = _counting_trainer(tmp_path)
     parent, child = _phases(child=True)
     short = child.model_copy(update={"n_trials": 1, "allow_partial_grid": True})
+    listed = ExecutionContext(inherit_env=["TZ"])
     monkeypatch.setenv("TZ", "UTC")
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[parent, short]))
+    run_experiment(
+        _experiment(tmp_path, trainer, _metric("loss"), phases=[parent, short], execution=listed)
+    )
     gated = child.model_copy(
         update={"gates": [RequiredFileGate(type="required_file", path="r.json")]}
     )
-    changed = _experiment(tmp_path, trainer, _metric("loss"), phases=[parent, gated])
+    changed = _experiment(
+        tmp_path, trainer, _metric("loss"), phases=[parent, gated], execution=listed
+    )
     monkeypatch.setenv("TZ", "US/Pacific")
 
     with pytest.raises(StudyFingerprintMismatchError, match='TZ "UTC" -> "US/Pacific"'):

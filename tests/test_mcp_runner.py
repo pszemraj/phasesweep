@@ -11,6 +11,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -20,6 +21,7 @@ import optuna
 import pytest
 import yaml
 
+import phasesweep.engine.locking as locking_ops
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine.artifact_roots import _claim_study_artifact_root
@@ -30,11 +32,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.paths import (
-    _artifact_root_identity,
-    _generation_path,
-    _generation_summary_path,
-)
+from phasesweep.engine.paths import _generation_path, _generation_summary_path
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
@@ -49,16 +47,18 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
 )
 from phasesweep.mcp import runner as mcp_runner
-from phasesweep.mcp.errors import NEW_RUN_RESUMES, ConcurrencyLimitError
+from phasesweep.mcp.errors import NEW_RUN_RESUMES, SweepsRunningError
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
+from phasesweep.next_steps import refusal_lines
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.process import write_attempt_lifecycle
-from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, install_signal_handlers
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
     console_script,
+    invoke_cli_boundary,
     make_experiment,
     new_phase_study,
     requires_nonroot,
@@ -71,6 +71,7 @@ from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     SEEDED_RANDOM,
     acknowledged_launch,
+    claim_run_generation,
     claim_runner_handle,
     fail_prepared_snapshot_reads,
     live_runs,
@@ -166,14 +167,14 @@ def _spawned_runner(
     ["corrupt-interior", pytest.param("permission-denied", marks=requires_nonroot)],
 )
 @pytest.mark.integration
-def test_damaged_storage_recovery_restores_catalog_capacity(
+def test_damaged_storage_recovery_unblocks_launches(
     tmp_path: Path, damage: str, history: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Repairing a pre-launch ledger failure must let operator recovery release its slot.
+    """Repairing a pre-launch ledger failure must let operator recovery unblock launches.
 
     Torn or malformed final records are repaired before writes. Interior
     corruption cannot be an in-flight append, and permission denial prevents
-    repair; both require operator restoration before recovery releases capacity.
+    repair; both require operator restoration before recovery settles the run.
     """
     published = history != "fresh"
     from_phase = "q" if history == "resume" else None
@@ -292,8 +293,11 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
         observation = store.observe(handle)
         assert observation.state == "running"
         assert observation.recovery_required
-        with pytest.raises(ConcurrencyLimitError):
+        # Its trials may outlive the runner's marker, so another experiment waits for recovery.
+        with pytest.raises(SweepsRunningError) as beside_dead_runner:
             app.launch("other")
+        assert f"run_id {run_id!r} ('t')" in str(beside_dead_runner.value)
+        assert f"For a run that needs recovery ({run_id!r})" in str(beside_dead_runner.value)
 
         state_dir = tmp_path / "state"
         for confirm in (False, True):
@@ -323,6 +327,7 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
         unrelated = json.loads(terminal_before)
         if changed_fact == "generation_claimed":
             unrelated.pop("generation_unavailable_reason")
+            claim_run_generation(handle)
         elif changed_fact == "unrelated_failure":
             unrelated["failure"]["cause"]["code"] = "trials_failed"
         else:
@@ -566,7 +571,7 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert isinstance(experiment, Experiment)
     phase = experiment.phases[0]
     study = new_phase_study(experiment, phase.name)
-    _claim_study_artifact_root(study, _artifact_root_identity(experiment))
+    _claim_study_artifact_root(study, experiment, trainer=None)
     trial = study.ask()
     attempt_id = "terminal-identity-attempt"
     generation_id = "earlier-generation"
@@ -597,48 +602,34 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert status["failure"]["code"] == "cleanup_uncertain"
     assert status["failure"]["remediation"] == (
         "Ask the operator to restore or repair the storage ledger and access to it, then "
-        f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}` (STATE_DIR "
-        "is the MCP catalog's `state_dir`) on the server host, then repeat it with "
+        f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog "
+        "CATALOG` (CATALOG is the MCP catalog whose entry names the run's project and `workdir` "
+        "where they are now, STATE_DIR its `state_dir`) on the server host, outside any sandbox, then "
+        "repeat it with "
         f"`--confirm` before another launch. Details: `logs/{run_id}.log` under the "
         "catalog's `state_dir`."
     )
 
 
-@pytest.mark.parametrize("unsafe_path", ["status_symlink", "logs_mode"])
-def test_unsafe_status_path_is_logged_without_retry(
-    tmp_path: Path, unsafe_path: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An unsafe terminal destination leaves no status record and is refused immediately."""
-    path = RunStore(tmp_path / "state").status_path("unsafe-status")
-    if unsafe_path == "status_symlink":
-        path.symlink_to(tmp_path / "target")
-    else:
-        path.parent.chmod(0o777)
-
-    assert not mcp_runner._write_status(
-        path, {"run_id": "unsafe-status"}, result_snapshot=None, result_snapshot_error=None
-    )
-    assert "no terminal MCP evidence" in caplog.text
-    assert "retrying" not in caplog.text
-    assert not path.exists()
-
-
 @pytest.mark.integration
-def test_runner_preserves_engine_failure_when_final_status_path_becomes_unsafe(
+def test_runner_preserves_engine_failure_when_final_status_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A mode change after the pending write leaves that record and the original engine error."""
+    """A final status write that fails after the pending one leaves that record and the engine error."""
     store = RunStore(tmp_path / "state")
-    run_id = "unsafe-final-status"
+    run_id = "failed-final-status"
     write_status = mcp_runner.write_status_file
+    written: list[Path] = []
 
-    def write_then_change_mode(path: Path, payload: dict[str, object]) -> None:
+    def write_once_then_fail(path: Path, payload: dict[str, object]) -> None:
+        if written:
+            raise PermissionError("simulated final status write failure")
         write_status(path, payload)
-        path.parent.chmod(0o777)
+        written.append(path)
 
     engine_error = RuntimeError("engine stopped")
     monkeypatch.setattr(mcp_runner, "run_experiment", Mock(side_effect=engine_error))
-    monkeypatch.setattr(mcp_runner, "write_status_file", write_then_change_mode)
+    monkeypatch.setattr(mcp_runner, "write_status_file", write_once_then_fail)
     with pytest.raises(RuntimeError, match="engine stopped") as caught:
         run_claimed_runner(store, run_id, write_srv_config(tmp_path))
     assert caught.value is engine_error
@@ -876,14 +867,14 @@ def test_runner_persists_identity_even_when_the_project_directory_is_gone(
     ``launching`` handle that only operator recovery could retire.
     """
     store = RunStore(tmp_path / "state")
-    # The snapshot is copied at launch; the runner fails on its working directory before reading it.
-    (tmp_path / "unread.yaml").write_text("experiment: unread\n")
+    # A missing working directory stops the runner before it can see the digest mismatch.
+    config = write_srv_config(tmp_path, name="cancel_me")
 
     with pytest.raises(FileNotFoundError):
         run_claimed_runner(
             store,
             "r-nocwd",
-            tmp_path / "unread.yaml",
+            config,
             experiment_id="cancel_me",
             config_sha256="a" * 64,
             cwd=tmp_path / "does-not-exist",
@@ -935,3 +926,107 @@ def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: P
     assert status["returncode"] == 143
     assert status["error_class"] == "cancelled"
     assert status["cleanup_confirmed"] is True
+    # The signal is named, never who sent it: a logout or a kill sends SIGTERM too.
+    assert status["failure"]["remediation"].startswith(
+        "The run was stopped by SIGTERM (cancel_run, a logout, a host shutdown or a kill)"
+    )
+
+
+_VALIDATE_EXPERIMENT = Experiment.model_validate
+
+
+def _validate_during_shutdown(
+    _cls: type[Experiment], value: object, *, context: dict[str, Path] | None = None
+) -> Experiment:
+    """Deliver SIGTERM to the installed handler inside config validation, then validate.
+
+    :param type[Experiment] _cls: The class the patched classmethod is bound to.
+    :param object value: The config being validated.
+    :param dict[str, Path] | None context: Pydantic validation context.
+    :return Experiment: The validated config.
+    """
+    # A validation callback can discard an asynchronously raised exception.
+    with contextlib.suppress(PhaseSweepShutdown):
+        signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+    return _VALIDATE_EXPERIMENT(value, context=context)
+
+
+@pytest.mark.signals_own_pid
+@pytest.mark.parametrize("entry_point", ["cli", "mcp"])
+def test_startup_shutdown_survives_config_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry_point: str
+) -> None:
+    """A signal during config validation exits as cancelled before the engine starts."""
+    config, _ = _constant_trial_config(tmp_path, "cancel_during_validation")
+    start_engine = Mock()
+
+    if entry_point == "cli":
+        monkeypatch.setattr(Experiment, "model_validate", classmethod(_validate_during_shutdown))
+        monkeypatch.setattr("phasesweep.cli.run_experiment", start_engine)
+        assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 128 + signal.SIGTERM
+    else:
+        install = mcp_runner.install_signal_handlers
+
+        def install_for_runner() -> None:
+            # Preparing the launch receipt loads the config before the runner owns signals.
+            install()
+            monkeypatch.setattr(
+                Experiment, "model_validate", classmethod(_validate_during_shutdown)
+            )
+
+        monkeypatch.setattr(mcp_runner, "install_signal_handlers", install_for_runner)
+        monkeypatch.setattr(mcp_runner, "run_experiment", start_engine)
+        store = RunStore(tmp_path / "state")
+        run_id = "cancel-during-validation"
+        with pytest.raises(PhaseSweepShutdown) as caught:
+            run_claimed_runner(store, run_id, config, cwd=tmp_path)
+        assert caught.value.code == 128 + signal.SIGTERM
+        status = json.loads(store.status_path(run_id).read_text())
+        assert status["returncode"] == 128 + signal.SIGTERM
+        assert status["error_class"] == "cancelled"
+        assert status["cleanup_confirmed"] is True
+        assert status["failure"]["stage"] == "preflight"
+        assert "stopped by SIGTERM" in status["failure"]["remediation"]
+    start_engine.assert_not_called()
+    assert not (tmp_path / "runs").exists()
+
+
+@pytest.mark.signals_own_pid
+def test_a_signal_during_the_engines_own_validation_stops_the_run_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signal during ``run_experiment``'s own config validation ends it with the signal's status before it reads the experiment tree."""
+    config, _ = _constant_trial_config(tmp_path, "cancel_during_engine_validation")
+    experiment = load_experiment(config)
+    read_tree = Mock(return_value=None)
+    monkeypatch.setattr(locking_ops, "unwritable_launch_directory", read_tree)
+    monkeypatch.setattr(Experiment, "model_validate", classmethod(_validate_during_shutdown))
+    # The CLI and the runner own the signals from before they load the config.
+    install_signal_handlers()
+
+    with pytest.raises(PhaseSweepShutdown) as caught:
+        run_experiment(experiment)
+
+    assert caught.value.code == 128 + signal.SIGTERM
+    read_tree.assert_not_called()
+    assert not (tmp_path / "runs").exists()
+
+
+def test_a_refused_run_ends_its_log_with_the_clis_refusal_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A PhaseSweep refusal ends the runner log with the CLI's message and fix line, no traceback."""
+    refusal = StudyFingerprintMismatchError(
+        "Study 'srv::p::0' ran its trials under a different trainer environment.",
+        remediation="restore the recorded PATH",
+    )
+
+    def refuse(_argv: list[str] | None) -> int:
+        raise refusal
+
+    monkeypatch.setattr(mcp_runner, "main", refuse)
+
+    assert mcp_runner._exit_status([]) == 1
+    logged = capsys.readouterr().err
+    assert logged == "\n".join(refusal_lines(refusal, None, label="phasesweep:")) + "\n"
+    assert logged.splitlines()[-1] == "fix: restore the recorded PATH"

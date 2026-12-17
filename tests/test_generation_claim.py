@@ -14,7 +14,12 @@ import yaml
 
 import phasesweep.engine.generation as generation_ops
 from phasesweep import load_experiment, run_experiment
-from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
+from phasesweep.config.models import (
+    ExecutionContext,
+    Experiment,
+    Phase,
+    _metric_semantics_payload,
+)
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
@@ -110,6 +115,25 @@ def test_a_replay_of_the_published_winners_writes_no_generation(tmp_path: Path) 
     changed = {**winners, "b": replace(winners["b"], metric=0.25)}
     assert generation_ops._publication_holds(experiment, changed) is None
     assert generation_ops._publication_holds(experiment, {"a": winners["a"]}) is None
+
+
+def test_changed_passthrough_values_keep_the_publication_current(tmp_path: Path) -> None:
+    """``TMPDIR`` and listed pass-through names stay out of the published config's identity even when ``env`` sets them, so new values keep the publication current and replay it."""
+    experiment = _two_phases(tmp_path).model_copy(
+        update={
+            "env": {"TMPDIR": str(tmp_path), "PS_PROXY": "first"},
+            "execution": ExecutionContext(passthrough_env=["PS_PROXY"]),
+        }
+    )
+    reports: list[TerminalReport] = []
+    winners = run_experiment(experiment, terminal_callback=reports.append)
+    changed = experiment.model_copy(
+        update={"env": {"TMPDIR": str(tmp_path / "runs"), "PS_PROXY": "second"}}
+    )
+
+    assert read_status(changed)["published_config_matches_current"] is True
+    assert run_experiment(changed, terminal_callback=reports.append) == winners
+    assert reports[-1].replayed_generation_id == reports[0].generation_id
 
 
 def _bounded(experiment: Experiment) -> Experiment:

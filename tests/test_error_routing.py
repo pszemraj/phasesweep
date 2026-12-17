@@ -1,8 +1,10 @@
 """Operator remediation for mixed refusals and uncertain attempt cleanup, and the agent's failure codes."""
 
 import importlib
+import os
 import pkgutil
 import re
+import shutil
 import signal
 from pathlib import Path
 from typing import get_args
@@ -35,7 +37,7 @@ from phasesweep.engine.errors import (
     PublicationIntegrityError,
     PublishedStudyMissingError,
     ReplayWithoutFeasibleTrialError,
-    ResumeBoundsChangedError,
+    ResumeSelectionChangedError,
     ResumeWinnerMissingError,
     RetiringRaise,
     RunRequestError,
@@ -51,7 +53,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _validate_objective_provenance
 from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _attempts_dir
-from phasesweep.engine.prune import PruneRefusedError
+from phasesweep.engine.prune import PruneReadingChangedError, PruneRefusedError
 from phasesweep.errors import (
     FRESH_FORMAT_STUDY,
     ForeignPidNamespaceError,
@@ -64,13 +66,26 @@ from phasesweep.errors import (
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.failures import _FAILURE_CODES, FailureCode, terminal_failure_payload
 from phasesweep.mcp.recovery import RunRecoveryError
-from phasesweep.runtime.files import (
-    PlatformCapabilityError,
-    UnsafeLockPathError,
-    UnsafePrivatePathError,
-)
+from phasesweep.mcp.runs import DamagedStateError
+from phasesweep.runtime.files import PlatformCapabilityError, UnsafeLockPathError
+from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
+from phasesweep.tracking.session import SOURCE_FILE, tracking_root
 from tests.conftest import cli_refusal_text, make_experiment
+
+
+def test_worker_cache_refusal_keeps_the_shared_step_without_exposing_the_path() -> None:
+    """The runner names a local cache failure and its repair rather than an unavailable tracker."""
+    error = WorkerPreparationError(Path("/private/cache"), PermissionError("denied"))
+    failure = terminal_failure_payload(
+        error, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert failure["code"] == "launch_environment_invalid"
+    assert failure["retryable"] is False
+    assert failure["actor"] == "operator"
+    assert WORKER_CACHE_STEP in failure["remediation"]
+    assert "logs/r0.log" in failure["remediation"]
+    assert "/private/cache" not in str(failure)
 
 
 @pytest.mark.contract
@@ -173,10 +188,67 @@ def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) ->
         assert "gone-trainer" not in text
 
 
+def test_a_shared_experiment_lock_does_not_send_the_agent_back_to_retry(tmp_path: Path) -> None:
+    """A copy sharing the lock of an idle project needs an independent copy to continue."""
+    run_experiment(make_experiment(workdir=tmp_path / "proj", storage="auto", n_trials=1))
+    shutil.copytree(tmp_path / "proj", tmp_path / "copy", copy_function=os.link)
+    copy = make_experiment(workdir=tmp_path / "copy", storage="auto", n_trials=1)
+    with pytest.raises(ArtifactRootConflictError) as refused:
+        run_experiment(copy)
+    failure = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert failure["retryable"] is False
+    assert "without hard links" in failure["remediation"]
+    assert str(tmp_path) not in failure["remediation"]
+
+
+@pytest.mark.parametrize(
+    ("shares", "why"),
+    [
+        ("journal", "its studies are in that project's journal"),
+        ("mlflow_runs", "its MLflow records name that project's runs"),
+    ],
+    ids=["journal", "mlflow-records"],
+)
+def test_a_copy_refused_for_good_is_sent_to_its_original_projects_entry(
+    tmp_path: Path, shares: str, why: str
+) -> None:
+    """A copy of a standing project whose journal lies outside it, or which holds MLflow records, is refused for as long as that project stands, and the agent is told it is a copy and to continue through that project's own catalog entry, with no path and no claim that a key changed."""
+    storage = (
+        f"journal:///{tmp_path / 'shared' / 'study.journal'}" if shares == "journal" else "auto"
+    )
+    run_experiment(make_experiment(workdir=tmp_path / "proj", storage=storage, n_trials=1))
+    shutil.copytree(tmp_path / "proj", tmp_path / "copy")
+    copy = make_experiment(workdir=tmp_path / "copy", storage=storage, n_trials=1)
+    if shares == "mlflow_runs":
+        # The record a tree's first MLflow run follows; the copy carries the original's.
+        tracking_root(copy).mkdir(parents=True)
+        (tracking_root(copy) / SOURCE_FILE).write_text("{}", encoding="utf-8")
+    with pytest.raises(ArtifactRootConflictError) as refused:
+        run_experiment(copy)
+
+    failure = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert refused.value.copy_shares == shares
+    assert (failure["code"], failure["actor"], failure["retryable"]) == (
+        "artifact_root_conflict",
+        "operator",
+        False,
+    )
+    assert failure["remediation"] == (
+        f"This experiment's artifact tree is a copy of a project that still stands, and {why}. "
+        "Continue that sweep through the catalog entry of that project, or ask the operator to "
+        "set a new `experiment` name to start a fresh study, then launch again."
+    )
+
+
 #: PhaseSweepError subclasses no MCP run, launch, read or recovery can raise, with the reason.
 _UNREACHABLE_FROM_MCP: dict[type[PhaseSweepError], str] = {
     NoFeasibleTrialError: "never raised itself; its three subclasses are",
     PlatformCapabilityError: "the MCP server refuses to start on such a host",
+    PruneReadingChangedError: "raised only by the `prune` command",
     PruneRefusedError: "raised only by the `prune` command",
     RunRecoveryError: "raised only by the `mcp recover-run` command",
     RunRequestError: "a generation id collision, and each MCP run id is freshly minted",
@@ -219,13 +291,20 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
         TrialTargetRefusedError: {"phase": "p", "n_trials_at_least": 7},
         PhaseAbortRefusedError: {"phase": "p"},
         PhaseTimeoutError: {"budget_key": "timeout_seconds_per_run"},
+        ResumeSelectionChangedError: {
+            "changed": ("repeats.reduce 'mean', not the configured 'median'",)
+        },
     }
     remediations: dict[str, set[str]] = {}
     for error_type, code, *_ in _FAILURE_CODES:
         kwargs = typed.get(
             error_type, {"phase": "p"} if issubclass(error_type, NoFeasibleTrialError) else {}
         )
-        error = error_type(leak, remediation=leak, **kwargs)
+        error = (
+            WorkerPreparationError(Path(leak), PermissionError(leak))
+            if error_type is WorkerPreparationError
+            else error_type(leak, remediation=leak, **kwargs)
+        )
         failure = terminal_failure_payload(
             error, run_id="r0", stage="execution", cleanup_confirmed=True
         )
@@ -508,15 +587,17 @@ def test_trial_evidence_refusals_name_the_step_their_raise_needs(
     assert not any(step in text for step in absent), text
 
 
-def test_a_tracker_refusal_names_the_mlflow_experiment_and_when_a_new_experiment_helps() -> None:
-    """A tracker that answered with a refusal was reachable: the configured MLflow experiment is missing or deleted, or no longer the one this experiment's runs were recorded in."""
+def test_a_tracker_refusal_names_the_mlflow_experiment_and_the_way_past_a_lost_store() -> None:
+    """A tracker that answered with a refusal was reachable: the configured MLflow experiment is missing or deleted, or the block reaches another server or experiment than this experiment's runs. Runs gone for good continue after the operator's `sync-tracking --new-store`, never under a new `experiment` name that retrains every trial."""
     text = terminal_failure_payload(
         TrackingTargetUnavailableError("m"), run_id="r0", stage="preflight", cleanup_confirmed=True
     )["remediation"]
 
     assert "create or restore the MLflow experiment the `mlflow` block names" in text, text
+    assert "server and experiment that hold this experiment's earlier runs" in text, text
     assert "tracker is gone" not in text, text
-    assert text.index("replaced") < text.index("set a new `experiment` name"), text
+    assert "ask the operator to run `phasesweep sync-tracking` with `--new-store`" in text, text
+    assert "set a new `experiment` name" not in text, text
 
 
 _A = OperatorAction
@@ -556,7 +637,7 @@ _RAISED: list[BaseException] = [
         ArtifactRootConflictError("m", action=action)
         for action in (_A.FRESH_NAMESPACE, _A.FIX_CONFIG, _A.RESTORE_TREE, _A.INSPECT_LOGS)
     ),
-    ResumeBoundsChangedError("m"),
+    ResumeSelectionChangedError("m", changed=("different metric or constraint bounds",)),
     ResumeWinnerMissingError("m"),
     StudyFingerprintMismatchError("m"),
     StudyFingerprintMismatchError("m", action=_A.FIX_CONFIG),
@@ -572,8 +653,7 @@ _RAISED: list[BaseException] = [
         UnsafeLockPathError("m", action=action)
         for action in (None, _A.FIX_CONFIG, _A.PROVISION_LOCK_DIR)
     ),
-    UnsafePrivatePathError("m"),
-    UnsafePrivatePathError("m", action=_A.FIX_CONFIG),
+    DamagedStateError("m"),
     ActiveAttemptPersistenceError("m"),
     PublicationIntegrityError("m"),
     PublicationAccessError("m"),

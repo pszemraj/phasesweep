@@ -21,15 +21,11 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, UnsafeProcessClea
 from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import supervisor as _supervisor
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import (
-    finite_nonnegative,
-    json_text,
-    strict_json_loads,
-    versioned_object,
-)
+from phasesweep.runtime.json import json_text, number_or_none, strict_json_loads, versioned_object
 from phasesweep.runtime.reaper import (
     _KILL_GRACE_SECONDS,
     PROCESS_IDENTITY_FILE,
+    READABLE_PID_NAMESPACE_STEP,
     StaleProcessIdentity,
     _terminate_process_groups,
     guardian_exit_timeout,
@@ -293,7 +289,7 @@ def read_attempt_lifecycle(
     if cleanup_confirmed is not None and not isinstance(cleanup_confirmed, bool):
         raise ValueError(f"Attempt lifecycle field 'cleanup_confirmed' is invalid at {path}.")
     recorded_duration = payload.get("duration_seconds")
-    duration = None if recorded_duration is None else finite_nonnegative(recorded_duration)
+    duration = number_or_none(recorded_duration, nonnegative=True)
     if recorded_duration is not None and duration is None:
         raise ValueError(f"Attempt lifecycle field 'duration_seconds' is invalid at {path}.")
     return AttemptLifecycle(
@@ -414,7 +410,7 @@ def _spawn_blocked_supervisor(
     stdout: IO[str],
     stderr: IO[str],
     deadline: float | None = None,
-    gpu_lease_fds: Collection[int] = (),
+    held_lock_fds: Collection[int] = (),
     lifecycle_args: tuple[str, str, str],
     label: str,
 ) -> tuple[subprocess.Popen[bytes], int, int, int]:
@@ -426,7 +422,7 @@ def _spawn_blocked_supervisor(
     :param IO[str] stdout: Already-open file handle that receives the subprocess stdout.
     :param IO[str] stderr: Already-open file handle that receives the subprocess stderr.
     :param float | None deadline: Absolute ``time.monotonic()`` launch deadline, or ``None``.
-    :param Collection[int] gpu_lease_fds: GPU-lock descriptors inherited only by the guardian.
+    :param Collection[int] held_lock_fds: Lock descriptors inherited only by the guardian.
     :param tuple[str, str, str] lifecycle_args: Attempt directory, identity, and start time.
     :param str label: What the interrupt line calls the registered group.
     :raises _LaunchDeadlineExpired: When readiness exceeds the deadline; the group is aborted.
@@ -455,7 +451,7 @@ def _spawn_blocked_supervisor(
             stdout=stdout,
             stderr=stderr,
             start_new_session=True,
-            pass_fds=(ready_write, ack_read, *gpu_lease_fds),
+            pass_fds=(ready_write, ack_read, *held_lock_fds),
         )
         closed_fd = ready_write
         ready_write = -1
@@ -523,7 +519,7 @@ def run_supervised(
     attempt_id: str,
     wallclock_deadline: float | None = None,
     cwd: str | None = None,
-    gpu_lease_fds: Collection[int] = (),
+    held_lock_fds: Collection[int] = (),
     label: str = TRAINER_LABEL,
 ) -> ProcessResult:
     """Launch a shell command in its own process group with durable ownership.
@@ -540,7 +536,7 @@ def run_supervised(
     :param str attempt_id: Attempt identity already persisted in Optuna.
     :param float | None wallclock_deadline: Absolute ``time.monotonic()`` phase/run deadline.
     :param str | None cwd: Trainer working directory; ``None`` retains invocation cwd.
-    :param Collection[int] gpu_lease_fds: GPU-lock descriptors inherited by the guardian alone.
+    :param Collection[int] held_lock_fds: Lock descriptors inherited by the guardian alone, which holds them until the trainer's process group is gone: a trial's GPU leases and its sweep's marker.
     :param str label: What the interrupt line calls this process while it runs.
     :raises PhaseSweepError: When the PID namespace is unreadable; nothing is launched.
     :raises ShutdownLaunchRefusedError: When shutdown blocks launch; the attempt is recorded exited.
@@ -574,8 +570,10 @@ def run_supervised(
     pid_namespace = read_pid_namespace()
     if pid_namespace is None:
         raise PhaseSweepError(
-            "cannot launch a trial: this process's host PID namespace cannot be read.",
+            "cannot launch a trial: this process's PID namespace cannot be read, so its "
+            "processes could not be told apart from others later.",
             action=OperatorAction.FIX_CONFIG,
+            remediation=READABLE_PID_NAMESPACE_STEP,
         )
 
     try:
@@ -598,7 +596,7 @@ def run_supervised(
                 stdout=stdout,
                 stderr=stderr,
                 deadline=deadline,
-                gpu_lease_fds=gpu_lease_fds,
+                held_lock_fds=held_lock_fds,
                 lifecycle_args=(str(attempt_dir), attempt_id, str(started)),
                 label=label,
             )

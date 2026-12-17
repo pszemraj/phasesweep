@@ -1,7 +1,7 @@
 # Reference trainer: the Hugging Face Trainer of experiment.yaml, logging through its own MLflow callback
-# into the managed run PhaseSweep supplies (docs/development.md#reference-trainers, docs/mlflow.md).
+# into the managed run PhaseSweep supplies (../../../docs/development.md#reference-trainers, ../../../docs/mlflow.md).
 # tests/test_reference_trainers.py runs it against a local MLflow server with
-# --set workdir=<scratch> --set mlflow.tracking_uri=<server>, after creating the experiment there.
+# --set workdir=<scratch> --set mlflow.tracking_uri=<server> --set mlflow.experiment_name=<new>, after creating that experiment there.
 
 experiment: hf_trainer_mlflow
 storage: auto

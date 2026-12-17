@@ -50,20 +50,29 @@ def readable_run_state(
     )
 
 
-class SourceIdentity(TypedDict):
-    """Fields that determine the scientific source, excluding polling budgets."""
+class MlflowTarget(TypedDict):
+    """The configured address, experiment selector and polling budgets a supervised worker receives."""
 
     tracking_uri: str
     experiment_id: str | None
     experiment_name: str | None
-    run_mode: RunMode
-
-
-class MlflowTarget(SourceIdentity):
-    """The configured target as a supervised worker receives it."""
-
     poll_seconds: float
     timeout_seconds: float
+
+
+class SourceRecord(TypedDict):
+    """``source.json``: where the tree's runs were last found, and the experiment they are in.
+
+    A configured address that differs is the same target when a recorded run is found there;
+    a configured selector is the same experiment when it resolves to ``experiment_id``.
+    """
+
+    schema_version: int
+    tracking_uri: str
+    experiment_id: str
+    given_up_run_id: NotRequired[str]
+    """The newest summary run, whose store ``sync-tracking --new-store`` gave up for good. While
+    that run stays the newest, the store at ``tracking_uri`` stands in for it."""
 
 
 class RunIdentity(TypedDict):
@@ -134,29 +143,45 @@ class Projection(TypedDict):
 
 
 class DeliveryRecord(TypedDict):
-    """A projection retained until its upload is acknowledged."""
+    """A projection retained until its upload is acknowledged, or dropped once its run is gone.
+
+    A ``dropped`` record's run no longer exists in the experiment's own store, so it is never
+    sent and counts neither as pending nor as delivered.
+    """
 
     schema_version: MlflowRecordSchemaVersion
     generation_id: str
-    source: SourceIdentity
     binding: RunBinding
     projection: Projection
     finish: str | None
-    state: Literal["pending", "delivered"]
+    state: Literal["pending", "delivered", "dropped"]
 
 
 class ResolveAction(TypedDict):
-    """Controller request to resolve the configured experiment."""
+    """Controller request to resolve the configured experiment, and to look up ``witness``.
+
+    The answer says whether the configured server holds the tree's recorded ``witness`` run,
+    and carries the experiment ID whenever the configured experiment resolves there. With
+    ``probe``, it also lists under ``absent`` the probed runs the server does not hold; a
+    deleted run is held.
+    """
 
     action: Literal["resolve"]
+    witness: NotRequired[RunBinding]
+    probe: NotRequired[list[RunBinding]]
 
 
 class CreateAction(TypedDict):
-    """Controller request to bind or create the run carrying an identity."""
+    """Controller request to bind or create the run carrying an identity.
+
+    ``witness`` is an attempt's generation summary run, which the store must hold before the
+    attempt's run is created there.
+    """
 
     action: Literal["create"]
     binding: RunIdentity
     run_name: str
+    witness: NotRequired[RunBinding]
 
 
 class FindAction(TypedDict):

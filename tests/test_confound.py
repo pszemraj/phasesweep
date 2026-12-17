@@ -6,7 +6,7 @@ import copy
 import json
 import logging
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import optuna
@@ -16,6 +16,7 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
+from phasesweep.engine.code_state import CodeState
 from phasesweep.engine.confound import (
     CONFOUND_CHECKS,
     CONFOUND_VERDICTS,
@@ -30,7 +31,6 @@ from phasesweep.engine.confound import (
 )
 from phasesweep.engine.fingerprints import _phase_fingerprint
 from phasesweep.engine.paths import _generation_winner_path
-from phasesweep.engine.provenance import RevisionRead
 from phasesweep.engine.repeats import (
     RankedGroup,
     ReduceName,
@@ -38,7 +38,7 @@ from phasesweep.engine.repeats import (
     ranked_group,
     tie_group_comparisons,
 )
-from phasesweep.engine.state import Winner
+from phasesweep.engine.state import CODE_STATE_ATTR, Winner
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
@@ -151,32 +151,26 @@ def _assess(
     ranked: list[optuna.trial.FrozenTrial],
     *,
     provenance: Mapping[int, JsonObject] | None = None,
-    revisions: dict[str, RevisionRead] | None = None,
+    code_sources: Mapping[int, Sequence[CodeState | None]] | None = None,
 ) -> ConfoundBlock:
-    """Assess ``ranked`` with the lowest value winning, as minimize selection does."""
+    """Assess ``ranked`` with the lowest value winning and optional earlier code states."""
     winner = min(ranked, key=lambda trial: (trial.value, trial.number))
     records = provenance or {trial.number: log_regex_provenance() for trial in ranked}
-    recorded = revisions or {}
     return _assess_population(
-        trials,
-        ranked,
-        winner,
-        provenance=records,
-        read_revision=lambda generation: recorded.get(generation, "unreadable"),
-        revision_sources={},
+        trials, ranked, winner, provenance=records, code_sources=code_sources or {}
     )
 
 
-def _generation_trials(*generations: str) -> list[optuna.trial.FrozenTrial]:
-    """Build one COMPLETE trial per entry, each ran in the named generation."""
+def _state_trials(*states: CodeState | None) -> list[optuna.trial.FrozenTrial]:
+    """Build one COMPLETE trial per entry, each launched under the given code state."""
     study = optuna.create_study()
-    for number, generation in enumerate(generations):
+    for number, state in enumerate(states):
         add_synthetic_trial(
             study,
             0.5 - number / 100,
             params={"x": number},
             distributions={"x": optuna.distributions.IntDistribution(0, 100)},
-            generation_id=generation,
+            user_attrs={} if state is None else {CODE_STATE_ATTR: dict(state)},
         )
     return study.get_trials(deepcopy=False)
 
@@ -185,53 +179,80 @@ _COMMIT_A = "a" * 40
 _COMMIT_B = "b" * 40
 _TREE_A = "1" * 64
 _TREE_B = "2" * 64
+_DIFF = "3" * 64
 
 
-def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> None:
-    """Another commit, a dirty tree, an unknown revision and an unreadable record each flag the check."""
-    trials = _generation_trials("g1", "g1", "g2", "g3", "g4")
-    revisions = {
-        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
-        "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": True},
-        "g3": "unknown",
-    }
-    block = _assess(trials, trials, revisions=revisions)
+def test_code_revision_flags_only_code_that_differs_and_never_raises() -> None:
+    """File or diff changes distinguish states, even when a launch has no recorded state."""
+    clean: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": None}
+    same_files: CodeState = {"commit": _COMMIT_B, "tree": _TREE_A, "diff": None}
+    dirty: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": _DIFF}
+    trials = _state_trials(clean, same_files, dirty, None, dirty)
+    block = _assess(trials, trials)
 
     check = block["checks"]["code_revision"]
     assert check["verdict"] == "heterogeneous"
-    assert [(entry["record"], entry["trials"]) for entry in check["detail"]["generations"]] == [
-        ("recorded", [0, 1]),
-        ("recorded", [2]),
-        ("unknown", [3]),
-        ("unreadable", [4]),
+    assert [
+        (state["commit"], state["diff"], state["trials"]) for state in check["detail"]["states"]
+    ] == [
+        (_COMMIT_A, None, [0, 1]),
+        (_COMMIT_A, _DIFF, [2, 4]),
     ]
     (line,) = _describe_flagged(block, winner_trial=4)
     assert line == (
-        "code_revision: ranked trials span 4 generations with 4 distinct trainer revisions "
-        f"whose code may differ: {_COMMIT_A[:12]} (trials 0, 1), {_COMMIT_A[:12]} dirty "
-        "(trial 2), unknown (trial 3), unreadable (trial 4)"
+        f"code_revision: ranked trials ran under 2 code states: commit {_COMMIT_A[:12]} "
+        f"(trials 0, 1); commit {_COMMIT_A[:12]} with uncommitted changes {_DIFF[:12]} "
+        "(trials 2, 4)"
     )
     assert _validate_confound_block(block, winner_trial=4) == block
     summary = _confound_summary(
         block, winner_trial=4, extractor_kind="json_envelope", persistent=True
     )["code_revision"]
-    assert summary["verdict"] == "heterogeneous"
-    assert (summary["generations"], summary["trees"], summary["dirty"], summary["unknown"]) == (
-        4,
-        1,
-        1,
+    assert (summary["verdict"], summary["states"], summary["uncommitted"]) == (
+        "heterogeneous",
         2,
+        1,
     )
-    assert "rename" not in summary["remedy"] and "retrain" not in summary["remedy"]
+    assert summary["remedy"] is not None and "rename" not in summary["remedy"]
 
-    commits = _generation_trials("g1", "g2")
-    split = {
-        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
-        "g2": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
+    unchanged = _state_trials(clean, same_files)
+    assert _assess(unchanged, unchanged)["checks"]["code_revision"]["verdict"] == "ok"
+    unrecorded = _state_trials(None, None)
+    assert _assess(unrecorded, unrecorded)["checks"]["code_revision"] == {
+        "verdict": "n/a",
+        "reason": "no ranked trial recorded a code state",
     }
-    assert _assess(commits, commits, revisions=split)["checks"]["code_revision"]["verdict"] == (
+    other_tree = _state_trials(clean, {"commit": _COMMIT_B, "tree": _TREE_B, "diff": None})
+    assert _assess(other_tree, other_tree)["checks"]["code_revision"]["verdict"] == (
         "heterogeneous"
     )
+
+
+def test_code_revision_is_inconclusive_for_mixed_recorded_and_unrecorded_launches() -> None:
+    """A single state cannot account for unknown ranked launches, even with known ancestry."""
+    clean: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": None}
+    dirty: CodeState = {"commit": _COMMIT_A, "tree": _TREE_A, "diff": _DIFF}
+    trials = _state_trials(clean, None, clean, None)
+
+    block = _assess(trials, trials, code_sources={1: (clean,)})
+    assert block["checks"]["code_revision"] == {
+        "verdict": "n/a",
+        "reason": "no code state recorded for ranked trials 1, 3",
+    }
+    assert _validate_confound_block(block, winner_trial=3) == block
+    assert _confound_summary(
+        block, winner_trial=3, extractor_kind="json_envelope", persistent=True
+    )["code_revision"] == {"verdict": "n/a", "remedy": None, "states": None, "uncommitted": None}
+
+    resumed = _assess(trials, trials[1::2], code_sources={1: (clean,)})
+    assert resumed["checks"]["code_revision"] == {
+        "verdict": "n/a",
+        "reason": "no code state recorded for ranked trials 1, 3",
+    }
+    known = _assess(trials, trials[::2], code_sources={0: (None,)})
+    assert known["checks"]["code_revision"]["verdict"] == "ok"
+    distinct = _assess(trials, trials, code_sources={1: (dirty,)})
+    assert distinct["checks"]["code_revision"]["verdict"] == "heterogeneous"
 
 
 def test_verdicts_are_three_distinct_values_and_not_checked_is_never_ok() -> None:
@@ -382,8 +403,7 @@ def _assess_groups(
         ranked,
         by_number[best.representative],
         provenance={trial.number: log_regex_provenance() for trial in ranked},
-        read_revision=lambda _: "unreadable",
-        revision_sources={},
+        code_sources={},
         axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce, slot_size=None),
         groups=ranked_groups,
         incomplete_group=incomplete,
@@ -608,12 +628,10 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
             "df": None,
         },
         "code_revision": {
-            "verdict": "ok",
+            "verdict": "n/a",
             "remedy": None,
-            "generations": 1,
-            "trees": 0,
-            "dirty": 0,
-            "unknown": 1,
+            "states": None,
+            "uncommitted": None,
         },
     }
     rendered = json.dumps(summary)

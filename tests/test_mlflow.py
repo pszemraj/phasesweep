@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import os
 import sys
 import time
@@ -71,7 +72,7 @@ def test_mlflow_http_server_uses_parent_death_hook_only_on_linux(
     process.terminate.assert_called_once_with()
     process.wait.assert_called_once_with(timeout=15)
     popen.assert_called_once()
-    hook = tracking_helpers._die_with_parent if platform == "linux" else None
+    hook = tracking_helpers.die_with_parent if platform == "linux" else None
     assert popen.call_args.kwargs.get("preexec_fn") is hook
 
 
@@ -93,6 +94,23 @@ def test_ordering(selection, kwargs, expected):
         {"value": 3, "step": 1, "timestamp": 2},
     ]
     assert select_observation(history, spec(selection, **kwargs))["value"] == expected
+
+
+def test_duplicate_nan_in_mlflow_history():
+    """A repeated NaN counts as a single non-finite observation."""
+    history = [
+        {"value": float("nan"), "step": 1, "timestamp": 1},
+        {"value": float("nan"), "step": 1, "timestamp": 1},
+        {"value": 0.25, "step": 2, "timestamp": 2},
+    ]
+    assert select_observation(history, spec("last"))["value"] == 0.25
+    with pytest.raises(ValueError, match="Selected MLflow observation is non-finite"):
+        select_observation(history, spec("step", step=1))
+    with pytest.raises(ValueError, match="min/max history contains non-finite"):
+        select_observation(history, spec("min"))
+    history[1]["value"] = 0.5
+    with pytest.raises(ValueError, match="conflicting values"):
+        select_observation(history, spec("last"))
 
 
 @pytest.mark.parametrize("selection", ["min", "max"])
@@ -677,6 +695,44 @@ def test_worker_outcomes_reach_the_controller_as_distinct_exceptions(
         with pytest.raises(expected) as caught:
             mlflow_worker.request_operation({}, **call)
         assert type(caught.value) is expected
+
+
+@pytest.mark.parametrize("configured", ["http://localhost:5000", "http://127.0.0.1:5001"])
+def test_a_missing_recorded_run_leaves_capture_unanswered(tmp_path, monkeypatch, configured):
+    """A missing run can mean another store at either the same or a different address."""
+    from mlflow.exceptions import MlflowException
+    from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
+
+    def missing(request):
+        raise MlflowException("no such run", error_code=RESOURCE_DOES_NOT_EXIST)
+
+    monkeypatch.setattr(mlflow_worker, "_dispatch", missing)
+    request = tmp_path / "request.json"
+    binding = mlflow_binding()
+    request.write_text(
+        json.dumps(
+            {
+                "action": "capture",
+                "settings": {"tracking_uri": configured},
+                "binding": None,
+                "earlier": [binding],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    response = mlflow_worker.respond(request)
+
+    assert response["status"] == "unavailable"
+    if configured == binding["tracking_uri"]:
+        assert response["message"].endswith(
+            "serve the MLflow store that holds this experiment's recorded runs."
+        )
+    else:
+        assert response["message"].endswith(
+            f"a run recorded at 'http://localhost:5000' is not on the server at {configured!r}; "
+            "set `mlflow.tracking_uri` back to 'http://localhost:5000'."
+        )
 
 
 def test_missing_mlflow_step_names_requested_and_available_steps() -> None:

@@ -215,6 +215,7 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
             current.phases[0],
             {},
             publication=usable_publication(current),
+            studies=None,
         )
     assert refused.value.remediation == (
         "Run from `p` (`--from-phase p`) to run it again in full, or set "

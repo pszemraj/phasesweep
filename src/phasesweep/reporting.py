@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import math
-import numbers
 import os
 from collections.abc import Mapping
 from pathlib import Path
 
 from phasesweep.formats import OBJECTIVE_ENVELOPE_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import finite_nonnegative, json_text, nonempty_text
+from phasesweep.runtime.json import json_text, nonempty_text, number_or_none
 
 _IDENTITY_ENV = (
     "PHASESWEEP_GENERATION_ID",
@@ -44,24 +43,6 @@ def _required_trial_environment(name: str) -> str:
     return value
 
 
-def _json_number(value: object) -> int | float | None:
-    """Convert a Python or NumPy real scalar to the JSON number it reports.
-
-    :param object value: Candidate number; NumPy scalars register as :class:`numbers.Real`, and
-        bools and tensors are not numbers here.
-    :return int | float | None: The ``int`` or ``float``, or ``None`` if
-        ``value`` is not a real number or a float overflows.
-    """
-    if isinstance(value, bool) or not isinstance(value, numbers.Real):
-        return None
-    if isinstance(value, numbers.Integral):
-        return int(value)
-    try:
-        return float(value)
-    except OverflowError:
-        return None
-
-
 def progress_values(progress: Mapping[str, object]) -> dict[str, int | float]:
     """Validate named training-progress counters reported beside the step.
 
@@ -80,7 +61,7 @@ def progress_values(progress: Mapping[str, object]) -> dict[str, int | float]:
                 f"progress names must be nonempty and not 'step' (the envelope's own "
                 f"step), got {axis!r}."
             )
-        number = finite_nonnegative(_json_number(position))
+        number = number_or_none(position, nonnegative=True, real_scalar=True)
         if number is None:
             raise ValueError(
                 f"progress[{axis!r}] must be a finite non-negative number, got {position!r}."
@@ -125,7 +106,7 @@ def report_objective(
     :return Path: The trial environment's objective path, its parents created, now holding
         the completed envelope.
     """
-    number = _json_number(value)
+    number = number_or_none(value, real_scalar=True)
     if number is None:
         raise ValueError(
             f"value must be a real number, got {value!r}; convert a 0-D tensor or array "
@@ -137,7 +118,7 @@ def report_objective(
         numeric_value = math.inf
     if not math.isfinite(numeric_value):
         raise ValueError(f"value must be finite, got {value!r}.")
-    step_number = _json_number(step)
+    step_number = number_or_none(step, real_scalar=True)
     if not isinstance(step_number, int) or step_number < 0:
         raise ValueError(f"step must be a non-negative integer, got {step!r}.")
     evaluation: dict[str, object] = {

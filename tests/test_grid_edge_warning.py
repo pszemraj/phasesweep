@@ -11,7 +11,7 @@ import pytest
 import yaml
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Metric, Phase, Repeats
+from phasesweep.config.models import ExecutionContext, Metric, Phase, Repeats
 from phasesweep.config.search import (
     CategoricalParam,
     FloatParam,
@@ -119,6 +119,18 @@ def _edge_warnings(
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
         select_winner(study, experiment, phase_name="p")
     return [record.getMessage() for record in caplog.records if "no trial ran" in record.message]
+
+
+def test_an_edge_at_zero_says_it_may_be_the_lowest_valid_value(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A winner at a lower bound of 0 may sit at the parameter's own limit, which only the operator knows."""
+    param = CategoricalParam(type="categorical", choices=[0, 1, 2])
+    rows: list[Row] = [({"x": x}, 0.1 if x == 0 else 0.5) for x in (0, 1, 2)]
+    (warning,) = _edge_warnings(caplog, {"x": param}, rows, sampler_type="grid", persistent=True)
+    assert "(tried 0..2, at the configured lower bound; ignore if no value below 0 is valid)" in (
+        warning
+    )
 
 
 @pytest.mark.parametrize(
@@ -419,11 +431,18 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
         winners = run_experiment(experiment)
     depth, lr = winners["depth"], winners["lr"]
+    # A winner at the inherited lr=3 is the parent's configuration again, which leaves the
+    # parent's winner no alternative to name.
+    again, keep = (
+        (" is that configuration measured again", "")
+        if 3 in choices
+        else ("", "; or use `depth`'s measured winner")
+    )
     expected = (
-        f"no trial beat the configuration it inherited: winner objective {lr.metric:g}, depth "
-        f"winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values to "
-        "search_space and raise n_trials to cover the enlarged grid; the study keeps its "
-        "finished trials; or use `depth`'s measured winner"
+        f"no trial beat the configuration it inherited: winner objective {lr.metric:g}{again}, "
+        f"depth winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values "
+        "to search_space and raise n_trials to cover the enlarged grid; the study keeps its "
+        f"finished trials{keep}"
         if advises
         else None
     )
@@ -539,6 +558,7 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
         trial_command=f"python {trainer} {{overrides}}",
         trainer_config={"lr": 3},
         phases=[parent],
+        execution=ExecutionContext(inherit_env=["TZ"]),
     )
     monkeypatch.setenv("TZ", "Europe/Berlin")
     assert run_experiment(base)["parent"].metric == 0.0
@@ -559,10 +579,11 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
     [
         ("trainer_config", "{phase}", False),
         ("trainer_config", "{trial_id}", False),
-        ("trainer_config", "{trial_dir}", False),
-        ("trainer_config", "{run_name}", False),
+        ("trainer_config", "{trial_dir}", True),
+        ("trainer_config", "{run_name}", True),
         ("trial_command", "{phase}", False),
-        ("trial_command", "{trial_dir}", False),
+        ("trial_command", "{trial_id}", False),
+        ("trial_command", "{trial_dir}", True),
         ("fixed_overrides", "{trial_dir}", True),
         ("trainer_config_key", "{trial_dir}", True),
     ],
@@ -570,7 +591,7 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
 def test_inherited_advice_requires_matching_resolved_training_input(
     tmp_path: Path, source: str, placeholder: str, advises: bool
 ) -> None:
-    """Runtime bindings can change the input, while literal placeholder text is comparable."""
+    """A phase name or trial number can change the input; a trial's directory and run name cannot."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -659,16 +680,19 @@ def test_a_dependent_can_follow_the_measured_parent_winner_directly(tmp_path: Pa
 
 
 def _inherited_text(
-    child: dict[str, object], *, parent: dict[str, object] | None = None
+    child: dict[str, object],
+    *,
+    parent: dict[str, object] | None = None,
+    params: dict[str, object] | None = None,
 ) -> str | None:
-    """Judge a winner at 0.6 in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields."""
+    """Judge a winner at 0.6 and ``params`` in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields."""
     measuring = _grid("lr", [1, 2], **(parent or {}))
     phase = Phase.model_validate(
         {"name": "save", "inherits": ["lr"], "n_trials": 2, "gpu_policy": "none", **child}
     )
     experiment = make_experiment(
         storage="auto",
-        trainer_config={"lr": 1, "save_steps": 20, "tag": "a"},
+        trainer_config={"lr": 1, "save_steps": 20, "tag": "a", "resume": True},
         phases=[measuring, phase],
     )
     measured = Winner(
@@ -679,9 +703,32 @@ def _inherited_text(
         trainer_env_digest="a" * 64,
     )
     advisory = _inherited_advisory(
-        experiment, phase, 0.6, {"lr": measured}, trainer_env_digest=measured.trainer_env_digest
+        experiment,
+        phase,
+        0.6,
+        params or {},
+        {"lr": measured},
+        trainer_env_digest=measured.trainer_env_digest,
     )
     return None if advisory is None else advisory.text
+
+
+def test_a_winner_at_1_is_not_the_boolean_configuration_it_inherited() -> None:
+    """A winner trained with the integer 1 where the phase inherited ``true`` is another configuration, so the parent's winner stays on offer; the inherited value itself is that configuration again."""
+    child = _save_grid(resume=[True, False])
+    other = _inherited_text(child, params={"resume": 1})
+    again = _inherited_text(child, params={"resume": True})
+    assert other is not None and again is not None
+    assert "measured again" not in other and "or use `lr`'s measured winner" in other
+    assert "measured again" in again and "or use" not in again
+
+
+def test_a_parent_at_the_trainers_own_default_is_the_inherited_configuration() -> None:
+    """A searched key no config layer sets ran at the trainer's default in the parent, so a winner no better than the parent's is reported with the key named and the parent's winner on offer."""
+    text = _inherited_text(_save_grid(warmup=[10, 20]), params={"warmup": 10})
+    assert text is not None
+    assert "measured 0.5 with warmup left to the trainer's defaults" in text
+    assert "measured again" not in text and "or use `lr`'s measured winner" in text
 
 
 def _save_grid(**space: list[JsonValue]) -> dict[str, object]:

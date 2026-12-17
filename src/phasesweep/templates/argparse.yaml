@@ -15,11 +15,14 @@ execution:
   # the same study. Unset, the cwd follows the invocation directory and is fingerprinted.
   cwd: .
   # none: the trainer sees only a minimal environment. See phasesweep explain execution.inherit_env.
+  # Set HF_HOME and TORCH_HOME in top-level env, or list them in inherit_env to use shell values.
+  # Export HF_TOKEN and WANDB_API_KEY in the shell and list them in passthrough_env to keep values out of the ledger.
   inherit_env: none
 
 # {overrides} expands to every trainer_config leaf plus the phase's own values, shell-quoted:
-#   --model.n_layers=8 --model.dropout=0.1 --optimizer.lr=0.0003 --optimizer.weight_decay=0.05
-# For your own trainer, for example: "python train.py {overrides}".
+#   --model.dropout=0.1 --model.n_layers=8 --optimizer.lr=0.0003 --optimizer.weight_decay=0.05
+# For your own trainer, for example: "python train.py {overrides}". What a trainer must do,
+# including where to save checkpoints so an interrupted trial continues: phasesweep explain trial_command
 override_format: argparse
 trial_command: "phasesweep-fake-train {overrides}"
 

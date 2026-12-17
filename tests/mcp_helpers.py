@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import os
 import subprocess
 import sys
@@ -14,17 +15,22 @@ import typing
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Required, TypedDict, Unpack
+from typing import IO, Required, TypedDict, Unpack
 
 import optuna
 import pytest
 import yaml
 
 import phasesweep.engine.ledger as engine_ledger
+from phasesweep.config.io import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.paths import _generation_summary_path
+from phasesweep.engine.paths import (
+    _artifact_root_identity,
+    _generation_dir,
+    _generation_summary_path,
+)
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.registry import Registry, VisibleParamsPolicy
@@ -36,10 +42,16 @@ from phasesweep.mcp.runs import (
     write_status_file,
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
-from phasesweep.runtime.files import open_private_text
+from phasesweep.runtime.files import open_lock_file, try_flock
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
-from tests.conftest import REPO, make_experiment, reaped_pid, restored_signal_ownership
+from tests.conftest import (
+    REPO,
+    make_experiment,
+    mark_current_format,
+    reaped_pid,
+    restored_signal_ownership,
+)
 from tests.experiments import experiment_yaml, json_metric, phase_payload
 
 if typing.TYPE_CHECKING:
@@ -88,20 +100,16 @@ def write_mcp_catalog(
     allow: Mapping[str, bool] | None = None,
     cwd: Mapping[str, Path] | None = None,
     visible_params: Mapping[str, object] | None = None,
-    max_concurrent_runs: int | None = None,
     filename: str = "catalog.yaml",
 ) -> Path:
-    lines = [f"state_dir: {tmp_path}/state"]
-    if max_concurrent_runs is not None:
-        lines.append(f"max_concurrent_runs: {max_concurrent_runs}")
-    lines.append("experiments:")
+    lines = [f"state_dir: {tmp_path}/state", "experiments:"]
     for entry_id, config in entries.items():
         lines += [f"  - id: {entry_id}", f"    config: {config}"]
         if cwd is not None and entry_id in cwd:
             lines.append(f"    cwd: {cwd[entry_id]}")
         if visible_params is not None and entry_id in visible_params:
             value = visible_params[entry_id]
-            if isinstance(value, list):
+            if isinstance(value, list) and value:
                 lines.append("    visible_params:")
                 lines.extend(f"      - {item}" for item in value)
             else:
@@ -303,7 +311,7 @@ def make_run_handle(
     run_id: str,
     experiment_id: str = "exp",
     config_sha256: str = "0" * 64,
-    config_path: str = "/exp.yaml",
+    config_path: str | None = None,
     pid: int | None = None,
     starttime: int | None = None,
     launch_state: RunLaunchState = "spawned",
@@ -318,8 +326,8 @@ def make_run_handle(
     :param str run_id: Run identifier.
     :param str experiment_id: Catalog experiment identifier.
     :param str config_sha256: Configuration digest the handle pins.
-    :param str config_path: Absolute cataloged config file, whose directory the snapshot's
-        relative paths resolve against.
+    :param str | None config_path: Cataloged file naming the artifact root, or None for
+        an isolated handle with no backing config.
     :param int | None pid: Runner PID, or this process when ``None``.
     :param int | None starttime: Runner start time, or the one read from ``/proc`` when ``None``.
     :param RunLaunchState launch_state: ``launching`` records no process identity at all.
@@ -350,7 +358,10 @@ def make_run_handle(
         run_id=run_id,
         experiment_id=experiment_id,
         config_sha256=config_sha256,
-        config_path=config_path,
+        config_path=config_path or "/exp.yaml",
+        artifact_root=(
+            _artifact_root_identity(load_experiment(config_path)) if config_path else "/runs/exp"
+        ),
         pid=process_id,
         pgid=process_group_id,
         pid_starttime=process_starttime,
@@ -469,19 +480,23 @@ def runner_main(argv: list[str], *, cwd: Path | None = None) -> int:
     """
     original = Path.cwd()
     # Launch descriptors given in ``argv`` come later, so they override these.
-    launch = acknowledged_launch()[0]
+    launch, (_ready, _ack, lease) = acknowledged_launch()
     with restored_signal_ownership():
         try:
             return mcp_runner.main([*launch, *argv, "--cwd", str(original if cwd is None else cwd)])
         finally:
             os.chdir(original)
+            # A runner process holds its lease until it exits; this one returns instead.
+            with contextlib.suppress(OSError):
+                os.close(lease)
 
 
 def acknowledged_launch() -> tuple[list[str], tuple[int, int, int]]:
     """Open the launch descriptors of a runner no server spawned.
 
     Readiness goes to ``/dev/null`` and the acknowledgement is already written, so the
-    runner's launch handshake returns at once and closes all three.
+    runner's launch handshake returns at once and closes both pipes; the runner keeps the
+    lease, a ``/dev/null`` descriptor here, until it exits.
 
     :return tuple[list[str], tuple[int, int, int]]: The runner arguments naming the
         descriptors, and the descriptors for a spawn's ``pass_fds``.
@@ -548,19 +563,16 @@ def write_run_status(store: RunStore, run_id: str, **payload: object) -> None:
     write_status_file(store.status_path(run_id), full_payload)
 
 
-def write_runner_heartbeat(store: RunStore, run_id: str, *, age_seconds: float = 0.0) -> Path:
-    """Create a run's heartbeat as its runner does, last refreshed ``age_seconds`` ago.
+def hold_runner_lease(store: RunStore, run_id: str) -> IO[str]:
+    """Create a run's lease and hold it as its live runner does, until the handle is closed.
 
     :param RunStore store: Store owning the run.
-    :param str run_id: Run whose heartbeat is written.
-    :param float age_seconds: How long before now the runner last refreshed it.
-    :return Path: The heartbeat path.
+    :param str run_id: Run whose lease is held.
+    :return IO[str]: The open lease; closing it is the runner's exit.
     """
-    path = store.heartbeat_path(run_id)
-    open_private_text(path, "w").close()
-    refreshed = time.time() - age_seconds
-    os.utime(path, (refreshed, refreshed))
-    return path
+    lease = open_lock_file(store.launch_lease_path(run_id))
+    assert try_flock(lease)
+    return lease
 
 
 def _stage_run(
@@ -599,9 +611,12 @@ def stage_dead_run(
     allow_cancel: bool = False,
     pid_namespace: str | None = None,
     boot_id: str | None = None,
+    claimed: bool = False,
 ) -> RunHandle:
     """Persist a spawned run of ``config`` whose runner has exited, as recover-run finds it.
 
+    ``claimed`` binds the tree and creates the run's generation directory, as a runner that
+    died after its claim leaves them, for recovery that opens the tree where the run launched.
     ``pid_namespace`` records another PID namespace, or this process's own when ``None``;
     ``boot_id`` records another host boot, or the current one when ``None``.
     """
@@ -615,9 +630,22 @@ def stage_dead_run(
         pid_namespace=pid_namespace,
         boot_id=boot_id,
     )
+    if claimed:
+        claim_run_generation(handle)
     if cleanup_uncertain:
         store.mark_cleanup_uncertain(handle)
     return handle
+
+
+def claim_run_generation(handle: RunHandle) -> None:
+    """Bind the run's tree and create its generation directory, as the runner's claim does.
+
+    :param RunHandle handle: The run whose generation is claimed.
+    """
+    experiment = load_experiment(Path(handle.config_path))
+    assert isinstance(experiment, Experiment)
+    mark_current_format(experiment)
+    _generation_dir(Path(handle.artifact_root), handle.run_id).mkdir(parents=True, exist_ok=True)
 
 
 def stage_live_run(
@@ -660,6 +688,10 @@ class PopenCapture(TypedDict, total=False):
 
 
 def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
+    # The MCP SDK subscripts subprocess.Popen in annotations it evaluates at import, so a later
+    # call_mcp_tool must not be its first import while Popen is patched.
+    with contextlib.suppress(ImportError):
+        importlib.import_module("mcp")
     captured: PopenCapture = {}
 
     class DummyProc:

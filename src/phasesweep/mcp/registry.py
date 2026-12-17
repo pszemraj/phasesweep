@@ -1,7 +1,7 @@
 """Load an operator-authored experiment catalog.
 
-An invalid entry fails alone and is kept in :attr:`Registry.failures`; launches stay
-refused until every entry validates.
+An invalid entry fails alone and is kept in :attr:`Registry.failures`, where it refuses
+only the tools called for its own id.
 """
 
 from __future__ import annotations
@@ -13,52 +13,61 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from phasesweep.config.common import ConfigInt, _validate_safe_name
+from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
 from phasesweep.config.io import (
+    ConfigError,
     describe_validation_error,
     load_experiment_bytes,
     load_yaml_mapping,
 )
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.locking import (
+    BUSY_PROBE_ERRORS,
+    BUSY_PROBE_FAILED,
+    probe_launch_locks,
+    unwritable_launch_directory,
+)
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.study_policy import _require_launch_target
-from phasesweep.errors import operator_step
+from phasesweep.errors import PhaseSweepError, operator_step
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
+    CatalogAliasError,
     CatalogEntryInvalidError,
     CatalogError,
-    RunCapacityUnknownError,
+    RunStateUnknownError,
     StateDirChangedError,
     UnknownExperimentError,
 )
 from phasesweep.mcp.runs import (
     _MAX_RUN_ID_LENGTH,
     FRESH_STATE_DIR_STEP,
+    DamagedStateError,
     RunStore,
     UnsupportedStateFormatError,
+    ends_like_minted_run_id,
 )
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
-    UnsafePrivatePathError,
     file_sha256,
     journal_file_path,
     require_supported_runtime,
-    storage_locator,
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
-from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
+from phasesweep.runtime.reaper import (
+    READABLE_PID_NAMESPACE_STEP,
+    read_pid_namespace,
+    read_proc_starttime,
+)
 from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
-VisibleParamsPolicy: TypeAlias = Literal["none", "all"] | list[str]
-
-_STATE_DIR_STEP = "set state_dir to a writable directory path (owner-only; not a file or symlink)"
+_STATE_DIR_STEP = "set state_dir to a directory path this user can write, not a file"
 
 
 def require_supported_mcp_host() -> None:
@@ -81,7 +90,7 @@ def require_supported_mcp_host() -> None:
     if read_pid_namespace() is None:
         raise CatalogError(
             "the phasesweep MCP server cannot read its own PID namespace",
-            suggestion="run the MCP server where its own host PID namespace can be read",
+            suggestion=READABLE_PID_NAMESPACE_STEP,
         )
 
 
@@ -124,14 +133,20 @@ class _Entry(_CatalogModel):
 
         :param str value: Operator-authored catalog id.
         :return str: The validated id.
-        :raises ValueError: If the id is not ``[A-Za-z0-9_-]+`` or the run ids minted from it
-            would be longer than a run id may be.
+        :raises ValueError: If the id is not ``[A-Za-z0-9_-]+``, the run ids minted from it
+            would be longer than a run id may be, or it ends like a minted run id.
         """
         limit = _MAX_RUN_ID_LENGTH - len(RunStore.new_run_id(""))
         if len(_validate_safe_name("catalog id", value)) > limit:
             raise ValueError(
                 f"catalog id {value!r} has {len(value)} characters, but at most {limit} fit in "
                 "the run ids minted from it; shorten the id"
+            )
+        if ends_like_minted_run_id(value):
+            # Tools read a reference equal to a catalog id as that experiment's sweep on disk.
+            raise ValueError(
+                f"catalog id {value!r} ends in '-' and 32 hex digits, as the run ids minted "
+                "for every entry do, so a tool could not tell it from a run id; rename it"
             )
         return value
 
@@ -157,7 +172,6 @@ class _Catalog(_CatalogModel):
     """Top-level catalog file: a server state dir plus one or more entries."""
 
     state_dir: Path
-    max_concurrent_runs: ConfigInt = Field(default=1, ge=1)
     experiments: list[_Entry] = Field(min_length=1)
 
 
@@ -171,13 +185,42 @@ class RegisteredExperiment:
     id: str
     config_path: Path  # absolute, frozen at load
     cwd: Path  # absolute, frozen at load
+    _config_source: Path
+    _cwd_source: Path
     config_sha256: str
     experiment: Experiment
+    artifact_root: str  # Resolved when checking for catalog aliases.
+    journal: Path
     description: str
     allow_launch: bool
     allow_cancel: bool
     allow_from_phase: bool
     visible_params: VisibleParamsPolicy
+
+    def paths_unchanged(self) -> bool:
+        """Check the catalog's paths even when a link's new target has identical bytes.
+
+        :return bool: Whether both paths still name the loaded locations.
+        """
+        return (
+            self._config_source.resolve() == self.config_path
+            and self._cwd_source.resolve() == self.cwd
+        )
+
+    def namespaces_unchanged(self) -> bool:
+        """Check that this entry still addresses the tree and study checked for aliases.
+
+        :return bool: False if either path moved or can no longer be resolved.
+        """
+        try:
+            storage = self.experiment.resolved_storage
+            return (
+                _artifact_root_identity(self.experiment) == self.artifact_root
+                and storage is not None
+                and journal_file_path(storage) == self.journal
+            )
+        except (OSError, RuntimeError):
+            return False
 
     @property
     def phase_names(self) -> list[str]:
@@ -275,14 +318,14 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
                     if record.run_id is None or not store.is_pre_spawn_orphan(record.run_id)
                 }
             if blocking:
-                raise CatalogError(str(RunCapacityUnknownError(blocking)))
+                raise CatalogError(str(RunStateUnknownError(blocking)))
     except UnsupportedStateFormatError as exc:
         raise CatalogError(
             f"state_dir is not usable: {exc}", suggestion=FRESH_STATE_DIR_STEP
         ) from exc
     except ValueError as exc:
         raise CatalogError(f"state_dir is not usable: {resolved}: {exc}") from exc
-    except (UnsafeLockPathError, UnsafePrivatePathError) as exc:
+    except (UnsafeLockPathError, DamagedStateError) as exc:
         # These name their own path, and a damaged layout carries its restore step.
         raise CatalogError(
             f"state_dir is not usable: {exc}",
@@ -328,7 +371,8 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
         config cannot be parsed, its storage is not persistent, or the ID would mint an
         MLflow generation ID too long to publish.
     """
-    cfg_path = _resolve_catalog_relative_path(base, entry.config, label=f"{entry.id!r}: config")
+    config_source = base / entry.config.expanduser()
+    cfg_path = config_source.resolve()
     if not cfg_path.is_file():
         raise CatalogError(
             f"{entry.id!r}: config not found: {cfg_path}",
@@ -337,9 +381,8 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
                 "resolves against the catalog's directory"
             ),
         )
-    cwd = _resolve_catalog_relative_path(
-        base, entry.cwd if entry.cwd is not None else cfg_path.parent, label=f"{entry.id!r}: cwd"
-    )
+    cwd_source = base / entry.cwd.expanduser() if entry.cwd is not None else cfg_path.parent
+    cwd = cwd_source.resolve()
     if not cwd.is_dir():
         raise CatalogError(
             f"{entry.id!r}: cwd is not an existing directory: {cwd}",
@@ -357,10 +400,13 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
             f"{entry.id!r}: invalid config {cfg_path}: {detail}", suggestion=invalid_config_fix
         ) from exc
     except ValueError as exc:
+        # A parse error already leads with the file it read, which this message names once.
+        detail = str(exc).removeprefix(f"{cfg_path}: ")
         raise CatalogError(
-            f"{entry.id!r}: invalid config {cfg_path}: {exc}", suggestion=invalid_config_fix
+            f"{entry.id!r}: invalid config {cfg_path}: {detail}", suggestion=invalid_config_fix
         ) from exc
-    if not config.persistent:
+    storage = config.resolved_storage
+    if storage is None:
         raise CatalogError(
             f"{entry.id!r}: storage must be persistent",
             suggestion="set storage: auto (a ledger at <workdir>/<experiment>/study.journal)",
@@ -382,8 +428,12 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
         id=entry.id,
         config_path=cfg_path,
         cwd=cwd,
+        _config_source=config_source,
+        _cwd_source=cwd_source,
         config_sha256=config_sha256,
         experiment=config,
+        artifact_root=_artifact_root_identity(config),
+        journal=journal_file_path(storage),
         description=entry.description,
         allow_launch=entry.allow.launch,
         allow_cancel=entry.allow.cancel,
@@ -392,16 +442,16 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
     )
 
 
-def _alias_refusal(other: str, entry_id: str, kind: str, namespace: str) -> CatalogError:
+def _alias_refusal(other: str, entry_id: str, kind: str, namespace: str) -> CatalogAliasError:
     """Build the refusal for two catalog ids that resolve to one engine namespace.
 
     :param str other: Catalog id that already governs the namespace.
     :param str entry_id: Catalog id that resolves to the same one.
     :param str kind: What the namespace names, for example ``study``.
     :param str namespace: The shared namespace.
-    :return CatalogError: The refusal, for the caller to raise.
+    :return CatalogAliasError: The refusal, for the caller to raise.
     """
-    return CatalogError(
+    return CatalogAliasError(
         f"catalog ids {other!r} and {entry_id!r} resolve to the same {kind} namespace "
         f"({namespace})",
         suggestion=(
@@ -414,7 +464,7 @@ def _alias_refusal(other: str, entry_id: str, kind: str, namespace: str) -> Cata
 def _claim_catalog_entry_identity(
     loaded: RegisteredExperiment,
     namespace_owners: dict[str, str],
-    storage_owners: dict[str, str],
+    storage_owners: dict[tuple[Path, str], str],
 ) -> None:
     """Claim one entry's engine namespaces, rejecting aliases across catalog ids.
 
@@ -422,22 +472,20 @@ def _claim_catalog_entry_identity(
 
     :param RegisteredExperiment loaded: Validated catalog entry to claim.
     :param dict[str, str] namespace_owners: Catalog ids keyed by output namespace.
-    :param dict[str, str] storage_owners: Catalog ids keyed by Optuna study namespace.
-    :raises CatalogError: If another catalog id already governs either namespace.
+    :param dict[tuple[Path, str], str] storage_owners: Catalog ids keyed by Optuna study namespace.
+    :raises CatalogAliasError: If another catalog id already governs either namespace.
     """
-    namespace = _artifact_root_identity(loaded.experiment)
+    namespace = loaded.artifact_root
     other = namespace_owners.get(namespace)
     if other is not None:
         raise _alias_refusal(other, loaded.id, "experiment output", namespace)
 
-    storage = loaded.experiment.resolved_storage
-    if storage is not None:
-        storage_key = f"{storage_locator(storage)}::{loaded.experiment.experiment}"
-        other = storage_owners.get(storage_key)
-        if other is not None:
-            study = f"{loaded.experiment.experiment!r} on {journal_file_path(storage)}"
-            raise _alias_refusal(other, loaded.id, "study", study)
-        storage_owners[storage_key] = loaded.id
+    storage_key = (loaded.journal, loaded.experiment.experiment)
+    other = storage_owners.get(storage_key)
+    if other is not None:
+        study = f"{loaded.experiment.experiment!r} on {loaded.journal}"
+        raise _alias_refusal(other, loaded.id, "study", study)
+    storage_owners[storage_key] = loaded.id
     namespace_owners[namespace] = loaded.id
 
 
@@ -446,6 +494,7 @@ class CatalogCheckEntry:
     """Operator-facing validation verdict for one catalog entry.
 
     ``trainer_cwd`` is set only for an entry that loaded; ``actions`` is set for every entry.
+    ``alias`` marks an entry refused for sharing another id's engine namespace.
     """
 
     experiment_id: str
@@ -453,6 +502,7 @@ class CatalogCheckEntry:
     suggestion: str | None = None
     actions: tuple[str, ...] = ()
     trainer_cwd: Path | None = None
+    alias: bool = False
 
     @property
     def ok(self) -> bool:
@@ -465,17 +515,23 @@ class CatalogCheckEntry:
 
 @dataclass(frozen=True)
 class CatalogCheckReport:
-    """Operator-facing validation verdicts for a whole catalog."""
+    """Operator-facing validation verdicts for a whole catalog.
+
+    ``state_dir_error`` and ``state_dir_suggestion`` are set when the state directory or its run
+    records failed the probe, which runs whatever the entries' verdicts.
+    """
 
     entries: tuple[CatalogCheckEntry, ...]
+    state_dir_error: str | None = None
+    state_dir_suggestion: str | None = None
 
     @property
     def ok(self) -> bool:
-        """Whether the catalog and its launch-enabled trainer paths passed the checks.
+        """Whether the catalog, its state directory and its launch-enabled trainer paths passed.
 
-        :return bool: True when every entry passed validation.
+        :return bool: True when every entry passed validation and the state directory is usable.
         """
-        return all(entry.ok for entry in self.entries)
+        return self.state_dir_error is None and all(entry.ok for entry in self.entries)
 
 
 def _load_catalog_entries(
@@ -496,7 +552,7 @@ def _load_catalog_entries(
     seen: set[str] = set()
     # Catalog IDs cannot share an engine namespace or storage identity.
     namespace_owners: dict[str, str] = {}
-    storage_owners: dict[str, str] = {}
+    storage_owners: dict[tuple[Path, str], str] = {}
     for entry in catalog.experiments:
         allow = entry.allow
         granted = (
@@ -522,6 +578,24 @@ def _load_catalog_entries(
                         raise CatalogError(
                             f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
                         ) from exc
+                    # The same probe a dry run reports, since a launch would refuse on it.
+                    try:
+                        probe_launch_locks(registered.experiment)
+                    except BUSY_PROBE_ERRORS as exc:
+                        raise CatalogError(
+                            f"{entry.id!r}: {BUSY_PROBE_FAILED % exc}",
+                            suggestion=(
+                                operator_step(exc) if isinstance(exc, PhaseSweepError) else None
+                            ),
+                        ) from exc
+                    try:
+                        unwritable = unwritable_launch_directory(registered.experiment)
+                    except ConfigError as exc:
+                        raise CatalogError(f"{entry.id!r}: {exc}") from exc
+                    if unwritable is not None:
+                        raise CatalogError(
+                            f"{entry.id!r}: {unwritable}", suggestion=operator_step(unwritable)
+                        )
                 # Last, so a refused entry leaves its namespaces to a later valid one.
                 _claim_catalog_entry_identity(registered, namespace_owners, storage_owners)
         except CatalogError as exc:
@@ -531,6 +605,7 @@ def _load_catalog_entries(
                     error=str(exc),
                     suggestion=exc.suggestion,
                     actions=actions,
+                    alias=isinstance(exc, CatalogAliasError),
                 )
             )
             continue
@@ -541,21 +616,25 @@ def _load_catalog_entries(
 
 
 def check_catalog(catalog_path: Path) -> CatalogCheckReport:
-    """Validate all catalog entries and report each verdict.
+    """Validate all catalog entries, then provision and probe the state directory.
 
-    If every entry passes, provision and probe the state directory and check for run records
-    that block launches. Catalog-level schema, file and state failures raise :class:`CatalogError`.
+    The probe needs nothing from the entries, so it runs beside a failed entry and one check
+    reports both, as server startup would meet them. It checks for unreadable or orphaned run
+    records, not for a recorded run that still needs ``mcp recover-run``.
 
     :param Path catalog_path: Path to the operator-authored catalog YAML.
-    :return CatalogCheckReport: One verdict per catalog entry, in catalog order.
+    :raises CatalogError: The host is unsupported or the catalog file cannot be read or validated.
+    :return CatalogCheckReport: One verdict per catalog entry, in catalog order, and the state
+        directory's failure, if any.
     """
     require_supported_mcp_host()
     catalog, base, _catalog_sha256 = _parse_catalog(catalog_path)
     _, verdicts = _load_catalog_entries(catalog, base, check_trainers=True)
-    report = CatalogCheckReport(entries=verdicts)
-    if report.ok:
+    try:
         _prepare_state_dir(base, catalog.state_dir, check_runs=True)
-    return report
+    except CatalogError as exc:
+        return CatalogCheckReport(verdicts, str(exc), exc.suggestion)
+    return CatalogCheckReport(verdicts)
 
 
 @dataclass(frozen=True, eq=False)
@@ -563,9 +642,10 @@ class Registry:
     """Loaded catalog, including failures retained for retry and cancellation."""
 
     state_dir: Path
-    max_concurrent_runs: int
     catalog_path: Path
     catalog_sha256: str
+    _catalog_base: Path
+    _state_dir_source: Path
     failures: tuple[CatalogCheckEntry, ...]
     _cancellable_failed_ids: frozenset[str]
     _items: dict[str, RegisteredExperiment]
@@ -631,29 +711,38 @@ class Registry:
         return cls(
             state_dir=state_dir,
             _items=items,
-            max_concurrent_runs=catalog.max_concurrent_runs,
             catalog_path=catalog_path.absolute(),
             catalog_sha256=catalog_sha256,
+            _catalog_base=base,
+            _state_dir_source=base / catalog.state_dir.expanduser(),
             failures=failures,
             _cancellable_failed_ids=frozenset(failed_ids - deny_cancel),
         )
 
     def unchanged_on_disk(self) -> bool:
-        """Whether the catalog file and every config it lists still hold the loaded bytes.
+        """Whether catalog bytes, config bytes and the roots checked for aliases still match.
 
         A registry with failed entries is never unchanged, so a fix that changes no file,
         such as creating a missing ``cwd``, is still noticed.
 
-        :return bool: True when every entry loaded and no current digest differs from the
-            one recorded at load.
+        :return bool: True when every entry loaded and its digests and root still match.
         """
         if self.failures:
             return False
         try:
-            return file_sha256(self.catalog_path) == self.catalog_sha256 and all(
-                file_sha256(item.config_path) == item.config_sha256 for item in self._items.values()
+            if (
+                self.catalog_path.resolve().parent != self._catalog_base
+                or self._state_dir_source.resolve() != self.state_dir
+                or file_sha256(self.catalog_path) != self.catalog_sha256
+            ):
+                return False
+            return all(
+                item.paths_unchanged()
+                and file_sha256(item.config_path) == item.config_sha256
+                and item.namespaces_unchanged()
+                for item in self._items.values()
             )
-        except OSError:
+        except (OSError, RuntimeError):
             return False
 
     def get(self, experiment_id: str) -> RegisteredExperiment:
@@ -661,16 +750,31 @@ class Registry:
 
         :param str experiment_id: Agent-visible catalog id.
         :return RegisteredExperiment: Validated registry entry for the id.
-        :raises CatalogEntryInvalidError: If the catalog has an entry with that id that failed
-            to load.
+        :raises CatalogEntryInvalidError: If the entry failed to load or its root or journal moved.
         :raises UnknownExperimentError: If no catalog entry has that id.
         """
         if any(failure.experiment_id == experiment_id for failure in self.failures):
             raise CatalogEntryInvalidError(experiment_id)
         try:
-            return self._items[experiment_id]
+            entry = self._items[experiment_id]
         except KeyError:
             raise UnknownExperimentError(experiment_id) from None
+        # A refused reload still serves the previous registry. Its permissions apply
+        # only to the namespaces that passed the alias check.
+        if not entry.namespaces_unchanged():
+            raise CatalogEntryInvalidError(experiment_id)
+        return entry
+
+    @property
+    def alias_failures(self) -> tuple[CatalogCheckEntry, ...]:
+        """Return the failures that refuse the whole catalog: entries sharing another id's namespace.
+
+        Catalog order decides which of two aliased ids fails, so a later edit can move the
+        failure onto an entry with a live run; every launch waits for the operator's fix.
+
+        :return tuple[CatalogCheckEntry, ...]: The alias failures, in catalog order.
+        """
+        return tuple(failure for failure in self.failures if failure.alias)
 
     def failed_entry_allows_cancel(self, experiment_id: str) -> bool:
         """Return whether every catalog entry with this failed id still declares ``allow.cancel``.
@@ -689,6 +793,7 @@ class Registry:
         """Path-free catalog listing for ``list_experiments``.
 
         :param bool launch_refused: The server refuses every launch, so no entry offers one.
+            An entry that failed to load is left out; the catalog status names it.
         :return list[JsonValue]: Agent-visible summary objects without paths, commands,
             storage URLs, or env values.
         """

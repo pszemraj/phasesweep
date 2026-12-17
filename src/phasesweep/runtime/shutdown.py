@@ -145,8 +145,49 @@ _main_thread_defer_depth = 0
 # launches, or register a child the snapshot includes. Reset at the next run.
 _servicing_signum: int | None = None
 
+# The handler raises in whatever frame the signal interrupted, and some frames discard what they
+# raise (a pydantic validation callback, a finalizer). A shutdown raised while no run is under
+# way is kept here until the next run's start raises it again instead of training.
+_owed_shutdown: ShutdownCleanupReport | None = None
+
+
+@dataclass
+class _ParallelShutdown:
+    """Cleanup evidence to raise once the main thread has joined the workers."""
+
+    report: ShutdownCleanupReport | None = None
+
+
+_parallel_shutdown: _ParallelShutdown | None = None
+
 # Wake worker waits after ``_servicing_signum`` is set.
 _shutdown_wakers: list[Callable[[], None]] = []
+
+
+@contextlib.contextmanager
+def defer_parallel_shutdown_exit(n_jobs: int) -> Iterator[None]:
+    """Stop children immediately but let the parallel scheduler release its locks.
+
+    Raising inside a wait can leave a future locked by the main thread while it
+    joins the very worker that needs the lock to finish. The trial callback stops
+    scheduling and the main thread raises with the handler's original report.
+
+    :param int n_jobs: Number of jobs passed to the optimizer.
+    :return Iterator[None]: Context for one optimization batch.
+    :raises PhaseSweepShutdown: A shutdown was handled during the batch.
+    """
+    global _parallel_shutdown
+    if n_jobs == 1 or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = _ParallelShutdown()
+    try:
+        _parallel_shutdown = pending
+        yield
+    finally:
+        _parallel_shutdown = None
+        if pending.report is not None:
+            raise PhaseSweepShutdown(pending.report.signum, pending.report)
 
 
 def signal_name(signum: int) -> str:
@@ -228,12 +269,13 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
 
     Never call ``proc.wait()`` here: its interrupted waitpid lock is non-reentrant. A critical
     section records the signal for its exit checkpoint; a concurrent invocation just returns.
+    An exit raised while no run's scope is open is also owed to the next run's start.
 
     :param int signum: Shutdown signal number.
     :param FrameType | None _frame: Unused frame required by the signal handler protocol.
-    :raises PhaseSweepShutdown: when not deferred and cleanup is not already running.
+    :raises PhaseSweepShutdown: When neither cleanup nor the exit is deferred.
     """
-    global _deferred_shutdown_signum, _servicing_signum
+    global _deferred_shutdown_signum, _owed_shutdown, _servicing_signum
 
     # A second signal must not re-enter registry locks or replace the first
     # handler's cleanup evidence.
@@ -297,6 +339,20 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
                 uncertain,
             )
 
+        if _parallel_shutdown is not None:
+            first = _parallel_shutdown.report
+            if first is not None:
+                # A repeated signal finds the groups already stopped, so it adds to the first
+                # handler's evidence and never replaces it.
+                report = ShutdownCleanupReport(
+                    signum=first.signum,
+                    cleanup_confirmed=first.cleanup_confirmed and cleanup_confirmed,
+                    child_pgids=tuple(dict.fromkeys((*first.child_pgids, *pgids))),
+                )
+            _parallel_shutdown.report = report
+            return
+        if _scope_depth == 0:
+            _owed_shutdown = report
         raise PhaseSweepShutdown(signum, report)
     finally:
         _shutdown_handler_lock.release()
@@ -307,7 +363,8 @@ def _unblock_shutdown_signals() -> None:
     signal.pthread_sigmask(signal.SIG_UNBLOCK, _owned_shutdown_signals())
 
 
-# Main-thread ownership state.
+# Ownership state. ``_scope_depth`` counts open run scopes under either kind of ownership, so the
+# handler can tell a shutdown inside a run from one before it.
 _process_lifetime_owner = False
 _scope_depth = 0
 
@@ -370,27 +427,37 @@ def _restore_host_signal_state(
 
 @contextlib.contextmanager
 def signal_handler_scope() -> Iterator[None]:
-    """Temporarily own shutdown signals for one outermost main-thread run.
+    """Own shutdown signals for one run, temporarily unless ownership is process-lifetime.
 
     Nested calls share ownership; process-lifetime ownership skips installation and restoration.
+    The outermost entry starts the run with no shutdown under way, or raises one owed from before.
 
+    :raises PhaseSweepShutdown: A shutdown raised while no run was under way is owed to this one.
     :raises SignalOwnershipUnavailableError: when off the main thread without lifetime ownership.
     :return Iterator[None]: Context for the run whose children require shutdown cleanup.
     """
-    global _scope_depth, _servicing_signum
+    global _owed_shutdown, _scope_depth, _servicing_signum
 
-    if _scope_depth == 0:
-        # A new outermost run starts with no shutdown under way.
-        _servicing_signum = None
     on_main_thread = threading.current_thread() is threading.main_thread()
+    if not (_process_lifetime_owner or on_main_thread):
+        raise SignalOwnershipUnavailableError(_INSTALL_FROM_MAIN_THREAD)
+    if _scope_depth == 0:
+        owed, _owed_shutdown = _owed_shutdown, None
+        if owed is not None:
+            # The frame it was raised in may have discarded it, so this run starts nothing. The
+            # recorded report keeps its cleanup evidence and prints no second interrupt line.
+            raise PhaseSweepShutdown(owed.signum, owed)
+        # A shutdown serviced inside an earlier run that has ended does not stop this one.
+        _servicing_signum = None
     if _process_lifetime_owner:
         if on_main_thread:
             install_signal_handlers()
-        yield
+        _scope_depth += 1
+        try:
+            yield
+        finally:
+            _scope_depth -= 1
         return
-
-    if not on_main_thread:
-        raise SignalOwnershipUnavailableError(_INSTALL_FROM_MAIN_THREAD)
 
     if _scope_depth > 0:
         _scope_depth += 1
@@ -452,13 +519,19 @@ def defer_shutdown_signals() -> Iterator[None]:
 def service_pending_shutdown() -> None:
     """Deliver a deferred shutdown signal before starting new work.
 
+    It raises in this checkpoint's caller, which receives the exit, so the next run owes nothing.
+
     :raises PhaseSweepShutdown: when a signal is pending and no critical section is open.
     """
-    global _deferred_shutdown_signum
+    global _deferred_shutdown_signum, _owed_shutdown
     signum = _deferred_shutdown_signum
     _deferred_shutdown_signum = None
     if signum is not None:
-        _shutdown_handler(signum, None)
+        try:
+            _shutdown_handler(signum, None)
+        except PhaseSweepShutdown:
+            _owed_shutdown = None
+            raise
 
 
 @dataclass

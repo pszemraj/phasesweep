@@ -25,7 +25,7 @@ _BRACKETS = re.compile(r"\[[^\]]*\]")
 _TAG = re.compile(r"\[type=[^\]]*\]")
 _TAG_NAME = re.compile(r"\[type=([^\]]*)\]")
 _MAP_KEY = "<key>"
-_DOC_URL = re.compile(r"https://github\.com/pszemraj/phasesweep/blob/[^/]+/")
+_DOC_ROOT = re.compile(r"(?:\.\./)+(?=docs/)")
 
 
 @dataclass(frozen=True)
@@ -318,14 +318,14 @@ def _editable_install() -> bool:
 
 
 def pin_documentation_links(text: str) -> str:
-    """Pin release documentation; use main for editable and development installs.
+    """Resolve checkout-relative guide links for use outside the repository.
 
-    :param str text: Packaged text containing project documentation URLs.
+    :param str text: Packaged text containing relative paths to the guides.
     :return str: Text with release-tag URLs, or main when no published revision is known.
     """
     released = re.fullmatch(r"\d+\.\d+\.\d+", __version__) is not None
     ref = f"v{__version__}" if released and not _editable_install() else "main"
-    return _DOC_URL.sub(
+    return _DOC_ROOT.sub(
         f"https://github.com/pszemraj/phasesweep/blob/{ref}/",
         text,
     )
@@ -441,7 +441,7 @@ def lookup(key: str) -> tuple[ReferenceEntry, ...]:
 
 
 def closest(key: str) -> tuple[str, ...]:
-    """Suggest up to three documented keys for a key that matched nothing, trying keys ending in its segments (``inherit_env``) before misspellings.
+    """Suggest up to three documented keys, trying suffixes and misplaced top-level keys or headings before misspellings.
 
     :param str key: The unmatched key as the user typed it.
     :return tuple[str, ...]: Distinct documented keys without variant tags, best first.
@@ -457,6 +457,12 @@ def closest(key: str) -> tuple[str, ...]:
         if len(segments) >= len(query) and segments[-len(query) :] == query
     ]
     if not ranked:
+        # A shared prefix can crowd out the intended key, e.g. phases[].observations
+        # looks closer to unrelated phase controls than to the index's Observations section.
+        for entry in top_level_entries():
+            if query[-1].casefold() in (entry.path, entry.section.casefold()):
+                ranked.append(_segments(entry.path))
+                break
         joined = {".".join(segments): segments for segments in by_segments}
         ranked.extend(
             joined[name]
@@ -476,13 +482,52 @@ def closest(key: str) -> tuple[str, ...]:
     return tuple(suggestions[:limit])
 
 
+def closest_for_unknown(loc: Sequence[int | str]) -> str | None:
+    """Name the documented key an unknown config key most likely meant: the same name at another level, or a near spelling.
+
+    A suggestion that only shares the unknown key's parent says nothing about the key itself, so
+    the suggested key's own name has to resemble it.
+
+    :param Sequence[int | str] loc: Pydantic ``loc`` of an unknown-key error.
+    :return str | None: One documented key as a user types it, or None when none ends in a similar name.
+    """
+    if not loc:
+        return None
+    name = str(loc[-1])
+    for key in closest(".".join(str(part) for part in loc)):
+        if difflib.get_close_matches(name, [_segments(key)[-1]], n=1, cutoff=0.75):
+            return key
+    return None
+
+
+def _with_variant_heads(entries: tuple[ReferenceEntry, ...]) -> tuple[ReferenceEntry, ...]:
+    """Put each variant's ``type`` entry above the first of its fields that ``entries`` holds without it.
+
+    A variant's opening comment, which describes it and states what it requires, sits on its ``type`` entry.
+
+    :param tuple[ReferenceEntry, ...] entries: Matching entries in file order.
+    :return tuple[ReferenceEntry, ...]: The entries, each variant's ``type`` entry once, in file order.
+    """
+    by_path = {entry.path: entry for entry in packaged_reference().entries}
+    shown = {entry.path for entry in entries}
+    out: list[ReferenceEntry] = []
+    for entry in entries:
+        for marker in _TAG.finditer(entry.path):
+            head = by_path.get(f"{entry.path[: marker.end()]}.type")
+            if head is not None and head.path not in shown:
+                out.append(head)
+                shown.add(head.path)
+        out.append(entry)
+    return tuple(out)
+
+
 def lookup_or_suggest(key: str) -> tuple[tuple[ReferenceEntry, ...], tuple[str, ...]]:
-    """Find entries for a supplied key, suggesting alternatives only on a miss.
+    """Find entries for a supplied key, with each matched variant's ``type`` entry, suggesting alternatives only on a miss.
 
     :param str key: User-typed key; an empty normalized path matches nothing.
     :return tuple[tuple[ReferenceEntry, ...], tuple[str, ...]]: Entries and suggestions.
     """
-    entries = lookup(key) if plain_path(key) else ()
+    entries = _with_variant_heads(lookup(key)) if plain_path(key) else ()
     return entries, () if entries else closest(key)
 
 

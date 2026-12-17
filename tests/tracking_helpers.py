@@ -13,11 +13,12 @@ import sys
 import threading
 import time
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
@@ -45,6 +46,9 @@ from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationOutcomeUnknownError, _capture
 from phasesweep.tracking.records import RunBinding, RunIdentity
 from tests.conftest import ManualClock, addressed_phase_study, console_script, install_manual_clock
+
+if TYPE_CHECKING:
+    from mlflow import MlflowClient
 
 # The suite opts MLflow out of usage telemetry in tests/conftest.py. The server takes the opt-out
 # whichever fixture starts first.
@@ -85,7 +89,7 @@ def migrated_mlflow_store(factory: pytest.TempPathFactory) -> Path:
     return store
 
 
-def _die_with_parent():
+def die_with_parent():
     """Ask the kernel to stop the server if the pytest process that started it dies first."""
     import ctypes
 
@@ -94,19 +98,23 @@ def _die_with_parent():
 
 
 @contextmanager
-def mlflow_http_server(tmp_path, store):
+def mlflow_http_server(
+    tmp_path: Path, store: Path, *, port: int | None = None
+) -> Iterator[tuple[str, MlflowClient, subprocess.Popen[bytes]]]:
     """Serve MLflow on a free local port, with explicit SQLite and proxied artifact storage outside the tree.
 
     :param Path tmp_path: Directory for the store copy, the artifacts and ``server.log``.
     :param Path store: A migrated store from ``migrated_mlflow_store``.
+    :param int | None port: Reuse an earlier server's port, or choose a free one.
     :return: The server's URI, a client for it and its process.
     """
     from mlflow import MlflowClient
 
     shutil.copyfile(store, tmp_path / "mlflow.db")
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
+    if port is None:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
     uri = f"http://127.0.0.1:{port}"
     with (tmp_path / "server.log").open("w") as log:
         process = subprocess.Popen(
@@ -130,7 +138,7 @@ def mlflow_http_server(tmp_path, store):
             env={**os.environ, **MLFLOW_SERVER_ENV},
             # On Linux a killed xdist worker triggers SIGTERM, which also lets the server stop its children.
             # On macOS the context manager's finally block is the only cleanup.
-            preexec_fn=_die_with_parent if sys.platform == "linux" else None,
+            preexec_fn=die_with_parent if sys.platform == "linux" else None,
         )
         try:
             stop = time.monotonic() + 45
@@ -240,8 +248,9 @@ def bind_mlflow_attempt(tmp_path: Path) -> tuple[dict[str, str | int], TrialCont
     :param Path tmp_path: The attempt directory.
     :return tuple[dict[str, str | int], TrialContext]: The binding and the attempt's context.
     """
-    binding = mlflow_binding()
     ctx = mlflow_trial_context(tmp_path)
+    # The run is recorded at the address the example configures, so a missing run is a deleted one.
+    binding = {**mlflow_binding(), "tracking_uri": ctx.mlflow_settings["tracking_uri"]}
     directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
     session.write_record(
         directory / session.EXPECTED_BINDING_FILE,
@@ -345,6 +354,12 @@ def remote_mlflow_example(tmp_path, monkeypatch):
 
     def respond(request, **kwargs):
         if request["action"] == "resolve":
+            witness = request.get("witness")
+            if witness is not None:
+                return {
+                    "experiment_id": "1",
+                    "witness_found": witness["tracking_uri"] == request["settings"]["tracking_uri"],
+                }
             return {"experiment_id": "1"}
         if request["action"] == "create":
             return {**request["binding"], "run_id": "run-" + request["binding"]["attempt_id"]}
@@ -557,13 +572,13 @@ def killed_sweep(
     return experiment, uploads, [trial.user_attrs[ATTEMPT_ID_ATTR] for trial in trials]
 
 
-def _sent(uploads, attempts):
+def attempt_finish_statuses(uploads, attempts):
     """Return the finish status of each upload to one of ``attempts``, in upload order."""
     names = {f"attempt-{attempt}" for attempt in attempts}
     return [request["finish"] for request in uploads if request["name"] in names]
 
 
-def _summaries(uploads):
+def generation_finish_statuses(uploads):
     """Return the generation and finish status of each summary-run upload, in upload order."""
     return [
         (request["projection"]["summary"]["generation_id"], request["finish"])

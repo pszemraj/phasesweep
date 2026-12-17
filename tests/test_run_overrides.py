@@ -20,7 +20,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.ledger import ValidatedLedger
-from phasesweep.engine.locking import _experiment_lock
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_config_snapshot_path,
@@ -131,6 +131,25 @@ def test_derived_run_writes_its_overrides_to_the_config_snapshot(tmp_path: Path)
         assert "smoke" in inspected.output or "trial_number: 0" in inspected.output
 
 
+_MLFLOW_BLOCK = {"tracking_uri": "http://127.0.0.1:5000", "experiment_name": "t"}
+_MLFLOW_METRIC = {"extractor": {"type": "mlflow", "metric_key": "x", "select": "last"}}
+
+
+def test_sync_tracking_refuses_a_config_without_mlflow_before_looking_for_its_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With no mlflow block and no run yet, the refusal is the one a finished run would also get."""
+    path = write_experiment(tmp_path / "sweep.yaml", workdir="absent")
+
+    assert invoke_cli_boundary(["sync-tracking", str(path)], monkeypatch) == 1
+
+    message = capsys.readouterr().err
+    assert message.startswith(
+        "phasesweep: sync-tracking needs an `mlflow` block, and this config has none.\n"
+    )
+    assert "No study directory" not in message
+
+
 @pytest.mark.parametrize("empty_directory", [False, True])
 @pytest.mark.parametrize("command", ["status", "show-winners", "sync-tracking"])
 def test_study_reads_name_the_missing_directory(
@@ -141,7 +160,11 @@ def test_study_reads_name_the_missing_directory(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Study reads refuse a missing output tree instead of inventing empty results."""
-    path = write_experiment(tmp_path / "sweep.yaml", workdir="absent")
+    # sync-tracking refuses a config without an mlflow block before it looks for the study.
+    tracked = (
+        {"mlflow": _MLFLOW_BLOCK, "metric": _MLFLOW_METRIC} if command == "sync-tracking" else {}
+    )
+    path = write_experiment(tmp_path / "sweep.yaml", workdir="absent", **tracked)
     if empty_directory:
         (tmp_path / "absent" / "t").mkdir(parents=True)
     assert invoke_cli_boundary([command, str(path)], monkeypatch) == 1
@@ -400,12 +423,13 @@ def test_show_winners_reads_unpublished_phase_results(
         live = invoke_cli(["status", str(config_path)])
         assert "Winner retained but not published" not in live.output
 
-    missing_locks = tmp_path / "missing-locks"
-    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(missing_locks))
+    # A directory where the lock file belongs makes the probe fail without creating anything.
+    unreadable_lock = _experiment_dir(experiment) / EXPERIMENT_LOCK_FILENAME
+    unreadable_lock.unlink(missing_ok=True)
+    unreadable_lock.mkdir()
     unavailable = invoke_cli(["status", str(config_path)])
     assert "Winner retained but not published" not in unavailable.output
     assert yaml.safe_load(unavailable.output) == yaml.safe_load(status.output)
-    assert not missing_locks.exists()
 
 
 @pytest.mark.integration
@@ -629,6 +653,46 @@ def test_set_bracket_addresses_a_search_space_key_that_contains_dots(
     space = experiment.phases[0].search_space
     assert list(space) == ["model.n_layers"]
     assert space["model.n_layers"].model_dump()["choices"] == [6, 8]
+
+
+@pytest.mark.parametrize(
+    ("setting", "corrected", "value"),
+    [
+        (
+            "phases[lr].fixed_overrides.optimizer.weight_decay=0.0123",
+            "phases[lr].fixed_overrides[optimizer.weight_decay]",
+            "0.0123",
+        ),
+        (
+            "phases[lr].search_space.model.n_layers.choices=[6, 8]",
+            "phases[lr].search_space[model.n_layers].choices",
+            "[6, 8]",
+        ),
+    ],
+)
+def test_set_refuses_a_dotted_trainer_key_split_into_nested_mappings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    setting: str,
+    corrected: str,
+    value: str,
+) -> None:
+    """A dotted step that would create a fixed_overrides or search_space key is refused with the bracket form.
+
+    Created there, ``optimizer`` would hold ``{weight_decay: ...}`` and replace the trainer's whole
+    ``optimizer``, dropping its ``lr``. The corrected setting the refusal prints is accepted.
+    """
+    path = _two_phase_config(tmp_path)
+
+    message = _refused(path, monkeypatch, capsys, setting)
+
+    assert f"--set '{corrected}=VALUE'" in message
+    assert value not in message
+    experiment = _derived(path, monkeypatch, f"{corrected}={value}")
+    dotted = corrected.rsplit("[", 1)[1].split("]", 1)[0]
+    phase = experiment.phases[0]
+    assert dotted in (phase.search_space if "search_space" in corrected else phase.fixed_overrides)
 
 
 @pytest.mark.parametrize(

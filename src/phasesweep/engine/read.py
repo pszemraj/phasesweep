@@ -12,26 +12,38 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
-from stat import S_ISDIR, S_ISREG
 from typing import Literal, TypeAlias
 
 import optuna
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, _validate_safe_name
 from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
-from phasesweep.engine.artifact_roots import _artifact_path_mode
+from phasesweep.engine.artifact_roots import study_started
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_reason
+from phasesweep.engine.code_state import (
+    CodeState,
+    CodeStateGroup,
+    study_code_states,
+    trial_code_state,
+)
 from phasesweep.engine.confound import _confound_summary
 from phasesweep.engine.errors import (
     PublicationAccessError,
     PublicationIntegrityError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
+    WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import (
+    _execution_identity,
     _experiment_semantic_fingerprint,
     _recorded_config_matches,
+    _recorded_trainer_directory,
+    judged_as_recorded,
+    read_trainer_directory,
+    study_recorded_root,
+    with_trainer_directory,
 )
 from phasesweep.engine.growth import recorded_growth
 from phasesweep.engine.ledger import (
@@ -39,18 +51,20 @@ from phasesweep.engine.ledger import (
     log_storage_read_failure,
     phase_trial_stats,
     read_every_phase_study,
+    refuse_missing_tree,
     resolved_ledger_path,
     validate_ledger,
 )
+from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.optuna import (
     _PhaseTrialStats,
     _trial_count_state,
     _trial_run_state,
     _trial_target,
     study_named,
+    winning_trial,
 )
 from phasesweep.engine.paths import (
-    _artifact_root_binding_path,
     _experiment_dir,
     _generation_dir,
     _generation_path,
@@ -60,9 +74,9 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.preview import replay_study_names
 from phasesweep.engine.provenance import (
-    RevisionRead,
-    _load_generation_code_revision,
+    GenerationConfig,
     _load_generation_experiment,
+    _load_generation_provenance,
 )
 from phasesweep.engine.publication import (
     PublicationPointer,
@@ -108,7 +122,9 @@ from phasesweep.engine.state import (
     _interrupted_reruns,
     _recorded_identity,
     _recorded_trial_dir,
+    _rerun_source,
     _stands_under_winner,
+    _stopped_before_launch,
     _unreplaced_attempts,
     _winning_trials,
 )
@@ -128,9 +144,9 @@ from phasesweep.evidence.models import EXTRACTOR_KINDS
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
-    float_or_none,
     json_object,
     json_required,
+    number_or_none,
 )
 
 log = logging.getLogger(__name__)
@@ -175,10 +191,13 @@ class PhaseWinnerView:
     effective_overrides: JsonObject
     gates_passed: bool | None  # None when the phase declared no gates
     incomplete: bool  # True when a wallclock timeout produced a partial winner
+    trial_dir: str | None  # Directory name relative to the phase, as for repeat members.
     source: WinnerSource | None = None
     study_name: str | None = None
     # Path-free projection of the winner's confound block.
     confound: dict[str, object] | None = None
+    # The code state the winning trial recorded at launch, ``None`` when no record shows one.
+    code_state: CodeState | None = None
     observed: dict[str, float] = field(default_factory=dict)
     # Never carries the repeat key or values.
     repeats: RepeatsSummary | None = None
@@ -274,6 +293,8 @@ class StatusCapture:
     every: Mapping[str, Sequence[optuna.Study]] = field(compare=False)
     #: Decoded winner records of the represented generation, captured before its trials.
     represented_winners: Mapping[str, Winner] = field(compare=False)
+    #: The config the pending notices judged recorded identities with (:func:`_identity_judge`).
+    identity_judge: Experiment = field(compare=False)
     #: Each phase's latest winner, when the read resolved them, else ``None``.
     latest_winners: Mapping[str, PhaseWinnerView] | None = None
 
@@ -358,6 +379,104 @@ def _capture_winners(
     return winners
 
 
+def generation_config_matches(
+    comparison: Experiment,
+    generation_id: str | None,
+    fingerprint: object,
+    *,
+    phase_count: int,
+    load: Callable[[str], GenerationConfig] | None = None,
+) -> bool | None:
+    """Compare a read's current config with the generation's producing phase prefix.
+
+    With ``execution.cwd`` unset the fingerprint holds the directory the trainer ran in, which
+    for a read would be wherever the read runs, though that changes no trial, config or winner.
+    So a read takes the directory the generation recorded; ``run`` keeps its own invocation
+    directory, where its trainer would run. A recorded directory that moved is taken as well
+    (:func:`judged_as_recorded`, beside the root the generation's own ``workdir`` named), as
+    ``run`` continues in the new one, and that directory is named as today's layout or the
+    generation's own names it, whichever its fingerprint holds (:func:`fingerprint_as_recorded`).
+
+    :param Experiment comparison: The current config.
+    :param str | None generation_id: Represented generation, if any.
+    :param object fingerprint: The recorded semantic fingerprint.
+    :param int phase_count: Number of phases in the producing plan.
+    :param Callable[[str], GenerationConfig] | None load: Snapshot loader, defaulting to the
+        current tree.
+    :return bool | None: Agreement, or unknown when a move cannot be distinguished from an edit.
+    """
+    if generation_id is None or fingerprint is None:
+        return None
+    if load is None:
+        load = partial(_load_generation_provenance, _experiment_dir(comparison))
+    try:
+        generation = load(generation_id)
+    except WinnerIntegrityError:
+        # An exact match still proves agreement without access to the artifact volume.
+        return _recorded_config_matches(comparison, fingerprint, phase_count=phase_count) or None
+    recorded = _execution_identity(generation.experiment)["cwd"]
+    if comparison.execution.cwd is None:
+        comparison = with_trainer_directory(comparison, recorded)
+    else:
+        comparison = judged_as_recorded(comparison, recorded, generation.recorded_root)
+    return _recorded_config_matches(
+        comparison, fingerprint, phase_count=phase_count, recorded_root=generation.recorded_root
+    )
+
+
+def _identity_judge(
+    experiment: Experiment,
+    latest_generation_id: str | None,
+    captured: Mapping[str, Sequence[optuna.Study]],
+) -> Experiment:
+    """Return the config a read or a prune judges each study's recorded identity with.
+
+    Neither starts a trainer, so with ``execution.cwd`` unset the directory it was started in
+    is not the trainer's. A confirmed prune under a set ``execution.cwd`` records a move in the
+    studies without replacing the generation snapshot, so their common directory is used even
+    if the old path has since been reused. Each recorded name is read beside the root its record
+    carries (:func:`read_trainer_directory`), so studies that name one directory from two roots,
+    as a move pass leaves them, share it; a name only the trainer directory could place is
+    taken as recorded, which judges that record as written.
+
+    :param Experiment experiment: The current config.
+    :param str | None latest_generation_id: The latest generation, or ``None`` before any.
+    :param Mapping[str, Sequence[optuna.Study]] captured: Studies from this read's ledger capture.
+    :return Experiment: ``experiment``, with the usable recorded directory when its own is unset.
+    """
+    if experiment.execution.cwd is not None or latest_generation_id is None:
+        return experiment
+    directories: set[str] = set()
+    for studies in captured.values():
+        for study in studies:
+            # A schema error belongs to the affected phase's own diagnostic.
+            with suppress(StudySchemaMismatchError):
+                record = _recorded_identity(study)
+                if record is not None and isinstance(
+                    cwd := _recorded_trainer_directory(record), str
+                ):
+                    directories.add(
+                        read_trainer_directory(experiment, cwd, study_recorded_root(study))
+                    )
+    if len(directories) == 1:
+        recorded = Path(directories.pop())
+    else:
+        try:
+            snapshot = _load_generation_provenance(
+                _experiment_dir(experiment), latest_generation_id
+            )
+        except WinnerIntegrityError:
+            return experiment
+        recorded = Path(
+            read_trainer_directory(
+                experiment, _execution_identity(snapshot.experiment)["cwd"], snapshot.recorded_root
+            )
+        )
+    if recorded.is_absolute() and not recorded.exists():
+        return experiment
+    return with_trainer_directory(experiment, str(recorded))
+
+
 def _represented_winners(
     experiment: Experiment,
     publication: PublicationPointer,
@@ -388,7 +507,16 @@ def _represented_winners(
     validated = publication.validated
     # ``experiment`` describes the winners; ``comparison`` judges drift.
     comparison = comparison_experiment or experiment
-    producing_config = cache(partial(_load_generation_experiment, _experiment_dir(experiment)))
+    producing_generation = cache(partial(_load_generation_provenance, _experiment_dir(experiment)))
+
+    def producing_config(generation_id: str) -> Experiment:
+        """Return a generation's producing config, loaded once per read.
+
+        :param str generation_id: The generation.
+        :return Experiment: Its config snapshot, anchored where the tree is now.
+        """
+        return producing_generation(generation_id).experiment
+
     chosen: list[PhaseWinnerView] = []
     for name in phase_names:
         view_generation = represented_generation_id
@@ -404,18 +532,19 @@ def _represented_winners(
             continue
         is_published = validated is not None and view_generation == validated.generation_id
         if is_published and validated is not None:
-            config_matches = _recorded_config_matches(
-                comparison,
-                validated.summary.get("config_fingerprint"),
-                phase_count=len(validated.phase_plan),
-            )
+            fingerprint = validated.summary.get("config_fingerprint")
+            phase_count = len(validated.phase_plan)
         else:
             producing = producing_config(view_generation)
-            config_matches = _recorded_config_matches(
-                comparison,
-                _experiment_semantic_fingerprint(producing),
-                phase_count=len(producing.phases),
-            )
+            fingerprint = _experiment_semantic_fingerprint(producing)
+            phase_count = len(producing.phases)
+        config_matches = generation_config_matches(
+            comparison,
+            view_generation,
+            fingerprint,
+            phase_count=phase_count,
+            load=producing_generation,
+        )
         # Advice needs ``experiment`` to be the winner's producing config.
         advice_matches = (
             True
@@ -448,25 +577,33 @@ def _represented_winners(
     return chosen
 
 
-def require_study(experiment: Experiment) -> None:
+def require_study(experiment: Experiment, *, reads_ledger: bool = True) -> None:
     """Require evidence of a started study at the configured artifact root.
 
+    A drive that is not mounted hides a tree that was run behind a link, or the trials of a
+    tree that still stands when its explicit journal lies there, behind a link or not. A caller
+    that reads the ledger is refused with the link or the missing journal, since an unreachable
+    journal otherwise reads as one with no trials (:func:`unreachable_launch_path`).
+
     :param Experiment experiment: Config locating the study.
-    :raises ArtifactRootConflictError: Access to the study path is denied.
+    :param bool reads_ledger: Whether the caller goes on to read the ledger; a read of the
+        publication alone needs no journal.
+    :raises ArtifactRootConflictError: Access to the study path is denied, a link on the
+        artifact root's path dangles, or the tree is missing while its journal holds trials
+        run in it (:func:`refuse_missing_tree`).
+    :raises PhaseSweepError: A link on the journal's path dangles, or the started tree's
+        journal is missing.
     :raises StudyStorageUnavailableError: No study has initialized this root.
     """
-    ledger_path = resolved_ledger_path(experiment)
-    artifact_root = _experiment_dir(experiment)
-    if not S_ISDIR(_artifact_path_mode(artifact_root)) or not any(
-        S_ISREG(_artifact_path_mode(path))
-        for path in (
-            _artifact_root_binding_path(experiment),
-            _generation_path(experiment),
-            *((ledger_path,) if ledger_path is not None else ()),
-        )
-    ):
+    started = study_started(experiment)
+    if reads_ledger or not started:
+        unreachable = unreachable_launch_path(experiment)
+        if unreachable is not None:
+            raise unreachable
+    if not started:
+        refuse_missing_tree(experiment)
         raise StudyStorageUnavailableError(
-            f"No study directory at {artifact_root} contains a started study.",
+            f"No study directory at {_experiment_dir(experiment)} contains a started study.",
             action=OperatorAction.FIX_CONFIG,
             remediation=(
                 "Use the same config and --set overrides as the run that created the study. "
@@ -529,7 +666,8 @@ def phase_winner_view(
             studies = read_every_phase_study(ledger, [phase_name])[phase_name]
     study = study_named(studies, winner.study_name)
     trials = None if study is None else study.get_trials(deepcopy=False)
-    producers = producing_attempts(studies)
+    root = _experiment_dir(experiment)
+    producers = producing_attempts(studies, root=root)
     standing = _winning_trials(
         winner.trial_number,
         None if winner.source is None else winner.source.attempt_id,
@@ -571,6 +709,7 @@ def phase_winner_view(
             experiment,
             phase,
             winner.metric,
+            winner.params,
             inherited or {},
             trainer_env_digest=winner.trainer_env_digest,
         )
@@ -590,6 +729,7 @@ def phase_winner_view(
             all(bool(gate.get("passed")) for gate in winner.gates) if winner.gates else None
         ),
         incomplete=bool(winner.completion.get("incomplete", False)),
+        trial_dir=winner.trial_dir,
         source=winner.source,
         study_name=winner.study_name,
         confound=_confound_summary(
@@ -599,6 +739,7 @@ def phase_winner_view(
             persistent=experiment.persistent,
             dependents=experiment.phases_inheriting(phase_name),
         ),
+        code_state=_winner_code_state(winner, () if trials is None else trials),
         observed=dict(winner.observed),
         repeats=(
             None
@@ -618,8 +759,8 @@ def phase_winner_view(
         edge_advisory=None if edge is None else edge.text,
         edge_advisory_status=edge_status,
         inherited_advisory=None if start is None else start.text,
-        checkpoint_warnings=reused_checkpoint_warnings(producers, standing),
-        reruns=_interrupted_reruns(trials or (), standing, producers=producers),
+        checkpoint_warnings=reused_checkpoint_warnings(producers, standing, root),
+        reruns=_interrupted_reruns(trials or (), standing, producers=producers, root=root),
     )
 
 
@@ -666,28 +807,33 @@ class GenerationSelection(typing.NamedTuple):
     current_id: str | None
     #: The current generation if its namespace exists and publication is usable, else published.
     latest_id: str | None
-    #: The pinned generation, else the latest for a latest read, else the published one.
-    represented_id: str | None
+    #: The validated publication's generation, if any.
+    published_id: str | None
     publication: PublicationPointer
+    #: The current generation's lifecycle state, with a validated publication taking precedence.
+    current_state: str | None
+    #: The exception class the current pointer records for a failed state, else ``None``.
+    current_error_class: str | None
 
 
-def _read_generation_selection(
-    experiment: Experiment, *, generation_id: str | None = None, latest: bool = False
-) -> GenerationSelection:
-    """Read both pointers and choose the represented generation.
+def _read_generation_selection(experiment: Experiment) -> GenerationSelection:
+    """Resolve the current and published generations together.
 
     :param Experiment experiment: Experiment whose pointers are read.
-    :param str | None generation_id: Generation to pin, or ``None``.
-    :param bool latest: Represent the latest generation instead of the published one.
-    :raises ValueError: ``generation_id`` is not a safe name.
-    :return GenerationSelection: The pointers and the chosen generations.
+    :return GenerationSelection: The pointers and the generations they address.
     """
     pointer = read_yaml_or_none(_generation_path(experiment))
-    current_id = pointer.get("generation_id") if isinstance(pointer, Mapping) else None
+    fields: Mapping[object, object] = pointer if isinstance(pointer, Mapping) else {}
+    current_id = fields.get("generation_id")
     if not isinstance(current_id, str) or not SAFE_NAME_PATTERN.fullmatch(current_id):
         current_id = None
+    current_state = fields.get("state") if current_id is not None else None
+    current_error_class = fields.get("error_class") if current_id is not None else None
     publication = _resolve_publication_pointer(experiment)
     published_id = publication.generation_id if publication.state == "ok" else None
+    # Publication commits before the best-effort refresh of the current pointer.
+    if current_id is not None and current_id == published_id:
+        current_state, current_error_class = "published", None
     latest_id = (
         current_id
         if publication.state in {"ok", "absent"}
@@ -695,11 +841,14 @@ def _read_generation_selection(
         and _generation_dir(_experiment_dir(experiment), current_id).is_dir()
         else published_id
     )
-    if generation_id is not None:
-        represented_id: str | None = _validate_safe_name("generation", generation_id)
-    else:
-        represented_id = latest_id if latest else published_id
-    return GenerationSelection(current_id, latest_id, represented_id, publication)
+    return GenerationSelection(
+        current_id,
+        latest_id,
+        published_id,
+        publication,
+        current_state if isinstance(current_state, str) else None,
+        current_error_class if isinstance(current_error_class, str) else None,
+    )
 
 
 def read_status(
@@ -734,6 +883,7 @@ def read_result(
     generation_id: str | None = None,
     comparison_experiment: Experiment | None = None,
     ledger: ValidatedLedger | None = None,
+    selection: GenerationSelection | None = None,
 ) -> tuple[StatusCapture, list[PhaseWinnerView]]:
     """Read status and the represented generation's winners from one pointer resolution.
 
@@ -741,6 +891,7 @@ def read_result(
     :param str | None generation_id: Generation to represent.
     :param Experiment | None comparison_experiment: Current config for the drift verdicts.
     :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
+    :param GenerationSelection | None selection: Reuse the pointers that identified this result, or read them here.
     :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
     :raises ValueError: ``generation_id`` is not a safe name.
@@ -754,6 +905,7 @@ def read_result(
         trial_generation_id=None,
         comparison_experiment=comparison_experiment,
         ledger=ledger,
+        selection=selection,
     )
     winners = _represented_winners(
         experiment,
@@ -779,9 +931,7 @@ class WinnersPhase:
     metric_name: str
     #: The winner's full record, when it has a generation.
     record: Path | None
-    #: The code revision of a winner trial carried from another generation, else ``None``.
-    carried_revision: RevisionRead | None
-    #: Directory a repeat member's ``trial_dir`` is relative to.
+    #: Directory the winner's and repeat members' ``trial_dir`` names are relative to.
     phase_dir: Path
 
 
@@ -802,6 +952,34 @@ class WinnersRead:
     phases: tuple[WinnersPhase, ...]
 
 
+def _winner_code_state(
+    winner: Winner, trials: Sequence[optuna.trial.FrozenTrial]
+) -> CodeState | None:
+    """Read the code state the trial that produced a winner recorded at launch.
+
+    A trial the ledger lacks, as under ``storage: null``, takes the one state the winner
+    record's ``code_revision`` check lists for it; an earlier attempt in its directory under
+    other code makes that ambiguous.
+
+    :param Winner winner: The winner record.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Its study's trials, empty without one.
+    :return CodeState | None: The state, or ``None`` when no record shows one.
+    """
+    source = winner.source
+    trial = winning_trial(
+        trials,
+        winner.trial_number if source is None else source.trial_number,
+        None if source is None else source.attempt_id,
+    )
+    if trial is not None or winner.confound is None:
+        return None if trial is None else trial_code_state(trial)
+    check = winner.confound["checks"]["code_revision"]
+    if check["verdict"] == "n/a":
+        return None
+    states = [s for s in check["detail"]["states"] if winner.trial_number in s["trials"]]
+    return states[0] if len(states) == 1 else None
+
+
 def read_winners(experiment: Experiment) -> WinnersRead:
     """Read the latest generation's winners, falling back to published ones, writing nothing.
 
@@ -812,10 +990,11 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
     :return WinnersRead: The winners and the labels around them, in plan order.
     """
-    require_study(experiment)
+    # Published winners stay readable while an explicit journal's drive is not mounted.
+    require_study(experiment, reads_ledger=False)
     ledger = validate_ledger(experiment)
-    selection = _read_generation_selection(experiment, latest=True)
-    generation_id, publication = selection.represented_id, selection.publication
+    selection = _read_generation_selection(experiment)
+    generation_id, publication = selection.latest_id, selection.publication
     root = _experiment_dir(experiment)
     raise_for_unusable_publication(
         experiment.experiment, publication.state, publication.error, root
@@ -831,6 +1010,7 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     plan = [(phase.name, phase.comment) for phase in planned]
     names = [name for name, _ in plan]
     winner_records = _capture_winners(experiment, publication, generation_id, names)
+    captured = read_every_phase_study(ledger, names, failures={})
     views = {
         view.phase: view
         for view in _represented_winners(
@@ -840,14 +1020,15 @@ def read_winners(experiment: Experiment) -> WinnersRead:
             names,
             winners=winner_records,
             ledger=ledger,
-            captured=read_every_phase_study(ledger, names, failures={}),
+            captured=captured,
             fallback_published=True,
         )
     }
     matches = None
     if validated is not None:
-        matches = _recorded_config_matches(
+        matches = generation_config_matches(
             experiment,
+            validated.generation_id,
             validated.summary.get("config_fingerprint"),
             phase_count=len(validated.phase_plan),
         )
@@ -869,7 +1050,6 @@ def read_winners(experiment: Experiment) -> WinnersRead:
             bases[view.generation_id] = base
         if published is not None:
             comment = next(phase.comment for phase in published.phase_plan if phase.name == name)
-        source = None if view is None else view.source
         phases.append(
             WinnersPhase(
                 name=name,
@@ -883,13 +1063,6 @@ def read_winners(experiment: Experiment) -> WinnersRead:
                     if view is None or view.generation_id is None
                     else _generation_winner_path(experiment, view.generation_id, name)
                 ),
-                carried_revision=(
-                    _load_generation_code_revision(root, source.generation_id)
-                    if view is not None
-                    and source is not None
-                    and source.generation_id != view.generation_id
-                    else None
-                ),
                 phase_dir=_phase_dir(experiment, name),
             )
         )
@@ -902,6 +1075,22 @@ def read_winners(experiment: Experiment) -> WinnersRead:
         trainer_bases=bases,
         phases=tuple(phases),
     )
+
+
+def addressed_study_names(
+    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
+) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+    """Name the study each phase's next run addresses, from the latest winners' parent values.
+
+    :param Experiment experiment: Config the next run would use.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Phase studies from one journal capture.
+    :return tuple[dict[str, str], dict[str, tuple[str, ...]]]: Study names by phase, for the
+        phases whose address resolves, and the parents whose next winner could change each one
+        (:func:`replay_study_names`).
+    """
+    selection = _read_generation_selection(experiment)
+    latest = _latest_parent_overrides(experiment, selection.publication, selection.latest_id)
+    return replay_study_names(experiment, studies, latest)
 
 
 def _addressed_phase_studies(
@@ -933,6 +1122,7 @@ def _read_status(
     comparison_experiment: Experiment | None,
     latest: bool = False,
     ledger: ValidatedLedger | None = None,
+    selection: GenerationSelection | None = None,
 ) -> StatusCapture:
     """Capture the status :func:`read_status` projects, with the resolution behind it.
 
@@ -942,16 +1132,20 @@ def _read_status(
     :param Experiment | None comparison_experiment: Current config for the drift verdicts.
     :param bool latest: Represent the current generation when its namespace exists.
     :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
+    :param GenerationSelection | None selection: Reuse the caller's pointer resolution, or read both here.
     :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
     :raises ValueError: ``generation_id`` or ``trial_generation_id`` is not a safe name.
     :return StatusCapture: The status, its pointer resolution and the captured studies.
     """
     ledger = validate_ledger(experiment) if ledger is None else ledger
-    selection = _read_generation_selection(experiment, generation_id=generation_id, latest=latest)
+    if selection is None:
+        selection = _read_generation_selection(experiment)
     current_generation_id = selection.current_id
-    represented_generation_id = selection.represented_id
     publication = selection.publication
-    published_generation_id = publication.generation_id if publication.state == "ok" else None
+    published_generation_id = selection.published_id
+    represented_generation_id = selection.latest_id if latest else published_generation_id
+    if generation_id is not None:
+        represented_generation_id = _validate_safe_name("generation", generation_id)
 
     trial_scope_generation_id = (
         represented_generation_id if generation_id is not None or latest else current_generation_id
@@ -1019,8 +1213,12 @@ def _read_status(
         None if summary_payload is None else summary_payload.get("config_fingerprint")
     )
     # The comparison config only judges drift.
-    published_config_matches_current = _recorded_config_matches(
-        comparison_experiment or experiment, stored_fingerprint, phase_count=len(result_phase_plan)
+    published_config_matches_current = generation_config_matches(
+        comparison_experiment or experiment,
+        represented_generation_id,
+        stored_fingerprint,
+        phase_count=len(result_phase_plan),
+        load=partial(_load_generation_provenance, _experiment_dir(experiment)),
     )
 
     # A generation can choose a winner while the journal is being read. Capture all
@@ -1049,7 +1247,8 @@ def _read_status(
         if ledger.storage_url is not None
         else {name: [] for name in names}
     )
-    addressed, pending = _addressed_phase_studies(experiment, every, overrides)
+    judge = _identity_judge(experiment, selection.latest_id, every)
+    addressed, pending = _addressed_phase_studies(judge, every, overrides)
 
     latest_winners = (
         {
@@ -1131,6 +1330,7 @@ def _read_status(
         pending=pending,
         every=every,
         represented_winners=represented,
+        identity_judge=judge,
         latest_winners=latest_winners,
     )
 
@@ -1227,6 +1427,8 @@ class TrialTable:
     pruned: tuple[int, ...] = ()
     checkpoint_warnings: tuple[str, ...] = ()
     reruns: InterruptedReruns = InterruptedReruns()
+    #: The distinct code states the trials recorded at launch, empty unless there are two or more.
+    code_states: tuple[CodeStateGroup, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1344,7 +1546,9 @@ def inspect_status(
     )
     studies = dict(capture.addressed)
     refusals, pruned = (
-        _phase_refusals(experiment, studies, capture.pending) if experiment.persistent else ({}, {})
+        _phase_refusals(capture.identity_judge, studies, capture.pending)
+        if experiment.persistent
+        else ({}, {})
     )
     return StatusInspection(
         payload,
@@ -1421,15 +1625,39 @@ _CORE_TRIAL_COLUMNS: tuple[
     ("state", _trial_count_state),
     ("value", lambda trial, _: trial.value),
     ("params", lambda trial, _: dict(trial.params)),
-    ("duration_s", lambda trial, _: float_or_none(trial.user_attrs.get(DURATION_ATTR))),
+    ("duration_s", lambda trial, _: number_or_none(trial.user_attrs.get(DURATION_ATTR))),
     (
         "trial_dir",
-        lambda trial, _: None if (path := _recorded_trial_dir(trial)) is None else str(path),
+        lambda trial, experiment: (
+            None
+            if (path := _recorded_trial_dir(trial, _experiment_dir(experiment))) is None
+            else str(path)
+        ),
     ),
 )
 _REPEAT_GROUP_COLUMN = "repeat_group"
 _RERUN_OF_COLUMN = "rerun_of"
 _WINNER_COLUMN = "winner"
+
+
+def _row_reason(
+    trial: optuna.trial.FrozenTrial, experiment: Experiment, replacements: Mapping[int, int]
+) -> str | None:
+    """Give a trial row's reason, naming the trial that took the slot of one stopped before launch.
+
+    That replacement shows no rerun link, so this row is where the two meet.
+
+    :param optuna.trial.FrozenTrial trial: The row's trial.
+    :param Experiment experiment: Config whose bounds judge a measured trial.
+    :param Mapping[int, int] replacements: Trial queued in each source's place, by source.
+    :return str | None: :func:`~phasesweep.engine.bounds.trial_reason`, such as
+        ``orchestrator interrupted by SIGTERM; never launched, replaced by trial 2``.
+    """
+    reason = trial_reason(trial, experiment)
+    replacement = replacements.get(trial.number)
+    if replacement is None or not _stopped_before_launch(trial, _experiment_dir(experiment)):
+        return reason
+    return f"{reason}, replaced by trial {replacement}"
 
 
 def _trial_table(
@@ -1466,8 +1694,16 @@ def _trial_table(
     observed = sorted(
         {name for t in trials for name in t.user_attrs if name.startswith(OBSERVED_PREFIX)}
     )
-    reruns = any(RERUN_OF_ATTR in t.user_attrs for t in trials)
-    reasons = {trial.number: trial_reason(trial, experiment) for trial in trials}
+    by_number = {trial.number: trial for trial in trials}
+    root = _experiment_dir(experiment)
+    sources = {trial.number: _rerun_source(by_number, trial, root) for trial in trials}
+    reruns = any(source is not None for source in sources.values())
+    replacements = {
+        source: trial.number
+        for trial in trials
+        if type(source := trial.user_attrs.get(RERUN_OF_ATTR)) is int
+    }
+    reasons = {trial.number: _row_reason(trial, experiment, replacements) for trial in trials}
     has_reason = any(reasons.values())
     columns = (
         *(header for header, _ in _CORE_TRIAL_COLUMNS),
@@ -1494,13 +1730,14 @@ def _trial_table(
         if axis is not None:
             row[_REPEAT_GROUP_COLUMN] = groups.get(trial.number)
         if reruns:
-            row[_RERUN_OF_COLUMN] = trial.user_attrs.get(RERUN_OF_ATTR)
+            row[_RERUN_OF_COLUMN] = sources[trial.number]
         for name in observed:
-            row[name] = float_or_none(trial.user_attrs.get(name))
+            row[name] = number_or_none(trial.user_attrs.get(name))
         if has_reason:
             row["reason"] = reasons[trial.number]
         row[_WINNER_COLUMN] = "*" if _stands_under_winner(trial, standing) else ""
         rows.append(row)
+    code_groups = study_code_states(trials)
     states = [_trial_run_state(trial) for trial in trials]
     states_counted = Counter(states)
     states_counted["INTERRUPTED"] = len(_unreplaced_attempts(trials, interrupted=True))
@@ -1521,7 +1758,10 @@ def _trial_table(
         growth=growth,
         pruned=pruned,
         checkpoint_warnings=() if winner is None else winner.checkpoint_warnings,
-        reruns=_interrupted_reruns(trials, standing, producers=producing_attempts(studies)),
+        reruns=_interrupted_reruns(
+            trials, standing, producers=producing_attempts(studies, root=root), root=root
+        ),
+        code_states=tuple(code_groups) if len(code_groups) > 1 else (),
     )
 
 
@@ -1560,7 +1800,7 @@ def _repeat_group_views(
             if trial.state != optuna.trial.TrialState.COMPLETE:
                 continue
             for name, raw in trial.user_attrs.items():
-                value = float_or_none(raw)
+                value = number_or_none(raw)
                 if name.startswith(OBSERVED_PREFIX) and value is not None and math.isfinite(value):
                     observations.setdefault(name[len(OBSERVED_PREFIX) :], []).append(value)
         group = eligible.get(label)
@@ -1599,12 +1839,10 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     :return TrialTables: One table per configured phase, in declaration order.
     """
     ledger = validate_ledger(experiment)
-    selection = _read_generation_selection(experiment, latest=latest)
+    selection = _read_generation_selection(experiment)
     publication = selection.publication
-    published_generation_id = publication.generation_id if publication.state == "ok" else None
-    represented_generation_id = (
-        selection.represented_id if publication.state in {"ok", "absent"} else None
-    )
+    published_generation_id = selection.published_id
+    represented_generation_id = selection.latest_id if latest else published_generation_id
     tables: list[TrialTable] = []
     unreadable: StudyStorageUnavailableError | None = None
     names = [phase.name for phase in experiment.phases]
@@ -1620,9 +1858,11 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     )
     studies: Mapping[str, optuna.Study] = {}
     pending: Mapping[str, PhaseRefusal] = {}
+    judge = experiment
     try:
         every = read_every_phase_study(ledger, names)
-        studies, pending = _addressed_phase_studies(experiment, every, overrides)
+        judge = _identity_judge(experiment, selection.latest_id, every)
+        studies, pending = _addressed_phase_studies(judge, every, overrides)
     except StudyStorageUnavailableError as exc:
         unreadable = exc
     winners = {
@@ -1638,7 +1878,7 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
             fallback_published=latest,
         )
     }
-    refusals, prunings = _phase_refusals(experiment, studies, pending)
+    refusals, prunings = _phase_refusals(judge, studies, pending)
     for phase in experiment.phases:
         if unreadable is not None:
             log_storage_read_failure(ledger, phase, unreadable, logger=log)

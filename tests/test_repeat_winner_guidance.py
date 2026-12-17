@@ -9,6 +9,7 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import Repeats, Sampler
+from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.paths import _attempt_dir, _generation_winner_path, _phase_dir
 from phasesweep.engine.repeats import ReduceName
 from tests.conftest import invoke_cli, make_experiment, write_experiment_config
@@ -63,6 +64,27 @@ def _assert_full_record(experiment: Experiment, phase: str, saved: bytes, output
     path = _generation_winner_path(experiment, generation_id, phase)
     assert f"# full record: {path}" in output.splitlines()
     assert path.read_bytes() == saved
+
+
+@pytest.mark.parametrize("newer_run", [False, True])
+def test_show_winners_names_the_single_trials_directory(tmp_path: Path, newer_run: bool) -> None:
+    """A scalar winner keeps its directory beside its record even as a published fallback."""
+    experiment = make_experiment(
+        persistent=tmp_path, trial_command="echo x=0.5 {overrides}", n_trials=1
+    )
+    winners = run_experiment(experiment)
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    if newer_run:
+        InvocationGeneration(
+            experiment, requested_id=None, from_phase=None, config_file=None
+        ).claim()
+    result = invoke_cli(["show-winners", str(config)])
+    assert result.exit_code == 0, result.output
+    lines = result.output.splitlines()
+    record_line = next(i for i, line in enumerate(lines) if line.startswith("# full record:"))
+    directory = _phase_dir(experiment, "p") / str(winners["p"].trial_dir)
+    assert lines[record_line + 1] == f"# trial_dir: {directory}"
+    assert directory.is_dir()
 
 
 def _assert_repeat_summary(saved: bytes, output: str) -> None:

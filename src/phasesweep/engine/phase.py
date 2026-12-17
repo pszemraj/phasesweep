@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -27,18 +27,22 @@ from phasesweep.engine.attempts import (
     _trial_requires_cleanup_recovery,
 )
 from phasesweep.engine.bounds import bound_violations
+from phasesweep.engine.code_state import CodeStateReader, record_launch
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
     StudyStorageUnavailableError,
+    TrackingTargetUnavailableError,
     phase_timeout,
     tracker_unreadable,
 )
 from phasesweep.engine.evidence import (
+    _preserve_attempt_files,
     _preserve_shared_measurements,
     _shared_measurements,
-    _SharedMeasurement,
+    _SharedFiles,
+    _trainer_input_measurement,
     _validate_selection_evidence,
 )
 from phasesweep.engine.fingerprints import (
@@ -56,16 +60,18 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_target,
 )
-from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trials_csv_path
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trials_csv_path
 from phasesweep.engine.progress import (
     _log_reruns,
     _log_trial_start,
     _warn_deferred_extraction,
     log_trial_line,
 )
+from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
+    _trainer_seconds,
     adopt_kept_attempts,
     adoption_identity,
     launch_batch,
@@ -132,10 +138,15 @@ from phasesweep.engine.trial import (
     result_verdict,
 )
 from phasesweep.engine.trial_dirs import (
+    DirectoryLaunch,
+    ProducingAttempt,
     _trial_dir_for_attempt,
     directory_history,
     directory_launches,
+    fresh_trial_directory,
+    next_launch_after,
     producing_attempts,
+    started_launches,
 )
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import (
@@ -146,15 +157,18 @@ from phasesweep.errors import (
     UnsafeProcessCleanupError,
     as_sentence,
 )
+from phasesweep.evidence.baseline import read_paths, trial_read_paths
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.run_report import phase_start, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     ShutdownCleanupReport,
     ShutdownLaunchRefusedError,
+    defer_parallel_shutdown_exit,
     interruption_cause,
     servicing_shutdown_signal,
     shutdown_raised_over,
@@ -162,6 +176,8 @@ from phasesweep.runtime.shutdown import (
 from phasesweep.runtime.terminal import PhaseWarning, plural
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from phasesweep.tracking.session import DeliveryTally
 
 log = logging.getLogger("phasesweep.engine.phase")
@@ -248,7 +264,9 @@ class _PhaseExecution:
     optimize_deadline: float | None
     timeout_source: str | None
     other_studies: Sequence[optuna.Study] = ()
-    shared_measurements: dict[str, set[_SharedMeasurement]] | None = None
+    # Records the trainer code each trial launches under; None records nothing.
+    code_state: CodeStateReader | None = None
+    shared_measurements: dict[str, _SharedFiles] | None = None
     completion_sequence: int = 0
     consecutive_failures: int = 0
     recorded_outcomes: dict[int, str] = field(default_factory=dict)
@@ -334,6 +352,36 @@ class _PhaseExecution:
             error = self.fatal_error
         if error is not None:
             raise error.with_traceback(error.__traceback__)
+
+
+@contextlib.contextmanager
+def _tracker_preparation(run: _PhaseExecution, trial: optuna.Trial) -> Iterator[None]:
+    """Stop the phase on a target refusal and fail the trial on any other tracker error.
+
+    :param _PhaseExecution run: The phase execution the trial belongs to.
+    :param optuna.Trial trial: The trial about to launch.
+    :raises _TrialLeftRunning: The target check refused, or worker cleanup is uncertain.
+    :raises _InterruptedTrialError: A request was cut at the optimize deadline.
+    :raises TrialExecutionError: The tracker refused this trial's request.
+    :return Iterator[None]: The guarded block.
+    """
+    try:
+        yield
+    except ProcessCleanupUncertainError as exc:
+        run.record_fatal(exc)
+        raise _TrialLeftRunning(exc) from exc
+    except (WorkerPreparationError, TrackingTargetUnavailableError) as exc:
+        left_running = _TrialLeftRunning(exc)
+        run.record_fatal(left_running)
+        raise left_running from exc
+    except (OSError, ValueError, RuntimeError) as exc:
+        _refuse_launch_during_shutdown()
+        reason = f"MLflow run preparation: {exc}"
+        log.warning(PhaseWarning(run.phase.name, reason, trial=trial.number))
+        trial.set_user_attr(FAILURE_REASON_ATTR, reason)
+        if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
+            raise _InterruptedTrialError(reason, report_reason=False) from exc
+        raise TrialExecutionError(reason) from exc
 
 
 def _refuse_launch_after_deadline(run: _PhaseExecution) -> None:
@@ -511,6 +559,61 @@ def _persist_trial_evidence(run: _PhaseExecution, trial: optuna.Trial) -> Iterat
         raise error from exc
 
 
+def _keep_earlier_attempt_files(
+    run: _PhaseExecution,
+    trial_dir: Path,
+    launches: Mapping[str, Sequence[DirectoryLaunch]],
+    attempts: Mapping[str, ProducingAttempt],
+) -> None:
+    """Copy into earlier attempts' retained evidence what a later reading of them reads in a directory a launch reuses.
+
+    The launch rewrites the trainer input and its trainer may rewrite any file here. Each
+    attempt another reading measured keeps its recorded files and the value files of the
+    launching config, the producing reading's observations and the gates that measured it.
+    The launch before this one keeps its trainer input whether or not a reading measured it,
+    since a launch after a move writes other bytes there and a later reading can still re-read
+    that attempt from the files this launch's trainer leaves as they were; a trainer that did
+    not exit 0 left nothing to re-read. An attempt no reading measured keeps no value file: one
+    this launch's trainer rewrites is this launch's result, which stands for the configuration.
+
+    :param _PhaseExecution run: The phase execution about to launch.
+    :param Path trial_dir: The trainer directory the launch reuses.
+    :param Mapping[str, Sequence[DirectoryLaunch]] launches: Recorded launches by directory name.
+    :param Mapping[str, ProducingAttempt] attempts: Producing rows across the phase's studies.
+    :raises TrialPathError: A retained copy is unusable.
+    :raises TrialEvidenceMissingError: A launch baseline needed for attribution is unreadable.
+    :raises OSError: A file could not be inspected or copied.
+    """
+    with run.outcome_lock:
+        if run.shared_measurements is None:
+            run.shared_measurements = _shared_measurements(run.other_studies)
+        shared = run.shared_measurements.get(trial_dir.name, _SharedFiles())
+    recorded = set(shared.measurements)
+    for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:
+        producing = attempts[launch.attempt_id].trial
+        if _trainer_seconds(producing) is None:
+            continue
+        if (trainer_input := _trainer_input_measurement(producing, launch.attempt_id)) is not None:
+            recorded.add(trainer_input)
+    _preserve_shared_measurements(trial_dir, recorded)
+    values = {
+        path.relative for path in read_paths(run.experiment, run.phase) if path.kind == "value"
+    }
+    for attempt_id, gate_values in sorted(shared.gate_values.items()):
+        paths = values | gate_values
+        later = next_launch_after(launches, trial_dir, attempts, attempt_id)
+        if later is None:
+            producing = attempts[attempt_id].trial
+            if producing.state == optuna.trial.TrialState.COMPLETE:
+                # Only the producing config names the observations its reading made.
+                original = _load_generation_experiment(
+                    _experiment_dir(run.experiment), producing.user_attrs[GENERATION_ID_ATTR]
+                )
+                observed = trial_read_paths(item.extractor for item in original.observe)
+                paths.update(path.relative for path in observed)
+        _preserve_attempt_files(trial_dir, attempt_id, paths, later)
+
+
 def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     """Sample, launch the trial subprocess, extract its result and return the metric.
 
@@ -521,7 +624,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     :raises TrialExecutionError: The subprocess returned non-zero or produced no metric.
     :raises PhaseSweepShutdown: Shutdown interrupted the trial or left training pending extraction.
     :raises ActiveAttemptPersistenceError: Attempt recovery metadata could not be persisted.
-    :raises _TrialLeftRunning: Evidence or outcome could not be persisted or confirmed.
+    :raises _TrialLeftRunning: Tracker preparation was interrupted or the evidence or outcome could not be persisted or confirmed.
     :return float: The extracted metric value.
     """
     experiment = run.experiment
@@ -544,8 +647,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         trials = {frozen.number: frozen for frozen in run.study.get_trials(deepcopy=False)}
         current = trials[trial.number]
         # Only a rerun can continue a directory that an earlier attempt opened.
+        root = _experiment_dir(experiment)
         attempts = (
-            producing_attempts((run.study, *run.other_studies))
+            producing_attempts((run.study, *run.other_studies), root=root)
             if current.user_attrs.get(RERUN_OF_ATTR) is not None
             else {}
         )
@@ -560,9 +664,14 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()
+        launches = (
+            directory_launches(attempts, root, directory=directory.path)
+            if reusing_directory
+            else {}
+        )
         if reusing_directory:
             earlier_attempts = directory_history(
-                directory_launches(attempts, directory=directory.path),
+                launches,
                 directory.path,
                 trials,
                 trials[trial.number],
@@ -571,6 +680,29 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     except PhaseSweepError as exc:
         run.record_fatal(exc)
         raise _TrialLeftRunning(exc) from exc
+    if earlier_attempts and experiment.mlflow is not None:
+        from phasesweep.tracking.session import gone_earlier_runs
+
+        with _tracker_preparation(run, trial):
+            gone = gone_earlier_runs(
+                experiment,
+                earlier_attempts,
+                generation_id=run.generation_id,
+                environment=run.environment_identity.values,
+                deadline=run.optimize_deadline,
+            )
+        if gone:
+            # A capture in the directory merges every earlier attempt's run, so a run that is
+            # gone for good would leave this one unscorable.
+            directory = fresh_trial_directory(
+                experiment,
+                phase.name,
+                current,
+                attempt_id,
+                f"the MLflow run {gone[0]} of an earlier attempt in {directory.path} no longer "
+                "exists in this experiment's MLflow store",
+            )
+            reusing_directory, earlier_attempts, launches = False, (), {}
     trial_dir = directory.path
     opened_by = (directory.opener_number, directory.opener_attempt_id)
     attempt_dir = _attempt_dir(_phase_dir(experiment, phase.name), attempt_id)
@@ -610,13 +742,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     trial.set_user_attr(OVERRIDES_ATTR, json.dumps(overrides, default=str, sort_keys=True))
     try:
         _refuse_launch_after_deadline(run)
-        if reusing_directory and run.other_studies:
-            with run.outcome_lock:
-                if run.shared_measurements is None:
-                    run.shared_measurements = _shared_measurements(run.other_studies)
-                measurements = run.shared_measurements.get(trial_dir.name)
-            if measurements:
-                _preserve_shared_measurements(trial_dir, measurements)
+        if reusing_directory:
+            _keep_earlier_attempt_files(run, trial_dir, launches, attempts)
         prepared_input = prepare_trainer_input(
             experiment=experiment,
             phase_name=phase.name,
@@ -629,7 +756,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         if experiment.mlflow is not None:
             from phasesweep.tracking.session import prepare_attempt
 
-            try:
+            with _tracker_preparation(run, trial):
                 prepare_attempt(
                     experiment,
                     phase=phase.name,
@@ -641,29 +768,20 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                     environment=run.environment_identity.values,
                     deadline=run.optimize_deadline,
                 )
-            except ProcessCleanupUncertainError as exc:
-                run.record_fatal(exc)
-                raise _TrialLeftRunning(exc) from exc
-            except (OSError, ValueError, RuntimeError) as exc:
-                _refuse_launch_during_shutdown()
-                reason = f"MLflow run preparation: {exc}"
-                log.warning(PhaseWarning(phase.name, reason, trial=trial.number))
-                trial.set_user_attr(FAILURE_REASON_ATTR, reason)
-                if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
-                    raise _InterruptedTrialError(reason, report_reason=False) from exc
-                raise TrialExecutionError(reason) from exc
         with run.gpu_pool.acquire(deadline=run.optimize_deadline) as gpu_assignment:
             if run.aborted:
                 raise _InterruptedTrialError(_UNLAUNCHED_ABORT_CAUSE, report_reason=False)
             _refuse_launch_during_shutdown()
 
+            # The trainer and the study can both change while a worker waits for a GPU.
+            record_launch(run.code_state, trial, run.study, phase=phase.name)
             _refuse_launch_after_deadline(run)
             _log_trial_start(
                 experiment,
                 phase,
                 trial,
                 gpu=gpu_assignment.visible_devices,
-                in_place=reusing_directory,
+                opened_by=directory.opener_number if reusing_directory else None,
             )
             try:
                 executed = launch_trial(
@@ -725,7 +843,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         if signum is None:
             return
         try:
-            settlement = _stale_trial_settlement(trial, None)
+            settlement = _stale_trial_settlement(trial, None, _experiment_dir(experiment))
         except ProcessCleanupUncertainError as exc:
             raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ())) from exc
         if settlement.refused is not None:
@@ -739,7 +857,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     check_shutdown_after_trainer_exit()
     if not executed.process.timed_out:
         try:
-            lifecycle = _trial_lifecycle(trial)
+            lifecycle = _trial_lifecycle(trial, _experiment_dir(experiment))
         except ValueError:
             lifecycle = None
         if lifecycle is not None and lifecycle.ended_by in _STOPPED_BY_PHASESWEEP:
@@ -755,6 +873,16 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         )
     except ShutdownLaunchRefusedError as exc:
         raise PhaseSweepShutdown(exc.signum, ShutdownCleanupReport(exc.signum, True, ())) from exc
+    except ProcessCleanupUncertainError as exc:
+        run.record_fatal(exc)
+        raise _TrialLeftRunning(exc) from exc
+    except WorkerPreparationError as exc:
+        _warn_deferred_extraction(
+            attempt_id, phase.name, trial.number, persistent=experiment.persistent
+        )
+        left_running = _TrialLeftRunning(exc)
+        run.record_fatal(left_running)
+        raise left_running from exc
     check_shutdown_after_trainer_exit()
     verdict = result_verdict(result, can_wait=experiment.persistent)
     if verdict is None:
@@ -850,7 +978,9 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 # Shutdown can arrive after the durable write and before the phase advances.
                 stored = run.study._storage.get_trial(trial._trial_id)
                 recorded = _parsed_trial_outcome(stored.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                settlement = _stale_trial_settlement(stored, recorded)
+                settlement = _stale_trial_settlement(
+                    stored, recorded, _experiment_dir(run.experiment)
+                )
             except Exception as read_error:
                 # Leave settlement to recovery when its inputs cannot be read.
                 raise exc from read_error
@@ -902,14 +1032,14 @@ def _after_trial(
     """
     experiment, phase = run.experiment, run.phase
     try:
-        if run.aborted:
+        if run.aborted or (phase.n_jobs > 1 and servicing_shutdown_signal() is not None):
             with contextlib.suppress(Exception):
                 study.stop()
         trials = study.get_trials(deepcopy=False)
         finished = len(_finished_trials(trials))
         ordinal = run.finished_ordinals.get(trial.number, finished)
         target = _trial_target(phase, trials)
-        log_trial_line(experiment, phase, trial, ordinal, recovered=False, target=target)
+        log_trial_line(experiment, phase, trial, trials, ordinal, recovered=False, target=target)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
         if outcome is not None and outcome.abort is not None:
             log.info("phase=%s ABORTED: %s", phase.name, outcome.abort["cause"])
@@ -945,11 +1075,17 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
 
     :param _PhaseExecution run: The drained phase execution.
     :param str phase_fingerprint: Verified semantic fingerprint for the phase.
+    :raises PhaseSweepShutdown: A shutdown was serviced during the phase.
     :raises NoFeasibleTrialError: The phase aborted or no finished trial is feasible.
     :raises TimeoutError: The deadline left the phase incomplete without partial publication.
     :raises RuntimeError: Optuna returned short of the trial target without a timeout or abort.
     :return Winner: The selected phase winner.
     """
+    signum = servicing_shutdown_signal()
+    if signum is not None:
+        # The handler's own exit was discarded by the frame it interrupted, so later launches were
+        # refused while the loop ran on; the phase ends as that shutdown, not as a refusal.
+        raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ()))
     experiment = run.experiment
     phase = run.phase
     study = run.study
@@ -1111,14 +1247,14 @@ def _run_phase(
             _stamp_identity(study, chosen)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
-    adopted = adopt_kept_attempts(
+    adopt_kept_attempts(
         experiment,
         phase,
         study,
         others,
         deadline,
         generation.generation_id,
-        before_launch=True,
+        launched_under=None,
     )
     resumed = _judge_recorded_phase(
         experiment,
@@ -1133,8 +1269,9 @@ def _run_phase(
         note = new_study_note(experiment, phase, inherited, others)
         if note is not None:
             report.info("%s  %s", phase.name, note)
-    if phase.inherits or adopted.total:
-        _validate_selection_evidence(experiment, {phase.name: study})
+    # Every phase checks the study it selects from once adoption has added its candidates; the
+    # run's preflight checked root studies before that, so only this check notes pruned trials.
+    _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
     if others:
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
@@ -1145,7 +1282,7 @@ def _run_phase(
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     remaining = max(0, _trial_target(phase, trials) - finished)
-    reruns = _pending_rerun_count(study, phase)
+    reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
     report.info(
         phase_start(
             experiment, phase, finished=finished, remaining=remaining, reruns=reruns, study=None
@@ -1198,6 +1335,7 @@ def _run_phase(
         study=study,
         inherited_winners=inherited_winners,
         generation_id=generation_id,
+        code_state=generation.code_state,
         environment_identity=environment_identity,
         gpu_pool=gpu_pool,
         optimize_deadline=optimize_deadline,
@@ -1233,15 +1371,16 @@ def _run_phase(
                     settled_before = _settled_trial_count(study)
                     batch = launch_batch(experiment, phase, study, others)
                     bounded = batch < remaining
-                    study.optimize(
-                        functools.partial(_objective, run),
-                        n_trials=batch,
-                        n_jobs=phase.n_jobs,
-                        timeout=timeout,
-                        gc_after_trial=True,
-                        callbacks=[functools.partial(_after_trial, run)],
-                        catch=(TrialExecutionError,),
-                    )
+                    with defer_parallel_shutdown_exit(phase.n_jobs):
+                        study.optimize(
+                            functools.partial(_objective, run),
+                            n_trials=batch,
+                            n_jobs=phase.n_jobs,
+                            timeout=timeout,
+                            gc_after_trial=True,
+                            callbacks=[functools.partial(_after_trial, run)],
+                            catch=(TrialExecutionError,),
+                        )
                     trials_after = study.get_trials(deepcopy=False)
                     remaining = _trial_target(phase, trials_after) - len(
                         _finished_trials(trials_after)
@@ -1266,10 +1405,12 @@ def _run_phase(
                             others,
                             deadline,
                             generation_id,
-                            before_launch=False,
+                            launched_under=run.environment_identity,
                         )
                         if between.total:
-                            _validate_selection_evidence(experiment, {phase.name: study})
+                            _validate_selection_evidence(
+                                experiment, {phase.name: study}, note_pruned=False
+                            )
                             state = _load_phase_policy_state(study, experiment)
                             run.resume_from(state)
                             adopted_trials = study.get_trials(deepcopy=False)

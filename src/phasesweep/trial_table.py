@@ -11,6 +11,7 @@ from pathlib import Path
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, sampler_search_space
+from phasesweep.engine.code_state import CodeStateGroup, patch_path
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.paths import TRIALS_CSV_FILENAME
 from phasesweep.engine.read import (
@@ -26,9 +27,9 @@ from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
-    float_or_none,
     json_object,
     json_required,
+    number_or_none,
 )
 from phasesweep.runtime.terminal import (
     GAP,
@@ -62,7 +63,7 @@ def _number_text(value: JsonValue) -> str:
     :param JsonValue value: The row's value, ``None`` when no number was recorded.
     :return str: Terminal text for the cell.
     """
-    number = float_or_none(value)
+    number = number_or_none(value)
     return "-" if number is None else objective_text(number)
 
 
@@ -112,7 +113,7 @@ def _by_params(
             elif isinstance(param, CategoricalParam):
                 choice = next((i for i, item in enumerate(param.choices) if item == value), None)
                 ordered.append((1, 0.0, "") if choice is None else (0, float(choice), ""))
-            elif (number := float_or_none(value)) is not None:
+            elif (number := number_or_none(value)) is not None:
                 ordered.append((0, number, ""))
             else:
                 ordered.append((0, 0.0, str(value)))
@@ -123,7 +124,7 @@ def _by_params(
     for key in keys:
         present = [params[index][key] for index in order if key in params[index]]
         cells = (param_text(params[i][key]) if key in params[i] else "-" for i in order)
-        numeric = bool(present) and all(float_or_none(value) is not None for value in present)
+        numeric = bool(present) and all(number_or_none(value) is not None for value in present)
         columns.append(_Column(key, tuple(cells), numeric))
     return order, columns
 
@@ -179,17 +180,21 @@ def _table_lines(
 
 
 def _trial_lines(
-    table: TrialTable, phase: Phase, metric_name: str, *, width: int, color: bool
+    table: TrialTable, phase: Phase, experiment: Experiment, *, width: int, color: bool
 ) -> list[str]:
     """Render one phase's trials sorted by their parameter values.
 
+    A phase whose trials ran under more than one code state gets a ``code`` column, labelling
+    each state, and the labels' commits and patches under the table.
+
     :param TrialTable table: The phase's rows and the optional columns they carry.
     :param Phase phase: The configured phase, for its search space.
-    :param str metric_name: Header of the objective column.
+    :param Experiment experiment: The experiment, for the metric's name and the patch directory.
     :param int width: Terminal width the reason lines wrap to.
     :param bool color: Whether to style the winner rows.
     :return list[str]: The table, with a trial's reason under its row.
     """
+    metric_name = experiment.metric.name
     params = [json_object(row["params"]) for row in table.rows]
     numbers = [json_required(row["trial"], int, label="trial") for row in table.rows]
     order, param_columns = _by_params(phase, params, numbers)
@@ -208,12 +213,22 @@ def _trial_lines(
         if name.startswith(OBSERVED_PREFIX)
     )
     columns.append(_Column("state", tuple(str(row["state"]) for row in rows), numeric=False))
-    times = [float_or_none(row["duration_s"]) for row in rows]
+    times = [number_or_none(row["duration_s"]) for row in rows]
     cells = tuple("-" if time is None else duration_text(time) for time in times)
     columns.append(_Column("time", cells, numeric=True))
     if _RERUN_OF_COLUMN in table.columns:
         cells = tuple(_optional_text(row[_RERUN_OF_COLUMN]) for row in rows)
         columns.append(_Column("rerun of", cells, numeric=True))
+    labels = {
+        number: _code_label(index)
+        for index, group in enumerate(table.code_states)
+        for number in group["trials"]
+    }
+    if labels:
+        cells = tuple(
+            labels.get(json_required(row["trial"], int, label="trial"), "-") for row in rows
+        )
+        columns.append(_Column("code", cells, numeric=False))
     return [
         *_table_lines(
             columns,
@@ -224,8 +239,40 @@ def _trial_lines(
                 reason if isinstance(reason := row.get("reason"), str) else None for row in rows
             ],
         ),
+        *_code_legend_lines(table.code_states, experiment, color=color),
         *_winner_dir_lines(rows, width=width, color=color),
     ]
+
+
+def _code_label(index: int) -> str:
+    """Name the code state at ``index`` for the ``code`` column and its legend.
+
+    :param int index: The state's position, ordered by its first trial.
+    :return str: ``c1`` for the first state, ``c2`` for the second, and so on.
+    """
+    return f"c{index + 1}"
+
+
+def _code_legend_lines(
+    groups: Sequence[CodeStateGroup], experiment: Experiment, *, color: bool
+) -> list[str]:
+    """Name each labelled code state under the table, a patch path whole on its own line.
+
+    :param Sequence[CodeStateGroup] groups: The phase's distinct code states, empty for none.
+    :param Experiment experiment: The experiment whose patch directory holds the diffs.
+    :param bool color: Whether to style the paths.
+    :return list[str]: One line per state, plus its patch's line when it had uncommitted changes.
+    """
+    lines: list[str] = []
+    for index, group in enumerate(groups):
+        commit = f"{INDENT}code {_code_label(index)}: commit {group['commit'][:12]}"
+        if group["diff"] is None:
+            lines.append(commit)
+            continue
+        patch = display_path(patch_path(experiment, group["diff"]))
+        lines.append(f"{commit} with uncommitted changes, saved in")
+        lines.append(INDENT * 2 + paint(patch, "path", color=color))
+    return lines
 
 
 def _winner_dir_lines(rows: Sequence[JsonObject], *, width: int, color: bool) -> list[str]:
@@ -386,7 +433,7 @@ def _phase_lines(
     for note in notes:
         lines.extend(wrap(note, width, indent=INDENT, subsequent_indent=INDENT))
     if table.rows:
-        lines.extend(_trial_lines(table, phase, experiment.metric.name, width=width, color=color))
+        lines.extend(_trial_lines(table, phase, experiment, width=width, color=color))
     if table.groups:
         lines.extend(_group_lines(table.groups, phase, width=width, color=color))
     return lines

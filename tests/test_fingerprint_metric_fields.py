@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import pytest
 
 from phasesweep.config.models import Experiment, Metric
@@ -45,6 +47,31 @@ def test_wandb_identity_separates_read_controls_from_the_evaluation_axis(key: st
 def test_trial_budget_topup_keeps_study_and_publication_identity() -> None:
     """More attempts reuse the study without changing how the result is read."""
     assert _identity(make_experiment(n_trials=3)) == _identity(make_experiment(n_trials=6))
+
+
+def test_tpe_startup_count_keeps_identity_while_the_seed_moves_it() -> None:
+    """``n_startup_trials`` only steers which configurations later trials draw, so changing it keeps the study; a changed seed asks for an independent run."""
+
+    def tpe(seed: int, startup: int) -> Experiment:
+        return make_experiment(sampler=Sampler(type="tpe", seed=seed, n_startup_trials=startup))
+
+    assert _identity(tpe(1, 2)) == _identity(tpe(1, 5))
+    assert all(a != b for a, b in zip(_identity(tpe(1, 2)), _identity(tpe(2, 2)), strict=True))
+
+
+def test_repeat_reducer_ranks_groups_so_only_a_published_result_records_it() -> None:
+    """``repeats.reduce`` only ranks finished groups, as bounds do: the study continues and only the publication identity moves."""
+    sampler = Sampler(type="random", seed=0)
+
+    def reduced(reduce: Literal["mean", "median"]) -> Experiment:
+        repeats = Repeats(key="seed", values=[0, 1], reduce=reduce)
+        return make_experiment(n_trials=2, sampler=sampler, repeats=repeats)
+
+    (study, publication), (updated_study, updated_publication) = map(
+        _identity, (reduced("mean"), reduced("median"))
+    )
+    assert study == updated_study
+    assert publication != updated_publication
 
 
 def test_repeat_members_change_study_and_publication_identity() -> None:

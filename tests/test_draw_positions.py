@@ -101,7 +101,9 @@ def _interrupt_and_rerun(study: optuna.Study) -> int:
     reruns = _record_reruns(study, None)
     trials = study.get_trials(deepcopy=False)
     # A rerun reuses its source's configuration; it never redraws one.
-    assert all(trials[rerun].params == trials[source].params for source, rerun in reruns)
+    for number in reruns:
+        rerun = trials[number]
+        assert rerun.params == trials[rerun.user_attrs[RERUN_OF_ATTR]].params
     return len(reruns)
 
 

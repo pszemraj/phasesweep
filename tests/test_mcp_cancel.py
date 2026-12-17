@@ -35,45 +35,66 @@ from tests.mcp_helpers import (
 from tests.recovery_helpers import recover_run_cli, write_launched_stale_trial
 
 
-@pytest.mark.parametrize(
-    ("catalog_allows_cancel", "run_allows_cancel"),
-    [
-        pytest.param(False, True, id="catalog-denies-cancel"),
-        pytest.param(True, False, id="launch-snapshot-denies-cancel"),
-    ],
-)
-def test_cancel_requires_catalog_and_launch_time_permission(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    catalog_allows_cancel: bool,
-    run_allows_cancel: bool,
+def _kill_records_cancellation(
+    monkeypatch: pytest.MonkeyPatch, store: RunStore, run_id: str
 ) -> None:
-    """Cancellation remains denied when either authority source forbids it."""
+    """Replace the group kill with one that writes the cancelled status a stopped runner leaves."""
+
+    def fake_kill_stale_group(*args: object, **kwargs: object) -> bool:
+        write_run_status(
+            store, run_id, returncode=143, error_class="cancelled", cleanup_confirmed=True
+        )
+        return True
+
+    monkeypatch.setattr("phasesweep.mcp.tools.kill_stale_group", fake_kill_stale_group)
+
+
+@pytest.mark.parametrize("granted", [True, False], ids=["later-grant", "later-revocation"])
+@pytest.mark.parametrize("reassigned", [False, True], ids=["same-output", "id-reassigned"])
+def test_cancel_follows_the_catalog_edited_after_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, granted: bool, reassigned: bool
+) -> None:
+    """The entry whose output holds the run decides by its current allow.cancel, so a later grant permits the cancel and a later revocation refuses it. An id since pointed at another experiment's output decides nothing: the run keeps its launch-time permission."""
     monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
     config = write_srv_config(tmp_path)
-    allowed = ALLOW_SIDE_EFFECTS
-    if not catalog_allows_cancel:
-        allowed = {"launch": True, "cancel": False, "from_phase": True}
-    app, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=allowed),
-    )
+    at_launch = {"launch": True, "cancel": not granted, "from_phase": True}
+    app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, config, allow=at_launch))
     reg = registry.get("srv")
-    run_id = "srv-denied"
+    run_id = "srv-edited"
     handle = make_run_handle(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
-        allow_cancel=run_allows_cancel,
+        config_path=str(config),
+        allow_cancel=not granted,
     )
     store.create(handle)
+    store.mark_cleanup_uncertain(handle)
+    edited = write_srv_config(tmp_path, name="other") if reassigned else config
+    write_srv_catalog(tmp_path, edited, allow={**at_launch, "cancel": granted})
+    _kill_records_cancellation(monkeypatch, store, run_id)
 
-    with pytest.raises(PermissionDeniedError, match="action 'cancel' is not permitted") as denied:
+    # After a reassignment the launch-time permission, the opposite of the edit, is in force.
+    allowed = (not granted) if reassigned else granted
+    if allowed:
+        assert app.cancel(run_id)["state"] == "cancelled"
+        return
+    with pytest.raises(PermissionDeniedError) as denied:
         app.cancel(run_id)
-    assert (
-        f"To stop this run, the operator can check that `ps -p {handle.pid} -o args=` shows "
-        f"`runner.py --run-id {run_id}`, then run `kill -TERM {handle.pid}` from a host shell. "
-        "Do not retry."
-    ) in str(denied.value)
+    assert store.observe(handle).state == "running"
+    denial = (
+        "action 'cancel' was not permitted for experiment 'srv' when this run launched, and its "
+        "catalog entry has since been removed or pointed at another output location, so the "
+        "catalog cannot grant it now."
+        if reassigned
+        else "action 'cancel' is not permitted for experiment 'srv' by catalog policy; only the "
+        "operator can enable it (allow.cancel: true)."
+    )
+    assert str(denied.value) == (
+        f"{denial} To stop this run, the operator can check "
+        f"that `ps -p {handle.pid} -o args=` shows `runner.py --run-id {run_id}`, then run "
+        f"`kill -TERM {handle.pid}` from a host shell. Do not retry."
+    )
 
 
 @pytest.mark.parametrize(
@@ -91,7 +112,12 @@ def test_cancel_refusal_for_a_dead_runner_names_recovery_not_a_signal(
     """A run whose runner is gone has no group to signal, so the refusal gives its recover-run step, also while a pending result snapshot reads the run as running."""
     # A host-namespace server would name the recorded group, which may now lead another job's.
     monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
-    config, app, registry, store = side_effect_app(tmp_path)
+    config = write_srv_config(tmp_path)
+    app, registry, store = make_mcp_app(
+        write_srv_catalog(
+            tmp_path, config, allow={"launch": True, "cancel": False, "from_phase": True}
+        )
+    )
     run_id = "srv-denied-dead"
     experiment_id = registry.get("srv").id
     boot_id = earlier_boot_id() if dead_runner == "pending-snapshot-from-earlier-boot" else None
@@ -122,7 +148,10 @@ def test_cancel_refusal_for_a_dead_runner_names_recovery_not_a_signal(
 
     message = str(denied.value)
     assert "kill" not in message
-    assert f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}" in message
+    assert (
+        f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog CATALOG"
+        in message
+    )
     assert app.status(run_id=run_id)["run"]["recovery_required"] is True
 
 
@@ -144,6 +173,7 @@ def test_cancel_refusal_gives_no_pid_number_from_a_container_namespace(
         run_id="srv-denied-nested",
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
     )
     store.create(handle)
 
@@ -184,18 +214,7 @@ def test_cancel_decataloged_run_uses_launch_time_permission(
     store.mark_cleanup_uncertain(handle)
     assert store.observe(handle).state == "running"
     assert store.cleanup_uncertain_path(run_id).is_file()
-
-    def fake_kill_stale_group(*args: object, **kwargs: object) -> bool:
-        write_run_status(
-            store,
-            run_id,
-            returncode=143,
-            error_class="cancelled",
-            cleanup_confirmed=True,
-        )
-        return True
-
-    monkeypatch.setattr("phasesweep.mcp.tools.kill_stale_group", fake_kill_stale_group)
+    _kill_records_cancellation(monkeypatch, store, run_id)
 
     result = app.cancel(run_id)
 
@@ -208,19 +227,40 @@ def test_cancel_decataloged_run_uses_launch_time_permission(
     assert not store.cleanup_uncertain_path(run_id).exists()
 
 
+def test_cancel_names_the_catalog_entry_that_failed_to_load(tmp_path: Path) -> None:
+    """Cancellation by a failed catalog ID gives the operator the catalog fix."""
+    config = write_srv_config(tmp_path, name="broken")
+    catalog = write_mcp_catalog(
+        tmp_path, {"broken": config}, cwd={"broken": tmp_path / "missing-cwd"}
+    )
+    app, _registry, _store = make_mcp_app(catalog)
+
+    result = call_mcp_tool(app, "cancel_run", {"run_id": "broken"})
+
+    assert result.isError
+    message = result.content[0].text
+    assert "experiment 'broken' failed to load from the catalog" in message
+    assert mcp_errors.CHECK_CATALOG_COMMAND in message
+
+
 @pytest.mark.parametrize(
-    "declared_cancels",
+    ("launched_with_cancel", "declared_cancels"),
     [
-        pytest.param((False,), id="failed-entry-revokes"),
-        pytest.param((True,), id="failed-entry-grants"),
-        pytest.param((False, True), id="entry-loaded-before-its-duplicate-revokes"),
-        pytest.param((True, True), id="every-entry-of-a-duplicated-id-grants"),
+        pytest.param(True, (False,), id="failed-entry-revokes"),
+        pytest.param(True, (True,), id="failed-entry-grants"),
+        pytest.param(True, (False, True), id="entry-loaded-before-its-duplicate-revokes"),
+        pytest.param(True, (True, True), id="every-entry-of-a-duplicated-id-grants"),
+        pytest.param(False, (True,), id="grant-added-after-launch-waits-for-the-entry-to-load"),
     ],
 )
 def test_cancel_of_an_entry_that_failed_to_load_follows_its_declared_permission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, declared_cancels: tuple[bool, ...]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launched_with_cancel: bool,
+    declared_cancels: tuple[bool, ...],
 ) -> None:
-    """A failed id keeps cancellation only while every catalog entry with that id declares it, including one that loaded before its duplicate failed, so a revocation holds and a grant stays usable."""
+    """A failed id keeps cancellation only while every catalog entry with that id declares it, including one that loaded before its duplicate failed, so a revocation holds and a grant stays usable. A run launched without the permission is refused whatever the failed entry declares, and the refusal names the catalog check, since that entry's allow.cancel takes effect once it loads."""
+    monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
     config = write_srv_config(tmp_path, name="broken")
     snapshot = config.read_bytes()
     first_cancel, *duplicate_cancels = declared_cancels
@@ -247,25 +287,31 @@ def test_cancel_of_an_entry_that_failed_to_load_follows_its_declared_permission(
         run_id=run_id,
         experiment_id="broken",
         config_sha256=hashlib.sha256(snapshot).hexdigest(),
-        allow_cancel=True,
+        allow_cancel=launched_with_cancel,
     )
     store.create(handle)
     store.mark_cleanup_uncertain(handle)
+    _kill_records_cancellation(monkeypatch, store, run_id)
 
-    def fake_kill_stale_group(*args: object, **kwargs: object) -> bool:
-        write_run_status(
-            store, run_id, returncode=143, error_class="cancelled", cleanup_confirmed=True
-        )
-        return True
-
-    monkeypatch.setattr("phasesweep.mcp.tools.kill_stale_group", fake_kill_stale_group)
-
-    if declared_cancel:
+    if launched_with_cancel and declared_cancel:
         assert app.cancel(run_id)["state"] == "cancelled"
-    else:
-        with pytest.raises(PermissionDeniedError, match="action 'cancel' is not permitted"):
-            app.cancel(run_id)
-        assert store.observe(handle).state == "running"
+        return
+    with pytest.raises(PermissionDeniedError) as denied:
+        app.cancel(run_id)
+    assert store.observe(handle).state == "running"
+    denial = (
+        "action 'cancel' is not permitted for experiment 'broken' by catalog policy; only the "
+        "operator can enable it (allow.cancel: true)."
+        if launched_with_cancel
+        else "action 'cancel' was not permitted for experiment 'broken' when this run launched, "
+        "and its catalog entry fails to load, so allow.cancel cannot grant it until the operator "
+        f"runs {mcp_errors.CHECK_CATALOG_COMMAND} and fixes what it reports."
+    )
+    assert str(denied.value) == (
+        f"{denial} To stop this run, the operator can check "
+        f"that `ps -p {handle.pid} -o args=` shows `runner.py --run-id {run_id}`, then run "
+        f"`kill -TERM {handle.pid}` from a host shell. Do not retry."
+    )
 
 
 @pytest.mark.parametrize("unobservable", [False, True], ids=["host", "sandbox"])
@@ -360,7 +406,7 @@ def test_cancel_does_not_resurrect_marker_after_operator_recovery(
     )
     reg = registry.get("srv")
     handle = stage_dead_run(
-        store, run_id, config, reg.id, cleanup_uncertain=True, allow_cancel=True
+        store, run_id, config, reg.id, cleanup_uncertain=True, allow_cancel=True, claimed=True
     )
     write_unsafe_cleanup_status(store, run_id)
     monkeypatch.setattr(
@@ -415,6 +461,6 @@ def test_a_cancel_that_leaves_recovery_names_the_operators_step(tmp_path: Path) 
     for failure in (status["failure"], results["failure"], cancelled["failure"]):
         assert failure["code"] == "result_snapshot_unavailable"
         assert (
-            f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}"
+            f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog CATALOG"
             in failure["remediation"]
         )

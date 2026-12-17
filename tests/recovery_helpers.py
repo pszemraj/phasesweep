@@ -168,7 +168,13 @@ def stale_trial_rerun_config(tmp_path: Path, *, name: str = "t") -> tuple[Experi
     )
     stale = fabricate_stale_trial(experiment, "p", attempt_id="killed-attempt")
     _stamp_identity(stale.study, fresh_identity(experiment, experiment.phases[0], {}))
-    write_attempt_lifecycle(stale.attempt_dir, attempt_id="killed-attempt", state="allocated")
+    write_attempt_lifecycle(
+        stale.attempt_dir,
+        attempt_id="killed-attempt",
+        state="exited",
+        ended_by="cancelled",
+        cleanup_confirmed=True,
+    )
     return experiment, write_experiment_config(tmp_path / "experiment.yaml", experiment)
 
 
@@ -272,9 +278,12 @@ class CliOutcome(NamedTuple):
     stderr: str
 
 
-def recover_run_cli(state_dir: Path | str, run_id: str, *, confirm: bool = False) -> CliOutcome:
+def recover_run_cli(
+    state_dir: Path | str, run_id: str, *, confirm: bool = False, catalog: Path | None = None
+) -> CliOutcome:
     """Run ``phasesweep mcp recover-run`` in-process through the console-script entry point."""
     argv = ["mcp", "recover-run", "--state-dir", str(state_dir), "--run-id", run_id]
+    argv += [] if catalog is None else ["--catalog", str(catalog)]
     previous = sys.argv
     sys.argv = ["phasesweep", *argv, *(["--confirm"] if confirm else [])]
     code: object = 0
@@ -340,16 +349,20 @@ class PhasesweepRuns:
         self.spawned: list[subprocess.Popen[bytes]] = []
         self.log = root / "runs.log"
 
-    def spawn(self, config: Path, *options: str) -> subprocess.Popen[bytes]:
+    def spawn(
+        self, config: Path, *options: str, cwd: Path | None = None
+    ) -> subprocess.Popen[bytes]:
         """Start ``phasesweep run`` on ``config`` as its own session.
 
         :param Path config: Config to run.
         :param str options: Further ``run`` arguments, such as ``--set`` assignments.
+        :param Path | None cwd: Directory the run starts in, defaults to the test's own.
         :return subprocess.Popen[bytes]: The run.
         """
         with self.log.open("a") as handle:
             proc = subprocess.Popen(
                 [str(console_script("phasesweep")), "run", str(config), *options],
+                cwd=cwd,
                 stdin=subprocess.DEVNULL,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
@@ -367,6 +380,7 @@ class PhasesweepRuns:
         sig: signal.Signals,
         *options: str,
         waiting_for: str,
+        cwd: Path | None = None,
     ) -> None:
         """Run ``config`` until ``ready()`` holds, then stop the run with ``sig``.
 
@@ -379,8 +393,9 @@ class PhasesweepRuns:
         :param signal.Signals sig: ``SIGINT``, ``SIGHUP``, ``SIGTERM`` or ``SIGKILL``.
         :param str options: Further ``run`` arguments, such as ``--set`` assignments.
         :param str waiting_for: What ``ready`` waits for, for the failure message.
+        :param Path | None cwd: Directory the run starts in, defaults to the test's own.
         """
-        proc = self.spawn(config, *options)
+        proc = self.spawn(config, *options, cwd=cwd)
         deadline = time.monotonic() + _WAIT_SECONDS
         while not ready():
             if proc.poll() is not None:

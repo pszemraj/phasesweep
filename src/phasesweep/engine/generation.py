@@ -18,7 +18,9 @@ import phasesweep.engine.paths as path_ops
 import phasesweep.engine.provenance as provenance_ops
 import phasesweep.engine.publication as publication_ops
 from phasesweep._metadata import __version__
+from phasesweep.config.common import VisibleParamsPolicy
 from phasesweep.config.models import Experiment, _metric_semantics_payload
+from phasesweep.engine.code_state import CodeStateReader
 from phasesweep.engine.errors import (
     PublicationCommitError,
     PublicationIntegrityError,
@@ -53,13 +55,17 @@ class InvocationGeneration:
         requested_id: str | None,
         from_phase: str | None,
         config_file: Path | None,
+        visible_params_at_launch: VisibleParamsPolicy | None = None,
     ) -> None:
         """Hold an unclaimed generation.
 
         :param Experiment experiment: Experiment the generation belongs to.
         :param str | None requested_id: Caller-supplied generation id, or ``None`` to mint one.
         :param str | None from_phase: Resume point recorded on the lifecycle state.
-        :param Path | None config_file: The sweep config the run was launched from, or ``None``.
+        :param Path | None config_file: The sweep config the run was launched from, left out of
+            the trainer code state, or ``None``.
+        :param VisibleParamsPolicy | None visible_params_at_launch: MCP launch policy, or
+            ``None`` for an invocation without one.
         :raises RunRequestError: ``requested_id`` already names a generation.
         """
         if (
@@ -79,9 +85,11 @@ class InvocationGeneration:
         self.published_without_launch = False
         #: Trial counts of each phase this invocation ran, recorded as the phase ends.
         self.phase_counts: dict[str, PhaseCounts] = {}
+        #: Reads the trainer's code state at each trial launch.
+        self.code_state = CodeStateReader(experiment, config_file)
         self._caller_owned_id = requested_id is not None
         self._from_phase = from_phase
-        self._config_file = config_file
+        self._visible_params_at_launch = visible_params_at_launch
         self._pending_winners: dict[str, Winner] = {}
 
     def claim(self) -> str:
@@ -99,7 +107,7 @@ class InvocationGeneration:
                 self.experiment,
                 self.generation_id,
                 caller_owned_id=self._caller_owned_id,
-                config_file=self._config_file,
+                visible_params_at_launch=self._visible_params_at_launch,
             )
             self.claimed = True
             _write_generation_state(

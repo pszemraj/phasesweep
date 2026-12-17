@@ -2,7 +2,7 @@
 """Generate the golden journal fixture as a deterministic zip under tests/fixtures/ledgers.
 
 Run ``python -m tests.fixtures.make_ledger_fixtures`` from the repository root.
-The archive contains two seeded random trials, with no GPU, trainer cwd ``/``, and the pinned ``FIXTURE_ENVIRONMENT``. Its manifest records the toolchain and verified read-path expectations. Members use paths relative to the fixture root, without a fixture-name prefix.
+The archive contains two seeded random trials, with no GPU, trainer cwd ``/``, and ``inherit_env: none``, so no trial records an ambient value. Its manifest records the toolchain and verified read-path expectations. Members use paths relative to the fixture root, without a fixture-name prefix.
 """
 
 from __future__ import annotations
@@ -14,8 +14,6 @@ import os
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -43,31 +41,13 @@ OBJECTIVE_VALUE = "0.5"
 #: Shell-builtin trainer ignores overrides and needs no Python interpreter.
 #: Literal braces must be escaped for render_command's str.format expansion.
 TRIAL_COMMAND = f"printf '{OBJECTIVE_TOKEN}={OBJECTIVE_VALUE}\\n' {{overrides}}"
-#: The base environment a fixture's trials are generated under, and the one a test
-#: applies before it resumes a fixture study and allocates new trials. A persistent
-#: study refuses a resume whose tracked environment differs from the one recorded
-#: on its trials, and each trial records its tracked values in plain text, so
-#: generating under the shell at hand would commit that shell's ``PATH`` and
-#: make every other shell, the commit hook's included, a different cohort. ``None``
-#: means unset. Only the base names ``inherit_env: none`` tracks belong here; this
-#: module is stdlib only, so the generator can read it before PhaseSweep is imported.
-FIXTURE_ENVIRONMENT: dict[str, str | None] = {
-    "PATH": "/usr/bin:/bin",
-    "HOME": "/home/phasesweep",
-    "USER": "phasesweep",
-    "LOGNAME": "phasesweep",
-    "LANG": "C.UTF-8",
-    "TZ": "UTC",
-    "LC_ALL": None,
-}
-
 #: PhaseSweep study schema this fixture set is asserted against. Mirrors
 #: ``phasesweep.formats.STUDY_SCHEMA_VERSION``; kept as a literal so this
 #: module names no PhaseSweep import before ``_isolate_environment`` runs.
-TARGET_STUDY_SCHEMA_VERSION = 29
+TARGET_STUDY_SCHEMA_VERSION = 30
 #: Artifact-root binding schema this fixture set is asserted against. Mirrors
 #: ``phasesweep.formats.ARTIFACT_ROOT_BINDING_SCHEMA_VERSION``.
-TARGET_BINDING_SCHEMA_VERSION = 37
+TARGET_BINDING_SCHEMA_VERSION = 38
 #: Study user attribute holding the PhaseSweep study schema version.
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
 #: Optuna journal op code for ``SET_STUDY_USER_ATTR``.
@@ -180,30 +160,7 @@ def _isolate_environment(sandbox: Path) -> None:
     os.environ["PHASESWEEP_LOCK_DIR"] = str(locks)
 
 
-@contextmanager
-def _pinned_environment() -> Iterator[None]:
-    """Apply :data:`FIXTURE_ENVIRONMENT` to this process, then restore what was there.
-
-    :return Iterator[None]: A context in which every pinned variable has its pinned value, or is
-        unset when the pin is ``None``.
-    """
-    saved = {name: os.environ.get(name) for name in FIXTURE_ENVIRONMENT}
-    try:
-        for name, value in FIXTURE_ENVIRONMENT.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        yield
-    finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-
-
-def _git_describe(path: Path) -> str:
+def git_describe(path: Path) -> str:
     """Describe the git checkout a path belongs to.
 
     ``--dirty`` marks a checkout with uncommitted changes, whose bytes no
@@ -213,7 +170,7 @@ def _git_describe(path: Path) -> str:
     :param Path path: A path inside the checkout.
     :return str: ``git describe --tags --always --dirty`` output, or ``"unknown"``.
     """
-    from phasesweep.engine.provenance import _git_stdout
+    from phasesweep.engine.code_state import _git_stdout
 
     result = _git_stdout(path, "describe", "--tags", "--always", "--dirty")
     return (result or "").strip() or "unknown"
@@ -315,8 +272,7 @@ def _run_experiment_into(paths: FixturePaths, scratch: Path) -> None:
     )
     config_path = scratch / "experiment.yaml"
     config_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
-    with _pinned_environment():
-        run_experiment(load_experiment(config_path))
+    run_experiment(load_experiment(config_path))
 
 
 def _produced_by(source_root: Path) -> dict[str, str]:
@@ -328,7 +284,7 @@ def _produced_by(source_root: Path) -> dict[str, str]:
     import optuna
 
     return {
-        "phasesweep_git": _git_describe(source_root),
+        "phasesweep_git": git_describe(source_root),
         "optuna": optuna.__version__,
         "sqlite": sqlite3.sqlite_version,
         "python": sys.version.split()[0],

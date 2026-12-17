@@ -5,14 +5,21 @@ Verdicts are frozen at selection, so readers validate the block's shape and neve
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import Literal, NotRequired, TypeAlias, TypedDict, get_args
+from collections.abc import Collection, Mapping, Sequence
+from typing import Literal, TypeAlias, TypedDict, get_args
 
 import optuna
 
+from phasesweep.engine.code_state import (
+    CodeState,
+    CodeStateGroup,
+    checked_code_state,
+    code_states_text,
+    group_code_states,
+    trial_code_state,
+)
 from phasesweep.engine.fingerprints import capped_listing
 from phasesweep.engine.optuna import _trial_run_state
-from phasesweep.engine.provenance import RevisionRead, _checked_code_revision
 from phasesweep.engine.repeats import (
     RankedGroup,
     RepeatAxis,
@@ -20,7 +27,7 @@ from phasesweep.engine.repeats import (
     noise_band,
     tie_group_comparisons,
 )
-from phasesweep.engine.state import GENERATION_ID_ATTR, _unreplaced_attempts
+from phasesweep.engine.state import _unreplaced_attempts
 from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING
 from phasesweep.evidence.models import (
     POSITIONED_EXTRACTOR_KINDS,
@@ -28,8 +35,14 @@ from phasesweep.evidence.models import (
     no_position_reason,
 )
 from phasesweep.formats import CONFOUND_SCHEMA_VERSION
-from phasesweep.runtime.json import finite_nonnegative, json_path, versioned_object
-from phasesweep.runtime.terminal import objective_text, param_facts, param_text, plural
+from phasesweep.runtime.json import json_path, number_or_none, versioned_object
+from phasesweep.runtime.terminal import (
+    numbered,
+    objective_text,
+    param_facts,
+    param_text,
+    plural,
+)
 
 ConfoundVerdict = Literal["ok", "heterogeneous", "n/a"]
 """Outcome of one check; ``n/a`` means *not checked*, never *clean*."""
@@ -83,24 +96,10 @@ class TieDetail(TypedDict):
     df: int | None
 
 
-class GenerationRevision(TypedDict):
-    """The trainer revision one generation contributed to ranked trials.
-
-    ``commit``, ``tree`` and ``dirty`` are ``None`` unless ``record`` is ``recorded``.
-    """
-
-    generation_id: str
-    record: Literal["recorded", "unknown", "unreadable"]
-    commit: str | None
-    tree: str | None
-    dirty: bool | None
-    trials: list[int]
-
-
 class CodeRevisionDetail(TypedDict):
-    """Every generation that may have trained a ranked trial, ordered by its first ranked trial."""
+    """Every code state that may have trained a ranked trial, ordered by its first ranked trial."""
 
-    generations: list[GenerationRevision]
+    states: list[CodeStateGroup]
 
 
 class NotChecked(TypedDict):
@@ -140,18 +139,7 @@ class CodeRevisionChecked(TypedDict):
 
 EvaluationCheck: TypeAlias = EvaluationChecked | NotChecked
 TieCheck: TypeAlias = TieChecked | NotChecked
-
-
-class CodeRevisionNotChecked(NotChecked):
-    """A ``code_revision`` check that could not run.
-
-    ``detail`` is kept when it ran out of revisions rather than trials.
-    """
-
-    detail: NotRequired[CodeRevisionDetail]
-
-
-CodeRevisionCheck: TypeAlias = CodeRevisionChecked | CodeRevisionNotChecked
+CodeRevisionCheck: TypeAlias = CodeRevisionChecked | NotChecked
 
 _ONE_RANKED = "only one configuration was ranked"
 
@@ -193,8 +181,7 @@ def _assess_population(
     winner: optuna.trial.FrozenTrial,
     *,
     provenance: Mapping[int, Mapping[str, object]],
-    read_revision: Callable[[str], RevisionRead],
-    revision_sources: Mapping[int, Sequence[str]],
+    code_sources: Mapping[int, Sequence[CodeState | None]],
     axis: RepeatAxis | None = None,
     groups: Sequence[RankedGroup] | None = None,
     incomplete_group: Collection[int] = (),
@@ -207,10 +194,9 @@ def _assess_population(
     :param optuna.trial.FrozenTrial winner: The selected trial, one of ``ranked``.
     :param Mapping[int, Mapping[str, object]] provenance: Validated objective provenance by
         trial number, for ranked trials whose record could be read.
-    :param Callable[[str], RevisionRead] read_revision: Reads a generation's recorded trainer
-        revision by generation id.
-    :param Mapping[int, Sequence[str]] revision_sources: Possible contributing generations per
-        ranked trial, before the generation that finished it.
+    :param Mapping[int, Sequence[CodeState | None]] code_sources: Code states of the earlier
+        attempts that may have trained in each ranked trial's directory, ``None`` for one that
+        recorded none.
     :param RepeatAxis | None axis: The phase's repeat axis, or ``None`` without repeats.
     :param Sequence[RankedGroup] | None groups: The complete ranked repeat groups, or ``None``.
     :param Collection[int] incomplete_group: Feasible trials whose repeat group was incomplete.
@@ -237,7 +223,7 @@ def _assess_population(
                 axis=axis,
             ),
             "tie": _tie(ordered, winner, ordered_groups),
-            "code_revision": _code_revision_check(ordered, read_revision, sources=revision_sources),
+            "code_revision": _code_revision_check(ordered, sources=code_sources),
         },
     }
 
@@ -281,7 +267,7 @@ def _evaluation_point(
     by_value: dict[int | float, list[int]] = {}
     unknown: list[str] = []
     for number, record in progress.items():
-        value = finite_nonnegative(json_path(record, "value"))
+        value = number_or_none(json_path(record, "value"), nonnegative=True)
         if value is None:
             unknown.append(str(number))
         else:
@@ -420,81 +406,38 @@ def _tie(
 
 def _code_revision_check(
     ranked: Sequence[optuna.trial.FrozenTrial],
-    read_revision: Callable[[str], RevisionRead],
     *,
-    sources: Mapping[int, Sequence[str]],
+    sources: Mapping[int, Sequence[CodeState | None]],
 ) -> CodeRevisionCheck:
-    """Compare the trainer revisions of generations that may have trained ranked trials.
+    """Compare the code states the ranked trials, and the attempts before them, launched under.
 
-    The tree and the dirty state leave out the sweep config
-    (:func:`phasesweep.engine.provenance._code_revision`), so commits that differ only in it
-    compare equal.
+    The states leave out the sweep config, so commits that differ only in it are one state.
+    More than one recorded state flags the check. With one state, a ranked trial
+    without its own launch state makes the check inconclusive. Missing states on earlier
+    attempts do not count against the ranked trials.
 
-    :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number, each carrying
-        its generation id.
-    :param Callable[[str], RevisionRead] read_revision: Reads a generation's recorded revision.
-    :param Mapping[int, Sequence[str]] sources: Possible contributing generations per ranked
-        trial, before the generation that finished it.
+    :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number.
+    :param Mapping[int, Sequence[CodeState | None]] sources: Code states of the earlier attempts
+        that may have trained in each ranked trial's directory.
     :return CodeRevisionCheck: The check record.
     """
     if len(ranked) < 2:
-        return {"verdict": "n/a", "reason": _ONE_RANKED}
-    members: dict[str, list[int]] = {}
-    for trial in ranked:
-        earlier = sources.get(trial.number, ())
-        trial_generations = dict.fromkeys((*earlier, str(trial.user_attrs[GENERATION_ID_ATTR])))
-        for generation in trial_generations:
-            members.setdefault(generation, []).append(trial.number)
-    generations = [
-        _generation_entry(generation_id, read_revision(generation_id), numbers)
-        for generation_id, numbers in members.items()
-    ]
-    if len(generations) > 1 and all(entry["record"] == "unknown" for entry in generations):
-        return {
-            "verdict": "n/a",
-            "reason": "no ranked generation recorded a code revision to compare",
-            "detail": {"generations": generations},
-        }
-    commits = {entry["commit"] for entry in generations}
-    trees = {entry["tree"] for entry in generations}
-    # Excluding different tracked sweep configs changes the digest of one clean commit.
-    flagged = len(generations) > 1 and (
-        any(entry["dirty"] is not False for entry in generations)
-        or (len(commits) > 1 and len(trees) > 1)
+        return _not_checked(_ONE_RANKED)
+    launches = [(trial.number, trial_code_state(trial)) for trial in ranked]
+    states = group_code_states(
+        (number, state)
+        for number, launch_state in launches
+        for state in (*sources.get(number, ()), launch_state)
+        if state is not None
     )
-    return {
-        "verdict": "heterogeneous" if flagged else "ok",
-        "detail": {"generations": generations},
-    }
-
-
-def _generation_entry(
-    generation_id: str, read: RevisionRead, trials: list[int]
-) -> GenerationRevision:
-    """Record one generation's revision beside the ranked trials it may have trained.
-
-    :param str generation_id: The generation.
-    :param RevisionRead read: Its recorded revision, or why there is none.
-    :param list[int] trials: Ranked trials of the generation, ascending.
-    :return GenerationRevision: The generation's entry.
-    """
-    if isinstance(read, str):
-        return {
-            "generation_id": generation_id,
-            "record": read,
-            "commit": None,
-            "tree": None,
-            "dirty": None,
-            "trials": trials,
-        }
-    return {
-        "generation_id": generation_id,
-        "record": "recorded",
-        "commit": read["commit"],
-        "tree": read["tree"],
-        "dirty": read["dirty"],
-        "trials": trials,
-    }
+    if not states:
+        return _not_checked("no ranked trial recorded a code state")
+    if len(states) > 1:
+        return {"verdict": "heterogeneous", "detail": {"states": states}}
+    missing = [number for number, state in launches if state is None]
+    if missing:
+        return _not_checked(f"no code state recorded for {numbered('ranked trial', missing)}")
+    return {"verdict": "ok", "detail": {"states": states}}
 
 
 def _not_checked(reason: str) -> NotChecked:
@@ -534,28 +477,7 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
         raise ValueError("confound check 'survivorship' always runs and cannot be n/a")
     evaluation = _checked_record("evaluation_point", checks["evaluation_point"])
     tie = _checked_record("tie", checks["tie"])
-    # A code_revision n/a may keep the generations it listed, all with no recorded revision.
-    revision_check, listed = checks["code_revision"], None
-    if (
-        isinstance(revision_check, Mapping)
-        and revision_check.get("verdict") == "n/a"
-        and "detail" in revision_check
-    ):
-        listed = _validate_code_revision_detail(revision_check["detail"])
-        generations = listed["generations"]
-        if len(generations) < 2 or any(entry["record"] != "unknown" for entry in generations):
-            raise ValueError(
-                "confound code_revision n/a lists a generation that recorded a revision"
-            )
-        revision_check = {key: value for key, value in revision_check.items() if key != "detail"}
-    revision = _checked_record("code_revision", revision_check)
-    code_revision: CodeRevisionCheck = (
-        {"verdict": revision[0], "detail": _validate_code_revision_detail(revision[1])}
-        if isinstance(revision, tuple)
-        else {"verdict": "n/a", "reason": revision}
-        if listed is None
-        else {"verdict": "n/a", "reason": revision, "detail": listed}
-    )
+    revision = _checked_record("code_revision", checks["code_revision"])
     return {
         "schema_version": CONFOUND_SCHEMA_VERSION,
         "ranked_trials": ranked,
@@ -578,7 +500,14 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
                 if isinstance(tie, str)
                 else {"verdict": tie[0], "detail": _validate_tie_detail(tie[1])}
             ),
-            "code_revision": code_revision,
+            "code_revision": (
+                _not_checked(revision)
+                if isinstance(revision, str)
+                else {
+                    "verdict": revision[0],
+                    "detail": _validate_code_revision_detail(revision[1]),
+                }
+            ),
         },
     }
 
@@ -642,7 +571,7 @@ def _validate_evaluation_detail(detail: object) -> EvaluationDetail:
     for group in groups:
         if not isinstance(group, Mapping) or set(group) != {"value", "trials"}:
             raise ValueError("confound evaluation_point value group is malformed")
-        value = finite_nonnegative(group["value"])
+        value = number_or_none(group["value"], nonnegative=True)
         trials = _trial_numbers(group["trials"], label="evaluation_point trials")
         if value is None or not trials:
             raise ValueError("confound evaluation_point value group is malformed")
@@ -698,7 +627,7 @@ def _validate_tie_detail(detail: object) -> TieDetail:
     if not isinstance(detail, Mapping) or set(detail) != fields:
         raise ValueError(f"confound tie evidence must hold {', '.join(sorted(fields))}")
     noisy, pooled_sd, df = detail["within_noise"], detail["pooled_sd"], detail["df"]
-    sd = finite_nonnegative(pooled_sd)
+    sd = number_or_none(pooled_sd, nonnegative=True)
     if pooled_sd is not None and sd is None:
         raise ValueError("confound tie pooled_sd is not a finite non-negative number")
     if df is not None and (type(df) is not int or df < 1):
@@ -714,41 +643,39 @@ def _validate_tie_detail(detail: object) -> TieDetail:
 
 
 def _validate_code_revision_detail(detail: object) -> CodeRevisionDetail:
-    """Validate code-revision evidence: each generation's revision and its ranked trials.
+    """Validate code-revision evidence: each distinct code state and the ranked trials under it.
 
     :param object detail: Parsed evidence.
-    :raises ValueError: The generations are missing or malformed, or an entry's revision
-        fields disagree with its record state.
+    :raises ValueError: The states are missing, malformed or not distinct.
     :return CodeRevisionDetail: The validated evidence.
     """
-    if not isinstance(detail, Mapping) or set(detail) != {"generations"}:
-        raise ValueError("confound code_revision evidence must hold generations")
-    entries = detail["generations"]
+    if not isinstance(detail, Mapping) or set(detail) != {"states"}:
+        raise ValueError("confound code_revision evidence must hold states")
+    entries = detail["states"]
     if not isinstance(entries, list) or not entries:
-        raise ValueError("confound code_revision has no generations")
-    fields = set(GenerationRevision.__annotations__)
-    generations: list[GenerationRevision] = []
+        raise ValueError("confound code_revision has no states")
+    states: list[CodeStateGroup] = []
     for entry in entries:
-        if not isinstance(entry, Mapping) or set(entry) != fields:
-            raise ValueError("confound code_revision generation is malformed")
-        generation_id, record = entry["generation_id"], entry["record"]
-        commit, tree, dirty = entry["commit"], entry["tree"], entry["dirty"]
+        if not isinstance(entry, dict) or "trials" not in entry:
+            raise ValueError("confound code_revision state is malformed")
+        try:
+            state = checked_code_state({k: v for k, v in entry.items() if k != "trials"})
+        except ValueError as exc:
+            raise ValueError(f"confound code_revision state is malformed: {exc}") from exc
         trials = _trial_numbers(entry["trials"], label="code_revision trials")
-        if not isinstance(generation_id, str) or not generation_id or not trials:
-            raise ValueError("confound code_revision generation is malformed")
-        inconsistent = ValueError("confound code_revision generation record is inconsistent")
-        if record == "recorded":
-            try:
-                revision = _checked_code_revision(commit, tree, dirty)
-            except ValueError as exc:
-                raise inconsistent from exc
-            read: RevisionRead = revision
-        elif record in ("unknown", "unreadable") and (commit, tree, dirty) == (None, None, None):
-            read = "unknown" if record == "unknown" else "unreadable"
-        else:
-            raise inconsistent
-        generations.append(_generation_entry(generation_id, read, trials))
-    return {"generations": generations}
+        if not trials:
+            raise ValueError("confound code_revision state has no trials")
+        states.append(
+            {
+                "commit": state["commit"],
+                "tree": state["tree"],
+                "diff": state["diff"],
+                "trials": trials,
+            }
+        )
+    if len({(state["tree"], state["diff"]) for state in states}) != len(states):
+        raise ValueError("confound code_revision states are not distinct")
+    return {"states": states}
 
 
 def _trial_numbers(value: object, *, label: str) -> list[int]:
@@ -816,7 +743,7 @@ def _describe_flagged(
         detail = tie["detail"]
         if block["ranked_groups"] is None:
             lines.append(
-                f"tie: {_numbered('trial', detail['tied_trials'])} matched the winner's value "
+                f"tie: {numbered('trial', detail['tied_trials'])} matched the winner's value "
                 "exactly with different params"
             )
         else:
@@ -851,34 +778,15 @@ def _describe_evaluation_point(detail: EvaluationDetail, *, winner_trial: int) -
 
 
 def _describe_code_revision(detail: CodeRevisionDetail) -> str:
-    """Say which distinct trainer revisions the ranked trials ran under, and which under each.
-
-    Generations that recorded the same tree and dirty state read as one revision, named by
-    the first one's commit.
+    """Say which code states the ranked trials ran under, and which trials under each.
 
     :param CodeRevisionDetail detail: Flagged code-revision evidence.
     :return str: The warning sentence.
     """
-    generations = detail["generations"]
-    labels: dict[tuple[str | None, bool | None, str], str] = {}
-    members: dict[str, set[int]] = {}
-    for entry in generations:
-        tree, commit = entry["tree"], entry["commit"]
-        key = (tree, entry["dirty"], entry["record"] if tree is None else "")
-        label = labels.setdefault(
-            key,
-            entry["record"]
-            if commit is None
-            else f"{commit[:12]}{' dirty' if entry['dirty'] else ''}",
-        )
-        members.setdefault(label, set()).update(entry["trials"])
-    listed = ", ".join(
-        f"{label} ({_numbered('trial', sorted(numbers), ranges=True)})"
-        for label, numbers in members.items()
-    )
+    states = detail["states"]
     return (
-        f"code_revision: ranked trials span {plural(len(generations), 'generation')} with "
-        f"{plural(len(members), 'distinct trainer revision')} whose code may differ: {listed}"
+        f"code_revision: ranked trials ran under {plural(len(states), 'code state')}: "
+        f"{code_states_text(states)}"
     )
 
 
@@ -965,28 +873,6 @@ def _survivorship_remedy(*, persistent: bool, dependents: Sequence[str]) -> str:
     return step
 
 
-def _numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str:
-    """Name trials or groups by number, the noun in the plural for more than one.
-
-    :param str noun: ``trial`` or ``group``.
-    :param Sequence[int] numbers: Their trial numbers, at least one; ascending with ``ranges``.
-    :param bool ranges: Write three or more consecutive numbers as ``first-last``.
-    :return str: The noun and numbers, with consecutive runs collapsed under ``ranges``.
-    """
-    runs: list[list[int]] = []
-    for number in numbers if ranges else ():
-        if runs and number == runs[-1][-1] + 1:
-            runs[-1].append(number)
-        else:
-            runs.append([number])
-    named = (
-        [f"{run[0]}-{run[-1]}" if len(run) > 2 else ", ".join(map(str, run)) for run in runs]
-        if ranges
-        else list(map(str, numbers))
-    )
-    return f"{noun}{'' if len(numbers) == 1 else 's'} {', '.join(named)}"
-
-
 def _describe_group_tie(
     detail: TieDetail, *, winner_trial: int, groups: Sequence[RankedGroup] | None
 ) -> str:
@@ -1001,7 +887,7 @@ def _describe_group_tie(
     noisy, pooled_sd, df = detail["within_noise"], detail["pooled_sd"], detail["df"]
     if noisy is None or pooled_sd is None or df is None:
         return (
-            f"tie: {_numbered('group', detail['tied_trials'])} matched the winner's median exactly"
+            f"tie: {numbered('group', detail['tied_trials'])} matched the winner's median exactly"
         )
     if groups is None:
         raise ValueError("a tie within noise is described from its ranked repeat groups")
@@ -1051,8 +937,7 @@ def _confound_summary(
     tie_detail = None if tie["verdict"] == "n/a" else tie["detail"]
     survivorship = checks["survivorship"]
     revision = checks["code_revision"]
-    revision_detail = revision.get("detail")
-    generations = None if revision_detail is None else revision_detail["generations"]
+    states = None if revision["verdict"] == "n/a" else revision["detail"]["states"]
     return {
         "flagged": list(_flagged_checks(block)),
         "evaluation_point": {
@@ -1102,26 +987,15 @@ def _confound_summary(
         "code_revision": {
             "verdict": revision["verdict"],
             "remedy": (
-                "Ranked trials may have run under different trainer code; judge whether a "
-                "difference can move the objective."
-                if revision["verdict"] == "heterogeneous"
+                f"Ranked trials ran under {plural(len(states), 'code state')}: "
+                f"{code_states_text(states)}. Judge whether the difference can move the "
+                "objective."
+                if states is not None and revision["verdict"] == "heterogeneous"
                 else None
             ),
-            "generations": None if generations is None else len(generations),
-            "trees": (
-                None
-                if generations is None
-                else len({entry["tree"] for entry in generations if entry["tree"]})
-            ),
-            "dirty": (
-                None
-                if generations is None
-                else sum(entry["dirty"] is True for entry in generations)
-            ),
-            "unknown": (
-                None
-                if generations is None
-                else sum(entry["record"] != "recorded" for entry in generations)
+            "states": None if states is None else len(states),
+            "uncommitted": (
+                None if states is None else sum(state["diff"] is not None for state in states)
             ),
         },
     }

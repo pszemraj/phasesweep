@@ -42,15 +42,26 @@ from phasesweep.config.run_overrides import (
     apply_set,
     created_key_notes,
 )
+from phasesweep.engine.code_state import (
+    CodeState,
+    code_states_note,
+    patch_path,
+    study_code_states,
+)
+from phasesweep.engine.errors import ArtifactRootConflictError
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.ledger import validate_ledger
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
+from phasesweep.engine.locking import (
+    BUSY_PROBE_ERRORS,
+    copy_refusal,
+    experiment_is_busy,
+    preview_busy,
+)
 from phasesweep.engine.paths import (
     _experiment_dir,
     _run_log_path,
 )
 from phasesweep.engine.preview import check_gpus, place_held_warnings, validate_trial_targets
-from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.publication import (
     raise_for_unusable_publication,
 )
@@ -76,7 +87,7 @@ from phasesweep.errors import (
     with_fix,
 )
 from phasesweep.mcp.errors import CatalogError
-from phasesweep.mcp.recovery import recover_run
+from phasesweep.mcp.recovery import confirm_command, recover_run
 from phasesweep.mcp.registry import (
     CatalogCheckReport,
     Registry,
@@ -105,7 +116,13 @@ from phasesweep.run_report import (
     phase_column,
 )
 from phasesweep.runtime.console import ConsoleHandler, held_warnings
-from phasesweep.runtime.files import atomic_create_text, entry_exists, private_atomic_write_text
+from phasesweep.runtime.files import (
+    LOCK_DIR_OVERRIDE_HIDES,
+    atomic_create_text,
+    entry_exists,
+    lock_dir_override,
+    private_atomic_write_text,
+)
 from phasesweep.runtime.json import (
     JsonObject,
     json_object,
@@ -113,14 +130,20 @@ from phasesweep.runtime.json import (
 )
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
+    defer_shutdown_signals,
     install_signal_handlers,
 )
 from phasesweep.runtime.terminal import (
+    INDENT,
+    MIN_TEXT_WIDTH,
     command_line,
     display_path,
+    fit_lines,
+    pack,
     paint,
     path_word,
     plural,
+    prose_width,
     terminal_width,
     use_color,
     wrap,
@@ -139,8 +162,10 @@ CONFIG_OVERRIDES = click.option(
     metavar="KEY=VALUE",
     help=(
         "Override a config value with a YAML VALUE; repeatable. KEY is dot-separated "
+        "(env.NOTE); select a phase as phases[NAME] or phases[0]. A key that contains a dot "
+        "goes in brackets: phases[NAME].fixed_overrides[optimizer.lr]."
         # The \b paragraph keeps the URL unwrapped, so a terminal never breaks it mid-word.
-        f"(env.NOTE); select a phase as phases[NAME] or phases[0].\n\n\b\n{SET_SYNTAX}"
+        f"\n\n\b\n{SET_SYNTAX}"
     ),
 )
 MCP_CATALOG = click.option(
@@ -159,6 +184,12 @@ _INTERNAL_EXIT = 70  # sysexits EX_SOFTWARE: a phasesweep bug
 _RETRY_EXIT = 75  # sysexits EX_TEMPFAIL: the same command can succeed later, unchanged
 _ABORT_EXIT = 130  # 128 + SIGINT
 
+#: How the help of a command that can exit ``_RETRY_EXIT`` opens its exit-status sentence.
+_RETRY_HELP = (
+    f"Exit status {_RETRY_EXIT} means run the same command again later, once the blocker its "
+    "message names clears"
+)
+
 # Column limits for the `explain` listing.
 _SIGNATURE_COLUMN_CAP = 40
 _SUMMARY_WIDTH = 72
@@ -172,7 +203,8 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[Consol
     """Show a run's report and warnings on stderr, leave the rest to ``run.log``, restore on exit.
 
     :param bool verbose: Record ``DEBUG`` messages in ``run.log``; the console is unchanged.
-    :param bool dry_run: Print lines without the clock stamp, as the report of a plan has none.
+    :param bool dry_run: Print lines without the clock stamp, as the report of a plan has none,
+        and print the plan itself on stdout.
     :return Iterator[ConsoleHandler]: Context manager for the command's lifetime, yielding the
         handler so a command that loads an experiment can size the phase column.
     """
@@ -194,7 +226,11 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[Consol
 
 @click.group(
     context_settings=CONTEXT_SETTINGS,
-    help="Phase-chained hyperparameter sweeps driven by a YAML file.",
+    help=(
+        "Phase-chained hyperparameter sweeps driven by a YAML file.\n\n"
+        "Start with phasesweep init, which writes a runnable template experiment and prints "
+        "the commands that validate and run it."
+    ),
 )
 @click.version_option(package_name="phasesweep")
 def cli() -> None:
@@ -319,11 +355,15 @@ def _error_boundary() -> None:
         click.echo("Aborted.", err=True)
         sys.exit(_ABORT_EXIT)
     except ConfigError as exc:
-        click.echo(f"phasesweep: {exc}", err=True)
+        # Redirected output keeps each sentence on one line for the scripts that match on it.
+        width = prose_width(sys.stderr)
+        text = f"phasesweep: {exc}"
+        if width is not None:
+            text = "\n".join(fit_lines(str(exc), width, label="phasesweep:"))
+        click.echo(text, err=True)
         sys.exit(_USAGE_EXIT)
     except PhaseSweepError as exc:
-        # Redirected output keeps each sentence on one line for the scripts that match on it.
-        width = terminal_width(sys.stderr) if sys.stderr.isatty() else None
+        width = prose_width(sys.stderr)
         click.echo("\n".join(refusal_lines(exc, width, label="phasesweep:")), err=True)
         sys.exit(_RETRY_EXIT if exc.action is OperatorAction.RETRY else _FAILURE_EXIT)
     except OSError as exc:
@@ -425,9 +465,17 @@ def init(template: str, list_templates: bool, output: str) -> None:
     """
     if list_templates:
         names = _template_names()
-        width = max(len(name) for name in names)
+        column = max(len(name) for name in names)
+        room = prose_width(sys.stdout)
         for name in names:
-            click.echo(f"{name:<{width}}  {_template(name)[1]}")
+            lead = f"{name:<{column}}  "
+            purpose = _template(name)[1]
+            if room is None:
+                click.echo(lead + purpose)
+            else:
+                click.echo(
+                    "\n".join(wrap(purpose, room, indent=lead, subsequent_indent=" " * len(lead)))
+                )
         return
     expanded = Path(output).expanduser()
     if expanded.is_dir() or output.endswith(("/", os.sep)):
@@ -462,7 +510,10 @@ def init(template: str, list_templates: bool, output: str) -> None:
 
 @cli.command(
     "report-objective",
-    context_settings=CONTEXT_SETTINGS,
+    # A negative VALUE, such as a maximized log-likelihood, would otherwise parse as an unknown
+    # option. An unknown option still fails: it becomes VALUE, which is not a number, or an extra
+    # argument, which Click refuses.
+    context_settings={**CONTEXT_SETTINGS, "ignore_unknown_options": True},
     help="Publish a JSON-envelope objective from inside a PhaseSweep trial.",
     short_help="Publish this trial's objective.",
 )
@@ -546,7 +597,9 @@ def report_objective_cmd(
     help=(
         "Run configured phases. --from-phase skips earlier phases and needs only the "
         "winners the remaining phases inherit. The full log is run.log in the experiment's "
-        "directory."
+        "directory.\n\n"
+        f"{_RETRY_HELP}, such as a lock another run holds; 128+N means signal N stopped the "
+        "run, and running it again resumes a persistent study."
     ),
     short_help="Run configured phases.",
 )
@@ -561,7 +614,6 @@ def report_objective_cmd(
 @click.option(
     "--dry-run",
     is_flag=True,
-    show_default=True,
     help=(
         "Print what a run would launch and one example command per phase, and refuse most of "
         "what a run would refuse over the recorded trials, without launching trials."
@@ -572,7 +624,6 @@ def report_objective_cmd(
     "-v",
     "--verbose",
     is_flag=True,
-    show_default=True,
     help="Record DEBUG messages in run.log; the console shows the same lines either way.",
 )
 def run(
@@ -602,7 +653,9 @@ def run(
         # codes remain structured throughout startup, including dry-run previews.
         # run_experiment() repeats this idempotently for direct library callers.
         install_signal_handlers()
-        config = _command_config(config_path, settings=settings)
+        # Raise outside validation callbacks that may discard an asynchronous exception.
+        with defer_shutdown_signals():
+            config = _command_config(config_path, settings=settings)
         console.phase_width = phase_column(config)
         if from_phase is not None:
             valid = [p.name for p in config.phases]
@@ -697,6 +750,11 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
     created: list[CreatedKey] = []
 
     def assign(payload: dict[object, object]) -> None:
+        """Apply invocation settings and record any keys they create.
+
+        :param dict[object, object] payload: Parsed configuration edited before model validation.
+        :raises click.BadParameter: A setting cannot address a configuration value.
+        """
         for setting in settings:
             try:
                 new_key = apply_set(payload, setting)
@@ -743,6 +801,7 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
         # The report is the one place a warning of these checks appears; a refusal prints the
         # ones held before it.
         with held_warnings() as hold:
+            preview_busy(config, counts=False)
             _require_launch_target(config)
             validate_trial_targets(config)
             for phase, found in zip(config.phases, checked, strict=True):
@@ -807,7 +866,7 @@ def explain(key: str | None, notes: bool) -> None:
         if key is not None:
             raise click.UsageError("--notes takes no KEY.")
         for line in reference_notes():
-            click.echo(line)
+            _echo_reference_line(line)
         return
     if key is None:
         _render_reference_index()
@@ -822,11 +881,13 @@ def explain(key: str | None, notes: bool) -> None:
     if plain_path(key) == "phases":
         # The compact index carries only the rules over the whole phase list.
         _render_rules(entries[:1])
+        room = prose_width(sys.stdout)
+        limit = _SUMMARY_WIDTH if room is None else max(room - len(INDENT), MIN_TEXT_WIDTH)
         for entry in entries:
             if plain_path(entry.path).count(".") == 1:
                 click.echo(f"{entry.path}: {entry.signature}")
-                click.echo(f"  {first_sentence(entry, _SUMMARY_WIDTH)}")
-        click.echo("Narrow with a key: phasesweep explain 'phases[].search_space'")
+                click.echo(f"{INDENT}{first_sentence(entry, limit)}")
+        _echo_pointer("Narrow with a key:", "phasesweep explain 'phases[].search_space'")
         return
     _render_rules(entries)
     for index, entry in enumerate(entries):
@@ -834,7 +895,23 @@ def explain(key: str | None, notes: bool) -> None:
             click.echo()
         click.echo(f"{entry.path}: {entry.signature}")
         for line in entry.comments:
-            click.echo(f"  {line}")
+            _echo_reference_line(line, indent=INDENT)
+
+
+def _echo_reference_line(line: str, *, indent: str = "") -> None:
+    """Print one line of reference prose, wrapped on a terminal and as written when redirected.
+
+    A wrapped line continues under itself, one indent step deeper. A line that holds a run of
+    spaces is an aligned table row, which keeps its natural width.
+
+    :param str line: One comment, rule or note, without its indent.
+    :param str indent: Prefix of the line, defaults to none.
+    """
+    width = prose_width(sys.stdout)
+    if width is None or "  " in line:
+        click.echo(indent + line)
+        return
+    click.echo("\n".join(fit_lines(line, width, indent=indent, hanging=INDENT)))
 
 
 def _render_rules(entries: Sequence[ReferenceEntry]) -> None:
@@ -845,44 +922,85 @@ def _render_rules(entries: Sequence[ReferenceEntry]) -> None:
     for rules in packaged_reference().rules_for(entries):
         click.echo(f"{rules.title}:")
         for line in rules.lines:
-            click.echo(f"  {line}")
+            _echo_reference_line(line, indent=INDENT)
         click.echo()
 
 
 def _render_reference_index() -> None:
-    """Print each section's top-level keys with signature, summary and sub-key count."""
+    """Print each section's top-level keys with signature, summary and sub-key count.
+
+    Redirected, each summary is cut at ``_SUMMARY_WIDTH``. On a terminal it is cut to the room
+    the key and signature columns leave; when a row within the signature cap would keep fewer
+    than ``MIN_TEXT_WIDTH`` columns, every summary goes on the line under its key instead, as
+    does one beside an overflowing signature. A key and signature are never cut.
+    """
     entries = top_level_entries()
     width = max(len(entry.path) for entry in entries)
     # A signature longer than the cap overflows its column instead of widening every row.
     sig_width = max(len(e.signature) for e in entries if len(e.signature) <= _SIGNATURE_COLUMN_CAP)
-    section = None
+    rows: list[tuple[ReferenceEntry, str, str]] = []
     for entry in entries:
+        count = len(lookup(entry.path)) - 1
+        suffix = f" ({plural(count, 'sub-key')})" if count else ""
+        rows.append((entry, f"  {entry.path:<{width}}  {entry.signature:<{sig_width}}  ", suffix))
+    room = prose_width(sys.stdout)
+    beside = room is not None and all(
+        room - len(row) - len(suffix) >= MIN_TEXT_WIDTH
+        for entry, row, suffix in rows
+        if len(entry.signature) <= _SIGNATURE_COLUMN_CAP
+    )
+    below = INDENT * 2
+    section = None
+    for entry, row, suffix in rows:
         if entry.section != section:
             if section is not None:
                 click.echo()
             click.echo(entry.section)
             section = entry.section
-        count = len(lookup(entry.path)) - 1
-        suffix = f" ({plural(count, 'sub-key')})" if count else ""
-        summary = first_sentence(entry, _SUMMARY_WIDTH)
-        click.echo(f"  {entry.path:<{width}}  {entry.signature:<{sig_width}}  {summary}{suffix}")
+        if room is None:
+            click.echo(f"{row}{first_sentence(entry, _SUMMARY_WIDTH)}{suffix}")
+        elif beside and (limit := room - len(row) - len(suffix)) >= MIN_TEXT_WIDTH:
+            click.echo(f"{row}{first_sentence(entry, limit)}{suffix}")
+        else:
+            limit = max(room - len(below) - len(suffix), MIN_TEXT_WIDTH)
+            click.echo(f"{row.rstrip()}\n{below}{first_sentence(entry, limit)}{suffix}")
     click.echo()
-    click.echo("Narrow with a key, for example: phasesweep explain 'phases[].sampler'")
-    click.echo(
-        "General notes on the config file, paths, YAML typing and the study fingerprint: "
-        "phasesweep explain --notes"
+    _echo_pointer("Narrow with a key, for example:", "phasesweep explain 'phases[].sampler'")
+    _echo_pointer(
+        "General notes on the config file, paths, YAML typing and the study fingerprint:",
+        "phasesweep explain --notes",
     )
 
 
-def _code_revision_text(revision: CodeRevision | None) -> str:
-    """Render a generation's recorded trainer revision for a ``show-winners`` comment line.
+def _echo_pointer(text: str, command: str) -> None:
+    """Print prose that ends in a command to run, wrapped on a terminal with the command whole.
 
-    :param CodeRevision | None revision: The recorded revision, ``None`` when none was readable.
-    :return str: The commit, ``(dirty)`` if files but the config differed, or ``unknown``.
+    :param str text: The prose before the command.
+    :param str command: The command, which a terminal line break never splits.
     """
-    if revision is None:
-        return "unknown (not a git work tree or git unavailable)"
-    return f"{revision['commit']}{' (dirty)' if revision['dirty'] else ''}"
+    room = prose_width(sys.stdout)
+    if room is None:
+        click.echo(f"{text} {command}")
+        return
+    click.echo("\n".join(pack([*text.split(), command], room, separator=" ")))
+
+
+def _winner_code_text(state: CodeState | None, experiment: Experiment) -> str:
+    """Render the winning trial's recorded code state for a ``show-winners`` comment line.
+
+    :param CodeState | None state: The state the trial recorded at launch, ``None`` for none.
+    :param Experiment experiment: The experiment whose patch directory holds the diff and whose
+        storage says whether a ledger holds the trial.
+    :return str: The commit, then the patch of any uncommitted changes, or ``unknown`` and why.
+    """
+    if state is None and not experiment.persistent:
+        return "unknown (storage: null keeps no ledger to read it from)"
+    if state is None:
+        return "unknown (none recorded: no git work tree, or git failed)"
+    if state["diff"] is None:
+        return f"commit {state['commit']}"
+    patch = display_path(patch_path(experiment, state["diff"]))
+    return f"commit {state['commit']} with uncommitted changes {patch}"
 
 
 @cli.command(
@@ -902,7 +1020,8 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
     :raises PublicationIntegrityError: The publication is corrupt; nothing is rendered.
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unavailable or invalid.
     """
-    read = read_winners(_command_config(config_path, settings=settings))
+    config = _command_config(config_path, settings=settings)
+    read = read_winners(config)
     views = [phase.winner for phase in read.phases if phase.winner is not None]
     if read.generation_id is not None:
         label = "" if read.is_published else " (unpublished)"
@@ -923,7 +1042,6 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 f"{published.generation_id} does not match the current config."
             )
             click.echo("# Rendering the saved phase plan and annotations.")
-        click.echo(f"# publication code revision: {_code_revision_text(published.code_revision)}")
     multiple_sources = len({view.generation_id for view in views}) > 1
     for source_id, trainer_base in read.trainer_bases.items():
         source_label = f" for generation {source_id}" if multiple_sources else ""
@@ -937,20 +1055,13 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
         if winner is not None:
             click.echo(f"=== {name} ===")
             carried = ""
-            if (revision := phase.carried_revision) is not None and winner.source is not None:
-                source_text = (
-                    "unreadable (its reproducibility.json cannot be read)"
-                    if revision == "unreadable"
-                    else _code_revision_text(None if isinstance(revision, str) else revision)
-                )
-                carried = (
-                    f"; winner trial from generation {winner.source.generation_id}, "
-                    f"code revision {source_text}"
-                )
+            if winner.source is not None and winner.source.generation_id != winner.generation_id:
+                carried = f"; winner trial from generation {winner.source.generation_id}"
             click.echo(
                 f"# winner generation: {winner.generation_id} "
                 f"({'published' if winner.is_published else 'unpublished'}){carried}"
             )
+            click.echo(f"# winner code: {_winner_code_text(winner.code_state, config)}")
             if (
                 winner.is_published
                 and not read.is_published
@@ -973,6 +1084,8 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 )
             if phase.record is not None:
                 click.echo(f"# full record: {phase.record}")
+            if winner.trial_dir is not None and winner.repeats is None:
+                click.echo(f"# trial_dir: {phase.phase_dir / winner.trial_dir}")
             payload: JsonObject = {
                 "trial_number": winner.trial_number,
                 "metric": {phase.metric_name: winner.metric},
@@ -1040,6 +1153,19 @@ def _status_run_is_active(config: Experiment) -> bool | None:
         return None
 
 
+def _copy_refusal(config: Experiment) -> ArtifactRootConflictError | None:
+    """Judge, writing nothing, whether a write here is refused as a copy of a standing original.
+
+    :param Experiment config: Experiment whose tree is judged.
+    :return ArtifactRootConflictError | None: The refusal any write here meets first, or
+        ``None``, also when the sweep markers could not be probed.
+    """
+    try:
+        return copy_refusal(config)
+    except BUSY_PROBE_ERRORS:
+        return None
+
+
 #: What status says instead of a command that would start a second run, while one is active.
 _RUN_ACTIVE_COMMENT = (
     "# A run is active on this experiment; counts and winners are as of this read."
@@ -1079,10 +1205,16 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     config = _command_config(config_path, settings=settings)
     require_study(config)
     run_command = config_command("run", config_path, settings)
+    # In a copy whose writes are refused, the refusal replaces every step that writes here.
+    copied = _copy_refusal(config)
     # One probe serves every comment: flock cannot test a lock without taking it.
     active = _status_run_is_active(config)
     # A live run's own summary run has no record until its closeout, so only an idle read asks.
-    unsaved = unsaved_tracking_comment(config, config_path, settings) if active is False else None
+    unsaved = (
+        unsaved_tracking_comment(config, config_path, settings)
+        if active is False and copied is None
+        else None
+    )
     if show_trials:
         tables = read_trial_tables(config, latest=True)
         running = tables.unsettled_trials
@@ -1091,16 +1223,20 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         running = inspection.unsettled_trials
 
     def kept(refusal: PhaseRefusal | None) -> PhaseRefusal | None:
-        """Drop a notice that only asks for a run while a run is active.
+        """Drop a notice that only asks for a run while a run is active or would be refused.
 
         :param PhaseRefusal | None refusal: A phase's refusal or notice.
-        :return PhaseRefusal | None: The refusal, or None when the active run settles it.
+        :return PhaseRefusal | None: The refusal, or None when the active run settles it or no
+            run here can.
         """
         asks_for_run = isinstance(refusal, (PendingParentNotice, PendingRereadNotice))
-        return None if active and asks_for_run else refusal
+        return None if (active or copied) and asks_for_run else refusal
 
     width = terminal_width(sys.stdout)
-    if active:
+    if copied is not None:
+        # A lock held here is the original's, through a journal the two trees share.
+        click.echo("\n".join(refusal_lines(copied, width if show_trials else None, indent="# ")))
+    elif active:
         click.echo(_RUN_ACTIVE_COMMENT)
     elif running and active is False:
         click.echo(unsettled_running_comment(running, run_command, width if show_trials else None))
@@ -1141,10 +1277,13 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         click.echo("\n".join(refusal_lines(refusal, None, indent="# ", rerun=run_command)))
     for phase_name, pruned in inspection.pruned.items():
         click.echo(f"# {phase_name}: {pruned_trials_note(pruned)}")
+    for phase_name, study in inspection.studies.items():
+        if len(states := study_code_states(study.get_trials(deepcopy=False))) > 1:
+            click.echo(f"# {phase_name}: {code_states_note(states, config)}")
     trial_data_available = not config.persistent or all(
         phase.get("trial_data_available") is True for phase in phase_payloads
     )
-    if retained and active is False and not refusals and trial_data_available:
+    if retained and active is False and copied is None and not refusals and trial_data_available:
         step = unpublished_winner_step(config, inspection.studies)
         click.echo(
             f"# Winner retained but not published{'.' if step.cause is None else f'; {step.cause}'}"
@@ -1164,7 +1303,8 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     context_settings=CONTEXT_SETTINGS,
     help=(
         "Report the trial directories no later run continues in or selects, with their sizes; "
-        "--confirm deletes them. Each deleted trial keeps its recorded value and rank."
+        "--confirm deletes them. Each deleted trial keeps its recorded value and rank.\n\n"
+        f"{_RETRY_HELP}, such as a run that holds the experiment's lock."
     ),
     short_help="Delete trial directories no later run needs.",
 )
@@ -1186,6 +1326,7 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
         config,
         str(config_path),
         command=config_command("prune", config_path, settings, "--confirm"),
+        rerun=config_command("run", config_path, settings),
         busy=None if confirm else _status_run_is_active(config),
         confirm=confirm,
     )
@@ -1194,7 +1335,10 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
 @cli.command(
     "sync-tracking",
     context_settings=CONTEXT_SETTINGS,
-    help="Reconcile MLflow run creations and retry uploads without training or selecting winners.",
+    help=(
+        "Reconcile MLflow run creations and retry uploads without training or selecting "
+        f"winners.\n\n{_RETRY_HELP}, such as an MLflow server that gave no answer."
+    ),
     short_help="Reconcile and retry MLflow uploads.",
 )
 @click.argument("config_path", metavar="CONFIG", type=CONFIG_PATH)
@@ -1203,19 +1347,40 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
     "--generation",
     "generation_id",
     default=None,
-    help="Retry delivery for this generation, including any shared attempt upload it needs.",
+    help=(
+        "Retry delivery for this generation, including any shared attempt upload it needs; "
+        "all generations when omitted."
+    ),
 )
-def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[str, ...]) -> None:
+@click.option(
+    "--new-store",
+    is_flag=True,
+    help=(
+        "Declare that the MLflow store that held this experiment's runs is gone for good: new "
+        "runs go to the store the config reaches now and finished trials keep their recorded "
+        "results, but a later reading change that needs the earlier runs cannot be applied."
+    ),
+)
+def sync_tracking(
+    config_path: Path, generation_id: str | None, settings: tuple[str, ...], new_store: bool
+) -> None:
     """Reconcile pending native MLflow runs and retry result delivery, naming itself while any is left.
 
     :param Path config_path: Matching experiment configuration.
     :param str | None generation_id: Generation to synchronize, or ``None`` for all.
     :param tuple[str, ...] settings: The same config overrides used by the run.
+    :param bool new_store: Give up the store that held the experiment's runs first.
+    :raises click.UsageError: ``new_store`` is combined with a generation.
     :raises ClickException: The generation name or a delivery record is malformed.
     :raises PhaseSweepError: Nothing matching can be synchronized, or records remain pending;
         its step is a retry when MLflow gave no answer or a creation's window is still open,
         and fixing the causes when it refused.
     """
+    if new_store and generation_id is not None:
+        raise click.UsageError(
+            "--new-store applies to the whole experiment; it takes no --generation."
+        )
+    from phasesweep.tracking.publication import require_mlflow_block
     from phasesweep.tracking.publication import sync_tracking as sync
     from phasesweep.tracking.session import (
         DeliveryTally,
@@ -1229,17 +1394,19 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
         "sync-tracking",
         config_path,
         settings,
+        # Giving a store up is declared once; a retry after it is the ordinary sync.
         *(() if generation_id is None else ("--generation", generation_id)),
     )
     tally = DeliveryTally()
     with _console_logging(verbose=False) as console:
         config = _command_config(config_path, settings=settings)
         console.phase_width = phase_column(config)
+        require_mlflow_block(config)
         require_study(config)
         # Every creation search starts after this, so a window open now was open at its search.
         started = time.time()
         try:
-            counts = sync(config, generation_id, tally=tally)
+            counts = sync(config, generation_id, tally=tally, new_store=new_store)
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
         except PhaseSweepShutdown:
@@ -1328,23 +1495,34 @@ def mcp() -> None:
 )
 @click.option("--run-id", required=True, help="MCP run id to recover.")
 @click.option(
+    "--catalog",
+    metavar="PATH",
+    type=CONFIG_PATH,
+    help=(
+        "MCP catalog whose entry names the run's project, and in its `workdir` the run's "
+        "artifact tree, where they are now. Omitted: the config path recorded at launch, "
+        "refused unless its tree holds the run's generation or the one current at launch."
+    ),
+)
+@click.option(
     "--confirm",
     is_flag=True,
     help="Perform the reported cleanup and stored terminal-result actions.",
 )
-def mcp_recover_run(state_dir: Path, run_id: str, confirm: bool) -> None:
+def mcp_recover_run(state_dir: Path, run_id: str, catalog: Path | None, confirm: bool) -> None:
     """Recover cleanup, interrupted publication, or result finalization.
 
     :param Path state_dir: MCP state directory containing the run metadata.
     :param str run_id: Identifier of the run to recover.
+    :param Path | None catalog: Catalog naming the run's project and artifact tree where they
+        are now, or ``None``.
     :param bool confirm: Whether to perform recovery instead of only reporting actions.
     :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass, after its workers
         stopped and the command that finishes the recovery printed.
     :raises click.ClickException: If the host is not a supported MCP host, the state
-        directory or run id is unknown, the launch outcome is still unresolved, no
-        immutable terminal snapshot exists, an interrupted publication cannot
-        be reconciled from its pointer, runner identity cannot rule out PID
-        reuse, the runner or a trial lives in another PID namespace and this
+        directory or run id is unknown, the launch outcome is still unresolved, an
+        interrupted publication cannot be reconciled from its pointer, runner identity
+        cannot rule out PID reuse, the runner or a trial lives in another PID namespace and this
         process cannot prove its processes gone, the runner still appears live, the run config snapshot is missing or
         does not match its recorded digest, no trial-level cleanup evidence can be
         confirmed, restored storage cannot account for published history, or study
@@ -1359,13 +1537,11 @@ def mcp_recover_run(state_dir: Path, run_id: str, confirm: bool) -> None:
     # sync-tracking's do; recovery writes no run.log of its own.
     with _console_logging(verbose=False):
         try:
-            recover_run(state_dir, run_id, confirm=confirm, emit=click.echo)
+            recover_run(state_dir, run_id, confirm=confirm, emit=click.echo, catalog=catalog)
         except PhaseSweepShutdown:
             # A stopped pass leaves the run recovery-required unless it had already cleared it,
             # and either way the same command finishes or confirms the recovery.
-            command = command_line(
-                "mcp", "recover-run", "--state-dir", str(state_dir), "--run-id", run_id, "--confirm"
-            )
+            command = confirm_command(state_dir, run_id, catalog)
             click.echo(stopped_text(command, step="finish the recovery"), err=True)
             raise
 
@@ -1409,12 +1585,28 @@ def _tool_arguments(ctx: click.Context, param: click.Parameter, value: str) -> J
     name="call",
     context_settings=CONTEXT_SETTINGS,
     help=(
-        "Call one MCP tool against a catalog in this process and print its result (JSON, or "
-        "get_guide's text) through the path `mcp serve` uses. "
-        f"TOOL is one of {', '.join(TOOL_NAMES)}. "
-        "JSON_ARGS is a JSON object of tool arguments, default {}. Exit status: 0 result, "
-        "1 tool error on stderr, 2 bad input or an unloadable catalog. "
-        "The call is real: launch_run starts a detached run."
+        "Call one MCP tool in this process using the same dispatch as `mcp serve`. "
+        "Start with get_guide, then list_experiments. "
+        "launch_run starts a real detached run. If each command gets its own PID sandbox, "
+        "launch from a host shell so the runner survives the command.\n\n"
+        "Replace demo with an id from list_experiments and RUN_ID with run_id from "
+        "launch_run or run.run_id from get_latest_run. "
+        "Pass JSON_ARGS as one quoted object. It defaults to {}.\n\n"
+        "\b\n"
+        "get_guide\n"
+        "list_experiments\n"
+        'inspect_experiment  \'{"experiment_id":"demo"}\'\n'
+        'explain_config      \'{"key":"phases[].sampler"}\'\n'
+        'launch_run          \'{"experiment_id":"demo"}\'\n'
+        'await_run           \'{"run_id":"RUN_ID"}\'\n'
+        'get_run_status      \'{"run_id":"RUN_ID"}\'\n'
+        'get_latest_run      \'{"experiment_id":"demo"}\'\n'
+        'get_run_results     \'{"run_id":"RUN_ID"}\'\n'
+        'cancel_run          \'{"run_id":"RUN_ID"}\'\n\n'
+        "Omit key to list config keys. launch_run also accepts from_phase. "
+        "await_run accepts timeout_seconds (5 to 600, default 20).\n\n"
+        "Exit status 0 prints JSON or get_guide's text, 1 reports a tool error on stderr, "
+        "and 2 means bad input or an unloadable catalog."
     ),
     short_help="Call one MCP tool from the shell.",
 )
@@ -1440,8 +1632,9 @@ def mcp_call(ctx: click.Context, tool: str, json_args: JsonObject, catalog: Path
     context_settings=CONTEXT_SETTINGS,
     help=(
         "Check an MCP catalog: print an ok/FAIL line per experiment, then provision and probe "
-        "the state directory and report run records that block launches. Exit status 0 when "
-        "all pass, 2 otherwise."
+        "the state directory and report unreadable or orphaned run records. Runs that still "
+        "need `phasesweep mcp recover-run` are not checked. Exit status 0 when all pass, "
+        "2 otherwise."
     ),
     short_help="Preflight an MCP catalog.",
 )
@@ -1458,8 +1651,31 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
     except CatalogError as exc:
         _refuse("mcp check", with_fix(exc, exc.suggestion))
     _echo_catalog_report(report)
+    override = lock_dir_override()
+    if override is not None:
+        click.echo("\nthis server's lock dir:")
+        click.echo(f"{INDENT}{override}")
+        for line in wrap(
+            LOCK_DIR_OVERRIDE_HIDES,
+            prose_width(sys.stdout),
+            indent=INDENT,
+            subsequent_indent=INDENT,
+        ):
+            click.echo(line)
+    _refuse_unusable_state_dir("mcp check", report)
     if not report.ok:
         ctx.exit(2)
+
+
+def _refuse_unusable_state_dir(command: str, report: CatalogCheckReport) -> None:
+    """Refuse, after the entry table, a catalog whose state directory or run records failed.
+
+    :param str command: The subcommand, such as ``mcp check``.
+    :param CatalogCheckReport report: The catalog check, whose state-directory failure is printed.
+    :raises click.exceptions.Exit: The state directory failed its probe.
+    """
+    if report.state_dir_error is not None:
+        _refuse(command, with_fix(report.state_dir_error, report.state_dir_suggestion))
 
 
 def _echo_catalog_report(report: CatalogCheckReport) -> None:
@@ -1543,7 +1759,9 @@ def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
         _refuse("mcp init-catalog", _overwrite_refusal(output))
     click.echo(f"wrote {output}")
     # Show where each trainer will start before the operator grants anything.
-    _echo_catalog_report(check_catalog(output))
+    report = check_catalog(output)
+    _echo_catalog_report(report)
+    _refuse_unusable_state_dir("mcp init-catalog", report)
     click.echo(
         "next: fill in each description, decide allow/visible_params, then run "
         f"`{command_line('mcp', 'check', '--catalog', str(output.resolve()))}`"

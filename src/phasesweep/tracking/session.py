@@ -6,23 +6,25 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
-from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
-from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION
-from phasesweep.runtime.files import (
-    UnsafePrivatePathError,
-    private_atomic_write_text,
-    unlink_durably,
+from phasesweep.errors import (
+    FRESH_STUDY,
+    OperatorAction,
+    PhaseSweepError,
+    ProcessCleanupUncertainError,
 )
+from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION
+from phasesweep.runtime.files import private_atomic_write_text, unlink_durably
 from phasesweep.runtime.json import (
     JsonObject,
+    json_list,
     json_map,
     json_path,
     json_required,
@@ -31,12 +33,14 @@ from phasesweep.runtime.json import (
     versioned_object,
 )
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, recorded_process_check
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import servicing_shutdown_signal
 from phasesweep.runtime.terminal import command_line, plural
 from phasesweep.tracking.mlflow import (
     OperationOutcomeUnknownError,
     OperationRejectedError,
     OperationUnavailableError,
+    holds_run,
     identity_tags,
     request_operation,
     verify_remote,
@@ -51,8 +55,10 @@ if TYPE_CHECKING:
         CreateAction,
         FindAction,
         PendingCreation,
+        ResolveAction,
         RunBinding,
         RunIdentity,
+        SourceRecord,
         TrackingAction,
     )
 
@@ -65,7 +71,8 @@ INHERITS_FILE = "mlflow-inherits.json"
 _TRACKING_DIR = "tracking"
 # Attempt metadata is owned by its generation, even when its payload cannot be read.
 _TRACKING_ATTEMPTS_DIR = "attempts"
-# The target and experiment the tree's bound runs live in, under the tracking root.
+# The address the tree's bound runs were last found at and their experiment ID, under the
+# tracking root.
 SOURCE_FILE = "source.json"
 # Delivery records live in this directory of their generation's tracking directory. The summary
 # run's is named SUMMARY_RECORD, the others attempt-<attempt id> and winner-<phase>.
@@ -99,14 +106,50 @@ def sync_tracking_command(run_id: str | None = None) -> str:
 # CONFIG; the CLI prints the command as typed, overrides included, after a run that leaves work
 # pending. Without the overrides a run used, sync-tracking's own refusals name them.
 SYNC_TRACKING_STEP = f"`{sync_tracking_command()}`"
+# The operator's word that the store holding the experiment's runs is gone for good; nothing else
+# moves a study to another store, because a store served by mistake looks the same.
+_NEW_STORE_COMMAND = command_line("sync-tracking", "CONFIG", "--new-store")
+
+
+def _new_store_step(experiment: Experiment, resolves: bool) -> str:
+    """Name the step past a store that is gone for good, in one hop from the store served now.
+
+    :param Experiment experiment: The configured target, whose selector names the experiment.
+    :param bool resolves: Whether the configured experiment resolves in the store served now;
+        PhaseSweep never creates it, so otherwise the step starts with providing it.
+    :return str: The sentence.
+    """
+    if resolves:
+        return (
+            f"If that store is gone for good, run `{_NEW_STORE_COMMAND}` to continue in the store "
+            "served now; finished trials keep their recorded results."
+        )
+    return (
+        f"If that store is gone for good, {_unresolved_experiment_step(experiment)}, then run "
+        f"`{_NEW_STORE_COMMAND}` to continue there; finished trials keep their recorded results."
+    )
+
+
+def _unresolved_experiment_step(experiment: Experiment) -> str:
+    """Say how the configured experiment comes to resolve in the store served now.
+
+    MLflow assigns an experiment's ID when it creates one, so an ID that does not resolve is
+    pointed at an existing experiment instead of created.
+
+    :param Experiment experiment: The configured target.
+    :return str: The clause, lower-case.
+    """
+    assert experiment.mlflow is not None
+    if experiment.mlflow.experiment_id is not None:
+        return (
+            "set `mlflow.experiment_id` to an experiment of the store served now, or select one "
+            "by `mlflow.experiment_name`"
+        )
+    return "create the experiment in the store served now"
+
+
 # The step for a target check MLflow gave no answer to: a down server and a wrong URI look alike.
 NO_ANSWER_STEP = "Start the MLflow server or correct `mlflow.tracking_uri`, then run again."
-# The step for a config whose MLflow target is not the one the tree's runs used, as a run's
-# warning and sync-tracking's refusal both give it. A ``--set`` override can move the target.
-ORIGINAL_TARGET_STEP = (
-    f"Run {SYNC_TRACKING_STEP}, or the sweep, with the config and `--set` "
-    "overrides the sweep ran with."
-)
 
 
 @dataclass
@@ -143,7 +186,10 @@ class DeliveryTally:
         :param str state: What the warning says of ``path``, defaults to ``is pending``.
         :param str waiting: What else waits when MLflow gave no answer, or an empty string.
         :return bool: Whether the pass ends: on a shutdown or when MLflow gave no answer.
+        :raises WorkerPreparationError: A confirmed non-send needs the local cache repaired.
         """
+        if isinstance(exc, WorkerPreparationError):
+            raise exc
         if servicing_shutdown_signal() is not None:
             self.sending = False
             return True
@@ -296,7 +342,7 @@ def write_record(path: Path, record: Mapping[str, object]) -> None:
     :param Path path: Record destination.
     :param Mapping[str, object] record: JSON-compatible payload.
     """
-    private_atomic_write_text(path, json_text(dict(record)), require_private_dir=False)
+    private_atomic_write_text(path, json_text(dict(record)), private_dir=False)
 
 
 def read_record(path: Path, *, schema_version: int = MLFLOW_RECORD_SCHEMA_VERSION) -> JsonObject:
@@ -381,6 +427,9 @@ def bind_mlflow_run(run_id: str) -> None:
         raise ValueError("Trainer MLflow run belongs to a different experiment.")
     if run.info.status != "RUNNING":
         raise ValueError("Bind the trainer's MLflow run while it is still RUNNING.")
+    # A trainer can wait for a GPU after the controller checked its target.
+    if not holds_run(client, read_binding(directory.parent.parent, GENERATION_BINDING_FILE)):
+        raise ValueError("The MLflow store does not hold this generation's summary run.")
     tags = identity_tags(binding)
     if any(key in run.data.tags and run.data.tags[key] != value for key, value in tags.items()):
         raise ValueError("Trainer MLflow run already belongs to another attempt.")
@@ -508,11 +557,13 @@ def _create_bound(
     run_name: str,
     deadline: float | None,
     worker_generation: str | None = None,
+    witness: RunBinding | None = None,
 ) -> RunBinding:
     """Bind or create an identity's run, saving the creation intent before the request is sent.
 
-    Only a confirmed rejection or an expired intent with no run removes the intent; any other
-    failure keeps it, so a later call searches instead of creating again.
+    A confirmed rejection or non-send removes this call's new intent. An older intent is
+    removed only after a successful search confirms the run or finds none after its creation
+    window; an unsuccessful search keeps it for a later call.
 
     :param Experiment experiment: Configured experiment.
     :param RunIdentity identity: Exact creation identity.
@@ -523,7 +574,12 @@ def _create_bound(
     :param float | None deadline: Existing execution deadline.
     :param str | None worker_generation: Invocation registering the workers, defaulting to the
         identity's own generation.
+    :param RunBinding | None witness: The generation's summary run, which the store must still
+        hold before an attempt's run is created there, defaults to None. A summary run needs
+        none: the target check that precedes it looks the tree's runs up.
     :raises OperationRejectedError: The worker reported that the request failed.
+    :raises TrackingTargetUnavailableError: The server lacks ``witness``.
+    :raises WorkerPreparationError: The worker cache could not be prepared; nothing was sent.
     :raises RuntimeError: The creation outcome is unresolved.
     :return RunBinding: Bound native run identity.
     """
@@ -560,8 +616,10 @@ def _create_bound(
             "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "identity": identity,
         }
-        write_record(pending, record)
         request: CreateAction = {"action": "create", "binding": identity, "run_name": run_name}
+        if witness is not None:
+            request["witness"] = witness
+        write_record(pending, record)
         try:
             created = call_tracking(
                 experiment,
@@ -570,16 +628,20 @@ def _create_bound(
                 environment,
                 stop,
             )
-        except OperationRejectedError:
+        except (OperationRejectedError, WorkerPreparationError):
             # A refused or unsent request created nothing, so a later call may send it afresh.
-            unlink_durably(pending, require_private_dir=False)
+            unlink_durably(pending)
             raise
         except (OperationOutcomeUnknownError, TimeoutError) as exc:
             cause = exc
             continue
+        if witness is not None and created.get("witness_found") is False:
+            unlink_durably(pending)
+            # The worker looks the witness up only once the experiment resolved as recorded.
+            raise _missing_run(experiment, witness, resolves=True)
         binding = validate_binding(created)
         write_record(path, binding)
-        unlink_durably(pending, require_private_dir=False)
+        unlink_durably(pending)
         return binding
 
 
@@ -610,16 +672,27 @@ def _settle_pending_creation(
     :return RunBinding | None: The bound run, or ``None`` when no run carries the identity.
     """
     expired = time.time() >= creation_window_end(experiment, pending)
-    # An expired request can no longer create its run, so one search answers it; polling would
-    # spend the time the create that follows needs.
-    request: FindAction = {
-        "action": "find",
-        "binding": identity,
-        "timeout_at": time.monotonic() if expired else timeout_at,
-    }
-    found = call_tracking(
-        experiment, worker_generation or identity["generation_id"], request, environment, deadline
-    )
+    source = _read_source(experiment)
+    found: JsonObject
+    if source is not None and identity["experiment_id"] != source["experiment_id"]:
+        # Only sync-tracking --new-store moves the tree to another experiment ID, so this request
+        # went to the store given up, and no run in the store served now can carry it.
+        found = {"found": False}
+    else:
+        # An expired request can no longer create its run, so one search answers it; polling
+        # would spend the time the create that follows needs.
+        request: FindAction = {
+            "action": "find",
+            "binding": identity,
+            "timeout_at": time.monotonic() if expired else timeout_at,
+        }
+        found = call_tracking(
+            experiment,
+            worker_generation or identity["generation_id"],
+            request,
+            environment,
+            deadline,
+        )
     if found.get("found") is True:
         binding: RunBinding | None = validate_binding(found.get("binding"))
     elif found.get("found") is False and "binding" not in found:
@@ -629,7 +702,7 @@ def _settle_pending_creation(
     if binding is not None:
         write_record(pending.with_suffix("").with_suffix(".json"), binding)
     if binding is not None or expired:
-        unlink_durably(pending, require_private_dir=False)
+        unlink_durably(pending)
     return binding
 
 
@@ -694,7 +767,7 @@ def resolve_pending_creations(
             return
         try:
             if pending.with_suffix("").with_suffix(".json").exists():
-                unlink_durably(pending, require_private_dir=False)
+                unlink_durably(pending)
             else:
                 identity = validate_identity(read_record(pending).get("identity"))
                 if identity["generation_id"] != record_generation(pending):
@@ -722,7 +795,7 @@ def resolve_pending_creations(
                     continue
                 if binding is None and pending.exists():
                     continue
-        except (OSError, UnsafePrivatePathError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             failure = TrackingSyncRefusedError(
                 f"Could not reconcile local MLflow creation record {pending}: {exc}",
                 action=OperatorAction.RESTORE_TREE,
@@ -734,69 +807,377 @@ def resolve_pending_creations(
         tally.refused.discard(pending)
 
 
+def _missing_run(
+    experiment: Experiment, witness: RunBinding, *, resolves: bool
+) -> TrackingTargetUnavailableError:
+    """Name the store the operator needs to serve before a launch can proceed.
+
+    That store can be gone for good, so the refusal also names the one step that gives it up.
+
+    :param Experiment experiment: The configured target.
+    :param RunBinding witness: The recorded run missing from that target.
+    :param bool resolves: Whether the configured experiment resolves in the store served now.
+    :return TrackingTargetUnavailableError: A refusal with the steps that restore the target.
+    """
+    settings = experiment.mlflow
+    assert settings is not None
+    step = _new_store_step(experiment, resolves)
+    if settings.tracking_uri == witness["tracking_uri"]:
+        return TrackingTargetUnavailableError(
+            f"MLflow at {settings.tracking_uri!r} no longer holds recorded run "
+            f"{witness['run_id']}.",
+            remediation=f"Serve the MLflow store that holds this experiment's runs and retry. {step}",
+        )
+    return TrackingTargetUnavailableError(
+        f"MLflow at {settings.tracking_uri!r} does not hold run {witness['run_id']}, "
+        f"which this experiment recorded at {witness['tracking_uri']!r}, so it is "
+        "another server or store.",
+        remediation=(
+            f"Set `mlflow.tracking_uri` back to {witness['tracking_uri']!r}, or serve "
+            f"the store that holds this experiment's runs at the new address. {step}"
+        ),
+    )
+
+
+def _ask_target(
+    experiment: Experiment,
+    generation_id: str,
+    request: ResolveAction,
+    environment: Mapping[str, str],
+    deadline: float | None,
+    *,
+    runs_in: str | None,
+) -> JsonObject:
+    """Send one resolve request, naming the experiment to restore when MLflow refuses the selector.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :param str generation_id: Generation the worker registers under.
+    :param ResolveAction request: The resolve request.
+    :param Mapping[str, str] environment: Composed trainer environment.
+    :param float | None deadline: Existing phase/run deadline.
+    :param str | None runs_in: The experiment ID the tree's runs are in, or ``None`` before the
+        tree recorded one.
+    :raises TrackingTargetUnavailableError: MLflow refused the selector of a tree with runs.
+    :return JsonObject: The worker's answer.
+    """
+    try:
+        return call_tracking(experiment, generation_id, request, environment, deadline)
+    except OperationRejectedError as exc:
+        # A rejected selector applies to every delivery. An unanswered request keeps
+        # the ordinary retry policy, and the first launch has no recorded target yet.
+        if gave_no_answer(exc) or runs_in is None:
+            raise
+        raise TrackingTargetUnavailableError(
+            unready_target_text(experiment, exc),
+            remediation=(
+                f"Set `mlflow.experiment_id: '{runs_in}'` or its name. "
+                "Restore the experiment in MLflow if it was deleted."
+            ),
+        ) from exc
+
+
 def _resolve_source(
     experiment: Experiment,
     *,
     generation_id: str,
     environment: Mapping[str, str],
     deadline: float | None,
-) -> str:
-    """Resolve the source experiment and hold it to the cohort's first resolution.
+    give_up: bool = False,
+    probe: Sequence[RunBinding] = (),
+) -> _TargetAnswer:
+    """Resolve the configured experiment and hold it to the one the tree's runs are in.
+
+    This is the one check of "same MLflow target". The selector's spelling and ``run_mode``
+    are not part of it: a selector is the same experiment when it resolves to the experiment
+    the tree's runs are in. A local server can restart on the same port with another
+    database, so the store must still hold the tree's newest summary run, even at the same
+    address. Only ``sync-tracking --new-store`` excuses a missing one: ``source.json`` then
+    names it, and while it stays the newest and missing at that address, the experiment
+    recorded beside it stands in for its own. A store that holds it withdraws the excuse.
 
     :param Experiment experiment: MLflow-backed experiment.
     :param str generation_id: Current invocation identity.
     :param Mapping[str, str] environment: Composed trainer environment.
     :param float | None deadline: Existing phase/run deadline.
-    :raises ValueError: The experiment resolves differently within this cohort.
-    :return str: The resolved experiment ID.
+    :param bool give_up: Record a missing newest summary run as given up, on the operator's word
+        that its store is gone for good, defaults to False.
+    :param Sequence[RunBinding] probe: Recorded runs to look up in the same request, defaults
+        to none.
+    :raises TrackingTargetUnavailableError: The configured server lacks the tree's recorded run,
+        rejects its experiment selector or resolves it to another experiment.
+    :return _TargetAnswer: The resolved experiment ID, and which probed runs are gone.
     """
-    assert experiment.mlflow is not None
+    settings = experiment.mlflow
+    assert settings is not None
     with _PARENT_LOCK:
-        resolved = call_tracking(
-            experiment, generation_id, {"action": "resolve"}, environment, deadline
+        recorded = _read_source(experiment)
+        witness = _recorded_run(experiment)
+        request: ResolveAction = {"action": "resolve"}
+        if probe:
+            request["probe"] = list(probe)
+        # The tree's runs are in its newest summary run's experiment; source.json speaks for a
+        # tree that bound none.
+        runs_in = recorded["experiment_id"] if recorded is not None else None
+        if witness is not None:
+            request["witness"] = witness
+            runs_in = witness["experiment_id"]
+        resolved = _ask_target(
+            experiment, generation_id, request, environment, deadline, runs_in=runs_in
         )
+        given_up: str | None = None
+        if witness is not None and resolved.get("witness_found") is not True:
+            resolves = "experiment_id" in resolved
+            if give_up and not resolves:
+                provide = _unresolved_experiment_step(experiment)
+                raise TrackingTargetUnavailableError(
+                    f"The configured MLflow experiment ({_selector(experiment)}) does not exist "
+                    f"at {settings.tracking_uri!r}, and PhaseSweep never creates one.",
+                    remediation=(
+                        "Create it in MLflow, then run this command again."
+                        if settings.experiment_id is None
+                        else f"{provide[:1].upper()}{provide[1:]}, then run this command again."
+                    ),
+                )
+            if give_up:
+                # The operator's word: the store served now takes the runs, in the experiment
+                # that resolves there.
+                runs_in = None
+            elif (
+                recorded is not None
+                and recorded.get("given_up_run_id") == witness["run_id"]
+                and recorded["tracking_uri"] == settings.tracking_uri
+            ):
+                runs_in = recorded["experiment_id"]
+                if not resolves:
+                    # Without the witness, the request meets the refusal of a missing experiment.
+                    resolved = _ask_target(
+                        experiment,
+                        generation_id,
+                        {"action": "resolve"},
+                        environment,
+                        deadline,
+                        runs_in=runs_in,
+                    )
+            else:
+                raise _missing_run(experiment, witness, resolves=resolves)
+            given_up = witness["run_id"]
         experiment_id = json_required(resolved["experiment_id"], str, label="experiment_id")
-        source = {
+        if runs_in is not None and experiment_id != runs_in:
+            raise TrackingTargetUnavailableError(
+                f"The configured MLflow experiment ({_selector(experiment)}) resolves to "
+                f"experiment {experiment_id}, but this experiment's runs are in experiment "
+                f"{runs_in}.",
+                remediation=(
+                    f"Set `mlflow.experiment_id: '{runs_in}'` (or that "
+                    f"experiment's name) to continue, or {FRESH_STUDY}."
+                ),
+            )
+        source: SourceRecord = {
             "schema_version": SOURCE_SCHEMA_VERSION,
-            "source": experiment.mlflow.evidence_identity(),
+            "tracking_uri": settings.tracking_uri,
             "experiment_id": experiment_id,
         }
-        recorded = _read_source(experiment)
-        if recorded is not None and recorded != source:
-            raise ValueError("MLflow experiment resolution changed within this scientific cohort.")
-        write_record(tracking_root(experiment) / SOURCE_FILE, source)
-        return experiment_id
+        if given_up is not None:
+            source["given_up_run_id"] = given_up
+        if source != recorded:
+            write_record(tracking_root(experiment) / SOURCE_FILE, source)
+        # Only the study's own store, one holding its newest summary run or standing in for
+        # it, says a recorded run is gone; a tree that bound none has no store to ask.
+        absent = json_list(resolved.get("absent", []), str) if witness is not None else None
+        return _TargetAnswer(experiment_id, frozenset(absent or ()))
 
 
-def _read_source(experiment: Experiment) -> JsonObject | None:
-    """Read ``source.json``, which holds the target and experiment the cohort first resolved.
+class _TargetAnswer(NamedTuple):
+    """What a target check established."""
+
+    experiment_id: str
+    """The resolved experiment ID."""
+    absent: frozenset[str]
+    """The probed runs the experiment's own store does not hold."""
+
+
+def absent_runs(
+    experiment: Experiment,
+    runs: Sequence[RunBinding],
+    *,
+    generation_id: str,
+    environment: Mapping[str, str],
+    deadline: float | None,
+    resolve_only: bool,
+) -> frozenset[str]:
+    """Check the target, and name the recorded runs that the experiment's own store lacks.
+
+    A run its own store says does not exist is gone for good; a deleted run is still held.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :param Sequence[RunBinding] runs: Recorded runs to look up.
+    :param str generation_id: Generation the worker registers under.
+    :param Mapping[str, str] environment: Composed trainer environment.
+    :param float | None deadline: Existing phase/run deadline.
+    :param bool resolve_only: The caller launches nothing, as :func:`require_tracking_target`
+        takes it.
+    :raises OSError: A resolve-only check could not access its local tracking records, or the
+        request was cut at ``deadline``.
+    :raises TrackingTargetUnavailableError: The target check refused the store or got no answer.
+    :return frozenset[str]: The IDs of the runs that are gone.
+    """
+    with _target_refusals(experiment, deadline=deadline, resolve_only=resolve_only):
+        return _resolve_source(
+            experiment,
+            generation_id=generation_id,
+            environment=environment,
+            deadline=deadline,
+            probe=runs,
+        ).absent
+
+
+def gone_earlier_runs(
+    experiment: Experiment,
+    earlier_attempts: Sequence[tuple[str, str]],
+    *,
+    generation_id: str,
+    environment: Mapping[str, str],
+    deadline: float | None,
+) -> list[str]:
+    """Name the MLflow runs of earlier attempts in a trial directory that are gone for good.
+
+    These are the runs a capture in that directory merges; asking costs one request, and none
+    when no earlier attempt bound a run.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :param Sequence[tuple[str, str]] earlier_attempts: ``(generation_id, attempt_id)`` of the
+        earlier attempts that trained in the directory, oldest first.
+    :param str generation_id: The launching generation, whose workers register under it.
+    :param Mapping[str, str] environment: Composed trainer environment.
+    :param float | None deadline: Existing phase/run deadline.
+    :raises OSError: A binding could not be read, or the request was cut at ``deadline``.
+    :raises ValueError: A binding is malformed.
+    :raises TrackingTargetUnavailableError: The target check refused the store or got no answer.
+    :return list[str]: The gone run IDs, oldest first.
+    """
+    from phasesweep.engine.paths import _experiment_dir
+
+    root = _experiment_dir(experiment)
+    runs = [
+        read_binding(directory)
+        for directory in (
+            attempt_tracking_dir(root, generation, attempt)
+            for generation, attempt in earlier_attempts
+        )
+        if (directory / BINDING_FILE).is_file()
+    ]
+    if not runs:
+        return []
+    absent = absent_runs(
+        experiment,
+        runs,
+        generation_id=generation_id,
+        environment=environment,
+        deadline=deadline,
+        resolve_only=False,
+    )
+    return [run["run_id"] for run in runs if run["run_id"] in absent]
+
+
+def give_up_store(experiment: Experiment, environment: Mapping[str, str]) -> str:
+    """Take the operator's word that the store holding the tree's newest summary run is gone.
+
+    This is the target check allowed to give the missing run up: the store the config reaches
+    now, at whatever address, takes the experiment's new runs, and finished trials keep their
+    recorded results. A store that still holds the run gives nothing up and withdraws an earlier
+    give-up. PhaseSweep never creates an MLflow experiment, so the configured one must already
+    resolve there.
+
+    :param Experiment experiment: MLflow-backed experiment whose lock the caller holds.
+    :param Mapping[str, str] environment: Composed trainer environment.
+    :raises TrackingTargetUnavailableError: MLflow gave no usable answer, refused the selector,
+        or the configured experiment does not resolve in the store that lacks the run.
+    :return str: One line saying what the check found.
+    """
+    settings = experiment.mlflow
+    assert settings is not None
+    witness = _recorded_run(experiment)
+    if witness is None:
+        return (
+            "MLflow: this experiment has bound no summary run yet, so --new-store changes nothing."
+        )
+    with _target_refusals(experiment, deadline=None, resolve_only=True):
+        experiment_id = _resolve_source(
+            experiment,
+            generation_id=witness["generation_id"],
+            environment=environment,
+            deadline=None,
+            give_up=True,
+        ).experiment_id
+    source = _read_source(experiment)
+    if source is None or source.get("given_up_run_id") != witness["run_id"]:
+        return (
+            f"MLflow at {settings.tracking_uri!r} still holds this experiment's newest summary run "
+            f"{witness['run_id']}, so --new-store gives nothing up."
+        )
+    return (
+        f"MLflow: new runs of this experiment go to experiment {experiment_id} at "
+        f"{settings.tracking_uri!r}; the trials already finished keep their recorded results."
+    )
+
+
+def _read_source(experiment: Experiment) -> SourceRecord | None:
+    """Read ``source.json``: where the tree's runs were last found and their experiment.
 
     :param Experiment experiment: MLflow-backed experiment.
     :raises OSError: ``source.json`` cannot be read.
     :raises ValueError: ``source.json`` does not use the current format.
-    :return JsonObject | None: The record, or ``None`` before the first resolution wrote it.
+    :return SourceRecord | None: The record, or ``None`` before the first resolution wrote it.
     """
     path = tracking_root(experiment) / SOURCE_FILE
-    return read_record(path, schema_version=SOURCE_SCHEMA_VERSION) if path.exists() else None
+    if not path.exists():
+        return None
+    record = read_record(path, schema_version=SOURCE_SCHEMA_VERSION)
+    uri, experiment_id = record.get("tracking_uri"), record.get("experiment_id")
+    given_up = record.get("given_up_run_id")
+    if (
+        not isinstance(uri, str)
+        or not isinstance(experiment_id, str)
+        or not isinstance(given_up, str | None)
+    ):
+        raise ValueError(f"MLflow tracking record {path} is malformed.")
+    source: SourceRecord = {
+        "schema_version": SOURCE_SCHEMA_VERSION,
+        "tracking_uri": uri,
+        "experiment_id": experiment_id,
+    }
+    if given_up is not None:
+        source["given_up_run_id"] = given_up
+    return source
 
 
-def recorded_target(experiment: Experiment) -> JsonObject | None:
-    """Read the MLflow target the tree's bound runs live in.
+def _recorded_run(experiment: Experiment) -> RunBinding | None:
+    """Pick a run the tree recorded to identify its MLflow store.
 
     :param Experiment experiment: MLflow-backed experiment.
-    :raises OSError: ``source.json`` cannot be read.
-    :raises ValueError: ``source.json`` does not use the current format.
-    :return JsonObject | None: The target ``source.json`` records, or ``None`` before the first
-        resolution wrote it.
+    :raises OSError: A summary binding cannot be read.
+    :raises ValueError: A summary binding is malformed.
+    :return RunBinding | None: The newest generation's summary run, or ``None`` when no
+        generation bound one.
     """
-    record = _read_source(experiment)
-    if record is None:
-        return None
-    recorded = record.get("source")
-    if not isinstance(recorded, dict):
-        path = tracking_root(experiment) / SOURCE_FILE
-        raise ValueError(f"MLflow tracking record {path} has a malformed 'source'.")
-    return recorded
+    bound = sorted(
+        tracking_root(experiment).glob(f"*/{GENERATION_BINDING_FILE}"),
+        key=lambda path: path.stat().st_mtime_ns,
+    )
+    return read_binding(bound[-1].parent, bound[-1].name) if bound else None
+
+
+def _selector(experiment: Experiment) -> str:
+    """Name the configured experiment selector as the config spells it.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :return str: ``experiment_id='…'`` or ``experiment_name='…'``.
+    """
+    settings = experiment.mlflow
+    assert settings is not None
+    if settings.experiment_id is not None:
+        return f"experiment_id={settings.experiment_id!r}"
+    return f"experiment_name={settings.experiment_name!r}"
 
 
 def prepare_generation(
@@ -834,7 +1215,7 @@ def prepare_generation(
                 generation_id=worker_generation or generation_id,
                 environment=environment,
                 deadline=deadline,
-            )
+            ).experiment_id
         from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 
         parent_identity: RunIdentity = {
@@ -883,15 +1264,37 @@ def require_tracking_target(
     """
     settings = experiment.mlflow
     assert settings is not None
-    try:
+    with _target_refusals(experiment, deadline=deadline, resolve_only=resolve_only):
         if resolve_only or summary_binding_path(experiment, generation_id).is_file():
             return False, _resolve_source(
                 experiment, generation_id=generation_id, environment=environment, deadline=deadline
-            )
+            ).experiment_id
         parent = prepare_generation(
             experiment, generation_id=generation_id, environment=environment, deadline=deadline
         )
         return True, parent["experiment_id"]
+
+
+@contextmanager
+def _target_refusals(
+    experiment: Experiment, *, deadline: float | None, resolve_only: bool
+) -> Iterator[None]:
+    """Turn a target check's failed request into the operator's refusal.
+
+    A resolve request can fail with a ``TimeoutError`` or another ``OSError``, an
+    ``OperationRejectedError`` (``OperationUnavailableError`` when MLflow gave no answer), an
+    ``OperationOutcomeUnknownError`` or a ``ValueError``; a ``PhaseSweepError`` such as uncertain
+    worker cleanup passes through unchanged.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :param float | None deadline: Phase/run deadline; reaching it stays a timeout.
+    :param bool resolve_only: The caller launches nothing, so a local record it cannot access
+        stays an ``OSError``.
+    :raises TrackingTargetUnavailableError: A request failed for a reason the operator resolves.
+    :return Iterator[None]: The guarded block.
+    """
+    try:
+        yield
     except PhaseSweepError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
@@ -923,12 +1326,7 @@ def unready_target_text(experiment: Experiment, exc: BaseException) -> str:
     """
     settings = experiment.mlflow
     assert settings is not None
-    selector = (
-        f"experiment_id={settings.experiment_id!r}"
-        if settings.experiment_id is not None
-        else f"experiment_name={settings.experiment_name!r}"
-    )
-    target = f"MLflow tracking target {selector} at {settings.tracking_uri!r}"
+    target = f"MLflow tracking target {_selector(experiment)} at {settings.tracking_uri!r}"
     if isinstance(exc, TimeoutError):
         return f"{target} did not answer within timeout_seconds."
     return f"{target} is not ready: {str(exc).rstrip('.')}."
@@ -959,12 +1357,17 @@ def prepare_attempt(
     :param Mapping[str, Winner] inherited: Parent-phase winners fixed into this attempt.
     :param Mapping[str, str] environment: Composed trainer environment.
     :param float | None deadline: Existing phase/run deadline.
+    :raises TrackingTargetUnavailableError: The attempt would use another MLflow store.
     :return RunIdentity: Expected identity, a full binding with a run ID in managed mode.
     """
     from phasesweep.engine.paths import _experiment_dir
 
     assert experiment.mlflow is not None
     directory = attempt_tracking_dir(_experiment_dir(experiment), generation_id, attempt_id)
+    if experiment.mlflow.run_mode == "trainer":
+        require_tracking_target(
+            experiment, generation_id=generation_id, environment=environment, deadline=deadline
+        )
     parent = prepare_generation(
         experiment, generation_id=generation_id, environment=environment, deadline=deadline
     )
@@ -995,12 +1398,25 @@ def prepare_attempt(
     )
     write_record(directory / EXPECTED_BINDING_FILE, identity)
     if experiment.mlflow.run_mode == "managed":
-        return _create_bound(
-            experiment,
-            identity,
-            directory / BINDING_FILE,
-            environment,
-            run_name=run_name,
-            deadline=deadline,
-        )
+        try:
+            return _create_bound(
+                experiment,
+                identity,
+                directory / BINDING_FILE,
+                environment,
+                run_name=run_name,
+                deadline=deadline,
+                witness=parent,
+            )
+        except OperationRejectedError as exc:
+            # A renamed experiment or a restarted server can reject the selector before
+            # creation reaches the store check. A target refusal spends no trial slot.
+            if not gave_no_answer(exc):
+                require_tracking_target(
+                    experiment,
+                    generation_id=generation_id,
+                    environment=environment,
+                    deadline=deadline,
+                )
+            raise
     return identity

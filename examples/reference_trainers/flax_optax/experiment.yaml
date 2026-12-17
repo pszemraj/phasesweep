@@ -1,4 +1,4 @@
-# Reference trainer: a plain Flax NNX loop with Optax (docs/development.md#reference-trainers).
+# Reference trainer: a plain Flax NNX loop with Optax (../../../docs/development.md#reference-trainers).
 # tests/test_reference_trainers.py runs it with --set workdir=<scratch>.
 
 experiment: flax_optax

@@ -22,10 +22,13 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import conditional_member_retries, phase_draws, sampler_search_space
 from phasesweep.engine.attempts import (
+    GateMeasurement,
     _pending_evidence_refusal,
     _record_stale_trial_outcome,
     _trial_attempt,
+    artifact_gate_verdicts,
     read_finished_attempt,
+    uncopied_value_files,
 )
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
@@ -37,19 +40,27 @@ from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
     READING_KEY,
     _changed_payload_keys,
+    _extracted_reading,
     _identity_payload,
     _identity_record,
     _inherited_values,
     _judge_record,
     _payload_search_space,
     _recorded_inheritance,
+    _recorded_trainer_directory,
     _same_value,
     _stamp_identity,
     _with_search_space,
-    extracted_reading,
+    _without_names,
     format_changed_keys,
+    judged_as_recorded,
     phase_study_name,
     reading_settings,
+    recorded_gates,
+    recorded_reading,
+    same_extraction,
+    spelled_today,
+    study_recorded_root,
 )
 from phasesweep.engine.optuna import (
     _counted_outcome,
@@ -98,8 +109,14 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _trial_environment,
     _undrawn_cells,
+    _validate_environment_cohort,
 )
-from phasesweep.engine.trial import TrialResult, record_trial_result, result_verdict
+from phasesweep.engine.trial import (
+    EnvironmentIdentity,
+    TrialResult,
+    record_trial_result,
+    result_verdict,
+)
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_chain,
@@ -108,7 +125,8 @@ from phasesweep.engine.trial_dirs import (
     producing_attempts,
 )
 from phasesweep.errors import ProcessCleanupUncertainError
-from phasesweep.evidence.baseline import read_evidence_baseline
+from phasesweep.evidence.baseline import artifact_path, read_evidence_baseline
+from phasesweep.evidence.models import Gate
 from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
 
@@ -205,7 +223,13 @@ def adoption_identity(
         )
         try:
             verdict = _judge_record(
-                candidate, trials, study.study_name, experiment, phase, inherited
+                candidate,
+                trials,
+                study.study_name,
+                experiment,
+                phase,
+                inherited,
+                recorded_root=study_recorded_root(study),
             )
         except StudyFingerprintMismatchError as exc:
             refusal = refusal or exc
@@ -228,6 +252,8 @@ class _Candidate(NamedTuple):
     draw: str | None
     #: The study and row recording its result under the current extraction, or ``None``.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
+    #: Gate verdicts from the studies that measured this physical attempt.
+    measurements: Sequence[GateMeasurement]
 
     @property
     def content(self) -> optuna.trial.FrozenTrial:
@@ -251,7 +277,10 @@ def _compatible_studies(
     """Return the other studies whose attempts trained what this study's would.
 
     A draw trained under another parent value is never adopted, since its score would describe
-    other training.
+    other training. A study is judged as :func:`_judge_record` judges a record: named as
+    today's layout names its trainer directory (:func:`spelled_today`), in its own trainer
+    directory when that moved and no run has recorded the move yet, and without the names the
+    config now passes through, which its ``env`` may still hold from before.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -262,16 +291,20 @@ def _compatible_studies(
     record = _recorded_identity(study)
     if record is None:
         return []
-    payload = _identity_payload(experiment, phase, _recorded_inheritance(record))
-    space = _payload_search_space(payload)
+    inherited = _recorded_inheritance(record)
+    passthrough = frozenset(experiment.execution.effective_passthrough_env())
     compatible = []
     for other in others:
         if other.study_name == study.study_name or (identity := _recorded_identity(other)) is None:
             continue
+        identity, root = spelled_today(identity, experiment, study_recorded_root(other))
+        judged = judged_as_recorded(experiment, _recorded_trainer_directory(identity), root)
+        payload = _identity_payload(judged, phase, inherited)
         source = _with_search_space(
-            {**identity["payload"], READING_KEY: payload[READING_KEY]}, space
+            {**identity["payload"], READING_KEY: payload[READING_KEY]},
+            _payload_search_space(payload),
         )
-        if _same_value(source, payload):
+        if _same_value(_without_names(source, passthrough), payload):
             compatible.append(other)
     return compatible
 
@@ -359,29 +392,38 @@ def kept_attempts(
     names = {other.study_name for other in compatible}
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in study.get_trials(deepcopy=False)}
     domain = _domain(phase)
-    extraction = extracted_reading(reading_settings(experiment, phase))
+    current = reading_settings(experiment, phase)
     # A row's values were read under its own study's reading (its address), so a study whose
     # extraction matches holds the attempt's current result whether it launched, re-read or
     # carried it. Two such studies hold the same measurement, so taking the newest is right.
     recorded: dict[str, tuple[optuna.Study, optuna.trial.FrozenTrial]] = {}
-    for other in compatible:
-        identity = _recorded_identity(other)
-        reading = None if identity is None else identity["payload"].get(READING_KEY)
-        if isinstance(reading, dict) and _same_value(extracted_reading(reading), extraction):
-            for trial in other.get_trials(deepcopy=False):
-                outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-                if isinstance(attempt_id, str) and outcome and outcome.outcome in _REREAD_OUTCOMES:
-                    recorded[attempt_id] = other, trial
+    measurements: dict[str, list[GateMeasurement]] = {}
+    has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
     positions: dict[str, dict[int, int]] = {}
     pool = []
-    owners = producing_attempts((study, *compatible))
+    owners = producing_attempts((study, *compatible), root=_experiment_dir(experiment))
     for other in (*compatible, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
+        reading = recorded_reading(other)
+        matches = same_extraction(reading, current)
+        gates = recorded_gates(reading) if has_artifacts else []
         for trial in rows.values():
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-            if isinstance(attempt_id, str) and attempt_id not in owners:
+            if not isinstance(attempt_id, str):
+                continue
+            if attempt_id not in owners:
                 owners[attempt_id] = ProducingAttempt(other, trial, rows)
+            if attempt_id in present:
+                continue
+            if matches:
+                outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+                if outcome and outcome.outcome in _REREAD_OUTCOMES:
+                    recorded[attempt_id] = other, trial
+            if gates and trial.state.is_finished():
+                original = owners[attempt_id].study.study_name == other.study_name
+                measurements.setdefault(attempt_id, []).append(
+                    GateMeasurement(trial, gates, original)
+                )
     # An adaptive draw is identified by the earliest physical attempt along its rerun chain.
     draws: dict[str, str] = {}
     if phase.sampler.type in _ADAPTIVE_SAMPLERS:
@@ -418,6 +460,7 @@ def kept_attempts(
                 outcome.outcome != "interrupted",
                 draws.get(attempt_id),
                 kept,
+                measurements.get(attempt_id, ()),
             )
         )
     return _allocation_order(pool), draws
@@ -769,13 +812,9 @@ def walk(
                     (candidate for candidate in candidates if candidate.draw not in held), None
                 )
             else:
-                # A replayed draw was already allocated. A queued local retry would otherwise
-                # take the proposal at this position before the accepted cohort can be replayed.
-                trial = (
-                    mirror.ask()
-                    if replay is None
-                    else optuna.Trial(mirror, mirror._storage.create_new_trial(mirror._study_id))
-                )
+                # This slot needs a new draw. Study.ask() could take a queued retry
+                # already counted in launching or deferred until after a partial replay.
+                trial = optuna.Trial(mirror, mirror._storage.create_new_trial(mirror._study_id))
                 _suggest_all(trial, phase)
                 asked = mirror._storage.get_trial(trial._trial_id)
                 match = next(
@@ -879,6 +918,48 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
     return read
 
 
+def _untested_artifact_gates(
+    candidate: _Candidate, experiment: Experiment, phase: Phase
+) -> tuple[Gate, ...]:
+    """Name the artifact gates a re-read cannot test after pruning.
+
+    :param _Candidate candidate: A kept attempt filling a slot.
+    :param Experiment experiment: The config naming the artifact root.
+    :param Phase phase: The phase under the current reading.
+    :return tuple[Gate, ...]: The gates with no verdict and no artifact to test.
+    """
+    if not candidate.rereads:
+        return ()
+    try:
+        record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
+    except ProcessCleanupUncertainError:
+        return ()
+    # Only a gone directory leaves a gate untested, whether or not a later launch reused it.
+    verdicts = artifact_gate_verdicts(
+        record, gates=phase.gates, measurements=candidate.measurements, reused=False
+    )
+    return () if verdicts is None else verdicts.untested
+
+
+def _uncopied_value_files(
+    candidate: _Candidate, experiment: Experiment, phase: Phase
+) -> tuple[str, ...]:
+    """Name the value files a re-read cannot read after pruning.
+
+    :param _Candidate candidate: A kept attempt filling a slot.
+    :param Experiment experiment: The config whose reading applies.
+    :param Phase phase: The phase under the current reading.
+    :return tuple[str, ...]: The files with no retained copy and no trial directory.
+    """
+    if not candidate.rereads:
+        return ()
+    try:
+        record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
+    except ProcessCleanupUncertainError:
+        return ()
+    return uncopied_value_files(record, experiment)
+
+
 def _evidence_reader(
     experiment: Experiment,
     phase: Phase,
@@ -897,10 +978,11 @@ def _evidence_reader(
     :param str reader_generation_id: Generation that owns any supervised tracker work.
     :return Reader: The reader.
     """
+    root = _experiment_dir(experiment)
     attempts = producing_attempts(
-        (study, *(other for other in others if other.study_name != study.study_name))
+        (study, *(other for other in others if other.study_name != study.study_name)), root=root
     )
-    launches = directory_launches(attempts)
+    launches = directory_launches(attempts, root)
     producing: dict[str, Experiment | WinnerIntegrityError] = {}
 
     def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
@@ -936,7 +1018,7 @@ def _evidence_reader(
             return trial
         record = None
         with contextlib.suppress(ProcessCleanupUncertainError):
-            record = _trial_attempt(physical, phase.name)
+            record = _trial_attempt(physical, phase.name, root)
         if record is None or record.generation_id is None or record.trial_dir is None:
             _require_reread_time(experiment, phase, deadline)
             return trial
@@ -970,6 +1052,7 @@ def _evidence_reader(
                 current=experiment,
                 trainer_duration=seconds,
                 baseline=baseline,
+                measurements=candidate.measurements,
                 deadline=None if deadline is None else deadline.at,
                 reader_generation_id=reader_generation_id,
             )
@@ -1024,24 +1107,45 @@ class Adoption:
     carried: int = 0
     failures: int = 0
     interrupted: int = 0
-    #: The distinct reading settings the adopted attempts' studies recorded.
-    readings: list[object] = field(default_factory=list)
+    #: Settings of the studies supplying the measurements we carry or re-read.
+    readings: list[JsonObject] = field(default_factory=list)
+    #: Re-reads with an artifact gate their measurement never judged and a trial directory gone.
+    untested: int = 0
+    #: Those gates, as ``<type> <path>``.
+    untested_gates: list[str] = field(default_factory=list)
+    #: Re-reads of a value file that has no retained copy and whose trial directory is gone.
+    unread: int = 0
+    #: Those files, by configured path.
+    unread_files: list[str] = field(default_factory=list)
 
     @property
     def total(self) -> int:
         """Return the number of rows appended."""
         return self.rereads + self.carried + self.failures + self.interrupted
 
-    def count(self, step: Adopt) -> None:
+    def count(self, step: Adopt, experiment: Experiment, phase: Phase) -> None:
         """Count one adopted row.
 
         :param Adopt step: The row and the attempt it came from.
+        :param Experiment experiment: The config whose metric, constraints and observations
+            apply to this reading.
+        :param Phase phase: The phase whose gates apply to this reading.
         """
+        untested = _untested_artifact_gates(step.candidate, experiment, phase)
+        if untested:
+            self.untested += 1
+            for gate in untested:
+                label = f"{gate.type} {artifact_path(gate)}"
+                if label not in self.untested_gates:
+                    self.untested_gates.append(label)
+        unread = _uncopied_value_files(step.candidate, experiment, phase)
+        if unread:
+            self.unread += 1
+            self.unread_files.extend(path for path in unread if path not in self.unread_files)
         candidate = step.candidate
         study = candidate.owner.study if candidate.recorded is None else candidate.recorded[0]
-        identity = _recorded_identity(study)
-        reading = None if identity is None else identity["payload"].get(READING_KEY)
-        if reading not in self.readings:
+        reading = recorded_reading(study)
+        if candidate.measured and reading is not None and reading not in self.readings:
             self.readings.append(reading)
         if step.candidate.rereads:
             self.rereads += 1
@@ -1054,15 +1158,31 @@ class Adoption:
         else:
             self.interrupted += 1
 
+    def reading_changes(self, reading: JsonObject) -> list[tuple[str, object, object]]:
+        """Compare with the studies that supplied the scores.
+
+        A goal change alone carries scores. When any scores need re-reading, report only
+        extraction changes, so the carried rows contribute no misleading differences.
+
+        :param JsonObject reading: The current reading settings.
+        :return list[tuple[str, object, object]]: Distinct changes in adoption order.
+        """
+        current = _extracted_reading(reading) if self.rereads else reading
+        changes: list[tuple[str, object, object]] = []
+        for source in self.readings:
+            previous = _extracted_reading(source) if self.rereads else source
+            for change in _changed_payload_keys(previous, current):
+                if change not in changes:
+                    changes.append(change)
+        return changes
+
     def changed_reading(self, reading: JsonObject) -> str:
-        """Name the reading settings that changed, when every attempt comes from one reading.
+        """Name the reading settings that changed for the adopted scores.
 
         :param JsonObject reading: The phase's current reading settings.
-        :return str: ``reading settings changed (<keys>): ``, or empty for several readings.
+        :return str: ``reading settings changed (<keys>): ``, or empty for no changes.
         """
-        if len(self.readings) != 1 or not isinstance(self.readings[0], dict):
-            return ""
-        changes = format_changed_keys(_changed_payload_keys(self.readings[0], reading))
+        changes = format_changed_keys(self.reading_changes(reading))
         return f"reading settings changed ({changes}): " if changes else ""
 
     def describe(self, *, planned: bool) -> str:
@@ -1074,9 +1194,20 @@ class Adoption:
         parts = []
         keep = "keep" if planned else "kept"
         if self.rereads:
+            notes = [] if planned else [f"{self.changed} changed outcome"]
+            could = "cannot" if planned else "could not"
+            for count, verb, names, tail in (
+                (self.untested, "pass", self.untested_gates, "gone"),
+                (self.unread, "read", self.unread_files, "gone and prune kept no copy"),
+            ):
+                if count:
+                    whose = (
+                        "its trial directory is" if count == 1 else "their trial directories are"
+                    )
+                    notes.append(f"{count} {could} {verb} {', '.join(names)}: {whose} {tail}")
             parts.append(
                 f"re-read {plural(self.rereads, 'kept trial')} from other reading studies"
-                + ("" if planned else f" ({self.changed} changed outcome)")
+                + (f" ({'; '.join(notes)})" if notes else "")
             )
         if self.carried:
             parts.append(f"{keep} {plural(self.carried, 'finished trial')} as recorded")
@@ -1288,7 +1419,7 @@ def adopt_kept_attempts(
     deadline: Deadline | None,
     reader_generation_id: str,
     *,
-    before_launch: bool,
+    launched_under: EnvironmentIdentity | None,
 ) -> Adoption:
     """Append the kept attempts that fill the study's next slots, re-reading finished ones.
 
@@ -1302,7 +1433,9 @@ def adopt_kept_attempts(
     :param Sequence[optuna.Study] others: The phase's other studies.
     :param Deadline | None deadline: The deadline a re-read stops at.
     :param str reader_generation_id: Generation that owns any tracker reader.
-    :param bool before_launch: Whether the run has accepted no target yet.
+    :param EnvironmentIdentity | None launched_under: The phase's launch environment, or
+        ``None`` before the first launch, when a replay needs no environment check.
+    :raises StudyFingerprintMismatchError: A kept trial would mix trainer environments after launch.
     :raises PhaseTimeoutError: The deadline stopped a read before its row was committed.
     :raises StudySchemaMismatchError: A kept success lacks its training record.
     :raises TrackingTargetUnavailableError: A tracker gave no answer for a finished attempt.
@@ -1317,7 +1450,7 @@ def adopt_kept_attempts(
     abort, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
     replay = (
         _partial_replay(experiment, phase, study, others, pool, draws)
-        if before_launch and others and retired
+        if launched_under is None and others and retired
         else None
     )
     if pool and abort is not None and replay is None:
@@ -1351,7 +1484,7 @@ def adopt_kept_attempts(
             if held:
                 row = held.pop()
                 _write_adopted(study, row, launch_follows=launch_follows)
-                adoption.count(row)
+                adoption.count(row, experiment, phase)
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
@@ -1378,6 +1511,8 @@ def adopt_kept_attempts(
                 # No launch follows rows adopted before a carried boundary.
                 flush(replay is None)
             else:
+                if launched_under is not None:
+                    _validate_environment_cohort(study, launched_under, (step.row,))
                 held.append(step)
         # The kept attempts ran out, so any slot left launches.
         flush(replay is None and next_slot(mirror, phase) is not None)
@@ -1440,15 +1575,32 @@ class AdoptionPlan:
 
     #: Rows adopted before the first launch, by kind.
     adoption: Adoption
+    #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
+    #: that re-reads more: a run also adopts between launches, so these are what it reads.
+    whole_run: Adoption
+    #: Kept rows projected after the first launch, excluding the simulated launches themselves.
+    later: tuple[optuna.trial.FrozenTrial, ...]
     #: The study at its first launch when every re-read measures, and when every one fails.
     complete: optuna.Study
     failed: optuna.Study
+    #: The study wherever the run can check the trial it would select, when every re-read and
+    #: launch fails: :attr:`failed`, then after each adoption that follows a launch, then after
+    #: the whole walk. The run checks once after the adoptions between two launch batches; every
+    #: adoption is held here so the set does not depend on where those batches fall. A launch
+    #: that measures either wins a check or leaves the selection on a kept trial, so these
+    #: selections are every kept trial a check can select.
+    checked: tuple[optuna.Study, ...]
+    #: Whether the kept trials the run adopts depend on how its launches end: failed launches
+    #: can complete a failure streak that a kept failure then trips, ending the walk early.
+    launch_dependent: bool
     #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
     #: Extra retry slots if the projected launches fail, by re-read outcome.
     conditional_reruns: tuple[int, int]
     #: Whether a compatible study's accepted partial boundary carries over.
     partial: bool
+    #: The phase's other studies the projections adopt from, which own the attempts they carry.
+    siblings: tuple[optuna.Study, ...]
 
 
 def _left_for_launch(
@@ -1520,11 +1672,13 @@ def plan_adoption(
                 experiment,
                 phase,
                 inherited,
+                recorded_root=study_recorded_root(study),
             )
             record = judged.record or record
     if record is None:
         return None
     projections = []
+    later: list[optuna.trial.FrozenTrial] = []
     replay = None
     for assumed in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL):
         mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
@@ -1547,12 +1701,16 @@ def plan_adoption(
                 if isinstance(step, Launch):
                     asked = step.asked
                 else:
-                    adoption.count(step)
+                    adoption.count(step, experiment, phase)
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
             partial = carry_partial_decision(left, replay)
-            projections.append((left, adoption, 0, 0, partial))
+            checked: tuple[optuna.Study, ...] = (left,)
+            projections.append((left, adoption, adoption, checked, 0, 0, partial))
             continue
+        whole_run = Adoption()
         first: optuna.Study | None = None
+        # The run checks its selection again after the adoptions between two launch batches.
+        between: list[optuna.Study] = []
         last: Adopt | None = None
         abort: JsonObject | None = None
         # Every slot is adopted or launched, so the launches are the finished trials the target
@@ -1573,9 +1731,15 @@ def plan_adoption(
             assumed=assumed,
         ):
             if isinstance(step, Adopt):
+                whole_run.count(step, experiment, phase)
                 if first is None:
-                    adoption.count(step)
+                    adoption.count(step, experiment, phase)
                     last = step
+                elif assumed == _COMPLETE:
+                    later.append(step.row)
+                else:
+                    # Only the projection whose launches all fail is judged at each check.
+                    between.append(mirror_study(experiment, phase, mirror, study_name=study_name))
                 abort = step.abort
                 unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
                 continue
@@ -1614,17 +1778,28 @@ def plan_adoption(
                 conditional = conditional_member_retries(
                     phase, target, max(0, target - before_launch)
                 )
-        projections.append((first, adoption, launches, conditional, False))
-    (complete, adoption, low, low_retries, partial), (failed, _, high, high_retries, _) = (
-        projections
-    )
+        checked = (first, *between, mirror)
+        projections.append((first, adoption, whole_run, checked, launches, conditional, False))
+    (
+        (complete, adoption, measured_run, _, low, low_retries, partial),
+        (failed, _, failed_run, checked, high, high_retries, _),
+    ) = projections
     return AdoptionPlan(
         adoption=adoption,
+        # A re-read in either projection is pending.
+        whole_run=max(measured_run, failed_run, key=lambda run: run.rereads),
+        later=tuple(later),
         complete=complete,
         failed=failed,
+        checked=checked,
+        # A launched slot had no kept trial to take, nor has its retry, so without re-reads both
+        # projections adopt the same kept trials until the one whose launches fail stops at an
+        # abort; only then do their counts differ.
+        launch_dependent=measured_run.total != failed_run.total,
         launches=(low, high),
         conditional_reruns=(low_retries, high_retries),
         partial=partial,
+        siblings=tuple(others),
     )
 
 
@@ -1672,7 +1847,7 @@ def _pending_notice(
     """
     opening = f"Phase {phase!r} has not started under the current reading settings"
     trials = plural(rereads, "finished trial")
-    settings = ", ".join(path for path, _old, _new in changes) or "reading settings"
+    settings = ", ".join(dict.fromkeys(path for path, _, _ in changes)) or "reading settings"
     if unsettled:
         names = " and ".join(repr(name) for name in unsettled)
         keeps = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
@@ -1719,14 +1894,61 @@ def pending_reread(
     :raises StudyFingerprintMismatchError: A study with these inherited values has another
         training identity (:func:`adoption_identity`).
     :return PendingRereadNotice | TrialEvidenceMissingError | None: The notice, the run's refusal
-        when the recorded winner's evidence is gone or changed, or ``None`` when nothing re-reads.
+        when the recorded winner's evidence is gone or changed, or ``None`` when the next run
+        has no finished trial to reuse.
     """
     addressed = study_named(studies, study_name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
         return None
+    projected = addressed_adoption(experiment, phase, study_name, studies)
+    if projected is None:
+        return None
+    reused = projected.plan.whole_run
+    finished = reused.rereads + reused.carried
+    if not finished:
+        # Failed and interrupted rows alone leave the next run no finished trial to reuse.
+        return None
+    if not reused.rereads and not unsettled:
+        # Every score is recorded, so the run selects from the carried rows and refuses as
+        # ``run --dry-run`` does when the winner's evidence is gone or changed.
+        try:
+            _selection_evidence(
+                experiment, phase, projected.plan.failed, siblings=projected.plan.siblings
+            )
+        except TrialEvidenceMissingError as exc:
+            return exc
+    return _pending_notice(finished, tuple(projected.changes), phase.name, unsettled)
+
+
+class AddressedAdoption(NamedTuple):
+    """What a run adopts into the study it addresses, and how its reading differs from theirs."""
+
+    plan: AdoptionPlan
+    #: Each reading setting changed since the source study scored its trials, with its recorded
+    #: and current value.
+    changes: list[tuple[str, object, object]]
+
+
+def addressed_adoption(
+    experiment: Experiment, phase: Phase, study_name: str, studies: Sequence[optuna.Study]
+) -> AddressedAdoption | None:
+    """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
+
+    A populated sibling supplies the inherited values. The attempts actually adopted
+    supply the reading settings the changes are named against.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param str study_name: The study the run addresses (:func:`phase_study_name`).
+    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
+    :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
+    :return AddressedAdoption | None: The projection, or ``None`` when no other study holds
+        those inherited values or none is compatible.
+    """
+    addressed = study_named(studies, study_name)
     for study in reversed(studies):
         record = _recorded_identity(study)
-        if study is addressed or record is None:
+        if study is addressed or record is None or not study.get_trials(deepcopy=False):
             continue
         inherited = _recorded_inheritance(record)
         if phase_study_name(experiment, phase, inherited) != study_name:
@@ -1734,20 +1956,8 @@ def pending_reread(
         plan = plan_adoption(
             experiment, phase, inherited, addressed, studies, study_name=study_name
         )
-        if plan is None or not plan.adoption.total:
+        if plan is None:
             return None
-        if not plan.adoption.rereads and not unsettled:
-            # Every score is recorded, so the run selects from the carried rows and refuses as
-            # ``run --dry-run`` does when the winner's evidence is gone or changed.
-            try:
-                _selection_evidence(experiment, phase, plan.failed)
-            except TrialEvidenceMissingError as exc:
-                return exc
-        recorded = record["payload"].get(READING_KEY)
-        changes = _changed_payload_keys(
-            recorded if isinstance(recorded, dict) else {}, reading_settings(experiment, phase)
-        )
-        return _pending_notice(
-            plan.adoption.rereads + plan.adoption.carried, tuple(changes), phase.name, unsettled
-        )
+        changes = plan.whole_run.reading_changes(reading_settings(experiment, phase))
+        return AddressedAdoption(plan, changes)
     return None

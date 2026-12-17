@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import shutil
 from pathlib import Path
@@ -31,17 +32,21 @@ from phasesweep.engine.state import (
     DURATION_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     OVERRIDES_ATTR,
+    RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     TRAINER_INPUT_ATTR,
+    _required_trial_dir,
     _trial_attempt_dir,
 )
 from phasesweep.evidence.models import (
     JsonExtractor,
+    JsonScalarBoundGate,
     LogRegexExtractor,
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
 from tests.conftest import (
+    addressed_phase_study,
     make_experiment,
     phase_trials,
     write_constant_trainer,
@@ -319,7 +324,7 @@ def _captured_stdout(experiment: Experiment) -> Path:
     :param Experiment experiment: Experiment whose ledger is read.
     :return Path: The ``stdout.log`` of the trial's attempt.
     """
-    attempt_dir = _trial_attempt_dir(phase_trials(experiment, "p")[0])
+    attempt_dir = _trial_attempt_dir(phase_trials(experiment, "p")[0], _experiment_dir(experiment))
     assert attempt_dir is not None
     return attempt_dir / "stdout.log"
 
@@ -442,7 +447,7 @@ def test_reread_checks_losing_candidates_before_publication(tmp_path: Path) -> N
     experiment = _evidence_experiment(tmp_path, n_trials=2)
     assert run_experiment(experiment)["p"].trial_number == 0
     losing_trial = phase_trials(experiment)[1]
-    attempt_dir = _trial_attempt_dir(losing_trial)
+    attempt_dir = _trial_attempt_dir(losing_trial, _experiment_dir(experiment))
     assert attempt_dir is not None
     attempts_before = set(attempt_dir.parent.iterdir())
     command = attempt_dir / "command.txt"
@@ -508,6 +513,32 @@ def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(
     assert trials[1].value == trials[0].value
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry_run", "run"])
+def test_a_recorded_study_that_rereads_a_kept_trial_notes_its_pruned_trials_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, dry_run: bool
+) -> None:
+    """A study checked before any phase runs, then given a kept trial, notes its pruned trials once.
+
+    The run and its dry run check the recorded study before any phase starts and again once it
+    holds the trial another reading trained; the phase itself reports what has no directory.
+    """
+    experiment = _evidence_experiment(tmp_path, n_trials=2)
+    run_experiment(experiment)
+    shutil.rmtree(_losing_trial_dir(experiment, 1))
+    topup = _evidence_experiment(tmp_path, n_trials=3)
+    other_reading = topup.model_copy(
+        update={"metric": topup.metric.model_copy(update={"goal": "maximize"})}
+    )
+    run_experiment(other_reading)
+    note = "1 finished trial has no directory (trial 1); it ranks by its recorded value"
+    caplog.set_level(logging.INFO, logger="phasesweep")
+    caplog.clear()
+
+    run_experiment(topup, dry_run=dry_run)
+
+    assert caplog.text.count(note) == 1, caplog.text
+
+
 def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> None:
     """The trial selection picks must keep its directory; the refusal's fix names that path."""
     experiment = _evidence_experiment(tmp_path, n_trials=2)
@@ -517,8 +548,8 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     pointer_before = _pointer_bytes(experiment)
     expected = f"phase 'p' would select trial 0, whose directory {str(pruned)!r} is gone"
     fix = (
-        f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound or "
-        "constraint made this trial the selection, restore the earlier bounds. Otherwise "
+        f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound, "
+        "constraint, metric or gate made this trial the selection, undo that edit. Otherwise "
         "rename phase 'p' to retrain its trials in a new study"
     )
 
@@ -573,6 +604,57 @@ def test_topup_refuses_damaged_generated_trainer_input(
 
     assert len(phase_trials(topup)) == 1
     assert _pointer_bytes(topup) == pointer_before
+
+
+def test_a_rerun_in_a_moved_tree_keeps_the_trainer_input_another_reading_verifies(
+    tmp_path: Path,
+) -> None:
+    """A rerun after the project moved writes its trainer input, which names the new trial directory, over the input of an earlier attempt that another reading measured, and that reading still verifies the earlier attempt and runs again."""
+    trainer = write_trainer(
+        tmp_path / "train.py",
+        """
+        import json, sys
+        from pathlib import Path
+        import yaml
+        config = yaml.safe_load(Path(sys.argv[1]).read_text())
+        (Path(config["out_dir"]) / "metrics.json").write_text(json.dumps({"loss": config["x"]}))
+        """,
+    )
+
+    def project(root: Path, **phase: object) -> Experiment:
+        return make_experiment(
+            persistent=root,
+            trial_command=f"python {trainer} {{config_path}}",
+            override_format="yaml_file",
+            trainer_config={"out_dir": "{trial_dir}"},
+            metric=Metric(extractor=JsonExtractor(type="json", path="metrics.json", key="loss")),
+            search_space={"x": IntParam(type="int", low=1, high=2)},
+            sampler=Sampler(type="grid", seed=0),
+            **phase,
+        )
+
+    old, new = tmp_path / "a", tmp_path / "b"
+    assert run_experiment(project(old, n_trials=2))["p"].params == {"x": 1}
+    old.rename(new)
+    moved = project(new, n_trials=2)
+    root = _experiment_dir(moved)
+    rows = addressed_phase_study(moved).get_trials(deepcopy=False)
+    (loser,) = [row for row in rows if row.params == {"x": 2}]
+    bound = JsonScalarBoundGate(type="json_scalar_bound", path="metrics.json", key="loss", max=1.5)
+    gated = project(new, n_trials=3, gates=[bound])
+    assert run_experiment(gated)["p"].params == {"x": 1}
+    (rerun,) = [
+        row
+        for row in addressed_phase_study(gated).get_trials(deepcopy=False)
+        if row.user_attrs.get(RERUN_OF_ATTR) is not None
+    ]
+    loser_dir = _required_trial_dir(loser, root)
+    assert _required_trial_dir(rerun, root) == loser_dir
+    written = (loser_dir / "trainer_config.yaml").read_bytes()
+    assert hashlib.sha256(written).hexdigest() != loser.user_attrs[TRAINER_INPUT_ATTR]["sha256"]
+
+    run_experiment(moved, dry_run=True)
+    assert run_experiment(moved)["p"].params == {"x": 1}
 
 
 # --------------------------------------------------------------------------

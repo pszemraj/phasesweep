@@ -35,11 +35,6 @@ from tests.mcp_helpers import (
 )
 
 LOGGER = "phasesweep.mcp.server"
-#: The refusal of a catalog whose ``broken`` entry fails, which names it and every launch.
-BROKEN_NAMED = (
-    r"catalog entry 'broken' failed to load, so launches and inspection of a changed config "
-    "are refused"
-)
 
 
 def _listed_ids(app: PhaseSweepMCP) -> list[str]:
@@ -50,8 +45,9 @@ def _messages(caplog: pytest.LogCaptureFixture, needle: str) -> list[str]:
     return [record.getMessage() for record in caplog.records if needle in record.getMessage()]
 
 
+@pytest.mark.parametrize("repoint", [False, True])
 def test_launch_refuses_a_config_edited_after_its_reread(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repoint: bool
 ) -> None:
     """An edit between the call's reread and the spawn refuses that launch; the next call loads it."""
     config, app, registry, store = side_effect_app(tmp_path)
@@ -61,6 +57,10 @@ def test_launch_refuses_a_config_edited_after_its_reread(
     original_inventory = store.launch_inventory
 
     def edit_during_launch() -> tuple[list[RunHandle], set[str]]:
+        if repoint:
+            target = config.rename(tmp_path / "copy.yaml")
+            config.symlink_to(target)
+            return original_inventory()
         config.write_text(edited)
         return original_inventory()
 
@@ -68,9 +68,11 @@ def test_launch_refuses_a_config_edited_after_its_reread(
     with pytest.raises(ConfigChangedError, match="changed on disk during this call; retry once"):
         app.launch("srv")
     assert "cmd" not in captured
-    assert store.launch_inventory()[0] == []
+    assert original_inventory()[0] == []
 
     monkeypatch.setattr(store, "launch_inventory", original_inventory)
+    if repoint:
+        config.write_text(edited)
     assert app.validate("srv")["phases"][0]["n_trials"] == 3
     handle = store.get(str(app.launch("srv")["run_id"]))
     assert handle is not None
@@ -81,34 +83,26 @@ def test_launch_refuses_a_config_edited_after_its_reread(
 
 
 def _break_catalog(tmp_path: Path, catalog: Path, config: Path, damage: str) -> None:
-    """Apply one operator edit that fails catalog validation."""
+    """Apply one operator edit that fails the catalog as a whole."""
     if damage == "catalog_yaml":
         catalog.write_text(catalog.read_text() + "  - id: [unterminated\n")
-    elif damage == "invalid_config":
-        config.write_text(config.read_text() + "unknown_top_level_key: 1\n")
-    elif damage == "namespace_alias":
+    else:
         write_mcp_catalog(
             tmp_path,
             {"srv": config, "alias": config},
             allow=ALLOW_SIDE_EFFECTS,
             filename=catalog.name,
         )
-    else:
-        write_mcp_catalog(
-            tmp_path,
-            {"srv": tmp_path / "missing.yaml"},
-            allow=ALLOW_SIDE_EFFECTS,
-            filename=catalog.name,
-        )
 
 
-#: How the refusal of each damaging edit begins: it names the entries that fail to load.
+#: How the refusal of each catalog-wide edit begins: it names the entries that fail to load.
 _REFUSED = ", so launches and inspection of a changed config are refused"
 REFUSALS = {
     "catalog_yaml": f"the catalog file does not validate{_REFUSED}",
-    "invalid_config": f"catalog entry 'srv' failed to load{_REFUSED}",
-    "namespace_alias": f"catalog entry 'alias' failed to load{_REFUSED}",
-    "missing_config": f"catalog entry 'srv' failed to load{_REFUSED}",
+    "namespace_alias": (
+        "catalog entry 'alias' failed to load and two catalog entries share one experiment's "
+        f"output or study{_REFUSED}"
+    ),
 }
 
 
@@ -116,7 +110,7 @@ REFUSALS = {
 def test_invalid_edit_keeps_reads_and_refuses_launch_until_fixed(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, damage: str
 ) -> None:
-    """Reads serve the last valid catalog, launch refuses path-free naming the failed entries, and the refusal logs once."""
+    """An unreadable catalog or two entries sharing a namespace concern the whole catalog: reads serve the last valid catalog, every launch refuses path-free naming the failed entries, and the refusal logs once."""
     caplog.set_level(logging.INFO, logger=LOGGER)
     config, app, _registry, store = side_effect_app(tmp_path)
     catalog = tmp_path / "srv.catalog.yaml"
@@ -144,22 +138,14 @@ def test_invalid_edit_keeps_reads_and_refuses_launch_until_fixed(
     status = app.status(run_id="srv-live")
     assert status["run"]["state"] == "running"
     assert status["catalog_status"] == catalog_status
-    if damage == "invalid_config":
-        # The served entry no longer describes the file, so inspection refuses too.
-        with pytest.raises(CatalogReloadRefusedError, match=REFUSALS[damage]):
-            app.validate("srv")
-        refused_inspection = call_mcp_tool(app, "inspect_experiment", {"experiment_id": "srv"})
-        assert refused_inspection.isError
-        assert "inspection of a changed config" in str(refused_inspection.content)
-    else:
-        inspected = call_mcp_tool(app, "inspect_experiment", {"experiment_id": "srv"})
-        assert not inspected.isError
-        assert inspected.structuredContent["experiment_id"] == "srv"
-        assert inspected.structuredContent["capabilities"] == {
-            "launch": False,
-            "cancel": True,
-            "from_phase": False,
-        }
+    inspected = call_mcp_tool(app, "inspect_experiment", {"experiment_id": "srv"})
+    assert not inspected.isError
+    assert inspected.structuredContent["experiment_id"] == "srv"
+    assert inspected.structuredContent["capabilities"] == {
+        "launch": False,
+        "cancel": True,
+        "from_phase": False,
+    }
     with pytest.raises(CatalogReloadRefusedError, match=REFUSALS[damage]) as excinfo:
         app.launch("srv")
     refused = call_mcp_tool(app, TOOL_LAUNCH_RUN, {"experiment_id": "srv"})
@@ -182,10 +168,75 @@ def test_invalid_edit_keeps_reads_and_refuses_launch_until_fixed(
     assert len(_messages(caplog, "again matches the loaded catalog")) == 1
 
 
-def test_startup_with_a_failed_entry_serves_the_rest_and_refuses_launch_until_fixed(
+def _assert_only_broken_is_refused(app: PhaseSweepMCP, store: RunStore, tmp_path: Path) -> None:
+    """Check that the failed ``broken`` entry refuses its own tools and ``srv`` works as if it were absent.
+
+    :param PhaseSweepMCP app: Server whose catalog lists a healthy ``srv`` and a failed ``broken``.
+    :param RunStore store: The server's run store.
+    :param Path tmp_path: Directory no refusal may name.
+    """
+    with pytest.raises(CatalogEntryInvalidError, match="failed to load") as invalid:
+        app.launch("broken")
+    launched = store.get(str(app.launch("srv")["run_id"]))
+    assert launched is not None and launched.experiment_id == "srv"
+    listed = app.list_experiments()
+    assert _listed_ids(app) == ["srv"]
+    assert listed["experiments"][0]["capabilities"] == ALLOW_SIDE_EFFECTS
+    assert listed["catalog_status"] == {
+        "stale": False,
+        "reload_refusal": None,
+        "remediation": str(invalid.value),
+    }
+    healthy_status = {"stale": False, "reload_refusal": None, "remediation": None}
+    inspected = app.validate("srv")
+    assert inspected["capabilities"] == ALLOW_SIDE_EFFECTS
+    assert inspected["catalog_status"] == healthy_status
+    assert app.latest_run("srv")["catalog_status"] == healthy_status
+    assert app.latest_run("broken")["catalog_status"] == listed["catalog_status"]
+    with pytest.raises(CatalogEntryInvalidError):
+        app.validate("broken")
+    assert call_mcp_tool(app, "inspect_experiment", {"experiment_id": "broken"}).isError
+    assert str(tmp_path) not in str(invalid.value)
+
+
+@pytest.mark.parametrize("damage", ["yaml_syntax", "invalid_config", "missing_config"])
+def test_an_entry_broken_after_startup_refuses_only_its_own_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, damage: str
+) -> None:
+    """A config saved mid-edit, invalid or deleted fails only its own entry: every tool for the other experiments works, launch included, and the failure logs once."""
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    healthy = write_srv_config(tmp_path)
+    failing = write_srv_config(tmp_path, name="broken")
+    catalog = write_mcp_catalog(
+        tmp_path,
+        {"srv": healthy, "broken": failing},
+        allow=ALLOW_SIDE_EFFECTS,
+        filename="srv.catalog.yaml",
+    )
+    app, _registry, store = make_mcp_app(catalog)
+    original = failing.read_bytes()
+    patch_popen_capture(monkeypatch)
+    if damage == "yaml_syntax":
+        failing.write_text(failing.read_text() + 'env:\n  TOKEN: "unterminated\n')
+    elif damage == "invalid_config":
+        failing.write_text(failing.read_text() + "unknown_top_level_key: 1\n")
+    else:
+        failing.unlink()
+
+    _assert_only_broken_is_refused(app, store, tmp_path)
+    assert len(_messages(caplog, "catalog entries broken failed to load")) == 1
+    assert _messages(caplog, "catalog reload refused") == []
+
+    failing.write_bytes(original)
+    assert _listed_ids(app) == ["srv", "broken"]
+    assert app.list_experiments()["catalog_status"]["remediation"] is None
+    assert app.validate("broken")["capabilities"]["launch"] is True
+
+
+def test_startup_with_a_failed_entry_serves_the_rest_and_refuses_only_its_own_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """One entry failing at startup leaves the others readable, refuses launches, and clears with the fix."""
+    """One entry failing at startup refuses only its own tools, launch included, and clears with the fix."""
     caplog.set_level(logging.INFO, logger=LOGGER)
     healthy = write_srv_config(tmp_path)
     failing = write_srv_config(tmp_path, name="broken")
@@ -203,24 +254,12 @@ def test_startup_with_a_failed_entry_serves_the_rest_and_refuses_launch_until_fi
     assert [failure.experiment_id for failure in registry.failures] == ["broken"]
     patch_popen_capture(monkeypatch)
 
-    # Launch is the first call: an unchanged-looking registry would clear the refusal here.
-    with pytest.raises(CatalogReloadRefusedError, match=BROKEN_NAMED) as refused:
-        app.launch("srv")
-    listed = app.list_experiments()
-    assert _listed_ids(app) == ["srv"]
-    assert listed["experiments"][0]["capabilities"]["launch"] is False
-    assert listed["catalog_status"]["stale"] is True
-    assert listed["catalog_status"]["reload_refusal"] == "invalid"
-    assert listed["catalog_status"]["remediation"] == str(refused.value)
-    with pytest.raises(CatalogEntryInvalidError, match="failed to load") as invalid:
-        app.validate("broken")
-    assert call_mcp_tool(app, "inspect_experiment", {"experiment_id": "broken"}).isError
+    _assert_only_broken_is_refused(app, store, tmp_path)
     with pytest.raises(UnknownExperimentError) as unknown:
         app.validate("nope")
     assert type(unknown.value) is UnknownExperimentError
-    for message in (str(refused.value), str(invalid.value)):
-        assert str(tmp_path) not in message
-    # The refusal the server started in carries the same text a reload would, so it logs once.
+    # The server logged the failure it started with, so an unchanged reread logs nothing.
+    assert _messages(caplog, "failed to load") == []
     assert _messages(caplog, "catalog reload refused") == []
 
     stage_dead_run(store, "srv-done", healthy, "srv", cleanup_uncertain=False)
@@ -234,16 +273,14 @@ def test_startup_with_a_failed_entry_serves_the_rest_and_refuses_launch_until_fi
             result_snapshot_state="failed",
         )
     assert app.latest_run("broken")["run"]["run_id"] == "broken-done"
-    assert app.latest_run("srv")["run"]["run_id"] == "srv-done"
     assert app.status(run_id="srv-done")["run"]["state"] == "failed"
     assert app.status(run_id="broken-done")["run"]["state"] == "failed"
 
     # Creating the directory changes no file the registry hashes; the next call still notices.
     missing_cwd.mkdir()
-    assert app.list_experiments()["catalog_status"]["stale"] is False
+    assert app.list_experiments()["catalog_status"]["remediation"] is None
     assert _listed_ids(app) == ["srv", "broken"]
     assert app.validate("broken")["experiment_id"] == "broken"
-    assert app.launch("srv")["experiment_id"] == "srv"
     assert len(_messages(caplog, "reloaded catalog")) == 1
 
 

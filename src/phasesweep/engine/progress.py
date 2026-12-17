@@ -14,8 +14,9 @@ import optuna
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.optuna import _trial_count_state
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.repeats import repeat_axis
-from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
+from phasesweep.engine.state import DURATION_ATTR, _rerun_source
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
 from phasesweep.run_report import duration_text, progress_line, report
 from phasesweep.runtime.terminal import PhaseWarning, Style, objective_text, param_facts, param_text
@@ -85,6 +86,7 @@ def log_trial_line(
     experiment: Experiment,
     phase: Phase,
     trial: optuna.trial.FrozenTrial,
+    trials: Sequence[optuna.trial.FrozenTrial],
     finished: int,
     *,
     recovered: bool,
@@ -96,6 +98,8 @@ def log_trial_line(
         the configuration that produced its attempt.
     :param Phase phase: The phase the trial belongs to.
     :param optuna.trial.FrozenTrial trial: The finished trial.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study, which names the
+        trial it reruns.
     :param int finished: Trials of the phase's study that count toward its target now.
     :param bool recovered: Whether a later run's recovery settled the trial.
     :param int target: The study's ``_trial_target``, the finished trials that complete the phase.
@@ -118,7 +122,8 @@ def log_trial_line(
         f"{finished}/{target}",
     ]
     tail = _configuration_tail(phase, trial.params)
-    if (rerun_of := trial.user_attrs.get(RERUN_OF_ATTR)) is not None:
+    root = _experiment_dir(experiment)
+    if (rerun_of := _rerun_source({row.number: row for row in trials}, trial, root)) is not None:
         tail.append(f"rerun of {rerun_of}")
     if recovered:
         tail.append("recovered")
@@ -141,19 +146,21 @@ def _log_trial_start(
     trial: optuna.Trial,
     *,
     gpu: str | None,
-    in_place: bool,
+    opened_by: int | None,
 ) -> None:
-    """Report a trial whose trainer is about to start, and the trial a rerun in place resumes.
+    """Report a trial whose trainer is about to start, and the trial whose directory a rerun in place uses.
 
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase the trial belongs to.
     :param optuna.Trial trial: The trial about to launch.
     :param str | None gpu: The devices its trainer sees, ``None`` or empty when it leases none.
-    :param bool in_place: Whether it continues its source's trial directory.
+    :param int | None opened_by: The trial that opened the directory it continues in, which the
+        directory is named after; ``None`` in a directory of its own.
     """
     tail = _configuration_tail(phase, trial.params)
-    if in_place and (resumes := trial.user_attrs.get(RERUN_OF_ATTR)) is not None:
-        tail.append(f"resumes trial {resumes}")
+    if opened_by is not None:
+        # Whether training continues there or starts over is the trainer's doing.
+        tail.append(f"in trial {opened_by}'s directory")
     head = [f"trial {trial.number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
     report.info(progress_line(experiment, phase, head, tail))
 
@@ -175,23 +182,37 @@ def _log_reruns(
     experiment: Experiment,
     phase: Phase,
     study: optuna.Study,
-    reruns: Sequence[tuple[int, int]],
+    reruns: Sequence[int],
     *,
     explain: bool = True,
 ) -> None:
     """Report each rerun, optionally explain its source's cause, and warn about directory reuse.
 
+    A trial queued for a source stopped before launch reruns nothing, so it gets no line unless
+    an earlier link of its draw launched. A rerun queued past the remaining target waits for a
+    raised one, so it gets no line either.
+
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase whose study scheduled the reruns.
     :param optuna.Study study: That study.
-    :param Sequence[tuple[int, int]] reruns: ``(source, rerun)`` trial numbers, as
+    :param Sequence[int] reruns: Newly queued trial numbers, as
         :func:`~phasesweep.engine.study_policy._record_reruns` returns them.
     :param bool explain: Whether to print the source's cause on the rerun line.
     """
     if not reruns:
         return
-    trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
-    for source, rerun in reruns:
+    # The study rules import this module, so they load on first use.
+    from phasesweep.engine.study_policy import _rerun_slots
+
+    rows = study.get_trials(deepcopy=False)
+    launching = {row.number for row in _rerun_slots(rows, phase)}
+    reruns = [rerun for rerun in reruns if rerun in launching]
+    trials = {trial.number: trial for trial in rows}
+    root = _experiment_dir(experiment)
+    for rerun in reruns:
+        source = _rerun_source(trials, trials[rerun], root)
+        if source is None:
+            continue
         report.info(
             progress_line(
                 experiment,
@@ -205,9 +226,7 @@ def _log_reruns(
     from phasesweep.engine.paths import _phase_dir
     from phasesweep.engine.trial_dirs import rerun_directory_reuse
 
-    overwriting, continuing = rerun_directory_reuse(
-        phase_studies_for(study), trials, [rerun for _, rerun in reruns]
-    )
+    overwriting, continuing = rerun_directory_reuse(phase_studies_for(study), trials, reruns, root)
     if len(overwriting) == 1:
         number, name = overwriting[0]
         log.warning(

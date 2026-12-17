@@ -26,7 +26,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.optuna import _trial_run_state
-from phasesweep.engine.paths import _attempt_dir
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,
@@ -95,7 +95,7 @@ def _capture_launch_env(
     experiment_env: dict[str, str] | None = None,
     execution: ExecutionContext | None = None,
     metric: Metric | None = None,
-    gpu_id: int | str | None = 2,
+    gpu_id: str | None = "2",
     gpu_lease_fds: tuple[int, ...] = (),
     experiment_kwargs: _ExperimentFields | None = None,
     overrides: JsonObject | None = None,
@@ -115,7 +115,7 @@ def _capture_launch_env(
         attempt_id: str,
         wallclock_deadline: float | None = None,
         cwd: str | None = None,
-        gpu_lease_fds: tuple[int, ...] = (),
+        held_lock_fds: tuple[int, ...] = (),
     ) -> ProcessResult:
         captured.update(env)
         captured["process_env"] = dict(env)
@@ -123,7 +123,7 @@ def _capture_launch_env(
         captured["run_supervised_attempt_id"] = attempt_id
         if cwd is not None:
             captured["run_supervised_cwd"] = cwd
-        captured["gpu_lease_fds"] = gpu_lease_fds
+        captured["gpu_lease_fds"] = held_lock_fds
         return ProcessResult(
             return_code=0,
             timed_out=False,
@@ -174,27 +174,13 @@ def _capture_launch_env(
 @pytest.mark.parametrize(
     ("experiment_env", "gpu_id", "expected_visible", "expected_order"),
     [
-        pytest.param(None, 2, "2", "PCI_BUS_ID", id="numeric-default-order"),
+        pytest.param(None, "2", "2", "PCI_BUS_ID", id="default-order"),
         pytest.param(
             {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"},
-            2,
-            "2",
+            "2,3",
+            "2,3",
             "PCI_BUS_ID",
-            id="numeric-forces-lock-compatible-order",
-        ),
-        pytest.param(
-            {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"},
-            "GPU-deadbeef",
-            "GPU-deadbeef",
-            "FASTEST_FIRST",
-            id="uuid-preserves-operator-device-order",
-        ),
-        pytest.param(
-            None,
-            "MIG-GPU-deadbeef/3/0",
-            "MIG-GPU-deadbeef/3/0",
-            "PCI_BUS_ID",
-            id="opaque-mig-token",
+            id="forces-lock-compatible-order",
         ),
     ],
 )
@@ -202,10 +188,11 @@ def test_launch_trial_cuda_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     experiment_env: dict[str, str] | None,
-    gpu_id: int | str,
+    gpu_id: str,
     expected_visible: str,
     expected_order: str,
 ) -> None:
+    """Leased indices reach the trainer under the PCI bus order their host locks are named in, over a configured order."""
     env = _capture_launch_env(
         tmp_path,
         monkeypatch,
@@ -633,7 +620,7 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
         assert guardians is None
         assert not cleaned, "only the first attempt loses its guardian"
         first = phase_study(experiment).trials[0]
-        attempt_dir = _trial_attempt_dir(first)
+        attempt_dir = _trial_attempt_dir(first, _experiment_dir(experiment))
         attempt = first.user_attrs[ATTEMPT_ID_ATTR]
         assert attempt_dir is not None and isinstance(attempt, str)
         lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt)
@@ -649,7 +636,7 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
         winners = run_experiment(experiment)
     finally:
         for trial in phase_study(experiment).trials:
-            attempt_dir = _trial_attempt_dir(trial)
+            attempt_dir = _trial_attempt_dir(trial, _experiment_dir(experiment))
             attempt = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if attempt_dir is not None and isinstance(attempt, str):
                 identity = read_stale_process_identity(attempt_dir, expected_attempt_id=attempt)
@@ -666,7 +653,7 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
     assert rerun.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
     assert winners["p"].metric == 0.5
     assert len(cleaned) == 1 and not group_alive(cleaned[0])
-    first_attempt_dir = _trial_attempt_dir(first)
+    first_attempt_dir = _trial_attempt_dir(first, _experiment_dir(experiment))
     assert first_attempt_dir is not None
     lifecycle = read_attempt_lifecycle(
         first_attempt_dir, expected_attempt_id=first.user_attrs[ATTEMPT_ID_ATTR]

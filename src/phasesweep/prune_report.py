@@ -1,14 +1,15 @@
 """Plain-text report of ``phasesweep prune``: each phase's trial directories, deleted or kept.
 
-One row per directory names the action, the trial that opened it and its size, then the
-measured state and params of a deleted trial or the reason a directory is kept. A deleted
-directory's path follows on a line of its own, whole, so it can be copied. Prose wraps to the
-terminal; rows wrap only their last column.
+One row per directory names the action, the directory's ``trial_NNNNN`` prefix and size, then the
+measured state and params of a deleted trial or the reason a directory is kept. The path follows on
+its own line for deletions and any kept directories sharing a trial prefix in a phase. Prose wraps
+to the terminal; rows wrap only their last column.
 """
 
 from __future__ import annotations
 
 import sys
+from collections import Counter
 from pathlib import Path
 
 import click
@@ -17,16 +18,18 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.prune import (
     PRUNING_DIR,
     PrunePlan,
+    PruneReadingChangedError,
     plan_prune,
     prune_trial_directories,
 )
+from phasesweep.errors import operator_step
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
     display_path,
     paint,
     param_facts,
-    terminal_width,
+    prose_width,
     use_color,
     wrap,
 )
@@ -36,9 +39,12 @@ _ACTION_WIDTH = len("delete")
 
 #: What every deleted trial keeps, after the one thing a deletion cannot undo.
 _KEEPS = (
-    "Each deleted trial keeps its recorded value, rank and attempt records, and a copy of the files its "
-    "metric, constraints, observations and JSON gates read, so a changed reading setting can "
-    "re-read it."
+    "Each deleted trial keeps its recorded value, rank and attempt records, including stdout.log and stderr.log. "
+    "A later reading can test those logs and re-read copies of the files its metric, constraints, "
+    "observations and JSON gates read. File gates check those copies when available. "
+    "For other artifacts, the original verdict stands. A later reading can supply a missing "
+    "pass for the same attempt and identical gate. "
+    "Without either record, the missing artifact fails the gate."
 )
 
 
@@ -73,7 +79,7 @@ def _render_prune_plan(
     command: str,
     confirm: bool,
     busy: bool | None,
-    width: int,
+    width: int | None,
     color: bool,
 ) -> str:
     """Render the plan, and in report mode the size to delete and the command that deletes it.
@@ -84,7 +90,7 @@ def _render_prune_plan(
     :param bool confirm: Whether the plan is being carried out rather than reported.
     :param bool | None busy: Whether another operation holds the experiment lock; ``None``
         when the probe could not run.
-    :param int width: Terminal width prose wraps to.
+    :param int | None width: Terminal width prose wraps to, or None for one line per statement.
     :param bool color: Whether to style the text.
     :return str: The report.
     """
@@ -95,12 +101,19 @@ def _render_prune_plan(
             ("finish", "", _size_text(size), f"left in {PRUNING_DIR}/ by a stopped prune", path)
             for path, size in phase.leftovers
         ]
-        for entry in phase.entries:
-            shown: Path | None = entry.path
-            action, label = "delete", " ".join([entry.state, *param_facts(entry.params)]).strip()
+        # The directory's own name, as `status` shows a winner's: a rerun that scored in a
+        # directory another trial opened has a number of its own.
+        directories = [entry.path.name.partition("__")[0] for entry in phase.entries]
+        trial_counts = Counter(directories)
+        for entry, directory in zip(phase.entries, directories, strict=True):
+            # A rerun scored under its own number, which is the one `status` lists the state by.
+            rerun = entry.scored is not None and entry.scored != entry.trial
+            state = f"trial {entry.scored} {entry.state}" if rerun else entry.state
+            action, label = "delete", " ".join([state, *param_facts(entry.params)]).strip()
             if entry.kept is not None:
-                action, label, shown = "keep", entry.kept, None
-            rows.append((action, f"trial {entry.trial}", _size_text(entry.size), label, shown))
+                action, label = "keep", entry.kept
+            shown = entry.path if entry.kept is None or trial_counts[directory] > 1 else None
+            rows.append((action, directory, _size_text(entry.size), label, shown))
         deleted = sum(entry.kept is None for entry in phase.entries)
         heading = f"{phase.phase.name}: no trial directories"
         if phase.entries:
@@ -149,18 +162,30 @@ def _render_prune_plan(
 
 
 def prune_command(
-    experiment: Experiment, config: str, *, command: str, busy: bool | None, confirm: bool
+    experiment: Experiment,
+    config: str,
+    *,
+    command: str,
+    rerun: str,
+    busy: bool | None,
+    confirm: bool,
 ) -> None:
     """Print the plan on stdout, and with ``confirm`` carry it out, a line per removed directory.
 
     :param Experiment experiment: The config as the command resolved it.
     :param str config: The config path as typed.
     :param str command: The shell-quoted ``prune ... --confirm`` command.
-    :param bool | None busy: Whether a run holds the experiment's lock, for the report.
+    :param str rerun: The shell-quoted ``run`` command for the same config.
+    :param bool | None busy: Whether a run holds the experiment's lock, for the report and for
+        the step of a refusal that waits on a run.
     :param bool confirm: Delete the directories instead of only reporting them.
     :raises ExperimentLockBusyError: With ``confirm``, another operation holds the lock.
+    :raises PruneReadingChangedError: The next run of this config re-reads finished trials; the
+        step ends with ``rerun`` on its own line.
+    :raises PhaseSweepError: While a run holds the lock, the same wait, whose step is to prune
+        again after that run.
     """
-    width, color = terminal_width(sys.stdout), use_color(sys.stdout)
+    width, color = prose_width(sys.stdout), use_color(sys.stdout)
 
     def show(plan: PrunePlan) -> None:
         """Print the plan.
@@ -182,10 +207,16 @@ def prune_command(
         shown = paint(display_path(path), "path", color=color)
         click.echo(f"deleted{GAP}{_size_text(size)}{GAP}{shown}")
 
-    if not confirm:
-        show(plan_prune(experiment))
-        return
-    plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
+    try:
+        if not confirm:
+            show(plan_prune(experiment, active=busy is True))
+            return
+        plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
+    except PruneReadingChangedError as exc:
+        # The engine knows the step but not the command line that names this config.
+        raise PruneReadingChangedError(
+            str(exc), remediation=f"{operator_step(exc)}\n{rerun}"
+        ) from exc
     count = len(plan.deletions) + sum(len(phase.leftovers) for phase in plan.phases)
     if count:
         text = (

@@ -90,7 +90,7 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             "over_budget",
             {"x": {"type": "categorical", "choices": [1, 2]}},
             3,
-            r"n_trials=3 exceeds the grid size 2\. Set phases\[p\]\.n_trials to at most 2\.",
+            r"n_trials=3 exceeds the grid size 2\. Set phases\[p\]\.n_trials to at most 2, or add values",
         ),
     ]
 

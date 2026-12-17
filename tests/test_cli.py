@@ -23,6 +23,8 @@ from phasesweep.config.models import (
     Phase,
 )
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.engine.errors import StudyFingerprintMismatchError
+from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
@@ -162,12 +164,13 @@ def test_validate_and_dry_run_explain_scoring_without_sdk(
     assert not (tmp_path / "runs").exists()
 
 
-_BASE_ENV_NAMES_WITHOUT_TMPDIR = "PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ"
+_BASE_LINE = "base: PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ (inherited when set, not digested)"
 _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {},
         [
-            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "inherit_env: none (digested: none)",
+            _BASE_LINE,
             "env keys: none",
             "passthrough_env: TMPDIR (built in, not digested)",
         ],
@@ -175,12 +178,15 @@ _ENVIRONMENT_CONTRACT_CASES = [
     ),
     pytest.param(
         {
-            "execution": ExecutionContext(inherit_env=["HF_HOME"], passthrough_env=["HF_TOKEN"]),
+            "execution": ExecutionContext(
+                inherit_env=["PATH", "HF_HOME"], passthrough_env=["HF_TOKEN"]
+            ),
             "env": {"B_FLAG": "1", "A_FLAG": "2"},
             "persistent": True,
         },
         [
-            f"inherit_env: [HF_HOME] (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}, HF_HOME)",
+            "inherit_env: [PATH, HF_HOME] (digested: PATH, HF_HOME)",
+            "base: HOME, LANG, LC_ALL, USER, LOGNAME, TZ (inherited when set, not digested)",
             "env keys: A_FLAG, B_FLAG",
             "passthrough_env: HF_TOKEN and built-in TMPDIR (not digested)",
         ],
@@ -189,8 +195,7 @@ _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {"execution": ExecutionContext(inherit_env="all")},
         [
-            f"inherit_env: all (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}; "
-            "other ambient variables are not compared)",
+            "inherit_env: all (every ambient variable inherited, none digested)",
             "env keys: none",
             "passthrough_env: TMPDIR (built in, not digested)",
         ],
@@ -199,7 +204,8 @@ _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["TMPDIR"])},
         [
-            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "inherit_env: none (digested: none)",
+            _BASE_LINE,
             "env keys: none",
             "passthrough_env: TMPDIR (built in, not digested)",
         ],
@@ -208,19 +214,20 @@ _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {"env": {"TMPDIR": "/scratch"}},
         [
-            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "inherit_env: none (digested: none)",
+            _BASE_LINE,
             "env keys: TMPDIR",
-            "passthrough_env: none (TMPDIR set under env, so the configured value is digested)",
+            "passthrough_env: TMPDIR (built in, not digested)",
         ],
-        id="configured-tmpdir-stays-digested",
+        id="configured-tmpdir-stays-passthrough",
     ),
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["HF_TOKEN"]), "env": {"TMPDIR": "/s"}},
         [
-            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "inherit_env: none (digested: none)",
+            _BASE_LINE,
             "env keys: TMPDIR",
-            "passthrough_env: HF_TOKEN (not digested) "
-            "(TMPDIR set under env, so the configured value is digested)",
+            "passthrough_env: HF_TOKEN and built-in TMPDIR (not digested)",
         ],
         id="configured-tmpdir-beside-a-listed-token",
     ),
@@ -268,14 +275,14 @@ def test_dry_run_logs_environment_contract(
         env.setenv("PHASESWEEP_TEST_AMBIENT_SECRET", "leak")
         config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
         output = invoke_cli(["validate", str(config)]).output
-    assert _row_lines(output, "environment", 3) == expected
+    assert _row_lines(output, "environment", len(expected)) == expected
     assert "leak" not in output
     assert "PHASESWEEP_TEST_AMBIENT_SECRET" not in output
 
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
 
-    assert _row_lines(plan_text(caplog), "environment", 3) == expected
+    assert _row_lines(plan_text(caplog), "environment", len(expected)) == expected
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -536,6 +543,43 @@ def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
             assert payload["published_generation_id"] is None
 
 
+@pytest.mark.integration
+def test_status_from_another_directory_judges_drift_where_the_trainer_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With ``execution.cwd`` unset, where a read runs changes no result: the publication still matches the config and no phase lists a refusal, while ``run`` from there is refused."""
+    project, elsewhere = tmp_path / "project", tmp_path / "elsewhere"
+    project.mkdir()
+    elsewhere.mkdir()
+    experiment = make_experiment(
+        experiment="cwd_read",
+        persistent=project,
+        trainer=write_param_echo_trainer(project),
+        n_trials=1,
+        sampler=Sampler(type="random", seed=0),
+    )
+    assert experiment.execution.cwd is None
+    config_path = write_experiment_config(project / "exp.yaml", experiment)
+    monkeypatch.chdir(project)
+    run_experiment(load_experiment(config_path))
+    generation_id = published_generation_id(load_experiment(config_path))
+    monkeypatch.chdir(elsewhere)
+
+    assert invoke_cli_boundary(["status", str(config_path), "--trials"], monkeypatch) == 0
+    tables = capsys.readouterr().out
+    assert tables.splitlines()[:2] == ["cwd_read", f"published generation {generation_id}"]
+    assert "different config" not in tables
+    assert invoke_cli_boundary(["status", str(config_path)], monkeypatch) == 0
+    payload = capsys.readouterr().out
+    assert payload.startswith("kind: experiment\n")
+    phases = yaml.safe_load(payload)["phases"]
+    assert [phase["winner_config_matches_current"] for phase in phases] == [True]
+    output = invoke_cli(["show-winners", str(config_path)]).output
+    assert "Historical experiment result" not in output
+    with pytest.raises(StudyFingerprintMismatchError, match="Changed: execution.cwd"):
+        run_experiment(load_experiment(config_path), dry_run=True)
+
+
 @pytest.mark.parametrize(
     ("published_result_committed", "expects_notice"),
     [
@@ -599,18 +643,112 @@ def test_config_error_appends_explain_hint(
     config_path = tmp_path / "bad_sampler.yaml"
     config_path.write_text(_example_config_text(bad_sampler))
 
-    exit_code = invoke_cli_boundary(["validate", str(config_path)], monkeypatch)
-
-    err = capsys.readouterr().err
-    assert exit_code == 2
-    assert str(config_path) in err
-    assert "Traceback" not in err
-    hint = "see: phasesweep explain 'phases[].sampler.type'"
-    assert err.rstrip().splitlines()[-1] == hint
+    hint = "see: `phasesweep explain 'phases[].sampler.type'`"
+    for width in (60, 80):
+        monkeypatch.setenv("COLUMNS", str(width))
+        for tty in (False, True):
+            monkeypatch.setattr(sys.stderr, "isatty", lambda tty=tty: tty)
+            for no_color in (None, "", "0"):
+                if no_color is None:
+                    monkeypatch.delenv("NO_COLOR", raising=False)
+                else:
+                    monkeypatch.setenv("NO_COLOR", no_color)
+                exit_code = invoke_cli_boundary(["validate", str(config_path)], monkeypatch)
+                captured = capsys.readouterr()
+                assert exit_code == 2
+                assert captured.out == ""
+                assert str(config_path) in captured.err
+                assert "Traceback" not in captured.err
+                lines = captured.err.rstrip().splitlines()
+                assert lines[-1].strip() in {hint, hint.removeprefix("see: ")}
+                if lines[-1].strip() != hint:
+                    assert lines[-2].strip() == "see:"
     # The hint is a command the operator can paste.
-    explained = invoke_cli(shlex.split(hint.removeprefix("see: phasesweep ")))
+    explained = invoke_cli(shlex.split(hint.removeprefix("see: `phasesweep ").removesuffix("`")))
     assert explained.output.startswith("Section Phases:\n")
     assert "\n\nphases[].sampler.type: " in explained.output
+
+
+@pytest.mark.parametrize(
+    ("place", "closest"),
+    [
+        (("inherit_env",), "execution.inherit_env"),
+        (("phases", 0, "observe"), "observe"),
+        (("phases", 0, "n_trial"), "phases[].n_trials"),
+        (("execution", "env"), "env"),
+    ],
+    ids=["top-level", "inside-a-phase", "misspelt", "inside-execution"],
+)
+def test_an_unknown_key_names_the_documented_key_it_resembles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    place: tuple[str | int, ...],
+    closest: str,
+) -> None:
+    """A key at the wrong level or misspelt is refused with the documented key and its explain command."""
+
+    def misplace(data: dict) -> None:
+        target = data
+        for part in place[:-1]:
+            target = target.setdefault(part, {}) if isinstance(part, str) else target[part]
+        target[place[-1]] = []
+
+    config_path = tmp_path / "unknown_key.yaml"
+    config_path.write_text(_example_config_text(misplace))
+    monkeypatch.setenv("COLUMNS", "200")
+
+    assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
+    lines = capsys.readouterr().err.rstrip().splitlines()
+    location = ".".join(str(part) for part in place)
+    assert lines[-2].endswith(f"{location}: Extra inputs are not permitted; closest key: {closest}")
+    command = lines[-1].removeprefix("see: `phasesweep ").removesuffix("`")
+    assert command != lines[-1]
+    assert f"\n{closest}: " in "\n" + invoke_cli(shlex.split(command)).output
+
+
+def test_an_unknown_key_that_resembles_no_documented_key_gets_no_suggestion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A key that only shares its parent with documented keys keeps the parent's hint."""
+
+    def unknown(data: dict) -> None:
+        data["phases"][0]["zebra"] = 1
+
+    config_path = tmp_path / "unknown_key.yaml"
+    config_path.write_text(_example_config_text(unknown))
+    monkeypatch.setenv("COLUMNS", "200")
+
+    assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
+    lines = capsys.readouterr().err.rstrip().splitlines()
+    assert lines[-2].endswith("phases.0.zebra: Extra inputs are not permitted")
+    assert lines[-1] == "see: `phasesweep explain phases`"
+
+
+def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
+    """Both previews name a held experiment lock without creating study state.
+
+    Only the dry run prints counts after the warning, so only it qualifies them.
+    """
+    experiment = make_experiment(persistent=tmp_path)
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    warnings = {
+        "validate": "another operation is active. A run started now is refused until it ends.",
+        "run": (
+            "another operation is active. Counts below assume a restart from this snapshot. "
+            "In-flight trials can still finish without a rerun."
+        ),
+    }
+    with _experiment_lock(experiment):
+        for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+            result = invoke_cli(argv)
+            assert result.exit_code == 0, result.output
+            output = " ".join(result.output.split())
+            assert output.count(warnings[argv[0]]) == 1
+            assert output.count("another operation is active") == 1
+    assert not (tmp_path / "studies.journal").exists()
 
 
 @pytest.mark.parametrize(
@@ -621,8 +759,9 @@ def test_config_error_appends_explain_hint(
         (OperatorAction.RESTORE_TREE, "restore the files and permissions identified in the error"),
         (
             OperatorAction.PROVISION_LOCK_DIR,
-            "point PHASESWEEP_LOCK_DIR at an existing writable directory shared by every shell, "
-            "MCP server, and sandbox on the host, or run on the host",
+            "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory this user "
+            "can write, a symlink to one included, and use that one path in every shell, MCP "
+            "server, and sandbox on the host, or run on the host",
         ),
         (OperatorAction.RUN_RECOVER_RUN, "again with the same config for a CLI run"),
         (OperatorAction.FIX_CONFIG, "correct the experiment configuration"),
@@ -656,7 +795,12 @@ def test_cli_boundary_renders_action_once(
     assert fix_line.startswith("fix: ")
     assert fix_line.count(remedy) == 1
     if action is OperatorAction.RUN_RECOVER_RUN:
-        assert "for an MCP run `phasesweep mcp recover-run --state-dir STATE_DIR" in fix_line
+        assert (
+            "for an MCP run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id RUN_ID "
+            "--catalog CATALOG` (CATALOG is the MCP catalog whose entry names the run's project "
+            "and `workdir` where they are now, STATE_DIR its `state_dir`, RUN_ID the run's id)"
+            in fix_line
+        )
 
 
 @pytest.mark.parametrize(
@@ -771,6 +915,9 @@ def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format
         "phasesweep.tracking.publication.sync_tracking",
         lambda *_args, **_kwargs: {"pending": 2, "delivered": 1},
     )
+    monkeypatch.setattr(
+        "phasesweep.tracking.publication.require_mlflow_block", lambda _experiment: None
+    )
     config = materialize("current-journal", tmp_path, mode="tree").config_path
 
     status = invoke_cli_boundary(["sync-tracking", str(config)], monkeypatch)
@@ -784,6 +931,25 @@ def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format
         "fix: Once those causes are resolved, run this command again:\n"
         f"phasesweep sync-tracking {config}\n"
     )
+
+
+def test_sync_tracking_new_store_refuses_a_generation_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Giving a store up applies to the whole experiment, so `--new-store` with `--generation` is a usage error before anything is read."""
+    called: list[object] = []
+    monkeypatch.setattr(
+        "phasesweep.tracking.publication.sync_tracking", lambda *args, **kwargs: called.append(1)
+    )
+    config = tmp_path / "sweep.yaml"
+    config.write_text("{}", encoding="utf-8")
+
+    status = invoke_cli_boundary(
+        ["sync-tracking", str(config), "--new-store", "--generation", "g"], monkeypatch
+    )
+
+    assert status == 2 and called == []
+    assert "--new-store applies to the whole experiment" in capsys.readouterr().err
 
 
 def test_sync_tracking_aligns_a_phase_warning_in_the_phase_column(
@@ -811,6 +977,9 @@ def test_sync_tracking_aligns_a_phase_warning_in_the_phase_column(
         return {"pending": 0, "delivered": 0}
 
     monkeypatch.setattr("phasesweep.cli.require_study", lambda _experiment: None)
+    monkeypatch.setattr(
+        "phasesweep.tracking.publication.require_mlflow_block", lambda _experiment: None
+    )
     monkeypatch.setattr("phasesweep.tracking.publication.sync_tracking", sync)
     assert invoke_cli_boundary(["sync-tracking", str(config)], monkeypatch) == 0
 

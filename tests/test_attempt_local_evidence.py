@@ -15,7 +15,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Metric
 from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.errors import PhaseTrialsFailedError, TrialEvidenceMissingError
-from phasesweep.engine.paths import _last_successful_generation_path
+from phasesweep.engine.paths import _experiment_dir, _last_successful_generation_path
 from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import FAILURE_REASON_ATTR, TRIAL_DIR_ATTR, _trial_attempt_dir
 from phasesweep.evidence.evaluation import ExtractorError, evaluate_gates, run_extractor
@@ -320,7 +320,7 @@ def test_verification_refuses_evidence_replaced_by_an_outside_link_with_identica
     run_experiment(experiment)
     (trial,) = phase_trials(experiment)
     directory = (
-        _trial_attempt_dir(trial)
+        _trial_attempt_dir(trial, _experiment_dir(experiment))
         if filename == "stdout.log"
         else Path(trial.user_attrs[TRIAL_DIR_ATTR])
     )
@@ -339,7 +339,7 @@ def test_verification_refuses_evidence_replaced_by_an_outside_link_with_identica
     )
 
     with pytest.raises(TrialEvidenceMissingError) as selection:
-        evidence_ops._validate_selection_evidence(experiment, {"p": study})
+        evidence_ops._validate_selection_evidence(experiment, {"p": study}, note_pruned=False)
     with pytest.raises(TrialEvidenceMissingError) as winner:
         evidence_ops._verify_winner_evidence(
             experiment, experiment.phases[0], select_winner(study, experiment, phase_name="p")

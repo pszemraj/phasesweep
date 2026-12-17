@@ -76,7 +76,7 @@ phases:
     comment: |
       Last: jointly tune weight_decay and dropout. They interact, so a
       single CMA-ES phase over both is more efficient than two greedy 1D sweeps.
-    inherits: [lr]   # lr transitively carries depth.n_layers; no need to list depth.
+    inherits: [lr]   # lr transitively carries depth's model.n_layers; no need to list depth.
     n_trials: 16
     sampler:
       type: cmaes

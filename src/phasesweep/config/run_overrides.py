@@ -9,17 +9,26 @@ from dataclasses import dataclass
 import yaml
 from pydantic import ValidationError
 
-from phasesweep.config.io import load_yaml_document
+from phasesweep.config.io import describe_yaml_error, load_yaml_document
 from phasesweep.config.reference import pin_documentation_links
+from phasesweep.config.search import CategoricalParam, FloatParam, IntParam
 from phasesweep.runtime.json import json_value
+from phasesweep.runtime.terminal import shell_word
 
-SET_SYNTAX = pin_documentation_links(
-    "Syntax: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#run-time-overrides"
-)
+SET_SYNTAX = pin_documentation_links("Syntax: ../../../docs/config.md#run-time-overrides")
 
 _INDEX = re.compile(r"[0-9]+")
 _SHOWN_LIMIT = 100
 _NAME_END = ".[]="
+
+#: Phase maps keyed by whole dotted trainer keys, such as ``optimizer.lr``. A dotted step that
+#: creates a key in one would split such a key into nested mappings.
+_TRAINER_KEYED = frozenset({"fixed_overrides", "search_space"})
+
+#: Fields of a ``search_space`` parameter, which follow its trainer key in a ``--set`` path.
+_SEARCH_FIELDS = frozenset(
+    name for model in (FloatParam, IntParam, CategoricalParam) for name in model.model_fields
+)
 
 Location = tuple[str | int, ...]
 
@@ -59,25 +68,21 @@ class _Segment:
 
 
 def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
-    """Assign one ``KEY=VALUE`` setting by editing the root mapping and replacing each mapping or list along the path with a shallow copy.
+    """Assign one ``KEY=VALUE`` setting by editing the parsed mapping in place.
 
-    :param dict[object, object] payload: Parsed config mapping to edit. Absent mapping keys can be created, and list positions must already exist.
+    :param dict[object, object] payload: Parsed config mapping to edit, in which no two positions share a mapping or list (:func:`phasesweep.config.io.load_yaml_document`). Absent mapping keys can be created, and list positions must already exist.
     :param str setting: ``KEY=VALUE`` with a YAML ``VALUE``.
-    :raises SetPathError: The key is malformed or does not address the payload, or the value is not valid YAML.
+    :raises SetPathError: The key is malformed or does not address the payload, the value is not valid YAML, or a dotted step would split a trainer key in a phase's ``fixed_overrides`` or ``search_space``.
     :return CreatedKey | None: The first mapping key this assignment created, so a later validation error there can name the setting.
     """
     segments, raw = _parse_key(setting)
     try:
         value = json_value(load_yaml_document(raw))
-    except yaml.MarkedYAMLError as exc:
-        # Its text quotes the offending line of the value, which may be a secret.
-        problem = ", ".join(part for part in (exc.context, exc.problem) if part)
-        mark = exc.problem_mark
-        where = "" if mark is None else f" at column {mark.column + 1} of the value"
+    except yaml.YAMLError as exc:
         raise SetPathError(
-            f"{_shown(setting)}: the value is not valid YAML: {problem}{where}"
+            f"{_shown(setting)}: the value is not valid YAML: {describe_yaml_error(exc, raw)}"
         ) from None
-    except (ValueError, yaml.YAMLError) as exc:
+    except ValueError as exc:
         raise SetPathError(f"{_shown(setting)}: the value is not valid YAML: {exc}") from exc
     key = setting[: segments[-1].end]
     container: object = payload
@@ -90,25 +95,24 @@ def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
         if isinstance(container, dict):
             name = segment.name
             if name not in container:
+                keyed = _trainer_keyed_map(location)
+                if keyed is not None and not last and not segment.bracketed:
+                    _check_trainer_key(setting, segments, index, container, keyed)
                 container[name] = {}
                 if created is None:
                     created = CreatedKey(setting, key[: segment.end], (*location, name))
             if last:
                 container[name] = value
             else:
-                child = _copy_container(container[name])
-                container[name] = child
                 location.append(name)
-                container = child
+                container = container[name]
         elif isinstance(container, list):
             position = _list_position(setting, segment, prefix, container)
             if last:
                 container[position] = value
             else:
-                child = _copy_container(container[position])
-                container[position] = child
                 location.append(position)
-                container = child
+                container = container[position]
         else:
             kind = "null" if container is None else type(container).__name__
             raise _path_error(
@@ -117,19 +121,6 @@ def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
             )
         before = segment.end
     return created
-
-
-def _copy_container(value: object) -> object:
-    """Copy a path container so edits to it cannot affect a YAML alias elsewhere.
-
-    :param object value: The value at the next path step.
-    :return object: A shallow copy of a mapping or list, or the original scalar.
-    """
-    if isinstance(value, dict):
-        return dict(value)
-    if isinstance(value, list):
-        return list(value)
-    return value
 
 
 def created_key_notes(exc: ValidationError, created: Sequence[CreatedKey]) -> list[str]:
@@ -278,6 +269,67 @@ def _list_position(setting: str, segment: _Segment, prefix: str, items: list[obj
         setting,
         f"segment {segment.text!r}: no element of {prefix!r} is named {segment.name!r}; "
         f"names: {known}",
+    )
+
+
+def _trainer_keyed_map(location: Sequence[str | int]) -> str | None:
+    """Name the phase map at ``location`` when its keys are whole dotted trainer keys.
+
+    :param Sequence[str | int] location: Config position of a mapping about to gain a key.
+    :return str | None: ``fixed_overrides`` or ``search_space``, else None.
+    """
+    if len(location) != 3 or location[0] != "phases" or not isinstance(location[1], int):
+        return None
+    field = location[2]
+    return field if isinstance(field, str) and field in _TRAINER_KEYED else None
+
+
+def _check_trainer_key(
+    setting: str,
+    segments: Sequence[_Segment],
+    start: int,
+    mapping: dict[object, object],
+    keyed: str,
+) -> None:
+    """Refuse dotted steps that would split one trainer key into nested mappings of a phase map.
+
+    Split in ``fixed_overrides``, ``optimizer.weight_decay`` would become a key ``optimizer``
+    whose mapping replaces the trainer's whole ``optimizer``. The trainer key is the longest run
+    of steps naming a key ``mapping`` has, else every step but a trailing parameter field in
+    ``search_space``, else every step; a single step is not split.
+
+    :param str setting: The assignment as written.
+    :param Sequence[_Segment] segments: Its parsed key.
+    :param int start: Index of the unbracketed step that would create a key in ``mapping``.
+    :param dict[object, object] mapping: The phase's ``fixed_overrides`` or ``search_space``.
+    :param str keyed: Which of the two ``mapping`` is.
+    :raises SetPathError: The steps split a trainer key; the message gives the bracket form.
+    """
+    rest = segments[start:]
+    names = [segment.name for segment in rest]
+    count = next(
+        (size for size in range(len(names), 1, -1) if ".".join(names[:size]) in mapping), None
+    )
+    if count is None:
+        trailing_field = (
+            keyed == "search_space" and not rest[-1].bracketed and names[-1] in _SEARCH_FIELDS
+        )
+        count = len(names) - 1 if trailing_field else len(names)
+    if count < 2:
+        return
+    key = setting[: segments[-1].end]
+    trainer_key = ".".join(names[:count])
+    escaped = trainer_key.replace("\\", "\\\\").replace("]", "\\]")
+    corrected = f"{key[: segments[start - 1].end]}[{escaped}]{key[rest[count - 1].end :]}"
+    added = (
+        f"the key {names[0]!r} holding a mapping that replaces the trainer's whole {names[0]!r}"
+        if keyed == "fixed_overrides"
+        else f"a parameter for the trainer key {names[0]!r}"
+    )
+    raise _path_error(
+        setting,
+        f"{keyed} takes whole trainer keys, so the dots would add {added}; write "
+        f"{trainer_key!r} in brackets: --set {shell_word(f'{corrected}=VALUE')}",
     )
 
 

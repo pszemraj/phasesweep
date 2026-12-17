@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
+import shlex
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -30,6 +34,7 @@ from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _attempt_dir,
     _attempts_dir,
+    _generation_dir,
     _generation_record_path,
     _trial_dir_for,
     _trials_csv_path,
@@ -41,7 +46,6 @@ from phasesweep.engine.state import (
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.formats import MCP_STATE_FORMAT_VERSION
 from phasesweep.mcp.errors import (
-    NEW_RUN_RESUMES,
     ExperimentBusyError,
     RunLaunchUnsettledError,
 )
@@ -65,8 +69,10 @@ from tests.conftest import (
     write_constant_trainer,
     write_experiment_config,
 )
+from tests.experiments import write_experiment
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
+    claim_run_generation,
     earlier_boot_id,
     live_runs,
     make_dead_run_handle,
@@ -77,7 +83,6 @@ from tests.mcp_helpers import (
     side_effect_app,
     stage_dead_run,
     write_run_status,
-    write_runner_heartbeat,
     write_srv_catalog,
     write_srv_config,
     write_unsafe_cleanup_status,
@@ -207,6 +212,7 @@ def _stage_stale_running_recovery_scaffold(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
         allow_cancel=allow_cancel,
         boot_id=recorded_boot_id,
     )
@@ -253,6 +259,7 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
         launch_state="launching",
         allow_cancel=with_lease,
     )
@@ -269,12 +276,10 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
             app.cancel(run_id)
         log_path.write_bytes(log_bytes)
-        # The runner starts its heartbeat before it persists its process identity.
         artifacts.extend(
             [
                 store.launch_lease_path(run_id),
                 store._logs_dir / f"{run_id}.transition.lock",
-                write_runner_heartbeat(store, run_id),
                 log_path,
             ]
         )
@@ -330,7 +335,7 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     config, app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-operator-recover"
-    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True)
+    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True, claimed=True)
 
     before = app.status(run_id=run_id)
     assert before["run"]["failure"]["code"] == "cleanup_uncertain"
@@ -343,7 +348,7 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     dry = recover_run_cli(registry.state_dir, run_id)
 
     assert dry.exit_code == 0, dry.output
-    assert "Re-run with --confirm" in dry.output
+    assert dry.output.endswith(f"--run-id {run_id} --confirm\n")
     assert "Recovery preflight" in dry.output
     assert store.cleanup_uncertain_path(run_id).is_file()
     assert not store.status_path(run_id).exists()
@@ -370,6 +375,10 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
         in unavailable["run"]["failure"]["remediation"]
     )
     assert "settled its process cleanup" in unavailable["run"]["failure"]["remediation"]
+    assert (
+        "get_run_status or get_run_results with run_id 'srv', the experiment id, shows them."
+        in unavailable["run"]["failure"]["remediation"]
+    )
     # Recovery left the agent's own next run as the only step.
     assert unavailable["run"]["failure"]["actor"] == "agent"
     assert unavailable["run"]["failure"]["retryable"] is True
@@ -381,10 +390,285 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     assert captured["cmd"]
 
 
+def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_claim(
+    tmp_path: Path,
+) -> None:
+    """A first run killed before its claim leaves no generation and no tree, which nothing tells from a tree that moved, so the step a status read relays, through the catalog naming the project, refuses without creating one and names the empty directory that says the run never had a tree; with it the same step recovers the run: preview, then ``--confirm``."""
+    config, app, registry, store = side_effect_app(tmp_path)
+    run_id = "srv-killed-before-claim"
+    handle = stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
+    root = Path(handle.artifact_root)
+
+    remediation = app.status(run_id=run_id)["run"]["failure"]["remediation"]
+
+    (command,) = re.findall(r"`(phasesweep mcp recover-run [^`]*)`", remediation)
+    assert (
+        f"`{command}` (CATALOG is the MCP catalog whose entry names the run's project and "
+        "`workdir` where they are now, STATE_DIR its `state_dir`) on the server host, outside "
+        "any sandbox, then repeat it with `--confirm`" in remediation
+    )
+    placeholders = {"STATE_DIR": str(registry.state_dir), "CATALOG": str(registry.catalog_path)}
+    argv = [placeholders.get(word, word) for word in shlex.split(command)]
+    assert argv == [
+        "phasesweep",
+        "mcp",
+        "recover-run",
+        "--state-dir",
+        str(registry.state_dir),
+        "--run-id",
+        run_id,
+        "--catalog",
+        str(registry.catalog_path),
+    ]
+    for confirm in (False, True):
+        refused = recover_run_cli(
+            registry.state_dir, run_id, confirm=confirm, catalog=registry.catalog_path
+        )
+        assert refused.exit_code == 1, refused.output
+        assert (
+            f"If the run never created the tree or it was deleted, create the empty directory "
+            f"{root} and rerun." in " ".join(refused.output.split())
+        )
+        assert not root.exists()
+    root.mkdir(parents=True)
+    for confirm in (False, True):
+        followed = recover_run_cli(
+            registry.state_dir, run_id, confirm=confirm, catalog=registry.catalog_path
+        )
+        assert followed.exit_code == 0, followed.output
+    assert store.status_path(run_id).is_file()
+    assert app.status(run_id=run_id)["run"]["recovery_required"] is False
+
+
+def _write_moved_tree_config(config: Path, *, workdir: str, storage: str) -> Path:
+    """Write the one-phase ``srv`` config whose tree and ledger the move tests relocate.
+
+    :param Path config: The config file, in an existing directory.
+    :param str workdir: The ``workdir`` value.
+    :param str storage: The ``storage`` value.
+    :return Path: The config file.
+    """
+    return write_experiment(config, experiment="srv", workdir=workdir, storage=storage)
+
+
+@pytest.mark.parametrize(
+    "move",
+    [
+        "workdir",
+        "workdir-outside-journal",
+        "workdir-explicit-inside",
+        "project",
+        "project-explicit-inside",
+        "project-explicit-beside",
+        "project-relative-outside",
+    ],
+)
+def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, move: str
+) -> None:
+    """Recovery uses the catalog's current workdir and journal after a move and releases the next launch."""
+    project = tmp_path / "a" / "proj"
+    project.mkdir(parents=True)
+    journal_paths = {
+        "workdir-outside-journal": tmp_path / "outside.journal",
+        "workdir-explicit-inside": project / "runs" / "srv" / "study.journal",
+        "project-explicit-inside": project / "runs" / "srv" / "study.journal",
+        "project-explicit-beside": project / "runs" / "study.journal",
+        "project-relative-outside": Path("../outside.journal"),
+    }
+    journal = journal_paths.get(move)
+    storage = "auto" if journal is None else f"journal:///{journal}"
+    config = _write_moved_tree_config(
+        project / "srv.yaml", workdir="../runs" if move == "project" else "./runs", storage=storage
+    )
+    run_id = "srv-moved-tree"
+    app, registry, store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=True, claimed=True)
+    trial_number = write_launched_stale_trial(config, cleanup_confirmed=False, generation_id=run_id)
+    record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
+    monkeypatch.setattr(
+        "phasesweep.engine.attempts.cleanup_stale_trial_process", Mock(return_value=True)
+    )
+    if move.startswith("project"):
+        moved = tmp_path / "b" / "proj"
+        moved.parent.mkdir()
+        project.rename(moved)
+        tree = tmp_path / "a" / "runs" if move == "project" else moved / "runs"
+        absent_workdir = moved.parent / "runs" if move == "project" else project / "runs"
+    else:
+        tree, moved = tmp_path / "other" / "runs", project
+        tree.parent.mkdir()
+        (project / "runs").rename(tree)
+        absent_workdir = project / "runs"
+    if journal is not None and journal.is_relative_to(project / "runs"):
+        storage = f"journal:///{tree / journal.relative_to(project / 'runs')}"
+    elif move == "project-relative-outside":
+        storage = "journal:///../../a/outside.journal"
+    if move == "workdir-explicit-inside":
+        other_journal = tmp_path / "other.journal"
+        other_journal.write_bytes((tree / "srv" / "study.journal").read_bytes())
+        wrong_config = _write_moved_tree_config(
+            moved / "srv.yaml", workdir=str(tree), storage=f"journal:///{other_journal}"
+        )
+        wrong_catalog = write_srv_catalog(tmp_path, wrong_config, allow=ALLOW_SIDE_EFFECTS)
+        for confirm in (False, True):
+            refused = recover_run_cli(
+                registry.state_dir, run_id, catalog=wrong_catalog, confirm=confirm
+            )
+            assert refused.exit_code == 1, refused.output
+            assert "different storage ledger" in " ".join(refused.output.split())
+        assert not store.status_path(run_id).exists()
+    config = _write_moved_tree_config(moved / "srv.yaml", workdir=str(tree), storage=storage)
+    catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+
+    preview = recover_run_cli(registry.state_dir, run_id, catalog=catalog)
+    confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True, catalog=catalog)
+
+    assert preview.exit_code == 0, preview.output
+    assert "settle 1 stale trial(s)" in preview.output
+    assert confirmed.exit_code == 0, confirmed.output
+    assert "settled 1 stale trial(s)" in confirmed.output
+    assert _load_phase_trial(config, trial_number).state == optuna.trial.TrialState.FAIL
+    assert not absent_workdir.exists()
+    assert app.status(run_id=run_id)["run"]["recovery_required"] is False
+    spawned = patch_popen_capture(monkeypatch)
+    assert app.launch("srv")["run_id"] != run_id
+    assert spawned
+
+
+@pytest.mark.parametrize("step", ["workdir", "empty-directory"])
+@pytest.mark.parametrize("later", [True, False], ids=["later-run", "first-run"])
+def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: bool, step: str
+) -> None:
+    """A run's tree gone from the place its catalog entry still names is refused, creating nothing there, whether it held the generation current at the run's launch or is a first run's whose runner reported no status, with a step for each cause: setting ``workdir`` recovers the run in the moved tree, settling a first run's RUNNING trial there, and creating the empty directory recovers the run of a deleted tree."""
+    project = tmp_path / "proj"
+    project.mkdir()
+    config = _write_moved_tree_config(project / "srv.yaml", workdir="./runs", storage="auto")
+    run_id = "srv-run"
+    store = RunStore(tmp_path / "state")
+    if later:
+        handle = replace(
+            make_dead_run_handle(
+                run_id=run_id,
+                experiment_id="srv",
+                config_sha256=hashlib.sha256(config.read_bytes()).hexdigest(),
+                config_path=str(config),
+            ),
+            prior_generation_id="srv-earlier-run",
+        )
+        store.create(handle)
+        store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+        claim_run_generation(handle)
+        _generation_dir(Path(handle.artifact_root), "srv-earlier-run").mkdir()
+        store.mark_cleanup_uncertain(handle)
+    else:
+        handle = stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False, claimed=True)
+        write_launched_stale_trial(config, cleanup_confirmed=False, generation_id=run_id)
+        monkeypatch.setattr(
+            "phasesweep.engine.attempts.cleanup_stale_trial_process", Mock(return_value=True)
+        )
+    record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
+    catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    tree = tmp_path / "other" / "runs"
+    tree.parent.mkdir()
+    (project / "runs").rename(tree)
+
+    refused = recover_run_cli(tmp_path / "state", run_id, confirm=True, catalog=catalog)
+    created_by_refusal = (project / "runs").exists()
+    if step == "workdir":
+        _write_moved_tree_config(config, workdir=str(tree), storage="auto")
+    else:
+        Path(handle.artifact_root).mkdir(parents=True)
+    recovered = recover_run_cli(tmp_path / "state", run_id, confirm=True, catalog=catalog)
+
+    text = " ".join(refused.output.split())
+    assert refused.exit_code == 1, text
+    assert f"Run {run_id}'s artifact tree {project / 'runs' / 'srv'} is missing." in text
+    assert "set `workdir` in the config of catalog entry 'srv' to the directory that holds" in text
+    assert f"create the empty directory {project / 'runs' / 'srv'} and rerun" in text
+    assert not created_by_refusal
+    assert recovered.exit_code == 0, recovered.output
+    assert ("settled 1 stale trial(s)" in recovered.output) == (not later and step == "workdir")
+    assert store.status_path(run_id).is_file()
+    assert (project / "runs").exists() == (step == "empty-directory")
+
+
+def test_recover_run_preview_ends_with_its_confirm_command_and_skips_zero_counts(
+    tmp_path: Path,
+) -> None:
+    """The preview lists only actions with something to act on, then the --confirm command whole."""
+    config, _app, registry, store = side_effect_app(tmp_path)
+    run_id = "srv-preview-command"
+    stage_dead_run(
+        store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
+    )
+
+    preview = recover_run_cli(registry.state_dir, run_id)
+
+    assert preview.exit_code == 0, preview.output
+    command = shlex.join(
+        [
+            "phasesweep",
+            "mcp",
+            "recover-run",
+            "--state-dir",
+            str(registry.state_dir.resolve()),
+            "--run-id",
+            run_id,
+            "--confirm",
+        ]
+    )
+    assert preview.output == (
+        f"Recovery preflight for {run_id}: would clean up the runner's process group and record "
+        "that the run has no terminal result snapshot.\n"
+        "\n"
+        "Recover the run:\n"
+        f"  {command}\n"
+    )
+
+
+def test_recover_run_repeated_after_it_settled_a_run_without_snapshot_exits_zero(
+    tmp_path: Path,
+) -> None:
+    """A run settled without a snapshot is reported settled by preview and --confirm alike.
+
+    The first confirmed pass and every repeat give one reason the results are unavailable, and a
+    repeat writes nothing.
+    """
+    config, _app, registry, store = side_effect_app(tmp_path)
+    run_id = "srv-settled-repeat"
+    handle = stage_dead_run(
+        store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
+    )
+    reason = (
+        "it has no terminal result snapshot, and none is rebuilt from the shared study, which "
+        "later runs may have changed."
+    )
+
+    first = recover_run_cli(registry.state_dir, run_id, confirm=True)
+
+    assert first.exit_code == 0, first.output
+    assert f"Run {run_id}'s results are unavailable: {reason}\n" in first.output
+    settled = store.status_path(run_id).read_bytes()
+    for confirm in (False, True):
+        repeat = recover_run_cli(registry.state_dir, run_id, confirm=confirm)
+
+        assert repeat.exit_code == 0, repeat.output
+        assert repeat.output == (
+            f"Nothing is left to clean up for run {run_id}, and its results are unavailable: "
+            f"{reason}\n"
+        )
+        assert store.status_path(run_id).read_bytes() == settled
+    assert not store.observe(handle).recovery_required
+
+
 def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     tmp_path: Path,
 ) -> None:
-    """A rebooted no-status run frees capacity without borrowing later results."""
+    """A rebooted no-status run stops blocking launches without borrowing later results."""
     config, app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-earlier-boot-no-status"
@@ -392,6 +676,7 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
         boot_id=earlier_boot_id(),
     )
     store.create(handle)
@@ -415,7 +700,9 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
         "actor": "agent",
         "remediation": (
             "The runner ended with an earlier host boot, so no recover-run step is needed. "
-            f"This run recorded no results; {NEW_RUN_RESUMES}."
+            "The run ended before it published a result snapshot; the trials it finished are "
+            "kept, and a new run of this experiment resumes from them. get_run_status or "
+            "get_run_results with run_id 'srv', the experiment id, shows them."
         ),
     }
     for payload in (status, awaited):
@@ -475,7 +762,7 @@ def test_operator_recovery_refuses_engine_lock_contention_before_signalling(
     config, _app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-recovery-lock-contention"
-    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True)
+    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True, claimed=True)
     cleanup = Mock(return_value=True)
     monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", cleanup)
     with _experiment_lock(reg.experiment):
@@ -539,7 +826,9 @@ def _stage_tracking_run(
     mark_current_format(experiment)
     study = new_phase_study(experiment, experiment.phases[0].name)
     stamp_artifact_root(study, experiment)
-    handle = stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=True)
+    handle = stage_dead_run(
+        store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
+    )
     write_unsafe_cleanup_status(
         store,
         run_id,
@@ -548,13 +837,14 @@ def _stage_tracking_run(
         result_snapshot=capture_result_snapshot(experiment, generation_id=run_id),
     )
     operation_id = "a" * 32
-    directory = tmp_path / "tracking-operation"
-    directory.mkdir()
+    generation_id = operation_generation or run_id
+    directory = tracking_root(experiment) / generation_id / "operations" / operation_id
+    directory.mkdir(parents=True)
     write_attempt_lifecycle(directory, attempt_id=operation_id, state="allocated")
     _register_tracking_operation(
         experiment,
         operation_id=operation_id,
-        generation_id=operation_generation or run_id,
+        generation_id=generation_id,
         directory=directory,
     )
     monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *a, **k: True)
@@ -663,8 +953,6 @@ def test_tracking_receipt_of_another_generation_is_evidence_only_when_reported(
         "extra_field",
         "missing_field",
         "not_json",
-        "shared_mode",
-        "symlink",
         "misfiled",
         "renamed",
     ],
@@ -695,18 +983,12 @@ def test_damaged_tracking_receipt_is_not_cleanup_evidence(
     }
     if damage in field_damage:
         text = json.dumps({**receipt, **field_damage[damage]}) + "\n"
-        private_atomic_write_text(path, text, require_private_dir=False)
+        private_atomic_write_text(path, text, private_dir=False)
     elif damage == "missing_field":
         del receipt["cleanup_confirmed"]
-        private_atomic_write_text(path, json.dumps(receipt) + "\n", require_private_dir=False)
+        private_atomic_write_text(path, json.dumps(receipt) + "\n", private_dir=False)
     elif damage == "not_json":
-        private_atomic_write_text(path, "{", require_private_dir=False)
-    elif damage == "shared_mode":
-        path.chmod(0o644)
-    elif damage == "symlink":
-        forged = tmp_path / "forged.json"
-        path.rename(forged)
-        path.symlink_to(forged)
+        private_atomic_write_text(path, "{", private_dir=False)
     elif damage == "misfiled":
         elsewhere = run.receipt_path("other-generation")
         elsewhere.parent.mkdir(parents=True)
@@ -751,7 +1033,7 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     _app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
-    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False)
+    stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False, claimed=True)
     write_unsafe_cleanup_status(store, run_id)
     record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
     monkeypatch.setattr(
@@ -917,8 +1199,10 @@ def test_operator_recovery_refuses_unverifiable_run(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
+        config_path=str(config),
     )
     store.create(handle)
+    claim_run_generation(handle)
     if snapshot_suffix is not None:
         store.config_snapshot_path(run_id).write_bytes(config.read_bytes() + snapshot_suffix)
     if terminal_without_evidence:

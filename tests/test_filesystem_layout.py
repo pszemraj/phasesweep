@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import stat
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from phasesweep.engine.errors import StudyStorageUnavailableError
+from phasesweep.engine.errors import ArtifactRootConflictError, StudyStorageUnavailableError
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_summary_path,
@@ -17,13 +19,16 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import experiment_status
 from phasesweep.engine.run import run_experiment
+from phasesweep.mcp.runs import RunStore
 from phasesweep.runtime.files import (
+    atomic_create_text,
     atomic_text_writer,
     atomic_write_text,
     private_atomic_write_text,
 )
 from tests.conftest import make_experiment, temporary_umask, write_constant_trainer
 from tests.ledger_fixtures import published_generation_id
+from tests.mcp_helpers import make_run_handle
 
 
 @pytest.mark.parametrize(
@@ -71,6 +76,22 @@ def test_run_experiment_writes_summary_at_namespaced_path(
         text=True,
     ).stdout.splitlines()
     assert set(visible) == {f"?? {trainer.name}", f"?? {source.name}"}
+
+
+def test_a_refused_artifact_root_of_the_users_own_files_gets_no_ignore_files(
+    tmp_path: Path,
+) -> None:
+    """A launch refused because its artifact root is an existing directory of the user's files writes no ``.gitignore`` there to hide them."""
+    exp = make_experiment(workdir=str(tmp_path / "src"), trainer=write_constant_trainer(tmp_path))
+    source = _experiment_dir(exp) / "p" / "model.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("print('mine')\n")
+
+    with pytest.raises(ArtifactRootConflictError, match="unmarked PhaseSweep state entry 'p'"):
+        run_experiment(exp)
+    assert not (_experiment_dir(exp) / ".gitignore").exists()
+    assert not (_experiment_dir(exp) / ".ignore").exists()
+    assert source.read_text() == "print('mine')\n"
 
 
 def test_inspection_does_not_create_workdir(tmp_path: Path) -> None:
@@ -128,7 +149,7 @@ def test_private_file_in_shared_tree_creates_umask_governed_parents(tmp_path: Pa
     path = tmp_path / "artifact-root" / "generation" / "config.snapshot.yaml"
 
     with temporary_umask(0o022):
-        private_atomic_write_text(path, "secret\n", require_private_dir=False)
+        private_atomic_write_text(path, "secret\n", private_dir=False)
 
     assert stat.S_IMODE((tmp_path / "artifact-root").stat().st_mode) == 0o755
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o755
@@ -170,3 +191,65 @@ def test_atomic_text_writer_leaves_no_temporary_files(tmp_path: Path) -> None:
 
     assert not failed.exists()
     assert sorted(p.name for p in artifacts.iterdir()) == ["trials.csv"]
+
+
+def test_private_records_with_shared_mode_or_a_second_link_still_read(tmp_path: Path) -> None:
+    """A copied, restored or hard-linked private record is the user's own state and still reads."""
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir)
+    handle = make_run_handle(run_id="kept-run", launch_state="launching")
+    store.create(handle)
+    record = state_dir / "runs" / "kept-run.json"
+    marker = state_dir / ".phasesweep-format.json"
+    for path in (record, marker):
+        path.chmod(0o644)
+        path.with_name(f"{path.name}.snapshot").hardlink_to(path)
+
+    reopened = RunStore(state_dir, existing=True)
+
+    assert reopened.get("kept-run") == handle
+    assert record.stat().st_nlink == marker.stat().st_nlink == 2
+
+
+def test_stage_left_by_an_interrupted_exclusive_create_blocks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A kill between publishing a record and removing its stage leaves a complete record that reads."""
+    state_dir = tmp_path / "state"
+    real_unlink = Path.unlink
+
+    def killed_before_stage_removal(self: Path, missing_ok: bool = False) -> None:
+        if self.name.startswith(".phasesweep-") and self.name.endswith(".tmp"):
+            raise KeyboardInterrupt
+        real_unlink(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", killed_before_stage_removal)
+        with pytest.raises(KeyboardInterrupt):
+            RunStore(state_dir)
+
+    marker = state_dir / ".phasesweep-format.json"
+    (stage,) = state_dir.glob(".phasesweep-*.tmp")
+    assert marker.stat().st_nlink == 2
+    assert stage.read_text() == marker.read_text()
+    store = RunStore(state_dir, existing=True)
+    store.create(make_run_handle(run_id="next-run", launch_state="launching"))
+    assert store.get("next-run") is not None
+
+
+def test_a_record_publishes_once_on_a_filesystem_without_hard_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where ``link`` is not permitted, as on exFAT, a new record is published whole, an existing one is left as it is, and no stage remains."""
+
+    def no_hard_links(src: object, dst: object) -> None:
+        raise PermissionError(errno.EPERM, "Operation not permitted", str(src), None, str(dst))
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    record = tmp_path / "generations" / "generation.yaml"
+
+    assert atomic_create_text(record, "state: published\n")
+    assert not atomic_create_text(record, "state: failed\n")
+
+    assert record.read_text(encoding="utf-8") == "state: published\n"
+    assert [path.name for path in record.parent.iterdir()] == ["generation.yaml"]

@@ -94,4 +94,4 @@ def test_non_journal_storage_is_refused_at_config_load(tmp_path: Path, storage: 
     message = str(excinfo.value)
     assert "storage must be null, auto, or a journal:/// URL" in message
     assert repr(storage) in message
-    assert "see: phasesweep explain storage" in describe_validation_error(excinfo.value)
+    assert "see: `phasesweep explain storage`" in describe_validation_error(excinfo.value)

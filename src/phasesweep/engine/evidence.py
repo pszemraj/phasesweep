@@ -7,8 +7,8 @@ import logging
 import math
 import os
 import shutil
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import NamedTemporaryFile
@@ -21,6 +21,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
+from phasesweep.engine.fingerprints import recorded_gates, recorded_reading
 from phasesweep.engine.paths import _attempt_dir, _phase_dir
 from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
@@ -46,14 +47,18 @@ from phasesweep.errors import (
     as_sentence,
     short_digest,
 )
-from phasesweep.evidence.baseline import read_evidence_baseline
+from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline, trial_read_paths
 from phasesweep.evidence.evaluation import (
+    EARLIER_FILE_SUFFIX,
+    StaleEvidenceError,
     TrialPathError,
+    _require_before_next_launch,
     extractor_config_fingerprint,
     resolve_evidence_file,
     retained_evidence_dir,
     retained_evidence_files,
     trial_file,
+    written_before_launch,
 )
 from phasesweep.evidence.mlflow import compile_query as compile_mlflow_query
 from phasesweep.evidence.models import (
@@ -71,12 +76,7 @@ from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
 )
-from phasesweep.runtime.json import (
-    JsonObject,
-    RecordFormatError,
-    finite_nonnegative,
-    versioned_object,
-)
+from phasesweep.runtime.json import JsonObject, RecordFormatError, number_or_none, versioned_object
 from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )
@@ -151,43 +151,106 @@ def _file_evidence_fields(source: Mapping[str, object]) -> tuple[str, str, int]:
 
 @dataclass(frozen=True)
 class _SharedMeasurement:
-    """A measured scalar that still refers to a reused trainer directory."""
+    """A file a measured attempt recorded by digest that still refers to a reused trainer directory."""
 
     attempt_id: str
     path: str
     digest: str
     size: int
+    #: The generated input PhaseSweep wrote for the attempt before its trainer started, which
+    #: an earlier attempt can never have written.
+    trainer_input: bool = False
 
 
-def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, set[_SharedMeasurement]]:
-    """Index scores in sibling reading studies whose files a retried trainer may replace.
+@dataclass
+class _SharedFiles:
+    """What the measured attempts that trained in one trainer directory read there."""
 
-    :param Sequence[optuna.Study] studies: Other studies of the phase.
-    :return dict[str, set[_SharedMeasurement]]: Referenced score files by trainer directory name.
+    #: Each objective and constraint file and trainer input, as the ledger records it.
+    measurements: set[_SharedMeasurement] = field(default_factory=set)
+    #: Every measured attempt by ID, with the value files that the JSON gates of the
+    #: readings that measured it read; no record holds their digests.
+    gate_values: dict[str, set[str]] = field(default_factory=dict)
+
+
+def _trainer_input_measurement(
+    trial: optuna.trial.FrozenTrial, attempt_id: str
+) -> _SharedMeasurement | None:
+    """Return the generated input an attempt's row records, which a later launch rewrites.
+
+    Its bytes name the tree where it now is, so a launch after a move writes other bytes.
+
+    :param optuna.trial.FrozenTrial trial: A row holding the attempt.
+    :param str attempt_id: The attempt.
+    :return _SharedMeasurement | None: The input to keep, or ``None`` when the row records none.
     """
-    by_directory: dict[str, set[_SharedMeasurement]] = {}
+    try:
+        path, digest, size = _trainer_input_fields(
+            trial.user_attrs.get(TRAINER_INPUT_ATTR), subject=f"Trial {trial.number}"
+        )
+    except TrialEvidenceMissingError:
+        return None
+    return _SharedMeasurement(attempt_id, path, digest, size, trainer_input=True)
+
+
+def _measured_files(
+    attempt_id: str, provenance: JsonObject | None, observations: Iterable[JsonObject] = ()
+) -> set[_SharedMeasurement]:
+    """Identify the files a measurement read, including any observations still in memory.
+
+    :param str attempt_id: Attempt that supplied the measurement.
+    :param JsonObject | None provenance: Objective and constraint evidence, or None to keep only
+        observation sources before the directory's first reuse.
+    :param Iterable[JsonObject] observations: Local observation sources, absent from the ledger.
+    :return set[_SharedMeasurement]: Sources outside the attempt's own captured streams.
+    """
+    sources = list(observations)
+    if provenance is not None:
+        files = provenance.get("local_constraint_files", [])
+        objective = provenance["source"]
+        assert isinstance(files, list) and isinstance(objective, dict)
+        sources.extend(item for item in files if isinstance(item, dict))
+        if objective["kind"] == "file":
+            sources.append(objective)
+    measured = set()
+    for source in sources:
+        path, digest, size = _file_evidence_fields(source)
+        if not is_captured_stream(path):
+            measured.add(_SharedMeasurement(attempt_id, path, digest, size))
+    return measured
+
+
+def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, _SharedFiles]:
+    """Index what measured attempts read from trainer directories a later launch may rewrite.
+
+    :param Sequence[optuna.Study] studies: Studies of the phase whose measurements are kept.
+    :return dict[str, _SharedFiles]: The files by trainer directory name.
+    """
+    by_directory: dict[str, _SharedFiles] = {}
     for study in studies:
+        gate_values = {
+            path.relative
+            for path in trial_read_paths(recorded_gates(recorded_reading(study)))
+            if path.kind == "value"
+        }
         for trial in study.get_trials(deepcopy=False):
             identity = _selection_candidate_identity(trial)
             if identity is None:
                 continue
             try:
                 directory = _required_trial_dir(trial).name
+            except ValueError:
+                continue
+            attempt_id = identity[1]
+            shared = by_directory.setdefault(directory, _SharedFiles())
+            shared.gate_values.setdefault(attempt_id, set()).update(gate_values)
+            if (trainer_input := _trainer_input_measurement(trial, attempt_id)) is not None:
+                shared.measurements.add(trainer_input)
+            try:
                 provenance = _trial_objective_provenance(trial)
             except (TrialEvidenceMissingError, ValueError):
                 continue
-            files = provenance.get("local_constraint_files", [])
-            objective = provenance["source"]
-            # _trial_objective_provenance validated both shapes.
-            assert isinstance(files, list) and isinstance(objective, dict)
-            sources = [item for item in files if isinstance(item, dict)]
-            if objective["kind"] == "file":
-                sources.append(objective)
-            for source in sources:
-                path, digest, size = _file_evidence_fields(source)
-                if not is_captured_stream(path):
-                    measurement = _SharedMeasurement(identity[1], path, digest, size)
-                    by_directory.setdefault(directory, set()).add(measurement)
+            shared.measurements.update(_measured_files(attempt_id, provenance))
     return by_directory
 
 
@@ -198,6 +261,7 @@ def _preserve_shared_measurements(
 
     :param Path trial_dir: Directory the trainer will reuse.
     :param Collection[_SharedMeasurement] measurements: Measurements at risk from writes here.
+    :raises TrialEvidenceMissingError: The launch baseline needed for attribution is unreadable.
     :raises OSError: A source could not be inspected, or matching bytes could not be retained.
     """
     for measurement in measurements:
@@ -216,10 +280,20 @@ def _preserve_shared_measurements(
         staged = None
         with source:
             directory = retained_evidence_dir(attempt_dir, measurement.path)
+            name = measurement.digest
+            if not measurement.trainer_input:
+                try:
+                    baseline = read_evidence_baseline(attempt_dir)
+                except ValueError as exc:
+                    raise TrialEvidenceMissingError(str(exc)) from exc
+                if written_before_launch(
+                    trial_dir, attempt_dir, baseline, measurement.path, original
+                ):
+                    name += EARLIER_FILE_SUFFIX
             destination = trial_file(
                 attempt_dir,
                 attempt_dir,
-                (directory / measurement.digest).relative_to(attempt_dir),
+                (retained or directory / name).relative_to(attempt_dir),
             )
             directory.mkdir(parents=True, exist_ok=True)
             prefix = f".capture-{measurement.digest}-"
@@ -240,6 +314,54 @@ def _preserve_shared_measurements(
             finally:
                 if staged is not None:
                     staged.unlink(missing_ok=True)
+
+
+def _preserve_attempt_files(
+    trial_dir: Path,
+    attempt_id: str,
+    paths: Iterable[str],
+    next_launch: EvidenceBaseline | str | None,
+) -> list[Path]:
+    """Copy into an attempt's retained evidence each value file a re-read of it would read here now.
+
+    No record holds these files' digests, so a file counts as the attempt's by the rule its
+    re-read applies: the next launch in the directory left it as its baseline stamped it, or
+    no launch followed. A file a retained copy already supplies keeps that copy.
+
+    :param Path trial_dir: The trainer directory the attempt trained in.
+    :param str attempt_id: The measured attempt.
+    :param Iterable[str] paths: Configured value paths a reading of the attempt reads.
+    :param EvidenceBaseline | str | None next_launch: What the first later launch in the
+        directory recorded (:func:`phasesweep.engine.trial_dirs.next_launch_after`).
+    :raises TrialPathError: A retained copy of a path is unusable.
+    :raises TrialEvidenceMissingError: The launch baseline needed for attribution is unreadable.
+    :raises OSError: A file could not be inspected or copied.
+    :return list[Path]: The files that changed while being copied, which no copy holds.
+    """
+    attempt_dir = _attempt_dir(trial_dir.parent, attempt_id)
+    changed: list[Path] = []
+    for relative in sorted(set(paths)):
+        try:
+            source = trial_file(trial_dir, attempt_dir, relative)
+        except TrialPathError:
+            continue
+        if not source.is_file():
+            continue
+        digest = file_sha256(source)
+        # A reader takes the one copy a path has, so another retained copy wins.
+        if retained_evidence_files(attempt_dir, relative).keys() - {digest}:
+            # The retained version is authoritative only while it is readable and intact.
+            resolve_evidence_file(trial_dir, attempt_dir, relative)
+            continue
+        try:
+            _require_before_next_launch(next_launch, trial_dir, relative, source)
+        except StaleEvidenceError:
+            continue
+        measurement = _SharedMeasurement(attempt_id, relative, digest, source.stat().st_size)
+        _preserve_shared_measurements(trial_dir, [measurement])
+        if digest not in retained_evidence_files(attempt_dir, relative):
+            changed.append(source)
+    return changed
 
 
 def _validate_objective_provenance(provenance: Mapping[str, object], *, subject: str) -> None:
@@ -372,7 +494,7 @@ def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mappi
         return False
     if record["value"] is None:
         return nullable
-    return finite_nonnegative(record["value"]) is not None
+    return number_or_none(record["value"], nonnegative=True) is not None
 
 
 def _verify_objective_source_evidence(
@@ -464,21 +586,13 @@ def _verify_recorded_file(
         )
 
 
-def _verify_trainer_input_evidence(
-    trial_dir: Path,
-    attempt_dir: Path,
-    record: object,
-    *,
-    subject: str,
-) -> None:
-    """Verify the generated input a trial recorded, independently of the current config.
+def _trainer_input_fields(record: object, *, subject: str) -> tuple[str, str, int]:
+    """Decode the generated input a trial recorded: its file name, digest and size.
 
-    :param Path trial_dir: The trial directory.
-    :param Path attempt_dir: The producing attempt's directory.
     :param object record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
     :param str subject: Trial label for a refusal.
-    :raises TrialEvidenceMissingError: The record is absent or malformed, or the file is
-        missing, outside the trial, or changed.
+    :raises TrialEvidenceMissingError: The record is absent or malformed.
+    :return tuple[str, str, int]: The file name in the trial directory, its digest and size.
     """
     try:
         record = versioned_object(
@@ -505,14 +619,37 @@ def _verify_trainer_input_evidence(
             f"{subject} has an invalid size or content identity in its "
             f"{TRAINER_INPUT_ATTR!r} record."
         )
+    return spec.filename, recorded_digest, recorded_size
+
+
+def _verify_trainer_input_evidence(
+    trial_dir: Path,
+    attempt_dir: Path,
+    record: object,
+    *,
+    subject: str,
+) -> None:
+    """Verify the generated input a trial recorded, independently of the current config.
+
+    A later launch in a reused directory rewrites the file, so the attempt's retained copy,
+    kept before that launch, is the one verified then.
+
+    :param Path trial_dir: The trial directory.
+    :param Path attempt_dir: The producing attempt's directory.
+    :param object record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
+    :param str subject: Trial label for a refusal.
+    :raises TrialEvidenceMissingError: The record is absent or malformed, or the file is
+        missing, outside the trial, or changed.
+    """
+    filename, digest, size = _trainer_input_fields(record, subject=subject)
     _verify_recorded_file(
         trial_dir,
         attempt_dir,
         filename,
         subject=subject,
         what=f"trainer input {filename!r}",
-        size=recorded_size,
-        digest=recorded_digest,
+        size=size,
+        digest=digest,
         verify_digest=True,
     )
 
@@ -530,9 +667,6 @@ class _EvidenceVerification:
         self.extractor = experiment.metric.extractor
         self.wandb_query = compile_wandb_query(experiment, phase.gates)
         self.mlflow_query = compile_mlflow_query(experiment, phase.gates)
-        self.mlflow_target = (
-            None if experiment.mlflow is None else experiment.mlflow.evidence_identity()
-        )
 
     def verify_trial(
         self,
@@ -704,32 +838,26 @@ def _verify_trial_evidence_dir(
                 )
             else:
                 # A trainer-owned rerun that bound no run is scored from one of its trial's
-                # earlier runs, which must still be the one that attempt bound.
+                # earlier runs, which must still be the one that attempt bound. That run's
+                # input digest covers ``{trial_dir}`` where the tree then was, so it is the
+                # binding's own record, not this attempt's digest, that it must match.
                 if not isinstance(capture, Mapping):
                     raise ValueError("it bound no run and has no MLflow capture")
                 binding = validate_binding(capture["binding"])
                 standing_in = attempt_tracking_dir(
                     trial_dir.parent.parent, binding["generation_id"], binding["attempt_id"]
                 )
-                if (
-                    binding["overrides_sha256"] != trainer_input["sha256"]
-                    or read_binding(standing_in) != binding
-                ):
+                if read_binding(standing_in) != binding:
                     raise ValueError("the earlier run it was scored from is not its trial's")
+            # The bound run, not the configured address or run_mode, is the evidence's source;
+            # the launch-time target check holds the address to the tree's runs.
             if (
                 capture is None
                 or capture.get("kind") != "mlflow"
                 or capture["binding"] != binding
                 or capture["query"] != verification.mlflow_query
-                or verification.mlflow_target is None
-                or binding["tracking_uri"] != verification.mlflow_target["tracking_uri"]
-                or binding["run_mode"] != verification.mlflow_target["run_mode"]
-                or (
-                    verification.mlflow_target["experiment_id"] is not None
-                    and binding["experiment_id"] != verification.mlflow_target["experiment_id"]
-                )
             ):
-                raise ValueError("binding, target, or shared query differs")
+                raise ValueError("binding or shared query differs")
             # The merged history's earlier runs must still be the ones their attempts bound.
             for prior in capture["earlier_bindings"]:
                 prior_dir = attempt_tracking_dir(
@@ -792,7 +920,11 @@ def pruned_trials_note(numbers: Sequence[int]) -> str:
 
 
 def _selection_evidence(
-    experiment: Experiment, phase: Phase, study: optuna.Study
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    *,
+    siblings: Sequence[optuna.Study] | None = None,
 ) -> tuple[int, ...]:
     """Verify the evidence of every trial that could win a phase's selection.
 
@@ -802,6 +934,7 @@ def _selection_evidence(
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The phase study a run would select from.
+    :param Sequence[optuna.Study] | None siblings: The phase's other studies, given for a projection held in memory apart from them, so a trial it carried under a new number resolves to the attempt that opened its directory; defaults to the studies stored beside ``study``.
     :raises TrialEvidenceMissingError: A selection-eligible trial records an unusable trial
         directory name; its directory exists but its attempt records, audit artifacts,
         generated trainer input, or recorded objective source are no longer in this tree; or
@@ -839,7 +972,8 @@ def _selection_evidence(
         expected_name = _expected_trial_dir_name(trials, trial)
         if expected_name != recorded:
             if attempts is None:
-                attempts = producing_attempts(phase_studies_for(study))
+                studies = phase_studies_for(study) if siblings is None else (*siblings, study)
+                attempts = producing_attempts(studies, root=phase_dir.parent)
             expected_name = _expected_trial_dir_name(trials, trial, attempts=attempts)
         if expected_name != recorded:
             raise TrialEvidenceMissingError(
@@ -873,8 +1007,8 @@ def _selection_evidence(
                 "winner needs its directory.",
                 remediation=(
                     f"Restore {gone} if it was moved. `prune` deletes for good: if an edited "
-                    "bound or constraint made this trial the selection, restore the earlier "
-                    f"bounds. Otherwise rename phase {phase.name!r} to retrain its trials "
+                    "bound, constraint, metric or gate made this trial the selection, undo that "
+                    f"edit. Otherwise rename phase {phase.name!r} to retrain its trials "
                     "in a new study (later phases keep theirs if it selects the same values)."
                 ),
             )
@@ -884,19 +1018,33 @@ def _selection_evidence(
 def _validate_selection_evidence(
     experiment: Experiment,
     studies: Mapping[str, optuna.Study],
+    *,
+    note_pruned: bool,
+    siblings: Mapping[str, Sequence[optuna.Study]] | None = None,
 ) -> None:
-    """Require on-disk evidence for the trials that could win, logging pruned ones per phase.
+    """Require on-disk evidence for the trials that could win, optionally noting pruned ones.
+
+    A run and its dry run check a phase's study before any phase starts and again inside the
+    phase, so only the phase's own check notes what has no directory, once per command.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Mapping[str, optuna.Study] studies: Phase studies a run would select from, keyed by
         phase name.
+    :param bool note_pruned: Log each phase's :func:`pruned_trials_note`; set only by the
+        phase's own check.
+    :param Mapping[str, Sequence[optuna.Study]] | None siblings: Each projected phase's other studies, keyed by phase name (:func:`_selection_evidence`), defaults to none.
     :raises TrialEvidenceMissingError: A candidate's evidence is present but no longer the
         recorded evidence, or the trial a phase would select has no directory.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
     for phase_name, study in studies.items():
-        pruned = _selection_evidence(experiment, experiment.phase(phase_name), study)
-        if pruned:
+        pruned = _selection_evidence(
+            experiment,
+            experiment.phase(phase_name),
+            study,
+            siblings=None if siblings is None else siblings.get(phase_name),
+        )
+        if pruned and note_pruned:
             report.info("%s  %s", phase_name, pruned_trials_note(pruned))
 
 

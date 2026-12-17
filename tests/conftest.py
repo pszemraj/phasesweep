@@ -304,7 +304,7 @@ def mark_current_format(experiment: Experiment, *studies: optuna.Study) -> None:
     """
     for study in studies:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    if _check_artifact_root_binding(experiment) == "unbound":
+    if _check_artifact_root_binding(experiment).recorded_root is None:
         _write_artifact_root_binding(experiment)
 
 
@@ -426,6 +426,15 @@ def bounded_metric(**bounds: float) -> Metric:
     return Metric(
         extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
         **bounds,
+    )
+
+
+def eval_loss_metric(goal: str = "minimize") -> Metric:
+    """Build the starter's ``eval_loss`` metric, read from a log_regex ``x=<value>`` line."""
+    return Metric(
+        name="eval_loss",
+        goal="maximize" if goal == "maximize" else "minimize",
+        extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
     )
 
 
@@ -582,7 +591,7 @@ def isolate_host_gpu_detection(
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setattr("phasesweep.runtime.gpu.sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr("phasesweep.runtime.gpu.platform.machine", lambda: "x86_64")
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: False)
 
 
@@ -593,7 +602,8 @@ def restored_signal_ownership() -> Iterator[None]:
     Restores, in order: the shutdown signals blocked, so none is delivered to
     a half-restored handler set; the prior OS handlers; the prior kernel mask;
     and ``phasesweep.runtime.shutdown``'s ownership tokens, the owned signal set
-    the first ownership fixed, and the signal its handler is servicing.
+    the first ownership fixed, the signal its handler is servicing, and the
+    shutdown owed to the next run.
 
     :return Iterator[None]: Context in which PhaseSweep may take signal ownership.
     """
@@ -606,6 +616,7 @@ def restored_signal_ownership() -> Iterator[None]:
     prior_depth = shutdown._scope_depth
     prior_owned = shutdown._owned_signals
     prior_servicing = shutdown._servicing_signum
+    prior_owed = shutdown._owed_shutdown
     prior_handlers = {sig: signal.getsignal(sig) for sig in shutdown._SHUTDOWN_SIGNALS}
     prior_mask = restore_mask(signal.SIG_BLOCK, set())
     try:
@@ -619,6 +630,7 @@ def restored_signal_ownership() -> Iterator[None]:
         shutdown._scope_depth = prior_depth
         shutdown._owned_signals = prior_owned
         shutdown._servicing_signum = prior_servicing
+        shutdown._owed_shutdown = prior_owed
 
 
 @contextlib.contextmanager
@@ -641,7 +653,7 @@ def isolated_module_build(root: Path) -> Iterator[None]:
         patch.setenv("XDG_CACHE_HOME", str(root / "cache-home"))
         patch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
         patch.setenv("CUDA_VISIBLE_DEVICES", "")
-        patch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+        patch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
         patch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: False)
         yield
 
@@ -1170,7 +1182,9 @@ def fresh_identity(
     :param Mapping[str, object] inherited: The parent layer.
     :return PhaseIdentityRecord: The record.
     """
-    record = _judge_record(None, (), "fresh", experiment, phase, inherited).record
+    record = _judge_record(
+        None, (), "fresh", experiment, phase, inherited, recorded_root=None
+    ).record
     assert record is not None
     return record
 

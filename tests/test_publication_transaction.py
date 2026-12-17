@@ -348,8 +348,7 @@ def test_directory_fsync_failure_after_pointer_rename_still_publishes(
     assert set(winners) == {"p"}
     assert committed_pointers == [pointer.read_bytes()]
     assert any(
-        record.name == "phasesweep.runtime.files"
-        and "Directory fsync failed after an atomic write" in record.message
+        record.name == "phasesweep.runtime.files" and "Directory fsync failed" in record.message
         for record in caplog.records
     )
     generation_id = published_generation_id(experiment)
@@ -375,7 +374,8 @@ def test_shutdown_signal_during_publication_is_absorbed_until_committed(
     The signal lands mid-transaction (during pre-commit validation); the
     publication must still commit and the shutdown must be delivered at the
     next checkpoint — never rewritten into a ``failed``/``publication_failed``
-    state for the committed generation.
+    state for the committed generation. Once delivered, it stops no later run
+    in the same process.
     """
     experiment = _stored_experiment(tmp_path)
 
@@ -402,6 +402,10 @@ def test_shutdown_signal_during_publication_is_absorbed_until_committed(
         assert _record_state(experiment, generation_id) == "published"
         assert _current_pointer_state(experiment) == "published"
         assert runtime_shutdown.service_pending_shutdown() is None
+
+        monkeypatch.setattr(publication_ops, "_validate_generation", original_validate)
+        run_experiment(experiment)
+        assert published_generation_id(experiment) == generation_id
     finally:
         runtime_shutdown._deferred_shutdown_signum = None
 
@@ -611,6 +615,7 @@ def test_published_reads_consume_the_bytes_validation_read(
         experiment.phases[0],
         {},
         publication=usable_publication(experiment),
+        studies=None,
     )
     assert resumed.metric == validated_metric
     config_path = tmp_path / "experiment.yaml"
@@ -664,6 +669,31 @@ def test_deleted_pointer_with_an_intact_namespace_reports_absent(
     assert status["is_published"] is False
     assert status["phases"][0]["winner_present"] is False
     assert read_result(experiment)[1] == []
+
+
+def test_a_symlinked_experiment_directory_publishes_readably_and_still_refuses_links_below(
+    tmp_path: Path,
+) -> None:
+    """An experiment directory linked to another disk reads back its publication; a link inside it is still refused."""
+    experiment = make_experiment(
+        workdir=tmp_path / "runs", trainer=write_constant_trainer(tmp_path), n_trials=1
+    )
+    disk = tmp_path / "disk" / experiment.experiment
+    disk.mkdir(parents=True)
+    _experiment_dir(experiment).parent.mkdir()
+    _experiment_dir(experiment).symlink_to(disk, target_is_directory=True)
+    run_experiment(experiment)
+
+    verdict = _resolve_publication_pointer(experiment)
+    assert verdict.state == "ok", verdict.error
+    assert read_status(experiment)["publication_integrity"] == "ok"
+
+    generations = _generations_dir(_experiment_dir(experiment))
+    generations.rename(tmp_path / "moved-generations")
+    generations.symlink_to(tmp_path / "moved-generations", target_is_directory=True)
+    verdict = _resolve_publication_pointer(experiment)
+    assert verdict.state == "failed"
+    assert verdict.error is not None and "the summary is missing, unreadable" in verdict.error
 
 
 def _memory_publication(tmp_path: Path) -> tuple[Experiment, str]:
@@ -925,57 +955,6 @@ def test_generation_reproducibility_record_is_shareable_digests_only(tmp_path: P
             lambda payload: {**payload, "experiment": "some-other-experiment"},
             "config_snapshot artifact names a different experiment",
             id="snapshot-names-another-experiment",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {
-                key: value for key, value in payload.items() if key != "code_revision"
-            },
-            "reproducibility artifact has a malformed code_revision (the member is missing)",
-            id="reproducibility-drops-the-code-revision",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {**payload, "code_revision": "a" * 40},
-            "reproducibility artifact has a malformed code_revision "
-            "(Expected a JSON object, not str.)",
-            id="reproducibility-records-a-bare-commit",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {**payload, "code_revision": {"commit": "a" * 40, "tree": "1" * 64}},
-            "reproducibility artifact has a malformed code_revision "
-            "(it must be null or hold exactly commit, tree and dirty)",
-            id="reproducibility-omits-the-dirty-flag",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {
-                **payload,
-                "code_revision": {"commit": "abc123", "tree": "1" * 64, "dirty": False},
-            },
-            "reproducibility artifact has a malformed code_revision "
-            "(commit must be a full lowercase hex git commit id)",
-            id="reproducibility-records-a-short-commit",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {
-                **payload,
-                "code_revision": {"commit": "a" * 40, "tree": "a" * 40, "dirty": False},
-            },
-            "reproducibility artifact has a malformed code_revision "
-            "(tree must be a lowercase hex SHA-256 digest)",
-            id="reproducibility-records-a-git-tree-id-as-the-tree",
-        ),
-        pytest.param(
-            _REPRODUCIBILITY_NAME,
-            lambda payload: {
-                **payload,
-                "code_revision": {"commit": "a" * 40, "tree": "1" * 64, "dirty": "no"},
-            },
-            "reproducibility artifact has a malformed code_revision (dirty must be a boolean)",
-            id="reproducibility-records-a-non-boolean-dirty",
         ),
     ],
 )

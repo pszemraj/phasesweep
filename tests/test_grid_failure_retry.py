@@ -374,7 +374,7 @@ def test_status_under_a_lowered_target_counts_the_trials_it_holds(
     argv = ["status", str(config), "--trials", "--set", "phases[p].n_trials=2"]
     invoke_cli_boundary(argv, monkeypatch)
     shown = capsys.readouterr().out
-    assert "Phase 'p' has already accepted a target of 5 finished trials" in shown
+    assert "Phase 'p' already has 5 finished trials; the config requests n_trials=2." in shown
     assert "\np: 5 of 2 trials, objective" in shown
 
 

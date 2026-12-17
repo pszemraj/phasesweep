@@ -1,8 +1,8 @@
 # Minimal starting experiment: one packaged toy-trainer attempt, no remote logging.
 # Validate: phasesweep validate examples/example.yaml
 # Run from the checkout root: phasesweep run examples/example.yaml
-# Every accepted key and default is in src/phasesweep/config_reference.yaml.
-# storage is left at its null default, a disposable study that is enough to check the trainer boundary. Set storage and provenance before planning resumable work.
+# Every accepted key and default is in ../src/phasesweep/config_reference.yaml.
+# storage is left at its null default, a disposable study that is enough to check the trainer boundary. Set storage before planning resumable work.
 experiment: first_trial
 # Replace with your trainer's command. {config_path} names the trainer_config.yaml PhaseSweep writes for each attempt.
 trial_command: "phasesweep-fake-train --config {config_path}"

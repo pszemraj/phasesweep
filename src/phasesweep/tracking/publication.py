@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -23,8 +23,14 @@ from phasesweep.errors import (
 )
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, json_object, json_path
-from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
+from phasesweep.runtime.remote_worker import WorkerPreparationError
+from phasesweep.runtime.shutdown import (
+    PhaseSweepShutdown,
+    servicing_shutdown_signal,
+    signal_handler_scope,
+)
 from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportText, plural
+from phasesweep.tracking.mlflow import OperationRejectedError
 from phasesweep.tracking.projections import (
     _accepted_projection,
     _projection,
@@ -40,24 +46,25 @@ from phasesweep.tracking.session import (
     BINDING_FILE,
     DELIVERY_DIR,
     GENERATION_BINDING_FILE,
-    ORIGINAL_TARGET_STEP,
     PENDING_GENERATION_BINDING_FILE,
     SOURCE_FILE,
     SUMMARY_RECORD,
     SYNC_TRACKING_STEP,
     DeliveryTally,
+    absent_runs,
     attempt_tracking_dir,
     attempt_tracking_records,
     call_tracking,
     count_text,
     delivery_record_path,
+    gave_no_answer,
+    give_up_store,
     pending_creation_records,
     prepare_generation,
     read_binding,
     read_inherits,
     read_record,
     record_generation,
-    recorded_target,
     require_tracking_target,
     resolve_pending_creations,
     send_pending_text,
@@ -85,15 +92,25 @@ class _Delivery(NamedTuple):
     """The fields of a delivery record that sending and counting read, each checked."""
 
     record: JsonObject
-    """The whole record, written back with its new state once delivered."""
-    delivered: bool
+    """The whole record, written back with its new state once delivered or dropped."""
+    state: str
+    """``pending``, ``delivered``, or ``dropped`` once its run is gone for good."""
     generation_id: str
-    source: JsonObject
     binding: JsonObject
     projection: JsonObject
     finish: str | None
     timestamp: int
     """The projection's metric timestamp, in milliseconds."""
+
+    @property
+    def pending(self) -> bool:
+        """Return whether the record is still to be sent."""
+        return self.state == "pending"
+
+    @property
+    def delivered(self) -> bool:
+        """Return whether MLflow accepted the record, or its run already showed it."""
+        return self.state == "delivered"
 
 
 def _read_delivery(path: Path) -> _Delivery:
@@ -106,16 +123,15 @@ def _read_delivery(path: Path) -> _Delivery:
     """
     record = read_record(path)
     state, generation_id, finish = (record.get(k) for k in ("state", "generation_id", "finish"))
-    source, binding, projection = (record.get(k) for k in ("source", "binding", "projection"))
+    binding, projection = record.get("binding"), record.get("projection")
     timestamp = projection.get("timestamp") if isinstance(projection, dict) else None
     bad = next(
         (
             key
             for key, ok in (
-                ("state", state in ("pending", "delivered")),
+                ("state", state in ("pending", "delivered", "dropped")),
                 ("generation_id", generation_id == record_generation(path)),
                 ("finish", finish is None or isinstance(finish, str)),
-                ("source", isinstance(source, dict)),
                 ("binding", isinstance(binding, dict)),
                 ("projection", type(timestamp) is int),
             )
@@ -126,12 +142,11 @@ def _read_delivery(path: Path) -> _Delivery:
     if bad is not None:
         raise ValueError(f"MLflow delivery record {path} has a malformed {bad!r}.")
     assert isinstance(generation_id, str) and isinstance(timestamp, int)
-    assert finish is None or isinstance(finish, str)
+    assert isinstance(state, str) and (finish is None or isinstance(finish, str))
     return _Delivery(
         record,
-        state == "delivered",
+        state,
         generation_id,
-        json_object(source),
         json_object(binding),
         json_object(projection),
         finish,
@@ -149,6 +164,7 @@ def _send(
     counted: Collection[Path] = (),
     newest: Mapping[str, _Shown] | None = None,
     deadline: float | None = None,
+    confirm: Callable[[str, list[RunBinding]], frozenset[str]] | None = None,
 ) -> None:
     """Upload pending records in order, marking each delivered, until a request gets no answer or a shutdown starts.
 
@@ -163,13 +179,22 @@ def _send(
     :param Mapping[str, _Shown] | None newest: Newest reading per attempt, or ``None`` for one
         live trial's record, defaults to None.
     :param float | None deadline: Absolute run deadline every upload is cut at, defaults to None.
+    :param Callable[[str, list[RunBinding]], frozenset[str]] | None confirm: For a pass, the
+        target check that names which of the refused records' runs the experiment's own store
+        lacks, given the generation its worker registers under; ``None`` keeps every refused
+        record pending, defaults to None.
     :raises ProcessCleanupUncertainError: An upload worker's cleanup is uncertain.
+    :raises TrackingTargetUnavailableError: ``confirm`` refused the store or got no answer.
     """
+    refused: list[tuple[Path, _Delivery, BaseException]] = []
     for index, path in enumerate(paths):
         if not tally.sending:
             break
+        delivery: _Delivery | None = None
         try:
             delivery = _read_delivery(path)
+            if delivery.state == "dropped":
+                continue
             if not delivery.delivered:
                 attempt_id = delivery.binding.get("attempt_id")
                 reading = (
@@ -205,6 +230,14 @@ def _send(
         except ProcessCleanupUncertainError:
             raise
         except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included
+            if (
+                confirm is not None
+                and delivery is not None
+                and _to_confirm(experiment, delivery, exc)
+            ):
+                # The run may be gone; the pass asks the store once, at the end.
+                refused.append((path, delivery, exc))
+                continue
             later = len(paths) - index - 1
             waiting = f"{plural(later, 'later record')} must wait" if later else ""
             if tally.warn_failure(experiment, path, exc, waiting=waiting):
@@ -213,6 +246,80 @@ def _send(
         tally.refused.discard(path)
         if path in counted:
             tally.delivered += 1
+    if refused and confirm is not None and tally.sending:
+        _drop_gone(experiment, refused, worker_generation, tally, confirm)
+        return
+    # A pass that stopped sending asks nothing more; what it deferred stays pending.
+    for path, _, failure in refused:
+        tally.warn_failure(experiment, path, failure, waiting="")
+
+
+def _to_confirm(experiment: Experiment, delivery: _Delivery, exc: BaseException) -> bool:
+    """Tell whether a failed send waits for the pass's target check instead of being warned now.
+
+    A refusal MLflow answered can mean the run is gone. So can any failure for a run recorded at
+    another address, which the worker reports as unanswered because the address may name another
+    store; only the target check tells the study's own store from another.
+
+    :param Experiment experiment: Configured target.
+    :param _Delivery delivery: The record whose send failed.
+    :param BaseException exc: The send's error.
+    :return bool: Whether the record waits for the target check.
+    """
+    assert experiment.mlflow is not None
+    if isinstance(exc, PhaseSweepError) or servicing_shutdown_signal() is not None:
+        return False
+    if delivery.binding.get("tracking_uri") != experiment.mlflow.tracking_uri:
+        return True
+    return isinstance(exc, OperationRejectedError) and not gave_no_answer(exc)
+
+
+def _drop_gone(
+    experiment: Experiment,
+    refused: list[tuple[Path, _Delivery, BaseException]],
+    worker_generation: str | None,
+    tally: DeliveryTally,
+    confirm: Callable[[str, list[RunBinding]], frozenset[str]],
+) -> None:
+    """Drop the refused records whose runs the experiment's own store no longer holds.
+
+    Such a run is gone for good, so its record could never be sent; a record whose run the store
+    holds stays pending with its warning. A store the target check refuses, or one that gives no
+    answer, ends the pass with that refusal alone, which names the store, and every record stays
+    pending.
+
+    :param Experiment experiment: Configured target.
+    :param list[tuple[Path, _Delivery, BaseException]] refused: Records whose sends failed in
+        this pass, with their errors.
+    :param str | None worker_generation: Generation the workers register under, or ``None``
+        for the first refused record's own.
+    :param DeliveryTally tally: The delivery this pass belongs to.
+    :param Callable[[str, list[RunBinding]], frozenset[str]] confirm: The pass's target check.
+    :raises TrackingTargetUnavailableError: The target check refused the store or got no answer.
+    """
+    try:
+        gone = confirm(
+            worker_generation or refused[0][1].generation_id,
+            [validate_binding(delivery.binding) for _, delivery, _ in refused],
+        )
+    except TrackingTargetUnavailableError:
+        tally.sending = False
+        raise
+    dropped = 0
+    for path, delivery, exc in refused:
+        if delivery.binding.get("run_id") in gone:
+            write_record(path, {**delivery.record, "state": "dropped"})
+            tally.refused.discard(path)
+            dropped += 1
+        else:
+            tally.warn_failure(experiment, path, exc, waiting="")
+    if dropped:
+        report.info(
+            ReportText(
+                f"MLflow: dropped {plural(dropped, 'record')} whose runs no longer exist in "
+                "this experiment's MLflow store."
+            )
+        )
 
 
 def _bind_summaries(
@@ -236,6 +343,8 @@ def _bind_summaries(
     :param DeliveryTally tally: The delivery this pass belongs to.
     :param float | None deadline: Absolute run deadline every request is cut at.
     :raises ProcessCleanupUncertainError: A creation worker's cleanup is uncertain.
+    :raises TrackingTargetUnavailableError: The configured target refused the selector or does
+        not hold the tree's runs.
     :raises PublicationIntegrityError: A generation's artifacts no longer validate.
     """
     from phasesweep.engine.publication import _validate_generation
@@ -255,7 +364,7 @@ def _bind_summaries(
                 worker_generation=worker_generation,
                 experiment_id=experiment_id,
             )["experiment_id"]
-        except ProcessCleanupUncertainError:
+        except (ProcessCleanupUncertainError, TrackingTargetUnavailableError):
             raise
         except (OSError, ValueError, RuntimeError) as exc:
             intent = tracking_root(experiment) / generation_id / PENDING_GENERATION_BINDING_FILE
@@ -296,8 +405,10 @@ def _pending_records(
     pending: list[Path] = []
     for path in _records(experiment, scope, skip=skip):
         delivery = _read_delivery(path)
-        if delivery.delivered:
-            if not shared or scope is None or not path.stem.startswith("attempt-"):
+        if not delivery.pending:
+            if not delivery.delivered or not shared or scope is None:
+                continue
+            if not path.stem.startswith("attempt-"):
                 continue
             earlier = sorted(
                 (
@@ -305,7 +416,7 @@ def _pending_records(
                     for candidate in tracking_root(experiment).glob(f"*/{DELIVERY_DIR}/{path.name}")
                     if candidate != path
                     and (reading := _read_delivery(candidate)).timestamp < delivery.timestamp
-                    and (reading.binding, reading.source) == (delivery.binding, delivery.source)
+                    and reading.binding == delivery.binding
                 ),
                 key=lambda item: item[0].timestamp,
                 reverse=True,
@@ -315,10 +426,10 @@ def _pending_records(
             for reading, candidate in earlier:
                 if _content(reading.projection, reading.finish) != content:
                     break
-                if not reading.delivered:
+                if reading.pending:
                     delivery, path = reading, candidate
                     break
-            if delivery.delivered:
+            if not delivery.pending:
                 continue
         generation_id = record_generation(path)
         oldest[generation_id] = min(
@@ -364,7 +475,6 @@ def _save_intent(
         record: DeliveryRecord = {
             "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "generation_id": generation_id,
-            "source": experiment.mlflow.evidence_identity(),
             "binding": binding,
             "projection": projection,
             "finish": finish,
@@ -425,6 +535,9 @@ def _shown_attempts(experiment: Experiment, attempt_ids: Collection[str]) -> dic
         if attempt_id not in attempt_ids:
             continue
         delivery = _read_delivery(path)
+        if delivery.state == "dropped":
+            # Its run is gone, so MLflow shows none of it.
+            continue
         if attempt_id not in newest or delivery.timestamp > newest[attempt_id][1].timestamp:
             newest[attempt_id] = (record_generation(path), delivery)
     selected = {
@@ -504,7 +617,10 @@ def publish_trial(
         {binding["attempt_id"]: _AttemptTrial(trial, cleanup_confirmed=True)},
         ended=None,
     )
-    _send(experiment, paths, environment, worker_generation=None, tally=DeliveryTally())
+    try:
+        _send(experiment, paths, environment, worker_generation=None, tally=DeliveryTally())
+    except WorkerPreparationError as exc:
+        log.warning("%s %s", exc, operator_step(exc))
 
 
 def _unrecorded_attempts(
@@ -567,13 +683,15 @@ def _attempt_trials(ledger: ValidatedLedger, phases: Iterable[str]) -> dict[str,
     """
     from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
     from phasesweep.engine.ledger import read_every_phase_study
+    from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.trial_dirs import producing_attempts
 
+    root = _experiment_dir(ledger.experiment)
     trials: dict[str, _AttemptTrial] = {}
     for phase in sorted(set(phases)):
         try:
             studies = read_every_phase_study(ledger, [phase])[phase]
-            owners = producing_attempts(studies)
+            owners = producing_attempts(studies, root=root)
         except (StudyStorageUnavailableError, StudySchemaMismatchError) as exc:
             _warn_unreadable_phase(phase, exc)
             continue
@@ -1196,52 +1314,21 @@ def _deliver_outstanding(
         each record's own.
     :param DeliveryTally tally: The delivery this pass belongs to.
     :param list[TrackingSyncRefusedError] errors: Collects local record failures.
-    :param bool resolve: Resolve the target before the first request, defaults to False.
+    :param bool resolve: Check the target before the first request, for a caller that has not
+        checked it in this invocation, defaults to False. A creation search always checks it.
     :param list[Path] | None own: A closing run's own saved records, defaults to None.
     :param bool published: The closing run ``skip`` names published its generation, defaults
         to False.
     :param float | None deadline: Absolute run deadline every request is cut at, defaults to
         None.
-    :raises TrackingSyncRefusedError: Something is owed but the configured target, or a saved
-        record's target, is not the one the tree recorded; nothing is sent.
-    :raises TrackingTargetUnavailableError: The target did not resolve; nothing else is sent.
+    :raises TrackingTargetUnavailableError: The target did not resolve or is not where the
+        tree's runs are; nothing else is sent.
     :raises ProcessCleanupUncertainError: A search or upload worker's cleanup is uncertain.
     :raises PublicationIntegrityError: A published generation's artifacts no longer validate.
     """
     from phasesweep.engine.trial import _environment_identity
 
     assert experiment.mlflow is not None
-    source = experiment.mlflow.evidence_identity()
-    used: Mapping[str, object] | None = recorded_target(experiment)
-    if used is None or used == source:
-        used = next(
-            (
-                saved
-                for path in _records(experiment, scope, skip=skip)
-                if (saved := _read_delivery(path).source) != source
-            ),
-            None,
-        )
-    if used is not None and used != source:
-        if delivery_counts(experiment, scope, live=skip).pending or any(
-            binding["run_mode"] == "managed"
-            for generation_id in _delivery_generations(experiment, scope, skip)
-            for _, binding in _unrecorded_attempts(experiment, generation_id)
-        ):
-            from phasesweep.engine.fingerprints import format_changed_keys
-
-            changes = [
-                (key, used.get(key), value)
-                for key, value in source.items()
-                if used.get(key) != value
-            ]
-            raise TrackingSyncRefusedError(
-                "MLflow: records of earlier runs were neither saved nor sent: this config's "
-                "MLflow target is not the one those runs used. Changed: "
-                f"{format_changed_keys(changes)}.",
-                remediation=ORIGINAL_TARGET_STEP,
-            )
-        return
     unresolved: dict[str, TrackingSyncRefusedError] = {}
     try:
         generations = _delivery_generations(experiment, scope, skip)
@@ -1251,20 +1338,22 @@ def _deliver_outstanding(
             own = _pending_records(experiment, skip)
         creations = pending_creation_records(experiment, scope, skip=skip)
         # A closing run that published without launching has its summary run created here too.
-        unbound = _unbound_summaries(
-            experiment, [*generations, *([skip] if skip is not None and own is not None else [])]
-        )
-        own_pending = [path for path in own or [] if not _read_delivery(path).delivered]
+        summaries = [*generations, *([skip] if skip is not None and own is not None else [])]
+        unbound = [] if creations else _unbound_summaries(experiment, summaries)
+        own_pending = [path for path in own or [] if _read_delivery(path).pending]
         pending = _pending_records(experiment, scope, skip=skip, shared=True)
         if not tally.sending or not (creations or unbound or pending or own_pending):
             return
         environment = _environment_identity(experiment, experiment.phases[0].name).values
         experiment_id = None
-        if resolve:
-            assert worker_generation is not None
+        # A send reaches a recorded run by its ID and a summary creation checks the target
+        # itself, but a creation search acts on the configured experiment. A miss in
+        # another store would retire the intent even though the run exists.
+        if resolve or creations:
+            owner = worker_generation or record_generation(creations[0])
             _, experiment_id = require_tracking_target(
                 experiment,
-                generation_id=worker_generation,
+                generation_id=owner,
                 environment=environment,
                 deadline=deadline,
                 resolve_only=True,
@@ -1282,10 +1371,12 @@ def _deliver_outstanding(
                 tally=tally,
                 deadline=deadline,
             )
+            # An expired miss can leave a published generation needing a new summary run.
+            unbound = _unbound_summaries(experiment, summaries)
         if unbound:
             _bind_summaries(
                 experiment,
-                _unbound_summaries(experiment, unbound),
+                unbound,
                 environment,
                 experiment_id=experiment_id,
                 worker_generation=worker_generation,
@@ -1312,6 +1403,17 @@ def _deliver_outstanding(
                 earlier += " left pending by earlier runs"
             report.info(ReportText(f"MLflow: sending {count_text(total, 0)}{earlier}."))
         sent = {_read_delivery(path).binding.get("attempt_id") for path in pending + own_pending}
+
+        def confirm(owner: str, runs: list[RunBinding]) -> frozenset[str]:
+            return absent_runs(
+                experiment,
+                runs,
+                generation_id=owner,
+                environment=environment,
+                deadline=deadline,
+                resolve_only=True,
+            )
+
         _send(
             experiment,
             pending + own_pending,
@@ -1321,6 +1423,7 @@ def _deliver_outstanding(
             counted=set(pending),
             newest=_shown_attempts(experiment, {item for item in sent if isinstance(item, str)}),
             deadline=deadline,
+            confirm=confirm,
         )
     finally:
         errors.extend(unresolved.values())
@@ -1434,7 +1537,13 @@ def deliver_closeout(
     tally.sending = error is None or (
         checked
         and not isinstance(
-            error, (TrackingTargetUnavailableError, PhaseSweepShutdown, KeyboardInterrupt)
+            error,
+            (
+                TrackingTargetUnavailableError,
+                WorkerPreparationError,
+                PhaseSweepShutdown,
+                KeyboardInterrupt,
+            ),
         )
     )
     try:
@@ -1519,17 +1628,36 @@ def delivery_counts(
     :raises ValueError: A record is malformed.
     :return DeliveryCounts: Pending records and creations, and delivered records.
     """
-    paths = _records(experiment, generation_id)
+    states = [_read_delivery(path).state for path in _records(experiment, generation_id)]
     records = (
         len(_pending_records(experiment, generation_id, shared=True))
         if shared and generation_id is not None
-        else sum(not _read_delivery(path).delivered for path in paths)
+        else states.count("pending")
     )
     # A published generation's summary run still to be created counts as an unconfirmed creation.
     unsaved, unbound = owed_summaries(experiment, generation_id)
     creations = len(pending_creation_records(experiment, generation_id)) + len(unbound)
     owed = records + sum(generation != live for generation in unsaved)
-    return DeliveryCounts(owed, creations, len(paths) - records)
+    # A dropped record's run is gone for good: it is owed nowhere and was delivered nowhere.
+    return DeliveryCounts(owed, creations, len(states) - records - states.count("dropped"))
+
+
+def require_mlflow_block(experiment: Experiment) -> None:
+    """Refuse ``sync-tracking`` for a config without an ``mlflow`` block.
+
+    The command checks this before it looks for a study, since a run of this config would add
+    no block and the refusal stays true after it.
+
+    :param Experiment experiment: The config the command was given.
+    :raises TrackingSyncRefusedError: The config has no ``mlflow`` block.
+    """
+    if experiment.mlflow is None:
+        raise TrackingSyncRefusedError(
+            "sync-tracking needs an `mlflow` block, and this config has none.",
+            remediation=(
+                "Pass the config the sweep ran with; `phasesweep explain mlflow` describes the block."
+            ),
+        )
 
 
 def sync_tracking(
@@ -1537,6 +1665,7 @@ def sync_tracking(
     generation_id: str | None = None,
     *,
     tally: DeliveryTally | None = None,
+    new_store: bool = False,
 ) -> dict[str, int]:
     """Save and send what ended generations owe MLflow, without selecting or training.
 
@@ -1544,11 +1673,15 @@ def sync_tracking(
     :param str | None generation_id: Generation to deliver, or ``None`` for every generation.
     :param DeliveryTally | None tally: Receives what the requests met, or ``None`` for a fresh
         one.
+    :param bool new_store: First give up the store that held the experiment's newest summary
+        run, on the operator's word that it is gone for good, defaults to False.
     :raises ValueError: The generation name is unsafe, or a delivery record is malformed.
     :raises TrackingSyncRefusedError: The config has no ``mlflow`` block, no deliveries exist,
-        the target does not match the saved records, or a local record is unreadable.
-    :raises ArtifactRootConflictError: The tree records another owner or another format;
-        nothing is written.
+        or a local record is unreadable.
+    :raises TrackingTargetUnavailableError: The target check refused summary creation or a
+        creation search, or ``new_store`` found no configured experiment to continue in.
+    :raises ArtifactRootConflictError: The tree records another owner or another format, or is
+        a copy sharing what it writes or signals with its standing original; nothing is written.
     :raises StudySchemaMismatchError: The ledger holds unsupported study state; nothing is written.
     :raises StudyStorageUnavailableError: An unbound tree's ledger cannot be inspected.
     :raises ProcessCleanupUncertainError: A tracking worker's cleanup is uncertain.
@@ -1557,6 +1690,7 @@ def sync_tracking(
     :return dict[str, int]: Remaining pending and delivered counts in that scope.
     """
     from phasesweep.config.common import _validate_safe_name
+    from phasesweep.engine.artifact_roots import refuse_copy_sharing_original
     from phasesweep.engine.cleanup import RecoveryPass
     from phasesweep.engine.ledger import validate_ledger
     from phasesweep.engine.locking import _experiment_lock
@@ -1564,19 +1698,19 @@ def sync_tracking(
 
     if generation_id is not None:
         _validate_safe_name("generation", generation_id)
-    if experiment.mlflow is None:
-        raise TrackingSyncRefusedError(
-            "sync-tracking needs an `mlflow` block, and this config has none.",
-            remediation=(
-                "Pass the config the sweep ran with; `phasesweep explain mlflow` describes the block."
-            ),
-        )
+    require_mlflow_block(experiment)
     require_mlflow_sdk()
     with signal_handler_scope(), _experiment_lock(experiment):
         # Refuse a tree this checkout cannot own before anything here writes to it.
         ledger = validate_ledger(experiment)
+        refuse_copy_sharing_original(experiment, ledger.recorded_root)
         # A later run registers its own workers even when they send an earlier run's records.
         RecoveryPass(experiment, confirm=True).registry(tracking_only=True)
+        if new_store:
+            from phasesweep.engine.trial import _environment_identity
+
+            environment = _environment_identity(experiment, experiment.phases[0].name).values
+            report.info(ReportText(give_up_store(experiment, environment)))
         root = tracking_root(experiment)
         had_creations = bool(pending_creation_records(experiment, generation_id))
         errors: list[TrackingSyncRefusedError] = []

@@ -114,13 +114,16 @@ def _attempts_dir(experiment: Experiment) -> Path:
     return _experiment_dir(experiment) / "attempts"
 
 
+ARTIFACT_ROOT_BINDING_FILENAME = "artifact_root_binding.json"
+
+
 def _artifact_root_binding_path(experiment: Experiment) -> Path:
     """Return the artifact-root-to-storage ownership record path.
 
     :param Experiment experiment: Configuration naming the experiment directory.
     :return Path: Artifact-root ownership record binding this tree to its storage.
     """
-    return _experiment_dir(experiment) / "artifact_root_binding.json"
+    return _experiment_dir(experiment) / ARTIFACT_ROOT_BINDING_FILENAME
 
 
 def _generation_path(experiment: Experiment) -> Path:

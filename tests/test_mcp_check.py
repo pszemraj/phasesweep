@@ -14,7 +14,12 @@ from phasesweep.mcp.errors import CatalogError
 from phasesweep.mcp.registry import Registry, check_catalog
 from phasesweep.mcp.runs import FRESH_STATE_DIR_STEP
 from phasesweep.runtime.files import PlatformCapabilityError
-from tests.conftest import invoke_cli, patch_path_method_failure
+from tests.conftest import (
+    invoke_cli,
+    invoke_cli_boundary,
+    patch_path_method_failure,
+    terminal_stream,
+)
 from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_config_catalog
 
 
@@ -22,23 +27,94 @@ def _in_memory_config(tmp_path: Path, name: str) -> str:
     return mcp_experiment_config_text(tmp_path, name=name, with_storage=False)
 
 
-def test_check_catalog_rejects_unsafe_existing_state_layout_without_mutation(
+@pytest.mark.parametrize("columns", [80, 60])
+@pytest.mark.parametrize("no_color", [None, "", "1"])
+def test_mcp_check_wraps_lock_notice_only_on_a_terminal(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    columns: int,
+    no_color: str | None,
 ) -> None:
+    """Pipes keep the notice on one line and terminals wrap it without splitting the lock path."""
+    if no_color is None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", no_color)
+    locks = tmp_path / ("operator-locks-" + "x" * 80)
+    locks.mkdir(mode=0o700)
+    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
+    monkeypatch.setenv("COLUMNS", str(columns))
     catalog = write_mcp_config_catalog(
-        tmp_path, {"quiet": mcp_experiment_config_text(tmp_path, name="quiet")}
+        tmp_path, {"tiny": mcp_experiment_config_text(tmp_path, name="tiny")}
     )
-    state_dir = tmp_path / "state"
-    state_dir.mkdir(mode=0o755)
-    state_dir.chmod(0o755)
+    argv = ["mcp", "check", "--catalog", str(catalog)]
+    notice = (
+        "PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock directory "
+        "are not seen from here"
+    )
+    redirected = invoke_cli(argv)
+    assert redirected.stderr == ""
+    assert redirected.output.split("this server's lock dir:\n", 1)[1] == (
+        f"  {locks}\n  {notice}\n"
+    )
+    with terminal_stream("stdout", columns) as terminal:
+        assert invoke_cli_boundary(argv, monkeypatch) == 0
+    suffix = terminal.text.split("this server's lock dir:\n", 1)[1].splitlines()
+    assert suffix[0] == f"  {locks}"
+    expected = {
+        80: [
+            "  PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock directory are",
+            "  not seen from here",
+        ],
+        60: [
+            "  PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another",
+            "  lock directory are not seen from here",
+        ],
+    }
+    assert suffix[1:] == expected[columns]
 
-    with pytest.raises(CatalogError, match="found uid.*mode 0755") as exc_info:
-        check_catalog(catalog)
 
-    assert f"chmod 700 {state_dir}" in (exc_info.value.suggestion or "")
-    assert state_dir.stat().st_mode & 0o777 == 0o755
-    assert not (state_dir / "runs").exists()
-    assert not (state_dir / "logs").exists()
+def test_mcp_check_reports_an_unusable_state_dir_beside_a_failing_entry(tmp_path: Path) -> None:
+    """The state-directory probe needs no entry, so one check reports both failures."""
+    catalog = write_mcp_config_catalog(
+        tmp_path,
+        {
+            "good": mcp_experiment_config_text(tmp_path, name="good"),
+            "mem": _in_memory_config(tmp_path, "mem"),
+        },
+    )
+    (tmp_path / "state").write_text("not a directory\n")
+
+    report = check_catalog(catalog)
+
+    assert [entry.ok for entry in report.entries] == [True, False]
+    assert not report.ok
+    assert (report.state_dir_error or "").startswith("state_dir is not usable: ")
+    result = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
+    assert result.exit_code == 2
+    assert "mem   FAIL  storage must be persistent" in result.stdout
+    assert result.stderr.startswith("phasesweep mcp check: state_dir is not usable: ")
+    assert "\nfix: set state_dir to a directory path this user can write" in result.stderr
+
+
+def test_mcp_check_help_states_which_run_records_it_reports() -> None:
+    """The help names the records the check reports, and that a run awaiting recover-run passes."""
+    text = " ".join(invoke_cli(["mcp", "check", "--help"]).output.split())
+
+    assert "report unreadable or orphaned run records" in text
+    assert "still need `phasesweep mcp recover-run`" in text
+    assert "block launches" not in text
+
+
+def test_check_catalog_names_an_unparsable_config_once(tmp_path: Path) -> None:
+    """An entry whose config is not YAML names the file once, then the parser's reason."""
+    catalog = write_mcp_config_catalog(tmp_path, {"broken": "experiment: [unclosed\nphases: {\n"})
+
+    (entry,) = check_catalog(catalog).entries
+
+    config = str((tmp_path / "broken.yaml").resolve())
+    assert (entry.error or "").startswith(f"'broken': invalid config {config}: while parsing")
+    assert (entry.error or "").count(config) == 1
 
 
 def test_check_catalog_flags_duplicate_and_missing_config(tmp_path: Path) -> None:
@@ -98,7 +174,6 @@ def test_check_catalog_matches_server_cross_entry_identity_rejections(
     assert not report.ok
     assert report.entries[0].ok
     assert expected_error in (report.entries[1].error or "")
-    assert not (tmp_path / "state").exists()
     registry = Registry.load(catalog)
     assert registry.get("first").id == "first"
     assert [failure.experiment_id for failure in registry.failures] == ["second"]
@@ -175,9 +250,10 @@ def test_check_catalog_refuses_pre_cutover_state_cleanly(tmp_path: Path) -> None
     runs_dir.chmod(0o700)
     (runs_dir / "old-run.json").write_text("{}\n")
 
-    with pytest.raises(CatalogError, match="durable run data has no format marker") as exc_info:
-        check_catalog(catalog)
-    assert exc_info.value.suggestion == FRESH_STATE_DIR_STEP
+    report = check_catalog(catalog)
+    assert not report.ok
+    assert "durable run data has no format marker" in (report.state_dir_error or "")
+    assert report.state_dir_suggestion == FRESH_STATE_DIR_STEP
     with pytest.raises(CatalogError, match="durable run data has no format marker"):
         Registry.load(catalog)
 
@@ -186,7 +262,7 @@ def test_check_catalog_refuses_pre_cutover_state_cleanly(tmp_path: Path) -> None
     assert result.exit_code == 2
     assert "durable run data has no format marker" in result.output
     assert f"\nfix: {FRESH_STATE_DIR_STEP}" in result.output
-    assert "writable directory path" not in result.output
+    assert "directory path this user can write" not in result.output
 
 
 @pytest.mark.parametrize(

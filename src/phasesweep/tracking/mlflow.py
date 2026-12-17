@@ -339,6 +339,7 @@ def request_operation(
     :param float deadline: Absolute monotonic deadline.
     :raises TimeoutError: The worker did not finish by the deadline.
     :raises UnsafeProcessCleanupError: The worker's cleanup is uncertain, so it may still run.
+    :raises WorkerPreparationError: The local worker cache could not be prepared; nothing was sent.
     :raises OperationOutcomeUnknownError: The worker crashed, its response could not be read
         or trusted, or it reported that a creation may have taken effect.
     :raises OperationUnavailableError: The worker reported that the tracker gave no answer.
@@ -414,8 +415,37 @@ def verify_remote(run: _SdkRun, binding: RunBinding) -> None:
     if run.info.lifecycle_stage != "active":
         # Deleting an experiment deletes its runs too; restoring it restores them.
         raise ValueError("MLflow run is deleted; restore it, or its experiment, in MLflow.")
-    if any(run.data.tags.get(k) != v for k, v in identity_tags(binding).items()):
+    if not _carries_identity(run, binding):
         raise ValueError("MLflow run has conflicting PhaseSweep identity tags.")
+
+
+def _carries_identity(run: _SdkRun, binding: RunBinding) -> bool:
+    """Tell whether a run carries every PhaseSweep identity tag of its binding.
+
+    :param _SdkRun run: Public MLflow Run entity.
+    :param RunBinding binding: Locally recorded identity.
+    :return bool: Whether no identity tag is missing or different.
+    """
+    return all(run.data.tags.get(k) == v for k, v in identity_tags(binding).items())
+
+
+def holds_run(client: _SdkClient, binding: RunBinding) -> bool:
+    """Tell whether the server holds a recorded run, deleted or not, in its recorded experiment.
+
+    Run IDs are unique across stores, so finding one with its PhaseSweep identity says the
+    server is the store the tree recorded it in, whatever address reached it.
+
+    :param _SdkClient client: Public MLflow client for the configured address.
+    :param RunBinding binding: A run the tree recorded.
+    :return bool: Whether the run is there with its experiment and identity tags.
+    """
+    try:
+        run = client.get_run(binding["run_id"])
+    except Exception as exc:
+        if getattr(exc, "error_code", None) != "RESOURCE_DOES_NOT_EXIST":
+            raise
+        return False
+    return run.info.experiment_id == binding["experiment_id"] and _carries_identity(run, binding)
 
 
 def _resolve(client: _SdkClient, settings: MlflowTarget) -> str:
@@ -530,7 +560,7 @@ def _creation_identity(client: _SdkClient, request: CreateRequest | FindRequest)
     return identity
 
 
-def _create(client: _SdkClient, request: CreateRequest) -> RunBinding:
+def _create(client: _SdkClient, request: CreateRequest) -> RunBinding | None:
     """Find or create the run carrying an exact identity, without SDK creation retries.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
@@ -539,13 +569,16 @@ def _create(client: _SdkClient, request: CreateRequest) -> RunBinding:
         or more than one run carries it.
     :raises OperationOutcomeUnknownError: The creation request failed without a server
         rejection, or the run it created fails verification.
-    :return RunBinding: Verified remote run binding.
+    :return RunBinding | None: Verified binding, or None when the store lacks the recorded run.
     """
     identity = _creation_identity(client, request)
     experiment_id = identity["experiment_id"]
     run = _identity_run(client, identity)
     created = run is None
     if run is None:
+        # The server can restart on another store between draws of the same phase.
+        if "witness" in request and not holds_run(client, request["witness"]):
+            return None
         tags = identity_tags(identity)
         parent_run_id = identity.get("parent_run_id")
         if parent_run_id:
@@ -976,18 +1009,38 @@ def _dispatch(request: JsonObject) -> JsonObject:
     client: _SdkClient = MlflowClient(tracking_uri=settings["tracking_uri"])
     action = request["action"]
     if action == "resolve":
-        return {"experiment_id": _resolve(client, settings)}
+        probe = request.get("probe", [])
+        if not isinstance(probe, list):
+            raise ValueError("MLflow resolve request has a malformed probe.")
+        resolved: JsonObject = {}
+        if "witness" not in request:
+            resolved["experiment_id"] = _resolve(client, settings)
+        else:
+            held = holds_run(client, validate_binding(request["witness"]))
+            resolved["witness_found"] = held
+            try:
+                resolved["experiment_id"] = _resolve(client, settings)
+            except ValueError:
+                # A store without the tree's runs is refused unless it was given up; the answer
+                # still says whether the experiment resolves, which the refusal's step and a
+                # give-up need.
+                if held:
+                    raise
+        if probe:
+            runs = [validate_binding(item) for item in probe]
+            resolved["absent"] = [run["run_id"] for run in runs if not holds_run(client, run)]
+        return resolved
     if action == "create":
-        created = _create(
-            client,
-            {
-                "action": "create",
-                "settings": settings,
-                "binding": validate_identity(request["binding"]),
-                "run_name": json_required(request["run_name"], str, label="run_name"),
-            },
-        )
-        return json_object(created)
+        creation: CreateRequest = {
+            "action": "create",
+            "settings": settings,
+            "binding": validate_identity(request["binding"]),
+            "run_name": json_required(request["run_name"], str, label="run_name"),
+        }
+        if "witness" in request:
+            creation["witness"] = validate_binding(request["witness"])
+        created = _create(client, creation)
+        return json_object(created) if created is not None else {"witness_found": False}
     if action == "find":
         found = _find(
             client,
@@ -1034,6 +1087,24 @@ def _dispatch(request: JsonObject) -> JsonObject:
     raise ValueError("Unknown internal MLflow operation.")
 
 
+def _recorded_elsewhere(request: JsonObject) -> tuple[str, str] | None:
+    """Find a run the request reads that the tree recorded at another address than the configured one.
+
+    :param JsonObject request: Trusted controller operation.
+    :return tuple[str, str] | None: The recorded and configured addresses, or ``None`` when every
+        run the request names was recorded at the configured address.
+    """
+    settings = request.get("settings")
+    configured = settings.get("tracking_uri") if isinstance(settings, dict) else None
+    earlier = request.get("earlier")
+    runs = [request.get("binding"), *(earlier if isinstance(earlier, list) else [])]
+    for run in runs:
+        recorded = run.get("tracking_uri") if isinstance(run, dict) else None
+        if isinstance(recorded, str) and isinstance(configured, str) and recorded != configured:
+            return recorded, configured
+    return None
+
+
 def respond(request_path: Path) -> JsonObject:
     """Answer one request without the SDK's error text, which may hold secrets.
 
@@ -1068,11 +1139,26 @@ def respond(request_path: Path) -> JsonObject:
         code = _error_code(exc)
         cause = _failure_cause(exc)
         refused = next((e for e in error_chain(exc) if isinstance(e, ConnectionRefusedError)), None)
+        not_found = code in {"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", 404}
+        elsewhere = _recorded_elsewhere(request) if not_found else None
+        missing_capture = not_found and request["action"] == "capture"
         advice: str | None
         if refused is not None:
             cause = _failure_cause(refused)
             advice = "check tracking_uri"
-        elif code in {"RESOURCE_DOES_NOT_EXIST", "NOT_FOUND", 404}:
+        elif elsewhere is not None:
+            # A recorded run missing from another address says the address names another
+            # store, not that the run is gone, so the attempt is kept for that address.
+            recorded, configured = elsewhere
+            advice = (
+                f"a run recorded at {recorded!r} is not on the server at {configured!r}; "
+                f"set `mlflow.tracking_uri` back to {recorded!r}"
+            )
+        elif missing_capture:
+            # A server restarted on the same port can be serving another database.
+            # An explicitly deleted run is a separate verdict in verify_remote.
+            advice = "serve the MLflow store that holds this experiment's recorded runs"
+        elif not_found:
             advice = "the experiment or run no longer exists"
         elif code in {"INVALID_PARAMETER_VALUE", 400}:
             advice = (
@@ -1086,6 +1172,8 @@ def respond(request_path: Path) -> JsonObject:
         # a verdict on the experiment, run or value leaves the request unanswered.
         unanswered = (
             refused is not None
+            or elsewhere is not None
+            or missing_capture
             or (isinstance(exc, RequestException) and exc.response is None)
             or (isinstance(exc, MlflowException) and code not in _ANSWERED_CODES)
         )

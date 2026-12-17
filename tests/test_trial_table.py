@@ -7,17 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.config.models import Experiment, Metric, Phase
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine.errors import PhaseAbortRefusedError
 from phasesweep.engine.read import RepeatGroupView, TrialTable, TrialTables
 from phasesweep.engine.status_refusals import PhaseRefusal
-from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.trial_table import render_trial_tables
 from tests.conftest import (
     ATTEMPT_TRIAL_NAME,
     SHORT_TRIAL_NAME,
+    eval_loss_metric,
     invoke_cli_boundary,
     make_experiment,
     terminal_stream,
@@ -25,15 +25,6 @@ from tests.conftest import (
 
 GENERATION = "6413d5c1edd5475998cfadd4d3b59980"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
-
-
-def _metric(goal: str = "minimize") -> Metric:
-    """Build the starter's ``eval_loss`` metric."""
-    return Metric(
-        name="eval_loss",
-        goal="maximize" if goal == "maximize" else "minimize",
-        extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
-    )
 
 
 def _phase(
@@ -136,7 +127,7 @@ def _render(
 ) -> str:
     """Render ``tables`` for an experiment with these phases and the starter's metric."""
     experiment: Experiment = make_experiment(
-        experiment=tables.experiment, phases=list(phases), metric=_metric(goal)
+        experiment=tables.experiment, phases=list(phases), metric=eval_loss_metric(goal)
     )
     return render_trial_tables(tables, experiment, csv_root=csv_root, width=width, color=color)
 
@@ -566,14 +557,14 @@ def test_the_winning_trials_directory_prints_under_its_table(
 def test_status_trials_styles_the_winner_on_a_terminal_unless_no_color_is_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Escapes reach a terminal only when ``NO_COLOR`` is absent, and an empty value counts as set."""
+    """Escapes reach a terminal unless ``NO_COLOR`` is nonempty, ``0`` included; empty permits them."""
     config = tmp_path / "starter.yaml"
     monkeypatch.delenv("NO_COLOR", raising=False)
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
 
     shown: dict[str | None, str] = {}
-    for no_color in (None, "1", ""):
+    for no_color in (None, "", "0", "1"):
         if no_color is None:
             monkeypatch.delenv("NO_COLOR", raising=False)
         else:
@@ -583,6 +574,7 @@ def test_status_trials_styles_the_winner_on_a_terminal_unless_no_color_is_set(
         shown[no_color] = out.text
 
     assert "\x1b[1;32mwinner\x1b[0m" in shown[None]
+    assert shown[""] == shown[None]
+    assert "\x1b" not in shown["0"]
     assert "\x1b" not in shown["1"]
-    assert "\x1b" not in shown[""]
-    assert ANSI.sub("", shown[None]) == shown["1"] == shown[""]
+    assert ANSI.sub("", shown[None]) == shown["0"] == shown["1"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import shlex
@@ -71,6 +72,7 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
+    operator_step,
 )
 from phasesweep.evidence.models import (
     Gate,
@@ -88,7 +90,7 @@ from phasesweep.runtime.process import (
     write_attempt_lifecycle,
 )
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
-from phasesweep.runtime.remote_worker import run_worker
+from phasesweep.runtime.remote_worker import WorkerPreparationError, run_worker
 from tests.conftest import (
     bounded_metric,
     cli_refusal_text,
@@ -918,6 +920,48 @@ def test_metric_outside_bounds_is_complete_and_infeasible(tmp_path: Path) -> Non
     )
     with pytest.raises(NoFeasibleTrialError, match="aborted"):
         run_experiment(always_out)
+
+
+@pytest.mark.parametrize("failure", [pytest.param("directory", marks=requires_nonroot), "request"])
+def test_sdk_worker_cache_failure_prevents_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Only a prepared request can launch, and its scratch files are cleaned on failure."""
+    cache_home = tmp_path / "worker-cache"
+    cache_home.mkdir()
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    worker_cache = cache_home / "phasesweep" / "mlflow" / "workers"
+
+    def no_worker(*_args: object, **_kwargs: object) -> ProcessResult:
+        pytest.fail("worker launched with an unprepared request")
+
+    def disk_full(path: Path, _text: str) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device", path)
+
+    monkeypatch.setattr(process_module, "run_supervised", no_worker)
+    if failure == "directory":
+        cache_home.chmod(0o500)
+        expected_cause = "Permission denied"
+    else:
+        monkeypatch.setattr(remote_worker, "private_atomic_write_text", disk_full)
+        expected_cause = "No space left on device"
+    try:
+        with pytest.raises(WorkerPreparationError, match=expected_cause) as caught:
+            run_worker(
+                {},
+                tmp_path / "worker.py",
+                "mlflow",
+                statuses=frozenset(),
+                run_id="a",
+                attempt_dir=tmp_path,
+                environment={},
+                deadline=time.monotonic() + 10,
+            )
+    finally:
+        cache_home.chmod(0o700)
+    assert f"cannot prepare worker cache directory {worker_cache}" in str(caught.value)
+    assert operator_step(caught.value) == remote_worker.WORKER_CACHE_STEP
+    assert not list(worker_cache.glob("operation-*"))
 
 
 def test_sdk_worker_logs_supervision_notice_before_cleanup_refusal(

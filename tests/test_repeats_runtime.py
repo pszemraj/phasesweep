@@ -372,8 +372,8 @@ def test_a_recovered_trial_line_counts_against_the_effective_target(
             study,
             study.get_trials(deepcopy=False)[stale],
             1.0,
-            _PreflightCleanupReport(),
             (phase, experiment),
+            report=_PreflightCleanupReport(),
         )
     (line,) = [str(r.msg) for r in caplog.records if r.name == REPORT_LOGGER]
     assert "  3/3  " in line

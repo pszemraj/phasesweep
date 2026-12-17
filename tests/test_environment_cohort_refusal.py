@@ -1,14 +1,18 @@
-"""A refused environment cohort shows each variable that differs, with both values.
+"""A refused environment cohort shows each variable that differs, with both values unless its name looks like a credential.
 
-A resume from cron, ssh or tmux composes a different base environment than the shell that started the
-study. Each trial records its tracked environment in plain text, so the refusal compares this
-invocation with a recorded trial from the other cohort and prints ``TZ`` or ``PATH`` with the old and
-the new value. Pass-through names are in neither mapping.
+Only what the config names is tracked: an ``inherit_env`` list's names, ``env`` values and the
+MLflow target. A resume from cron, ssh or tmux composes a different base environment than the shell
+that started the study, which continues the study unless the config lists a base name. Each trial
+records its tracked environment in plain text, so the refusal compares this invocation with a
+recorded trial from the other cohort and prints a listed ``TZ`` or ``PATH`` with the old and the new
+value. The names the current config passes through are left out of both mappings, so moving a
+listed name to ``passthrough_env`` continues the study.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -19,11 +23,12 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import StudyFingerprintMismatchError
+from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
 from phasesweep.engine.study_policy import (
     _environment_cohort_remediation,
+    _EnvironmentChange,
     _validate_environment_cohort,
 )
 from phasesweep.engine.trial import (
@@ -31,10 +36,12 @@ from phasesweep.engine.trial import (
     _environment_identity,
 )
 from phasesweep.errors import OperatorAction
+from phasesweep.runtime.terminal import shell_word, wrap
 from tests.conftest import (
     addressed_phase_study,
     cli_refusal_text,
     make_experiment,
+    run_log_text,
     study_with_stamped_environment,
     write_constant_trainer,
 )
@@ -91,14 +98,14 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
         pytest.param(
             {},
             {"TZ": "Asia/Tokyo"},
-            [],
+            ["TZ"],
             'environment. Compared with trial 0: TZ "Europe/Berlin" -> "Asia/Tokyo".',
             id="changed-timezone",
         ),
         pytest.param(
             {},
             {"PATH": "/opt/second/bin:/usr/bin"},
-            [],
+            ["PATH"],
             "Compared with trial 0: PATH: only recorded: /opt/first/bin; only current: "
             "/opt/second/bin.",
             id="changed-path",
@@ -106,7 +113,7 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
         pytest.param(
             {},
             {"PATH": "/usr/bin:/opt/first/bin"},
-            [],
+            ["PATH"],
             "Compared with trial 0: PATH: the same entries in another order "
             '(recorded "/opt/first/bin:/usr/bin").',
             id="reordered-path",
@@ -114,7 +121,7 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
         pytest.param(
             {},
             {"PATH": "/opt/new/bin:/usr/bin:/opt/first/bin"},
-            [],
+            ["PATH"],
             "Compared with trial 0: PATH: only current: /opt/new/bin; shared entries in another "
             'order (recorded "/opt/first/bin:/usr/bin").',
             id="reordered-and-added-path",
@@ -122,7 +129,7 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
         pytest.param(
             {},
             {"TZ": "Asia/Tokyo", "PATH": "/opt/second/bin:/usr/bin"},
-            [],
+            ["PATH", "TZ"],
             "Compared with trial 0: PATH: only recorded: /opt/first/bin; only current: "
             '/opt/second/bin; TZ "Europe/Berlin" -> "Asia/Tokyo".',
             id="two-changed-variables",
@@ -144,7 +151,7 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
         pytest.param(
             {"XDG_CACHE_HOME": "/data/cache"},
             {"XDG_CACHE_HOME": None, "HF_HOME": "/data/hf-cache", "TZ": "Asia/Tokyo"},
-            ["HF_HOME", "XDG_CACHE_HOME"],
+            ["HF_HOME", "XDG_CACHE_HOME", "TZ"],
             'Compared with trial 0: TZ "Europe/Berlin" -> "Asia/Tokyo"; added HF_HOME="/data/hf-cache"; '
             'removed XDG_CACHE_HOME (was "/data/cache").',
             id="changed-added-removed",
@@ -158,11 +165,7 @@ def test_environment_mutation_names_each_difference(
     inherit_env: list[str],
     expected: str,
 ) -> None:
-    experiment = (
-        make_experiment(execution=ExecutionContext(inherit_env=inherit_env))
-        if inherit_env
-        else make_experiment()
-    )
+    experiment = make_experiment(execution=ExecutionContext(inherit_env=inherit_env))
     for name, value in initial.items():
         monkeypatch.setenv(name, value)
     study = study_with_stamped_environment(_identity(experiment))
@@ -175,27 +178,87 @@ def test_environment_mutation_names_each_difference(
     assert expected in _refusal(study, _identity(experiment))
 
 
-def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alone(
+def test_remediation_prefix_restores_values_and_unsets_added_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A changed variable is run with its recorded value, and an added one is run without."""
-    experiment = make_experiment(execution=ExecutionContext(inherit_env=["PS_COHORT_ADDED"]))
+    """The pasteable prefix restores whole values and removes newly added variables.
+
+    A search path's difference names only the entries that differ, so the prefix is where the
+    recorded value appears whole.
+    """
+    experiment = make_experiment(
+        execution=ExecutionContext(inherit_env=["PS_COHORT_ADDED", "TZ", "PATH"])
+    )
     study = study_with_stamped_environment(_identity(experiment))
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
     changed = _refused(study, _identity(experiment))
     monkeypatch.setenv("TZ", _AMBIENT["TZ"])
+    monkeypatch.setenv("PATH", "/usr/bin")
+    path = _refused(study, _identity(experiment))
+    monkeypatch.setenv("PATH", _AMBIENT["PATH"])
     monkeypatch.setenv("PS_COHORT_ADDED", "new")
     added = _refused(study, _identity(experiment))
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    mixed = _refused(study, _identity(experiment))
 
     assert changed.remediation is not None
     assert changed.remediation.startswith(
-        "Run with the recorded `TZ` to continue this study, or set a new `experiment` name"
+        "Run with the recorded `TZ` to continue this study (prefix the command with "
+        "`env TZ=Europe/Berlin`), or set a new `experiment` name"
+    )
+    assert "PATH: only recorded: /opt/first/bin." in str(path)
+    assert path.remediation is not None
+    assert path.remediation.startswith(
+        "Run with the recorded `PATH` to continue this study (prefix the command with "
+        f"`env PATH={_AMBIENT['PATH']}`), or set a new `experiment` name"
+    )
+    hand_over = (
+        "move `PS_COHORT_ADDED` to execution.passthrough_env if its value does not change "
+        "results, or set a new `experiment` name"
     )
     assert added.remediation is not None
     assert added.remediation.startswith(
-        "Run without `PS_COHORT_ADDED` to continue this study, or set a new `experiment` name"
+        "Run without `PS_COHORT_ADDED` to continue this study (prefix the command with "
+        f"`env -u PS_COHORT_ADDED`), {hand_over}"
     )
+    assert mixed.remediation is not None
+    assert mixed.remediation.startswith(
+        "Run with the recorded `TZ` and without `PS_COHORT_ADDED` to continue this study "
+        f"(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`), {hand_over}"
+    )
+
+
+def test_a_listing_change_is_undone_in_the_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A recorded name the config dropped is listed again; a base name it newly lists is unlisted, since unsetting it would change what the trainer gets."""
+    monkeypatch.setenv("HF_HOME", "/data/hf-cache")
+    study = study_with_stamped_environment(
+        _identity(make_experiment(execution=ExecutionContext(inherit_env=["HF_HOME"])))
+    )
+
+    refused = _refused(
+        study, _identity(make_experiment(execution=ExecutionContext(inherit_env=["TZ"])))
+    )
+
+    assert 'added TZ="Europe/Berlin"; removed HF_HOME (was "/data/hf-cache").' in str(refused)
+    assert refused.remediation == (
+        "List `HF_HOME` in execution.inherit_env again, stop listing `TZ` in "
+        "execution.inherit_env and run with the recorded `HF_HOME` to continue this study "
+        "(prefix the command with `env HF_HOME=/data/hf-cache`), or set a new `experiment` name "
+        "to start a fresh study."
+    )
+
+
+def _change(restore: dict[str, str]) -> _EnvironmentChange:
+    """Return a difference whose only step restores ``restore``."""
+    return _EnvironmentChange("", restore, (), (), (), ())
+
+
+def test_recorded_prefix_preserves_non_shell_names_and_literal_backticks() -> None:
+    """A recorded assignment stays one argument and one copyable span at narrow widths."""
+    step = _environment_cohort_remediation(_change({"TRAIN.MODE": "a`b    c"}))
+    for width in (None, 60, 80):
+        assert any(r"`env $'TRAIN.MODE=a\x60b    c'`" in line for line in wrap(step, width))
 
 
 @pytest.mark.parametrize(
@@ -219,7 +282,7 @@ def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alo
 def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
     monkeypatch: pytest.MonkeyPatch, execution: ExecutionContext
 ) -> None:
-    """Pass-through and untracked ambient changes preserve the cohort, but a changed PATH splits it."""
+    """Pass-through and untracked ambient changes preserve the cohort under every contract."""
     experiment = make_experiment(execution=execution)
     monkeypatch.setenv("SHLVL", "1")
     monkeypatch.setenv("OLDPWD", "/home/alice/earlier")
@@ -249,8 +312,37 @@ def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
         assert after.values["WANDB_API_KEY"] == "rotated-secret"
     _validate_environment_cohort(study, after)
 
-    monkeypatch.setenv("PATH", "/another/bin")
-    assert _identity(experiment).digest != after.digest
+
+@pytest.mark.integration
+def test_configured_passthrough_values_can_change_on_replay_and_topup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Built-in and listed pass-through names reach the trainer without pinning a study."""
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        storage="auto",
+        trainer=write_constant_trainer(tmp_path),
+        env={"TMPDIR": str(tmp_path), "HTTPS_PROXY": "first", "MODE": "train"},
+        execution=ExecutionContext(passthrough_env=["HTTPS_PROXY"]),
+        n_trials=1,
+    )
+    run_experiment(experiment)
+
+    env = {**experiment.env, "TMPDIR": str(tmp_path / "runs"), "HTTPS_PROXY": "second"}
+    changed = experiment.model_copy(update={"env": env})
+    run_experiment(changed)
+    assert "different trainer environment" not in run_log_text(changed)
+    run_experiment(_with_targets(changed, 2))
+
+    assert _identity(changed).values.items() >= env.items()
+    first, second = addressed_phase_study(changed).trials
+    assert (
+        first.user_attrs[TRAINER_ENV_ATTR]
+        == second.user_attrs[TRAINER_ENV_ATTR]
+        == {"MODE": "train"}
+    )
+    assert first.user_attrs[TRAINER_ENV_DIGEST_ATTR] == second.user_attrs[TRAINER_ENV_DIGEST_ATTR]
 
 
 @pytest.mark.integration
@@ -308,10 +400,10 @@ def test_winner_and_trial_attrs_record_trainer_environment_identity(
 
 
 def _two_phase_study(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str = _REAL_PATH
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution: ExecutionContext
 ) -> Experiment:
-    """Run two phases of two trials each under ``PATH=path``, and return the experiment."""
-    monkeypatch.setenv("PATH", path)
+    """Run two phases of two trials each under the shell's own ``PATH``, and return the experiment."""
+    monkeypatch.setenv("PATH", _REAL_PATH)
     phases = [
         Phase(
             name=name,
@@ -323,7 +415,10 @@ def _two_phase_study(
         for name in ("a", "b")
     ]
     experiment = make_experiment(
-        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), phases=phases
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        phases=phases,
+        execution=execution,
     )
     run_experiment(experiment)
     return experiment
@@ -339,8 +434,8 @@ def _with_targets(experiment: Experiment, n_trials: int) -> Experiment:
 def test_two_phases_refused_for_one_cohort_share_one_fix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both topped-up phases name the changed ``TZ`` in the message, and the fix line carries the step once."""
-    experiment = _two_phase_study(tmp_path, monkeypatch)
+    """Both topped-up phases name the changed listed ``TZ`` in the message, and the fix line carries the step once."""
+    experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext(inherit_env=["TZ"]))
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
     with pytest.raises(StudyFingerprintMismatchError, match="multiple unsafe studies") as caught:
@@ -348,8 +443,131 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
 
     refusal = caught.value
     assert str(refusal).count('TZ "Europe/Berlin" -> "Asia/Tokyo"') == 2
-    assert refusal.remediation == _environment_cohort_remediation(["TZ"], [])
+    assert refusal.remediation == _environment_cohort_remediation(_change({"TZ": "Europe/Berlin"}))
     assert cli_refusal_text(refusal).endswith(f"\nfix: {refusal.remediation}")
+
+
+def _assert_topped_up(experiment: Experiment) -> None:
+    """Assert both phases continued their studies to three completed trials."""
+    for phase in ("a", "b"):
+        trials = addressed_phase_study(experiment, phase).get_trials(deepcopy=False)
+        assert [trial.state for trial in trials] == [optuna.trial.TrialState.COMPLETE] * 3
+
+
+@pytest.mark.integration
+def test_a_rotated_listed_credential_is_named_without_either_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The refusal and run.log name a credential-looking variable and point to pass-through, never printing a value."""
+    monkeypatch.setenv("PS_SERVICE_TOKEN", "first-made-up-secret")
+    experiment = _two_phase_study(
+        tmp_path, monkeypatch, ExecutionContext(inherit_env=["PS_SERVICE_TOKEN"])
+    )
+    monkeypatch.setenv("PS_SERVICE_TOKEN", "second-made-up-secret")
+
+    with pytest.raises(StudyFingerprintMismatchError, match="multiple unsafe studies") as caught:
+        run_experiment(_with_targets(experiment, 3))
+
+    text = cli_refusal_text(caught.value)
+    log = run_log_text(experiment)
+    assert text.count("Compared with trial 1: PS_SERVICE_TOKEN changed.") == 2
+    assert caught.value.remediation == (
+        "Move `PS_SERVICE_TOKEN` to execution.passthrough_env to continue this study, or set a "
+        "new `experiment` name to start a fresh study."
+    )
+    assert "PS_SERVICE_TOKEN changed" in log
+    for secret in ("first-made-up-secret", "second-made-up-secret"):
+        assert secret not in text
+        assert secret not in log
+
+
+@pytest.mark.integration
+def test_moving_a_listed_name_to_passthrough_continues_the_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass-through declares a value never matters, so the recorded trials stop comparing it too."""
+    monkeypatch.setenv("PS_SERVICE_TOKEN", "first-made-up-secret")
+    experiment = _two_phase_study(
+        tmp_path, monkeypatch, ExecutionContext(inherit_env=["PS_SERVICE_TOKEN"])
+    )
+    monkeypatch.setenv("PS_SERVICE_TOKEN", "second-made-up-secret")
+    moved = ExecutionContext(passthrough_env=["PS_SERVICE_TOKEN"])
+
+    run_experiment(_with_targets(experiment.model_copy(update={"execution": moved}), 3))
+
+    _assert_topped_up(experiment)
+
+
+@pytest.mark.integration
+def test_a_skipped_winner_is_compared_through_its_trial_recorded_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A skipped phase's winner is compared as a replayed one is: a name moved to pass-through draws no warning, and a changed listed value is named."""
+    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+    caplog.set_level(logging.WARNING, logger="phasesweep")
+    monkeypatch.setenv("HF_HOME", "/data/hf-cache")
+    experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext(inherit_env=["HF_HOME"]))
+    moved = ExecutionContext(passthrough_env=["HF_HOME"])
+
+    run_experiment(experiment.model_copy(update={"execution": moved}), from_phase="b")
+    assert not [r for r in caplog.records if "reused winner" in r.getMessage()]
+
+    monkeypatch.setenv("HF_HOME", "/data/other-hf")
+    run_experiment(experiment, from_phase="b")
+    assert sorted(r.getMessage() for r in caplog.records if "reused winner" in r.getMessage()) == [
+        f"[{phase}] reused winner ran under a different trainer environment: "
+        'HF_HOME "/data/hf-cache" -> "/data/other-hf" (execution.inherit_env=[\'HF_HOME\']).'
+        for phase in ("a", "b")
+    ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("value", [None, "made-up-hf-secret"], ids=["unset", "set"])
+def test_adding_a_passthrough_name_continues_the_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    """A new pass-through name is a variable whose value never matters going from unset to set."""
+    monkeypatch.delenv("PS_HUB_TOKEN", raising=False)
+    experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext())
+    if value is not None:
+        monkeypatch.setenv("PS_HUB_TOKEN", value)
+    added = ExecutionContext(passthrough_env=["PS_HUB_TOKEN"])
+
+    run_experiment(_with_targets(experiment.model_copy(update={"execution": added}), 3))
+
+    _assert_topped_up(experiment)
+
+
+@pytest.mark.integration
+def test_inherit_env_none_and_an_empty_list_are_one_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``none`` and ``[]`` hand the trainer the same variables and track none, so either continues the other's study."""
+    experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext(inherit_env="none"))
+    listed = ExecutionContext(inherit_env=[])
+
+    run_experiment(_with_targets(experiment.model_copy(update={"execution": listed}), 3))
+
+    _assert_topped_up(experiment)
+
+
+@pytest.mark.integration
+def test_a_changed_shell_continues_a_default_study_and_records_no_base_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default config names no ambient variable, so another ``PATH``, ``HOME`` and ``TZ`` continue the study."""
+    experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext())
+    monkeypatch.setenv("PATH", f"/opt/extra/bin{os.pathsep}{_REAL_PATH}")
+    monkeypatch.setenv("HOME", "/home/bob")
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+
+    run_experiment(_with_targets(experiment, 3))
+
+    for phase in ("a", "b"):
+        trials = addressed_phase_study(experiment, phase).get_trials(deepcopy=False)
+        assert [trial.state for trial in trials] == [optuna.trial.TrialState.COMPLETE] * 3
+        for trial in trials:
+            assert trial.user_attrs[TRAINER_ENV_ATTR] == {}
 
 
 def test_a_path_in_another_order_is_refused_with_the_recorded_value(
@@ -357,7 +575,7 @@ def test_a_path_in_another_order_is_refused_with_the_recorded_value(
 ) -> None:
     """Order decides which entry a lookup finds first, so it stays a difference, and the message restores it."""
     monkeypatch.setenv("PATH", "/opt/a/bin:/usr/bin:/opt/a/bin:/opt/b/bin")
-    experiment = make_experiment()
+    experiment = make_experiment(execution=ExecutionContext(inherit_env=["PATH"]))
     study = study_with_stamped_environment(_identity(experiment))
     monkeypatch.setenv("PATH", "/usr/bin:/opt/a/bin:/opt/b/bin")
 
@@ -366,4 +584,62 @@ def test_a_path_in_another_order_is_refused_with_the_recorded_value(
     assert (
         "PATH: the same entries in another order "
         '(recorded "/opt/a/bin:/usr/bin:/opt/b/bin").' in message
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("path_source", ["shell", "config"])
+def test_missing_program_refusal_points_to_the_source_of_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_source: str
+) -> None:
+    """The shell prefix can restore a missing trainer only when the config lists PATH and leaves its value to the shell."""
+    bin_dir = tmp_path / "venv-bin"
+    bin_dir.mkdir()
+    program = bin_dir / "ps-probe-train"
+    program.write_text("#!/bin/sh\necho x=0.25\n", encoding="utf-8")
+    program.chmod(0o755)
+    phases = [
+        Phase(
+            name=name,
+            n_trials=1,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={f"{name}_x": IntParam(type="int", low=0, high=10)},
+        )
+        for name in ("a", "b")
+    ]
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trial_command="ps-probe-train {overrides}",
+        phases=phases,
+        execution=ExecutionContext(inherit_env=["PATH"]),
+    )
+    # A fixed base, since the refusal prints the recorded PATH with repeated entries removed
+    # and the invoking shell's PATH may repeat one.
+    base = os.pathsep.join(("/usr/bin", "/bin"))
+    recorded = f"{bin_dir}{os.pathsep}{base}"
+    monkeypatch.setenv("PATH", recorded)
+    run_experiment(experiment.model_copy(update={"phases": phases[:1]}))
+    if path_source == "config":
+        experiment = experiment.model_copy(update={"env": {"PATH": base}})
+    else:
+        monkeypatch.setenv("PATH", base)
+
+    with pytest.raises(LaunchEnvironmentError) as caught:
+        run_experiment(experiment)
+
+    if path_source == "config":
+        assert "'ps-probe-train' is not on the trainer's PATH" in str(caught.value)
+        assert (
+            caught.value.remediation == "Put 'ps-probe-train' on the PATH the config's `env` sets."
+        )
+        return
+
+    assert "'ps-probe-train' is not on the trainer's PATH, but is on the `PATH`" in str(
+        caught.value
+    )
+    assert caught.value.remediation == (
+        "Run with the recorded `PATH` to continue this experiment (prefix the command with "
+        f"`env {shell_word('PATH=' + recorded)}`), or put 'ps-probe-train' on the PATH PhaseSweep is "
+        "launched with."
     )

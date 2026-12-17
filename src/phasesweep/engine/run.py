@@ -24,7 +24,7 @@ import phasesweep.engine.paths as path_ops
 import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
-from phasesweep.config.common import _validate_safe_name
+from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
 from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload, plan_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
@@ -72,9 +72,11 @@ from phasesweep.run_report import (
     winner_line,
 )
 from phasesweep.runtime.console import WarningHold, held_warnings
-from phasesweep.runtime.files import ensure_artifact_dir, require_supported_runtime
+from phasesweep.runtime.files import lock_dir_override_notice, require_supported_runtime
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
+    defer_shutdown_signals,
     service_pending_shutdown,
     signal_handler_scope,
 )
@@ -145,6 +147,7 @@ def run_experiment(
     publication_hook: PublicationHook | None = None,
     generation_id: str | None = None,
     config_file: Path | None = None,
+    visible_params_at_launch: VisibleParamsPolicy | None = None,
 ) -> dict[str, Winner]:
     """Run the ordered phases and return their winners.
 
@@ -154,22 +157,29 @@ def run_experiment(
     :param Callable[[TerminalReport], None] | None terminal_callback: Callback on the outcome.
     :param PublicationHook | None publication_hook: Sidecar around the publication commit.
     :param str | None generation_id: Invocation identity, generated if omitted.
-    :param Path | None config_file: Sweep config file, left out of the trainer code revision.
+    :param Path | None config_file: Sweep config file, left out of each trial's recorded trainer code state.
+    :param VisibleParamsPolicy | None visible_params_at_launch: MCP launch policy recorded
+        with a claimed generation, or ``None`` for an invocation without one.
     :return dict[str, Winner]: Winners in declaration order; a dry run may return placeholders.
     :raises NoFeasibleTrialError: A phase exhausted its failure limit or has no feasible trial.
     :raises UnsafeProcessCleanupError: A trial's process group may still be alive.
     :raises ProcessCleanupUncertainError: Post-failure cleanup was not confirmed.
     :raises TrackingTargetUnavailableError: Completed training is pending on a silent tracker.
-    :raises PhaseSweepShutdown: A shutdown arrived during the run or its MLflow mirroring.
+    :raises PhaseSweepShutdown: A shutdown arrived before or during the run or its MLflow mirroring.
     :raises TrialEvidenceMissingError: A candidate's evidence or objective source changed.
+    :raises ConfigError: A file occupies a required directory path.
     :raises RunRequestError: The supplied generation id already exists.
+    :raises ConcurrentSweepError: Another sweep runs on this machine and the config does not
+        set ``allow_concurrent_sweeps``.
     :raises PhaseSweepError: Preflight, storage, publication, or recovery refused the run.
     :raises RuntimeError: An engine invariant failed.
     :raises ValueError: The generation ID is unsafe or too long for MLflow, or the resume
         phase is unknown.
     :raises ResumeWinnerMissingError: A skipped phase has no published winner.
     """
-    experiment = Experiment.model_validate(experiment)
+    # Raise outside validation callbacks that may discard an asynchronous exception.
+    with defer_shutdown_signals():
+        experiment = Experiment.model_validate(experiment)
     if from_phase is not None and from_phase not in {phase.name for phase in experiment.phases}:
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:
@@ -179,10 +189,22 @@ def run_experiment(
             return _run_experiment_inner(
                 experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
             )
+    # The fresh-tree checks below read the binding before the lock, so the lock's refusal of an
+    # obstructed path (:func:`locking_ops._experiment_lock`) is made here first; the lock
+    # operation diagnoses access.
+    refusal = locking_ops.unwritable_launch_directory(experiment, check_access=False)
+    if refusal is not None:
+        raise refusal
     binding_path = path_ops._artifact_root_binding_path(experiment)
     environments_preflighted = _artifact_path_mode(binding_path) == 0
     if environments_preflighted:
-        resume_ops._preflight_skipped_winners(experiment, from_phase=from_phase, run_deadline=None)
+        if from_phase is not None:
+            # An unbound root publishes nothing, so a tree moved away from its journal would be
+            # told to run its skipped phases first; the lock refuses it below for any other run.
+            ledger_ops.refuse_missing_tree(experiment)
+        resume_ops._preflight_skipped_winners(
+            experiment, from_phase=from_phase, run_deadline=None, studies=None
+        )
         resume_ops._preflight_missing_reached_phase_environments(
             experiment, {}, from_phase=from_phase
         )
@@ -199,9 +221,12 @@ def run_experiment(
         raise ValueError(
             f"MLflow generation IDs can have at most {MLFLOW_GENERATION_ID_MAX_LENGTH} characters."
         )
+    # The experiment lock comes first, so a second run of the same experiment is refused as
+    # busy before the sweep guard could name the experiment as the sweep it competes with.
     with (
         signal_handler_scope(),
         locking_ops._experiment_lock(experiment),
+        locking_ops.sweep_marker(experiment, generation_id=requested_generation_id),
         contextlib.ExitStack() as run_stack,
     ):
         try:
@@ -226,7 +251,6 @@ def run_experiment(
                 claimed.studies,
                 from_phase=from_phase,
             )
-        ensure_artifact_dir(path_ops._experiment_dir(experiment))
         run_stack.enter_context(artifact_io._file_log_handler(path_ops._run_log_path(experiment)))
         # The line carries no command line or ``--set`` value, which can hold credentials.
         run_started = time.monotonic()
@@ -236,11 +260,15 @@ def run_experiment(
             os.getpid(),
             "" if from_phase is None else f", from phase {from_phase}",
         )
+        override = lock_dir_override_notice()
+        if override is not None:
+            log.info("Run uses %s", override)
         generation = generation_ops.InvocationGeneration(
             experiment,
             requested_id=requested_generation_id,
             from_phase=from_phase,
             config_file=config_file,
+            visible_params_at_launch=visible_params_at_launch,
         )
         generation_id = generation.generation_id
         terminal_error: BaseException | None = None
@@ -273,6 +301,7 @@ def run_experiment(
                 experiment,
                 from_phase=from_phase,
                 run_deadline=run_deadline,
+                studies=existing_studies,
             )
             resume_ops._preflight_reached_fingerprint(
                 experiment,
@@ -295,7 +324,9 @@ def run_experiment(
             control_error: BaseException | None = None
             if generation.claimed:
                 reconciliation = attempt_ops._PreflightCleanupReport()
-                if isinstance(exc, (TrackingTargetUnavailableError, PhaseTimeoutError)):
+                if isinstance(
+                    exc, (TrackingTargetUnavailableError, PhaseTimeoutError, WorkerPreparationError)
+                ):
                     reconciliation.unreadable_tracker = str(exc)
                 try:
                     guard_ops._preflight_existing_studies(
@@ -493,8 +524,9 @@ def _phase_counts(
         studies = ledger_ops.read_every_phase_study(ledger, [phase.name])[phase.name]
         study = study_named(studies, study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
-        producers = producing_attempts(studies)
-        for warning in reused_checkpoint_warnings(producers, standing):
+        root = path_ops._experiment_dir(experiment)
+        producers = producing_attempts(studies, root=root)
+        for warning in reused_checkpoint_warnings(producers, standing, root):
             log.warning(PhaseWarning(phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
         log.warning(
@@ -504,7 +536,7 @@ def _phase_counts(
     trials = [] if study is None else study.get_trials(deepcopy=False)
     states = Counter(_trial_count_state(trial, experiment) for trial in trials)
     standing_dirs = (
-        _recorded_trial_dir(trial)
+        _recorded_trial_dir(trial, root)
         for trial in sorted(trials, key=lambda trial: trial.number)
         if _stands_under_winner(trial, standing)
     )
@@ -521,7 +553,7 @@ def _phase_counts(
             )
         ),
         winner_dirs=tuple(directory for directory in standing_dirs if directory is not None),
-        reruns=_interrupted_reruns(trials, standing, producers=producers),
+        reruns=_interrupted_reruns(trials, standing, producers=producers, root=root),
     )
 
 
@@ -564,21 +596,15 @@ def _run_experiment_inner(
     preview_context = ""
 
     if dry_run:
-        try:
-            busy = locking_ops.experiment_is_busy(experiment)
-        except locking_ops.BUSY_PROBE_ERRORS as exc:
-            log.warning("could not check whether the experiment is active: %s", exc)
-            busy = None
+        busy = locking_ops.preview_busy(experiment, counts=True)
         if busy is not False:
             preview_context = "as a hypothetical restart, "
-        if busy:
-            log.warning(
-                "another operation is active. Counts below assume a restart from this "
-                "snapshot. In-flight trials can still finish without a rerun."
-            )
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
         preloaded_winners = resume_ops._preflight_skipped_winners(
-            experiment, from_phase=from_phase, run_deadline=None
+            experiment,
+            from_phase=from_phase,
+            run_deadline=None,
+            studies=None if recorded is None else recorded.studies,
         )
     for phase in experiment.phases:
         using_preloaded_winner = (

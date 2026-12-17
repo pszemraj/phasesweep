@@ -25,7 +25,13 @@ import optuna
 from optuna.trial import FrozenTrial
 
 from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
-from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.errors import LaunchEnvironmentError, TrialEvidenceMissingError
+from phasesweep.engine.evidence import (
+    _measured_files,
+    _preserve_attempt_files,
+    _preserve_shared_measurements,
+)
+from phasesweep.engine.locking import held_sweep_marker_fds
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
     CONSTRAINT_PREFIX,
@@ -41,7 +47,7 @@ from phasesweep.engine.state import (
     constraint_attr,
     observed_attr,
 )
-from phasesweep.evidence.baseline import write_evidence_baseline
+from phasesweep.evidence.baseline import trial_read_paths, write_evidence_baseline
 from phasesweep.evidence.evaluation import (
     DeadlineExceededError,
     EvidenceUnreadableError,
@@ -80,7 +86,7 @@ from phasesweep.runtime.process import (
     run_supervised,
 )
 from phasesweep.runtime.terminal import PhaseWarning
-from phasesweep.tracking.models import compose_mlflow_environment
+from phasesweep.tracking.models import MLFLOW_TARGET_ENV, compose_mlflow_environment
 
 log = logging.getLogger("phasesweep.engine.trial")
 
@@ -278,11 +284,42 @@ class EnvironmentIdentity:
     :ivar str digest: Hash of ``tracked``.
     :ivar dict[str, str] tracked: Semantic environment values, the study cohort.
     :ivar dict[str, str] values: Launch environment, including pass-through and ambient values.
+    :ivar frozenset[str] compared: Names whose values the config compares, set or not.
+    :ivar frozenset[str] passed_through: Names the config passes through, whose values it
+        declares never matter, in a recorded environment as in this one.
     """
 
     digest: str
     tracked: dict[str, str]
     values: dict[str, str]
+    compared: frozenset[str]
+    passed_through: frozenset[str]
+
+    def comparable(self, recorded: Mapping[str, str]) -> dict[str, str]:
+        """Return a recorded tracked mapping without the names this config passes through.
+
+        :param Mapping[str, str] recorded: The mapping a trial recorded.
+        :return dict[str, str]: The values this config compares with :attr:`tracked`.
+        """
+        return {name: value for name, value in recorded.items() if name not in self.passed_through}
+
+    def comparable_digest(self, recorded: Mapping[str, str]) -> str:
+        """Hash a recorded mapping as this config compares it, to set beside :attr:`digest`.
+
+        :param Mapping[str, str] recorded: The mapping a trial recorded.
+        :return str: The digest of :meth:`comparable`.
+        """
+        return environment_digest(self.comparable(recorded))
+
+
+def environment_digest(tracked: Mapping[str, str]) -> str:
+    """Hash a tracked environment mapping, the identity a study's cohort compares.
+
+    :param Mapping[str, str] tracked: Tracked values by name.
+    :return str: SHA-256 hex digest of the sorted name-value pairs.
+    """
+    encoded = json.dumps(sorted(tracked.items()), separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _is_search_path(name: str) -> bool:
@@ -307,17 +344,16 @@ def _environment_identity(
     :param bool require_wandb_online: Reject offline or disabled W&B for new remote work.
     :raises LaunchEnvironmentError: The managed W&B bindings conflict with the configured
         environment, or W&B logging is offline or disabled.
-    :return EnvironmentIdentity: Tracked values, their digest, and the full launch environment.
+    :return EnvironmentIdentity: Tracked values, their digest, the full launch environment, and
+        the names the config compares and passes through.
     """
+    # Only names the config gives join the cohort; the base set reaches the trainer uncompared.
     cohort_names = set(experiment.execution.tracked_env_names()) | set(experiment.env)
     admitted = experiment.execution.inherited_env_names()
     if admitted is None:
         env = os.environ.copy()
     else:
-        names = [
-            *experiment.execution.tracked_env_names(),
-            *experiment.execution.effective_passthrough_env(),
-        ]
+        names = [*admitted, *experiment.execution.effective_passthrough_env()]
         env = {name: os.environ[name] for name in names if name in os.environ}
     env.update(experiment.env)
     # Ambient copies cannot affect the trainer or its study cohort; each trial
@@ -342,10 +378,9 @@ def _environment_identity(
         env.pop("WANDB_RUN_ID", None)
     if experiment.mlflow is not None:
         env = compose_mlflow_environment(experiment.mlflow, experiment.env, env)
-        cohort_names.update(
-            ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID", "MLFLOW_EXPERIMENT_NAME")
-        )
-    passthrough = frozenset(experiment.execution.effective_passthrough_env()) - set(experiment.env)
+        # The target check at launch holds these to the tree's runs by what they resolve to.
+        cohort_names.difference_update(MLFLOW_TARGET_ENV)
+    passthrough = frozenset(experiment.execution.effective_passthrough_env())
     # A lookup stops at an entry's first occurrence, so a later repeat never changes what
     # resolves; order and empty entries can, so both are kept.
     tracked = {
@@ -355,11 +390,12 @@ def _environment_identity(
         for name, value in sorted(env.items())
         if name in cohort_names and name not in passthrough
     }
-    encoded = json.dumps(list(tracked.items()), separators=(",", ":"), ensure_ascii=False)
     return EnvironmentIdentity(
-        digest=hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+        digest=environment_digest(tracked),
         tracked=tracked,
         values=env,
+        compared=frozenset(cohort_names - passthrough),
+        passed_through=passthrough,
     )
 
 
@@ -376,8 +412,6 @@ def _record_trainer_environment(
     :param Mapping[str, str] env: Final environment passed to the trainer process.
     :param Path attempt_dir: Existing attempt directory.
     :raises OSError: The record could not be written.
-    :raises UnsafePrivatePathError: An existing environment.json is not a private,
-        unshared regular file.
     """
     if not experiment.execution.record_env:
         return
@@ -388,7 +422,7 @@ def _record_trainer_environment(
         "env": dict(env),
     }
     private_atomic_write_text(
-        attempt_dir / "environment.json", json_text(payload, indent=2), require_private_dir=False
+        attempt_dir / "environment.json", json_text(payload, indent=2), private_dir=False
     )
 
 
@@ -627,7 +661,7 @@ def launch_trial(
     earlier_attempts: tuple[tuple[str, str], ...] = (),
     timeout_seconds: float | None,
     wallclock_deadline: float | None = None,
-    gpu_id: int | str | None = None,
+    gpu_id: str | None = None,
     gpu_lease_fds: tuple[int, ...] = (),
     prepared_input: PreparedTrainerInput,
     environment_identity: EnvironmentIdentity,
@@ -652,7 +686,7 @@ def launch_trial(
     :param float | None timeout_seconds: Optional per-trial wallclock budget.
     :param float | None wallclock_deadline: Absolute phase/run deadline including launch
         preparation.
-    :param int | str | None gpu_id: CUDA visibility token, or None to leave it unbound.
+    :param str | None gpu_id: ``CUDA_VISIBLE_DEVICES`` for the trainer: leased indices, comma-joined, or a pinned ``""``/``-1`` disable sentinel; None leaves it unbound.
     :param tuple[int, ...] gpu_lease_fds: Lock descriptors held by the supervisor guardian until
         the trainer group exits, including after an orchestrator exit.
     :param PreparedTrainerInput prepared_input: Exact input materialized before acquiring the GPU
@@ -662,8 +696,6 @@ def launch_trial(
     :return ExecutedTrial: Trial context and supervised process result.
     :raises TrialExecutionError: Configured execution.cwd is not a directory.
     :raises OSError: A pre-launch artifact or output stream could not be written.
-    :raises UnsafePrivatePathError: The opt-in environment.json is not a private,
-        unshared regular file.
     """
     opener_number, opener_attempt = opened_by or (trial_id, attempt_id)
     run_name = prepared_input.run_name
@@ -719,13 +751,10 @@ def launch_trial(
         env.pop("PHASESWEEP_OBJECTIVE_PATH", None)
 
     if gpu_id is not None:
-        visible_devices = str(gpu_id)
-        env["CUDA_VISIBLE_DEVICES"] = visible_devices
-        if any(token.strip().isdigit() for token in visible_devices.split(",")):
-            # Numeric GPU tokens must use the PCI ordering of the host lock inventory.
-            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        else:
-            env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+        env["CUDA_VISIBLE_DEVICES"] = gpu_id
+        # Leased indices are nvidia-smi's, which number GPUs in PCI bus order, and the host
+        # lock is named by that index; any other order would bind a card the lease does not hold.
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         log.debug("[%s/trial_%d] GPU assigned: %s", phase_name, trial_id, gpu_id)
 
     ambient_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -774,7 +803,7 @@ def launch_trial(
             attempt_id=attempt_id,
             wallclock_deadline=wallclock_deadline,
             cwd=None if trainer_cwd is None else str(trainer_cwd),
-            gpu_lease_fds=gpu_lease_fds,
+            held_lock_fds=(*gpu_lease_fds, *held_sweep_marker_fds(experiment)),
         )
     for notice in proc_result.notices:
         log.warning(PhaseWarning(phase_name, notice, trial=trial_id))
@@ -803,6 +832,7 @@ def extract_trial_result(
     experiment: Experiment,
     executed: ExecutedTrial,
     gates: list[Gate] | None = None,
+    rereading: bool = False,
     deadline: float | None = None,
 ) -> TrialResult:
     """Extract a trial's metric, constraints and then observations after releasing the GPU lease.
@@ -810,6 +840,7 @@ def extract_trial_result(
     :param Experiment experiment: Experiment defining extractors.
     :param ExecutedTrial executed: Trial context and supervised process result.
     :param list[Gate] | None gates: Evidence gates required for acceptance.
+    :param bool rereading: Reading a finished trial under a sibling study's settings.
     :param float | None deadline: Absolute monotonic phase/run deadline, checked at stage
         boundaries. Local stages may overrun by their duration; W&B requests use the remaining
         budget. Objective evaluation-position reads use the remainder without changing
@@ -1028,32 +1059,78 @@ def extract_trial_result(
     )
     result.metric = metric_value
     result.objective_provenance = objective_provenance
-    result.observed = _observe(ctx, experiment.observe, deadline=deadline)
+    # A later launch can look up this reading's objective, constraints and gates in the
+    # ledger. It cannot look up the files behind report-only observations there.
+    observation_files: list[JsonObject] = []
+    values: set[str] = set()
+    result.observed = _observe(
+        ctx,
+        experiment.observe,
+        deadline=deadline,
+        files=observation_files if rereading else None,
+        omitted=values if rereading else None,
+    )
+    if ctx.next_launch is not None or observation_files:
+        recorded = objective_provenance if ctx.next_launch is not None else None
+        measured = _measured_files(ctx.attempt_id, recorded, observation_files)
+        _preserve_shared_measurements(ctx.trial_dir, measured)
+    if ctx.next_launch is not None:
+        # A re-read can be the first measurement of an attempt after its directory was
+        # reused. Keep the bytes before recording the row, while the launch stamps still
+        # identify the JSON gate files. A copy of the tree changes those stamps.
+        values.update(
+            path.relative for path in trial_read_paths(gates or []) if path.kind == "value"
+        )
+    if values:
+        changed = _preserve_attempt_files(ctx.trial_dir, ctx.attempt_id, values, ctx.next_launch)
+        if changed:
+            raise TrialEvidenceMissingError(f"{changed[0]} changed while retaining the re-read.")
     result.earlier_attempt_result = earlier
     return result
 
 
 def _observe(
-    ctx: TrialContext, observations: list[Observation], *, deadline: float | None
+    ctx: TrialContext,
+    observations: list[Observation],
+    *,
+    deadline: float | None,
+    files: list[JsonObject] | None = None,
+    omitted: set[str] | None = None,
 ) -> dict[str, float]:
     """Read the advisory observations of an accepted trial, warning on and omitting any unreadable one.
 
     :param TrialContext ctx: Trial context of the accepted attempt.
     :param list[Observation] observations: Configured report-only observations.
     :param float | None deadline: Optional absolute ``time.monotonic()`` deadline.
+    :param list[JsonObject] | None files: Collect successful sources for a re-read.
+    :param set[str] | None omitted: Collect files read without a usable scalar.
     :return dict[str, float]: Finite value of each observation that was read.
     """
     observed: dict[str, float] = {}
     for observation in observations:
         try:
-            value = run_extractor(ctx, observation.extractor, deadline=deadline)
+            provenance: JsonObject | None = {} if files is not None else None
+            value = run_extractor(
+                ctx, observation.extractor, deadline=deadline, provenance=provenance
+            )
         except ExtractorError as exc:
             cause = str(exc)
+            read = not isinstance(exc, DeadlineExceededError) and not isinstance(
+                exc.__cause__, OSError
+            )
         else:
             if math.isfinite(value):
                 observed[observation.name] = value
+                if files is not None and provenance is not None:
+                    source = provenance["source"]
+                    assert isinstance(source, dict)
+                    files.append(source)
                 continue
             cause = f"extractor returned non-finite value {value!r}"
+            read = True
+        if omitted is not None and read:
+            # A corrected key or pattern can still score the file this reading opened.
+            omitted.update(path.relative for path in trial_read_paths([observation.extractor]))
         log.warning(
             PhaseWarning(
                 ctx.phase,

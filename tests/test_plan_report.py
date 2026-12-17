@@ -59,8 +59,9 @@ def test_validate_and_the_dry_run_show_the_gpu_pool_s_messages_under_each_phase(
         phases=[phase_payload(name="a"), phase_payload(name="b")],
     )
     warning = (
-        "warning: Ambient CUDA_VISIBLE_DEVICES='0,-1' mixes the '-1' disable sentinel with "
-        "device tokens; trials get CUDA_VISIBLE_DEVICES=''."
+        "warning: Ambient CUDA_VISIBLE_DEVICES='0,-1' cannot be resolved: "
+        "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens. "
+        "Trials get CUDA_VISIBLE_DEVICES=''."
     )
     note = (
         "CUDA_VISIBLE_DEVICES exposes no devices; phase will pin CUDA_VISIBLE_DEVICES='' in "
@@ -78,9 +79,10 @@ def test_validate_and_the_dry_run_show_the_gpu_pool_s_messages_under_each_phase(
         assert lines[row + 1 : end].count(warning) == 1
 
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
-    dry = capsys.readouterr().err
-    assert dry.count(note) == 2
-    assert dry.count(warning) == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out.count(note) == 2
+    assert captured.out.count(warning) == 2
 
 
 def test_a_validate_refusal_prints_the_warnings_held_before_it_in_the_phase_column(
@@ -89,9 +91,7 @@ def test_a_validate_refusal_prints_the_warnings_held_before_it_in_the_phase_colu
     """No report comes, so the warning of the phase checked first prints ahead of the refusal."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("COLUMNS", "200")
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([0], {"0": "GPU-a"})
-    )
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: ["0"])
     config = write_experiment(
         tmp_path / "experiment.yaml",
         workdir=str(tmp_path / "runs"),
@@ -153,19 +153,97 @@ def test_the_phases_table_sizes_its_columns_from_the_phases_and_packs_when_narro
         "  phases",
         "    phase          trials  sampler     at a time  gpu   inherits",
         "    depth               2  grid        1          none",
-        "      grid order: configurations are shuffled by sampler.seed, not listed choice order.",
+        "      searches n_layers: 4, 8",
+        "      grid order: configurations are shuffled by seed 0 (sampler.seed unset), not listed choice",
+        "      order.",
         "    learning_rate      12  tpe seed 0  1          none  depth",
+        "      searches lr: float from 1e-05 to 0.01, log scale",
     ]
     assert _section(report.render(50, color=False), "  phases") == [
         "  phases",
         "    depth          2 trials  grid  1 at a time",
         "                   gpu none",
+        "      searches n_layers: 4, 8",
         "      grid order: configurations are shuffled by",
-        "      sampler.seed, not listed choice order.",
+        "      seed 0 (sampler.seed unset), not listed",
+        "      choice order.",
         "    learning_rate  12 trials  tpe seed 0",
         "                   1 at a time  gpu none",
         "                   inherits depth",
+        "      searches lr: float from 1e-05 to 0.01, log",
+        "      scale",
     ]
+
+
+@pytest.mark.parametrize(
+    ("seed", "note"),
+    [
+        (
+            None,
+            "      grid order: configurations are shuffled by seed 0 (sampler.seed unset), "
+            "not listed choice order.",
+        ),
+        (
+            7,
+            "      grid order: configurations are shuffled by sampler.seed, not listed choice order.",
+        ),
+    ],
+)
+def test_the_grid_order_note_names_the_seed_that_shuffles_the_grid(
+    tmp_path: Path, seed: int | None, note: str
+) -> None:
+    """A grid phase without ``sampler.seed`` is said to shuffle by seed 0, the order it runs in."""
+    phase = Phase(
+        name="depth",
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="grid", seed=seed),
+        search_space={"n_layers": CategoricalParam(type="categorical", choices=[4, 8])},
+    )
+    report = PlanReport(make_experiment(persistent=tmp_path, phases=[phase]), "validate")
+
+    assert note in _section(report.render(120, color=False), "  phases")
+
+
+@pytest.mark.parametrize(
+    ("param", "text"),
+    [
+        (
+            CategoricalParam(type="categorical", choices=["adamw", "sgd", True, None]),
+            "adamw, sgd, True, None",
+        ),
+        (
+            CategoricalParam(type="categorical", choices=[0.03, *(i / 1000 for i in range(1, 10))]),
+            "10 values from 0.001 to 0.03",
+        ),
+        (
+            CategoricalParam(type="categorical", choices=[f"v{i}" for i in range(9)]),
+            "9 choices: v0, v1, v2, …",
+        ),
+        (
+            FloatParam(type="float", low=0.0, high=0.5, step=0.1),
+            "float from 0 to 0.5, 6 values in steps of 0.1",
+        ),
+        (FloatParam(type="float", low=0.0, high=0.5), "float from 0 to 0.5"),
+        (IntParam(type="int", low=2, high=12), "int from 2 to 12, 11 values"),
+        (IntParam(type="int", low=2, high=12, step=2), "int from 2 to 12, 6 values in steps of 2"),
+    ],
+    ids=["choices", "many-numbers", "many-strings", "float-step", "float", "int", "int-step"],
+)
+def test_the_plan_names_what_each_searched_key_ranges_over(
+    tmp_path: Path, param: CategoricalParam | FloatParam | IntParam, text: str
+) -> None:
+    """validate and the dry run say what a phase searches: choices listed until the list grows long, a range by its bounds, scale and step, since the sampler picks the values."""
+    phase = Phase(
+        name="p",
+        n_trials=3,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": param},
+    )
+    report = PlanReport(make_experiment(persistent=tmp_path, phases=[phase]), "validate")
+
+    assert f"      searches x: {text}" in report.render(100, color=False)
 
 
 @pytest.mark.integration

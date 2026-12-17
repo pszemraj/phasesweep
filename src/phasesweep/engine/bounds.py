@@ -14,14 +14,16 @@ from collections.abc import Iterable, Mapping
 import optuna
 
 from phasesweep.config.models import Constraint, Experiment, Metric
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import (
     EARLIER_ATTEMPT_RESULT_ATTR,
     FAILURE_REASON_ATTR,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
+    _stopped_before_launch,
     constraint_attr,
 )
-from phasesweep.runtime.json import JsonObject, float_or_none
+from phasesweep.runtime.json import JsonObject, number_or_none
 
 
 def selection_bounds(metric: Metric, constraints: Iterable[Constraint]) -> JsonObject:
@@ -98,7 +100,7 @@ def recorded_constraints(
     return {
         constraint.name: value
         for constraint in experiment.constraints
-        if (value := float_or_none(trial.user_attrs.get(constraint_attr(constraint.name))))
+        if (value := number_or_none(trial.user_attrs.get(constraint_attr(constraint.name))))
         is not None
     }
 
@@ -119,6 +121,7 @@ def trial_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str
     """Give a trial's recorded failure, else its outcome cause, else notes on its measured result.
 
     The failure comes first because stale recovery can record a generic cause over a specific one.
+    A trial stopped before launch also says it never launched, whatever stopped it.
 
     :param optuna.trial.FrozenTrial trial: Trial to describe.
     :param Experiment experiment: Config supplying the current bounds.
@@ -126,11 +129,16 @@ def trial_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str
         when none applies.
     """
     failure = trial.user_attrs.get(FAILURE_REASON_ATTR)
+    cause: str | None
     if isinstance(failure, str) and failure:
-        return failure
-    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-    if outcome is not None and outcome.cause is not None:
-        return outcome.cause
+        cause = failure
+    else:
+        outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+        cause = None if outcome is None else outcome.cause
+    if _stopped_before_launch(trial, _experiment_dir(experiment)):
+        return "never launched" if cause is None else f"{cause}; never launched"
+    if cause is not None:
+        return cause
     if trial.state != optuna.trial.TrialState.COMPLETE:
         return None
     notes = []

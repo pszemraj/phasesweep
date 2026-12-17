@@ -9,9 +9,9 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from phasesweep.config.common import CONFIG_DIR_CONTEXT
+from phasesweep.config.common import CONFIG_DIR_CONTEXT, unshared
 from phasesweep.config.models import Experiment
-from phasesweep.config.reference import loc_to_path
+from phasesweep.config.reference import closest_for_unknown, loc_to_path
 from phasesweep.runtime.terminal import command_line
 
 
@@ -97,12 +97,64 @@ _StrictMappingLoader.add_constructor("tag:yaml.org,2002:str", _construct_str_str
 def load_yaml_document(text: str) -> object:
     """Parse one safe YAML document with unique keys and UTF-8-compatible strings.
 
+    Every config, snapshot and ``--set`` value is parsed here. ``--set`` edits the parsed mapping
+    in place before any model copies it, so the parse already holds no mapping or list at two
+    positions (:func:`~phasesweep.config.common.unshared`).
+
     :param str text: YAML document to parse.
     :raises yaml.YAMLError: Invalid YAML, duplicate keys, or non-UTF-8 strings.
-    :return object: Parsed YAML value.
+    :return object: Parsed YAML value, with no mapping or list at two positions.
     """
     value: object = yaml.load(text, Loader=_StrictMappingLoader)
-    return value
+    return unshared(value)
+
+
+def describe_yaml_error(exc: yaml.YAMLError, text: str) -> str:
+    """Describe a YAML parse failure by its problem and the line and column of each mark.
+
+    PyYAML's own text quotes the source lines around each mark, and a config line can hold a
+    credential, so the description is built from the problem and positions alone.
+
+    :param yaml.YAMLError exc: Failure raised by :func:`load_yaml_document`.
+    :param str text: The document that failed, which places an unprintable character.
+    :return str: ``context (line L, column C): problem (line L, column C)``, with quoting advice for an unquoted ``': '``; an unprintable character as its code and position; any other failure, which quotes no source line, keeps its own text.
+    """
+    if isinstance(exc, yaml.reader.ReaderError):
+        # PyYAML stores the offending code point as an int for text input.
+        position, code, reason = exc.position, exc.character, exc.reason
+        if isinstance(position, int) and isinstance(code, int) and isinstance(reason, str):
+            line = text.count("\n", 0, position)
+            column = position - text.rfind("\n", 0, position) - 1
+            return (
+                f"unacceptable character #x{code:04x}: {reason} "
+                f"(line {line + 1}, column {column + 1})"
+            )
+    if not isinstance(exc, yaml.MarkedYAMLError):
+        return str(exc)
+    problem_at = None if exc.problem_mark is None else _yaml_position(exc.problem_mark)
+    parts: list[str] = []
+    if exc.context:
+        context_at = None if exc.context_mark is None else _yaml_position(exc.context_mark)
+        # A context at the problem's own position is placed once, by the problem.
+        shown = context_at not in (None, problem_at)
+        parts.append(f"{exc.context} ({context_at})" if shown else exc.context)
+    if exc.problem:
+        parts.append(exc.problem if problem_at is None else f"{exc.problem} ({problem_at})")
+    hint = (
+        ". Quote text values containing ': ' with single or double quotes."
+        if exc.problem == "mapping values are not allowed here"
+        else ""
+    )
+    return ": ".join(parts) + hint
+
+
+def _yaml_position(mark: yaml.Mark) -> str:
+    """Name a YAML mark's one-based line and column.
+
+    :param yaml.Mark mark: Position PyYAML recorded for a parse failure.
+    :return str: ``line L, column C``.
+    """
+    return f"line {mark.line + 1}, column {mark.column + 1}"
 
 
 def load_yaml_mapping(text: str, source: str | Path) -> dict[object, object]:
@@ -116,17 +168,8 @@ def load_yaml_mapping(text: str, source: str | Path) -> dict[object, object]:
     try:
         data = load_yaml_document(text)
     except yaml.YAMLError as exc:
-        if isinstance(exc, yaml.MarkedYAMLError):
-            for mark in (exc.context_mark, exc.problem_mark):
-                if mark is not None:
-                    mark.name = str(source)
-        hint = (
-            " Quote text values containing ': ' with single or double quotes."
-            if isinstance(exc, yaml.MarkedYAMLError)
-            and exc.problem == "mapping values are not allowed here"
-            else ""
-        )
-        raise ConfigError(f"{source}: {exc}{hint}") from exc
+        # The parser's own text is left off the chain too: it quotes the source lines.
+        raise ConfigError(f"{source}: {describe_yaml_error(exc, text)}") from None
     if not isinstance(data, dict):
         raise ConfigError(f"{source}: top level must be a mapping.")
     return data
@@ -136,7 +179,7 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
     """Render one ``location: message`` line per error, without library URLs.
 
     :param ValidationError exc: Model validation failure.
-    :param bool hints: Append ``see: phasesweep explain KEY`` for the first three distinct documented config keys; only an :class:`Experiment` failure has such keys.
+    :param bool hints: Append a backticked ``phasesweep explain KEY`` command for the first three distinct documented config keys, and name the closest documented key for an unknown one; only an :class:`Experiment` failure has such keys.
     :return str: The error lines, then any hint lines.
     """
     lines: list[str] = []
@@ -146,11 +189,18 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
         message = error["msg"].removeprefix("Value error, ")
         if error["type"] == "finite_number":
             message = f"must be finite; got {error['input']!r}"
-        lines.append(f"{location}: {message}" if location else message)
         path = loc_to_path(error["loc"]) if hints else None
+        if hints and error["type"] == "extra_forbidden":
+            # An unknown key is usually a documented one written at the wrong level or misspelt,
+            # and its parent's entry does not say where it belongs.
+            suggestion = closest_for_unknown(error["loc"])
+            if suggestion is not None:
+                message = f"{message}; closest key: {suggestion}"
+                path = suggestion
+        lines.append(f"{location}: {message}" if location else message)
         if path is not None and path not in paths:
             paths.append(path)
-    return "\n".join([*lines, *(f"see: {command_line('explain', path)}" for path in paths[:3])])
+    return "\n".join([*lines, *(f"see: `{command_line('explain', path)}`" for path in paths[:3])])
 
 
 def load_experiment_bytes(

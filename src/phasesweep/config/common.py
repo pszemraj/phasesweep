@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Annotated, TypeAlias, TypeGuard
+from typing import Annotated, Literal, TypeAlias, TypeGuard
 from urllib.parse import SplitResult, urlunsplit
 
 from pydantic import (
@@ -13,6 +13,8 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    JsonValue,
+    SkipValidation,
     StrictBool,
     StrictFloat,
     StrictInt,
@@ -21,6 +23,8 @@ from pydantic import (
 )
 
 SAFE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+VisibleParamsPolicy: TypeAlias = Literal["all", "none"] | list[str]
 
 #: Validation-context key holding the absolute directory of the config file being loaded.
 CONFIG_DIR_CONTEXT = "config_dir"
@@ -116,6 +120,39 @@ ConfigFloat: TypeAlias = Annotated[
 
 #: Non-coercing JSON leaf scalars, which refuse booleans as integers and YAML dates.
 StrictJsonScalar: TypeAlias = StrictBool | StrictInt | StrictFloat | StrictStr | None
+
+
+def unshared(value: object, *, ancestors: frozenset[int] = frozenset()) -> object:
+    """Copy each mapping and list so no two positions of a config value hold one object.
+
+    PyYAML builds an alias, and every value a merge key ``<<`` copies, as the anchored object
+    itself, and a Python caller can put one dict at two keys. A consumer that copies the config
+    and edits one position would then edit the other too. YAML means an alias as a repeat of the
+    anchored values, which a copy at each position gives. A list or mapping that holds one of its
+    own ancestors stays as written, so validation refuses that recursive value by its position.
+
+    :param object value: A parsed YAML value or a value a caller passed to a config model.
+    :param frozenset[int] ancestors: Identities of the containers enclosing ``value``.
+    :return object: The value with fresh dicts and lists and the same keys and scalars.
+    """
+    if id(value) in ancestors:
+        return value
+    if isinstance(value, dict):
+        inner = ancestors | {id(value)}
+        return {key: unshared(item, ancestors=inner) for key, item in value.items()}
+    if isinstance(value, list):
+        inner = ancestors | {id(value)}
+        return [unshared(item, ancestors=inner) for item in value]
+    return value
+
+
+#: Trainer values by key, for ``trainer_config`` and a phase's ``fixed_overrides``. The values
+#: skip pydantic's JsonValue check, whose bare "not a valid JSON value" would refuse before the
+#: override-format validator names the key and the fix, so they would reach the model as the
+#: caller's own objects; the field holds copies that share no mapping or list instead.
+TrainerValues: TypeAlias = Annotated[
+    dict[str, SkipValidation[JsonValue]], BeforeValidator(unshared)
+]
 
 
 class _Frozen(BaseModel):

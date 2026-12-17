@@ -8,7 +8,7 @@ import json
 import os
 import stat
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
@@ -182,24 +182,58 @@ def _read_path(reader: ObjectiveExtractor | Gate) -> ReadPath | None:
     assert_never(reader)
 
 
-def read_paths(experiment: Experiment, phase: Phase) -> set[ReadPath]:
+def artifact_path(gate: Gate) -> str | None:
+    """Return the trainer path whose gate verdict can stand when the file or tree is gone.
+
+    Prune retains captured streams in the attempt directory, so a later gate can test them.
+
+    :param Gate gate: A configured phase gate.
+    :return str | None: The gate's trial-relative path, or ``None`` for streams and trackers.
+    """
+    path = _read_path(gate)
+    if path is None or is_captured_stream(path.relative):
+        return None
+    return path.relative
+
+
+def trial_read_paths(readers: Iterable[ObjectiveExtractor | Gate]) -> set[ReadPath]:
+    """Collect the paths read from the trial directory, excluding captured attempt logs.
+
+    :param Iterable[ObjectiveExtractor | Gate] readers: The extractors or gates to inspect.
+    :return set[ReadPath]: Trial paths with the way each is read.
+    """
+    paths = (_read_path(reader) for reader in readers)
+    return {path for path in paths if path is not None and not is_captured_stream(path.relative)}
+
+
+def read_paths(
+    experiment: Experiment, phase: Phase | None, *, objective_envelope: bool = True
+) -> set[ReadPath]:
     """Collect every trial-directory path the configured readers and the phase's gates read.
 
     Captured streams are left out, since they live in the attempt directory.
 
     :param Experiment experiment: Metric, constraints and observations.
-    :param Phase phase: Gates of the phase the attempt runs in.
+    :param Phase | None phase: Phase supplying gates, or None when checking gate verdicts separately.
+    :param bool objective_envelope: Include a ``json_envelope`` metric's path, defaults to True.
+        A re-read takes the objective's envelope from where the producing config's
+        ``report_objective`` wrote it, whatever path this config names; a constraint or
+        observation envelope is read at its own path.
     :return set[ReadPath]: The distinct paths with how each is read; a path two readers read
         differently appears once per kind.
     """
-    readers = [
-        experiment.metric.extractor,
+    metric = experiment.metric.extractor
+    readers: list[ObjectiveExtractor | Gate] = [
+        *(
+            ()
+            if isinstance(metric, JsonEnvelopeExtractor) and not objective_envelope
+            else (metric,)
+        ),
         *(constraint.extractor for constraint in experiment.constraints),
         *(observation.extractor for observation in experiment.observe),
-        *phase.gates,
+        *(phase.gates if phase is not None else ()),
     ]
-    paths = (_read_path(reader) for reader in readers)
-    return {path for path in paths if path is not None and not is_captured_stream(path.relative)}
+    return trial_read_paths(readers)
 
 
 def write_evidence_baseline(

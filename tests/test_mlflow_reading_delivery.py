@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,12 +11,13 @@ from types import SimpleNamespace
 import pytest
 
 from phasesweep.config.models import Experiment
+from phasesweep.engine.errors import TrackingTargetUnavailableError
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
-from phasesweep.tracking.mlflow import OperationUnavailableError, _publish
+from phasesweep.tracking.mlflow import OperationRejectedError, OperationUnavailableError, _publish
 from phasesweep.tracking.session import summary_binding_path
 from tests.conftest import write_experiment_config
 from tests.mcp_helpers import make_mcp_app, stage_dead_run, write_run_status, write_srv_catalog
@@ -211,14 +213,36 @@ def test_the_winner_tag_moves_with_the_newest_reading(
 
 
 @pytest.mark.integration
-def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True])
+def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monkeypatch, expired):
     """A reread sends its objective, its winner tag and its own summary run without a launch."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
     uploads.clear()
     reports: list[TerminalReport] = []
     experiment = Experiment.model_validate(config)
+    respond = session.request_operation
+    actions: list[str] = []
+
+    def timeout_then_miss(request: JsonObject, **kwargs: object) -> JsonObject:
+        if request["action"] in ("create", "find"):
+            actions.append(str(request["action"]))
+            if actions == ["create"]:
+                raise TimeoutError("summary creation timed out")
+            if request["action"] == "find":
+                return {"found": False}
+        return respond(request, **kwargs)
+
+    if expired:
+        monkeypatch.setattr(session, "request_operation", timeout_then_miss)
     assert run_experiment(experiment, terminal_callback=reports.append)["depth"].metric == 3.0
     generation = reports[0].generation_id
+    if expired:
+        [intent] = session.pending_creation_records(experiment, generation)
+        os.utime(intent, (0, 0))
+        assert publication.sync_tracking(experiment, generation)["pending"] == 0
+        assert not intent.exists()
+        assert actions.count("create") == 2
+        assert actions[-2:] == ["find", "create"]
 
     sent = {upload["name"]: upload for upload in uploads}
     assert sent[f"attempt-{attempt}"]["projection"]["metrics"]["phasesweep.objective"] == 3.0
@@ -227,6 +251,65 @@ def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monke
     assert sent["generation"]["binding"]["generation_id"] == generation
     assert summary_binding_path(experiment, generation).is_file()
     assert publication.delivery_counts(experiment).pending == 0
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failure", ["missing-selector", "different-experiment", "no-answer"])
+def test_sync_checks_the_target_before_binding_a_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A refused summary target blocks the entire send and a silent target leaves it pending."""
+    config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
+    experiment = Experiment.model_validate(config)
+    generation = "a" * 32
+    with monkeypatch.context() as stopped:
+        stopped.setattr(publication, "deliver_closeout", lambda *args, **kwargs: None)
+        assert run_experiment(experiment, generation_id=generation)["depth"].attempt_id == attempt
+    assert not summary_binding_path(experiment, generation).exists()
+
+    assert experiment.mlflow is not None
+    other = experiment.model_copy(
+        update={"mlflow": experiment.mlflow.model_copy(update={"experiment_name": "other"})}
+    )
+    uploads.clear()
+    actions: list[str] = []
+    respond = session.request_operation
+
+    def check_target(request: JsonObject, **kwargs: object) -> JsonObject:
+        actions.append(str(request["action"]))
+        if request["action"] != "resolve":
+            return respond(request, **kwargs)
+        if failure == "missing-selector":
+            raise OperationRejectedError("MLflow experiment is missing or deleted.")
+        if failure == "no-answer":
+            raise OperationUnavailableError("MLflow did not answer.")
+        return {"experiment_id": "2", "witness_found": True}
+
+    with monkeypatch.context() as target:
+        target.setattr(session, "request_operation", check_target)
+        tally = session.DeliveryTally()
+        if failure == "no-answer":
+            counts = publication.sync_tracking(experiment, generation, tally=tally)
+            assert counts["pending"] > 0 and counts["delivered"] == 0
+            assert tally.unanswered is not None and "MLflow did not answer" in tally.unanswered
+        else:
+            match = (
+                "experiment is missing or deleted"
+                if failure == "missing-selector"
+                else "resolves to experiment 2"
+            )
+            with pytest.raises(TrackingTargetUnavailableError, match=match) as refused:
+                publication.sync_tracking(other, generation, tally=tally)
+            assert refused.value.remediation is not None
+            assert "mlflow.experiment_id: '1'" in refused.value.remediation
+
+    assert actions == ["resolve"]
+    assert uploads == []
+    assert not summary_binding_path(experiment, generation).exists()
+
+    assert publication.sync_tracking(experiment, generation)["pending"] == 0
+    assert any(record["name"] == f"attempt-{attempt}" for record in uploads)
+    assert summary_binding_path(experiment, generation).is_file()
 
 
 @pytest.mark.integration

@@ -474,8 +474,15 @@ def test_the_real_client_reads_the_history_index_with_the_summary(tmp_path, monk
     clients: list[object] = []
     responses = iter(
         [
-            {"state": "finished", "summaryMetrics": "{}", "historyKeys": _history_index(3)},
+            # The client names the run in the error for a field the service left out.
             {
+                "name": "opener",
+                "state": "finished",
+                "summaryMetrics": "{}",
+                "historyKeys": _history_index(3),
+            },
+            {
+                "name": "opener",
                 "state": "finished",
                 "summaryMetrics": json.dumps({"_step": 3, _KEY: 0.1}),
                 "historyKeys": _history_index(3),

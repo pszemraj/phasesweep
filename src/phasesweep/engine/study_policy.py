@@ -13,7 +13,12 @@ from typing import Literal, NamedTuple, TypedDict
 
 import optuna
 
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import (
+    BASE_INHERITED_ENV,
+    Experiment,
+    Phase,
+    looks_like_credential,
+)
 from phasesweep.config.search import (
     drawn_cells,
     draws_whole_groups,
@@ -72,6 +77,8 @@ from phasesweep.engine.state import (
     _malformed_record,
     _ParsedTrialOutcome,
     _recorded_identity,
+    _rerun_source,
+    _stopped_before_launch,
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
@@ -101,7 +108,7 @@ from phasesweep.formats import (
 )
 from phasesweep.runtime.json import JsonObject, json_map, versioned_object
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
-from phasesweep.runtime.terminal import plural
+from phasesweep.runtime.terminal import plural, shell_word
 
 if typing.TYPE_CHECKING:
     from phasesweep.engine.reread import AdoptionPlan
@@ -578,7 +585,10 @@ def _validate_study_direction(
 
 
 def _accepted_trial_target(study: optuna.Study) -> int:
-    """Return the target a study's run accepted or its finished trials already hold.
+    """Return the target a study's last launch ran toward, or more where its records hold more.
+
+    A failure streak that only the current limit or bounds make an abort stopped at this target,
+    and a config snapshot that covers it supplies a reading's bounds to prune.
 
     :param optuna.Study study: Study whose accepted trial target is read.
     :return int: The largest of the stored target attr, the recovery target and the finished count.
@@ -592,28 +602,54 @@ def _accepted_trial_target(study: optuna.Study) -> int:
     return max(stored or 0, finished, 0 if recovery is None else recovery.trial_target)
 
 
-def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
+def _trial_target_floor(study: optuna.Study, experiment: Experiment) -> tuple[int, str]:
+    """Return the lowest ``n_trials`` the study's recorded state allows, and the reason.
+
+    Finished trials stand, and so do the targets a recorded decision was taken at: the raised
+    target that resumed the phase past an abort, and the target a standing abort stopped at,
+    which only a higher one retires. A target a launch accepted but never reached records no
+    decision, so a run after an interruption may lower it.
+
+    :param optuna.Study study: Study whose recorded state is read.
+    :param Experiment experiment: Config whose bounds judge whether a recorded streak abort stands.
+    :return tuple[int, str]: The floor and what holds it, worded to follow the phase name.
+    :raises StudySchemaMismatchError: The recovery record or the recorded outcomes are malformed.
+    """
+    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
+    floors = [(finished, f"already has {plural(finished, 'finished trial')}")]
+    recovery = _load_recovery_record(study)
+    if recovery is not None:
+        raised = recovery.trial_target
+        floors.append((raised, f"continued past an abort when n_trials was raised to {raised}"))
+    abort = _load_phase_policy_state(study, experiment).abort
+    if abort is not None and isinstance(stopped := abort["trial_target"], int):
+        floors.append((stopped, f"aborted at n_trials={stopped}"))
+    # On a tie the finished count is the reason given: it is the one that cannot change.
+    return max(floors, key=lambda floor: floor[0])
+
+
+def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experiment) -> None:
     """Reject a target the study's durable state does not allow.
 
-    :param optuna.Study study: Existing study whose accepted target is checked.
+    :param optuna.Study study: Existing study whose recorded target floor is checked.
     :param Phase phase: Phase config supplying the requested ``n_trials`` target.
-    :raises TrialTargetRefusedError: The target is too low for the accepted budget or the grid,
-        or too high for a fixed configuration or grid.
+    :param Experiment experiment: Config whose bounds judge the recorded abort.
+    :raises TrialTargetRefusedError: The target is below the recorded floor or too low for the
+        grid, or too high for a fixed configuration or grid.
     """
-    accepted = _accepted_trial_target(study)
+    floor, reason = _trial_target_floor(study, experiment)
     name = phase.name
-    if phase.n_trials < accepted:
+    if phase.n_trials < floor:
         raise TrialTargetRefusedError(
-            f"Phase {name!r} has already accepted a target of "
-            f"{plural(accepted, 'finished trial')}; the config requests {phase.n_trials}.",
-            remediation=f"Set phases[{name}].n_trials to at least {accepted}.",
+            f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}.",
+            remediation=f"Set phases[{name}].n_trials to at least {floor}.",
             phase=name,
-            n_trials_at_least=accepted,
+            n_trials_at_least=floor,
         )
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     refusal = trial_target_refusal(
-        phase, finished=finished, measured=len(_measured_draw_positions(trials)), accepted=accepted
+        phase, finished=finished, measured=len(_measured_draw_positions(trials)), floor=floor
     )
     if refusal is not None:
         raise target_above_ceiling(refusal, name)
@@ -661,7 +697,7 @@ def _validate_recorded_adoption_target(
         siblings,
         study_name=study.study_name,
     )
-    _validate_trial_target(study if plan is None else plan.failed, phase)
+    _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
     return plan
 
 
@@ -800,21 +836,58 @@ def _scheduled_reruns(
     return [*sources, *_failed_draws(trials)[:slots]]
 
 
-def _pending_rerun_count(study: optuna.Study, phase: Phase | None) -> int:
-    """Count the reruns a phase's next run launches, queued and scheduled.
+def _rerun_slots(
+    trials: Sequence[optuna.trial.FrozenTrial], phase: Phase | None
+) -> list[optuna.trial.FrozenTrial]:
+    """Return the rows whose reruns a phase's next run launches, in launch order.
+
+    As in :func:`phasesweep.engine.reread.next_slot`, queued reruns launch first in trial-number
+    order, then the reruns :func:`_scheduled_reruns` owes, and each spends one trial of the
+    target. A rerun past the remaining target stays queued or owed until a raised target
+    reaches it.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
+    :param Phase | None phase: Phase whose remaining target bounds the slots and may retry a
+        failed fixed trial or grid cell, or ``None`` for every interrupted trial owed a rerun.
+    :return list[optuna.trial.FrozenTrial]: Each queued WAITING rerun, then each source owed one.
+    """
+    queued = [
+        trial
+        for trial in trials
+        if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
+    ]
+    slots = [*queued, *_scheduled_reruns(trials, phase, after_undrawn=True)]
+    if phase is None:
+        return slots
+    return slots[: max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))]
+
+
+def _pending_rerun_count(
+    study: optuna.Study, phase: Phase | None, *, named_in: Path | None = None
+) -> int:
+    """Count the reruns a phase's next run launches, from the slots :func:`_rerun_slots` gives.
 
     :param optuna.Study study: Study holding the trials and grid history.
-    :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell,
-        or ``None`` to count interrupted trials only.
+    :param Phase | None phase: Phase whose remaining target bounds the count and may retry a
+        failed fixed trial or grid cell, or ``None`` to count every interrupted trial owed a
+        rerun.
+    :param Path | None named_in: The artifact root where the tree is now, to count only the
+        reruns reports name as reruns, leaving out the slots of trials stopped before launch,
+        which run as ordinary trials; defaults to None, every slot the budget holds for a rerun.
     :return int: Reruns the next run that reaches the phase launches.
     """
     trials = study.get_trials(deepcopy=False)
-    waiting = sum(
+    by_number = {trial.number: trial for trial in trials}
+    return sum(
         1
-        for trial in trials
-        if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
+        for row in _rerun_slots(trials, phase)
+        if named_in is None
+        or _rerun_source(by_number, row, named_in) is not None
+        or (
+            row.state != optuna.trial.TrialState.WAITING
+            and not _stopped_before_launch(row, named_in)
+        )
     )
-    return waiting + len(_scheduled_reruns(trials, phase, after_undrawn=True))
 
 
 def _settled_trial_count(study: optuna.Study) -> int:
@@ -1072,14 +1145,16 @@ def _recovery_advice(
     )
 
 
-def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[tuple[int, int]]:
+def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     """Queue WAITING reruns for interrupted trials and the grid retries a raised target permits.
 
     :param optuna.Study study: Study about to allocate work.
     :param Phase | None phase: Phase whose target above grid cardinality may retry failed cells.
-    :return list[tuple[int, int]]: ``(source, rerun)`` trial numbers, interrupted sources first.
+    :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
-    sources = _scheduled_reruns(study.get_trials(deepcopy=False), phase)
+    trials = study.get_trials(deepcopy=False)
+    sources = _scheduled_reruns(trials, phase)
+    first = len(trials)
     for source in sources:
         study.add_trial(
             optuna.trial.create_trial(
@@ -1092,12 +1167,7 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[tuple[int, 
         )
     if not sources:
         return []
-    reruns = {
-        trial.user_attrs[RERUN_OF_ATTR]: trial.number
-        for trial in study.get_trials(deepcopy=False)
-        if RERUN_OF_ATTR in trial.user_attrs
-    }
-    return [(source.number, reruns[source.number]) for source in sources]
+    return [trial.number for trial in study.get_trials(deepcopy=False)[first:]]
 
 
 def _trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> str | None:
@@ -1124,13 +1194,14 @@ _NO_RECORDED_ENVIRONMENT = (
 )
 
 
-def _environment_entries(old: dict[str, str], new: dict[str, str]) -> dict[str, str]:
+def _environment_entries(old: Mapping[str, str], new: Mapping[str, str]) -> dict[str, str]:
     """Describe each tracked environment change by variable name.
 
-    Search paths show only the entries that differ.
+    Search paths show only the entries that differ. A name that looks like a credential is named
+    without either value, since the text reaches terminals, logs and agent transcripts.
 
-    :param dict[str, str] old: Mapping a trial of the other cohort recorded.
-    :param dict[str, str] new: Mapping this invocation composes.
+    :param Mapping[str, str] old: Mapping a trial of the other cohort recorded.
+    :param Mapping[str, str] new: Mapping this invocation composes.
     :return dict[str, str]: Changed variables, then added ones, then removed ones.
     """
     changes = {}
@@ -1138,14 +1209,24 @@ def _environment_entries(old: dict[str, str], new: dict[str, str]) -> dict[str, 
         before, after = old[name], new[name]
         if before == after:
             continue
-        if _is_search_path(name):
+        if looks_like_credential(name):
+            changes[name] = f"{name} changed"
+        elif _is_search_path(name):
             changes[name] = f"{name}: {_path_list_difference(before, after)}"
         else:
             changes[name] = f"{name} {_render_value(before)} -> {_render_value(after)}"
     for name in sorted(new.keys() - old.keys()):
-        changes[name] = f"added {name}={_render_value(new[name])}"
+        changes[name] = (
+            f"added {name}"
+            if looks_like_credential(name)
+            else f"added {name}={_render_value(new[name])}"
+        )
     for name in sorted(old.keys() - new.keys()):
-        changes[name] = f"removed {name} (was {_render_value(old[name])})"
+        changes[name] = (
+            f"removed {name}"
+            if looks_like_credential(name)
+            else f"removed {name} (was {_render_value(old[name])})"
+        )
     return changes
 
 
@@ -1173,61 +1254,179 @@ def _path_list_difference(before: str, after: str) -> str:
     return "; ".join(parts)
 
 
+@dataclass(frozen=True)
+class _EnvironmentChange:
+    """What differs between a recorded trainer environment and this invocation's, and what gets the recorded one back.
+
+    A credential-looking name's value is never carried, so no step can print it.
+    """
+
+    #: The differences, as one sentence.
+    description: str
+    #: Recorded values a run needs again, by name; never a credential-looking name's.
+    restore: dict[str, str]
+    #: Names the recorded environment lacks, to unset; never a credential-looking or base name.
+    unset: tuple[str, ...]
+    #: Recorded names the current config no longer compares, which it must list again.
+    list_again: tuple[str, ...]
+    #: Base names the recorded environment lacks: the trainer received them uncompared, so
+    #: unsetting one would change what it runs with, and listing it is what to undo.
+    stop_listing: tuple[str, ...]
+    #: Credential-looking names that differ, which pass-through ends the comparison of.
+    credentials: tuple[str, ...]
+
+    @property
+    def named(self) -> bool:
+        """Say whether a recorded mapping named any difference a step can act on.
+
+        :return bool: Whether any name differs.
+        """
+        return bool(
+            self.restore or self.unset or self.list_again or self.stop_listing or self.credentials
+        )
+
+
+_NO_ENVIRONMENT_CHANGE = _EnvironmentChange(_NO_RECORDED_ENVIRONMENT, {}, (), (), (), ())
+
+
 def _environment_difference(
     current: EnvironmentIdentity, trials: Sequence[optuna.trial.FrozenTrial]
-) -> tuple[str, list[str], list[str]]:
+) -> _EnvironmentChange:
     """Show what differs between this invocation's environment and another cohort's trial.
 
-    Compares the tracked mapping against the latest of ``trials`` that recorded one.
+    Compares the tracked mapping against the latest of ``trials`` that recorded one, leaving out
+    the names the current config passes through.
 
     :param EnvironmentIdentity current: Environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] trials: Trials from other cohorts, oldest first.
-    :return tuple[str, list[str], list[str]]: A sentence of the differences, the names to
-        restore, and the added names to unset; both lists are empty without a recorded mapping.
+    :return _EnvironmentChange: The differences and the steps' names; no name without a
+        recorded mapping.
     """
     for trial in reversed(trials):
-        recorded = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
-        if recorded is None:
+        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
+        if mapping is None:
             continue
+        recorded = current.comparable(mapping)
         changes = _environment_entries(recorded, current.tracked)
         if changes:
-            restore = [name for name in changes if name in recorded]
-            unset = [name for name in changes if name not in recorded]
-            description = capped_listing(list(changes.values()))
-            return f"Compared with trial {trial.number}: {description}.", restore, unset
-    return _NO_RECORDED_ENVIRONMENT, [], []
+            credentials = tuple(name for name in changes if looks_like_credential(name))
+            plain = [name for name in changes if name not in credentials]
+            added = [name for name in plain if name not in recorded]
+            return _EnvironmentChange(
+                description=f"Compared with trial {trial.number}: "
+                f"{capped_listing(list(changes.values()))}.",
+                restore={name: recorded[name] for name in plain if name in recorded},
+                unset=tuple(name for name in added if name not in BASE_INHERITED_ENV),
+                list_again=tuple(
+                    name for name in plain if name in recorded and name not in current.compared
+                ),
+                stop_listing=tuple(name for name in added if name in BASE_INHERITED_ENV),
+                credentials=credentials,
+            )
+    return _NO_ENVIRONMENT_CHANGE
 
 
-def _environment_cohort_remediation(restore: Sequence[str], unset: Sequence[str]) -> str:
+def _listed_names(names: Sequence[str]) -> str:
+    """Join variable names, each in backticks.
+
+    :param Sequence[str] names: The names.
+    :return str: Such as ```PATH`, `HOME```.
+    """
+    return ", ".join(f"`{name}`" for name in names)
+
+
+def _recorded_environment_step(change: _EnvironmentChange, purpose: str) -> str:
+    """Name the config edit and run that get a recorded trainer environment back.
+
+    The difference names only the entries of a search path that differ, so the command prefix
+    carries each recorded value whole and uses ``env -u`` to remove newly added variables. A
+    credential-looking name is moved to pass-through instead, which needs no value, and a name
+    the config listed or unlisted is listed again or no longer.
+
+    :param _EnvironmentChange change: The difference, with at least one name.
+    :param str purpose: What that run achieves, such as ``to continue this study``.
+    :return str: Such as ``Run with the recorded `PATH` to continue this study (prefix the
+        command with `env PATH=/opt/venv/bin:/usr/bin`)``.
+    """
+    actions = []
+    if change.credentials:
+        actions.append(f"move {_listed_names(change.credentials)} to execution.passthrough_env")
+    if change.list_again:
+        actions.append(f"list {_listed_names(change.list_again)} in execution.inherit_env again")
+    if change.stop_listing:
+        actions.append(
+            f"stop listing {_listed_names(change.stop_listing)} in execution.inherit_env"
+        )
+    parts = []
+    if change.restore:
+        parts.append(f"with the recorded {_listed_names(list(change.restore))}")
+    if change.unset:
+        parts.append(f"without {_listed_names(change.unset)}")
+    if parts:
+        actions.append(f"run {' and '.join(parts)}")
+    joined = " and ".join([", ".join(actions[:-1]), actions[-1]] if len(actions) > 1 else actions)
+    step = f"{joined[:1].upper()}{joined[1:]} {purpose}"
+    if not parts:
+        return step
+    # The process environment permits names such as TRAIN.MODE that a shell cannot assign.
+    prefix = ["env"]
+    for name in change.unset:
+        prefix.extend(("-u", shell_word(name)))
+    if any(name.startswith("-") for name in change.restore):
+        prefix.append("--")
+    prefix.extend(shell_word(f"{name}={value}") for name, value in change.restore.items())
+    return f"{step} (prefix the command with `{' '.join(prefix)}`)"
+
+
+def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
     """Name the way back to a study's recorded environment, or the way out of it.
 
-    :param Sequence[str] restore: Variables whose recorded value the run needs again.
-    :param Sequence[str] unset: Variables the recorded environment lacks.
+    :param _EnvironmentChange change: The difference from the recorded environment.
     :return str: The step that continues the study and the one that starts a fresh study.
     """
-    if restore or unset:
-        parts = []
-        if restore:
-            parts.append("with the recorded " + ", ".join(f"`{name}`" for name in restore))
-        if unset:
-            parts.append("without " + ", ".join(f"`{name}`" for name in unset))
-        way_back = f"Run {' and '.join(parts)} to continue this study"
-    else:
-        way_back = "Run in the environment that created this study to continue it"
-    return f"{way_back}, or {FRESH_STUDY}."
+    way_back = (
+        _recorded_environment_step(change, "to continue this study")
+        if change.named
+        else "Run in the environment that created this study to continue it"
+    )
+    # A variable the trials ran without, as when inherit_env newly lists it, may be one the
+    # trainer now needs; pass-through hands it over without comparing it.
+    hand_over = (
+        f"move {_listed_names(change.unset)} to execution.passthrough_env if "
+        f"{'its value does' if len(change.unset) == 1 else 'their values do'} not change "
+        "results, "
+        if change.unset
+        else ""
+    )
+    return f"{way_back}, {hand_over}or {FRESH_STUDY}."
 
 
-def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdentity) -> None:
+def _validate_environment_cohort(
+    study: optuna.Study,
+    current: EnvironmentIdentity,
+    later: Sequence[optuna.trial.FrozenTrial] = (),
+) -> None:
     """Refuse to allocate into a different or unknown environment cohort.
+
+    Each trial is compared as the current config would compare it: names the config passes
+    through are left out of the recorded mapping, which a trial that never launched shares
+    with any trial recorded under the same digest.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
+    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort.
     """
-    trials = study.get_trials(deepcopy=False)
+    trials = [*study.get_trials(deepcopy=False), *later]
     if not trials:
         return
+    mappings: dict[str, dict[str, str]] = {}
+    for trial in trials:
+        digest = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
+        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
+        if isinstance(digest, str) and mapping is not None:
+            mappings[digest] = mapping
     missing: list[int] = []
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
@@ -1236,6 +1435,9 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
         if environment is None:
             missing.append(trial.number)
             continue
+        mapping = mappings.get(environment)
+        if mapping is not None:
+            environment = current.comparable_digest(mapping)
         recorded.add(environment)
         if environment != current.digest:
             elsewhere.append(trial)
@@ -1245,18 +1447,37 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
             f"semantic trainer-environment identity: {missing}.",
         )
     if recorded != {current.digest}:
-        difference, restore, unset = _environment_difference(current, elsewhere)
+        # A name tracked for only some trials cannot be restored by listing or unlisting it.
+        # Either choice would still disagree with one of the recorded environments.
+        if len(recorded) > 1 and mappings:
+            first, *others = (current.comparable(values) for values in mappings.values())
+            mixed = sorted(
+                {name for other in others for name in _environment_entries(first, other)}
+            )
+            if mixed:
+                names = _listed_names(mixed)
+                raise StudyFingerprintMismatchError(
+                    f"Study {study.study_name!r} has trials with different recorded trainer "
+                    f"environments for {names}.",
+                    action=OperatorAction.FIX_CONFIG,
+                    remediation=(
+                        f"Move {names} to execution.passthrough_env if "
+                        f"{'its value does' if len(mixed) == 1 else 'their values do'} not "
+                        f"change results, or {FRESH_STUDY}."
+                    ),
+                )
+        change = _environment_difference(current, elsewhere)
         cohorts = (
             ""
-            if restore or unset
+            if change.named
             else f" ({', '.join(sorted(short_digest(digest) for digest in recorded))}; this run "
             f"composes {short_digest(current.digest)})"
         )
         raise StudyFingerprintMismatchError(
             f"Study {study.study_name!r} ran its trials under a different trainer "
-            f"environment{cohorts}. {difference}",
+            f"environment{cohorts}. {change.description}",
             action=OperatorAction.FIX_CONFIG,
-            remediation=_environment_cohort_remediation(restore, unset),
+            remediation=_environment_cohort_remediation(change),
         )
 
 
@@ -1345,12 +1566,19 @@ _SHELL_OWN_WORDS = frozenset(
 _PLAIN_PROGRAM = re.compile(r"[A-Za-z0-9_./+-]+")
 
 
-def _require_launch_target(experiment: Experiment, *, path: str | None = None) -> None:
+def _require_launch_target(
+    experiment: Experiment,
+    *,
+    current: EnvironmentIdentity | None = None,
+    recorded: Sequence[optuna.Study] = (),
+) -> None:
     """Refuse a trainer directory that does not exist or a trial program the shell cannot run.
 
     :param Experiment experiment: Experiment whose ``execution.cwd`` and trial command are checked.
-    :param str | None path: ``PATH`` the trainer receives, or ``None`` to judge only a program
-        written with a ``/``.
+    :param EnvironmentIdentity | None current: The trainer environment, whose ``PATH`` a plain
+        program is looked up on, or ``None`` to judge only a program written with a ``/``.
+    :param Sequence[optuna.Study] recorded: This experiment's existing studies, whose trials'
+        recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
     :raises LaunchEnvironmentError: The trainer directory or plain program is known unavailable.
     """
     try:
@@ -1374,9 +1602,12 @@ def _require_launch_target(experiment: Experiment, *, path: str | None = None) -
         return
     refusal = _trial_program_refusal(
         experiment.trial_command,
-        path=path,
+        path=None if current is None else current.values.get("PATH"),
         cwd=cwd,
         path_from_config="PATH" in experiment.env,
+        recorded=(
+            None if current is None or not recorded else _recorded_environment(current, recorded)
+        ),
     )
     if refusal is not None:
         message, remediation = refusal
@@ -1397,18 +1628,55 @@ def _is_executable_file(path: Path) -> bool | None:
         return None
 
 
+def _recorded_environment(
+    current: EnvironmentIdentity, studies: Sequence[optuna.Study]
+) -> _EnvironmentChange:
+    """Return what gets the latest differing environment the studies' trials recorded back.
+
+    :param EnvironmentIdentity current: The environment this invocation composes.
+    :param Sequence[optuna.Study] studies: Existing studies of the experiment, in phase order.
+    :return _EnvironmentChange: The difference; it names nothing when every recorded
+        environment matches.
+    """
+    trials = [trial for study in studies for trial in study.get_trials(deepcopy=False)]
+    return _environment_difference(current, trials)
+
+
+def _on_path(program: str, path: str, cwd: Path) -> bool:
+    """Say whether a plain program may be found on a search path.
+
+    :param str program: Program name without a ``/``.
+    :param str path: The search path, entries joined by :data:`os.pathsep`.
+    :param Path cwd: Directory relative entries resolve against.
+    :return bool: ``False`` only when every entry lacks an executable of that name.
+    """
+    return any(
+        _is_executable_file(cwd / entry / program) is not False for entry in path.split(os.pathsep)
+    )
+
+
 def _trial_program_refusal(
-    command: str, *, path: str | None, cwd: Path, path_from_config: bool = False
+    command: str,
+    *,
+    path: str | None,
+    cwd: Path,
+    path_from_config: bool = False,
+    recorded: _EnvironmentChange | None = None,
 ) -> tuple[str, str] | None:
     """Judge whether the shell that runs a trial command can find its program.
 
-    Commands with substitution, assignments or other control flow are left to the shell.
+    Commands with substitution, assignments or other control flow are left to the shell. When
+    PATH comes from the launching shell and the trials recorded a PATH, which they do only when
+    ``execution.inherit_env`` lists it, and that PATH has the missing program, offer the
+    recorded environment as the first remedy.
 
     :param str command: The trial command template.
     :param str | None path: ``PATH`` the trainer receives, or ``None`` to judge only a program
         written with a ``/``.
     :param Path cwd: Directory the trainer starts in, which relative paths resolve against.
     :param bool path_from_config: Whether the config's ``env`` sets ``PATH``.
+    :param _EnvironmentChange | None recorded: The difference from the latest recorded
+        environment (:func:`_recorded_environment`), or ``None`` without a study.
     :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when found or unjudgeable.
     """
     text = command
@@ -1433,31 +1701,41 @@ def _trial_program_refusal(
             f"The trial command's program {where}, which is not an executable file.",
             f"Correct {program!r} in trial_command, or make {resolved} an executable file.",
         )
-    if path is None:
-        return None
-    if any(
-        _is_executable_file(cwd / entry / program) is not False for entry in path.split(os.pathsep)
-    ):
+    if path is None or _on_path(program, path, cwd):
         return None
     source = (
         "the PATH the config's `env` sets"
         if path_from_config
         else "the PATH PhaseSweep is launched with"
     )
-    return (
-        f"The trial command's program {program!r} is not on the trainer's PATH.",
-        f"Put {program!r} on {source}.",
-    )
+    missing = f"The trial command's program {program!r} is not on the trainer's PATH"
+    if not path_from_config and recorded is not None:
+        earlier = recorded.restore.get("PATH")
+        if earlier is not None and _on_path(program, earlier, cwd):
+            step = _recorded_environment_step(recorded, "to continue this experiment")
+            return (
+                f"{missing}, but is on the `PATH` this experiment's trials ran under.",
+                f"{step}, or put {program!r} on {source}.",
+            )
+    return f"{missing}.", f"Put {program!r} on {source}."
 
 
 def _launch_preflight(
-    experiment: Experiment, phase_name: str, study: optuna.Study | None
+    experiment: Experiment,
+    phase_name: str,
+    study: optuna.Study | None,
+    *,
+    recorded: Sequence[optuna.Study] = (),
+    later: Sequence[optuna.trial.FrozenTrial] = (),
 ) -> EnvironmentIdentity:
     """Refuse a phase launch whose trials could not start, before any trial is allocated.
 
     :param Experiment experiment: Experiment supplying the trainer environment and command.
     :param str phase_name: Phase about to allocate trials.
     :param optuna.Study | None study: The phase's existing study, or ``None`` when it has none.
+    :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
+        recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
+    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials projected after the first launch.
     :return EnvironmentIdentity: The trainer environment the phase launches with.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: The study's trials ran under another environment.
@@ -1465,8 +1743,8 @@ def _launch_preflight(
     """
     identity = _environment_identity(experiment, phase_name)
     if study is not None:
-        _validate_environment_cohort(study, identity)
-    _require_launch_target(experiment, path=identity.values.get("PATH"))
+        _validate_environment_cohort(study, identity, later)
+    _require_launch_target(experiment, current=identity, recorded=recorded)
     return identity
 
 
@@ -1521,8 +1799,14 @@ def _reached_study_refusals(
                 else min(plan.launches) > 0
             )
             if needs_new_trials:
-                _launch_preflight(experiment, phase.name, study if plan is None else plan.complete)
-            _validate_selection_evidence(experiment, {phase.name: study})
+                _launch_preflight(
+                    experiment,
+                    phase.name,
+                    study if plan is None else plan.complete,
+                    later=() if plan is None else plan.later,
+                )
+            # The phase's own check notes pruned trials, from the study it selects from.
+            _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=False)
             if preview_plans is not None and plan is not None:
                 preview_plans[study.study_name] = plan
         except Exception as exc:

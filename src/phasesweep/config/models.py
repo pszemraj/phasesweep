@@ -12,8 +12,6 @@ from typing import Annotated, Literal, Self
 
 from pydantic import (
     Field,
-    JsonValue,
-    SkipValidation,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -23,6 +21,7 @@ from phasesweep.config.common import (
     ConfigFloat,
     ConfigInt,
     ConfigPath,
+    TrainerValues,
     _find_prefix_collisions,
     _Frozen,
     _validate_safe_name,
@@ -81,7 +80,7 @@ from phasesweep.runtime.files import (
     journal_file_path,
     local_storage_url,
 )
-from phasesweep.runtime.json import JsonObject, float_or_none
+from phasesweep.runtime.json import JsonObject, number_or_none
 from phasesweep.runtime.terminal import Fact, ReportFields, param_text
 from phasesweep.tracking.models import MlflowSettings
 
@@ -406,22 +405,9 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
         if bounded and phase.sampler.type == "cmaes" and phase_draws(phase)
     )
     warnings.extend(_baseline_warnings(experiment))
-    explicit_devices = [
-        repr(phase.name)
-        for phase in experiment.phases
-        if phase.gpu_ids is not None or phase.gpu_devices is not None
-    ]
-    if sys.platform == "darwin" and explicit_devices:
-        warnings.append(
-            f"CUDA inventory check for phases {', '.join(explicit_devices)} is deferred on macOS. "
-            "Validate and dry runs check the listed gpu_ids/gpu_devices without probing NVIDIA. "
-            "The Linux host checks its inventory, and a run on macOS refuses the list."
-        )
     listed = experiment.execution.inherit_env
     credentials = sorted(
-        name
-        for name in (listed if isinstance(listed, list) else [])
-        if re.search(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL", name, re.IGNORECASE)
+        name for name in (listed if isinstance(listed, list) else []) if looks_like_credential(name)
     )
     if credentials:
         warnings.append(
@@ -459,8 +445,12 @@ def phase_notes(phase: Phase) -> list[str]:
     if repeats is not None:
         notes.append(f"repeats: {repeats.key}×{len(repeats.values)} ({repeats.reduce})")
     if phase.sampler.type == "grid" and phase_draws(phase):
+        # An unset seed shuffles as seed 0 does (engine/grid_order.py), so the order is fixed.
+        shuffler = (
+            "sampler.seed" if phase.sampler.seed is not None else "seed 0 (sampler.seed unset)"
+        )
         notes.append(
-            "grid order: configurations are shuffled by sampler.seed, not listed choice order."
+            f"grid order: configurations are shuffled by {shuffler}, not listed choice order."
             + (" Repeat values stay consecutive in their listed order." if repeats else "")
         )
     return notes
@@ -497,48 +487,33 @@ def _environment_facts(experiment: Experiment) -> list[Fact]:
     """Describe the trainer environment contract and which of its values pin a study, from the config alone so every shell prints the same text.
 
     :param Experiment experiment: Loaded experiment.
-    :return list[Fact]: The inherited and digested names, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
+    :return list[Fact]: Inherited and digested names, untracked base names, ``env`` keys and pass-through names.
     """
     execution = experiment.execution
     contract = execution.inherit_env
     configured = set(experiment.env)
     passed_through = set(execution.effective_passthrough_env())
-    # A configured value is never inherited and always digested, even under a passthrough name.
-    excluded = passed_through - configured
-    digested = (
-        ", ".join(
-            name
-            for name in execution.tracked_env_names()
-            if name not in passed_through | configured
-        )
-        or "none"
-    )
+    named = execution.tracked_env_names()
     if contract == "all":
-        inherited = (
-            f"inherit_env: all (digested: {digested}; other ambient variables are not compared)"
-        )
+        inherited = "inherit_env: all (every ambient variable inherited, none digested)"
     else:
         label = f"[{', '.join(contract)}]" if isinstance(contract, list) else contract
+        digested = ", ".join(name for name in named if name not in configured) or "none"
         inherited = f"inherit_env: {label} (digested: {digested})"
-    built_in = sorted(excluded & set(BUILTIN_PASSTHROUGH_ENV))
-    listed = sorted(excluded - set(BUILTIN_PASSTHROUGH_ENV))
-    if not excluded:
-        passthrough = "passthrough_env: none"
-    elif not listed:
-        passthrough = f"passthrough_env: {', '.join(built_in)} (built in, not digested)"
-    else:
-        names = ", ".join(listed) + (f" and built-in {', '.join(built_in)}" if built_in else "")
-        passthrough = f"passthrough_env: {names} (not digested)"
-    shadowed = sorted(passed_through & configured)
-    if shadowed:
-        passthrough += (
-            f" ({', '.join(shadowed)} set under env, so the configured value is digested)"
-        )
-    return [
-        Fact("environment", inherited),
-        Fact("", f"env keys: {', '.join(sorted(configured)) or 'none'}"),
-        Fact("", passthrough),
+    facts = [Fact("environment", inherited)]
+    base = [
+        name for name in BASE_INHERITED_ENV if name not in {*named, *configured, *passed_through}
     ]
+    if contract != "all" and base:
+        facts.append(Fact("", f"base: {', '.join(base)} (inherited when set, not digested)"))
+    facts.append(Fact("", f"env keys: {', '.join(sorted(configured)) or 'none'}"))
+    built_in = ", ".join(BUILTIN_PASSTHROUGH_ENV)
+    listed = sorted(passed_through.difference(BUILTIN_PASSTHROUGH_ENV))
+    if listed:
+        passthrough = f"passthrough_env: {', '.join(listed)} and built-in {built_in} (not digested)"
+    else:
+        passthrough = f"passthrough_env: {built_in} (built in, not digested)"
+    return [*facts, Fact("", passthrough)]
 
 
 class _NamedExtractor(_Frozen):
@@ -608,7 +583,7 @@ class Observation(_NamedExtractor):
 GpuPolicy = Literal["single_per_trial", "whole_node", "none"]
 
 _RESERVED_PHASE_NAMES = frozenset({"attempts", "generations", "tracking"})
-#: The storage lock file is ``<experiment>__storage__<24 hex>.lock``, which must fit 255 bytes.
+#: The lock beside a journal is ``.phasesweep-<experiment>-<22 hex>.lock``, which must fit 255 bytes.
 _EXPERIMENT_NAME_MAX = 215
 
 
@@ -630,9 +605,7 @@ class Phase(_Frozen):
         default_factory=list,
         description="Phase names whose winners become fixed overrides for this phase.",
     )
-    # The override-format validator names the key and the fix; pydantic's own JsonValue check
-    # would refuse first with a bare "not a valid JSON value".
-    fixed_overrides: dict[str, SkipValidation[JsonValue]] = Field(
+    fixed_overrides: TrainerValues = Field(
         default_factory=dict,
         description="Hard-coded overrides applied to every trial in this phase.",
     )
@@ -661,8 +634,8 @@ class Phase(_Frozen):
         default=1,
         ge=1,
         description=(
-            "Parallel trials within this phase. When gpu_ids or gpu_devices is "
-            "also set, each trial gets exclusive access to one CUDA-visible device."
+            "Parallel trials within this phase. When gpu_ids is also set, each trial "
+            "gets exclusive access to one CUDA-visible device."
         ),
     )
     gpu_policy: GpuPolicy = Field(
@@ -678,17 +651,9 @@ class Phase(_Frozen):
         default=None,
         min_length=1,
         description=(
-            "Explicit list of CUDA device indices to partition across parallel trials. "
-            "When None, phasesweep auto-detects numeric CUDA_VISIBLE_DEVICES or "
+            "Explicit list of nvidia-smi GPU indices to partition across parallel trials. "
+            "When None, phasesweep auto-detects CUDA_VISIBLE_DEVICES indices or "
             "nvidia-smi output, including for n_jobs == 1."
-        ),
-    )
-    gpu_devices: list[str] | None = Field(
-        default=None,
-        min_length=1,
-        description=(
-            "Explicit CUDA_VISIBLE_DEVICES tokens to partition across parallel trials. "
-            "Use this for GPU UUIDs or MIG instance IDs; mutually exclusive with gpu_ids."
         ),
     )
     max_consecutive_failures: ConfigInt = Field(
@@ -751,55 +716,29 @@ class Phase(_Frozen):
             )
         return v
 
-    @field_validator("gpu_devices")
-    @classmethod
-    def _gpu_devices_are_tokens(cls, value: list[str] | None) -> list[str] | None:
-        """Strip CUDA device tokens and refuse ones ``CUDA_VISIBLE_DEVICES`` cannot carry.
-
-        :param list[str] | None value: Configured device tokens.
-        :raises ValueError: A stripped token is empty, holds a comma, or is ``-1``.
-        :return list[str] | None: The stripped tokens.
-        """
-        if value is None:
-            return None
-        normalized = [token.strip() for token in value]
-        bad = [token for token in normalized if not token or "," in token or token == "-1"]
-        if bad:
-            raise ValueError(
-                f"entries {bad} are not CUDA_VISIBLE_DEVICES tokens; use nonempty tokens "
-                "without commas or -1."
-            )
-        return normalized
-
     @model_validator(mode="after")
     def _validate_gpu_isolation_config(self) -> Phase:
         """Refuse ambiguous GPU isolation settings.
 
-        :raises ValueError: The device lists, ``gpu_policy``, ``n_jobs`` and ``allow_no_gpu_isolation`` contradict each other.
+        Distinct indices are distinct GPUs, so refusing a repeat keeps a whole-node world size true.
+
+        :raises ValueError: ``gpu_ids``, ``gpu_policy``, ``n_jobs`` and ``allow_no_gpu_isolation`` contradict each other.
         :return Phase: Self, unchanged.
         """
-        if self.gpu_ids is not None and self.gpu_devices is not None:
-            raise ValueError("gpu_ids and gpu_devices cannot be combined; keep one.")
-        declared = self.gpu_ids if self.gpu_ids is not None else self.gpu_devices
         if self.gpu_policy == "whole_node":
             if self.n_jobs != 1:
                 raise ValueError(f"gpu_policy whole_node needs n_jobs 1; got n_jobs={self.n_jobs}.")
-            if declared is None and sys.platform != "darwin":
-                raise ValueError(
-                    "gpu_policy whole_node needs gpu_ids or gpu_devices; list the devices."
-                )
-            tokens = [str(token) for token in declared or []]
-            duplicates = sorted({token for token in tokens if tokens.count(token) > 1})
+            if self.gpu_ids is None and sys.platform != "darwin":
+                raise ValueError("gpu_policy whole_node needs gpu_ids; list the devices.")
+            indices = self.gpu_ids or []
+            duplicates = sorted({index for index in indices if indices.count(index) > 1})
             if duplicates:
-                field = "gpu_ids" if self.gpu_ids is not None else "gpu_devices"
                 raise ValueError(
-                    f"gpu_policy whole_node needs each device once; {field} repeats {duplicates}."
+                    f"gpu_policy whole_node needs each device once; gpu_ids repeats {duplicates}."
                 )
         if self.gpu_policy == "none":
-            if declared is not None:
-                raise ValueError(
-                    "gpu_policy none cannot be combined with gpu_ids or gpu_devices; remove them."
-                )
+            if self.gpu_ids is not None:
+                raise ValueError("gpu_policy none cannot be combined with gpu_ids; remove it.")
             if self.n_jobs > 1 and not self.allow_no_gpu_isolation:
                 raise ValueError(
                     f"gpu_policy none with n_jobs={self.n_jobs} needs allow_no_gpu_isolation: true."
@@ -848,7 +787,7 @@ class Phase(_Frozen):
         parameter = self.search_space.get(self.cost_key)
         if parameter is None or (
             isinstance(parameter, CategoricalParam)
-            and not all(float_or_none(value) is not None for value in parameter.choices)
+            and not all(number_or_none(value) is not None for value in parameter.choices)
         ):
             raise ValueError(
                 f"cost_key {self.cost_key!r} must name a numeric search_space parameter "
@@ -880,7 +819,24 @@ def _is_environment_name(name: str) -> bool:
     return bool(name) and "=" not in name and "\x00" not in name
 
 
-# Base inherited variables support shell/interpreter startup and temporary files.
+_CREDENTIAL_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE)
+
+
+def looks_like_credential(name: str) -> bool:
+    """Say whether an environment variable's name suggests its value is a secret.
+
+    The test is broad (``TOKENIZERS_PARALLELISM`` matches), so it only steers advice and hides
+    values in text; it never refuses a config.
+
+    :param str name: Environment variable name.
+    :return bool: Whether the name holds TOKEN, KEY, SECRET, PASSWORD or CREDENTIAL.
+    """
+    return _CREDENTIAL_NAME.search(name) is not None
+
+
+# Base inherited variables support shell/interpreter startup and temporary files. The trainer
+# receives them when set, but a study compares only what the config names, so they are not
+# recorded unless ``inherit_env`` lists them.
 BASE_INHERITED_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "TZ")
 
 # Built-in pass-through names are inherited when set and never digested.
@@ -896,11 +852,16 @@ class ExecutionContext(_Frozen):
             "Working directory for every trainer subprocess. A relative path "
             "resolves against the config file's directory (same rule as "
             "workdir), or against the process cwd for an Experiment built in "
-            "Python. When set, the RESOLVED path joins the semantic "
-            "fingerprint, so the same study can never mix trainers reached "
-            "through different working directories. When unset, trainers run "
-            "in the invocation cwd (the catalog entry's cwd under MCP) and that "
-            "effective resolved directory joins the fingerprint."
+            "Python. The trainer directory joins the semantic fingerprint "
+            "relative to the directory holding workdir (the config file's "
+            "directory for the default ./runs) when it lies under it, so "
+            "moving or renaming the project, or moving the workdir alone, "
+            "continues the study, and as an "
+            "absolute path otherwise, so a study never mixes trainers started "
+            "in different directories. When unset, trainers run in the "
+            "invocation cwd (the catalog entry's cwd under MCP), which joins the "
+            "fingerprint by the same rule; a read such as `status` judges drift "
+            "against the directory a generation recorded, wherever the read runs."
         ),
     )
     inherit_env: Literal["all", "none"] | list[str] = Field(
@@ -913,14 +874,17 @@ class ExecutionContext(_Frozen):
             "credentials. A list inherits the base plus exactly the named "
             "variables. 'all' opts in to the full ambient environment. "
             "Configured `env` values are always applied on top and are always "
-            "semantic. In persistent studies, the base variables, the listed "
-            "names and `env`, except `passthrough_env` and the built-in "
-            "`TMPDIR`, must match the existing trial cohort before another "
-            "trial is allocated, so a different `PATH` is refused. Under 'all' "
-            "the cohort covers only the base variables, and every other "
-            "ambient variable is inherited without being compared. Each trial "
-            "records the compared values in plain text, so a credential "
-            "belongs in `passthrough_env`, not in a list."
+            "semantic. A persistent study compares only what the config names: "
+            "the listed names and `env`, except `passthrough_env`, must match "
+            "the existing trial cohort before another trial is allocated, and "
+            "listing or unlisting a name whose variable is set counts as a "
+            "change. The base variables and, under 'all', every ambient "
+            "variable are inherited without being recorded or compared, so "
+            "another shell continues the study; list a base name such as `PATH` "
+            "to compare it. Only whether the contract is 'all' joins the config "
+            "fingerprint, so 'none' and [] are the same study. Each trial "
+            "records the compared values in plain text, so a credential belongs "
+            "in `passthrough_env`, not in a list."
         ),
     )
     passthrough_env: list[str] = Field(
@@ -929,11 +893,13 @@ class ExecutionContext(_Frozen):
             "Ambient variables that may change without changing a persistent "
             "study's semantic environment cohort, such as rotating credentials "
             "and proxies. These names are inherited in addition to a narrowed "
-            "`inherit_env` contract, but their values are excluded from the "
-            "cohort digest. They add to the built-in `TMPDIR`, a scratch "
-            "location that is always inherited when set and never digested, so "
-            "a sandboxed and an ordinary shell agree. The effective sorted "
-            "names remain part of the config fingerprint."
+            "`inherit_env` contract, and their values are left out of the "
+            "cohort comparison, in the trials already recorded as in the current "
+            "run, so adding a name, or moving one here from `inherit_env`, "
+            "continues a study. They add to the built-in `TMPDIR`, a scratch "
+            "location that is always inherited when set and that `inherit_env` "
+            "cannot list, so a sandboxed and an ordinary shell agree. The names "
+            "are not part of the config fingerprint."
         ),
     )
     record_env: bool = Field(
@@ -946,9 +912,9 @@ class ExecutionContext(_Frozen):
             "because it holds the whole environment, credentials "
             "among it; the file is created owner-only (0600), unlike the rest "
             "of the trial directory. Regardless of this flag, every trial "
-            "records the environment's SHA-256 digest and the compared "
-            "name-value pairs in the study ledger, which leave out the "
-            "pass-through values."
+            "records the SHA-256 digest of the compared name-value pairs, and "
+            "the pairs themselves, in the study ledger; they hold only what the "
+            "config names and leave out the pass-through values."
         ),
     )
 
@@ -1008,20 +974,20 @@ class ExecutionContext(_Frozen):
         return sorted(self.inherit_env) if isinstance(self.inherit_env, list) else self.inherit_env
 
     def tracked_env_names(self) -> tuple[str, ...]:
-        """List the ambient variable names the environment cohort covers.
+        """List the ambient variable names the environment cohort covers: only those the config names, so a different shell continues a study unless the config asked otherwise.
 
-        :return tuple[str, ...]: The base set plus any listed names; ``inherit_env: all`` adds none.
+        :return tuple[str, ...]: The ``inherit_env`` list's names; none for ``none`` or ``all``.
         """
-        if isinstance(self.inherit_env, list):
-            return (*BASE_INHERITED_ENV, *self.inherit_env)
-        return BASE_INHERITED_ENV
+        return tuple(self.inherit_env) if isinstance(self.inherit_env, list) else ()
 
     def inherited_env_names(self) -> tuple[str, ...] | None:
         """List the ambient variable names the ``inherit_env`` contract admits.
 
-        :return tuple[str, ...] | None: The tracked names, or None when ``inherit_env`` is ``all`` and every ambient variable is admitted.
+        :return tuple[str, ...] | None: The base set plus any listed names not already in it, or None when ``inherit_env`` is ``all`` and every ambient variable is admitted.
         """
-        return None if self.inherit_env == "all" else self.tracked_env_names()
+        if self.inherit_env == "all":
+            return None
+        return tuple(dict.fromkeys((*BASE_INHERITED_ENV, *self.tracked_env_names())))
 
 
 class Experiment(_Frozen):
@@ -1053,8 +1019,7 @@ class Experiment(_Frozen):
             "{trial_dir}, {trial_id}, {phase}, {run_name}."
         )
     )
-    # Values skip pydantic's check for the reason given at Phase.fixed_overrides.
-    trainer_config: dict[str, SkipValidation[JsonValue]] = Field(
+    trainer_config: TrainerValues = Field(
         default_factory=dict,
         description=(
             "Base trainer configuration embedded in this PhaseSweep YAML. In the default "
@@ -1066,8 +1031,9 @@ class Experiment(_Frozen):
     provenance: dict[str, str] = Field(
         default_factory=dict,
         description=(
-            "Operator-supplied trainer/data/dependency identity included in persistent-study "
-            "fingerprints. Values must change whenever trial meaning changes outside this YAML."
+            "Optional operator-supplied identities of inputs outside this YAML and the trainer's "
+            "git work tree, such as a dataset revision, included in study fingerprints. Change "
+            "a value whenever its input changes."
         ),
     )
     override_format: OverrideFormat = "yaml_file"
@@ -1091,6 +1057,15 @@ class Experiment(_Frozen):
         ),
     )
     timeout_seconds_per_run: ConfigFloat | None = Field(default=None, gt=0)
+    allow_concurrent_sweeps: bool = Field(
+        default=False,
+        description=(
+            "By default, a run refuses to start while another sweep runs on this machine, "
+            "because two sweeps compete for the same GPUs and memory. Set true to start "
+            "beside them. Only the starting sweep's "
+            "setting counts, and it is outside the study fingerprint."
+        ),
+    )
 
     @property
     def resolved_storage(self) -> str | None:
@@ -1231,10 +1206,10 @@ class Experiment(_Frozen):
         return v
 
     @model_validator(mode="after")
-    def _validate_persistent_provenance(self) -> Experiment:
-        """Require nonblank provenance, and some provenance for persistent storage.
+    def _validate_provenance(self) -> Experiment:
+        """Require every provenance key and value to be nonblank.
 
-        :raises ValueError: An entry is blank, or persistent storage has no provenance.
+        :raises ValueError: An entry is blank.
         :return Experiment: Self, unchanged.
         """
         invalid = [
@@ -1244,12 +1219,6 @@ class Experiment(_Frozen):
             raise ValueError(
                 f"provenance entries {invalid} have a blank key or value; fill them in or "
                 "remove them."
-            )
-        if self.persistent and not self.provenance:
-            raise ValueError(
-                f"Persistent storage (storage: {self.storage}) requires a nonempty `provenance` "
-                "mapping, such as {data_revision: DATA_REVISION, dependencies: "
-                "DEPENDENCY_REVISION}."
             )
         return self
 
@@ -1273,6 +1242,13 @@ class Experiment(_Frozen):
             return self
 
         def render_value(path: str, value: object) -> str:
+            """Render a trainer value, naming its config path in a refusal.
+
+            :param str path: Configuration key or choice position to identify in an error.
+            :param object value: Trainer value to render under the configured override format.
+            :raises ValueError: The value has no representation in that format.
+            :return str: Rendered value passed to the trainer.
+            """
             try:
                 return _render_override_value(value, fmt)
             except _OverrideValueError as exc:

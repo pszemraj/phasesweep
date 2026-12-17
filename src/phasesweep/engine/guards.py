@@ -125,15 +125,22 @@ def _preflight_existing_studies(
     loaded = ledger.studies
     errors: list[Exception] = []
     recovery = RecoveryPass(experiment, confirm=True, report=report)
-    # The registry scan runs FIRST and is independent of the declared phase
-    # list, so attempts from renamed/removed phases or changed storage URLs
-    # are recovered before any current-config validation or launch.
+    # The registry scan runs FIRST and is independent of the declared phase list, so attempts
+    # of renamed or removed phases are recovered before any current-config validation or
+    # launch. Claiming ``ledger`` proved the config's journal is the one this tree is bound
+    # to, which is where the scan settles them.
     try:
         recovery.registry()
     except Exception as exc:
         errors.append(exc)
 
     def settle(phase: Phase, study: optuna.Study) -> bool:
+        """Settle a study's interrupted work and collect a refusal for later reporting.
+
+        :param Phase phase: Configured phase whose attempts are being settled.
+        :param optuna.Study study: Existing study containing those attempts.
+        :return bool: Whether settlement returned without an exception, permitting later checks.
+        """
         try:
             recovery.settle(phase.name, study)
         except Exception as exc:

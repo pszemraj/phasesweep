@@ -45,11 +45,11 @@ log = logging.getLogger(__name__)
 def read_yaml_or_none(path: Path) -> object:
     """Read optional YAML without propagating read or decoding failures.
 
-    :param Path path: YAML artifact path to read with the platform-default encoding.
+    :param Path path: YAML artifact path, read as UTF-8 as every writer of these files writes it.
     :return object: Decoded YAML value, or ``None`` when absent, unreadable, or malformed.
     """
     try:
-        value: object = yaml.safe_load(path.read_text())
+        value: object = yaml.safe_load(path.read_text(encoding="utf-8"))
         return value
     except (OSError, ValueError, yaml.YAMLError):
         return None
@@ -153,7 +153,7 @@ def _write_trials_csv(
                 "datetime_start": t.datetime_start,
                 "datetime_complete": t.datetime_complete,
                 "duration": t.duration,
-                "attempt_dir": _trial_attempt_dir(t),
+                "attempt_dir": _trial_attempt_dir(t, path_ops._experiment_dir(experiment)),
             }
             if repeats is not None:
                 row["repeat_group"] = labels.get(t.number)
@@ -178,17 +178,12 @@ def _refresh_recovered_trials_csv(
     :param Iterable[optuna.Study] settled: Studies the attempt registry settled a trial in,
         whichever phase they belong to, defaults to none.
     """
-    from phasesweep.engine.preview import replay_study_names
-    from phasesweep.engine.read import _latest_parent_overrides, _read_generation_selection
+    from phasesweep.engine.read import addressed_study_names
 
     projected: dict[str, optuna.Study] = {}
     if studies:
         try:
-            selection = _read_generation_selection(experiment)
-            latest = _latest_parent_overrides(
-                experiment, selection.publication, selection.latest_id
-            )
-            addressed, _ = replay_study_names(experiment, studies, latest)
+            addressed, _ = addressed_study_names(experiment, studies)
         except Exception as exc:
             log.warning("Could not address recovered studies for trials.csv: %s", exc)
         else:
@@ -281,25 +276,40 @@ def _warn_environment_drift(
     experiment: Experiment,
     phase_name: str,
     stored_digest: str,
-    stored_environment: dict[str, str] | None = None,
+    stored_environment: dict[str, str] | None,
 ) -> None:
     """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes or the digests.
+
+    The recorded mapping is compared as the cohort check compares it, without the names the
+    current config passes through. Only the digests can be compared when no study holds the
+    winning trial any more, as for an in-memory study after its run.
 
     :param Experiment experiment: Parsed experiment supplying the current contract.
     :param str phase_name: Phase whose winner was reused, used in the warn-once key.
     :param str stored_digest: Digest recorded on the reused winner or its trial.
     :param dict[str, str] | None stored_environment: Tracked mapping the winning trial
-        recorded, or ``None`` when the caller holds only the digest.
+        recorded, or ``None`` when that trial cannot be read.
     """
     current = _environment_identity(
         experiment,
         phase_name,
         require_wandb_online=False,
     )
-    if stored_digest == current.digest:
+    compared = (
+        stored_digest
+        if stored_environment is None
+        else current.comparable_digest(stored_environment)
+    )
+    if compared == current.digest:
         return
     differences = (
-        capped_listing(list(_environment_entries(stored_environment, current.tracked).values()))
+        capped_listing(
+            list(
+                _environment_entries(
+                    current.comparable(stored_environment), current.tracked
+                ).values()
+            )
+        )
         if stored_environment is not None
         else ""
     )

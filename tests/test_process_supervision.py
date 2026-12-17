@@ -718,10 +718,7 @@ def test_uncertain_cleanup_aborts_without_reusing_gpu_and_preserves_csv(
     """
     _report_uncertain_after_real_terminate(monkeypatch)
     if gpu_ids is not None:
-        monkeypatch.setattr(
-            "phasesweep.runtime.gpu._detect_gpu_inventory",
-            lambda: ([], {"0": "GPU-test-0"}),
-        )
+        monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: ["0"])
 
     exp = make_experiment(
         workdir=tmp_path / "runs",

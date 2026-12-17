@@ -14,6 +14,7 @@ from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.confound import ConfoundCheck, ConfoundVerdict
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 from phasesweep.engine.ledger import validate_ledger
+from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.paths import _generation_record_path
 from phasesweep.engine.read import (
     CostAdvisoryStatus,
@@ -259,45 +260,35 @@ class TieSummary(_SnapshotModel):
 
 
 class CodeRevisionSummary(_SnapshotModel):
-    """Whether ranked results may have used more than one recorded trainer code state.
+    """Whether ranked results ran under more than one recorded trainer code state.
 
-    A generation is one recorded state: the files of the trainer working directory's git
-    commit, and whether tracked files differed from it, both without the sweep config the run
-    was launched from, so a commit that only edits that config is the same state. Edits made
-    during a generation, and differences between two dirty work trees, are not recorded. An
-    interrupted attempt that may have trained in a ranked rerun's directory contributes its
-    generation to the comparison.
+    Each trial records at launch the git commit of the work tree holding the trainer's working
+    directory and digests of its files and of its uncommitted changes to tracked files, all
+    without the sweep config, so a commit or edit that only touches that config is the same
+    state. An attempt that may have trained in a ranked rerun's directory contributes its state.
+    The patches themselves stay on the operator's machine.
     """
 
     verdict: ConfoundVerdict = Field(
         description=(
-            f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials span generations that "
-            "recorded more than one tree, a dirty work tree, or no readable revision; a single "
-            "generation is never flagged."
+            f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials and their earlier "
+            "attempts recorded more than one code state. Otherwise n/a if fewer than two trials "
+            "were ranked, no state was recorded, or a ranked trial recorded no launch state."
         )
     )
     remedy: str | None = Field(
-        description="What the ranking compared and what to weigh; null unless flagged."
-    )
-    generations: NonNegativeInt | None = Field(
-        description="Generations that may have trained the ranked trials; null when not checked."
-    )
-    trees: NonNegativeInt | None = Field(
         description=(
-            "Distinct trees those generations recorded: their commit's files without the sweep "
-            "config; null when not checked."
+            "Each code state by short commit and uncommitted-change digest with the ranked "
+            "trials under it, and what to weigh; null unless flagged."
         )
     )
-    dirty: NonNegativeInt | None = Field(
-        description=(
-            "Generations whose tracked files, other than the sweep config, differed from their "
-            "commit; null when not checked."
-        )
+    states: NonNegativeInt | None = Field(
+        description="Distinct code states the ranked trials ran under; null when not checked."
     )
-    unknown: NonNegativeInt | None = Field(
+    uncommitted: NonNegativeInt | None = Field(
         description=(
-            "Generations with no readable revision: not a git work tree, or an unreadable "
-            "record; null when not checked."
+            "Of those states, how many had uncommitted changes to tracked files; null when "
+            "not checked."
         )
     )
 
@@ -516,8 +507,13 @@ def capture_result_snapshot(
         generation, so the snapshot represents none while still counting its trials.
     :param Mapping[str, Winner] | None engine_winners: The engine's winners from its terminal
         report; ``None`` reads the generation's winner files instead.
+    :raises PhaseSweepError: The run's journal cannot be reached, as when its drive went away
+        mid-run, so a snapshot would freeze its trials as none.
     :return JsonObject: The snapshot as JSON.
     """
+    unreachable = unreachable_launch_path(experiment)
+    if unreachable is not None:
+        raise unreachable
     if generation_id is not None:
         lifecycle = read_yaml_or_none(_generation_record_path(experiment, generation_id))
         if lifecycle is not None and (

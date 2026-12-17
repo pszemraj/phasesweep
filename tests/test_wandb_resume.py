@@ -15,7 +15,7 @@ import phasesweep.runtime.reaper as reaper
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric
 from phasesweep.engine.evidence import _verify_winner_evidence
-from phasesweep.engine.paths import _attempts_dir
+from phasesweep.engine.paths import _attempts_dir, _experiment_dir
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
@@ -817,7 +817,7 @@ def test_recovery_after_a_runner_kill_reads_the_reruns_own_run(
     try:
         with runner_once(tmp_path / "experiment.yaml", tracker.hung):
             _first, rerun = phase_trials(experiment)
-            attempt_dir = _trial_attempt_dir(rerun)
+            attempt_dir = _trial_attempt_dir(rerun, _experiment_dir(experiment))
             assert attempt_dir is not None
             reader = reaper.read_stale_process_identity(
                 attempt_dir, expected_attempt_id=rerun.user_attrs[ATTEMPT_ID_ATTR]
@@ -867,7 +867,7 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
     )
     run_experiment(original)
     (trial,) = phase_trials(original)
-    source_slot = _trial_attempt_dir(trial)
+    source_slot = _trial_attempt_dir(trial, _experiment_dir(original))
     assert source_slot is not None
     source_identity = reaper.read_stale_process_identity(
         source_slot, expected_attempt_id=trial.user_attrs[ATTEMPT_ID_ATTR]

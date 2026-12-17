@@ -14,11 +14,13 @@ import shlex
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from phasesweep.runtime.files import cache_dir, private_atomic_write_text
+from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.runtime.files import cache_dir, ensure_private_dir, private_atomic_write_text
 from phasesweep.runtime.json import json_object
 
 if TYPE_CHECKING:
@@ -32,6 +34,34 @@ log = logging.getLogger(__name__)
 _TELEMETRY_OPT_OUTS = ("DO_NOT_TRACK", "MLFLOW_DISABLE_TELEMETRY")
 # How the interrupt line names each backend's running worker, which is no trial.
 _BACKEND_NAMES = {"mlflow": "MLflow", "wandb": "W&B"}
+
+WORKER_CACHE_STEP = "Make that directory writable or point `XDG_CACHE_HOME` at a writable directory, then run again."
+
+
+class WorkerPreparationError(PhaseSweepError):
+    """Preparing the worker's cache files failed before the request could be sent."""
+
+    def __init__(self, directory: Path, cause: OSError) -> None:
+        """Name the worker cache and what prevented its use.
+
+        :param Path directory: Persistent cache directory that hosts the temporary worker files.
+        :param OSError cause: Filesystem error encountered when preparing those files.
+        """
+        super().__init__(
+            f"Tracker request was not sent: cannot prepare worker cache directory {directory} "
+            f"({cause}).",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=WORKER_CACHE_STEP,
+        )
+
+
+def worker_cache_directory(backend: str) -> Path:
+    """Name the cache directory for a backend's per-request scratch directories.
+
+    :param str backend: Backend name, such as ``mlflow`` or ``wandb``.
+    :return Path: Directory below PhaseSweep's cache, whether or not it exists yet.
+    """
+    return cache_dir() / backend / "workers"
 
 
 def serve_worker(
@@ -149,6 +179,7 @@ def run_worker(
     :param Mapping[str, str] | None environment: Actual composed trainer environment.
     :param float deadline: Absolute ``time.monotonic()`` time the worker is stopped at.
     :return tuple[ProcessResult, JsonObject, Path | None]: Result, response, stderr path if kept.
+    :raises WorkerPreparationError: when the cache directory or request files cannot be prepared.
     :raises UnsafeProcessCleanupError: when worker cleanup is uncertain.
     :raises ValueError: when the worker's response is not a JSON object.
     """
@@ -157,18 +188,25 @@ def run_worker(
     from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 
     diagnostic_path: Path | None = None
-    worker_cache = cache_dir() / backend / "workers"
-    worker_cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="operation-", dir=worker_cache) as directory:
-        worker_dir = Path(directory)
-        request_path = worker_dir / "request.json"
-        response_path = worker_dir / "response.json"
-        stderr_path = worker_dir / "stderr.log"
-        private_atomic_write_text(request_path, json.dumps(dict(request)))
-        with (
-            (worker_dir / "stdout.log").open("w", encoding="utf-8") as stdout,
-            stderr_path.open("w", encoding="utf-8") as stderr,
-        ):
+    worker_cache = worker_cache_directory(backend)
+    backend_name = _BACKEND_NAMES.get(backend, backend)
+    with ExitStack() as scratch:
+        with ExitStack() as streams:
+            try:
+                ensure_private_dir(worker_cache)
+                worker_dir = Path(
+                    scratch.enter_context(TemporaryDirectory(prefix="operation-", dir=worker_cache))
+                )
+                request_path = worker_dir / "request.json"
+                response_path = worker_dir / "response.json"
+                stderr_path = worker_dir / "stderr.log"
+                private_atomic_write_text(request_path, json.dumps(dict(request)))
+                stdout = streams.enter_context(
+                    (worker_dir / "stdout.log").open("w", encoding="utf-8")
+                )
+                stderr = streams.enter_context(stderr_path.open("w", encoding="utf-8"))
+            except OSError as exc:
+                raise WorkerPreparationError(worker_cache, exc) from exc
             # Never let a previous safe trainer identity hide a failed worker launch.
             (attempt_dir / PROCESS_IDENTITY_FILE).unlink(missing_ok=True)
             result = run_supervised(
@@ -192,7 +230,7 @@ def run_worker(
                 wallclock_deadline=deadline,
                 attempt_dir=attempt_dir,
                 attempt_id=run_id,
-                label=f"{_BACKEND_NAMES.get(backend, backend)} request",
+                label=f"{backend_name} request",
             )
         for notice in result.notices:
             log.warning("%s", notice)
@@ -210,12 +248,12 @@ def run_worker(
             or result.failure_reason is not None
             or response.get("status") not in statuses
         ):
-            diagnostic = stderr_path.read_text(encoding="utf-8", errors="replace")
-            if diagnostic:
-                diagnostic_path = attempt_dir / f"{backend}-worker.stderr.log"
-                private_atomic_write_text(
-                    diagnostic_path,
-                    diagnostic,
-                    require_private_dir=False,
-                )
+            try:
+                diagnostic = stderr_path.read_text(encoding="utf-8", errors="replace")
+                if diagnostic:
+                    destination = attempt_dir / f"{backend}-worker.stderr.log"
+                    private_atomic_write_text(destination, diagnostic, private_dir=False)
+                    diagnostic_path = destination
+            except OSError as exc:
+                log.warning("Could not save %s worker diagnostics (%s).", backend_name, exc)
     return result, response, diagnostic_path

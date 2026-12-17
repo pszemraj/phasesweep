@@ -14,11 +14,16 @@ from pathlib import Path
 
 import optuna
 
-from phasesweep.config.composition import inherited_baselines, winner_overrides
+from phasesweep.config.composition import (
+    inherited_baselines,
+    trainer_default_keys,
+    winner_overrides,
+)
 from phasesweep.config.models import Experiment, Phase, _trial_command_fields
 from phasesweep.config.search import CategoricalParam, SearchParam, grid_cardinality
 from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
+from phasesweep.engine.code_state import CodeState, trial_code_state
 from phasesweep.engine.confound import _assess_population, _describe_flagged
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
@@ -45,7 +50,6 @@ from phasesweep.engine.paths import (
     _experiment_dir,
     _trials_csv_path,
 )
-from phasesweep.engine.provenance import _load_generation_code_revision
 from phasesweep.engine.repeats import (
     RankedGroup,
     RepeatAxis,
@@ -98,8 +102,14 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.commands import compose_trainer_input, trial_substitutions
-from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_map
+from phasesweep.runtime.commands import compose_trainer_input
+from phasesweep.runtime.json import (
+    JsonObject,
+    JsonValue,
+    canonical_json_sha256,
+    json_map,
+    number_or_none,
+)
 from phasesweep.runtime.terminal import (
     PhaseWarning,
     display_path,
@@ -336,10 +346,7 @@ def select_winner(
         survivors,
         best,
         provenance=provenance,
-        read_revision=functools.partial(
-            _load_generation_code_revision, _experiment_dir(experiment)
-        ),
-        revision_sources=_ranked_revision_sources(study, trials, survivors),
+        code_sources=_ranked_code_sources(study, trials, survivors, _experiment_dir(experiment)),
         axis=None if ranked is None else ranked.axis,
         groups=groups,
         incomplete_group=() if ranked is None else ranked.incomplete_group,
@@ -363,7 +370,12 @@ def select_winner(
             else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
         )
         start = _inherited_advisory(
-            experiment, phase, metric, inherited or {}, trainer_env_digest=environment_digest
+            experiment,
+            phase,
+            metric,
+            params,
+            inherited or {},
+            trainer_env_digest=environment_digest,
         )
         for advisory in (edge, cost, start):
             if advisory is not None:
@@ -496,7 +508,7 @@ def _configured_end(param: SearchParam, value: float, *, upper: bool) -> tuple[f
         non-numeric categorical choices.
     """
     if isinstance(param, CategoricalParam):
-        choices = [float_or_none(choice) for choice in param.choices]
+        choices = [number_or_none(choice) for choice in param.choices]
         numbers = [choice for choice in choices if choice is not None]
         if len(numbers) != len(choices):
             return None
@@ -529,12 +541,12 @@ def _edge_advisory(
     clauses: list[str] = []
     remedies: dict[str, None] = {}
     for name, param in phase.search_space.items():
-        value = float_or_none(params.get(name))
+        value = number_or_none(params.get(name))
         tried = sorted(
             {
                 number
                 for trial in finished
-                if (number := float_or_none(trial.params.get(name))) is not None
+                if (number := number_or_none(trial.params.get(name))) is not None
             }
         )
         if value is None or len(tried) < 3 or value not in (tried[0], tried[-1]):
@@ -549,6 +561,9 @@ def _edge_advisory(
             if at_end
             else f"configured range extends to {param_text(end)}"
         )
+        if at_end and not upper and value == 0:
+            # Weight decay, dropout and the like stop at 0, which only the operator knows.
+            place += "; ignore if no value below 0 is valid"
         clauses.append(
             f"{'above' if upper else 'below'} the winner's {name}={param_text(params.get(name))} "
             f"(tried {param_text(tried[0])}..{param_text(tried[-1])}, {place})"
@@ -619,23 +634,31 @@ def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
     return phase.gpu_policy, _semantic_phase_dump(phase).get("whole_node_device_count")
 
 
+_TRIAL_NUMBER_BINDING = "{trial_id}"
+
+
 def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject) -> str | None:
-    """Render the input with its known phase binding and require it to be stable across attempts.
+    """Render the input with its known phase binding and require it to be the same for every trial.
+
+    A trial's directory and run name say where it writes, so they stay as written: an output
+    path under ``{trial_dir}`` is how a config hands the trainer its directory. A trial number
+    can seed the trainer, so an input that depends on it is not comparable.
 
     :param Experiment experiment: Config supplying the trainer base and override format.
     :param str phase: Phase name to substitute.
     :param JsonObject overrides: Override layer for the compared trainer input.
-    :return str | None: Comparable input, or None if it can depend on the attempt's identity.
+    :return str | None: Comparable input, or None if it can depend on the trial's number.
     """
-    bindings = trial_substitutions(Path(), 0, phase, "")
     compose = functools.partial(
         compose_trainer_input, experiment.trainer_config, overrides, experiment.override_format
     )
-    wire = json.dumps(compose(substitutions={"{phase}": phase}), sort_keys=True)
+    known = {"{phase}": phase}
+    wire = json.dumps(compose(substitutions=known), sort_keys=True)
     # Overrides and mapping keys can contain literal placeholder text.
+    numbered = {**known, _TRIAL_NUMBER_BINDING: "0"}
     if (
-        any(placeholder in wire for placeholder in bindings if placeholder != "{phase}")
-        and json.dumps(compose(substitutions=bindings), sort_keys=True) != wire
+        _TRIAL_NUMBER_BINDING in wire
+        and json.dumps(compose(substitutions=numbered), sort_keys=True) != wire
     ):
         return None
     return wire
@@ -645,17 +668,19 @@ def _inherited_advisory(
     experiment: Experiment,
     phase: Phase,
     metric: float,
+    params: Mapping[str, object],
     inherited: Mapping[str, Winner],
     *,
     trainer_env_digest: str | None,
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`) and under the same recorded trainer environment: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
+    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`) and under the same recorded trainer environment: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
     :param float metric: The winner's metric, its group's reduced value under repeats.
+    :param Mapping[str, object] params: The winning params, the winning group's for repeats.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
     :param str | None trainer_env_digest: The selected trial's recorded trainer environment.
     :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
@@ -671,7 +696,8 @@ def _inherited_advisory(
         baselines = inherited_baselines(experiment, phase, layer)
     except (TypeError, ValueError):
         return None
-    if len(baselines) != len(phase.search_space):
+    defaults = trainer_default_keys(experiment, phase, layer)
+    if len(baselines) + len(defaults) != len(phase.search_space):
         return None
     # Let trainer_config supply its own fallback so its runtime substitution still applies.
     started = winner_overrides(phase, layer, phase.fixed_overrides, {})
@@ -679,9 +705,8 @@ def _inherited_advisory(
     gates = sorted(gate.model_dump_json() for gate in phase.gates)
     devices = _trial_devices(phase)
     try:
-        bindings = trial_substitutions(Path(), 0, phase.name, "")
         fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
-        if any(placeholder[1:-1] in fields for placeholder in bindings):
+        if "phase" in fields or _TRIAL_NUMBER_BINDING[1:-1] in fields:
             # The command might use the changing value to choose a training input.
             return None
         wanted = _comparison_input(experiment, phase.name, started)
@@ -714,20 +739,32 @@ def _inherited_advisory(
     whole_grid = phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase)
     grow = list(phase.search_space) if whole_grid else []
     name = experiment.metric.name
+    further = _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
+    # A winner at the inherited values is the parent's configuration measured again, so the
+    # parent's winner is no alternative to it. Values match by the canonical JSON that decides
+    # whether a search space contains a baseline (`space_contains`), under which a boolean and
+    # the integer 1 differ as they do on the trainer's wire. A trainer's own default is not
+    # known here, so a winner is never called the same configuration over one.
+    same = not defaults and all(
+        key in params and canonical_json_sha256(params[key]) == canonical_json_sha256(value)
+        for key, value in baselines.items()
+    )
     keep = f"or use `{parent}`'s measured winner"
     if experiment.phases_inheriting(phase.name):
         keep += (
             f" by pointing dependents' `inherits` at `{parent}` instead of `{phase.name}`"
             " and checking `run --dry-run` for new work"
         )
+    where = [
+        *([f"at {' '.join(param_facts(baselines))}"] if baselines else []),
+        *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
+    ]
     return Advisory(
-        f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}, "
+        f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}"
+        f"{' is that configuration measured again' if same else ''}, "
         f"{parent} winner trial {measured.trial_number} measured "
-        f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}",
-        (
-            _search_further(phase, grow, persistent=experiment.persistent, beyond=False),
-            keep,
-        ),
+        f"{objective_text(measured.metric)} {', '.join(where)}",
+        (further,) if same else (further, keep),
     )
 
 
@@ -847,29 +884,32 @@ def _observed_values(trial: optuna.trial.FrozenTrial, *, subject: str) -> dict[s
         ) from exc
 
 
-def _ranked_revision_sources(
+def _ranked_code_sources(
     study: optuna.Study,
     trials: Sequence[optuna.trial.FrozenTrial],
     ranked: Sequence[optuna.trial.FrozenTrial],
-) -> dict[int, list[str]]:
-    """Find the earlier generations that may have trained in each ranked trial's directory.
+    root: Path,
+) -> dict[int, list[CodeState | None]]:
+    """Find the code states of earlier attempts that may have trained in each ranked trial's directory.
 
     :param optuna.Study study: The study that ranks the trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase's full trial history.
     :param Sequence[optuna.trial.FrozenTrial] ranked: The trials eligible for selection.
-    :return dict[int, list[str]]: Possible contributing generations per ranked trial, oldest first.
+    :param Path root: The artifact root where the tree is now.
+    :return dict[int, list[CodeState | None]]: Each earlier attempt's recorded state per ranked
+        trial, oldest first, ``None`` for an attempt that recorded none.
     """
-    sources: dict[int, list[str]] = {}
+    sources: dict[int, list[CodeState | None]] = {}
     reruns = [trial for trial in ranked if RERUN_OF_ATTR in trial.user_attrs]
     if len(ranked) < 2 or not reruns:
         return sources
     by_number = {trial.number: trial for trial in trials}
-    attempts = producing_attempts(phase_studies_for(study))
-    launches = directory_launches(attempts)
+    attempts = producing_attempts(phase_studies_for(study), root=root)
+    launches = directory_launches(attempts, root)
     for trial in reruns:
         # A malformed ancestor must not turn a code revision advisory into a refusal.
         with contextlib.suppress(ProcessCleanupUncertainError, ValueError):
-            directory = _recorded_trial_dir(trial)
+            directory = _recorded_trial_dir(trial, root)
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if directory is None or not isinstance(attempt_id, str):
                 continue
@@ -882,7 +922,10 @@ def _ranked_revision_sources(
                 attempt_id=attempt_id,
             ).earlier
             if earlier:
-                sources[trial.number] = [generation for generation, _ in earlier]
+                sources[trial.number] = [
+                    trial_code_state(attempts[identity].trial) if identity in attempts else None
+                    for _, identity in earlier
+                ]
     return sources
 
 

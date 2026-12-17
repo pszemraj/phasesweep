@@ -120,8 +120,7 @@ def test_training_length_recipe_preserves_evaluation_and_mcp_verdicts(
         trials,
         trials[1],
         provenance=provenance,
-        read_revision=lambda _: "unreadable",
-        revision_sources={},
+        code_sources={},
     )
 
     assert block["checks"]["evaluation_point"]["verdict"] == expected_verdict
