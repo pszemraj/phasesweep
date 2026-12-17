@@ -812,13 +812,9 @@ def walk(
                     (candidate for candidate in candidates if candidate.draw not in held), None
                 )
             else:
-                # A replayed draw was already allocated. A queued local retry would otherwise
-                # take the proposal at this position before the accepted cohort can be replayed.
-                trial = (
-                    mirror.ask()
-                    if replay is None
-                    else optuna.Trial(mirror, mirror._storage.create_new_trial(mirror._study_id))
-                )
+                # This slot needs a new draw. Study.ask() could take a queued retry
+                # already counted in launching or deferred until after a partial replay.
+                trial = optuna.Trial(mirror, mirror._storage.create_new_trial(mirror._study_id))
                 _suggest_all(trial, phase)
                 asked = mirror._storage.get_trial(trial._trial_id)
                 match = next(

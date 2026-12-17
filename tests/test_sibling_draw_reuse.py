@@ -436,9 +436,8 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
 def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A draw a sibling's deadline interrupted reruns from its checkpoint, unwarned, in its directory."""
+    """Resuming a sibling's checkpoint leaves its finished draw available after a new grid cell."""
     launches = tmp_path / "launches"
-    slow = tmp_path / "slow"
     started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -455,32 +454,39 @@ def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
             print(args.x, start, file=handle)
         for done in range(start, 4):
             step.write_text(str(done + 1))
-            if Path({str(slow)!r}).exists():
+            if args.x == 2 and not Path({str(started)!r}).exists():
                 {announce_start(started)}
                 time.sleep(30)
         Path(args.out).write_text(json.dumps({{"loss": args.x, "acc": 100 + args.x}}))
         """,
     )
-    phase = _phase("grid", 1)
+    # The sibling draws 3, 1, 2. Growing the grid after just 3 gives the target 3, 2, 4, 1.
+    phase = _phase("grid", 1).model_copy(update={"sampler": Sampler(type="grid", seed=32)})
     run_experiment(_config(tmp_path, trainer, phase))
-    slow.touch()
-    timed = phase.model_copy(update={"n_trials": 2, "timeout_seconds_per_phase": 600})
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+    timed = phase.model_copy(update={"n_trials": 3, "timeout_seconds_per_phase": 600})
+    sibling = _config(tmp_path, trainer, timed, "acc")
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=2, started=started)
     with pytest.raises(PhaseTimeoutError):
-        run_experiment(_config(tmp_path, trainer, timed, "acc"))
+        run_experiment(sibling)
     assert killed_while_training(cut)
-    slow.unlink()
-    interrupted = addressed_phase_study(_config(tmp_path, trainer, timed, "acc")).trials[1]
-    target = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": 2}))
+    _, donor, interrupted = addressed_phase_study(sibling).trials
+    grown = phase.model_copy(
+        update={
+            "n_trials": 4,
+            "search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])},
+        }
+    )
+    target = _config(tmp_path, trainer, grown)
     caplog.set_level(logging.INFO)
 
-    run_experiment(target)
+    run_experiment(target, dry_run=True)
+    assert "p  would launch 2 trials" in caplog.text
+    winner = run_experiment(target)["p"]
 
     assert "model can be overwritten" not in caplog.text
     rows = addressed_phase_study(target).trials
-    resumed = launches.read_text().splitlines()[-1].split()
-    assert len(launches.read_text().splitlines()) == 3
-    assert int(resumed[1]) > 0
+    assert launches.read_text().splitlines() == ["3.0 0", "1.0 0", "2.0 0", "2.0 1", "4.0 0"]
+    assert winner.attempt_id == donor.user_attrs[ATTEMPT_ID_ATTR]
     assert rows[1].user_attrs[ATTEMPT_ID_ATTR] == interrupted.user_attrs[ATTEMPT_ID_ATTR]
     assert rows[2].user_attrs[RERUN_OF_ATTR] == 1
     assert rows[2].user_attrs[TRIAL_DIR_ATTR] == interrupted.user_attrs[TRIAL_DIR_ATTR]
