@@ -33,7 +33,8 @@ def test_preview_renders_config_warnings(
     expected = (
         "move them to execution.passthrough_env",
         "a store_true flag",
-        "samples every trial at random",
+        "samples every trial at random; use sampler type random with a seed, or set "
+        "sampler.n_startup_trials below n_trials so TPE adapts.",
         "Write 1e-4 as 1.0e-4",
     )
 
