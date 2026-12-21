@@ -57,6 +57,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _stands_under_winner,
     _trial_interrupted,
+    directory_phase,
 )
 from phasesweep.runtime.json import JsonObject, dump_json
 
@@ -98,6 +99,8 @@ class _PhaseTrialStats:
     published_trial_available: bool = False
     #: The addressed study's results that reran an interrupted trial.
     reruns: InterruptedReruns = InterruptedReruns()
+    #: The addressed study's finished rows a parent's winner filled without training.
+    taken: int = 0
 
 
 def _trial_run_state(trial: optuna.trial.FrozenTrial) -> TrialStateName:
@@ -939,6 +942,35 @@ def _study_phase(study_name: str) -> tuple[str, str] | None:
     experiment_name, _, addressed = study_name.partition("::")
     phase_name, separator, _ = addressed.partition("::")
     return (experiment_name, phase_name) if separator else None
+
+
+def taken_from(phase_name: str, trial: optuna.trial.FrozenTrial) -> str | None:
+    """Name the phase that trained a row of ``phase_name``'s study that a parent's winner filled.
+
+    A taken row copies the winner's recorded directory, which stays under the phase that trained it.
+
+    :param str phase_name: The phase the row's study belongs to.
+    :param optuna.trial.FrozenTrial trial: A row of that study.
+    :return str | None: The phase its directory is under, or ``None`` for a row the phase trained.
+    """
+    directory = directory_phase(trial)
+    return None if directory in {None, phase_name} else directory
+
+
+def taken_rows(study: optuna.Study) -> dict[int, str]:
+    """Find the rows of a phase's study that a parent's winner filled without training.
+
+    :param optuna.Study study: A phase study.
+    :return dict[int, str]: The phase that trained each such row, by the row's trial number.
+    """
+    owner = _study_phase(study.study_name)
+    if owner is None:
+        return {}
+    return {
+        trial.number: phase
+        for trial in study.get_trials(deepcopy=False)
+        if (phase := taken_from(owner[1], trial)) is not None
+    }
 
 
 def _study_namespace(study_name: str) -> str:

@@ -83,6 +83,15 @@ def rerun_clause(reruns: int) -> str:
     return f"{reruns:,} of them {'a rerun' if reruns == 1 else 'reruns'}"
 
 
+def taken_clause(taken: Mapping[str, int]) -> str:
+    """Say how many of a phase's trials a parent's winner filled without training, and whose.
+
+    :param Mapping[str, int] taken: Positive counts by the phase that trained the measurement.
+    :return str: For example ``1 taken from depth``, or ``3 taken from depth and width``.
+    """
+    return f"{sum(taken.values()):,} taken from {' and '.join(sorted(taken))}"
+
+
 @dataclass(frozen=True)
 class ProgressLine(ReportBlock):
     """A progress line: facts beside a phase name, and a labelled note such as a trial's cause."""
@@ -202,21 +211,28 @@ def phase_start(
     remaining: int,
     reruns: int,
     study: str | None,
+    taken: Mapping[str, int] | None = None,
 ) -> ProgressLine:
     """Build the line that opens a phase: what it will run, or that it replays.
 
     :param Experiment experiment: The experiment, for the width of the phase-name column.
     :param Phase phase: The phase about to run or replay.
-    :param int finished: Trials that count toward its target already.
-    :param int remaining: Trials still needed to reach ``phase.n_trials``.
+    :param int finished: Trials the phase trained that count toward its target already, none of
+        them taken.
+    :param int remaining: Trials still needed to reach ``phase.n_trials``, none of them taken.
     :param int reruns: Reruns among those, for interrupted trials and retried grid cells.
     :param str | None study: The Optuna study a dry run names, or None for a live run.
+    :param Mapping[str, int] | None taken: Trials a parent's winner fills without training,
+        those already in the study and those still to come, by the phase that trained them,
+        defaults to none.
     :return ProgressLine: The block to log.
     """
+    taking = [] if not taken else [taken_clause(taken)]
     if remaining == 0:
         clauses = [
             "nothing to run",
-            f"{plural(finished, 'trial')} already finished",
+            *([] if taking and not finished else [f"{plural(finished, 'trial')} already finished"]),
+            *taking,
             "replaying the recorded result",
         ]
     else:
@@ -224,6 +240,7 @@ def phase_start(
         if reruns:
             clauses.append(rerun_clause(reruns))
         clauses.append(f"{phase.n_jobs} at a time")
+        clauses.extend(taking)
         if finished:
             clauses.append(f"{finished} already finished")
     tail = [] if study is None else [f"study {study}"]
@@ -504,9 +521,8 @@ def summary(
     """
     finish = f"Finished in {duration_text(elapsed)}"
     if replayed_generation_id is not None:
-        trials = sum(item.counted for item in counts.values())
         headline = (
-            f"{finish}: nothing to run, {plural(trials, 'trial')} already finished, "
+            f"{finish}: nothing to run, {_trials_text(counts)} already finished, "
             f"and generation {replayed_generation_id} already publishes these winners."
         )
     else:
@@ -561,6 +577,8 @@ def summary(
             clauses = [f"{count} {name}" for count, name in named if count] or ["no trials"]
             if counted.interrupted:
                 clauses[-1] += f" ({counted.interrupted} interrupted)"
+            if counted.taken:
+                clauses.append(f"{counted.taken} of them taken from a parent's winner")
         counts_lines = _lay_out(
             phase.name, name_width, clauses, (), width - len(INDENT), separator=", "
         )
@@ -602,8 +620,17 @@ def run_totals(counts: Mapping[str, PhaseCounts]) -> str:
         ``n_trials``, as ``status --trials`` counts them, with the previous run's share.
     :return str: For example ``2 phases, 6 trials, 4 from a previous run``.
     """
-    trials = sum(item.counted for item in counts.values())
     earlier = sum(item.earlier for item in counts.values())
-    return (
-        f"{plural(len(counts), 'phase')}, {plural(trials, 'trial')}, {earlier} from a previous run"
-    )
+    return f"{plural(len(counts), 'phase')}, {_trials_text(counts)}, {earlier} from a previous run"
+
+
+def _trials_text(counts: Mapping[str, PhaseCounts]) -> str:
+    """Count the trials in the result, naming the part a parent's winner filled without training.
+
+    :param Mapping[str, PhaseCounts] counts: Trial counts of each phase.
+    :return str: For example ``4 trials`` or ``4 trials (1 taken from a parent's winner)``.
+    """
+    trials = sum(item.counted for item in counts.values())
+    taken = sum(item.taken for item in counts.values())
+    text = plural(trials, "trial")
+    return f"{text} ({taken} taken from a parent's winner)" if taken else text

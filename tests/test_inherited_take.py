@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import logging
 import os
+import re
 import signal
 import subprocess
 import time
@@ -19,8 +21,10 @@ from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import PhaseTimeoutError
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validate_ledger
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.read import inspect_status
+from phasesweep.engine.read import inspect_status, read_result
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_DIR_ATTR, Winner
+from phasesweep.mcp.redaction import status_payload
+from phasesweep.mcp.snapshots import run_result_snapshot
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
@@ -123,6 +127,133 @@ def test_the_take_fills_its_own_grid_position(
     generation_trials = child["generation_trials"]
     assert isinstance(generation_trials, dict)
     assert generation_trials == {"COMPLETE": 1}
+
+
+def _stderr_shape(captured: str) -> list[str]:
+    """Replace each progress line's clock with a placeholder, so lines compare exactly."""
+    return [re.sub(r"^\d\d:\d\d:\d\d", "##:##:##", line) for line in captured.splitlines()]
+
+
+def _wide_terminal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep progress lines on one row and paths off the invoking HOME."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+
+def test_a_take_reads_as_a_take_on_every_surface_and_a_phase_without_one_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fresh run says in the child's opening line, its own trial line, the closing headline and phase line, the trial table and its heading, trials.csv and the MCP status which trial a parent's winner filled; the parent, which took nothing, shows none of it."""
+    _wide_terminal(tmp_path, monkeypatch)
+    trainer, _ = _trainer(tmp_path)
+    experiment = _experiment(tmp_path, trainer)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    shape = _stderr_shape(capsys.readouterr().err)
+    assert "##:##:##  p  3 trials to run, 1 at a time" in shape
+    assert "##:##:##  c  1 trial to run, 1 at a time, 1 taken from p" in shape
+    assert "##:##:##  c  trial 1  COMPLETE  loss 0.25  2/2  y=0  taken from p trial 1" in shape
+    (headline,) = [line for line in shape if line.startswith("Finished in ")]
+    assert re.fullmatch(
+        r"Finished in \d+\.\ds: 2 phases, 5 trials \(1 taken from a parent's winner\), "
+        r"0 from a previous run",
+        headline,
+    )
+    assert "  p  3 complete" in shape
+    assert "  c  2 complete, 1 of them taken from a parent's winner" in shape
+    log = run_log_text(experiment)
+    assert re.search(
+        r"Run finished: experiment \w+, pid \d+, 2 phases, "
+        r"5 trials \(1 taken from a parent's winner\), 0 from a previous run, ",
+        log,
+    )
+
+    shown = invoke_cli(["status", str(config), "--trials"]).output
+    assert "p: 3 of 3 trials, loss (lower is better)" in shown
+    assert "c: 2 of 2 trials (1 taken from p), loss (lower is better)" in shown
+    assert re.search(r"\b1\s+0\.25\s+0\s+COMPLETE\s+\S+\s+p trial 1$", shown, re.MULTILINE)
+    assert re.search(r"\btrial\s+loss\s+y\s+state\s+time\s+taken from$", shown, re.MULTILINE)
+    assert shown.count("taken from") == 2
+    root = _experiment_dir(experiment)
+    taken_csv = list(csv.DictReader((root / "c" / "trials.csv").open(encoding="utf-8")))
+    assert {row["number"]: row["taken_from"] for row in taken_csv} == {"0": "", "1": "p trial 1"}
+    assert "taken_from" not in (root / "p" / "trials.csv").read_text(encoding="utf-8")
+
+    capture = read_result(experiment)[0]
+    status = status_payload(
+        "srv",
+        run_result_snapshot(capture, [], represented_config_fingerprint=None).status,
+        {"run_id": "run-1"},
+        tracking_delivery=None,
+        result_source="current_shared_study",
+        elapsed_seconds=None,
+    )["phases"]
+    assert isinstance(status, list)
+    by_phase = {item["phase"]: item for item in status if isinstance(item, dict)}
+    assert {
+        name: (
+            item["taken_trials"],
+            item["attempts_this_run"],
+            item["finished_trials_this_run"],
+            item["finished_trials_before_run"],
+        )
+        for name, item in by_phase.items()
+    } == {"p": (0, 3, 3, 0), "c": (1, 1, 1, 1)}
+
+
+def test_a_phase_that_takes_nothing_prints_no_take_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A child whose sampler cannot take keeps today's opening line, headline, table and csv."""
+    _wide_terminal(tmp_path, monkeypatch)
+    trainer, _ = _trainer(tmp_path)
+    experiment = _experiment(tmp_path, trainer, child={"sampler": {"type": "tpe", "seed": 0}})
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    err = capsys.readouterr().err
+    shape = _stderr_shape(err)
+    assert "##:##:##  c  2 trials to run, 1 at a time" in shape
+    assert re.search(r"Finished in \d+\.\ds: 2 phases, 5 trials, 0 from a previous run", err)
+    assert "taken" not in err
+    assert "taken" not in invoke_cli(["status", str(config), "--trials"]).output
+    assert "taken_from" not in (_experiment_dir(experiment) / "c" / "trials.csv").read_text(
+        encoding="utf-8"
+    )
+    assert "taken_trials" not in invoke_cli(["status", str(config)]).output
+
+
+def test_a_parent_only_stage_then_the_full_config_counts_the_take_apart_from_the_previous_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The take keeps the parent's generation, so after a run of the parent alone it is counted as taken and not as a trial from a previous run; only the replayed parent's three are."""
+    _wide_terminal(tmp_path, monkeypatch)
+    trainer, _ = _trainer(tmp_path)
+    parent_config = write_experiment_config(
+        tmp_path / "parent.yaml", _experiment(tmp_path, trainer, parent_only=True)
+    )
+    config = write_experiment_config(tmp_path / "exp.yaml", _experiment(tmp_path, trainer))
+    assert invoke_cli_boundary(["run", str(parent_config)], monkeypatch) == 0
+    capsys.readouterr()
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    shape = _stderr_shape(capsys.readouterr().err)
+    assert (
+        "##:##:##  p  nothing to run, 3 trials already finished, replaying the recorded result"
+        in shape
+    )
+    assert "##:##:##  c  1 trial to run, 1 at a time, 1 taken from p" in shape
+    (headline,) = [line for line in shape if line.startswith("Finished in ")]
+    assert re.fullmatch(
+        r"Finished in \d+\.\ds: 2 phases, 5 trials \(1 taken from a parent's winner\), "
+        r"3 from a previous run",
+        headline,
+    )
 
 
 def test_a_taken_cell_that_wins_the_child_publishes_and_carries(tmp_path: Path) -> None:
@@ -316,12 +447,27 @@ def test_an_interrupted_child_launch_reruns_alone_beside_the_take(tmp_path: Path
     interrupted = count_launches(launches)
     assert interrupted == 4
 
-    rerun = subprocess.run(command, capture_output=True, text=True, check=False)
+    rerun = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "COLUMNS": "500", "HOME": str(tmp_path / "home")},
+    )
 
     assert rerun.returncode == 0, rerun.stderr
     assert count_launches(launches) == interrupted + 1
     (study,) = _studies(experiment)
     assert len(_taken(study)) == 1
+    shape = _stderr_shape(rerun.stderr)
+    assert "##:##:##  c  1 trial to run, 1 of them a rerun, 1 at a time, 1 taken from p" in shape
+    (headline,) = [line for line in shape if line.startswith("Finished in ")]
+    # The parent's three trials are from the earlier run; the take is counted as taken, not earlier.
+    assert re.fullmatch(
+        r"Finished in \d+\.\ds: 2 phases, 5 trials \(1 taken from a parent's winner\), "
+        r"3 from a previous run",
+        headline,
+    )
 
 
 @pytest.mark.parametrize(

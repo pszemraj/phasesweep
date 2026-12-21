@@ -17,13 +17,19 @@ from phasesweep.engine.paths import TRIALS_CSV_FILENAME
 from phasesweep.engine.read import (
     _REPEAT_GROUP_COLUMN,
     _RERUN_OF_COLUMN,
+    _TAKEN_FROM_COLUMN,
     RepeatGroupView,
     TrialTable,
     TrialTables,
 )
 from phasesweep.engine.state import OBSERVED_PREFIX
 from phasesweep.next_steps import refusal_lines
-from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_clause
+from phasesweep.run_report import (
+    INTERRUPTED_LABEL,
+    duration_text,
+    interrupted_clause,
+    taken_clause,
+)
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
@@ -219,6 +225,9 @@ def _trial_lines(
     if _RERUN_OF_COLUMN in table.columns:
         cells = tuple(_optional_text(row[_RERUN_OF_COLUMN]) for row in rows)
         columns.append(_Column("rerun of", cells, numeric=True))
+    if _TAKEN_FROM_COLUMN in table.columns:
+        cells = tuple(_optional_text(row[_TAKEN_FROM_COLUMN]) for row in rows)
+        columns.append(_Column("taken from", cells, numeric=False))
     labels = {
         number: _code_label(index)
         for index, group in enumerate(table.code_states)
@@ -403,9 +412,12 @@ def _phase_lines(
         count = "no trials yet"
     else:
         count = f"{table.finished} of {plural(table.target, 'trial')}"
-        if table.uncounted:
-            others = ", ".join(f"{rows} {state.lower()}" for state, rows in table.uncounted)
-            count = f"{count} ({others})"
+        facts = [
+            *([taken_clause(dict(table.taken))] if table.taken else []),
+            *(f"{rows} {state.lower()}" for state, rows in table.uncounted),
+        ]
+        if facts:
+            count = f"{count} ({', '.join(facts)})"
         if (interrupted := interrupted_clause(table.reruns)) is not None:
             notes.append(f"{INTERRUPTED_LABEL} {interrupted}")
     better = "lower" if experiment.metric.goal == "minimize" else "higher"

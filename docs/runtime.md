@@ -154,19 +154,18 @@ phasesweep run  phasesweep_starter
 13:14:46  depth          trial 1  RUNNING  model.n_layers=6
 13:14:47  depth          trial 1  COMPLETE  eval_loss 0.613822  0.7s  2/2  model.n_layers=6
 13:14:47  depth          winner: trial 0  eval_loss 0.413822  model.n_layers=8
-13:14:47  learning_rate  2 trials to run, 1 at a time
+13:14:47  learning_rate  1 trial to run, 1 at a time, 1 taken from depth
 13:14:47  learning_rate  trial 0  RUNNING  optimizer.lr=0.0003
 13:14:47  learning_rate  trial 0  COMPLETE  eval_loss 0.3  0.7s  1/2  optimizer.lr=0.0003
-13:14:47  learning_rate  trial 1  RUNNING  optimizer.lr=0.0001
-13:14:48  learning_rate  trial 1  COMPLETE  eval_loss 0.413822  0.7s  2/2  optimizer.lr=0.0001
+13:14:48  learning_rate  trial 1  COMPLETE  eval_loss 0.413822  2/2  optimizer.lr=0.0001  taken from depth trial 0
 13:14:48  learning_rate  winner: trial 0  eval_loss 0.3  optimizer.lr=0.0003
 
-Finished in 3.0s: 2 phases, 4 trials, 0 from a previous run
+Finished in 3.0s: 2 phases, 4 trials (1 taken from a parent's winner), 0 from a previous run
 
   depth          2 complete
                  winner  trial 0  eval_loss 0.413822  model.n_layers=8
                  runs/phasesweep_starter/depth/trial_00000__427a82a35fa741e9b821d63c678fb30e
-  learning_rate  2 complete
+  learning_rate  2 complete, 1 of them taken from a parent's winner
                  winner  trial 0  eval_loss 0.3  optimizer.lr=0.0003
                  runs/phasesweep_starter/learning_rate/trial_00000__1a74729fd30f4851ae3ac2cc9ab4ae74
 

@@ -29,6 +29,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _environment_entries
 from phasesweep.engine.trial import _environment_identity
+from phasesweep.engine.trial_dirs import taken_labels
 from phasesweep.errors import (
     PhaseSweepError,
     operator_step,
@@ -129,6 +130,7 @@ def _write_trials_csv(
     attr_names = sorted({n for t in trials for n in t.user_attrs} - {TRAINER_ENV_ATTR})
     # The highest trial number in each trial's repeat group so far, grouped as selection groups.
     labels = group_labels_for(trials, repeats)
+    taken = taken_labels(study, root=path_ops._experiment_dir(experiment))
     fieldnames = [
         "number",
         "state",
@@ -138,6 +140,7 @@ def _write_trials_csv(
         "duration",
         "attempt_dir",
         *(["repeat_group"] if repeats is not None else []),
+        *(["taken_from"] if taken else []),
         *[f"param:{n}" for n in param_names],
         *[f"user_attr:{n}" for n in attr_names],
     ]
@@ -157,6 +160,8 @@ def _write_trials_csv(
             }
             if repeats is not None:
                 row["repeat_group"] = labels.get(t.number)
+            if taken:
+                row["taken_from"] = taken.get(t.number)
             for n in param_names:
                 row[f"param:{n}"] = t.params.get(n)
             for n in attr_names:

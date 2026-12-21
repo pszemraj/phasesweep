@@ -199,8 +199,10 @@ class InterruptedReruns:
 class PhaseCounts:
     """A phase's trials by recorded state when the phase ended, as the run's summary reports them.
 
-    ``earlier`` is the part of :attr:`counted` a previous run recorded, ``winner_dirs`` the trial
-    directories the winner stands on, and ``interrupted`` the trials still waiting for a rerun.
+    ``taken`` is the part of :attr:`counted` a parent's winner filled without training, whichever
+    run took it, and ``earlier`` the part a previous run recorded that the phase trained, so the
+    two never overlap. ``winner_dirs`` are the trial directories the winner stands on, and
+    ``interrupted`` the trials still waiting for a rerun.
     """
 
     complete: int = 0
@@ -208,6 +210,7 @@ class PhaseCounts:
     failed: int = 0
     interrupted: int = 0
     earlier: int = 0
+    taken: int = 0
     winner_dirs: tuple[Path, ...] = ()
     reruns: InterruptedReruns = InterruptedReruns()
 

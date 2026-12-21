@@ -108,6 +108,7 @@ class PhaseStatusSnapshot(_SnapshotModel):
     generation_trials: dict[str, NonNegativeInt]
     interrupted_reruns: NonNegativeInt
     interrupted_reruns_earlier_attempt: NonNegativeInt
+    taken_trials: NonNegativeInt
     winner_present: bool
     trial_data_available: bool
     published_study_unavailable: bool | None = None  # None: unchecked
@@ -478,6 +479,7 @@ def capture_pre_generation_result_snapshot(experiment: Experiment) -> RunResultS
                     generation_trials={},
                     interrupted_reruns=0,
                     interrupted_reruns_earlier_attempt=0,
+                    taken_trials=0,
                     winner_present=False,
                     trial_data_available=False,
                 )

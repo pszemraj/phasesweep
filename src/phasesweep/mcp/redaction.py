@@ -259,6 +259,7 @@ def status_payload(
                 "interrupted_reruns_earlier_attempt": (
                     phase.interrupted_reruns_earlier_attempt if available else None
                 ),
+                "taken_trials": phase.taken_trials if available else None,
                 "winner_present": phase.winner_present,
                 "trial_data_available": available,
                 "published_study_unavailable": phase.published_study_unavailable,

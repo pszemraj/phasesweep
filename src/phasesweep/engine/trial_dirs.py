@@ -16,7 +16,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _attempt_process_resolution
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
-from phasesweep.engine.optuna import _study_phase
+from phasesweep.engine.optuna import _study_phase, taken_from, taken_rows
 from phasesweep.engine.paths import (
     _attempt_dir,
     _parse_trial_dir_name,
@@ -35,7 +35,6 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _required_trial_dir,
     _trainer_never_started,
-    directory_phase,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
@@ -97,7 +96,7 @@ def producing_attempts(
                 have_allocations
                 and isinstance(generation, str)
                 and generation not in generations[study.study_name]
-            ) or (owner is not None and directory_phase(trial) not in {None, owner[1]}):
+            ) or (owner is not None and taken_from(owner[1], trial) is not None):
                 continue
             owners[attempt_id].append(ProducingAttempt(study, trial, numbered[study.study_name]))
     for attempt_id, matches in owners.items():
@@ -111,6 +110,53 @@ def producing_attempts(
             if launched:
                 owners[attempt_id] = launched
     return {attempt_id: matches[0] for attempt_id, matches in owners.items() if len(matches) == 1}
+
+
+def taken_phase(producer: ProducingAttempt) -> str:
+    """Name the phase that trained a measurement another phase took.
+
+    :param ProducingAttempt producer: The row that allocated the attempt, in the trainer's phase.
+    :return str: The phase of the producing study.
+    """
+    owner = _study_phase(producer.study.study_name)
+    return producer.study.study_name if owner is None else owner[1]
+
+
+def taken_label(producer: ProducingAttempt) -> str:
+    """Name the trial that trained a measurement another phase took, as ``<phase> trial <n>``.
+
+    :param ProducingAttempt producer: The row that allocated the attempt, in the trainer's phase.
+    :return str: The phase and the trial number it shows in its own table.
+    """
+    return f"{taken_phase(producer)} trial {producer.trial.number}"
+
+
+def taken_labels(
+    study: Study, phase_studies: Sequence[Study] | None = None, *, root: Path
+) -> dict[int, str]:
+    """Label each row of a phase's study that a parent's winner filled with the trial that trained it.
+
+    :param Study study: A phase study, live or captured.
+    :param Sequence[Study] | None phase_studies: The phase's studies, ``study`` among them, when
+        the caller holds them, defaults to those stored beside ``study``.
+    :param Path root: The artifact root where the tree is now.
+    :return dict[int, str]: ``<phase> trial <n>`` by the row's trial number, only the phase when
+        no loaded study holds the producing row; empty when the study holds no taken row.
+    """
+    from phasesweep.engine.ledger import producer_studies_for
+
+    taken = taken_rows(study)
+    if not taken:
+        return {}
+    producers = producing_attempts(producer_studies_for(study, phase_studies), root=root)
+    labels = {}
+    for trial in study.get_trials(deepcopy=False):
+        if trial.number not in taken:
+            continue
+        attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
+        producer = producers.get(attempt_id) if isinstance(attempt_id, str) else None
+        labels[trial.number] = taken[trial.number] if producer is None else taken_label(producer)
+    return labels
 
 
 def _generation_addresses(

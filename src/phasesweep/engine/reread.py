@@ -13,6 +13,7 @@ import copy
 import heapq
 import logging
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
@@ -72,6 +73,7 @@ from phasesweep.engine.optuna import (
     tpe_feasibility,
 )
 from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -120,6 +122,8 @@ from phasesweep.engine.trial_dirs import (
     directory_history,
     directory_launches,
     producing_attempts,
+    taken_label,
+    taken_phase,
 )
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import artifact_path, read_evidence_baseline
@@ -1330,6 +1334,29 @@ def _write_adopted(
     study.add_trial(_with_abort(step) if launch_follows else step.row)
 
 
+def _log_take(
+    experiment: Experiment, phase: Phase, study: optuna.Study, producer: ProducingAttempt
+) -> None:
+    """Report the row a parent's winner just filled as a finished trial's line, naming its trainer's trial.
+
+    :param Experiment experiment: The config.
+    :param Phase phase: The taking phase.
+    :param optuna.Study study: The live study, whose newest row is the take.
+    :param ProducingAttempt producer: The parent's row that trained the measurement.
+    """
+    trials = study.get_trials(deepcopy=False)
+    log_trial_line(
+        experiment,
+        phase,
+        trials[-1],
+        trials,
+        len(_finished_trials(trials)),
+        recovered=False,
+        target=_trial_target(phase, trials),
+        taken_from=taken_label(producer),
+    )
+
+
 def _with_abort(step: Adopt) -> optuna.trial.FrozenTrial:
     """Return an adopted row carrying the abort its streak trips, for a launch to stop at.
 
@@ -1576,6 +1603,8 @@ def adopt_kept_attempts(
                 row = held.pop()
                 _write_adopted(study, row, launch_follows=launch_follows)
                 adoption.count(row, experiment, phase)
+                if row.candidate.lender is not None:
+                    _log_take(experiment, phase, study, row.candidate.owner)
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
@@ -1615,13 +1644,6 @@ def adopt_kept_attempts(
             phase.name,
             adoption.changed_reading(reading_settings(experiment, phase)),
             adoption.describe(planned=False),
-        )
-    if adoption.taken:
-        report.info(
-            "%s  took %s from %s's winner instead of training it.",
-            phase.name,
-            plural(adoption.taken, "trial"),
-            adoption.lender,
         )
     return adoption
 
@@ -1680,7 +1702,7 @@ def takes_ahead(
     others: Sequence[optuna.Study],
     *,
     lending: Lending | None,
-) -> int:
+) -> Counter[str]:
     """Count the slots a parent's winner fills after the study's next launch, which train nothing.
 
     :param Experiment experiment: Current config.
@@ -1688,13 +1710,14 @@ def takes_ahead(
     :param optuna.Study study: The study about to launch trials.
     :param Sequence[optuna.Study] others: The phase's other studies.
     :param Lending | None lending: An inherited parent's winner the phase's draws can take.
-    :return int: Lent attempts the walk places, assuming every launch measures.
+    :return Counter[str]: Lent attempts the walk places, assuming every launch measures, by the
+        phase that trained each.
     """
     if lending is None:
-        return 0
+        return Counter()
     pool, draws = kept_attempts(experiment, phase, study, others, lending=lending)
     if not any(candidate.lender is not None for candidate in pool):
-        return 0
+        return Counter()
     mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
     steps = walk(
         experiment,
@@ -1705,4 +1728,8 @@ def takes_ahead(
         draws=draws,
         through_launches=True,
     )
-    return sum(isinstance(step, Adopt) and step.candidate.lender is not None for step in steps)
+    return Counter(
+        taken_phase(step.candidate.owner)
+        for step in steps
+        if isinstance(step, Adopt) and step.candidate.lender is not None
+    )

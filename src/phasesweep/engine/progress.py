@@ -91,6 +91,7 @@ def log_trial_line(
     *,
     recovered: bool,
     target: int,
+    taken_from: str | None = None,
 ) -> None:
     """Report one finished trial's state, objective, duration, parameters and first cause line.
 
@@ -103,12 +104,18 @@ def log_trial_line(
     :param int finished: Trials of the phase's study that count toward its target now.
     :param bool recovered: Whether a later run's recovery settled the trial.
     :param int target: The study's ``_trial_target``, the finished trials that complete the phase.
+    :param str | None taken_from: The trial that trained the measurement a parent's winner filled
+        this one with, as :func:`~phasesweep.engine.trial_dirs.taken_label` spells it; the line
+        then carries no duration, which is the parent's, defaults to None.
     """
     # Optuna's span also covers the lease wait, the evidence read and any recovery, so the
     # trainer's recorded time is shown, as `status --trials` shows it.
     duration = trial.user_attrs.get(DURATION_ATTR)
-    if isinstance(duration, int | float):
-        seconds: float | None = float(duration)
+    seconds: float | None
+    if taken_from is not None:
+        seconds = None
+    elif isinstance(duration, int | float):
+        seconds = float(duration)
     elif recovered or trial.duration is None:
         seconds = None
     else:
@@ -127,6 +134,8 @@ def log_trial_line(
         tail.append(f"rerun of {rerun_of}")
     if recovered:
         tail.append("recovered")
+    if taken_from is not None:
+        tail.append(f"taken from {taken_from}")
     style = _STATE_STYLES.get(state)
     report.info(
         progress_line(

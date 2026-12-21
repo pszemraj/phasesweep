@@ -6,12 +6,14 @@ import os
 import time
 from pathlib import Path
 
+import pytest
+
 from phasesweep.config.models import Phase
 from phasesweep.engine.paths import _trials_csv_path
 from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.state import PhaseCounts, Winner
 from phasesweep.next_steps import closing_block, output_stamps
-from phasesweep.run_report import summary
+from phasesweep.run_report import phase_start, summary
 from phasesweep.runtime.terminal import display_path
 from tests.conftest import grid_experiment, make_experiment
 
@@ -66,6 +68,137 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
         "Next: phasesweep status 'my config.yaml' --set workdir=/data/x --trials",
     ]
     assert all(len(line) <= 60 for line in block[:-1])
+
+
+def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trained() -> None:
+    """The headline and the phase line say how many trials a parent's winner filled, and the taken ones are not in the previous run's count."""
+    counts = {"depth": _counts(complete=2), "learning_rate": _counts(complete=2, taken=1)}
+
+    def block(width: int) -> list[str]:
+        return summary(
+            grid_experiment(),
+            elapsed=3.0,
+            counts=counts,
+            winners=STARTER_WINNERS,
+            from_phase=None,
+            written=[],
+            next_command="phasesweep status c.yaml --trials",
+            show_winners_command="phasesweep show-winners c.yaml",
+            width=width,
+            color=False,
+        )
+
+    assert block(80) == [
+        "",
+        "Finished in 3.0s: 2 phases, 4 trials (1 taken from a parent's winner), 0 from a",
+        "previous run",
+        "",
+        "  depth          2 complete",
+        "                 winner  trial 0  eval_loss 0.3  model.n_layers=8",
+        "  learning_rate  2 complete, 1 of them taken from a parent's winner",
+        "                 winner  trial 0  eval_loss 0.3  optimizer.lr=0.0003",
+        "",
+        "Next: phasesweep status c.yaml --trials",
+    ]
+    assert block(60) == [
+        "",
+        "Finished in 3.0s: 2 phases, 4 trials (1 taken from a",
+        "parent's winner), 0 from a previous run",
+        "",
+        "  depth          2 complete",
+        "                 winner  trial 0  eval_loss 0.3",
+        "                         model.n_layers=8",
+        "  learning_rate  2 complete,",
+        "                 1 of them taken from a parent's winner",
+        "                 winner  trial 0  eval_loss 0.3",
+        "                         optimizer.lr=0.0003",
+        "",
+        "Next: phasesweep status c.yaml --trials",
+    ]
+    replayed = summary(
+        grid_experiment(),
+        elapsed=0.1,
+        counts=counts,
+        winners=STARTER_WINNERS,
+        from_phase=None,
+        written=[],
+        next_command="n",
+        show_winners_command="s",
+        width=100,
+        color=False,
+        replayed_generation_id="g1",
+    )
+    assert " ".join(replayed[1:3]) == (
+        "Finished in 0.1s: nothing to run, 4 trials (1 taken from a parent's winner) already "
+        "finished, and generation g1 already publishes these winners."
+    )
+
+
+@pytest.mark.parametrize(
+    ("facts", "reruns", "at_80", "at_60"),
+    [
+        (
+            {"finished": 0, "remaining": 1, "taken": {"depth": 1}},
+            0,
+            ["learning_rate  1 trial to run, 1 at a time, 1 taken from depth"],
+            ["learning_rate  1 trial to run, 1 at a time,", "               1 taken from depth"],
+        ),
+        (
+            {"finished": 2, "remaining": 2, "taken": {"depth": 1}},
+            1,
+            [
+                "learning_rate  2 trials to run, 1 of them a rerun, 1 at a time,",
+                "               1 taken from depth, 2 already finished",
+            ],
+            [
+                "learning_rate  2 trials to run, 1 of them a rerun,",
+                "               1 at a time, 1 taken from depth,",
+                "               2 already finished",
+            ],
+        ),
+        (
+            {"finished": 0, "remaining": 0, "taken": {"depth": 2}},
+            0,
+            ["learning_rate  nothing to run, 2 taken from depth, replaying the recorded result"],
+            [
+                "learning_rate  nothing to run, 2 taken from depth,",
+                "               replaying the recorded result",
+            ],
+        ),
+        (
+            {"finished": 1, "remaining": 0, "taken": {"depth": 1}},
+            0,
+            [
+                "learning_rate  nothing to run, 1 trial already finished, 1 taken from depth,",
+                "               replaying the recorded result",
+            ],
+            [
+                "learning_rate  nothing to run, 1 trial already finished,",
+                "               1 taken from depth,",
+                "               replaying the recorded result",
+            ],
+        ),
+        (
+            {"finished": 1, "remaining": 1, "taken": {}},
+            0,
+            ["learning_rate  1 trial to run, 1 at a time, 1 already finished"],
+            ["learning_rate  1 trial to run, 1 at a time,", "               1 already finished"],
+        ),
+    ],
+    ids=["one-take-ahead", "reruns-and-finished", "takes-only", "finished-and-taken", "no-take"],
+)
+def test_the_phase_start_line_counts_takes_apart_from_trained_trials(
+    facts: dict[str, object], reruns: int, at_80: list[str], at_60: list[str]
+) -> None:
+    """A phase's opening line counts the trials a parent's winner fills as taken, never among those to run or already finished, and a phase with none reads as before."""
+    experiment = grid_experiment()
+
+    def lines(width: int) -> list[str]:
+        block = phase_start(experiment, experiment.phases[1], reruns=reruns, study=None, **facts)
+        return block.render(width, color=False)
+
+    assert lines(80) == at_80
+    assert lines(60) == at_60
 
 
 def test_theclosing_block_lists_a_rewrite_whose_stamp_predates_the_run(tmp_path: Path) -> None:

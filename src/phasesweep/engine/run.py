@@ -33,7 +33,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
 )
-from phasesweep.engine.optuna import _trial_count_state, study_named
+from phasesweep.engine.optuna import _trial_count_state, study_named, taken_rows
 from phasesweep.engine.phase import _run_phase
 from phasesweep.engine.preview import (
     PhasePreview,
@@ -547,6 +547,7 @@ def _phase_counts(
         )
         return None
     trials = [] if study is None else study.get_trials(deepcopy=False)
+    taken = {} if study is None else taken_rows(study)
     states = Counter(_trial_count_state(trial, experiment) for trial in trials)
     standing_dirs = (
         _recorded_trial_dir(trial, root)
@@ -558,13 +559,16 @@ def _phase_counts(
         infeasible=states["INFEASIBLE"],
         failed=states["FAIL"],
         interrupted=len(_unreplaced_attempts(trials, interrupted=True)),
+        # A taken row keeps its lender's generation, so it is counted apart from the earlier ones.
         earlier=len(
             _finished_trials(
                 trial
                 for trial in trials
-                if trial.user_attrs.get(GENERATION_ID_ATTR) != generation_id
+                if trial.number not in taken
+                and trial.user_attrs.get(GENERATION_ID_ATTR) != generation_id
             )
         ),
+        taken=len(_finished_trials(trial for trial in trials if trial.number in taken)),
         winner_dirs=tuple(directory for directory in standing_dirs if directory is not None),
         reruns=_interrupted_reruns(trials, standing, producers=producers, root=root),
     )

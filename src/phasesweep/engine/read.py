@@ -63,6 +63,7 @@ from phasesweep.engine.optuna import (
     _trial_run_state,
     _trial_target,
     study_named,
+    taken_rows,
     winning_trial,
 )
 from phasesweep.engine.paths import (
@@ -135,6 +136,7 @@ from phasesweep.engine.status_refusals import (
 from phasesweep.engine.trial_dirs import (
     producing_attempts,
     reused_checkpoint_warnings,
+    taken_labels,
 )
 from phasesweep.errors import (
     OperatorAction,
@@ -245,6 +247,7 @@ class PhaseStatus:
             "phase": self.phase,
             "interrupted_reruns": stats.reruns.reruns,
             "interrupted_reruns_earlier_attempt": stats.reruns.earlier_attempt,
+            "taken_trials": stats.taken,
             "winner_present": self.winner_present,
             "running_attempts": (
                 None
@@ -1428,6 +1431,8 @@ class TrialTable:
     reruns: InterruptedReruns = InterruptedReruns()
     #: The distinct code states the trials recorded at launch, empty unless there are two or more.
     code_states: tuple[CodeStateGroup, ...] = ()
+    #: Rows a parent's winner filled without training, by the phase that trained each.
+    taken: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1481,6 +1486,8 @@ def _cli_phase_payloads(
                     key: value
                     for key, value in phase.items()
                     if key not in {"phase", "winner_present", "running_attempts", "reread_pending"}
+                    # Shown only for a phase that took, so every other phase reads as before.
+                    and (key != "taken_trials" or value)
                 },
                 "winner": None if winner_path is None else str(winner_path),
                 "winner_generation_id": winner_generation if winner_path is not None else None,
@@ -1636,6 +1643,7 @@ _CORE_TRIAL_COLUMNS: tuple[
 )
 _REPEAT_GROUP_COLUMN = "repeat_group"
 _RERUN_OF_COLUMN = "rerun_of"
+_TAKEN_FROM_COLUMN = "taken_from"
 _WINNER_COLUMN = "winner"
 
 
@@ -1704,10 +1712,12 @@ def _trial_table(
     }
     reasons = {trial.number: _row_reason(trial, experiment, replacements) for trial in trials}
     has_reason = any(reasons.values())
+    taken = {} if study is None else taken_labels(study, studies or None, root=root)
     columns = (
         *(header for header, _ in _CORE_TRIAL_COLUMNS),
         *([] if axis is None else [_REPEAT_GROUP_COLUMN]),
         *([_RERUN_OF_COLUMN] if reruns else []),
+        *([_TAKEN_FROM_COLUMN] if taken else []),
         *observed,
         *(["reason"] if has_reason else []),
         _WINNER_COLUMN,
@@ -1730,6 +1740,8 @@ def _trial_table(
             row[_REPEAT_GROUP_COLUMN] = groups.get(trial.number)
         if reruns:
             row[_RERUN_OF_COLUMN] = sources[trial.number]
+        if taken:
+            row[_TAKEN_FROM_COLUMN] = taken.get(trial.number)
         for name in observed:
             row[name] = number_or_none(trial.user_attrs.get(name))
         if has_reason:
@@ -1761,6 +1773,7 @@ def _trial_table(
             trials, standing, producers=producing_attempts(studies, root=root), root=root
         ),
         code_states=tuple(code_groups) if len(code_groups) > 1 else (),
+        taken=() if study is None else tuple(sorted(Counter(taken_rows(study).values()).items())),
     )
 
 

@@ -51,6 +51,7 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _TrialRef,
     published_history_issue,
+    taken_rows,
 )
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.state import (
@@ -58,6 +59,7 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     STUDY_SCHEMA_ATTR,
+    _finished_trials,
     _interrupted_reruns,
     _study_schema_supported,
     _unique_trial_outcomes,
@@ -787,6 +789,7 @@ def phase_trial_stats(
     from phasesweep.engine.trial_dirs import producing_attempts
 
     trials = [] if study is None else study.get_trials(deepcopy=False)
+    taken = {} if study is None else taken_rows(study)
     root = _experiment_dir(experiment)
     counts: dict[str, int] = {}
     generation_counts: dict[str, dict[str, int]] = {}
@@ -829,6 +832,7 @@ def phase_trial_stats(
         running_attempts,
         published_trial_available=published_history_issue(studies, published) is None,
         reruns=_interrupted_reruns(trials, producers=producers, root=root),
+        taken=len(_finished_trials(trial for trial in trials if trial.number in taken)),
     )
 
 

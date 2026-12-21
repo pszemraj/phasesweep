@@ -419,14 +419,18 @@ class PhaseStatusPayload(_ToolPayload):
     )
     finished_trials_before_run: int | None = Field(
         ge=0,
-        description="Finished rows not owned by the queried run; null when unavailable.",
+        description=(
+            "Finished rows not owned by the queried run, including any trial the run filled "
+            "from a parent's winner; null when unavailable."
+        ),
     )
     attempts_this_run: int | None = Field(
         ge=0,
         description=(
             "Attempts the queried run's generation started, in any state, including any that "
-            "a deadline, abort or shutdown stopped before their trainer launched; zero for a "
-            "run that started none; null when unavailable."
+            "a deadline, abort or shutdown stopped before their trainer launched, and never a "
+            "trial filled from a parent's winner; zero for a run that started none; null when "
+            "unavailable."
         ),
     )
     finished_trials_this_run: int | None = Field(
@@ -442,8 +446,9 @@ class PhaseStatusPayload(_ToolPayload):
     )
     target_already_satisfied: bool | None = Field(
         description=(
-            "Whether the trials finished before this run already met target_finished_trials; "
-            "null when counts are unavailable."
+            "Whether the trials finished before this run, a trial it filled from a parent's "
+            "winner among them, already met target_finished_trials; null when counts are "
+            "unavailable."
         )
     )
     interrupted_reruns: int | None = Field(
@@ -458,6 +463,13 @@ class PhaseStatusPayload(_ToolPayload):
         description=(
             "Of those, the ones scored from a result an earlier attempt of the trial wrote; "
             "null when unavailable."
+        ),
+    )
+    taken_trials: int | None = Field(
+        ge=0,
+        description=(
+            "Of the finished trials, the ones filled from an inherited parent phase's winner "
+            "without training; null when unavailable."
         ),
     )
     winner_present: bool = Field(description="Whether this phase has a winner artifact.")

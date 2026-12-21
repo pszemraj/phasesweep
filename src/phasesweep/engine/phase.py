@@ -8,6 +8,7 @@ import json
 import logging
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -59,6 +60,7 @@ from phasesweep.engine.optuna import (
     _suggest_all,
     _trial_count_state,
     _trial_target,
+    taken_rows,
 )
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trials_csv_path
 from phasesweep.engine.progress import (
@@ -1306,12 +1308,20 @@ def _run_phase(
     remaining = max(0, _trial_target(phase, trials) - finished)
     reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
     # A slot a parent's winner fills after a launch trains nothing, so it is not a trial to run.
-    to_run = remaining - (
-        takes_ahead(experiment, phase, study, others, lending=lending) if remaining else 0
+    taken = Counter(taken_rows(study).values())
+    trained = finished - sum(taken.values())
+    ahead = (
+        takes_ahead(experiment, phase, study, others, lending=lending) if remaining else Counter()
     )
     report.info(
         phase_start(
-            experiment, phase, finished=finished, remaining=to_run, reruns=reruns, study=None
+            experiment,
+            phase,
+            finished=trained,
+            remaining=remaining - sum(ahead.values()),
+            reruns=reruns,
+            study=None,
+            taken=taken + ahead,
         )
     )
 
