@@ -1784,7 +1784,6 @@ def _launch_preflight(
     *,
     recorded: Sequence[optuna.Study] = (),
     later: Sequence[optuna.trial.FrozenTrial] = (),
-    warn_unset: bool = True,
 ) -> EnvironmentIdentity:
     """Refuse a phase launch whose trials could not start, before any trial is allocated.
 
@@ -1794,8 +1793,6 @@ def _launch_preflight(
     :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
         recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials projected after the first launch.
-    :param bool warn_unset: Whether to warn that a listed variable is unset, defaults to True; a
-        real run's checks before ``run.log`` opens leave it to the phase's own preflight.
     :return EnvironmentIdentity: The trainer environment the phase launches with.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: The study's trials ran under another environment.
@@ -1805,13 +1802,20 @@ def _launch_preflight(
     if study is not None:
         _validate_environment_cohort(study, identity, later)
     _require_launch_target(experiment, current=identity, recorded=recorded)
-    # A warning, never a refusal: the trainer may read the value from a file it loads itself.
-    # Each phase's preflight judges the same environment, so one key keeps it to one report.
-    if warn_unset:
-        unset = _unset_listed_names(experiment.execution, identity.values)
-        if (sentence := unset_listed_sentence(unset, where="launch")) is not None:
-            _warn_once(log, ("unset-listed-env", experiment.experiment, unset), sentence)
     return identity
+
+
+def warn_unset_listed(experiment: Experiment, identity: EnvironmentIdentity) -> None:
+    """Warn that a variable the config lists is unset where a phase is about to launch trials.
+
+    A warning, never a refusal: the trainer may read the value from a file it loads itself. It is called where a run's phase launches, with ``run.log`` open, and where a dry run counts a phase's launches; never from ``validate``, which reads no environment, nor for a phase with nothing to launch. Every phase judges the same environment, so one key keeps it to one report per run.
+
+    :param Experiment experiment: Experiment whose ``execution`` lists the variables.
+    :param EnvironmentIdentity identity: The trainer environment the phase launches with.
+    """
+    unset = _unset_listed_names(experiment.execution, identity.values)
+    if (sentence := unset_listed_sentence(unset, where="launch")) is not None:
+        _warn_once(log, ("unset-listed-env", experiment.experiment, unset), sentence)
 
 
 def _reached_study_refusals(

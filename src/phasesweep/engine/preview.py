@@ -81,6 +81,7 @@ from phasesweep.engine.study_policy import (
     _reached_study_refusals,
     _trial_target_floor,
     _validate_study_direction,
+    warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts, stand_in_take
 from phasesweep.engine.trial import _environment_identity
@@ -527,6 +528,8 @@ def _preview_phase(
         _launch_preflight(experiment, phase.name, study)
     check_gpus(experiment, phase, out)
     taken, lender = _stand_in_takes(experiment, phase, inherited_winners, trials, out)
+    if remaining > taken:
+        warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
     return _preview_launches(
         experiment,
         phase,
@@ -757,6 +760,7 @@ def _preview_adoption(
     if low > 0:
         if phase.inherits or source is None:
             _launch_preflight(experiment, phase.name, study, later=plan.later)
+        warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
         check_gpus(experiment, phase, out)
     if low == high_or_unknown:
         out.study = study_name

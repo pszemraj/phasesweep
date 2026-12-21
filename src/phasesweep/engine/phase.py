@@ -130,6 +130,7 @@ from phasesweep.engine.study_policy import (
     _streak_trials_all_infeasible,
     _validate_study_direction,
     _validate_study_schema,
+    warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts
 from phasesweep.engine.trial import (
@@ -1334,6 +1335,7 @@ def _run_phase(
         )
 
     environment_identity = _launch_preflight(experiment, phase.name, study)
+    warn_unset_listed(experiment, environment_identity)
 
     from phasesweep.evidence.models import compile_wandb_query
     from phasesweep.evidence.wandb import require_wandb_sdk

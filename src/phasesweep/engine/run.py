@@ -268,9 +268,8 @@ def run_experiment(
         resume_ops._preflight_skipped_winners(
             experiment, from_phase=from_phase, run_deadline=None, studies=None
         )
-        # ``run.log`` is not open yet; each phase's own preflight warns about an unset variable.
         resume_ops._preflight_missing_reached_phase_environments(
-            experiment, {}, from_phase=from_phase, warn_unset=False
+            experiment, {}, from_phase=from_phase
         )
     require_supported_runtime()
 
@@ -311,10 +310,7 @@ def run_experiment(
             ) from exc
         if not environments_preflighted:
             resume_ops._preflight_missing_reached_phase_environments(
-                experiment,
-                claimed.studies,
-                from_phase=from_phase,
-                warn_unset=False,
+                experiment, claimed.studies, from_phase=from_phase
             )
         run_stack.enter_context(artifact_io._file_log_handler(path_ops._run_log_path(experiment)))
         # The line carries no command line or ``--set`` value, which can hold credentials.
