@@ -464,10 +464,12 @@ def test_a_trainer_fix_comes_with_its_raise_and_a_correction_stands_alone(
 
     assert (
         "Ask the operator to correct `metric.min`, `metric.max` or a constraint bound to "
-        "re-judge the trials or the `metric` extractor to re-read them, or fix the trainer and "
+        "re-judge the trials or the `metric` extractor to re-read them, or fix the trainer or the "
+        "variables `execution.inherit_env` and `execution.passthrough_env` hand it (`logs/r0.log` "
+        "under the catalog's `state_dir` has the details) and "
         f"raise `phases[p].{retiring or 'n_trials'}` {purpose}, then launch again."
     ) in text, text
-    assert "fix the trainer or" not in text and "retry the failed configurations" not in text
+    assert "retry the failed configurations" not in text
 
 
 _GROWN_GRID = "add values to the search space and raise `phases[p].n_trials` to cover the new cells"

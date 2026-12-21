@@ -682,6 +682,21 @@ _BOUNDS = "`metric.min`, `metric.max` or a constraint bound"
 _CORRECTIONS = f"correct {_BOUNDS} to re-judge the trials or the `metric` extractor to re-read them"
 
 
+def _fix_trainer(run_id: str) -> str:
+    """Name the trainer fix, whose cause may be a variable the narrowed environment withheld.
+
+    A trainer that exits nonzero for a missing variable leaves its stderr line in the run's log,
+    and the agent has no other view of a failure's reason.
+
+    :param str run_id: Run whose log holds the trainer's stderr line.
+    :return str: A lower-case step ending without punctuation.
+    """
+    return (
+        "fix the trainer or the variables `execution.inherit_env` and "
+        f"`execution.passthrough_env` hand it {_logged(run_id)}"
+    )
+
+
 def _raise_step(phase: str | None, key: RetiringRaise, to: int | None) -> str:
     """Name the raise that runs more of a phase and what it runs, or the value it runs at.
 
@@ -760,7 +775,7 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
             _relaunch(step)
         )
     step = (
-        f"{_CORRECTIONS}, or fix the trainer and {_raise_step(phase, retiring, to)}"
+        f"{_CORRECTIONS}, or {_fix_trainer(run_id)} and {_raise_step(phase, retiring, to)}"
         if retiring is not None
         else f"{_CORRECTIONS}, or {change_search}"
     )
@@ -804,14 +819,14 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
     )
 
 
-def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
+def _no_feasible_wording(error: PhaseSweepError, run_id: str) -> str:
     """Name what gives a phase without a feasible trial one: the trainer, bounds or budget.
 
     Such a phase either met its target or stopped on a failure streak, never on a fatal error,
     which ends the run as itself; so without a retiring raise, a raised ``n_trials`` runs more.
 
     :param PhaseSweepError error: A failed, infeasible or replayed phase.
-    :param str _run_id: Unused.
+    :param str run_id: Run whose log holds the trainer's stderr line.
     :return str: The remediation.
     """
     if (cleanup := _cleanup_abort_wording(error, "ended it; finished trials are kept")) is not None:
@@ -843,7 +858,7 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     if exhausted is not None:
         step = f"{_CORRECTIONS}, or {change_search}"
     else:
-        step = f"{_CORRECTIONS}, or fix the trainer and {more}"
+        step = f"{_CORRECTIONS}, or {_fix_trainer(run_id)} and {more}"
     return (
         f"A trial of {_phase_named(phase)} failed (trainer exit, unreadable objective or "
         "non-finite metric) and none finished feasible; finished trials are kept. "
