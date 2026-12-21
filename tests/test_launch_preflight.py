@@ -9,8 +9,10 @@ them up front. The program check judges a plain first word when shell control fl
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
+from typing import Literal
 
 import optuna
 import pytest
@@ -25,17 +27,26 @@ from phasesweep.engine.paths import _artifact_root_binding_path
 from phasesweep.engine.study_policy import (
     _launch_preflight,
 )
-from phasesweep.engine.trial import _environment_identity
+from phasesweep.engine.trial import (
+    UnsetListedNames,
+    _environment_identity,
+    _unset_listed_names,
+    unset_listed_sentence,
+)
 from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import (
     cli_refusal_text,
     invoke_cli,
+    invoke_cli_boundary,
     make_experiment,
     phase_trials,
+    run_log_text,
     study_with_stamped_environment,
     write_constant_trainer,
     write_experiment_config,
 )
+from tests.plan_helpers import plan_text, plan_warnings
 
 _MISSING = "phasesweep-test-no-such-trainer"
 
@@ -201,3 +212,212 @@ def test_validate_checks_the_trainer_directory_but_not_the_program(tmp_path: Pat
     assert result.exit_code != 0
     assert isinstance(result.exception, PhaseSweepError)
     assert "which is not a directory on this host" in str(result.exception)
+
+
+_TOKEN = "PS_TEST_UNSET_TOKEN"
+_SECOND = "PS_TEST_UNSET_OTHER"
+
+
+def _unset_names(experiment: Experiment) -> UnsetListedNames:
+    """Judge ``experiment``'s listed names against the environment a launch composes."""
+    return _unset_listed_names(experiment.execution, _environment_identity(experiment, "p").values)
+
+
+@pytest.mark.parametrize(
+    ("execution", "env", "expected"),
+    [
+        pytest.param(
+            ExecutionContext(passthrough_env=[_TOKEN]),
+            {},
+            UnsetListedNames((), (_TOKEN,)),
+            id="passthrough-name-unset",
+        ),
+        pytest.param(
+            ExecutionContext(inherit_env=[_TOKEN]),
+            {},
+            UnsetListedNames((_TOKEN,), ()),
+            id="inherit-name-unset",
+        ),
+        pytest.param(
+            ExecutionContext(inherit_env=[_SECOND], passthrough_env=[_TOKEN]),
+            {},
+            UnsetListedNames((_SECOND,), (_TOKEN,)),
+            id="both-keys",
+        ),
+        pytest.param(
+            ExecutionContext(inherit_env=["TZ", "PATH"], passthrough_env=["TMPDIR"]),
+            {},
+            UnsetListedNames((), ()),
+            id="built-in-names-never-reported",
+        ),
+        pytest.param(
+            ExecutionContext(inherit_env=[_SECOND], passthrough_env=[_TOKEN]),
+            {_TOKEN: "x", _SECOND: "y"},
+            UnsetListedNames((), ()),
+            id="env-supplies-the-names",
+        ),
+        pytest.param(
+            ExecutionContext(inherit_env="all", passthrough_env=[_TOKEN]),
+            {},
+            UnsetListedNames((), (_TOKEN,)),
+            id="all-judges-only-passthrough",
+        ),
+    ],
+)
+def test_unset_listed_names_reports_only_names_nothing_supplies(
+    monkeypatch: pytest.MonkeyPatch,
+    execution: ExecutionContext,
+    env: dict[str, str],
+    expected: UnsetListedNames,
+) -> None:
+    """A listed name that is unset and that neither ``env`` nor a built-in covers is reported under its key."""
+    for name in (_TOKEN, _SECOND, "TZ", "TMPDIR"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert _unset_names(make_experiment(execution=execution, env=env)) == expected
+
+
+def test_unset_listed_names_skips_a_set_name_and_a_tracker_composed_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A set name and one the MLflow block binds into the trainer environment are not reported."""
+    monkeypatch.setenv(_TOKEN, "value")
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
+    experiment = make_experiment(
+        execution=ExecutionContext(passthrough_env=[_TOKEN, "MLFLOW_TRACKING_URI"])
+    ).model_copy(
+        update={
+            "mlflow": MlflowSettings(
+                tracking_uri="http://127.0.0.1:5000", experiment_name="phasesweep"
+            )
+        }
+    )
+
+    assert _unset_names(experiment) == UnsetListedNames((), ())
+
+
+@pytest.mark.parametrize(
+    ("unset", "where", "sentence"),
+    [
+        pytest.param(
+            UnsetListedNames((), ("HF_TOKEN",)),
+            "launch",
+            "execution.passthrough_env lists `HF_TOKEN`, which is not set where phasesweep is "
+            "launched, so the trainer starts without it; set it there, or remove the name if "
+            "the trainer does not need it.",
+            id="one-passthrough-name",
+        ),
+        pytest.param(
+            UnsetListedNames(("A", "B", "C"), ()),
+            "launch",
+            "execution.inherit_env lists `A`, `B` and `C`, which are not set where phasesweep "
+            "is launched, so the trainer starts without them; set them there, or remove the "
+            "names if the trainer does not need them.",
+            id="three-inherit-names",
+        ),
+        pytest.param(
+            UnsetListedNames(("A",), ("B",)),
+            "mcp",
+            "execution.inherit_env lists `A` and execution.passthrough_env lists `B`, which "
+            "are not set in the environment the MCP server runs trials with, so the trainer "
+            "starts without them; set them in the client's server entry, or remove the names "
+            "if the trainer does not need them.",
+            id="both-keys-under-mcp",
+        ),
+        pytest.param(
+            UnsetListedNames(("PYTHONPATH",), ()),
+            "mcp-stripped",
+            "execution.inherit_env lists `PYTHONPATH`, which the MCP server's runner never "
+            "receives, so the trainer starts without it; set it in the config's env, or remove "
+            "the name if the trainer does not need it.",
+            id="stripped-under-mcp",
+        ),
+    ],
+)
+def test_unset_listed_sentence_names_the_key_and_agrees_in_number(
+    unset: UnsetListedNames, where: Literal["launch", "mcp", "mcp-stripped"], sentence: str
+) -> None:
+    """The sentence names each key that lists an unset name, pluralizes, and carries names only."""
+    assert unset_listed_sentence(unset, where=where) == sentence
+    assert unset_listed_sentence(UnsetListedNames((), ()), where=where) is None
+
+
+def _unset_token_experiment(tmp_path: Path) -> Experiment:
+    """Build a two-phase experiment listing an unset pass-through name."""
+    phases = [
+        Phase(
+            name=name,
+            n_trials=1,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={f"{name}_x": IntParam(type="int", low=0, high=10)},
+        )
+        for name in ("a", "b")
+    ]
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        phases=phases,
+        execution=ExecutionContext(passthrough_env=[_TOKEN]),
+    )
+
+
+_TOKEN_SENTENCE = (
+    f"execution.passthrough_env lists `{_TOKEN}`, which is not set where phasesweep is "
+    "launched, so the trainer starts without it; set it there, or remove the name if the "
+    "trainer does not need it."
+)
+
+
+def test_a_real_run_warns_once_before_its_first_trial_that_a_listed_name_is_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two phases' preflights report one unset listed name once, on the console and in ``run.log``, and the run still succeeds."""
+    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv(_TOKEN, raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    experiment = _unset_token_experiment(tmp_path)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    console = capsys.readouterr().err
+    run_log = run_log_text(experiment)
+    for stream in (console, run_log):
+        assert " ".join(stream.split()).count(_TOKEN_SENTENCE) == 1
+    first_trial = console.index("trial 0") if "trial 0" in console else len(console)
+    assert console.index(_TOKEN) < first_trial
+
+
+def test_a_dry_run_lists_the_unset_name_with_the_plan_warnings_and_validate_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A dry run reports an unset listed name once among the plan's warnings; ``validate`` reads no environment and stays silent."""
+    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+    monkeypatch.delenv(_TOKEN, raising=False)
+    experiment = _unset_token_experiment(tmp_path)
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(experiment, dry_run=True)
+
+    assert plan_warnings(caplog) == [_TOKEN_SENTENCE]
+
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    output = invoke_cli(["validate", str(config)]).output
+    assert "not set where phasesweep is launched" not in " ".join(output.split())
+    assert "names any listed environment variable that is unset" in " ".join(output.split())
+
+
+def test_a_set_listed_name_adds_no_warning_and_no_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A listed name that is set produces no sentence, and a dry run never prints its value."""
+    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+    monkeypatch.setenv(_TOKEN, "s3cret-value")
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(_unset_token_experiment(tmp_path), dry_run=True)
+
+    assert plan_warnings(caplog) == []
+    assert "s3cret-value" not in plan_text(caplog)

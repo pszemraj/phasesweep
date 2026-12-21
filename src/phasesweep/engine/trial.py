@@ -15,16 +15,18 @@ import os
 import re
 import signal
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR
-from typing import NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import optuna
 from optuna.trial import FrozenTrial
 
 from phasesweep.config.models import (
+    BASE_INHERITED_ENV,
+    BUILTIN_PASSTHROUGH_ENV,
     TRIAL_BOUND_ENV,
     ExecutionContext,
     Experiment,
@@ -283,17 +285,111 @@ _MISSING_ENVIRONMENT_STDERR = re.compile(
 )
 
 
-def _received_ambient_names(execution: ExecutionContext) -> tuple[str, ...] | None:
+def _received_ambient_names(
+    execution: ExecutionContext, ambient: Mapping[str, str] | None = None
+) -> tuple[str, ...] | None:
     """List the ambient variables the trainer receives: admitted or passed through, and set here.
 
     :param ExecutionContext execution: Environment contract of the experiment.
-    :return tuple[str, ...] | None: Sorted names set in this process's environment, or None when ``inherit_env`` is ``all`` and every variable is inherited.
+    :param Mapping[str, str] | None ambient: The environment phasesweep runs in, defaults to this process's.
+    :return tuple[str, ...] | None: Sorted names set in the environment, or None when ``inherit_env`` is ``all`` and every variable is inherited.
     """
     admitted = execution.inherited_env_names()
     if admitted is None:
         return None
+    source = os.environ if ambient is None else ambient
     names = {*admitted, *execution.effective_passthrough_env()}
-    return tuple(sorted(name for name in names if name in os.environ))
+    return tuple(sorted(name for name in names if name in source))
+
+
+class UnsetListedNames(NamedTuple):
+    """Names a config lists that its trainer would start without.
+
+    :ivar tuple[str, ...] inherit: Sorted ``execution.inherit_env`` names.
+    :ivar tuple[str, ...] passthrough: Sorted ``execution.passthrough_env`` names.
+    """
+
+    inherit: tuple[str, ...]
+    passthrough: tuple[str, ...]
+
+
+def _unset_listed_names(
+    execution: ExecutionContext, composed: Mapping[str, str]
+) -> UnsetListedNames:
+    """Find the listed variables the trainer's composed environment lacks.
+
+    A name ``env`` or a tracker supplies is in ``composed``, and the built-in names are inherited
+    when set and never expected, so neither is reported. Under ``inherit_env: all`` only the
+    pass-through names are judged: ``all`` lists none.
+
+    :param ExecutionContext execution: Environment contract of the experiment.
+    :param Mapping[str, str] composed: The trainer's environment, as in :attr:`EnvironmentIdentity.values`.
+    :return UnsetListedNames: The listed names that are not in ``composed``.
+    """
+    expected = {*BASE_INHERITED_ENV, *BUILTIN_PASSTHROUGH_ENV}
+
+    def missing(names: Sequence[str]) -> tuple[str, ...]:
+        """Sort the names that neither are built in nor reach the trainer.
+
+        :param Sequence[str] names: One key's listed names.
+        :return tuple[str, ...]: The unset ones.
+        """
+        return tuple(
+            sorted(name for name in names if name not in expected and name not in composed)
+        )
+
+    return UnsetListedNames(
+        missing(execution.tracked_env_names()), missing(execution.passthrough_env)
+    )
+
+
+def _name_list(names: Sequence[str]) -> str:
+    """Quote names for a sentence: ``A``, ``A`` and ``B``, ``A``, ``B`` and ``C``.
+
+    :param Sequence[str] names: At least one name.
+    :return str: The names in backticks, the last joined by "and".
+    """
+    quoted = [f"`{name}`" for name in names]
+    return quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
+
+
+def unset_listed_sentence(
+    unset: UnsetListedNames, *, where: Literal["launch", "mcp", "mcp-stripped"]
+) -> str | None:
+    """Word the warning that a listed variable is unset, naming its key and never a value.
+
+    :param UnsetListedNames unset: The names found unset.
+    :param Literal["launch", "mcp", "mcp-stripped"] where: ``launch`` for a run started from a shell, ``mcp`` for one an MCP server starts, ``mcp-stripped`` for names the MCP server's runner never receives.
+    :return str | None: The sentence, or None when nothing is unset.
+    """
+    clauses = [
+        f"{key} lists {_name_list(names)}"
+        for key, names in (
+            ("execution.inherit_env", unset.inherit),
+            ("execution.passthrough_env", unset.passthrough),
+        )
+        if names
+    ]
+    if not clauses:
+        return None
+    one = len(unset.inherit) + len(unset.passthrough) == 1
+    it, name = ("it", "the name") if one else ("them", "the names")
+    if where == "launch":
+        reason = f"which {'is' if one else 'are'} not set where phasesweep is launched"
+        remedy = f"set {it} there"
+    elif where == "mcp":
+        reason = (
+            f"which {'is' if one else 'are'} not set in the environment the MCP server runs "
+            "trials with"
+        )
+        remedy = f"set {it} in the client's server entry"
+    else:
+        reason = "which the MCP server's runner never receives"
+        remedy = f"set {it} in the config's env"
+    return (
+        f"{' and '.join(clauses)}, {reason}, so the trainer starts without {it}; {remedy}, or "
+        f"remove {name} if the trainer does not need {it}."
+    )
 
 
 @dataclass(frozen=True)
@@ -366,12 +462,14 @@ def _environment_identity(
     phase_name: str,
     *,
     require_wandb_online: bool = True,
+    ambient: Mapping[str, str] | None = None,
 ) -> EnvironmentIdentity:
     """Hash the trainer environment's semantic values, without pass-through or per-trial bindings, for the study cohort.
 
     :param Experiment experiment: Experiment supplying the environment contract.
     :param str phase_name: Phase whose remote consumers normalize W&B defaults.
     :param bool require_wandb_online: Reject offline or disabled W&B for new remote work.
+    :param Mapping[str, str] | None ambient: The environment phasesweep runs in, defaults to this process's; an MCP inspection passes the one its runner will have.
     :raises LaunchEnvironmentError: The managed W&B bindings conflict with the configured
         environment, or W&B logging is offline or disabled.
     :return EnvironmentIdentity: Tracked values, their digest, the full launch environment, and
@@ -379,8 +477,9 @@ def _environment_identity(
     """
     # Only names the config gives join the cohort; the base set reaches the trainer uncompared.
     cohort_names = set(experiment.execution.tracked_env_names()) | set(experiment.env)
-    received = _received_ambient_names(experiment.execution)
-    env = os.environ.copy() if received is None else {name: os.environ[name] for name in received}
+    source = os.environ if ambient is None else ambient
+    received = _received_ambient_names(experiment.execution, source)
+    env = dict(source) if received is None else {name: source[name] for name in received}
     env.update(experiment.env)
     # Ambient copies cannot affect the trainer or its study cohort; each trial
     # receives its own bindings at launch.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import typing
@@ -57,6 +58,7 @@ from phasesweep.engine.optuna import (
     _trial_target,
     study_named,
 )
+from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -87,6 +89,8 @@ from phasesweep.engine.trial import (
     _environment_identity,
     _is_search_path,
     _missing_trainer_cwd,
+    _unset_listed_names,
+    unset_listed_sentence,
 )
 from phasesweep.errors import (
     FRESH_STUDY,
@@ -112,6 +116,8 @@ from phasesweep.runtime.terminal import plural, shell_word
 
 if typing.TYPE_CHECKING:
     from phasesweep.engine.adoption_plan import AdoptionPlan
+
+log = logging.getLogger(__name__)
 
 _ALLOCATION_CONTEXT_ATTR = "phasesweep_allocation_context"
 
@@ -1778,6 +1784,7 @@ def _launch_preflight(
     *,
     recorded: Sequence[optuna.Study] = (),
     later: Sequence[optuna.trial.FrozenTrial] = (),
+    warn_unset: bool = True,
 ) -> EnvironmentIdentity:
     """Refuse a phase launch whose trials could not start, before any trial is allocated.
 
@@ -1787,6 +1794,8 @@ def _launch_preflight(
     :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
         recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials projected after the first launch.
+    :param bool warn_unset: Whether to warn that a listed variable is unset, defaults to True; a
+        real run's checks before ``run.log`` opens leave it to the phase's own preflight.
     :return EnvironmentIdentity: The trainer environment the phase launches with.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: The study's trials ran under another environment.
@@ -1796,6 +1805,12 @@ def _launch_preflight(
     if study is not None:
         _validate_environment_cohort(study, identity, later)
     _require_launch_target(experiment, current=identity, recorded=recorded)
+    # A warning, never a refusal: the trainer may read the value from a file it loads itself.
+    # Each phase's preflight judges the same environment, so one key keeps it to one report.
+    if warn_unset:
+        unset = _unset_listed_names(experiment.execution, identity.values)
+        if (sentence := unset_listed_sentence(unset, where="launch")) is not None:
+            _warn_once(log, ("unset-listed-env", experiment.experiment, unset), sentence)
     return identity
 
 

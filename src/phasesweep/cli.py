@@ -816,10 +816,12 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     # of its recorded trials, and it leaves a trial program found through PATH to the launch's
     # PATH, so an edit that a recorded study refuses and a program that is not installed both
     # pass it. The ledger is read only for some targets, so this cannot tell whether a study is
-    # recorded and says it every time.
+    # recorded and says it every time. Whether a listed variable is set is ambient state, which
+    # only a dry run reads.
     sentence = (
         "Checked the config alone. A dry run also compares it with the recorded study and "
-        "its trials' environment, and checks the trial program on PATH."
+        "its trials' environment, checks the trial program on PATH, and names any listed "
+        "environment variable that is unset."
     )
     dry_run = config_command("run", config_path, settings, "--dry-run")
     lines.extend(["", *wrap(sentence, width), f"{paint('Next:', 'label', color=color)} {dry_run}"])
