@@ -1,11 +1,13 @@
 """Delete trial directories that no later run, rerun, retry, recovery or selection needs.
 
 A trial directory holds the trainer's checkpoints and can be the largest thing a sweep writes.
-Once a trial is measured and cannot win, and no row of any study of its phase owes work in its
-directory, the directory is dead weight: the trial keeps its recorded value and rank without it
-(invariant 37). Every rule here that says a directory is still needed is the run's own, read from
-the ledger rather than from the current config's schedule, which an edit after the prune can
-change: an interrupted draw no finished row measured
+Once a trial is measured and cannot win, and no row of any study owes work in its directory, the
+directory is dead weight: the trial keeps its recorded value and rank without it (invariant 37).
+A child phase can hold a row its parent trained, whose directory stays under the parent, so every
+phase's reasons to keep a directory are gathered, by ``<phase>/<name>``, before any phase's
+directories are judged. Every rule here that says a directory is still needed is the run's own,
+read from the ledger rather than from the current config's schedule, which an edit after the
+prune can change: an interrupted draw no finished row measured
 (:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
 (:func:`phasesweep.engine.state._unreplaced_attempts`), the directory a launch continues (:func:`phasesweep.engine.trial_dirs._expected_trial_dir_name`), and
 the trial selection picks (:func:`phasesweep.engine.selection.rank_study`).
@@ -383,25 +385,31 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
 
 @dataclass
 class _PhaseRows:
-    """What the rows of every study of one phase say about its trial directories."""
+    """What the rows of every study of one phase say about the trial directories they name.
+
+    Directories are named by their ``<phase>/<name>`` reference
+    (:func:`phasesweep.engine.paths._trial_dir_reference`): a row the phase took from its parent's
+    winner names a directory under the parent.
+    """
 
     #: The phase's producing rows by attempt ID, from the same capture.
     attempts: Mapping[str, ProducingAttempt]
-    #: Why each directory is kept, by name; the first reason found stands.
+    #: Why each directory is kept, by reference; the first reason found stands.
     kept: dict[str, str] = field(default_factory=dict)
-    #: The rows that name each directory, by name.
+    #: The rows that name each directory, by reference.
     rows: dict[str, list[optuna.trial.FrozenTrial]] = field(default_factory=dict)
     #: Why no directory of the phase can be judged, if a row's directory record is unusable.
     unresolved: str | None = None
 
-    def keep(self, name: str | None, reason: str) -> None:
+    def keep(self, reference: str | None, reason: str) -> None:
         """Keep a directory for a reason unless an earlier reason keeps it.
 
-        :param str | None name: The directory's name, or ``None`` when a launch opens a fresh one.
+        :param str | None reference: The directory's reference, or ``None`` when a launch opens a
+            fresh one.
         :param str reason: Why it is kept.
         """
-        if name is not None:
-            self.kept.setdefault(name, reason)
+        if reference is not None:
+            self.kept.setdefault(reference, reason)
 
     def keep_selection(
         self,
@@ -413,7 +421,7 @@ class _PhaseRows:
         """Protect a study's selected trials and any repeat group still awaiting members.
 
         :param StudyRanking ranking: Recorded or projected selection.
-        :param Mapping[int, str] names: Directory names by trial number in this ranking.
+        :param Mapping[int, str] names: Directory references by trial number in this ranking.
         :param str label: Reason to keep a single winner.
         :param str group_label: Reason to keep a selected repeat group's members, defaults to
             the winning group's.
@@ -432,6 +440,7 @@ def _read_rows(
     studies: Sequence[optuna.Study],
     recovered: Sequence[optuna.Study],
     configs: Sequence[Experiment],
+    adopted: Sequence[optuna.Study] = (),
 ) -> _PhaseRows:
     """Collect which directories each study's rows name, owe work in, or select.
 
@@ -441,9 +450,13 @@ def _read_rows(
     :param Sequence[optuna.Study] recovered: The same studies, in the same order, as the next
         run's recovery leaves them, which its selection reads.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
+    :param Sequence[optuna.Study] adopted: The addressed study at each point where the next run
+        can check the trial it would select while carrying recorded trials, the whole walk last
+        (``AdoptionPlan.checked``), defaults to none.
     :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
     """
+    phase_dir = _phase_dir(experiment, phase.name)
     found = _PhaseRows(producing_attempts(studies, root=_experiment_dir(experiment)))
     # A study records its reading, but bounds and the repeat reducer belong to a generation.
     # Apply the current ranking rules to the requested reading and protect each sibling's
@@ -499,10 +512,10 @@ def _read_rows(
                 found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
                 return found
             if recorded is not None:
-                names[trial.number] = recorded.name
-                found.rows.setdefault(recorded.name, []).append(trial)
+                names[trial.number] = reference = _trial_dir_reference(recorded)
+                found.rows.setdefault(reference, []).append(trial)
                 if not rank_with and trial.state == optuna.trial.TrialState.COMPLETE:
-                    found.keep(recorded.name, "an interrupted reading has no saved bounds")
+                    found.keep(reference, "an interrupted reading has no saved bounds")
         for config in rank_with:
             ranking = rank_study(settled, config, config.phase(phase.name))
             if key == current:
@@ -524,8 +537,50 @@ def _read_rows(
             except PhaseSweepError as exc:
                 found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
                 return found
-            found.keep(continued, reason)
+            # Only a launch owes work, and a launch opens or continues a directory of its phase.
+            if continued is not None:
+                found.keep(_trial_dir_reference(phase_dir / continued), reason)
+    # The run refuses at any check whose selection has no directory, even one a trial it carries
+    # later would overtake. It checks after the trials it carries between two launch batches,
+    # wherever those batches fall, so the leader after every carried trial is kept, the final
+    # one first.
+    for index, study in enumerate(reversed(adopted)):
+        ranking = rank_study(study, experiment, phase)
+        # The projection renumbers the rows it takes from each source study.
+        names = {
+            row.number: _trial_dir_reference(directory)
+            for row in ranking.trials
+            if (directory := _recorded_trial_dir(row)) is not None
+        }
+        if index == 0:
+            found.keep_selection(ranking, names, "winner after carrying recorded trials")
+            continue
+        found.keep_selection(
+            ranking,
+            names,
+            "leads part-way through carrying recorded trials",
+            "member of a repeat group that leads part-way through carrying recorded trials",
+        )
     return found
+
+
+def _kept_directories(rows: Mapping[str, _PhaseRows]) -> dict[str, str]:
+    """Merge every phase's reasons to keep a directory, wherever the directory lives.
+
+    A directory's own phase's reason stands; a reason from another phase, whose study holds a row
+    taken from the directory's phase, says which phase needs it.
+
+    :param Mapping[str, _PhaseRows] rows: What each phase's rows say, by phase name.
+    :return dict[str, str]: Why each directory is kept, by ``<phase>/<name>`` reference.
+    """
+    kept: dict[str, str] = {}
+    for holder, found in rows.items():
+        for reference, reason in found.kept.items():
+            if reference.partition("/")[0] == holder:
+                kept[reference] = reason
+            else:
+                kept.setdefault(reference, f"for phase {holder}: {reason}")
+    return kept
 
 
 def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
@@ -557,6 +612,7 @@ def _phase_plan(
     configs: Sequence[Experiment],
     *,
     adopted: Sequence[optuna.Study] = (),
+    rows: Mapping[str, _PhaseRows] | None = None,
 ) -> PhasePrune:
     """Judge each trial directory of one phase.
 
@@ -571,32 +627,16 @@ def _phase_plan(
     :param Sequence[optuna.Study] adopted: The addressed study at each point where the next run
         can check the trial it would select while carrying recorded trials, the whole walk last
         (``AdoptionPlan.checked``), defaults to none.
+    :param Mapping[str, _PhaseRows] | None rows: What every configured phase's rows say, read
+        once by :func:`plan_prune`, so a directory another phase's study needs is kept; defaults
+        to this phase's own rows read from ``studies``, ``recovered``, ``configs`` and ``adopted``.
     :return PhasePrune: The phase's entries and leftovers.
     """
     phase_dir = _phase_dir(experiment, phase.name)
-    found = _read_rows(experiment, phase, studies, recovered, configs)
-    if found.unresolved is None:
-        # The run refuses at any check whose selection has no directory, even one a trial it
-        # carries later would overtake. It checks after the trials it carries between two launch
-        # batches, wherever those batches fall, so the leader after every carried trial is kept,
-        # the final one first.
-        for index, study in enumerate(reversed(adopted)):
-            ranking = rank_study(study, experiment, phase)
-            # The projection renumbers the rows it takes from each source study.
-            names = {
-                row.number: directory.name
-                for row in ranking.trials
-                if (directory := _recorded_trial_dir(row)) is not None
-            }
-            if index == 0:
-                found.keep_selection(ranking, names, "winner after carrying recorded trials")
-                continue
-            found.keep_selection(
-                ranking,
-                names,
-                "leads part-way through carrying recorded trials",
-                "member of a repeat group that leads part-way through carrying recorded trials",
-            )
+    if rows is None:
+        rows = {phase.name: _read_rows(experiment, phase, studies, recovered, configs, adopted)}
+    found = rows[phase.name]
+    kept_for = _kept_directories(rows)
     measurements = _shared_measurements(studies)
     launches_by_directory = directory_launches(found.attempts, _experiment_dir(experiment))
     saved_values = {
@@ -613,27 +653,28 @@ def _phase_plan(
         except FileNotFoundError:
             # This reading holds no lock, so a confirmed prune may remove an entry it listed.
             continue
-        rows = found.rows.get(name, [])
+        reference = _trial_dir_reference(path)
+        named = found.rows.get(reference, [])
         if S_ISLNK(mode):
             kept: str | None = "a symlink, which prune never deletes"
-        elif name in found.kept:
-            kept = found.kept[name]
-        elif (reference := _trial_dir_reference(path)) in winners:
+        elif reference in kept_for:
+            kept = kept_for[reference]
+        elif reference in winners:
             kept = f"winner in generation {winners[reference]}"
         elif found.unresolved is not None:
             kept = f"a trial's directory record is unusable ({found.unresolved})"
-        elif not rows:
+        elif not named:
             kept = "no trial in the ledger names it"
         elif not S_ISDIR(mode):
             kept = "not a directory"
         else:
             kept = None
-        size = _tree_size(path, kept_links if kept is not None else None, trial_root=bool(rows))
+        size = _tree_size(path, kept_links if kept is not None else None, trial_root=bool(named))
         if kept is not None:
             entries.append(PruneEntry(path, opener, size, kept))
             continue
-        complete = [row for row in rows if row.state == optuna.trial.TrialState.COMPLETE]
-        shown = complete[-1] if complete else rows[-1]
+        complete = [row for row in named if row.state == optuna.trial.TrialState.COMPLETE]
+        shown = complete[-1] if complete else named[-1]
         shared = measurements.get(name, _SharedFiles())
         measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
         # A later launch here may have rewritten an earlier measured attempt's files, so each
@@ -679,7 +720,7 @@ def _phase_plan(
             # The recorded names already passed the trial-directory parser. An interrupted
             # prune leaves a directory whose live path was removed by the rename.
             if (
-                path.name not in found.rows
+                _trial_dir_reference(phase_dir / path.name) not in found.rows
                 or not S_ISDIR(path.lstat().st_mode)
                 or entry_exists(phase_dir / path.name)
             ):
@@ -881,6 +922,19 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             artifact_paths[phase_name].update(
                 path for path in paths if path.kind in {"artifact", "tree"}
             )
+    # A child's study can select a row whose directory is under its parent, so every phase's
+    # reasons are read before any phase's directories are judged.
+    rows = {
+        phase.name: _read_rows(
+            experiment,
+            phase,
+            studies[phase.name],
+            recovered[phase.name],
+            by_phase[phase.name],
+            carried.get(phase.name, ()),
+        )
+        for phase in experiment.phases
+    }
     kept_links: set[Path] = set()
     phases = tuple(
         _phase_plan(
@@ -891,7 +945,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             winners,
             kept_links,
             by_phase[phase.name],
-            adopted=carried.get(phase.name, ()),
+            rows=rows,
         )
         for phase in experiment.phases
     )

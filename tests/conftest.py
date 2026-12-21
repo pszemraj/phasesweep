@@ -966,6 +966,99 @@ def three_cell_grid(*, child: bool = False) -> list[Phase]:
     return phases
 
 
+def write_xy_trainer(
+    tmp_path: Path,
+    *,
+    fail_x: float | None = None,
+    fail_y: float | None = None,
+    hold_x: float | None = None,
+    hold_y: float | None = None,
+) -> tuple[Path, Path]:
+    """Drop a trainer that logs each launch's ``x y seed`` and writes ``loss`` and ``loss2`` for them.
+
+    The loss is lowest at x=2.5 and y=0, so a parent over x selects the x nearest 2.5 and a child over y selects its starting cell y=0.
+
+    :param Path tmp_path: Directory for the trainer, its launch log and its start flag.
+    :param float | None fail_x: An x whose launches exit 1, defaults to none.
+    :param float | None fail_y: A y whose launches exit 1, defaults to none.
+    :param float | None hold_x: An x whose first launch announces itself in ``started`` and waits a minute, defaults to none.
+    :param float | None hold_y: The same for a y, defaults to none.
+    :return tuple[Path, Path]: The trainer script and its launch log.
+    """
+    launches = tmp_path / "launches.txt"
+    started = tmp_path / "started"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, sys, time
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        ap.add_argument("--x", type=float, default=1.0)
+        ap.add_argument("--y", type=float, default=0.0)
+        ap.add_argument("--seed", type=float, default=0.0)
+        args, _ = ap.parse_known_args()
+        with open({str(launches)!r}, "a") as handle:
+            handle.write(f"{{args.x}} {{args.y}} {{args.seed}}\\n")
+        if args.x == {fail_x!r} or args.y == {fail_y!r}:
+            sys.exit(1)
+        held = args.x == {hold_x!r} or args.y == {hold_y!r}
+        if held and not Path({str(started)!r}).exists():
+            {announce_start(started)}
+            time.sleep(60)
+        loss = (args.x - 2.5) ** 2 + args.y + 0.01 * args.seed
+        Path(args.out).write_text(json.dumps({{"loss": loss, "loss2": 2 * loss}}))
+        """,
+    )
+    return trainer, launches
+
+
+def parent_child_phases(parent: JsonObject | None, child: JsonObject | None) -> list[Phase]:
+    """Build ``three_cell_grid(child=True)`` with field updates on the parent ``p`` and the child ``c``."""
+    measuring, inheriting = three_cell_grid(child=True)
+    return [
+        Phase.model_validate({**measuring.model_dump(exclude_unset=True), **(parent or {})}),
+        Phase.model_validate({**inheriting.model_dump(exclude_unset=True), **(child or {})}),
+    ]
+
+
+def parent_child_experiment(
+    root: Path,
+    trainer: Path,
+    *,
+    parent: JsonObject | None = None,
+    child: JsonObject | None = None,
+    parent_only: bool = False,
+    key: str = "loss",
+    trainer_config: JsonObject | None = None,
+    execution: ExecutionContext | None = None,
+    tag_phase: bool = False,
+) -> Experiment:
+    """Build the parent-and-child grid under ``root``, whose base config sets the child's ``y`` to 0.
+
+    :param Path root: Directory holding the ledger and the runs.
+    :param Path trainer: The trainer script, from :func:`write_xy_trainer`.
+    :param JsonObject | None parent: Field updates on the parent ``p``, defaults to none.
+    :param JsonObject | None child: Field updates on the child ``c``, defaults to none.
+    :param bool parent_only: Configure the parent alone, defaults to False.
+    :param str key: The JSON key the objective is read from, defaults to ``loss``.
+    :param JsonObject | None trainer_config: The base config, defaults to ``{"y": 0}``.
+    :param ExecutionContext | None execution: The environment contract, defaults to the default.
+    :param bool tag_phase: Pass the phase name on the trial command, defaults to False.
+    :return Experiment: The experiment.
+    """
+    phases = parent_child_phases(parent, child)
+    command = f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}"
+    return make_experiment(
+        persistent=root,
+        trial_command=command + (" --tag={phase}" if tag_phase else ""),
+        metric=json_key_metric(key),
+        trainer_config={"y": 0} if trainer_config is None else trainer_config,
+        phases=phases[:1] if parent_only else phases,
+        execution=execution,
+    )
+
+
 def reading_experiment(
     tmp_path: Path, trainer: Path, metric: Metric, **extra: object
 ) -> Experiment:
