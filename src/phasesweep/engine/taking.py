@@ -148,7 +148,7 @@ def lent_attempts(
     """
     if not phase.inherits or not draws_discrete_cells(phase):
         return None
-    lenders: dict[int, tuple[optuna.Study, list[optuna.trial.FrozenTrial]]] = {}
+    accepted: list[tuple[optuna.Study, list[optuna.trial.FrozenTrial]]] = []
 
     def lends(winner: Winner) -> bool:
         """Accept a parent's winner whose rows the phase can take now.
@@ -158,14 +158,15 @@ def lent_attempts(
         """
         rows = _lender_rows(experiment, winner, phase_studies, identity)
         if rows is not None:
-            lenders[id(winner)] = rows
+            accepted.append(rows)
         return rows is not None
 
     found = measured_inheritance(experiment, phase, inherited, environment=lends)
     if found is None or found.cells is None:
         return None
     domain = _domain(phase)
-    lender, rows = lenders[id(found.winner)]
+    # The judge calls the predicate last and stops at the first winner it accepts.
+    ((lender, rows),) = accepted
     if len(rows) != len(found.cells) or not all(
         _draw_params_in_domain(cell, domain) for cell in found.cells
     ):

@@ -103,7 +103,7 @@ def measured_inheritance(
     :param Experiment experiment: The config whose phase is judged.
     :param Phase phase: The inheriting phase.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
-    :param Callable[[Winner], bool] | None environment: Accepts a parent's winner trained under the phase's trainer environment; with it a winner must also be a finished measurement. ``None`` judges the configuration alone, as for dry-run stand-ins before the parent has run.
+    :param Callable[[Winner], bool] | None environment: Accepts a parent's winner trained under the phase's trainer environment; with it a winner must also be a finished measurement. It is called last, only for a winner that trained the configuration, and the first it accepts is the one found. ``None`` judges the configuration alone, as for dry-run stand-ins before the parent has run.
     :return InheritedMeasurement | None: The first such parent in ``inherits`` order, or ``None`` when none measured the configuration or the input cannot be composed.
     """
     if not phase.search_space or any(name not in inherited for name in phase.inherits):
@@ -134,10 +134,15 @@ def measured_inheritance(
         for name in phase.inherits:
             winner = inherited[name]
             source = phases[name]
-            # The cheap checks come first, so a parent's input is rendered only when it
-            # qualifies otherwise and a parent that cannot qualify cannot fail the search.
+            # The configuration is judged first and the environment last: for a take the
+            # environment check loads the parent's studies from storage, so it runs only for the
+            # one parent whose winner trained this configuration, and accepting it ends the search.
             if (
-                (
+                _same_repeats(source.repeats, phase.repeats)
+                and gates <= {gate.model_dump_json() for gate in source.gates}
+                and _trial_devices(source) == devices
+                and _comparison_input(experiment, name, winner.effective_overrides) == wanted
+                and (
                     environment is None
                     or (
                         winner.trial_number >= 0
@@ -145,10 +150,6 @@ def measured_inheritance(
                         and environment(winner)
                     )
                 )
-                and _same_repeats(source.repeats, phase.repeats)
-                and gates <= {gate.model_dump_json() for gate in source.gates}
-                and _trial_devices(source) == devices
-                and _comparison_input(experiment, name, winner.effective_overrides) == wanted
             ):
                 found = name, winner
                 break
