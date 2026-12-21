@@ -1262,7 +1262,6 @@ def _run_phase(
         lent_attempts(
             experiment,
             phase,
-            study,
             inherited_winners,
             functools.partial(studies_of_phase, study._storage, experiment.experiment),
             _environment_identity(experiment, phase.name, require_wandb_online=False),

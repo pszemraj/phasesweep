@@ -310,7 +310,6 @@ def _addressed_study(
             lent_attempts(
                 experiment,
                 phase,
-                study,
                 inherited_winners,
                 lambda parent: recorded.studies.get(parent, ()),
                 _environment_identity(experiment, phase.name, require_wandb_online=False),

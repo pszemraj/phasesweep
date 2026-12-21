@@ -24,6 +24,8 @@ from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validat
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import inspect_status, read_result, read_winners
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, GATES_ATTR, TRIAL_DIR_ATTR, Winner
+from phasesweep.engine.taking import lent_attempts
+from phasesweep.engine.trial import _environment_identity
 from phasesweep.mcp.redaction import status_payload
 from phasesweep.mcp.snapshots import run_result_snapshot
 from phasesweep.runtime.json import JsonObject
@@ -487,6 +489,62 @@ def test_a_shutdown_right_after_the_take_keeps_it_and_launches_only_the_rest(
     (taken,) = _taken(study)
     assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["p"].attempt_id
     assert len(study.get_trials(deepcopy=False)) == 2
+
+
+@pytest.mark.parametrize(
+    "child_sampler",
+    [{"type": "grid"}, {"type": "random", "seed": 3}],
+    ids=["grid", "seeded-random"],
+)
+def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
+    tmp_path: Path, child_sampler: JsonObject
+) -> None:
+    """A shutdown right after the first member of the parent's winning group is taken leaves that row; the next run takes the second member in its own slot and trains neither, and the whole group then lends nothing more."""
+    trainer, launches = _trainer(tmp_path)
+    experiment = _experiment(
+        tmp_path,
+        trainer,
+        parent={**_REPEATS, "n_trials": 6},
+        child={**_REPEATS, "n_trials": 4, "sampler": child_sampler},
+    )
+    write = reread_ops._write_adopted
+
+    def write_then_stop(
+        study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool
+    ) -> None:
+        write(study, step, launch_follows=launch_follows)
+        if step.candidate.lender is not None:
+            raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+
+    with (
+        patch.object(reread_ops, "_write_adopted", write_then_stop),
+        pytest.raises(PhaseSweepShutdown),
+    ):
+        run_experiment(experiment)
+    (stopped,) = _studies(experiment)
+    assert len(_taken(stopped)) == 1
+
+    winners = run_experiment(experiment)
+
+    assert count_launches(launches) == 6 + 4 - 2
+    (study,) = _studies(experiment)
+    rows = study.get_trials(deepcopy=False)
+    assert len(rows) == 4
+    taken = _taken(study)
+    assert {row.user_attrs[ATTEMPT_ID_ATTR] for row in taken} == _lender_attempts(winners["p"])
+    assert sorted(row.params["seed"] for row in taken) == [1, 2]
+    lending = lent_attempts(
+        experiment,
+        experiment.phase("c"),
+        winners,
+        lambda name: _studies(experiment, name),
+        _environment_identity(experiment, "c", require_wandb_online=False),
+    )
+    assert lending is not None
+    pool, _ = reread_ops.kept_attempts(
+        experiment, experiment.phase("c"), study, (), lending=lending
+    )
+    assert pool == []
 
 
 def test_an_interrupted_child_launch_reruns_alone_beside_the_take(tmp_path: Path) -> None:

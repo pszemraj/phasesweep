@@ -79,17 +79,15 @@ def _lender_rows(
     winner: Winner,
     phase_studies: PhaseStudies,
     identity: EnvironmentIdentity,
-    present: frozenset[object],
 ) -> tuple[optuna.Study, list[optuna.trial.FrozenTrial]] | None:
     """Find the measured rows a parent's winner stands on, as the child can take them now.
 
-    The rows are in the study the winner names, which must still read results as the parent's config does, so the recorded values are current. Each is the winner's own attempt, a finished success with a finite value, trained under the child's launch environment and not yet in the child's study.
+    The rows are in the study the winner names, which must still read results as the parent's config does, so the recorded values are current. Each is the winner's own attempt, a finished success with a finite value, trained under the child's launch environment. A member the child's study already holds stays among them: the walk leaves it out (:func:`phasesweep.engine.reread.kept_attempts`), so a stop between two members' takes still lets the next run take the rest.
 
     :param Experiment experiment: The config.
     :param Winner winner: A parent's winner.
     :param PhaseStudies phase_studies: Loads a phase's studies.
     :param EnvironmentIdentity identity: The environment the child's trials launch under.
-    :param frozenset[object] present: The attempt IDs the child's study holds.
     :return tuple[optuna.Study, list[optuna.trial.FrozenTrial]] | None: The study and the rows in
         member order, or ``None`` when the winner lends nothing.
     """
@@ -105,7 +103,7 @@ def _lender_rows(
     rows = []
     for number, attempt_id, metric in _members(winner):
         row = numbered.get(number)
-        if row is None or attempt_id is None or attempt_id in present:
+        if row is None or attempt_id is None:
             return None
         outcome = _parsed_trial_outcome(row.user_attrs.get(TRIAL_OUTCOME_ATTR))
         try:
@@ -133,7 +131,6 @@ def _lender_rows(
 def lent_attempts(
     experiment: Experiment,
     phase: Phase,
-    study: optuna.Study | None,
     inherited: Mapping[str, Winner],
     phase_studies: PhaseStudies,
     identity: EnvironmentIdentity,
@@ -144,7 +141,6 @@ def lent_attempts(
 
     :param Experiment experiment: The config.
     :param Phase phase: The inheriting phase.
-    :param optuna.Study | None study: The phase's addressed study, if it exists.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
     :param PhaseStudies phase_studies: Loads a phase's studies: a run's storage as it is now, or a dry run's capture.
     :param EnvironmentIdentity identity: The environment the phase's trials launch under.
@@ -152,11 +148,6 @@ def lent_attempts(
     """
     if not phase.inherits or not draws_discrete_cells(phase):
         return None
-    present = frozenset(
-        ()
-        if study is None
-        else (row.user_attrs.get(ATTEMPT_ID_ATTR) for row in study.get_trials(deepcopy=False))
-    )
     lenders: dict[int, tuple[optuna.Study, list[optuna.trial.FrozenTrial]]] = {}
 
     def lends(winner: Winner) -> bool:
@@ -165,7 +156,7 @@ def lent_attempts(
         :param Winner winner: A parent's winner.
         :return bool: Whether :func:`_lender_rows` finds its rows.
         """
-        rows = _lender_rows(experiment, winner, phase_studies, identity, present)
+        rows = _lender_rows(experiment, winner, phase_studies, identity)
         if rows is not None:
             lenders[id(winner)] = rows
         return rows is not None
