@@ -797,6 +797,9 @@ def _verify_trial_evidence_dir(
             raise TrialEvidenceMissingError(
                 f"{subject} has no usable W&B launch binding: {exc}"
             ) from exc
+        # A row taken from a parent whose gates include the phase's read the parent's other
+        # gates too (`measured_inheritance`), so the capture holds at least the phase's.
+        gate_keys = None if capture is None else capture.get("gate_keys")
         if (
             capture is None
             or capture.get("kind") != "wandb"
@@ -805,8 +808,11 @@ def _verify_trial_evidence_dir(
             or set(capture["values"]) != set(verification.wandb_query.numeric_keys)
             or capture.get("constraint_keys") != dict(verification.wandb_query.constraint_keys)
             or capture.get("merged_keys") != list(verification.wandb_query.merged_keys)
-            or capture.get("gate_keys")
-            != {identity: list(keys) for identity, keys in verification.wandb_query.gate_keys}
+            or not isinstance(gate_keys, Mapping)
+            or any(
+                gate_keys.get(identity) != list(keys)
+                for identity, keys in verification.wandb_query.gate_keys
+            )
             or any(
                 capture["values"].get(key) != constraints.get(name)
                 for name, key in verification.wandb_query.constraint_keys
@@ -817,7 +823,7 @@ def _verify_trial_evidence_dir(
                 f"{subject} W&B capture disagrees with its shared constraint/gate evidence."
             )
     elif verification.mlflow_query is not None:
-        from phasesweep.evidence.mlflow import observation_id
+        from phasesweep.evidence.mlflow import observation_id, parse_query, query_covers
         from phasesweep.evidence.models import MlflowExtractor
         from phasesweep.tracking.records import validate_binding
         from phasesweep.tracking.session import (
@@ -850,12 +856,13 @@ def _verify_trial_evidence_dir(
                 if read_binding(standing_in) != binding:
                     raise ValueError("the earlier run it was scored from is not its trial's")
             # The bound run, not the configured address or run_mode, is the evidence's source;
-            # the launch-time target check holds the address to the tree's runs.
+            # the launch-time target check holds the address to the tree's runs. A row taken
+            # from a parent whose gates include the phase's read the parent's other gates too.
             if (
                 capture is None
                 or capture.get("kind") != "mlflow"
                 or capture["binding"] != binding
-                or capture["query"] != verification.mlflow_query
+                or not query_covers(parse_query(capture["query"]), verification.mlflow_query)
             ):
                 raise ValueError("binding or shared query differs")
             # The merged history's earlier runs must still be the ones their attempts bound.

@@ -275,7 +275,8 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     (summary,) = client.search_runs(
         [experiment_id], filter_string="tags.`phasesweep.phase` = 'generation'"
     )
-    assert len(attempts) == 4 and summary.info.status == "FINISHED"
+    # Two depths and one rate: the rate grid takes depth's winner at its base rate.
+    assert len(attempts) == 3 and summary.info.status == "FINISHED"
     for run in attempts:
         assert run.info.status == "FINISHED"
         assert run.data.metrics["phasesweep.objective"] == run.data.metrics["eval/loss"]

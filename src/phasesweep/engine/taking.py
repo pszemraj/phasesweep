@@ -5,6 +5,8 @@ A child phase inherits its parent's winner and sweeps another field. The child's
 
 from __future__ import annotations
 
+import copy
+import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 
@@ -19,6 +21,7 @@ from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.reread import Lending, _Candidate, _domain, _draw_params_in_domain
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    GATES_ATTR,
     GENERATION_ID_ATTR,
     TRAINER_INPUT_ATTR,
     TRIAL_OUTCOME_ATTR,
@@ -30,6 +33,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import same_cohort
 from phasesweep.engine.trial import EnvironmentIdentity
 from phasesweep.engine.trial_dirs import producing_attempts
+from phasesweep.runtime.json import strict_json_loads
 
 #: Loads every study of a phase by name.
 PhaseStudies = Callable[[str], Sequence[optuna.Study]]
@@ -189,9 +193,35 @@ def lent_attempts(
         attempt_id = row.user_attrs[ATTEMPT_ID_ATTR]
         assert isinstance(attempt_id, str)  # _lender_rows matched it to the winner's.
         producer = producers.get(attempt_id)
-        if producer is None:
+        content = _read_under(phase, experiment.phase(found.parent), row)
+        if producer is None or content is None:
             return None
         candidates.append(
-            _Candidate(producer, -1, True, None, (lender, row), (), cell, found.parent)
+            _Candidate(producer, -1, True, None, (lender, content), (), cell, found.parent)
         )
     return Lending(tuple(candidates), studies)
+
+
+def _read_under(
+    phase: Phase, parent: Phase, row: optuna.trial.FrozenTrial
+) -> optuna.trial.FrozenTrial | None:
+    """Return a parent's row as the taking phase reads it: with a verdict for each of its gates, in its order.
+
+    A row records one verdict per gate of the study that measured it, in that study's order (:func:`phasesweep.engine.fingerprints.recorded_gates`), and every reader pairs them by position. The phase's gates are among the parent's (:func:`phasesweep.engine.inherited_measurement.measured_inheritance`), and the parent's winner passed them all, so the taken row keeps the verdicts of the phase's gates and drops the rest.
+
+    :param Phase phase: The taking phase.
+    :param Phase parent: The parent phase, whose current gates are the lender study's.
+    :param optuna.trial.FrozenTrial row: The parent's row.
+    :return optuna.trial.FrozenTrial | None: The row with the phase's verdicts, or ``None`` when its verdicts are not one per parent gate.
+    """
+    raw = row.user_attrs.get(GATES_ATTR)
+    if raw is None:
+        return row
+    verdicts = strict_json_loads(raw) if isinstance(raw, str) else None
+    order = [gate.model_dump_json() for gate in parent.gates]
+    if not isinstance(verdicts, list) or len(verdicts) != len(order):
+        return None
+    kept = [verdicts[order.index(gate.model_dump_json())] for gate in phase.gates]
+    taken = copy.copy(row)
+    taken.user_attrs = {**row.user_attrs, GATES_ATTR: json.dumps(kept, sort_keys=True)}
+    return taken

@@ -95,19 +95,19 @@ def test_pending_mlflow_uploads_get_final_closeout_without_failing_publication(
     assert report.primary_error is None
     assert read_status(experiment)["published_generation_id"] == report.generation_id
     counts = publication.delivery_counts(experiment, report.generation_id)
-    assert (counts.pending, counts.delivered) == (7, 0)
+    assert (counts.pending, counts.delivered) == (6, 0)
 
     records = [record for record in caplog.records if record.name == publication.__name__]
     final = records[-1]
     assert final.levelno == logging.WARNING
     message = final.getMessage()
     refused = (
-        " MLflow refused 7 records; each cause is in its warning above."
+        " MLflow refused 6 records; each cause is in its warning above."
         if isinstance(failure, OperationRejectedError)
         and not isinstance(failure, OperationUnavailableError)
         else ""
     )
-    assert message == f"MLflow: 7 records pending; {_PENDING_STEP}{refused}"
+    assert message == f"MLflow: 6 records pending; {_PENDING_STEP}{refused}"
     assert message in (_experiment_dir(experiment) / "run.log").read_text()
 
 

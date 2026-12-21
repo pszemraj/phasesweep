@@ -116,7 +116,7 @@ def test_a_command_reading_the_phase_or_trial_number_measures_nothing(placeholde
 def test_a_child_that_differs_from_its_parent_alone_is_not_measured(
     parent: JsonObject, child: JsonObject, exported: JsonObject
 ) -> None:
-    """A child fixed override that changes the input, other gates, other repeats or other devices each leave the parent's winner no measurement of the child's start; the same field on the parent too restores it."""
+    """A child fixed override that changes the input, a gate the parent lacks, other repeats or other devices each leave the parent's winner no measurement of the child's start; the same field on the parent too restores it."""
     alone = _experiment(child=child)
     assert (
         measured_inheritance(
@@ -132,6 +132,38 @@ def test_a_child_that_differs_from_its_parent_alone_is_not_measured(
         )
         is not None
     )
+
+
+_FILE: JsonObject = {"type": "required_file", "path": "r.json"}
+_BOUND: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 100.0}
+
+
+@pytest.mark.parametrize(
+    ("parent", "child", "measured"),
+    [
+        ([_FILE], [], True),
+        ([_FILE, _BOUND], [_BOUND], True),
+        ([_FILE, _BOUND], [_BOUND, _FILE], True),
+        ([_FILE], [_BOUND], False),
+        ([_BOUND], [{**_BOUND, "max": 50.0}], False),
+    ],
+    ids=[
+        "ungated-child",
+        "strict-subset",
+        "same-gates-reordered",
+        "gate-parent-lacks",
+        "other-bounds",
+    ],
+)
+def test_a_child_is_measured_when_its_gates_are_among_its_parents(
+    parent: list[JsonObject], child: list[JsonObject], measured: bool
+) -> None:
+    """The parent's winner passed every one of its gates, so a child whose gates are all among them, none or all of them in any order, starts from its measurement; a gate the parent lacks, or the parent's gate with other bounds, may reject it."""
+    experiment = _experiment(parent={"gates": parent}, child={"gates": child})
+    found = measured_inheritance(
+        experiment, experiment.phase("c"), {"p": _winner()}, environment=_same_environment
+    )
+    assert (found is not None) is measured
 
 
 def test_an_environment_the_predicate_rejects_measures_nothing() -> None:

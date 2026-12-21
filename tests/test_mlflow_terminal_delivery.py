@@ -447,15 +447,15 @@ def test_sync_rebuilds_accepted_attempt_records_from_the_ledger(tmp_path, monkey
     [generation] = [path.name for path in tracking_root(experiment).iterdir() if path.is_dir()]
     delivery = tracking_root(experiment) / generation / "delivery"
     saved = sorted(delivery.glob("attempt-*.json"))
-    assert len(saved) == 4 and all(read_record(path)["state"] == "delivered" for path in saved)
+    assert len(saved) == 3 and all(read_record(path)["state"] == "delivered" for path in saved)
     for path in saved:
         path.unlink()
     journal = (tmp_path / "study.journal").read_bytes()
 
-    assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 7}
+    assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 6}
     assert (tmp_path / "study.journal").read_bytes() == journal
     records = [read_record(path) for path in sorted(delivery.glob("attempt-*.json"))]
-    assert len(records) == 4
+    assert len(records) == 3
     for record in records:
         assert record["finish"] == "FINISHED"
         assert record["projection"]["metrics"]["phasesweep.objective"] == 1.0
@@ -634,14 +634,14 @@ def test_mirror_failure_after_publication_keeps_the_result(tmp_path, monkeypatch
     counts = publication.delivery_counts(experiment, generation)
     assert (counts.pending, counts.delivered) == {
         # The failed write left the summary run's record unsaved.
-        "intent": (1, 4),
-        "acknowledgement": (1, 6),
-        "worker": (3, 4),
-        "shutdown": (3, 4),
+        "intent": (1, 3),
+        "acknowledgement": (1, 5),
+        "worker": (3, 3),
+        "shutdown": (3, 3),
     }[failure]
     monkeypatch.setattr(publication, "write_record", session.write_record)
     monkeypatch.setattr(publication, "call_tracking", session.call_tracking)
-    assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 7}
+    assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 6}
     latest = {request["name"]: request for request in uploads}
     assert latest["winner-depth"]["projection"]["tags"]["phasesweep.winner"] == "true"
     winner_run = latest["winner-depth"]["binding"]["run_id"]
@@ -682,7 +682,9 @@ def test_rebuilt_winner_references_keep_the_generation_graph(tmp_path, monkeypat
         # Extending a finished experiment reuses its studies and publishes anew.
         assert list(run_experiment(edited)) == ["depth", "rate", "momentum"]
 
-    assert publication.sync_tracking(edited, generation) == {"pending": 0, "delivered": 7}
+    # The generation's rate phase takes depth's winner at its base rate only when it inherits it.
+    delivered = 6 if edit == "append" else 7
+    assert publication.sync_tracking(edited, generation) == {"pending": 0, "delivered": delivered}
     delivery = tracking_root(edited) / generation / "delivery"
     assert sorted(path.name for path in delivery.glob("[!a]*.json")) == [
         "generation.json",
@@ -721,7 +723,7 @@ def test_sync_rebuilds_a_generation_whose_record_a_post_commit_crash_lost(tmp_pa
     first_delivery = tracking_root(experiment) / first / "delivery"
     intents = ["winner-depth.json", "winner-rate.json", "generation.json"]
     assert not _generation_record_path(experiment, first).exists()
-    assert len(list(first_delivery.glob("attempt-*.json"))) == 4
+    assert len(list(first_delivery.glob("attempt-*.json"))) == 3
     assert not any((first_delivery / name).exists() for name in intents)
     uploads.clear()  # the attempt uploads are already delivered; only sync's remain to count
 
@@ -732,7 +734,7 @@ def test_sync_rebuilds_a_generation_whose_record_a_post_commit_crash_lost(tmp_pa
     assert not _generation_record_path(experiment, first).exists()
     assert publication._published(experiment, first)
 
-    assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 7}
+    assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 6}
     assert all((first_delivery / name).exists() for name in intents)
     assert read_record(first_delivery / "generation.json")["finish"] == "FINISHED"
     assert sorted(request["name"] for request in uploads) == [
@@ -1041,7 +1043,7 @@ def test_sync_refuses_a_tree_of_another_format_as_run_does_and_writes_nothing(
     monkeypatch.setattr(publication, "call_tracking", offline)
     run_experiment(experiment)
     counts = publication.delivery_counts(experiment)
-    assert (counts.pending, counts.delivered) == (7, 0)
+    assert (counts.pending, counts.delivered) == (6, 0)
     binding_path = _artifact_root_binding_path(experiment)
     current = binding_path.read_text()
     binding = json.loads(current)
@@ -1063,5 +1065,5 @@ def test_sync_refuses_a_tree_of_another_format_as_run_does_and_writes_nothing(
 
     # Restoring the binding lets the next sync deliver every pending upload.
     binding_path.write_text(current)
-    assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 7}
-    assert len(uploads) == 7
+    assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 6}
+    assert len(uploads) == 6

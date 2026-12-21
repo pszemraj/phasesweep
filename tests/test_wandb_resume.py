@@ -33,6 +33,7 @@ from tests.conftest import (
     addressed_phase_study,
     make_experiment,
     make_trial_context,
+    parent_child_phases,
     phase_trials,
     write_experiment_config,
     write_trainer,
@@ -912,3 +913,60 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
     finally:
         if reader is not None and reaper.stale_trial_process_decision(reader).action != "gone":
             reaper.cleanup_stale_trial_process(reader)
+
+
+@pytest.mark.integration
+def test_a_child_without_its_parents_wandb_gate_takes_and_verifies_the_parents_capture(
+    tmp_path: Path, wandb_worker_sdk: Callable[[str], None]
+) -> None:
+    """A parent gated on a W&B summary key lends its winner to a child with no gates: the parent's capture also read the gate's key, and the child's selection and a run from the child verify it without training."""
+    tracker = _fake_wandb(wandb_worker_sdk, tmp_path)
+    launches = tmp_path / "launches"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, os
+        from pathlib import Path
+        {_log_run(tracker.runs)}
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--x", type=float, default=1.0)
+        ap.add_argument("--y", type=float, default=0.0)
+        args, _ = ap.parse_known_args()
+        with Path({str(launches)!r}).open("a") as out:
+            print("launch", file=out)
+        log_run("finished", (args.x - 2.5) ** 2 + args.y)
+        """,
+    )
+    gate = WandbSummaryRequiredGate(
+        type="wandb_summary_required",
+        base_url=_BASE_URL,
+        entity="e",
+        project="p",
+        keys=["x"],
+        poll_seconds=0.05,
+        timeout_seconds=30,
+    )
+    extractor = WandbExtractor(
+        type="wandb",
+        base_url=_BASE_URL,
+        entity="e",
+        project="p",
+        metric_key="x",
+        poll_seconds=0.05,
+        timeout_seconds=30,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=Metric(extractor=extractor),
+        trainer_config={"y": 0},
+        phases=parent_child_phases({"gates": [gate.model_dump(mode="json")]}, None),
+    )
+
+    winners = run_experiment(experiment)
+
+    assert len(launches.read_text().splitlines()) == 4
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    assert winners["c"].gates == []
+    assert run_experiment(experiment, from_phase="c")["c"].attempt_id == winners["p"].attempt_id
+    assert len(launches.read_text().splitlines()) == 4

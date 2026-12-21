@@ -35,7 +35,7 @@ def _chain(
 ) -> tuple[Experiment, list[JsonObject]]:
     """Build the packaged MLflow depth-then-rate chain, whose child starts at the parent's measured cell.
 
-    The child carries its parent's gates, so its cell at the parent's baseline is the parent winner's measurement and is taken, not trained. The child's other cell trains and scores ``child_loss``; the parent's trials score 1.0, so the taken cell wins the child when ``child_loss`` is above that.
+    The parent alone has the ``mlflow_required`` gate, as the template ships it, so the child's cell at the parent's baseline is the parent winner's measurement and is taken, not trained. The child's other cell trains and scores ``child_loss``; the parent's trials score 1.0, so the taken cell wins the child when ``child_loss`` is above that.
 
     :param Path tmp_path: Scratch root for the runs.
     :param pytest.MonkeyPatch monkeypatch: Replaces the MLflow answers with in-process ones.
@@ -45,7 +45,6 @@ def _chain(
     """
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
     parent, child = config["phases"]
-    child["gates"] = parent["gates"]
     child["inherits"] = [names[0]]
     parent["name"], child["name"] = names
     config["storage"] = "auto"
@@ -117,6 +116,9 @@ def test_a_taken_cell_that_wins_the_child_leaves_one_run_that_wins_both_phases(
     winners, generation = _published(experiment)
 
     assert winners[child].attempt_id == winners[parent].attempt_id
+    # The child has none of the parent's gates, so its taken winner carries no verdict.
+    assert [gate["type"] for gate in winners[parent].gates] == ["mlflow_required"]
+    assert winners[child].gates == []
     # Two parent trials and the child's one trained cell: the taken row has no run.
     assert len(attempt_tracking_records(experiment, BINDING_FILE, None)) == 3
     shared = _winner_run(uploads, parent)

@@ -81,7 +81,7 @@ def measured_inheritance(
 ) -> InheritedMeasurement | None:
     """Find the inherited parent whose winner trained exactly the configuration a phase's trials receive with every searched key at its baseline.
 
-    The compared input is what such a trial receives: the parent layer, the phase's fixed overrides and the baselines, rendered with the phase's name. A parent's winner measured it when it trained on that same input under the same ``repeats`` and the same ``gates``, in any order, and on the same devices (:func:`_trial_devices`): a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it counts as at its baseline but leaves no cell to sample. A trial command that reads ``{phase}`` or ``{trial_id}`` may choose its training input by them, so nothing is comparable under it.
+    The compared input is what such a trial receives: the parent layer, the phase's fixed overrides and the baselines, rendered with the phase's name. A parent's winner measured it when it trained on that same input under the same ``repeats``, with every gate of the phase among its own, and on the same devices (:func:`_trial_devices`): a parent's winner passed all of its own phase's gates, so it passes any of them, which includes a phase with none, but a gate the parent does not have, or has with other bounds, may reject it; on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it counts as at its baseline but leaves no cell to sample. A trial command that reads ``{phase}`` or ``{trial_id}`` may choose its training input by them, so nothing is comparable under it.
 
     :param Experiment experiment: The config whose phase is judged.
     :param Phase phase: The inheriting phase.
@@ -100,7 +100,7 @@ def measured_inheritance(
     if len(baselines) + len(defaults) != len(phase.search_space):
         return None
     phases = {configured.name: configured for configured in experiment.phases}
-    gates = sorted(gate.model_dump_json() for gate in phase.gates)
+    gates = {gate.model_dump_json() for gate in phase.gates}
     devices = _trial_devices(phase)
     try:
         fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
@@ -129,7 +129,7 @@ def measured_inheritance(
                     )
                 )
                 and source.repeats == phase.repeats
-                and sorted(gate.model_dump_json() for gate in source.gates) == gates
+                and gates <= {gate.model_dump_json() for gate in source.gates}
                 and _trial_devices(source) == devices
                 and _comparison_input(experiment, name, winner.effective_overrides) == wanted
             ):
