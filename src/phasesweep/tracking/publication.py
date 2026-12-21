@@ -815,7 +815,12 @@ def _reading_attempts(
     from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
     from phasesweep.engine.ledger import read_every_phase_study
     from phasesweep.engine.optuna import study_named
-    from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_OUTCOME_ATTR, _parsed_trial_outcome
+    from phasesweep.engine.state import (
+        ATTEMPT_ID_ATTR,
+        TRIAL_OUTCOME_ATTR,
+        _parsed_trial_outcome,
+        directory_phase,
+    )
 
     bound = {
         path.parent.name: path.parent
@@ -836,6 +841,9 @@ def _reading_attempts(
         for trial in study.get_trials(deepcopy=False):
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if not isinstance(attempt_id, str) or attempt_id not in bound or attempt_id in trials:
+                continue
+            if directory_phase(trial) not in {None, phase}:
+                # A taken row stands for its parent's attempt, which that phase's own rows read.
                 continue
             outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
             if outcome is None or outcome.sequence > sequence:
@@ -954,24 +962,29 @@ def _save_generation_intents(
     }
     # The plan lists every configured phase, but a run started from a later phase publishes
     # winners for only some of them.
+    published = [phase.name for phase in publication.phase_plan if phase.name in bindings]
+    # A child that took its parent's winner has the parent's run as its own winner, and a tag
+    # holds one value, so every record of that run names every phase it won.
+    won = {
+        run_id: ",".join(name for name in published if bindings[name]["run_id"] == run_id)
+        for run_id in {bindings[name]["run_id"] for name in published}
+    }
     winners = {
-        phase.name: _projection(
+        name: _projection(
             metrics={},
             params={},
             tags={
-                **(
-                    {} if bindings[phase.name]["attempt_id"] in superseded else {WINNER_TAG: "true"}
-                ),
-                f"{WINNER_GENERATION_TAG_PREFIX}{generation_id}": phase.name,
+                **({} if bindings[name]["attempt_id"] in superseded else {WINNER_TAG: "true"}),
+                f"{WINNER_GENERATION_TAG_PREFIX}{generation_id}": won[bindings[name]["run_id"]],
                 **{
-                    f"phasesweep.inherits.{name}": bindings[name]["run_id"]
-                    for name in publication.inherits[phase.name]
+                    f"phasesweep.inherits.{parent}": bindings[parent]["run_id"]
+                    for parent in publication.inherits[name]
+                    if bindings[parent]["run_id"] != bindings[name]["run_id"]
                 },
             },
-            summary={"phase": phase.name, **references[phase.name]},
+            summary={"phase": name, **references[name]},
         )
-        for phase in publication.phase_plan
-        if phase.name in bindings
+        for name in published
     }
     for name, projection in winners.items():
         _save_intent(experiment, generation_id, f"winner-{name}", bindings[name], projection)
