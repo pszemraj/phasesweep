@@ -70,6 +70,36 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
     assert all(len(line) <= 60 for line in block[:-1])
 
 
+def test_a_phase_line_keeps_its_taken_count_beside_the_complete_count_it_is_part_of() -> None:
+    """With failures, the taken clause follows the complete count directly, so it never reads as a failed trial having been taken."""
+
+    def line(width: int) -> list[str]:
+        block = summary(
+            grid_experiment(),
+            elapsed=3.0,
+            counts={"learning_rate": _counts(complete=2, failed=1, taken=1)},
+            winners=STARTER_WINNERS,
+            from_phase="learning_rate",
+            written=[],
+            next_command="n",
+            show_winners_command="s",
+            width=width,
+            color=False,
+        )
+        start = next(i for i, text in enumerate(block) if text.startswith("  learning_rate"))
+        end = next(i for i, text in enumerate(block) if "winner  trial" in text and i > start)
+        return block[start:end]
+
+    assert line(80) == [
+        "  learning_rate  2 complete, 1 of them taken from a parent's winner, 1 failed"
+    ]
+    assert line(60) == [
+        "  learning_rate  2 complete,",
+        "                 1 of them taken from a parent's winner,",
+        "                 1 failed",
+    ]
+
+
 def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trained() -> None:
     """The headline and the phase line say how many trials a parent's winner filled, and the taken ones are not in the previous run's count."""
     counts = {"depth": _counts(complete=2), "learning_rate": _counts(complete=2, taken=1)}
