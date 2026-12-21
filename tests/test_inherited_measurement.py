@@ -207,6 +207,30 @@ def test_a_repeats_winner_gives_one_cell_per_member() -> None:
     assert found.cells == ({"y": 0, "seed": 2}, {"y": 0, "seed": 1})
 
 
+@pytest.mark.parametrize(
+    ("child", "measured"),
+    [
+        ({"key": "seed", "values": [2, 1]}, True),
+        ({"key": "seed", "values": [1, 2], "reduce": "median"}, False),
+        ({"key": "seed", "values": [1, 3]}, False),
+        ({"key": "rank", "values": [2, 1]}, False),
+        ({"key": "seed", "values": [True, 2]}, False),
+    ],
+    ids=["reordered", "other-reduce", "other-value", "other-key", "true-is-not-1"],
+)
+def test_repeats_match_as_a_set_of_values_under_the_same_key_and_reduction(
+    child: JsonObject, measured: bool
+) -> None:
+    """A child listing the parent's repeat values in another order repeats each configuration the same way, so the parent's group is its measurement; another reduction, value or key is not, and ``True`` is not the value ``1``."""
+    experiment = _experiment(
+        parent={**_REPEATS, "n_trials": 6}, child={"repeats": child, "n_trials": 4}
+    )
+    found = measured_inheritance(
+        experiment, experiment.phase("c"), {"p": _winner()}, environment=_same_environment
+    )
+    assert (found is not None) is measured
+
+
 @pytest.mark.parametrize("repeats", [False, True], ids=["plain", "repeats"])
 def test_a_placeholder_winner_is_judged_on_its_configuration_without_an_environment(
     repeats: bool,

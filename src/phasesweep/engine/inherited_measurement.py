@@ -14,10 +14,11 @@ from phasesweep.config.composition import (
     winner_overrides,
 )
 from phasesweep.config.models import Experiment, Phase, _trial_command_fields
+from phasesweep.config.search import Repeats
 from phasesweep.engine.fingerprints import _inherited_override_payload, _semantic_phase_dump
 from phasesweep.engine.state import Winner
 from phasesweep.runtime.commands import compose_trainer_input
-from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256
 
 _TRIAL_NUMBER_BINDING = "{trial_id}"
 
@@ -45,6 +46,22 @@ def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
     :return tuple[str, JsonValue]: The GPU policy and the whole-node device count, ``None`` for another policy.
     """
     return phase.gpu_policy, _semantic_phase_dump(phase).get("whole_node_device_count")
+
+
+def _same_repeats(parent: Repeats | None, child: Repeats | None) -> bool:
+    """Say whether two phases repeat each configuration the same way, whatever order they list the values in.
+
+    The values are a set of runs, so their order changes no member's measurement; each value compares by its canonical JSON, as a choice does (:func:`phasesweep.config.search.space_contains`), which keeps ``True`` and ``1`` apart. Every other field compares as written: a different ``reduce`` scores the group differently.
+
+    :param Repeats | None parent: The parent phase's ``repeats``.
+    :param Repeats | None child: The child phase's ``repeats``.
+    :return bool: Whether both are unset, or both run the same values under the same key and reduction.
+    """
+    if parent is None or child is None:
+        return parent is child
+    return parent.model_dump(exclude={"values"}) == child.model_dump(exclude={"values"}) and sorted(
+        map(canonical_json_sha256, parent.values)
+    ) == sorted(map(canonical_json_sha256, child.values))
 
 
 def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject) -> str | None:
@@ -81,7 +98,7 @@ def measured_inheritance(
 ) -> InheritedMeasurement | None:
     """Find the inherited parent whose winner trained exactly the configuration a phase's trials receive with every searched key at its baseline.
 
-    The compared input is what such a trial receives: the parent layer, the phase's fixed overrides and the baselines, rendered with the phase's name. A parent's winner measured it when it trained on that same input under the same ``repeats``, with every gate of the phase among its own, and on the same devices (:func:`_trial_devices`): a parent's winner passed all of its own phase's gates, so it passes any of them, which includes a phase with none, but a gate the parent does not have, or has with other bounds, may reject it; on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it counts as at its baseline but leaves no cell to sample. A trial command that reads ``{phase}`` or ``{trial_id}`` may choose its training input by them, so nothing is comparable under it.
+    The compared input is what such a trial receives: the parent layer, the phase's fixed overrides and the baselines, rendered with the phase's name. A parent's winner measured it when it trained on that same input under the same ``repeats`` (:func:`_same_repeats`), with every gate of the phase among its own, and on the same devices (:func:`_trial_devices`): a parent's winner passed all of its own phase's gates, so it passes any of them, which includes a phase with none, but a gate the parent does not have, or has with other bounds, may reject it; on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it counts as at its baseline but leaves no cell to sample. A trial command that reads ``{phase}`` or ``{trial_id}`` may choose its training input by them, so nothing is comparable under it.
 
     :param Experiment experiment: The config whose phase is judged.
     :param Phase phase: The inheriting phase.
@@ -128,7 +145,7 @@ def measured_inheritance(
                         and environment(winner)
                     )
                 )
-                and source.repeats == phase.repeats
+                and _same_repeats(source.repeats, phase.repeats)
                 and gates <= {gate.model_dump_json() for gate in source.gates}
                 and _trial_devices(source) == devices
                 and _comparison_input(experiment, name, winner.effective_overrides) == wanted

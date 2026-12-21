@@ -321,16 +321,21 @@ def test_a_child_whose_gates_are_among_its_parents_takes_publishes_and_carries(
     [{"type": "grid"}, {"type": "random", "seed": 3}],
     ids=["grid", "seeded-random"],
 )
+@pytest.mark.parametrize("child_values", [[1, 2], [2, 1]], ids=["same-order", "reordered"])
 def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
-    tmp_path: Path, child_sampler: JsonObject
+    tmp_path: Path, child_sampler: JsonObject, child_values: list[int]
 ) -> None:
-    """Every member of the parent's winning group is taken by the child draw at its own repeat value, so the taken group is complete and no member sits in another value's slot."""
+    """Every member of the parent's winning group is taken by the child draw at its own repeat value, whatever order the child lists the values in, so the taken group is complete and no member sits in another value's slot."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(
         tmp_path,
         trainer,
         parent={**_REPEATS, "n_trials": 6},
-        child={**_REPEATS, "n_trials": 4, "sampler": child_sampler},
+        child={
+            "repeats": {"key": "seed", "values": child_values},
+            "n_trials": 4,
+            "sampler": child_sampler,
+        },
     )
 
     winners = run_experiment(experiment)

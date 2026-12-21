@@ -479,7 +479,7 @@ The warning is not stored; a run that replays the phase logs it again, and `show
 
 - The phase `inherits` the parent, and its sampler is `grid`, or `random` with a seed over parameters that all take countable values: categorical, int, or float with a `step`. `tpe` and `cmaes` never take, because their draws depend on the results so far.
 - Every searched key has a value in `trainer_config` or an inherited phase, and the cell lies inside the child's search space.
-- The trial command uses neither `{phase}` nor `{trial_id}`, and the child's fixed overrides leave the trainer input as the parent's winner trained it, with the same `repeats` and devices.
+- The trial command uses neither `{phase}` nor `{trial_id}`, and the child's fixed overrides leave the trainer input as the parent's winner trained it, with the same devices and the same `repeats` key, values (in any order) and `reduce`.
 - Every gate the child has is one of the parent's gates. A child with no gates qualifies, so a gate can sit on the one phase where the gated quantity varies.
 - The parent's winner trained under the trainer environment the child launches with.
 
