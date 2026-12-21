@@ -9,10 +9,10 @@
 # Local extractor and gate paths are relative, nonempty and free of NUL and .. segments. stdout.log and stderr.log are the captured streams of the attempt read.
 # Other paths name files in the trial directory. One read for a value or digest must resolve inside it, so a symlink out of it fails the read or gate.
 # JSON evidence is parsed strictly: duplicate names or NaN and Infinity tokens invalidate the file. A JSON key is a dotted path of nonempty object keys.
-# YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats. validate warns about such trainer strings.
+# YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats. A plan warning names such trainer strings.
 # Numeric keys accept numeric strings, reject booleans and must be finite. Bounds are inclusive, and a lower bound may not exceed its upper bound.
 # Values passed to the trainer unchanged (trainer_config, fixed_overrides, choices, repeats.values) keep their YAML type, so quote what must stay a string.
-# Settings that select a phase's study: ../../docs/runtime.md#resolve-a-changed-study-or-trainer-environment
+# Plan warnings print in validate, run --dry-run and at a run's start, and none blocks a run: ../../docs/runtime.md#validate-and-preview
 # Notation: a `| null = null` key may be omitted, which turns its feature off unless an Unset: line says otherwise. TitleCase types are shared blocks.
 
 # ---------- Experiment ----------
@@ -66,7 +66,7 @@ metric: object (required)
 # On persistent storage, validate, the dry run and launch refuse n_trials above the grid size plus failed attempts. A fixed configuration is a one-cell grid.
 # See: ../../docs/config.md#phase-composition
 
-# Ordered list of phase objects, at least one.
+# Ordered list of phase objects, at least one. Settings that select a phase's study: ../../docs/runtime.md#resolve-a-changed-study-or-trainer-environment
 phases: list[object] (required)
   # Phase name, for example learning_rate: nonempty, with only A-Z a-z 0-9 _ and -, unique ignoring case, and not attempts, generations or tracking in any case.
   # Warning: renaming a phase starts a new study under the new phase name.
@@ -90,7 +90,7 @@ phases: list[object] (required)
     # Earlier phases whose winners' effective overrides, their inherited, fixed and sampled keys, become fixed inputs here. Nothing is inherited unless listed.
     # Only phases declared before this one can be listed. trainer_config is not inherited, and an inherited value keeps the phase that produced it as its origin.
     # Warning: only override values are inherited, never weights or checkpoints. Load a checkpoint explicitly through trainer_config or fixed_overrides.
-    # validate and run --dry-run warn when a key this phase searches leaves out of its space the value the inherited phases ran at.
+    # A grid child, or a seeded random one over countable parameters, takes its parent's measured cell. A space omitting the inherited value gets a plan warning.
     inherits: list[string] = []
 
     # Fixed trainer-defined values for every trial of the phase, keyed by dotted paths of nonempty A-Z a-z 0-9 _ - segments, for example optimizer.lr.
@@ -167,7 +167,7 @@ phases: list[object] (required)
     sampler: object = {}
       # Optuna strategy. tpe fits a surrogate model after its random startup trials, random samples independently, grid shuffles configurations, and cmaes runs CMA-ES.
       # Requires: cmaes only with float and int parameters, and the cmaes package, which the config load error names when it is missing.
-      # Warning: cmaes ignores feasibility, so it can keep sampling where metric bounds or constraints fail. validate and run --dry-run warn when it meets them.
+      # Warning: cmaes ignores feasibility, so it can keep sampling where metric bounds or constraints fail, which a plan warning names.
       # Warning: random draws are independent and with replacement, seeded or not, so a value can repeat or never be drawn. Use grid to cover every value.
       # See: ../../docs/runtime.md#interrupted-trials-rerun for draw positions and reproducibility.
       type: "tpe" | "random" | "grid" | "cmaes" = "tpe"
@@ -180,7 +180,7 @@ phases: list[object] (required)
       seed: int | null = null
 
       # Random startup trials before the tpe model is fitted, an integer >= 0. Only COMPLETE and INFEASIBLE trials count toward it. Changing it keeps the study.
-      # validate and run --dry-run warn when a tpe phase that draws has n_trials at or below it, because the model is then never fitted.
+      # A plan warning flags a tpe phase that draws with n_trials at or below it, because the model is then never fitted.
       # Only used when: sampler.type is tpe. Any other type must leave it at 10, or config load fails.
       n_startup_trials: int = 10
 
@@ -198,7 +198,7 @@ phases: list[object] (required)
 
     # Number of trials run at the same time, an integer >= 1. Under single_per_trial each takes its own device lease, so extra trials queue for a smaller pool.
     # validate, the dry run and the launch warn when it exceeds the device pool. With tpe, more than 1 turns on Optuna's constant_liar.
-    # Warning: with tpe or cmaes in a phase that draws, more than 1 makes seeded draws depend on completion order. validate and run --dry-run warn.
+    # Warning: with tpe or cmaes in a phase that draws, more than 1 makes seeded draws depend on completion order, which a plan warning names.
     n_jobs: int = 1
 
     # Device lease policy. single_per_trial leases one device per attempt, with a same-host lock held until the trainer's process group exits.
@@ -361,8 +361,8 @@ phases: list[object] (required)
 trainer_config: map[string, any] = {}
 
 # How the trainer receives its inputs, as the section rules above describe.
-# Warning: argparse passes a boolean as --key=true or --key=false, which a plain store_true flag rejects. validate and run --dry-run name every boolean value.
-# Warning: an nargs or typed argparse flag does not read --key=[a,b] as a list or --key=None as None. validate and run --dry-run name each such value.
+# Warning: argparse passes a boolean as --key=true or --key=false, which a plain store_true flag rejects. A plan warning names every boolean value.
+# Warning: an nargs or typed argparse flag does not read --key=[a,b] as a list or --key=None as None. A plan warning names each such value.
 override_format: "yaml_file" | "argparse" | "hydra" | "json_file" = "yaml_file"
 
 # ---------- Storage and provenance ----------
@@ -462,6 +462,7 @@ mlflow: object | null = null
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
 # Before new trials, a mismatch in tracked env or inherit_env values or the mlflow target stops the run and names each difference.
+# A name in inherit_env or passthrough_env that is unset at launch and absent from env is named by run --dry-run and before the first trial, and never refuses.
 # See: ../../docs/config.md#trainer-contract
 
 # Explicit trainer environment values, as YAML strings. A name must be nonempty and free of = and NUL, and a value free of NUL.
@@ -484,7 +485,7 @@ execution: object = {}
   # none keeps only PATH, HOME, LANG, LC_ALL, TMPDIR, USER, LOGNAME and TZ when set, dropping PYTHONPATH, HF_HOME, proxies and CUDA_VISIBLE_DEVICES.
   # Only listed names are recorded with each trial and compared; those kept by none, or by all, are not. List one, such as PATH, to pin it.
   # A list's names are unique, nonempty, unpadded, free of = and NUL, and neither TMPDIR nor a passthrough_env name; [] and none are one study.
-  # Warning: validate and run --dry-run warn about listed names with TOKEN, KEY, SECRET, PASSWORD or CREDENTIAL; credentials belong in passthrough_env.
+  # Warning: listed names with TOKEN, KEY, SECRET, PASSWORD or CREDENTIAL get a plan warning, since credentials belong in passthrough_env.
   inherit_env: "all" | "none" | list[string] = "none"
 
   # Inherit these names when set. They and built-in TMPDIR are never digested or compared, even when set in env.
