@@ -216,10 +216,12 @@ class SurvivorshipSummary(_SnapshotModel):
 class TieSummary(_SnapshotModel):
     """Whether draw order or seed noise could have decided the winner.
 
-    Without repeats, ok only means no other configuration matched the winner's value
-    exactly; it says nothing about the margin. With mean repeats, it also flags groups whose
-    mean is within the noise band pooled over every ranked configuration. A unit is a trial, or a
-    complete repeat group in a repeats phase.
+    Without repeats, it flags another configuration that matched the winner's value exactly,
+    and, when some configuration ran more than once, a winner's lead no larger than the widest
+    difference between two runs of one configuration; without such runs, ok says nothing
+    about the margin. With mean repeats, it also flags groups whose mean is within the noise
+    band pooled over every ranked configuration. A unit is a trial, or a complete repeat group
+    in a repeats phase.
     """
 
     verdict: ConfoundVerdict = Field(
@@ -231,7 +233,9 @@ class TieSummary(_SnapshotModel):
     remedy: str | None = Field(
         description=(
             "For a flagged exact tie between single trials, what draw order decided and how to "
-            "separate the configurations, distinct values first; otherwise null."
+            "separate the configurations, distinct values first. For a lead within the spread "
+            "of repeated runs, or mean groups within noise, when the order among the leaders "
+            "matters and what rerunning only those finalists costs. Otherwise null."
         )
     )
     tied_trials: NonNegativeInt | None = Field(
@@ -256,6 +260,25 @@ class TieSummary(_SnapshotModel):
         description=(
             "Degrees of freedom of pooled_sd: the sum of n - 1 over the ranked configurations, "
             "counting a configuration that several slots drew once."
+        )
+    )
+    repeated_configurations: NonNegativeInt | None = Field(
+        description=(
+            "Without repeats, configurations more than one ranked trial measured. Null in a "
+            "repeats phase or when not checked."
+        )
+    )
+    widest_difference: NonNegativeFloat | None = Field(
+        description=(
+            "Widest difference between two ranked runs of one configuration. Null unless "
+            "repeated_configurations is positive."
+        )
+    )
+    lead: NonNegativeFloat | None = Field(
+        description=(
+            "The winner's margin over the best run of any other configuration; the check flags "
+            "when it is no larger than widest_difference. Null unless repeated_configurations "
+            "is positive."
         )
     )
 

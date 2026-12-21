@@ -35,8 +35,9 @@ PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # The record includes the generation ID source and any MCP launch visibility policy.
 REPRODUCIBILITY_SCHEMA_VERSION = 6
 EXPERIMENT_FINGERPRINT_SCHEMA_VERSION = 12
-# The code_revision check lists the distinct code states the ranked trials recorded at launch.
-CONFOUND_SCHEMA_VERSION = 8
+# The code_revision check lists the distinct code states the ranked trials recorded at launch,
+# and the tie check the widest difference between ranked runs of one configuration.
+CONFOUND_SCHEMA_VERSION = 9
 EVIDENCE_BASELINE_SCHEMA_VERSION = 9
 # Retained evidence is indexed by configured path and named by its recorded file digest.
 RETAINED_EVIDENCE_SCHEMA_VERSION = 2

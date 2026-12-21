@@ -15,7 +15,7 @@ import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.code_state import CodeState
 from phasesweep.engine.confound import (
     CONFOUND_CHECKS,
@@ -40,7 +40,7 @@ from phasesweep.engine.repeats import (
 )
 from phasesweep.engine.state import CODE_STATE_ATTR, Winner
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
-from phasesweep.mcp.snapshots import capture_result_snapshot
+from phasesweep.mcp.snapshots import ConfoundSummary, capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     add_synthetic_trial,
@@ -61,6 +61,29 @@ _NOISE_REMEDY = (
     "The tied configurations scored identically, so draw order chose the winner; compare more "
     "distinct values around them."
 )
+# The spread remedies name finalists only and price a repeat as the new value it displaces.
+_REPEAT_SPREAD_REMEDY = (
+    "Two runs of one configuration differed by at least the winner's lead, so rerunning the "
+    "leading configurations could reorder them; this assumes the noise is similar across "
+    "configurations. If the choice among them is cheap, any of them will do. If it decides "
+    "something expensive, run just those finalists with repeats; each repeat is a trial that "
+    "could have tried a new value near them instead."
+)
+_GROUP_SPREAD_REMEDY = (
+    "Another configuration's mean is within the noise band of the winner's, so rerunning the "
+    "leading configurations could reorder them; the band assumes the noise is similar across "
+    "configurations. If the choice among them is cheap, any of them will do. If it decides "
+    "something expensive, run just those finalists with more repeats; each added repeat is a "
+    "trial that could have tried a new value near them instead."
+)
+# A repeats phase judges its groups by the noise band and records no repeated-run fields.
+_NO_REPEATED_RUNS: dict[str, object] = {
+    "repeated_configurations": None,
+    "widest_repeat": None,
+    "widest_difference": None,
+    "runner_up": None,
+    "lead": None,
+}
 
 
 def _envelope(
@@ -437,6 +460,7 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
         "within_noise": [3],
         "pooled_sd": pytest.approx(math.sqrt(0.015)),
         "df": 3,
+        **_NO_REPEATED_RUNS,
     }
     ranked = _ranked_groups(trials, groups)
     (comparison,) = tie_group_comparisons(ranked[0], ranked)
@@ -455,11 +479,14 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
         block, winner_trial=1, extractor_kind="json_envelope", persistent=True
     )["tie"] == {
         "verdict": "heterogeneous",
-        "remedy": None,
+        "remedy": _GROUP_SPREAD_REMEDY,
         "tied_trials": 0,
         "within_noise": 1,
         "pooled_sd": pytest.approx(math.sqrt(0.015)),
         "df": 3,
+        "repeated_configurations": None,
+        "widest_difference": None,
+        "lead": None,
     }
 
 
@@ -483,7 +510,13 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
     median = _assess_groups(trials, groups, reduce="median")
     assert median["checks"]["tie"] == {
         "verdict": "heterogeneous",
-        "detail": {"tied_trials": [5], "within_noise": None, "pooled_sd": None, "df": None},
+        "detail": {
+            "tied_trials": [5],
+            "within_noise": None,
+            "pooled_sd": None,
+            "df": None,
+            **_NO_REPEATED_RUNS,
+        },
     }
     assert _validate_confound_block(median, winner_trial=2) == median
     assert _describe_flagged(median, winner_trial=2) == [
@@ -498,6 +531,9 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
         "within_noise": None,
         "pooled_sd": None,
         "df": None,
+        "repeated_configurations": None,
+        "widest_difference": None,
+        "lead": None,
     }
     # The tied group is listed for show-winners and MCP at gap 0, without a band to judge it by.
     winner = ranked_group([(0, 1.0), (1, 1.0), (2, 1.0)], {"x": 1}, "median")
@@ -523,6 +559,219 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
     mean = _assess_groups(trials, groups)
     assert mean["checks"]["tie"]["detail"]["within_noise"] == [5]
     assert mean["checks"]["tie"]["detail"]["df"] == 4
+
+
+def _winner_repeated() -> list[optuna.trial.FrozenTrial]:
+    """Trials where the winner's configuration and the runner-up's each ran twice.
+
+    x=3 ran trials 3 and 7 at 0.412 and 0.431; x=6 ran trials 5 and 8 at 0.420 and 0.425, so
+    its best, trial 5, is the best other configuration, 0.008 behind the winner.
+    """
+    return _trials(
+        (_COMPLETE, 0.50, 1),
+        (_COMPLETE, 0.47, 2),
+        (_COMPLETE, 0.46, 4),
+        (_COMPLETE, 0.412, 3),
+        (_COMPLETE, 0.45, 5),
+        (_COMPLETE, 0.420, 6),
+        (_COMPLETE, 0.44, 7),
+        (_COMPLETE, 0.431, 3),
+        (_COMPLETE, 0.425, 6),
+    )
+
+
+def test_lead_within_the_spread_of_repeated_runs_flags_the_tie() -> None:
+    """The widest repeated-run difference, 0.019, is at least the winner's 0.008 lead.
+
+    The narrower pair, trials 5 and 8 at 0.005 apart, is not the one stated. The warning
+    needs the study's trials for the two scores.
+    """
+    trials = _winner_repeated()
+    block = _assess(trials, trials)
+
+    assert block["checks"]["tie"] == {
+        "verdict": "heterogeneous",
+        "detail": {
+            "tied_trials": [],
+            "within_noise": None,
+            "pooled_sd": None,
+            "df": None,
+            "repeated_configurations": 2,
+            "widest_repeat": [3, 7],
+            "widest_difference": pytest.approx(0.019),
+            "runner_up": 5,
+            "lead": pytest.approx(0.008),
+        },
+    }
+    assert _describe_flagged(block, winner_trial=3, trials=trials) == [
+        "tie: trials 3 and 7 ran one configuration and scored 0.412 and 0.431, 0.019 apart, at "
+        "least the winner's 0.008 lead over the best other configuration, trial 5"
+    ]
+    with pytest.raises(ValueError, match="described from the study's trials"):
+        _describe_flagged(block, winner_trial=3)
+    summary = _confound_summary(block, winner_trial=3, extractor_kind="log_regex", persistent=True)
+    assert summary["flagged"] == ["tie"]
+    assert summary["tie"] == {
+        "verdict": "heterogeneous",
+        "remedy": _REPEAT_SPREAD_REMEDY,
+        "tied_trials": 0,
+        "within_noise": None,
+        "pooled_sd": None,
+        "df": None,
+        "repeated_configurations": 2,
+        "widest_difference": pytest.approx(0.019),
+        "lead": pytest.approx(0.008),
+    }
+
+
+def test_lead_beyond_the_spread_of_repeated_runs_records_it_without_flagging() -> None:
+    """Runs of one configuration 0.003 apart leave the winner's 0.008 lead unflagged."""
+    trials = _trials(
+        (_COMPLETE, 0.412, 3),
+        (_COMPLETE, 0.415, 3),
+        (_COMPLETE, 0.420, 6),
+    )
+    block = _assess(trials, trials)
+
+    tie = block["checks"]["tie"]
+    assert tie["verdict"] == "ok"
+    assert tie["detail"]["widest_repeat"] == [0, 1]
+    assert (tie["detail"]["runner_up"], tie["detail"]["lead"]) == (2, pytest.approx(0.008))
+    assert _describe_flagged(block, winner_trial=0, trials=trials) == []
+    summary = _confound_summary(block, winner_trial=0, extractor_kind="log_regex", persistent=True)
+    assert summary["flagged"] == []
+    assert (summary["tie"]["remedy"], summary["tie"]["widest_difference"]) == (
+        None,
+        pytest.approx(0.003),
+    )
+
+
+def test_lead_compares_against_the_closest_other_configuration_when_maximizing() -> None:
+    """Under maximize the best other configuration is the highest one below the winner.
+
+    x=2's best run, trial 1 at 0.88, trails the winner's 0.90 by 0.02, inside the 0.05
+    between x=2's two runs; trial 3 at 0.50 is the lowest value and is not the runner-up.
+    """
+    trials = _trials(
+        (_COMPLETE, 0.90, 1),
+        (_COMPLETE, 0.88, 2),
+        (_COMPLETE, 0.83, 2),
+        (_COMPLETE, 0.50, 3),
+    )
+    block = _assess_population(
+        trials,
+        trials,
+        trials[0],
+        provenance={trial.number: log_regex_provenance() for trial in trials},
+        code_sources={},
+    )
+
+    detail = block["checks"]["tie"]["detail"]
+    assert block["checks"]["tie"]["verdict"] == "heterogeneous"
+    assert (detail["widest_repeat"], detail["runner_up"]) == ([1, 2], 1)
+    assert (detail["widest_difference"], detail["lead"]) == (
+        pytest.approx(0.05),
+        pytest.approx(0.02),
+    )
+    assert _describe_flagged(block, winner_trial=0, trials=trials) == [
+        "tie: trials 1 and 2 ran one configuration and scored 0.88 and 0.83, 0.05 apart, at "
+        "least the winner's 0.02 lead over the best other configuration, trial 1"
+    ]
+
+
+def test_exact_tie_is_the_statement_when_repeated_runs_also_hold() -> None:
+    """An exact tie is a lead of zero, so it keeps its own warning and remedy."""
+    trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.5, 2), (_COMPLETE, 0.6, 2))
+    block = _assess(trials, trials)
+
+    detail = block["checks"]["tie"]["detail"]
+    assert (detail["tied_trials"], detail["lead"], detail["runner_up"]) == ([1], 0.0, 1)
+    assert _describe_flagged(block, winner_trial=0, trials=trials) == [
+        "tie: trial 1 matched the winner's value exactly with different params"
+    ]
+    summary = _confound_summary(block, winner_trial=0, extractor_kind="log_regex", persistent=True)
+    assert summary["tie"]["remedy"] == _NOISE_REMEDY
+
+
+def test_without_repeated_runs_the_tie_check_reports_as_before() -> None:
+    """No configuration ran twice: the warning and remedy are the exact-tie ones or nothing.
+
+    One configuration measured twice with no other one has no lead to compare, so it stays
+    not checked.
+    """
+    tied = _all_checked()
+    assert tied["checks"]["tie"]["detail"] == {
+        "tied_trials": [1],
+        "within_noise": None,
+        "pooled_sd": None,
+        "df": None,
+        "repeated_configurations": 0,
+        "widest_repeat": None,
+        "widest_difference": None,
+        "runner_up": None,
+        "lead": None,
+    }
+    assert _describe_flagged(tied, winner_trial=0)[-1] == (
+        "tie: trial 1 matched the winner's value exactly with different params"
+    )
+    apart = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2))
+    clean = _assess(apart, apart)
+    assert clean["checks"]["tie"]["verdict"] == "ok"
+    assert _describe_flagged(clean, winner_trial=1, trials=apart) == []
+    assert _confound_summary(clean, winner_trial=1, extractor_kind="log_regex", persistent=True)[
+        "tie"
+    ] == {
+        "verdict": "ok",
+        "remedy": None,
+        "tied_trials": 0,
+        "within_noise": None,
+        "pooled_sd": None,
+        "df": None,
+        "repeated_configurations": 0,
+        "widest_difference": None,
+        "lead": None,
+    }
+
+    alone = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.7, 1))
+    assert _assess(alone, alone)["checks"]["tie"] == {
+        "verdict": "n/a",
+        "reason": "only one configuration was ranked",
+    }
+
+
+def test_repeated_run_fields_round_trip_and_reject_a_partial_record() -> None:
+    """The persisted fields survive YAML and validation; a half-set record does not read."""
+    trials = _winner_repeated()
+    block = _assess(trials, trials)
+    reread = yaml.safe_load(yaml.safe_dump(json.loads(json.dumps(block))))
+    assert _validate_confound_block(reread, winner_trial=3) == block
+
+    with pytest.raises(ValueError, match="set without a repeated configuration"):
+        _validate_confound_block(
+            _mutated(("checks", "tie", "detail", "repeated_configurations"), 0, block),
+            winner_trial=3,
+        )
+    with pytest.raises(ValueError, match="repeated-run fields are malformed"):
+        _validate_confound_block(
+            _mutated(("checks", "tie", "detail", "widest_repeat"), [7], _assess(trials, trials)),
+            winner_trial=3,
+        )
+
+
+def test_mcp_tie_summary_carries_the_spread_numbers_and_no_trial_or_params() -> None:
+    """Agents see the count, the widest difference and the lead, never which trials or params."""
+    trials = _winner_repeated()
+    block = _assess(trials, trials)
+    summary = ConfoundSummary.model_validate(
+        _confound_summary(block, winner_trial=3, extractor_kind="log_regex", persistent=True)
+    )
+    tie = summary.tie.model_dump(mode="json")
+    assert (tie["repeated_configurations"], tie["widest_difference"], tie["lead"]) == (
+        2,
+        pytest.approx(0.019),
+        pytest.approx(0.008),
+    )
+    assert not {"widest_repeat", "runner_up", "params"} & set(tie)
 
 
 def _mutated(
@@ -626,6 +875,9 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
             "within_noise": None,
             "pooled_sd": None,
             "df": None,
+            "repeated_configurations": 0,
+            "widest_difference": None,
+            "lead": None,
         },
         "code_revision": {
             "verdict": "n/a",
@@ -759,6 +1011,11 @@ def test_top_up_reselection_publishes_a_fresh_block_for_its_larger_population(
         "within_noise": None,
         "pooled_sd": None,
         "df": None,
+        "repeated_configurations": 0,
+        "widest_repeat": None,
+        "widest_difference": None,
+        "runner_up": None,
+        "lead": None,
     }
 
 
@@ -813,3 +1070,68 @@ def test_inheriting_phases_keep_verdicts_without_repeating_warnings(
     assert len(in_process) == 1
     assert in_process[0].startswith("[parent] tie: trial 1 matched the winner's value exactly")
     assert resumed == []
+
+
+@pytest.mark.integration
+def test_seeded_random_over_a_small_categorical_reports_a_lead_within_repeated_runs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Three seeded draws from two choices repeat one, and its runs differ by more than the lead.
+
+    Seed 3 draws widths 32, 16, 32. The trainer scores width 16 at 0.40 and width 32 at 0.41
+    on a configuration's first run and 0.1 higher on any later run, so the winner, trial 1,
+    leads trial 0 by 0.01 and trials 0 and 2 are 0.1 apart. The warning, the published
+    record, show-winners and the MCP result all carry it.
+    """
+    caplog.set_level(logging.WARNING, logger="phasesweep")
+    runs = tmp_path / "runs-seen"
+    runs.mkdir()
+    trainer = write_trainer(
+        tmp_path,
+        f"""
+        import argparse
+        from pathlib import Path
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--width", type=int, required=True)
+        args, _ = parser.parse_known_args()
+        seen = Path({str(runs)!r}) / str(args.width)
+        later = seen.exists()
+        seen.touch()
+        print(f"x={{ {{16: 0.40, 32: 0.41}}[args.width] + (0.1 if later else 0.0) }}")
+        """,
+    )
+    phase = Phase(
+        name="p",
+        n_trials=3,
+        sampler=Sampler(type="random", seed=3),
+        search_space={"width": CategoricalParam(type="categorical", choices=[16, 32])},
+    )
+    experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+    winners = run_experiment(experiment)
+
+    assert [trial.params["width"] for trial in phase_study(experiment, "p").trials] == [32, 16, 32]
+    assert winners["p"].trial_number == 1
+    assert _confound_warnings(caplog) == [
+        "[p] tie: trials 0 and 2 ran one configuration and scored 0.41 and 0.51, 0.1 apart, at "
+        "least the winner's 0.01 lead over the best other configuration, trial 0"
+    ]
+
+    _, published = _published_winner(experiment)
+    detail = published["confound"]["checks"]["tie"]["detail"]
+    assert (detail["repeated_configurations"], detail["widest_repeat"], detail["runner_up"]) == (
+        1,
+        [0, 2],
+        0,
+    )
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    shown = yaml.safe_load(invoke_cli(["show-winners", str(config)]).output.split("=== p ===")[1])
+    assert shown["confound"]["tie"]["remedy"] == _REPEAT_SPREAD_REMEDY
+    mcp = capture_result_snapshot(
+        experiment, generation_id=published_generation_id(experiment), engine_winners=winners
+    )
+    tie = mcp["winners"][0]["confound"]["tie"]
+    assert (tie["repeated_configurations"], tie["widest_difference"], tie["lead"]) == (
+        1,
+        pytest.approx(0.1),
+        pytest.approx(0.01),
+    )

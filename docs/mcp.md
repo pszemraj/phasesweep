@@ -154,7 +154,7 @@ Use `failure.actor` to decide who acts, then follow the path-free `remediation`:
 
 A stopped run with no failure of its own reports the corresponding publication failure. An active run does not. Either problem blocks a new run before its first trial.
 
-Each winner includes [confound verdicts](runtime.md#confound-verdicts) with counts and remedies. Each group in [`tie_groups`](runtime.md#read-winners) identifies its representative trial and filters parameters through `visible_params`. `incomplete: true` marks a [partial selection after a timeout](runtime.md#timeouts-cleanup-and-continuation).
+Each winner includes [confound verdicts](runtime.md#confound-verdicts) with counts and remedies. `confound.tie` carries `tied_trials` and `within_noise` as counts, `pooled_sd` and `df`, and, for a phase without repeats, `repeated_configurations`, `widest_difference` and `lead`, which compare the winner's lead with the widest difference between two runs of one configuration; it names no trial or params. Each group in [`tie_groups`](runtime.md#read-winners) identifies its representative trial and filters parameters through `visible_params`. `incomplete: true` marks a [partial selection after a timeout](runtime.md#timeouts-cleanup-and-continuation).
 
 `observed` contains [report-only measurements](config.md#report-only-observations). For a [repeat-group winner](runtime.md#repeat-groups), MCP returns the reducer, spread and `member_trials`. The repeat key and values stay in the full record.
 
