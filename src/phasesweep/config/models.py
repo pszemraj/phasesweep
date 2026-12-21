@@ -419,7 +419,7 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
 
 
 def plan_warnings(experiment: Experiment) -> list[str]:
-    """List every config warning ``validate`` and ``run --dry-run`` print, each once.
+    """List every config warning ``validate``, ``run --dry-run`` and a run's start print, each once.
 
     :param Experiment experiment: Loaded experiment.
     :return list[str]: The experiment-wide warnings, then each phase's sampler and search-space warnings.

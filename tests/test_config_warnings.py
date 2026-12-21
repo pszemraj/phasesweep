@@ -8,7 +8,17 @@ import pytest
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import experiment_warnings, plan_warnings
-from tests.conftest import REPO, invoke_cli
+from phasesweep.config.search import IntParam, Sampler
+from tests.conftest import (
+    REPO,
+    after_banner,
+    invoke_cli,
+    invoke_cli_boundary,
+    make_experiment,
+    run_log_text,
+    write_constant_trainer,
+    write_experiment_config,
+)
 from tests.experiments import json_metric, phase_payload, write_experiment
 from tests.plan_helpers import plan_text
 
@@ -45,6 +55,56 @@ def test_preview_renders_config_warnings(
     for text in expected:
         assert text in " ".join(report.output.split())
         assert text in " ".join(plan_text(caplog).split())
+
+
+def _run_and_read_streams(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sampler: Sampler,
+) -> tuple[str, str]:
+    """Run a real two-trial phase under ``sampler``; return its console and its ``run.log``."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        n_trials=2,
+        gpu_policy="none",
+        sampler=sampler,
+        search_space={"x": IntParam(type="int", low=0, high=10)},
+    )
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    return capsys.readouterr().err, run_log_text(experiment)
+
+
+def test_a_real_run_prints_the_plan_warnings_before_its_first_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A tpe phase whose budget fits in its startup trials warns once, after the banner and in ``run.log``."""
+    console, run_log = _run_and_read_streams(
+        tmp_path, monkeypatch, capsys, Sampler(type="tpe", seed=0)
+    )
+
+    first, *_ = after_banner(console).splitlines()
+    assert "warning: Phase 'p': tpe with n_trials=2 <= n_startup_trials=10" in first
+    assert console.count("samples every trial at random") == 1
+    assert run_log.count("samples every trial at random") == 1
+
+
+def test_a_real_run_without_plan_warnings_prints_no_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A config with no warnings adds nothing to the console or ``run.log`` when it runs."""
+    console, run_log = _run_and_read_streams(
+        tmp_path, monkeypatch, capsys, Sampler(type="random", seed=0)
+    )
+
+    first, *_ = after_banner(console).splitlines()
+    assert "warning:" not in first
+    assert "tpe with" not in console
+    assert "tpe with" not in run_log
 
 
 def _warnings(tmp_path: Path, **fields: object) -> list[str]:

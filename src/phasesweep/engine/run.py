@@ -138,6 +138,15 @@ class PublicationHook(Protocol):
         ...
 
 
+def _log_plan_warnings(experiment: Experiment) -> None:
+    """Log each config warning ``validate`` prints, once, for the console and ``run.log``.
+
+    :param Experiment experiment: Validated experiment.
+    """
+    for warning in plan_warnings(experiment):
+        log.warning("%s", warning)
+
+
 def run_experiment(
     experiment: Experiment,
     *,
@@ -184,8 +193,7 @@ def run_experiment(
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:
         with held_warnings() as hold:
-            for warning in plan_warnings(experiment):
-                log.warning("%s", warning)
+            _log_plan_warnings(experiment)
             return _run_experiment_inner(
                 experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
             )
@@ -263,6 +271,9 @@ def run_experiment(
         override = lock_dir_override_notice()
         if override is not None:
             log.info("Run uses %s", override)
+        # The banner is already printed, so these reach the terminal before the first trial line
+        # and stay in ``run.log`` for a run that no one watches.
+        _log_plan_warnings(experiment)
         generation = generation_ops.InvocationGeneration(
             experiment,
             requested_id=requested_generation_id,
