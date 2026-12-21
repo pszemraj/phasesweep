@@ -22,6 +22,7 @@ from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
+    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
 from tests.conftest import (
@@ -321,6 +322,40 @@ def test_failed_trials_carry_their_stderr_cause_and_the_hint_only_for_the_enviro
     assert len(hints) == 1
     assert f"[p/trial_{first_import_failure}] the trainer exited with code 1 under" in hints[0]
     assert "No module named 'm" in hints[0]
+
+
+@pytest.mark.integration
+def test_trials_csv_shows_the_running_trial_beside_every_earlier_one_as_it_starts(
+    tmp_path: Path,
+) -> None:
+    """In a persistent study the file a trainer finds at its start lists the earlier trials as finished and its own trial as RUNNING."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import os
+        import shutil
+        from pathlib import Path
+
+        trial_dir = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        shutil.copy(
+            trial_dir.parent / "trials.csv",
+            trial_dir / f"seen_{os.environ['PHASESWEEP_TRIAL_ID']}.csv",
+        )
+        print("x=1.0")
+        """,
+    )
+    experiment = make_experiment(persistent=tmp_path, trainer=trainer, n_trials=3)
+
+    run_experiment(experiment)
+
+    for trial in phase_trials(experiment):
+        seen = Path(trial.user_attrs[TRIAL_DIR_ATTR]) / f"seen_{trial.number}.csv"
+        with seen.open(newline="") as handle:
+            states = {int(row["number"]): row["state"] for row in csv.DictReader(handle)}
+        assert states == {
+            **{earlier: "COMPLETE" for earlier in range(trial.number)},
+            trial.number: "RUNNING",
+        }
 
 
 @pytest.mark.parametrize("verbose", [False, True])

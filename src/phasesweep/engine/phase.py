@@ -280,7 +280,6 @@ class _PhaseExecution:
     unconfirmed_outcome: StudyStorageUnavailableError | None = None
     deadline_exhausted: bool = False
     fatal_error: BaseException | None = None
-    csv_snapshot: tuple[int, float] = (0, 0.0)
     csv_lock: threading.Lock = field(default_factory=threading.Lock)
     outcome_lock: threading.Lock = field(default_factory=threading.Lock)
     fatal_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -783,6 +782,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 gpu=gpu_assignment.visible_devices,
                 opened_by=directory.opener_number if reusing_directory else None,
             )
+            # The directory and attempt attributes are set, so the row shows the running trial.
+            _refresh_trials_csv(run, run.study)
             try:
                 executed = launch_trial(
                     experiment=experiment,
@@ -951,6 +952,18 @@ def _snapshot_trials_csv(experiment: Experiment, phase: Phase, study: optuna.Stu
     )
 
 
+def _refresh_trials_csv(run: _PhaseExecution, study: optuna.Study) -> None:
+    """Rewrite the phase's ``trials.csv`` from the study; a failed write leaves the last file.
+
+    The lock keeps two workers' trial starts and finishes from writing the file at once.
+
+    :param _PhaseExecution run: Phase execution owning the CSV lock.
+    :param optuna.Study study: Study whose trials are captured.
+    """
+    with run.csv_lock, contextlib.suppress(Exception):
+        _snapshot_trials_csv(run.experiment, run.phase, study)
+
+
 def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     """Run one trial and record its outcome, including failures and interruptions.
 
@@ -1047,17 +1060,7 @@ def _after_trial(
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
         if isinstance(attempt_id, str) and attempt_id and cleaned:
             _retire_active_attempt(experiment, attempt_id)
-        with run.csv_lock:
-            now = time.monotonic()
-            last_finished, last_write_at = run.csv_snapshot
-            if (
-                not experiment.persistent
-                or finished - last_finished >= 10
-                or now - last_write_at >= 30
-            ):
-                with contextlib.suppress(Exception):
-                    _snapshot_trials_csv(experiment, phase, study)
-                    run.csv_snapshot = (finished, now)
+        _refresh_trials_csv(run, study)
         complete = trial.state == optuna.trial.TrialState.COMPLETE
         if experiment.mlflow is not None and (complete or cleaned):
             from phasesweep.tracking.publication import publish_trial
