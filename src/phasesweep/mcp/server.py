@@ -321,7 +321,12 @@ class PhaseValidationPayload(_ToolPayload):
             "and one stopped before launch gives its slot to an ordinary trial."
         ),
     )
-    sampler: str = Field(description="Sampler type only; sampler internals stay in the config.")
+    sampler: str = Field(
+        description=(
+            "Sampler type only; sampler settings stay in the config, apart from the numbers "
+            "a warning quotes."
+        )
+    )
     inherits: list[PhaseName] = Field(description="Parent phases inherited by this phase.")
     search_space: list[str] = Field(description="Search-space keys only, never ranges or values.")
     repeats: int | None = Field(
@@ -342,6 +347,15 @@ class InspectExperimentResult(_ToolPayload):
     metric: MetricSnapshot
     capabilities: CapabilitiesPayload
     phases: list[PhaseValidationPayload]
+    warnings: list[str] = Field(
+        description=(
+            "Advice on the plan that does not block a launch: each phase's sampler and trial-budget "
+            "warnings in phase order, then any environment variable the config lists in "
+            "execution.inherit_env or execution.passthrough_env that is not set in the "
+            "environment the MCP server runs trials with. Names only, never values or paths. "
+            "Empty when there is nothing to relay."
+        )
+    )
 
 
 class RunPayload(_ToolPayload):
@@ -852,9 +866,10 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         TOOL_INSPECT_EXPERIMENT,
         "Inspect Experiment",
         "Inspect one approved experiment's metric, permissions, phases, trial targets, "
-        "samplers, inheritance, and search-space keys. Call after list_experiments, before "
-        "launch_run or advising on the experiment. Read-only: the server rereads an edited "
-        "catalog or config before each call, so this describes what launch_run would start now.",
+        "samplers, inheritance, search-space keys, and warnings. Call after list_experiments, "
+        "before launch_run or advising on the experiment, and relay each warning before asking "
+        "to launch. Read-only: the server rereads an edited catalog or config before each call, "
+        "so this describes what launch_run would start now.",
     )
     async def inspect_experiment(experiment_id: ExperimentId) -> InspectExperimentResult:
         """Inspect one experiment.

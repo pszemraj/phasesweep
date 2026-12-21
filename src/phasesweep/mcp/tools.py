@@ -26,8 +26,10 @@ from phasesweep.config.reference import (
     reference_notes,
     top_level_entries,
 )
+from phasesweep.config.search import sampler_warnings
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
+    LaunchEnvironmentError,
     PublicationAccessError,
     PublicationIntegrityError,
     ResumeSelectionChangedError,
@@ -50,6 +52,12 @@ from phasesweep.engine.read import (
     read_result,
 )
 from phasesweep.engine.resume import _preflight_skipped_winners, resume_start, selection_restart
+from phasesweep.engine.trial import (
+    UnsetListedNames,
+    _environment_identity,
+    _unset_listed_names,
+    unset_listed_sentence,
+)
 from phasesweep.mcp.errors import (
     CHECK_CATALOG_COMMAND,
     CatalogEntryInvalidError,
@@ -171,6 +179,55 @@ SANDBOXED_LAUNCH_WARNING = (
     "when the sandbox does. For a run that must outlive it, the operator launches from a host "
     "shell or serves MCP on the host."
 )
+
+#: The interpreter's pre-import code hooks, which the runner never inherits from the server. The
+#: user site stays as the server has it, so trainers see the same site as from a shell.
+RUNNER_STRIPPED_ENV = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONEXECUTABLE")
+
+
+def _runner_environment() -> dict[str, str]:
+    """Return the ambient environment an MCP run's runner, and so its trainers, starts with.
+
+    :return dict[str, str]: This server's environment without :data:`RUNNER_STRIPPED_ENV`.
+    """
+    return {name: value for name, value in os.environ.items() if name not in RUNNER_STRIPPED_ENV}
+
+
+def _plan_warnings_for_agent(experiment: Experiment) -> list[str]:
+    """Collect the plan warnings an agent can read: sampler advice and unset listed variables.
+
+    The search-space and experiment-wide warnings quote config values and choices, which
+    invariant 42 keeps out of every MCP response; a sampler warning holds only a phase name, its
+    trial budget and sampler settings.
+
+    :param Experiment experiment: The catalog experiment.
+    :return list[str]: Each phase's sampler warnings in phase order, then a sentence per group of
+        listed variables the runner's environment lacks, never a value.
+    """
+    warnings = [warning for phase in experiment.phases for warning in sampler_warnings(phase)]
+    try:
+        identity = _environment_identity(
+            experiment,
+            experiment.phases[0].name,
+            require_wandb_online=False,
+            ambient=_runner_environment(),
+        )
+    except LaunchEnvironmentError:
+        # A launch refuses this environment with the reason; no variable list improves on it.
+        return warnings
+    unset = _unset_listed_names(experiment.execution, identity.values)
+    wordings: tuple[tuple[bool, Literal["mcp", "mcp-stripped"]], ...] = (
+        (False, "mcp"),
+        (True, "mcp-stripped"),
+    )
+    for stripped, where in wordings:
+        group = UnsetListedNames(
+            tuple(name for name in unset.inherit if (name in RUNNER_STRIPPED_ENV) is stripped),
+            tuple(name for name in unset.passthrough if (name in RUNNER_STRIPPED_ENV) is stripped),
+        )
+        if (sentence := unset_listed_sentence(group, where=where)) is not None:
+            warnings.append(sentence)
+    return warnings
 
 
 def _run_elapsed_seconds(
@@ -467,6 +524,7 @@ class PhaseSweepMCP:
                 reg.capabilities if refusal is None else without_launch(reg.capabilities)
             ),
             "phases": phases,
+            "warnings": list(_plan_warnings_for_agent(exp)),
             "catalog_status": self._catalog_status(refusal),
         }
 
@@ -1501,14 +1559,7 @@ class PhaseSweepMCP:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,  # own session/pgid; survives restart; signal as a group
                     cwd=str(self._state_dir),
-                    # Drop only the interpreter's pre-import code hooks; the user site stays
-                    # as this server has it, so trainers see the same site as from a shell.
-                    env={
-                        name: value
-                        for name, value in os.environ.items()
-                        if name
-                        not in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONEXECUTABLE")
-                    },
+                    env=_runner_environment(),
                     pass_fds=(ready_write, ack_read, preparation.lease_fd),
                 )
                 pid_starttime = read_proc_starttime(proc.pid)
