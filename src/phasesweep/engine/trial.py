@@ -24,7 +24,13 @@ from typing import NamedTuple, TypedDict
 import optuna
 from optuna.trial import FrozenTrial
 
-from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
+from phasesweep.config.models import (
+    TRIAL_BOUND_ENV,
+    ExecutionContext,
+    Experiment,
+    Observation,
+    looks_like_credential,
+)
 from phasesweep.engine.errors import LaunchEnvironmentError, TrialEvidenceMissingError
 from phasesweep.engine.evidence import (
     _measured_files,
@@ -272,9 +278,22 @@ _ANSI_SEQUENCE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _MISSING_ENVIRONMENT_STDERR = re.compile(
     r"ModuleNotFoundError|ImportError|No module named"
     r"|command not found|sh: \d+: .+: not found|No such file or directory"
-    r"|KeyError: ['\"][A-Z][A-Z0-9_]*['\"]"
+    r"|KeyError: ['\"](?P<name>[A-Z][A-Z0-9_]*)['\"]"
     r"|(?i:environment variable|is not set)"
 )
+
+
+def _received_ambient_names(execution: ExecutionContext) -> tuple[str, ...] | None:
+    """List the ambient variables the trainer receives: admitted or passed through, and set here.
+
+    :param ExecutionContext execution: Environment contract of the experiment.
+    :return tuple[str, ...] | None: Sorted names set in this process's environment, or None when ``inherit_env`` is ``all`` and every variable is inherited.
+    """
+    admitted = execution.inherited_env_names()
+    if admitted is None:
+        return None
+    names = {*admitted, *execution.effective_passthrough_env()}
+    return tuple(sorted(name for name in names if name in os.environ))
 
 
 @dataclass(frozen=True)
@@ -349,12 +368,8 @@ def _environment_identity(
     """
     # Only names the config gives join the cohort; the base set reaches the trainer uncompared.
     cohort_names = set(experiment.execution.tracked_env_names()) | set(experiment.env)
-    admitted = experiment.execution.inherited_env_names()
-    if admitted is None:
-        env = os.environ.copy()
-    else:
-        names = [*admitted, *experiment.execution.effective_passthrough_env()]
-        env = {name: os.environ[name] for name in names if name in os.environ}
+    received = _received_ambient_names(experiment.execution)
+    env = os.environ.copy() if received is None else {name: os.environ[name] for name in received}
     env.update(experiment.env)
     # Ambient copies cannot affect the trainer or its study cohort; each trial
     # receives its own bindings at launch.
@@ -877,24 +892,43 @@ def extract_trial_result(
         # A signal death is not a missing-environment failure: the trainer never chose
         # to exit, so the inheritance hint would send the operator the wrong way.
         # A stderr line naming another cause rules the hint out; no line still permits it.
-        admitted = experiment.execution.inherited_env_names()
+        received = _received_ambient_names(experiment.execution)
+        stderr_match = (
+            None if stderr_line is None else _MISSING_ENVIRONMENT_STDERR.search(stderr_line)
+        )
         if (
             rc > 0
             and _shell_reported_signal(rc) is None
-            and admitted is not None
-            and (stderr_line is None or _MISSING_ENVIRONMENT_STDERR.search(stderr_line))
+            and received is not None
+            and (stderr_line is None or stderr_match is not None)
         ):
             last_line = "" if stderr_line is None else f' Last stderr line: "{stderr_line}".'
+            quoted = None if stderr_match is None else stderr_match.group("name")
+            if quoted is None:
+                advice = (
+                    "If it needs another ambient variable, list it in execution.inherit_env, or "
+                    "in execution.passthrough_env when it is a credential or its value never "
+                    "changes results."
+                )
+            elif looks_like_credential(quoted):
+                advice = (
+                    f"If it needs {quoted}, list it in execution.passthrough_env, which hands it "
+                    "over without recording its value."
+                )
+            else:
+                advice = (
+                    f"If it needs {quoted}, list it in execution.inherit_env, which records its "
+                    "value with each trial, or in execution.passthrough_env if its value never "
+                    "changes results."
+                )
             _warn_once(
                 log,
                 ("narrowed-environment-exit", experiment.experiment, ctx.phase),
                 PhaseWarning(
                     ctx.phase,
-                    f"the trainer exited with code {rc} under "
-                    f"execution.inherit_env={experiment.execution.inherit_env!r}, so it received "
-                    f"only {', '.join(admitted)} plus env and passthrough_env values.{last_line} "
-                    "If it needs another ambient variable, name it in execution.inherit_env: "
-                    "[NAME]; see `phasesweep explain execution.inherit_env`.",
+                    f"the trainer exited with code {rc}. From the environment phasesweep runs in "
+                    f"it received only {', '.join(received)}, plus the config's env values."
+                    f"{last_line} {advice} See `phasesweep explain execution.inherit_env`.",
                     trial=ctx.trial_id,
                 ),
             )

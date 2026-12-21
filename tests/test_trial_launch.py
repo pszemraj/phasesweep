@@ -408,7 +408,69 @@ def test_stderr_naming_a_missing_environment_input_keeps_the_hint(
     assert result.failure_reason == f"non-zero exit code 1; stderr: {line}"
     (hint,) = _environment_hints(caplog)
     assert f'Last stderr line: "{line}".' in hint
-    assert "name it in execution.inherit_env: [NAME]" in hint
+    assert "the trainer exited with code 1. From the environment phasesweep runs in it" in hint
+    assert "See `phasesweep explain execution.inherit_env`." in hint
+
+
+@pytest.mark.parametrize(
+    ("line", "advice"),
+    [
+        (
+            "KeyError: 'HF_TOKEN'",
+            "If it needs HF_TOKEN, list it in execution.passthrough_env, which hands it over "
+            "without recording its value.",
+        ),
+        (
+            "KeyError: 'HF_HOME'",
+            "If it needs HF_HOME, list it in execution.inherit_env, which records its value "
+            "with each trial, or in execution.passthrough_env if its value never changes results.",
+        ),
+        (
+            "ModuleNotFoundError: No module named 'x'",
+            "If it needs another ambient variable, list it in execution.inherit_env, or in "
+            "execution.passthrough_env when it is a credential or its value never changes results.",
+        ),
+    ],
+    ids=["credential-name", "other-name", "no-name"],
+)
+def test_missing_environment_hint_advice_follows_the_quoted_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    line: str,
+    advice: str,
+) -> None:
+    """A credential-looking name is steered to passthrough_env, another name to either list, and no name to the general advice."""
+    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+
+    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.trial"):
+        _exit_code_result(tmp_path, make_experiment(), "p", 1, stderr=line.encode())
+
+    (hint,) = _environment_hints(caplog)
+    assert f" {advice} See `phasesweep explain execution.inherit_env`." in hint
+
+
+def test_missing_environment_hint_lists_only_set_names_without_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The received list drops unset base names, keeps a set passthrough_env name, and never shows a value."""
+    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.delenv("TZ", raising=False)
+    monkeypatch.setenv("MY_PASS_TOKEN", "s3cret-value")
+    experiment = make_experiment(execution=ExecutionContext(passthrough_env=["MY_PASS_TOKEN"]))
+
+    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.trial"):
+        _exit_code_result(tmp_path, experiment, "p", 1, stderr=b"KeyError: 'OTHER'")
+
+    (hint,) = _environment_hints(caplog)
+    received = hint.split("it received only ")[1].split(", plus the config's env values.")[0]
+    names = received.split(", ")
+    assert names == sorted(names)
+    assert "PATH" in names
+    assert "MY_PASS_TOKEN" in names
+    assert "TZ" not in names
+    assert "s3cret-value" not in hint
 
 
 @pytest.mark.parametrize("configured", [False, True], ids=["unset", "configured"])

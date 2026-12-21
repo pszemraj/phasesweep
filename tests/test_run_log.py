@@ -320,7 +320,7 @@ def test_failed_trials_carry_their_stderr_cause_and_the_hint_only_for_the_enviro
     hints = [line for line in log_path.read_text().splitlines() if "execution.inherit_env" in line]
     first_import_failure = min(number for number, x in x_by_trial.items() if x in {2, 3})
     assert len(hints) == 1
-    assert f"[p/trial_{first_import_failure}] the trainer exited with code 1 under" in hints[0]
+    assert f"[p/trial_{first_import_failure}] the trainer exited with code 1. From the" in hints[0]
     assert "No module named 'm" in hints[0]
 
 
