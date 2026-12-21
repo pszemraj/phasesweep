@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.config.models import experiment_warnings, plan_warnings
+from phasesweep.config.models import experiment_warnings
 from phasesweep.config.search import IntParam, Sampler
+from phasesweep.engine.run import plan_warnings
 from tests.conftest import (
     REPO,
     after_banner,
@@ -301,6 +302,12 @@ def test_a_trainer_base_placeholder_is_not_an_inherited_search_value(tmp_path: P
 _CELL_WARNING = "trains again what its parent measured"
 
 
+def _cell_warnings(tmp_path: Path, **fields: object) -> list[str]:
+    """Load a config written with ``fields`` and return its plan warnings about a cell at a trainer default."""
+    path = write_experiment(tmp_path / "sweep.yaml", **fields)
+    return [warning for warning in plan_warnings(load_experiment(path)) if _CELL_WARNING in warning]
+
+
 @pytest.mark.parametrize(
     "space",
     [
@@ -320,7 +327,7 @@ def test_a_grid_child_that_cannot_recognize_its_parents_cell_warns(
         ),
     ]
 
-    (warning,) = [w for w in _warnings(tmp_path, phases=phases) if _CELL_WARNING in w]
+    (warning,) = _cell_warnings(tmp_path, phases=phases)
 
     assert warning == (
         "Phase 'b': search_space lr has no value in trainer_config or an inherited phase, "
@@ -342,7 +349,7 @@ def test_a_child_with_several_unset_keys_names_them_all(tmp_path: Path) -> None:
         ),
     ]
 
-    (warning,) = [w for w in _warnings(tmp_path, phases=phases) if _CELL_WARNING in w]
+    (warning,) = _cell_warnings(tmp_path, phases=phases)
 
     assert warning == (
         "Phase 'b': search_space lr, wd and bs have no value in trainer_config or an inherited "
@@ -359,6 +366,18 @@ def test_a_child_with_several_unset_keys_names_them_all(tmp_path: Path) -> None:
         pytest.param({"inherits": []}, {}, {}, id="no-parent"),
         pytest.param({"sampler": {"type": "random", "seed": 0}}, {}, {}, id="seeded-random"),
         pytest.param({"sampler": {"type": "tpe", "seed": 0}}, {}, {}, id="tpe"),
+        pytest.param(
+            {"gates": [{"type": "required_file", "path": "r.json"}]},
+            {},
+            {},
+            id="child-gate-the-parent-lacks",
+        ),
+        pytest.param(
+            {"repeats": {"key": "seed", "values": [1, 2]}, "n_trials": 4},
+            {},
+            {},
+            id="child-repeats",
+        ),
     ],
 )
 def test_no_unrecognized_cell_warning_where_the_cell_is_recognized_or_only_drawn_by_chance(
@@ -367,7 +386,7 @@ def test_no_unrecognized_cell_warning_where_the_cell_is_recognized_or_only_drawn
     trainer_config: dict[str, object],
     parent: dict[str, object],
 ) -> None:
-    """A set value, a root phase and a sampler that reaches the trainer's default only by chance stay silent."""
+    """A set value, a root phase, a sampler that reaches the trainer's default only by chance, and a child that something else keeps from taking its parent's winner (a gate the parent lacks, other repeats) stay silent: setting the key would not stop the cell from training."""
     grid = {
         "name": "b",
         "inherits": ["a"],
@@ -377,9 +396,7 @@ def test_no_unrecognized_cell_warning_where_the_cell_is_recognized_or_only_drawn
     }
     phases = [phase_payload(name="a", **parent), phase_payload(**{**grid, **child})]
 
-    warnings = _warnings(tmp_path, trainer_config=trainer_config, phases=phases)
-
-    assert not [warning for warning in warnings if _CELL_WARNING in warning]
+    assert _cell_warnings(tmp_path, trainer_config=trainer_config, phases=phases) == []
 
 
 _PACKAGED_CONFIGS = sorted(
@@ -405,7 +422,7 @@ def test_packaged_configs_search_the_values_their_inherited_phases_ran_at(config
 @pytest.mark.parametrize("config", _PACKAGED_CONFIGS, ids=lambda path: str(path.relative_to(REPO)))
 def test_packaged_configs_leave_no_inherited_cell_unrecognizable(config: Path) -> None:
     """Every shipped config's inheriting grid phases search keys that something sets."""
-    warnings = experiment_warnings(load_experiment(config))
+    warnings = plan_warnings(load_experiment(config))
 
     assert not [warning for warning in warnings if _CELL_WARNING in warning]
 

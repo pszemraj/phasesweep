@@ -7,7 +7,7 @@ import logging
 import os
 import time
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -25,7 +25,13 @@ import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.common import VisibleParamsPolicy, _validate_safe_name
-from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload, plan_warnings
+from phasesweep.config.models import (
+    Experiment,
+    Phase,
+    _metric_semantics_payload,
+    experiment_warnings,
+)
+from phasesweep.config.search import sampler_warnings, search_space_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
     IncompleteJournalRecordError,
@@ -33,12 +39,14 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
 )
+from phasesweep.engine.inherited_measurement import measured_inheritance
 from phasesweep.engine.optuna import _trial_count_state, study_named, taken_rows
 from phasesweep.engine.phase import _run_phase
 from phasesweep.engine.preview import (
     PhasePreview,
     RecordedStudies,
     _dry_run_total_line,
+    _placeholder_winner,
     _preview_ledger,
     _preview_phase,
     place_held_warnings,
@@ -138,8 +146,55 @@ class PublicationHook(Protocol):
         ...
 
 
-def _log_plan_warnings(experiment: Experiment) -> None:
-    """Log each config warning ``validate`` prints, once, for the console and ``run.log``.
+def _trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
+    """Warn per grid phase whose only obstacle to taking its parent's winner is a searched key left to the trainer's default.
+
+    The one judge of a take (:func:`phasesweep.engine.inherited_measurement.measured_inheritance`) decides it from the config alone, with stand-in winners and no environment, as a dry run does before the parent runs: it finds a parent whose winner trained the phase's start, and a key no config layer sets leaves no cell to take it with. Only a grid is named: it draws every cell, so one at the trainer's default is certain to train again, while a random draw lands there by chance and the sentence would mostly be noise.
+
+    :param Experiment experiment: Validated experiment.
+    :return Iterator[str]: One sentence per such phase naming every such key.
+    """
+    stand_ins: dict[str, Winner] = {}
+    for phase in experiment.phases:
+        inherited = {parent: stand_ins[parent] for parent in phase.inherits}
+        stand_ins[phase.name] = _placeholder_winner(phase, inherited)
+        if phase.sampler.type != "grid":
+            continue
+        found = measured_inheritance(experiment, phase, inherited, environment=None)
+        if found is None or found.cells is not None:
+            continue
+        unset = found.defaults
+        one = len(unset) == 1
+        keys = unset[0] if one else f"{', '.join(unset[:-1])} and {unset[-1]}"
+        yield (
+            f"Phase {phase.name!r}: search_space {keys} {'has' if one else 'have'} no value "
+            "in trainer_config or an inherited phase, so a grid cell at the trainer's "
+            f"{'default' if one else 'defaults'} trains again what its parent measured; set "
+            f"{keys} in trainer_config."
+        )
+
+
+def plan_warnings(experiment: Experiment) -> list[str]:
+    """List every config warning ``validate``, ``run --dry-run`` and a run's start print, each once.
+
+    Each is judged from the config alone, so ``validate`` reads no ledger and no environment for them.
+
+    :param Experiment experiment: Validated experiment.
+    :return list[str]: The experiment-wide warnings, the grid phases a trainer default alone keeps from taking a parent's winner, then each phase's sampler and search-space warnings.
+    """
+    return [
+        *experiment_warnings(experiment),
+        *_trainer_default_warnings(experiment),
+        *(
+            warning
+            for phase in experiment.phases
+            for warning in (*sampler_warnings(phase), *search_space_warnings(phase))
+        ),
+    ]
+
+
+def log_plan_warnings(experiment: Experiment) -> None:
+    """Log each plan warning once: to the console and ``run.log`` for a run, into the held plan for ``validate`` and a dry run.
 
     :param Experiment experiment: Validated experiment.
     """
@@ -193,7 +248,7 @@ def run_experiment(
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:
         with held_warnings() as hold:
-            _log_plan_warnings(experiment)
+            log_plan_warnings(experiment)
             return _run_experiment_inner(
                 experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
             )
@@ -275,7 +330,7 @@ def run_experiment(
             log.info("Run uses %s", override)
         # The banner is already printed, so these reach the terminal before the first trial line
         # and stay in ``run.log`` for a run that no one watches.
-        _log_plan_warnings(experiment)
+        log_plan_warnings(experiment)
         generation = generation_ops.InvocationGeneration(
             experiment,
             requested_id=requested_generation_id,

@@ -33,7 +33,6 @@ from phasesweep.config.composition import (
     local_keys,
     override_keys,
     parent_layer,
-    trainer_default_keys,
     trial_overrides,
     winner_overrides,
 )
@@ -48,8 +47,6 @@ from phasesweep.config.search import (
     _validate_sampler_search_space,
     phase_draws,
     sampler_search_space,
-    sampler_warnings,
-    search_space_warnings,
     space_contains,
 )
 from phasesweep.evidence.models import (
@@ -321,28 +318,6 @@ def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObjec
         }
 
 
-def _unrecognized_cell_warnings(experiment: Experiment) -> Iterator[str]:
-    """Warn per grid phase about searched keys no config layer sets, which keep a child from recognizing the cell its parent measured.
-
-    A child takes its parent's measurement of a drawn cell only where every searched key has a value to compare; a key left to the trainer's own default has none. Only a grid is named: it draws every cell, so one at the trainer's default is certain to train again, while a random draw lands there by chance and the sentence would mostly be noise.
-
-    :param Experiment experiment: Loaded experiment.
-    :return Iterator[str]: One sentence per inheriting grid phase naming every such key.
-    """
-    for phase, layer in _inherited_layers(experiment):
-        if phase.sampler.type != "grid":
-            continue
-        if unset := trainer_default_keys(experiment, phase, layer):
-            one = len(unset) == 1
-            keys = unset[0] if one else f"{', '.join(unset[:-1])} and {unset[-1]}"
-            yield (
-                f"Phase {phase.name!r}: search_space {keys} {'has' if one else 'have'} no value "
-                "in trainer_config or an inherited phase, so a grid cell at the trainer's "
-                f"{'default' if one else 'defaults'} trains again what its parent measured; set "
-                f"{keys} in trainer_config."
-            )
-
-
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
     """Warn per phase about searched keys whose space excludes a stable value its inherited phases ran at.
 
@@ -438,7 +413,6 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
         if bounded and phase.sampler.type == "cmaes" and phase_draws(phase)
     )
     warnings.extend(_baseline_warnings(experiment))
-    warnings.extend(_unrecognized_cell_warnings(experiment))
     listed = experiment.execution.inherit_env
     credentials = sorted(
         name for name in (listed if isinstance(listed, list) else []) if looks_like_credential(name)
@@ -450,22 +424,6 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
             "execution.passthrough_env."
         )
     return warnings
-
-
-def plan_warnings(experiment: Experiment) -> list[str]:
-    """List every config warning ``validate``, ``run --dry-run`` and a run's start print, each once.
-
-    :param Experiment experiment: Loaded experiment.
-    :return list[str]: The experiment-wide warnings, then each phase's sampler and search-space warnings.
-    """
-    return [
-        *experiment_warnings(experiment),
-        *(
-            warning
-            for phase in experiment.phases
-            for warning in (*sampler_warnings(phase), *search_space_warnings(phase))
-        ),
-    ]
 
 
 def phase_notes(phase: Phase) -> list[str]:

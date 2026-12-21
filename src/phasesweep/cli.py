@@ -72,7 +72,7 @@ from phasesweep.engine.read import (
     read_winners,
     require_study,
 )
-from phasesweep.engine.run import TerminalReport, run_experiment
+from phasesweep.engine.run import TerminalReport, log_plan_warnings, run_experiment
 from phasesweep.engine.status_refusals import (
     PendingParentNotice,
     PhaseRefusal,
@@ -801,6 +801,7 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
         # The report is the one place a warning of these checks appears; a refusal prints the
         # ones held before it.
         with held_warnings() as hold:
+            log_plan_warnings(config)
             preview_busy(config, counts=False)
             _require_launch_target(config)
             validate_trial_targets(config)

@@ -14,7 +14,6 @@ from phasesweep.config.models import (
     Phase,
     experiment_facts,
     phase_notes,
-    plan_warnings,
 )
 from phasesweep.config.search import (
     CategoricalParam,
@@ -330,7 +329,7 @@ class PlanReport(ReportBlock):
     outlook: DryRunOutlook | None = None
     #: What ``validate``'s checks found for each phase; a dry run's outlook holds these instead.
     checked: Sequence[PhaseOutlook] = ()
-    #: What ``validate``'s checks found that names no phase.
+    #: ``validate``'s plan warnings and what its checks found that names no phase; a dry run's outlook holds these instead.
     checked_warnings: Sequence[str] = ()
 
     def render(self, width: int, *, color: bool) -> list[str]:
@@ -354,11 +353,7 @@ class PlanReport(ReportBlock):
                 else []
             ),
         ]
-        warnings = (
-            [*plan_warnings(experiment), *self.checked_warnings]
-            if self.outlook is None
-            else self.outlook.warnings
-        )
+        warnings = self.checked_warnings if self.outlook is None else self.outlook.warnings
         if self.outlook is None:
             opening = wrap("OK: the config is valid and nothing was launched.", width)
             opening[0] = paint_word(opening[0], "OK:", "winner", color=color)
