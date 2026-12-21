@@ -33,6 +33,7 @@ from phasesweep.config.composition import (
     local_keys,
     override_keys,
     parent_layer,
+    trainer_default_keys,
     trial_overrides,
     winner_overrides,
 )
@@ -45,6 +46,7 @@ from phasesweep.config.search import (
     _numeric_spellings,
     _placeholder_values_for,
     _validate_sampler_search_space,
+    draws_discrete_cells,
     phase_draws,
     sampler_search_space,
     sampler_warnings,
@@ -301,6 +303,46 @@ def _strings(value: object) -> Iterator[str]:
             yield from _strings(item)
 
 
+def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObject]]:
+    """Walk the phases in order with the values each inherits from its parents.
+
+    :param Experiment experiment: Loaded experiment.
+    :return Iterator[tuple[Phase, JsonObject]]: Each phase and its parent layer.
+    """
+    # Each phase's fixed exports; a sampled export has no value before a run, and validation
+    # refuses a later phase that searches it.
+    exports: dict[str, JsonObject] = {}
+    for phase in experiment.phases:
+        layer = parent_layer(phase, exports)
+        yield phase, layer
+        exports[phase.name] = {
+            key: value
+            for key, value in winner_overrides(phase, layer, phase.fixed_overrides, {}).items()
+            if key not in phase.search_space
+        }
+
+
+def _unrecognized_cell_warnings(experiment: Experiment) -> Iterator[str]:
+    """Warn per phase about searched keys no config layer sets, which keep a child from recognizing the cell its parent measured.
+
+    A grid or a seeded random sampler over countable axes can take a parent's measurement of a drawn cell, but only where every searched key has a value to compare; a key left to the trainer's own default has none.
+
+    :param Experiment experiment: Loaded experiment.
+    :return Iterator[str]: One sentence per inheriting phase naming every such key.
+    """
+    for phase, layer in _inherited_layers(experiment):
+        if not draws_discrete_cells(phase):
+            continue
+        if unset := trainer_default_keys(experiment, phase, layer):
+            keys = unset[0] if len(unset) == 1 else f"{', '.join(unset[:-1])} and {unset[-1]}"
+            verb = "has" if len(unset) == 1 else "have"
+            yield (
+                f"Phase {phase.name!r}: search_space {keys} {verb} no value in trainer_config or "
+                "an inherited phase, so the cell its parent already measured cannot be "
+                f"recognized and trains again; set {keys} in trainer_config."
+            )
+
+
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
     """Warn per phase about searched keys whose space excludes a stable value its inherited phases ran at.
 
@@ -309,11 +351,7 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
     :param Experiment experiment: Loaded experiment.
     :return Iterator[str]: One sentence per phase naming every such key.
     """
-    # Each phase's fixed exports; a sampled export has no value before a run, and validation
-    # refuses a later phase that searches it.
-    exports: dict[str, JsonObject] = {}
-    for phase in experiment.phases:
-        layer = parent_layer(phase, exports)
+    for phase, layer in _inherited_layers(experiment):
         repeated = {
             repeats.key
             for parent in phase.inherits
@@ -323,11 +361,6 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             key: value
             for key, value in inherited_baselines(experiment, phase, layer).items()
             if key not in repeated and not space_contains(phase.search_space[key], value)
-        }
-        exports[phase.name] = {
-            key: value
-            for key, value in winner_overrides(phase, layer, phase.fixed_overrides, {}).items()
-            if key not in phase.search_space
         }
         if missed:
             keys = " and ".join(
@@ -405,6 +438,7 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
         if bounded and phase.sampler.type == "cmaes" and phase_draws(phase)
     )
     warnings.extend(_baseline_warnings(experiment))
+    warnings.extend(_unrecognized_cell_warnings(experiment))
     listed = experiment.execution.inherit_env
     credentials = sorted(
         name for name in (listed if isinstance(listed, list) else []) if looks_like_credential(name)
