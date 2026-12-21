@@ -1269,7 +1269,8 @@ def _run_phase(
         if phase.inherits and next_slot(study, phase) is not None
         else None
     )
-    adopt_kept_attempts(
+    # The phase's start line counts these takes, so their trial lines print after it.
+    first = adopt_kept_attempts(
         experiment,
         phase,
         study,
@@ -1278,6 +1279,7 @@ def _run_phase(
         generation.generation_id,
         launched_under=None,
         lending=lending,
+        hold_take_lines=True,
     )
     resumed = _judge_recorded_phase(
         experiment,
@@ -1299,6 +1301,7 @@ def _run_phase(
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
     if isinstance(resumed, Winner):
+        first.print_take_lines()
         return resumed
     resume = resumed
 
@@ -1323,6 +1326,7 @@ def _run_phase(
             taken=taken + ahead,
         )
     )
+    first.print_take_lines()
 
     if remaining == 0:
         return _replay_met_target(
@@ -1442,6 +1446,7 @@ def _run_phase(
                             generation_id,
                             launched_under=run.environment_identity,
                             lending=lending,
+                            hold_take_lines=False,
                         )
                         if between.total:
                             _validate_selection_evidence(

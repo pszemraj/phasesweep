@@ -212,6 +212,52 @@ def test_a_take_reads_as_a_take_on_every_surface_and_a_phase_without_one_does_no
     } == {"p": (0, 3, 3, 0), "c": (1, 1, 1, 1)}
 
 
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+def test_a_take_in_the_first_slot_prints_after_the_phase_start_line_that_counts_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    resumed: bool,
+) -> None:
+    """A grid child whose first slot is the take prints its opening line, then the take's trial line, then its launch; also on a run resumed after a stop just before the take was written."""
+    _wide_terminal(tmp_path, monkeypatch)
+    trainer, _ = _trainer(tmp_path)
+    experiment = _experiment(tmp_path, trainer, child={"sampler": {"type": "grid", "seed": 1}})
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    if resumed:
+        write = reread_ops._write_adopted
+
+        def stop_before_take(
+            study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool
+        ) -> None:
+            if step.candidate.lender is not None:
+                raise PhaseSweepShutdown(
+                    signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ())
+                )
+            write(study, step, launch_follows=launch_follows)
+
+        with (
+            patch.object(reread_ops, "_write_adopted", stop_before_take),
+            pytest.raises(PhaseSweepShutdown),
+        ):
+            run_experiment(experiment)
+        (stopped,) = _studies(experiment)
+        assert not stopped.get_trials(deepcopy=False)
+        capsys.readouterr()
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    child = [
+        line for line in _stderr_shape(capsys.readouterr().err) if line.startswith("##:##:##  c  ")
+    ]
+    assert child[:3] == [
+        "##:##:##  c  1 trial to run, 1 at a time, 1 taken from p",
+        "##:##:##  c  trial 0  COMPLETE  loss 0.25  1/2  y=0  taken from p trial 1",
+        "##:##:##  c  trial 1  RUNNING  y=1",
+    ]
+    assert child[3].startswith("##:##:##  c  trial 1  COMPLETE  loss 1.25  ")
+
+
 def test_a_phase_that_takes_nothing_prints_no_take_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import heapq
 import logging
 import time
@@ -1205,6 +1206,14 @@ class Adoption:
     taken: int = 0
     #: The parent that lent them.
     lender: str | None = None
+    #: Each take's trial line, built when its row was written, for the caller to print once the phase's start line is out (:func:`adopt_kept_attempts` with ``hold_take_lines``).
+    take_lines: list[Callable[[], None]] = field(default_factory=list)
+
+    def print_take_lines(self) -> None:
+        """Print the held take lines in the order their rows were written."""
+        for line in self.take_lines:
+            line()
+        self.take_lines.clear()
 
     @property
     def total(self) -> int:
@@ -1334,18 +1343,22 @@ def _write_adopted(
     study.add_trial(_with_abort(step) if launch_follows else step.row)
 
 
-def _log_take(
+def _take_line(
     experiment: Experiment, phase: Phase, study: optuna.Study, producer: ProducingAttempt
-) -> None:
-    """Report the row a parent's winner just filled as a finished trial's line, naming its trainer's trial.
+) -> Callable[[], None]:
+    """Build the finished trial's line for the row a parent's winner just filled, naming its trainer's trial.
+
+    The line's counts are the study's as the row was written, whenever it is printed.
 
     :param Experiment experiment: The config.
     :param Phase phase: The taking phase.
     :param optuna.Study study: The live study, whose newest row is the take.
     :param ProducingAttempt producer: The parent's row that trained the measurement.
+    :return Callable[[], None]: Prints the line.
     """
     trials = study.get_trials(deepcopy=False)
-    log_trial_line(
+    return functools.partial(
+        log_trial_line,
         experiment,
         phase,
         trials[-1],
@@ -1537,12 +1550,15 @@ def adopt_kept_attempts(
     *,
     launched_under: EnvironmentIdentity | None,
     lending: Lending | None,
+    hold_take_lines: bool,
 ) -> Adoption:
     """Append the kept and lent attempts that fill the study's next slots, re-reading finished ones.
 
     Rows are written one at a time, each once the slot after it is known, so a stop keeps every
     row written. Before the first launch, a compatible study's accepted partial cohort is placed
-    first (:func:`_replay_walk`).
+    first (:func:`_replay_walk`). A take prints its trial line as it is written, unless the
+    caller holds the lines (:attr:`Adoption.take_lines`) to print after the phase's start line,
+    which counts the same takes.
 
     :param Experiment experiment: Current reading and budget settings.
     :param Phase phase: Phase whose target and failure policy apply.
@@ -1553,6 +1569,7 @@ def adopt_kept_attempts(
     :param EnvironmentIdentity | None launched_under: The phase's launch environment, or
         ``None`` before the first launch, when a replay needs no environment check.
     :param Lending | None lending: An inherited parent's winner the phase's draws can take.
+    :param bool hold_take_lines: Hold each take's trial line in the result instead of printing it.
     :raises StudyFingerprintMismatchError: A kept trial would mix trainer environments after launch.
     :raises PhaseTimeoutError: The deadline stopped a read before its row was committed.
     :raises StudySchemaMismatchError: A kept success lacks its training record.
@@ -1604,7 +1621,11 @@ def adopt_kept_attempts(
                 _write_adopted(study, row, launch_follows=launch_follows)
                 adoption.count(row, experiment, phase)
                 if row.candidate.lender is not None:
-                    _log_take(experiment, phase, study, row.candidate.owner)
+                    line = _take_line(experiment, phase, study, row.candidate.owner)
+                    if hold_take_lines:
+                        adoption.take_lines.append(line)
+                    else:
+                        line()
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
