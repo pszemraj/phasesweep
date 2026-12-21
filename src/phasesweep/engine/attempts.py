@@ -1240,6 +1240,7 @@ def read_finished_attempt(
     *,
     producing: Experiment,
     reading: Experiment,
+    gates: list[Gate],
     current: Experiment,
     trainer_duration: float,
     baseline: EvidenceBaseline,
@@ -1255,7 +1256,9 @@ def read_finished_attempt(
     :param _AttemptRecord record: Its attempt, with a trial directory and generation.
     :param Experiment producing: The configuration that launched the attempt, which names its
         run and environment.
-    :param Experiment reading: The configuration whose extractors, constraints and gates apply.
+    :param Experiment reading: The configuration whose extractors and constraints apply.
+    :param list[Gate] gates: The gates that apply: those of the phase whose study reads the
+        attempt, which for a child's copy of its parent's winner is the child.
     :param Experiment current: The invocation's configuration, for the MLflow address and
         polling controls its recorded runs are read with; the producing configuration's apply
         when it names no MLflow tracker.
@@ -1299,7 +1302,6 @@ def read_finished_attempt(
         raise StudyStorageUnavailableError(
             f"Completed attempt {record.attempt_id} lacks its recorded trainer input or overrides."
         )
-    gates = reading.phase(record.phase_name).gates
     if measurements is None:
         measurements = [GateMeasurement(trial, producing.phase(record.phase_name).gates, True)]
     artifacts = artifact_gate_verdicts(
@@ -1508,6 +1510,7 @@ def _recover_completed_trial(
             record,
             producing=experiment,
             reading=experiment,
+            gates=phase.gates,
             current=current,
             trainer_duration=finished.trainer_duration,
             baseline=finished.baseline,

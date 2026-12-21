@@ -236,6 +236,29 @@ def phase_draws(phase: Phase) -> bool:
     return bool(phase.search_space) or phase.repeats is not None
 
 
+def draws_discrete_cells(phase: Phase) -> bool:
+    """Return whether a phase draws from a countable set of cells: a grid, or seeded random over axes that each take countably many values.
+
+    A categorical, an integer range and a stepped float range are countable, so the value another phase trained at can be one of the cells. A float range with no step is not.
+
+    :param Phase phase: Phase to inspect.
+    :return bool: ``True`` for a grid or a seeded random sampler whose every searched axis is countable; ``False`` for a fixed configuration and any other sampler.
+    """
+    sampler = phase.sampler
+    if not phase.search_space:
+        return False
+    if sampler.type == "grid":
+        return True
+    return (
+        sampler.type == "random"
+        and sampler.seed is not None
+        and all(
+            isinstance(param, CategoricalParam | IntParam) or param.step is not None
+            for param in phase.search_space.values()
+        )
+    )
+
+
 def phase_capability(phase: Phase, *, persistent: bool) -> str:
     """Describe a phase's resume and reproduction contract.
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Literal, TypeAlias
 
 # Optuna ledger: study and trial attrs, guarded by STUDY_SCHEMA_VERSION.
-STUDY_SCHEMA_VERSION = 30
+STUDY_SCHEMA_VERSION = 31
 PHASE_IDENTITY_SCHEMA_VERSION = 4
 # Increment the schema versions when their fingerprint payloads change. The execution identity
 # holds the trainer cwd and whether inherit_env is all, never the listed or pass-through names.

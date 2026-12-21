@@ -934,7 +934,7 @@ def _selection_evidence(
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The phase study a run would select from.
-    :param Sequence[optuna.Study] | None siblings: The phase's other studies, given for a projection held in memory apart from them, so a trial it carried under a new number resolves to the attempt that opened its directory; defaults to the studies stored beside ``study``.
+    :param Sequence[optuna.Study] | None siblings: The phase's other studies and those of the phases its rows' directories are under, given for a projection held in memory apart from them, so a trial it carried under a new number resolves to the attempt that opened its directory; defaults to the studies stored beside ``study`` (:func:`~phasesweep.engine.ledger.producer_studies_for`).
     :raises TrialEvidenceMissingError: A selection-eligible trial records an unusable trial
         directory name; its directory exists but its attempt records, audit artifacts,
         generated trainer input, or recorded objective source are no longer in this tree; or
@@ -943,9 +943,9 @@ def _selection_evidence(
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     :return tuple[int, ...]: The candidates whose directory is gone, ascending.
     """
-    from phasesweep.engine.ledger import phase_studies_for
+    from phasesweep.engine.ledger import producer_studies_for
 
-    phase_dir = _phase_dir(experiment, phase.name)
+    root = _experiment_dir(experiment)
     verification = _EvidenceVerification(experiment, phase)
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
     pruned: dict[int, Path] = {}
@@ -961,26 +961,28 @@ def _selection_evidence(
             "is eligible to win selection but"
         )
         try:
-            recorded = _required_trial_dir(trial).name
+            recorded_dir = _required_trial_dir(trial)
         except ValueError:
             raise TrialEvidenceMissingError(
                 f"{subject} records an invalid {TRIAL_DIR_ATTR!r} user attribute "
                 f"{trial.user_attrs.get(TRIAL_DIR_ATTR)!r}, so its evidence cannot be "
                 "located."
             ) from None
+        recorded = recorded_dir.name
         # The directory must name its own opener, even after a fresh-directory rerun.
         expected_name = _expected_trial_dir_name(trials, trial)
         if expected_name != recorded:
             if attempts is None:
-                studies = phase_studies_for(study) if siblings is None else (*siblings, study)
-                attempts = producing_attempts(studies, root=phase_dir.parent)
+                studies = producer_studies_for(study) if siblings is None else (*siblings, study)
+                attempts = producing_attempts(studies, root=root)
             expected_name = _expected_trial_dir_name(trials, trial, attempts=attempts)
         if expected_name != recorded:
             raise TrialEvidenceMissingError(
                 f"{subject} records evidence directory {recorded!r}, which does "
                 f"not name the attempt that opened it (expected {expected_name!r})."
             )
-        trial_dir = phase_dir / expected_name
+        # A taken row's directory is under the parent phase that trained it.
+        trial_dir = _phase_dir(experiment, recorded_dir.parent.name) / expected_name
         if _unavailable_trial_directory(trial_dir) is not None:
             pruned[trial.number] = trial_dir
             continue

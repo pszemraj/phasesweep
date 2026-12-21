@@ -16,6 +16,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _attempt_process_resolution
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
+from phasesweep.engine.optuna import _study_phase
 from phasesweep.engine.paths import (
     _attempt_dir,
     _parse_trial_dir_name,
@@ -34,6 +35,7 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _required_trial_dir,
     _trainer_never_started,
+    directory_phase,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
@@ -55,7 +57,11 @@ def producing_attempts(
 ) -> dict[str, ProducingAttempt]:
     """Resolve physical attempts by ID across all studies of a phase, each owned by the study that launched it.
 
-    :param Sequence[Study] studies: Studies of the phase from one ledger or live run.
+    A row whose directory is under another phase than its study's is a child's copy of a parent's
+    winner, which the child's run may share a generation with, so it never produces.
+
+    :param Sequence[Study] studies: Studies of the phase from one ledger or live run, and any
+        studies of the phases their rows' directories are under.
     :param Path | None root: The artifact root where the tree is now, whose frozen generations
         tell apart studies sharing an attempt; without it they are read where each attempt's
         directory was recorded, defaults to None.
@@ -83,6 +89,7 @@ def producing_attempts(
     }
     have_allocations = any(generations.values())
     for study in studies:
+        owner = _study_phase(study.study_name)
         for attempt_id, trial in rows[study.study_name].items():
             generation = trial.user_attrs.get(GENERATION_ID_ATTR)
             # An adopting study keeps the attempt ID but never copies its allocation context.
@@ -90,7 +97,7 @@ def producing_attempts(
                 have_allocations
                 and isinstance(generation, str)
                 and generation not in generations[study.study_name]
-            ):
+            ) or (owner is not None and directory_phase(trial) not in {None, owner[1]}):
                 continue
             owners[attempt_id].append(ProducingAttempt(study, trial, numbered[study.study_name]))
     for attempt_id, matches in owners.items():

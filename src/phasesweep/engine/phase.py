@@ -53,7 +53,7 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
 )
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.ledger import ClaimedLedger, open_phase_study
+from phasesweep.engine.ledger import ClaimedLedger, open_phase_study, studies_of_phase
 from phasesweep.engine.optuna import (
     _measured_trial_count,
     _suggest_all,
@@ -75,6 +75,8 @@ from phasesweep.engine.reread import (
     adopt_kept_attempts,
     adoption_identity,
     launch_batch,
+    next_slot,
+    takes_ahead,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -127,10 +129,12 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     _validate_study_schema,
 )
+from phasesweep.engine.taking import lent_attempts
 from phasesweep.engine.trial import (
     _STOPPED_BY_PHASESWEEP,
     EnvironmentIdentity,
     TrialExecutionError,
+    _environment_identity,
     extract_trial_result,
     launch_trial,
     prepare_trainer_input,
@@ -1250,6 +1254,20 @@ def _run_phase(
             _stamp_identity(study, chosen)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
+    # The parent's studies are read from storage, since the claim-time snapshot misses a study
+    # the parent created in this invocation.
+    lending = (
+        lent_attempts(
+            experiment,
+            phase,
+            study,
+            inherited_winners,
+            functools.partial(studies_of_phase, study._storage, experiment.experiment),
+            _environment_identity(experiment, phase.name, require_wandb_online=False),
+        )
+        if phase.inherits and next_slot(study, phase) is not None
+        else None
+    )
     adopt_kept_attempts(
         experiment,
         phase,
@@ -1258,6 +1276,7 @@ def _run_phase(
         deadline,
         generation.generation_id,
         launched_under=None,
+        lending=lending,
     )
     resumed = _judge_recorded_phase(
         experiment,
@@ -1286,9 +1305,13 @@ def _run_phase(
     finished = len(_finished_trials(trials))
     remaining = max(0, _trial_target(phase, trials) - finished)
     reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
+    # A slot a parent's winner fills after a launch trains nothing, so it is not a trial to run.
+    to_run = remaining - (
+        takes_ahead(experiment, phase, study, others, lending=lending) if remaining else 0
+    )
     report.info(
         phase_start(
-            experiment, phase, finished=finished, remaining=remaining, reruns=reruns, study=None
+            experiment, phase, finished=finished, remaining=to_run, reruns=reruns, study=None
         )
     )
 
@@ -1372,7 +1395,7 @@ def _run_phase(
                 while True:
                     _log_reruns(experiment, phase, study, recorded_reruns, explain=explain_reruns)
                     settled_before = _settled_trial_count(study)
-                    batch = launch_batch(experiment, phase, study, others)
+                    batch = launch_batch(experiment, phase, study, others, lending=lending)
                     bounded = batch < remaining
                     with defer_parallel_shutdown_exit(phase.n_jobs):
                         study.optimize(
@@ -1409,6 +1432,7 @@ def _run_phase(
                             deadline,
                             generation_id,
                             launched_under=run.environment_identity,
+                            lending=lending,
                         )
                         if between.total:
                             _validate_selection_evidence(

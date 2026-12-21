@@ -102,7 +102,7 @@ _STARTER_DRY_RUN_AT_80 = [
     "  plan",
     "    depth          would launch 2 trials",
     "                   study: {depth}",
-    "    learning_rate  would launch 2 trials",
+    "    learning_rate  would launch 1 trial and take 1 from depth's winner",
     "                   study: phasesweep_starter::learning_rate",
     "",
     "  example commands",
@@ -114,7 +114,7 @@ _STARTER_DRY_RUN_AT_80 = [
     "      phasesweep-fake-train --config "
     "TMP/runs/phasesweep_starter/learning_rate/trial_dryrun/trainer_config.yaml",
     "",
-    "  total  would launch 4 trials across 2 phases",
+    "  total  would launch 3 trials across 2 phases and take 1 from a parent's winner",
 ]
 
 

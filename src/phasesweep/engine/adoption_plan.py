@@ -30,6 +30,7 @@ from phasesweep.engine.reread import (
     Adopt,
     Adoption,
     Launch,
+    Lending,
     _compatible_studies,
     _partial_replay,
     _replay_walk,
@@ -83,7 +84,8 @@ class AdoptionPlan:
     conditional_reruns: tuple[int, int]
     #: Whether a compatible study's accepted partial boundary carries over.
     partial: bool
-    #: The phase's other studies the projections adopt from, which own the attempts they carry.
+    #: The phase's other studies the projections adopt from, then the studies of the parent whose
+    #: winner they take, which own the attempts they carry.
     siblings: tuple[optuna.Study, ...]
 
 
@@ -122,6 +124,7 @@ def plan_adoption(
     others: Sequence[optuna.Study],
     *,
     study_name: str,
+    lending: Lending | None,
 ) -> AdoptionPlan | None:
     """Project adoption for a read that writes nothing: dry run, preflight, ``validate``, status.
 
@@ -135,15 +138,26 @@ def plan_adoption(
     :param optuna.Study | None study: The addressed study as captured, or ``None`` if absent.
     :param Sequence[optuna.Study] others: The phase's studies.
     :param str study_name: The addressed study's name.
+    :param Lending | None lending: An inherited parent's winner the phase's draws can take.
     :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
-    :return AdoptionPlan | None: The projection, or ``None`` when no compatible study exists.
+    :return AdoptionPlan | None: The projection, or ``None`` when no compatible study exists
+        and nothing is lent.
     """
     others = [other for other in others if other.study_name != study_name]
-    if not others:
+    if not others and lending is None:
         return None
     record = None if study is None else _recorded_identity(study)
     if study is None or not study.get_trials(deepcopy=False):
+        stamped = record
         record = adoption_identity(experiment, phase, inherited, others)
+        if record is None and lending is not None:
+            # A lent row fills a study no other study of the phase shapes, under its own identity.
+            record = (
+                stamped
+                or _judge_record(
+                    None, (), study_name, experiment, phase, inherited, recorded_root=None
+                ).record
+            )
     elif record is not None:
         # The run records a grown search space before it adopts, so the projection walks the
         # cells and draws growth adds; a refused config keeps the recorded identity and the
@@ -166,9 +180,9 @@ def plan_adoption(
     replay = None
     for assumed in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL):
         mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
-        if not _compatible_studies(experiment, phase, mirror, others):
+        if lending is None and not _compatible_studies(experiment, phase, mirror, others):
             return None
-        pool, draws = kept_attempts(experiment, phase, mirror, others)
+        pool, draws = kept_attempts(experiment, phase, mirror, others, lending=lending)
         _, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
         if not retired:
             # The run adopts nothing past an abort the config does not retire.
@@ -283,7 +297,7 @@ def plan_adoption(
         launches=(low, high),
         conditional_reruns=(low_retries, high_retries),
         partial=partial,
-        siblings=tuple(others),
+        siblings=(*others, *(() if lending is None else lending.studies)),
     )
 
 
@@ -438,7 +452,7 @@ def addressed_adoption(
         if phase_study_name(experiment, phase, inherited) != study_name:
             continue
         plan = plan_adoption(
-            experiment, phase, inherited, addressed, studies, study_name=study_name
+            experiment, phase, inherited, addressed, studies, study_name=study_name, lending=None
         )
         if plan is None:
             return None

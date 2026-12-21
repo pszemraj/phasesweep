@@ -844,6 +844,21 @@ def _recorded_trial_dir(trial: FrozenTrial | Trial, root: Path | None = None) ->
     return _required_trial_dir(trial, root)
 
 
+def directory_phase(trial: FrozenTrial) -> str | None:
+    """Return the phase a row's recorded trial directory is under.
+
+    A child phase can hold a row its parent trained, whose directory stays under the parent.
+
+    :param FrozenTrial trial: A study row.
+    :return str | None: The directory's phase, or ``None`` when the row records no usable one.
+    """
+    try:
+        directory = _recorded_trial_dir(trial)
+    except ValueError:
+        return None
+    return None if directory is None else directory.parent.name
+
+
 def _required_trial_dir(trial: FrozenTrial | Trial, root: Path | None = None) -> Path:
     """Return the trial directory a trial recorded when it launched.
 

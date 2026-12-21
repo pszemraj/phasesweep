@@ -61,6 +61,7 @@ from phasesweep.engine.state import (
     _interrupted_reruns,
     _study_schema_supported,
     _unique_trial_outcomes,
+    directory_phase,
 )
 from phasesweep.errors import (
     FRESH_STUDY,
@@ -588,8 +589,80 @@ def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     owner = _study_phase(study.study_name)
     if owner is None:
         return (study,)
-    names = _study_names_by_phase(study._storage, owner[0]).get(owner[1], ())
-    return _phase_studies(study._storage, names, addressed=study)
+    return studies_of_phase(study._storage, owner[0], owner[1], addressed=study)
+
+
+def studies_of_phase(
+    storage: optuna.storages.BaseStorage,
+    experiment_name: str,
+    phase_name: str,
+    *,
+    addressed: optuna.Study | None = None,
+) -> tuple[optuna.Study, ...]:
+    """Load every study of a phase from a storage as it is now.
+
+    A run reads a parent's studies this way rather than from its claim-time snapshot, which
+    misses a study the parent created in the same invocation.
+
+    :param optuna.storages.BaseStorage storage: A captured ledger or a live study's storage.
+    :param str experiment_name: The experiment.
+    :param str phase_name: The phase, configured or historical.
+    :param optuna.Study | None addressed: A study of the phase already loaded from ``storage``,
+        reused as is, defaults to None.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :raises StudySchemaMismatchError: A study has another format.
+    :return tuple[optuna.Study, ...]: The phase's studies, oldest first.
+    """
+    names = _study_names_by_phase(storage, experiment_name).get(phase_name, ())
+    return _phase_studies(storage, names, addressed=addressed)
+
+
+def directory_phases(studies: Iterable[optuna.Study]) -> set[str]:
+    """Name the phases whose directories the studies' rows recorded.
+
+    A child phase can hold a row its parent trained, whose directory stays under the parent.
+
+    :param Iterable[optuna.Study] studies: Phase studies.
+    :return set[str]: The phase component of every recorded trial directory.
+    """
+    return {
+        phase
+        for study in studies
+        for trial in study.get_trials(deepcopy=False)
+        if (phase := directory_phase(trial)) is not None
+    }
+
+
+def producer_studies_for(
+    study: optuna.Study, phase_studies: Sequence[optuna.Study] | None = None
+) -> tuple[optuna.Study, ...]:
+    """Load the studies that can hold the producing row of each attempt a study holds.
+
+    Those are the studies of the study's phase and of every other phase its rows' directories
+    are under (:func:`directory_phases`), from the storage that holds it.
+
+    :param optuna.Study study: A phase study, live or captured.
+    :param Sequence[optuna.Study] | None phase_studies: The phase's studies, ``study`` among
+        them, when the caller holds them, defaults to those stored beside ``study``.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :return tuple[optuna.Study, ...]: The phase's studies, then the other phases' studies.
+    """
+    owner = _study_phase(study.study_name)
+    if owner is None:
+        return (study,) if phase_studies is None else tuple(phase_studies)
+    experiment_name, phase_name = owner
+    own = (
+        studies_of_phase(study._storage, experiment_name, phase_name, addressed=study)
+        if phase_studies is None
+        else tuple(phase_studies)
+    )
+    foreign = sorted(directory_phases(own) - {phase_name})
+    if not foreign:
+        return own
+    names = _study_names_by_phase(study._storage, experiment_name)
+    return own + tuple(
+        other for name in foreign for other in _phase_studies(study._storage, names.get(name, ()))
+    )
 
 
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
