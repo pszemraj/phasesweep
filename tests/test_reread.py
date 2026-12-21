@@ -595,7 +595,7 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
     winner = run_experiment(original)["p"]
     assert winner.metric == 1 and winner.attempt_id == first.attempt_id
     assert first.attempt_id is not None and first.trial_dir is not None
-    directory = _experiment_dir(original) / "p" / first.trial_dir
+    directory = _experiment_dir(original) / first.trial_dir
     assert (directory / "best.ckpt").read_text() == "2"
     assert (directory / first.attempt_id).read_text() == "1"
     assert any(warning in message for message in caplog.messages)

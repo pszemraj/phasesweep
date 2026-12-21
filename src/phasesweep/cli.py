@@ -1085,7 +1085,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
             if phase.record is not None:
                 click.echo(f"# full record: {phase.record}")
             if winner.trial_dir is not None and winner.repeats is None:
-                click.echo(f"# trial_dir: {phase.phase_dir / winner.trial_dir}")
+                click.echo(f"# trial_dir: {read.experiment_dir / winner.trial_dir}")
             payload: JsonObject = {
                 "trial_number": winner.trial_number,
                 "metric": {phase.metric_name: winner.metric},
@@ -1115,7 +1115,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                         {
                             "trial_number": member["trial_number"],
                             "repeat": member["repeat"],
-                            "trial_dir": str(phase.phase_dir / member["trial_dir"]),
+                            "trial_dir": str(read.experiment_dir / member["trial_dir"]),
                         }
                         for member in detail["members"]
                     ]

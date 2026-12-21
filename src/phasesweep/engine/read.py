@@ -70,7 +70,6 @@ from phasesweep.engine.paths import (
     _generation_path,
     _generation_summary_path,
     _generation_winner_path,
-    _phase_dir,
 )
 from phasesweep.engine.preview import replay_study_names
 from phasesweep.engine.provenance import (
@@ -191,7 +190,7 @@ class PhaseWinnerView:
     effective_overrides: JsonObject
     gates_passed: bool | None  # None when the phase declared no gates
     incomplete: bool  # True when a wallclock timeout produced a partial winner
-    trial_dir: str | None  # Directory name relative to the phase, as for repeat members.
+    trial_dir: str | None  # ``<phase>/<name>`` relative to the experiment directory.
     source: WinnerSource | None = None
     study_name: str | None = None
     # Path-free projection of the winner's confound block.
@@ -931,8 +930,6 @@ class WinnersPhase:
     metric_name: str
     #: The winner's full record, when it has a generation.
     record: Path | None
-    #: Directory the winner's and repeat members' ``trial_dir`` names are relative to.
-    phase_dir: Path
 
 
 @dataclass(frozen=True)
@@ -941,6 +938,8 @@ class WinnersRead:
 
     generation_id: str | None
     generation_dir: Path | None
+    #: Directory the winners' and repeat members' ``trial_dir`` references are relative to.
+    experiment_dir: Path
     is_published: bool
     #: The represented generation's publication, when it is the published one.
     publication: ValidatedPublication | None
@@ -1063,12 +1062,12 @@ def read_winners(experiment: Experiment) -> WinnersRead:
                     if view is None or view.generation_id is None
                     else _generation_winner_path(experiment, view.generation_id, name)
                 ),
-                phase_dir=_phase_dir(experiment, name),
             )
         )
     return WinnersRead(
         generation_id=generation_id,
         generation_dir=None if generation_id is None else _generation_dir(root, generation_id),
+        experiment_dir=root,
         is_published=is_published,
         publication=validated,
         publication_matches=matches,

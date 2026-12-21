@@ -29,7 +29,7 @@ MLFLOW_QUERY_REVISION = 1
 
 # Artifact root: generations, winners and trial records, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION.
-ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 38
+ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 39
 GENERATION_SUMMARY_SCHEMA_VERSION = 11
 PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # The record includes the generation ID source and any MCP launch visibility policy.

@@ -72,6 +72,7 @@ from phasesweep.engine.paths import (
     _generations_dir,
     _parse_trial_dir_name,
     _phase_dir,
+    _trial_dir_reference,
     _winner_paths,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
@@ -272,7 +273,8 @@ def _recorded_winner_directories(
         snapshot does not validate as this version's config.
     :raises PublicationAccessError: Publication records are unreadable as this user.
     :raises PublicationIntegrityError: The last-success pointer's generation fails validation.
-    :return dict[str, str]: The generation of the first record naming each directory, by name.
+    :return dict[str, str]: The generation of the first record naming each directory, by its
+        ``<phase>/<name>`` reference (:func:`phasesweep.engine.paths._trial_dir_reference`).
     """
     root = _experiment_dir(experiment)
     generations = _generations_dir(root)
@@ -344,8 +346,8 @@ def _recorded_winner_directories(
                     "trial directories only it named become deletable."
                 ),
             ) from exc
-        for name in directories:
-            named.setdefault(name, generation)
+        for reference in directories:
+            named.setdefault(reference, generation)
     return named
 
 
@@ -562,7 +564,8 @@ def _phase_plan(
     :param Phase phase: The phase.
     :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
     :param Sequence[optuna.Study] recovered: Those studies as the next run's recovery leaves them.
-    :param Mapping[str, str] winners: Generation of a winner record naming each directory.
+    :param Mapping[str, str] winners: Generation of a winner record naming each directory, by its
+        ``<phase>/<name>`` reference.
     :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
     :param Sequence[optuna.Study] adopted: The addressed study at each point where the next run
@@ -615,8 +618,8 @@ def _phase_plan(
             kept: str | None = "a symlink, which prune never deletes"
         elif name in found.kept:
             kept = found.kept[name]
-        elif name in winners:
-            kept = f"winner in generation {winners[name]}"
+        elif (reference := _trial_dir_reference(path)) in winners:
+            kept = f"winner in generation {winners[reference]}"
         elif found.unresolved is not None:
             kept = f"a trial's directory record is unusable ({found.unresolved})"
         elif not rows:

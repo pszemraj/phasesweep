@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, get_args
 from optuna.trial import TrialState
 
 from phasesweep.engine.optuna import _draw_positions
-from phasesweep.engine.paths import _parse_trial_dir_name
+from phasesweep.engine.paths import _parse_trial_dir_reference
 from phasesweep.engine.state import (
     _recorded_identity,
     _unreplaced_attempts,
@@ -107,7 +107,8 @@ class RepeatMember(TypedDict):
     metric: float
     generation_id: str
     attempt_id: str
-    # The trial directory's name inside its phase, the one the attempt ran in.
+    # The trial directory the attempt ran in, ``<phase>/<name>`` relative to the experiment
+    # directory, as the winner's own ``trial_dir``.
     trial_dir: str
     objective_provenance: JsonObject
     trainer_input: JsonObject
@@ -208,6 +209,7 @@ class EvidenceMember:
     trial_number: int
     generation_id: str
     attempt_id: str
+    # ``<phase>/<name>`` relative to the experiment directory, as the winner record names it.
     trial_dir: str
     metric: float
     objective_provenance: Mapping[str, object]
@@ -509,7 +511,9 @@ def _validate_member(data: object) -> RepeatMember:
         "metric": json_float(data["metric"], label="repeats member metric", finite=True),
         "generation_id": nonempty_text(data["generation_id"], label="repeats member generation_id"),
         "attempt_id": nonempty_text(data["attempt_id"], label="repeats member attempt_id"),
-        "trial_dir": _parse_trial_dir_name(data["trial_dir"], label="repeats member trial_dir")[0],
+        "trial_dir": _parse_trial_dir_reference(
+            data["trial_dir"], label="repeats member trial_dir"
+        ),
         "objective_provenance": provenance,
         "trainer_input": trainer_input,
         "constraints": {

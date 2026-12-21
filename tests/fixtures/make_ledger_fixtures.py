@@ -47,7 +47,7 @@ TRIAL_COMMAND = f"printf '{OBJECTIVE_TOKEN}={OBJECTIVE_VALUE}\\n' {{overrides}}"
 TARGET_STUDY_SCHEMA_VERSION = 30
 #: Artifact-root binding schema this fixture set is asserted against. Mirrors
 #: ``phasesweep.formats.ARTIFACT_ROOT_BINDING_SCHEMA_VERSION``.
-TARGET_BINDING_SCHEMA_VERSION = 38
+TARGET_BINDING_SCHEMA_VERSION = 39
 #: Study user attribute holding the PhaseSweep study schema version.
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
 #: Optuna journal op code for ``SET_STUDY_USER_ATTR``.

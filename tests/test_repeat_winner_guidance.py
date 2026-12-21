@@ -10,7 +10,12 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import Repeats, Sampler
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.paths import _attempt_dir, _generation_winner_path, _phase_dir
+from phasesweep.engine.paths import (
+    _attempt_dir,
+    _experiment_dir,
+    _generation_winner_path,
+    _phase_dir,
+)
 from phasesweep.engine.repeats import ReduceName
 from tests.conftest import invoke_cli, make_experiment, write_experiment_config
 from tests.ledger_fixtures import published_generation_id
@@ -54,7 +59,7 @@ def _assert_member_directories(experiment: Experiment, saved: bytes) -> None:
         assert directory.is_dir()
         assert (_attempt_dir(directory.parent, member["attempt_id"]) / "stdout.log").is_file()
         assert row["param:seed"] == str(member["repeat"])
-        assert directory.name == member["trial_dir"]
+        assert member["trial_dir"] == f"repeated/{directory.name}"
         assert member["attempt_id"] in directory.name
 
 
@@ -82,7 +87,8 @@ def test_show_winners_names_the_single_trials_directory(tmp_path: Path, newer_ru
     assert result.exit_code == 0, result.output
     lines = result.output.splitlines()
     record_line = next(i for i, line in enumerate(lines) if line.startswith("# full record:"))
-    directory = _phase_dir(experiment, "p") / str(winners["p"].trial_dir)
+    directory = _experiment_dir(experiment) / str(winners["p"].trial_dir)
+    assert directory.parent == _phase_dir(experiment, "p")
     assert lines[record_line + 1] == f"# trial_dir: {directory}"
     assert directory.is_dir()
 
@@ -108,7 +114,7 @@ def _assert_repeat_summary(saved: bytes, output: str) -> None:
         assert member["repeat"] == expected["repeat"]
         directory = Path(member["trial_dir"])
         assert directory.is_dir()
-        assert directory.name == expected["trial_dir"]
+        assert expected["trial_dir"] == f"{directory.parent.name}/{directory.name}"
         assert expected["attempt_id"] in directory.name
     assert (
         f"# metric is the {repeats['reduce']} over {repeats['spread']['n']} repeats."

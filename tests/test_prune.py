@@ -413,7 +413,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     (phase_dir / "trial_00099__link").symlink_to(tmp_path, target_is_directory=True)
     record = _experiment_dir(experiment) / "generations" / "older" / "phases" / "p" / "winner.yaml"
     record.parent.mkdir(parents=True)
-    record.write_text(json.dumps({"trial_dir": _directory(recorded_winner).name}))
+    record.write_text(json.dumps({"trial_dir": f"p/{_directory(recorded_winner).name}"}))
 
     plan = prune_ops._phase_plan(
         experiment,
@@ -608,7 +608,7 @@ def test_confirm_refuses_when_historical_winners_cannot_be_listed(tmp_path: Path
     directory = _directory(_losers(experiment)[0])
     winner_path = _generation_winner_path(experiment, "historical", "retired")
     winner_path.parent.mkdir(parents=True)
-    winner_path.write_text(f"trial_dir: {directory.name}\n")
+    winner_path.write_text(f"trial_dir: p/{directory.name}\n")
     assert directory not in {entry.path for entry in prune_ops.plan_prune(experiment).deletions}
 
     phases_dir = winner_path.parent.parent
@@ -627,15 +627,15 @@ def test_confirm_refuses_when_historical_winners_cannot_be_listed(tmp_path: Path
 def test_prune_reads_a_historical_winners_trial_dir_by_the_publication_rule(
     tmp_path: Path,
 ) -> None:
-    """A historical winner record whose ``trial_dir`` is not a trial directory name, which
-    publication validation rejects, refuses the prune instead of protecting nothing."""
+    """A historical winner record whose ``trial_dir`` is not a ``<phase>/<name>`` reference,
+    which publication validation rejects, refuses the prune instead of protecting nothing."""
     experiment = _experiment(tmp_path)
     directory = _directory(_losers(experiment)[0])
     record = _generation_winner_path(experiment, "older", "p")
     record.parent.mkdir(parents=True)
     record.write_text(f"trial_dir: ./{directory.name}\n")
 
-    with pytest.raises(prune_ops.PruneRefusedError, match="invalid winner trial_dir"):
+    with pytest.raises(prune_ops.PruneRefusedError, match=r"invalid winner trial_dir '\./trial_"):
         prune_ops.plan_prune(experiment)
 
 

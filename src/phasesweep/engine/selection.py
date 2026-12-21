@@ -48,6 +48,7 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import (
     TRIALS_CSV_FILENAME,
     _experiment_dir,
+    _trial_dir_reference,
     _trials_csv_path,
 )
 from phasesweep.engine.repeats import (
@@ -71,11 +72,11 @@ from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRAINER_INPUT_ATTR,
-    TRIAL_DIR_ATTR,
     Winner,
     _failure_reason_starts,
     _finished_trials,
     _recorded_trial_dir,
+    _required_trial_dir,
     _validate_observed_block,
     constraint_attr,
 )
@@ -397,7 +398,7 @@ def select_winner(
         gates=gates,
         generation_id=str(best.user_attrs[GENERATION_ID_ATTR]),
         attempt_id=str(best.user_attrs[ATTEMPT_ID_ATTR]),
-        trial_dir=Path(str(best.user_attrs[TRIAL_DIR_ATTR])).name,
+        trial_dir=_trial_dir_reference(_required_trial_dir(best)),
         objective_provenance=objective_provenance,
         trainer_env_digest=environment_digest,
         trainer_input=dict(best.user_attrs[TRAINER_INPUT_ATTR]),
@@ -844,7 +845,7 @@ def _repeats_record(
                 "metric": value,
                 "generation_id": str(t.user_attrs[GENERATION_ID_ATTR]),
                 "attempt_id": str(t.user_attrs[ATTEMPT_ID_ATTR]),
-                "trial_dir": Path(str(t.user_attrs[TRIAL_DIR_ATTR])).name,
+                "trial_dir": _trial_dir_reference(_required_trial_dir(t)),
                 "objective_provenance": _trial_objective_provenance(t),
                 "trainer_input": dict(t.user_attrs[TRAINER_INPUT_ATTR]),
                 "constraints": {

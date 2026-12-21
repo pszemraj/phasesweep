@@ -22,7 +22,7 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.fingerprints import recorded_gates, recorded_reading
-from phasesweep.engine.paths import _attempt_dir, _phase_dir
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir
 from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -1077,7 +1077,7 @@ def _verify_winner_evidence(
         )
         _validate_objective_provenance(member.objective_provenance, subject=member_subject)
         _verify_trial_evidence_dir(
-            _phase_dir(experiment, phase_name) / member.trial_dir,
+            _experiment_dir(experiment) / member.trial_dir,
             subject=member_subject,
             generation_id=member.generation_id,
             attempt_id=member.attempt_id,

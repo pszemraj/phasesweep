@@ -545,6 +545,12 @@ def test_manifest_rejects_malformed_reanchored_winner_provenance(
             "winner for phase 'p' has no valid metric (metric is not a finite number)",
             id="non-finite-metric",
         ),
+        # A bare directory name would resolve against the experiment directory, not the phase.
+        pytest.param(
+            "trial_dir",
+            "winner for phase 'p' has invalid winner trial_dir 'trial_00000__",
+            id="bare-trial-dir-name",
+        ),
     ],
 )
 def test_manifest_rejects_a_malformed_reanchored_winner_record(
@@ -561,6 +567,10 @@ def test_manifest_rejects_a_malformed_reanchored_winner_record(
         del winner[field]["source"]
     elif field == "trainer_env_digest":
         winner[field] = "not-a-digest"
+    elif field == "trial_dir":
+        phase, name = winner[field].split("/")
+        assert phase == "p"
+        winner[field] = name
     else:
         winner["metric"][experiment.metric.name] = float("inf")
         summary_path = _generation_summary_path(experiment, generation_id)
@@ -573,6 +583,8 @@ def test_manifest_rejects_a_malformed_reanchored_winner_record(
     assert pointer.state == "failed"
     assert pointer.error is not None
     assert error_match in pointer.error
+    if field == "trial_dir":
+        assert "expected <phase>/<trial directory name>" in pointer.error
 
 
 def test_published_reads_consume_the_bytes_validation_read(

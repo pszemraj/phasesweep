@@ -601,7 +601,7 @@ def test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run(
     assert rerun.user_attrs[RERUN_OF_ATTR] == first.number == 0
     trial_dir = Path(first.user_attrs[TRIAL_DIR_ATTR])
     assert Path(rerun.user_attrs[TRIAL_DIR_ATTR]) == trial_dir
-    assert winner.trial_dir == trial_dir.name
+    assert winner.trial_dir == f"{trial_dir.parent.name}/{trial_dir.name}"
     assert (trial_dir / "ckpt.txt").read_text() == "8"
     first_attempt = _attempt_dir(trial_dir.parent, first.user_attrs[ATTEMPT_ID_ATTR])
     rerun_attempt = _attempt_dir(trial_dir.parent, rerun.user_attrs[ATTEMPT_ID_ATTR])

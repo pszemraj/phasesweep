@@ -143,7 +143,9 @@ class Winner:
     study_outcome_sequence: int | None = None
     generation_id: str | None = None
     attempt_id: str | None = None
-    # Name of the trial directory inside its phase that the source attempt ran in.
+    # The trial directory the source attempt ran in, as ``<phase>/<name>`` relative to the
+    # experiment directory, since a phase may select a trial whose directory another phase holds
+    # (:func:`phasesweep.engine.paths._trial_dir_reference`).
     trial_dir: str | None = None
     source: WinnerSource | None = None
     # Frozen evidence provenance captured when the winning objective was

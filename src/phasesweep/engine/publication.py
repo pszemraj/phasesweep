@@ -295,25 +295,27 @@ def _winner_measurements(
 def winner_trial_dirs(record: object) -> list[str]:
     """Name the trial directories a winner record names: its own, then each repeat member's.
 
-    Publication validation and prune both read a record's directories here, so a name one of
-    them accepts the other accepts too.
+    Publication validation and prune both read a record's directories here, so a reference one
+    of them accepts the other accepts too.
 
     :param object record: The parsed winner file.
     :raises ValueError: The record is not a mapping, its repeats block holds no list of member
-        records, or a name is not one trial directory name inside the phase.
-    :return list[str]: The directory names, the winner's first.
+        records, or a value is not a ``<phase>/<name>`` trial directory reference.
+    :return list[str]: The references, relative to the experiment directory, the winner's first.
     """
     if not isinstance(record, Mapping):
         raise ValueError("not a mapping")
-    names = [path_ops._parse_trial_dir_name(record.get("trial_dir"), label="winner trial_dir")[0]]
+    references = [
+        path_ops._parse_trial_dir_reference(record.get("trial_dir"), label="winner trial_dir")
+    ]
     repeats = record.get("repeats")
     if repeats is None:
-        return names
+        return references
     members = repeats.get("members") if isinstance(repeats, Mapping) else None
     if not isinstance(members, list) or not all(isinstance(item, Mapping) for item in members):
         raise ValueError("no list of repeats member records")
-    return names + [
-        path_ops._parse_trial_dir_name(item.get("trial_dir"), label="repeats member trial_dir")[0]
+    return references + [
+        path_ops._parse_trial_dir_reference(item.get("trial_dir"), label="repeats member trial_dir")
         for item in members
     ]
 
@@ -390,7 +392,7 @@ def _decode_winner(
     except ValueError as exc:
         raise invalid(str(exc)) from exc
     try:
-        # After the repeats block validated, so only a directory name can fail here.
+        # After the repeats block validated, so only a directory reference can fail here.
         trial_dir = winner_trial_dirs(payload)[0]
     except ValueError as exc:
         raise invalid(f"has {exc}") from exc
