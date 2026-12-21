@@ -330,6 +330,17 @@ class EnvironmentIdentity:
         """
         return environment_digest(self.comparable(recorded))
 
+    def cohort_digest(self, digest: str, recorded: Mapping[str, str] | None) -> str:
+        """Return the digest a recorded environment has as this config compares it, to set beside :attr:`digest`.
+
+        A recorded mapping is compared without the names this config passes through; with no mapping only the recorded digest is known.
+
+        :param str digest: The digest a trial or winner recorded.
+        :param Mapping[str, str] | None recorded: The mapping recorded with it, or ``None``.
+        :return str: :meth:`comparable_digest` of the mapping, else ``digest``.
+        """
+        return digest if recorded is None else self.comparable_digest(recorded)
+
 
 def environment_digest(tracked: Mapping[str, str]) -> str:
     """Hash a tracked environment mapping, the identity a study's cohort compares.

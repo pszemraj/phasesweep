@@ -295,12 +295,7 @@ def _warn_environment_drift(
         phase_name,
         require_wandb_online=False,
     )
-    compared = (
-        stored_digest
-        if stored_environment is None
-        else current.comparable_digest(stored_environment)
-    )
-    if compared == current.digest:
+    if current.cohort_digest(stored_digest, stored_environment) == current.digest:
         return
     differences = (
         capped_listing(

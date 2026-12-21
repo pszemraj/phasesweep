@@ -1401,6 +1401,64 @@ def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
     return f"{way_back}, {hand_over}or {FRESH_STUDY}."
 
 
+def _environment_mappings(
+    trials: Sequence[optuna.trial.FrozenTrial],
+) -> dict[str, dict[str, str]]:
+    """Index the tracked mappings trials recorded by their digest.
+
+    A trial that recorded only a digest takes the mapping of another trial with that digest.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Trials of one study, with any it takes.
+    :return dict[str, dict[str, str]]: Mapping by recorded digest.
+    """
+    mappings: dict[str, dict[str, str]] = {}
+    for trial in trials:
+        digest = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
+        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
+        if isinstance(digest, str) and mapping is not None:
+            mappings[digest] = mapping
+    return mappings
+
+
+def _trial_cohort(
+    current: EnvironmentIdentity,
+    study: optuna.Study,
+    trial: optuna.trial.FrozenTrial,
+    mappings: Mapping[str, Mapping[str, str]],
+) -> str | None:
+    """Return the environment digest a trial has as the current config compares it.
+
+    :param EnvironmentIdentity current: Semantic environment this invocation composes.
+    :param optuna.Study study: Study holding the trial's allocation context.
+    :param optuna.trial.FrozenTrial trial: The trial.
+    :param Mapping[str, Mapping[str, str]] mappings: :func:`_environment_mappings` of the trials
+        it is judged among.
+    :return str | None: The digest to set beside ``current.digest``, or ``None`` when the trial
+        has no environment identity.
+    """
+    environment = _trial_environment(study, trial)
+    if environment is None:
+        return None
+    return current.cohort_digest(environment, mappings.get(environment))
+
+
+def same_cohort(
+    current: EnvironmentIdentity, study: optuna.Study, trial: optuna.trial.FrozenTrial
+) -> bool:
+    """Say whether a trial of a study belongs to the environment cohort this invocation launches.
+
+    This is the per-trial rule :func:`_validate_environment_cohort` refuses a study by, so a trial
+    that passes it never makes a study that takes it refuse itself.
+
+    :param EnvironmentIdentity current: Semantic environment this invocation composes.
+    :param optuna.Study study: Study holding the trial.
+    :param optuna.trial.FrozenTrial trial: The trial.
+    :return bool: Whether its environment, as the current config compares it, is this one.
+    """
+    mappings = _environment_mappings([*study.get_trials(deepcopy=False), trial])
+    return _trial_cohort(current, study, trial, mappings) == current.digest
+
+
 def _validate_environment_cohort(
     study: optuna.Study,
     current: EnvironmentIdentity,
@@ -1421,23 +1479,15 @@ def _validate_environment_cohort(
     trials = [*study.get_trials(deepcopy=False), *later]
     if not trials:
         return
-    mappings: dict[str, dict[str, str]] = {}
-    for trial in trials:
-        digest = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
-        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
-        if isinstance(digest, str) and mapping is not None:
-            mappings[digest] = mapping
+    mappings = _environment_mappings(trials)
     missing: list[int] = []
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
     for trial in trials:
-        environment = _trial_environment(study, trial)
+        environment = _trial_cohort(current, study, trial, mappings)
         if environment is None:
             missing.append(trial.number)
             continue
-        mapping = mappings.get(environment)
-        if mapping is not None:
-            environment = current.comparable_digest(mapping)
         recorded.add(environment)
         if environment != current.digest:
             elsewhere.append(trial)
