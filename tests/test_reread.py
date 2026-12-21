@@ -20,6 +20,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
+from phasesweep.engine import adoption_plan as adoption_plan_ops
 from phasesweep.engine import preview as preview_ops
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine import trial as trial_ops
@@ -932,7 +933,7 @@ def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
     assert addressed_phase_study(changed).user_attrs.get(PHASE_DECISION_ATTR) is None
 
     caplog.set_level(logging.INFO)
-    with patch.object(preview_ops, "plan_adoption", wraps=reread_ops.plan_adoption) as plan:
+    with patch.object(preview_ops, "plan_adoption", wraps=adoption_plan_ops.plan_adoption) as plan:
         run_experiment(changed, dry_run=True)
     plan.assert_not_called()
     assert (

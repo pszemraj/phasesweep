@@ -42,6 +42,7 @@ from phasesweep.config.run_overrides import (
     apply_set,
     created_key_notes,
 )
+from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.code_state import (
     CodeState,
     code_states_note,
@@ -71,7 +72,6 @@ from phasesweep.engine.read import (
     read_winners,
     require_study,
 )
-from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.engine.status_refusals import (
     PendingParentNotice,

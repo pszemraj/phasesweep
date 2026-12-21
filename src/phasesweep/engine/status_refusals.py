@@ -9,6 +9,7 @@ from typing import TypeAlias
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.engine.adoption_plan import PendingNotice, PendingRereadNotice, pending_reread
 from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
@@ -21,7 +22,6 @@ from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import _verify_recorded_identity
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import _trial_target, study_named
-from phasesweep.engine.reread import PendingNotice, PendingRereadNotice, pending_reread
 from phasesweep.engine.selection import _no_feasible_remedy, _phase_refusal, rank_study
 from phasesweep.engine.state import _finished_trials
 from phasesweep.engine.study_policy import (

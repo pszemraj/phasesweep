@@ -33,6 +33,7 @@ from pydantic import ValidationError
 
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.engine.adoption_plan import addressed_adoption
 from phasesweep.engine.artifact_roots import refuse_copy_sharing_original
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import selection_bounds
@@ -86,7 +87,6 @@ from phasesweep.engine.read import (
     _read_generation_selection,
     addressed_study_names,
 )
-from phasesweep.engine.reread import addressed_adoption
 from phasesweep.engine.selection import StudyRanking, rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,

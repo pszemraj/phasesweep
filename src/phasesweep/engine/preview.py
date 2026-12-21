@@ -23,6 +23,7 @@ from phasesweep.config.search import (
     retry_target_ceiling,
     trial_target_refusal,
 )
+from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
 from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
     _check_published_phase_studies,
@@ -59,7 +60,6 @@ from phasesweep.engine.optuna import (
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
-from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
     _PhaseResume,

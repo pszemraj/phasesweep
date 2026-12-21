@@ -18,6 +18,7 @@ import optuna
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, _validate_safe_name
 from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
+from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.artifact_roots import study_started
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_reason
@@ -99,7 +100,6 @@ from phasesweep.engine.repeats import (
     study_repeat_axis,
     tie_group_comparisons,
 )
-from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.selection import (
     Advisory,
     _cost_advisory,

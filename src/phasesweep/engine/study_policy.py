@@ -111,7 +111,7 @@ from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import plural, shell_word
 
 if typing.TYPE_CHECKING:
-    from phasesweep.engine.reread import AdoptionPlan
+    from phasesweep.engine.adoption_plan import AdoptionPlan
 
 _ALLOCATION_CONTEXT_ATTR = "phasesweep_allocation_context"
 
@@ -686,7 +686,7 @@ def _validate_recorded_adoption_target(
     :raises TrialTargetRefusedError: The target does not fit the projected study.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
     """
-    from phasesweep.engine.reread import plan_adoption
+    from phasesweep.engine.adoption_plan import plan_adoption
 
     record = _recorded_identity(study)
     plan = plan_adoption(
