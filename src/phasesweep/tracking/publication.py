@@ -814,13 +814,8 @@ def _reading_attempts(
     """
     from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
     from phasesweep.engine.ledger import read_every_phase_study
-    from phasesweep.engine.optuna import study_named
-    from phasesweep.engine.state import (
-        ATTEMPT_ID_ATTR,
-        TRIAL_OUTCOME_ATTR,
-        _parsed_trial_outcome,
-        directory_phase,
-    )
+    from phasesweep.engine.optuna import study_named, taken_from
+    from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_OUTCOME_ATTR, _parsed_trial_outcome
 
     bound = {
         path.parent.name: path.parent
@@ -842,7 +837,7 @@ def _reading_attempts(
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if not isinstance(attempt_id, str) or attempt_id not in bound or attempt_id in trials:
                 continue
-            if directory_phase(trial) not in {None, phase}:
+            if taken_from(phase, trial) is not None:
                 # A taken row stands for its parent's attempt, which that phase's own rows read.
                 continue
             outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
