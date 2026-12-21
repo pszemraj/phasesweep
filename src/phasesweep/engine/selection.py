@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import json
 import logging
 import math
@@ -14,12 +13,7 @@ from pathlib import Path
 
 import optuna
 
-from phasesweep.config.composition import (
-    inherited_baselines,
-    trainer_default_keys,
-    winner_overrides,
-)
-from phasesweep.config.models import Experiment, Phase, _trial_command_fields
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, SearchParam, grid_cardinality
 from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
@@ -36,8 +30,8 @@ from phasesweep.engine.evidence import (
     _trial_objective_provenance,
     _verify_winner_evidence,
 )
-from phasesweep.engine.fingerprints import _inherited_override_payload, _semantic_phase_dump
 from phasesweep.engine.growth import STANDALONE_PHASE
+from phasesweep.engine.inherited_measurement import measured_inheritance
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
     _draw_positions,
@@ -103,10 +97,7 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import (
-    JsonObject,
-    JsonValue,
     canonical_json_sha256,
     json_map,
     number_or_none,
@@ -624,47 +615,6 @@ def _search_further(phase: Phase, grow: Sequence[str], *, persistent: bool, beyo
     return "; or ".join(remedies)
 
 
-def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
-    """Return what decides the devices one of a phase's trials trains on.
-
-    The GPU policy and a whole node's device count are part of what a trial means, as the phase fingerprint (:func:`phasesweep.engine.fingerprints._semantic_phase_dump`) records them: a trainer spread over two GPUs trains differently from one on a single leased GPU.
-
-    :param Phase phase: The phase.
-    :return tuple[str, JsonValue]: The GPU policy and the whole-node device count, ``None`` for another policy.
-    """
-    return phase.gpu_policy, _semantic_phase_dump(phase).get("whole_node_device_count")
-
-
-_TRIAL_NUMBER_BINDING = "{trial_id}"
-
-
-def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject) -> str | None:
-    """Render the input with its known phase binding and require it to be the same for every trial.
-
-    A trial's directory and run name say where it writes, so they stay as written: an output
-    path under ``{trial_dir}`` is how a config hands the trainer its directory. A trial number
-    can seed the trainer, so an input that depends on it is not comparable.
-
-    :param Experiment experiment: Config supplying the trainer base and override format.
-    :param str phase: Phase name to substitute.
-    :param JsonObject overrides: Override layer for the compared trainer input.
-    :return str | None: Comparable input, or None if it can depend on the trial's number.
-    """
-    compose = functools.partial(
-        compose_trainer_input, experiment.trainer_config, overrides, experiment.override_format
-    )
-    known = {"{phase}": phase}
-    wire = json.dumps(compose(substitutions=known), sort_keys=True)
-    # Overrides and mapping keys can contain literal placeholder text.
-    numbered = {**known, _TRIAL_NUMBER_BINDING: "0"}
-    if (
-        _TRIAL_NUMBER_BINDING in wire
-        and json.dumps(compose(substitutions=numbered), sort_keys=True) != wire
-    ):
-        return None
-    return wire
-
-
 def _inherited_advisory(
     experiment: Experiment,
     phase: Phase,
@@ -676,7 +626,7 @@ def _inherited_advisory(
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`) and under the same recorded trainer environment: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
@@ -686,52 +636,17 @@ def _inherited_advisory(
     :param str | None trainer_env_digest: The selected trial's recorded trainer environment.
     :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
     """
-    if (
-        trainer_env_digest is None
-        or not phase.search_space
-        or any(name not in inherited for name in phase.inherits)
-    ):
+    if trainer_env_digest is None:
         return None
-    layer = _inherited_override_payload(phase, inherited)
-    try:
-        baselines = inherited_baselines(experiment, phase, layer)
-    except (TypeError, ValueError):
-        return None
-    defaults = trainer_default_keys(experiment, phase, layer)
-    if len(baselines) + len(defaults) != len(phase.search_space):
-        return None
-    # Let trainer_config supply its own fallback so its runtime substitution still applies.
-    started = winner_overrides(phase, layer, phase.fixed_overrides, {})
-    phases = {configured.name: configured for configured in experiment.phases}
-    gates = sorted(gate.model_dump_json() for gate in phase.gates)
-    devices = _trial_devices(phase)
-    try:
-        fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
-        if "phase" in fields or _TRIAL_NUMBER_BINDING[1:-1] in fields:
-            # The command might use the changing value to choose a training input.
-            return None
-        wanted = _comparison_input(experiment, phase.name, started)
-        if wanted is None:
-            return None
-        found = next(
-            (
-                (name, winner)
-                for name in phase.inherits
-                if (winner := inherited[name]).trial_number >= 0
-                and math.isfinite(winner.metric)
-                and winner.trainer_env_digest == trainer_env_digest
-                and phases[name].repeats == phase.repeats
-                and sorted(gate.model_dump_json() for gate in phases[name].gates) == gates
-                and _trial_devices(phases[name]) == devices
-                and _comparison_input(experiment, name, winner.effective_overrides) == wanted
-            ),
-            None,
-        )
-    except (TypeError, ValueError):
-        return None
+    found = measured_inheritance(
+        experiment,
+        phase,
+        inherited,
+        environment=lambda winner: winner.trainer_env_digest == trainer_env_digest,
+    )
     if found is None:
         return None
-    parent, measured = found
+    parent, measured, baselines, defaults, _cells = found
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
     if sign * metric < sign * measured.metric:
         return None

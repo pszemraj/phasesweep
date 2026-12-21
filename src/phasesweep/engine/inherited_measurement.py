@@ -1,0 +1,169 @@
+"""Whether an inherited parent's winner already measured the configuration a child phase starts from."""
+
+from __future__ import annotations
+
+import functools
+import json
+import math
+from collections.abc import Callable, Mapping
+from typing import NamedTuple
+
+from phasesweep.config.composition import (
+    inherited_baselines,
+    trainer_default_keys,
+    winner_overrides,
+)
+from phasesweep.config.models import Experiment, Phase, _trial_command_fields
+from phasesweep.engine.fingerprints import _inherited_override_payload, _semantic_phase_dump
+from phasesweep.engine.state import Winner
+from phasesweep.runtime.commands import compose_trainer_input
+from phasesweep.runtime.json import JsonObject, JsonValue
+
+_TRIAL_NUMBER_BINDING = "{trial_id}"
+
+
+class InheritedMeasurement(NamedTuple):
+    """A parent's winner that trained exactly the input a child phase's trials receive at the baselines."""
+
+    #: The inherited phase whose winner measured the configuration.
+    parent: str
+    winner: Winner
+    #: The searched keys' baseline values (:func:`phasesweep.config.composition.inherited_baselines`).
+    baselines: JsonObject
+    #: Searched keys no config layer sets, which ran at the trainer's own defaults.
+    defaults: list[str]
+    #: The child's params at the measured configuration, one per repeat member; ``None`` when ``defaults`` is non-empty, since a trainer's default has no value to sample.
+    cells: tuple[JsonObject, ...] | None
+
+
+def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
+    """Return what decides the devices one of a phase's trials trains on.
+
+    The GPU policy and a whole node's device count are part of what a trial means, as the phase fingerprint (:func:`phasesweep.engine.fingerprints._semantic_phase_dump`) records them: a trainer spread over two GPUs trains differently from one on a single leased GPU.
+
+    :param Phase phase: The phase.
+    :return tuple[str, JsonValue]: The GPU policy and the whole-node device count, ``None`` for another policy.
+    """
+    return phase.gpu_policy, _semantic_phase_dump(phase).get("whole_node_device_count")
+
+
+def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject) -> str | None:
+    """Render the input with its known phase binding and require it to be the same for every trial.
+
+    A trial's directory and run name say where it writes, so they stay as written: an output path under ``{trial_dir}`` is how a config hands the trainer its directory. A trial number can seed the trainer, so an input that depends on it is not comparable.
+
+    :param Experiment experiment: Config supplying the trainer base and override format.
+    :param str phase: Phase name to substitute.
+    :param JsonObject overrides: Override layer for the compared trainer input.
+    :return str | None: Comparable input, or None if it can depend on the trial's number.
+    """
+    compose = functools.partial(
+        compose_trainer_input, experiment.trainer_config, overrides, experiment.override_format
+    )
+    known = {"{phase}": phase}
+    wire = json.dumps(compose(substitutions=known), sort_keys=True)
+    # Overrides and mapping keys can contain literal placeholder text.
+    numbered = {**known, _TRIAL_NUMBER_BINDING: "0"}
+    if (
+        _TRIAL_NUMBER_BINDING in wire
+        and json.dumps(compose(substitutions=numbered), sort_keys=True) != wire
+    ):
+        return None
+    return wire
+
+
+def measured_inheritance(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, Winner],
+    *,
+    environment: Callable[[Winner], bool] | None,
+) -> InheritedMeasurement | None:
+    """Find the inherited parent whose winner trained exactly the configuration a phase's trials receive with every searched key at its baseline.
+
+    The compared input is what such a trial receives: the parent layer, the phase's fixed overrides and the baselines, rendered with the phase's name. A parent's winner measured it when it trained on that same input under the same ``repeats`` and the same ``gates``, in any order, and on the same devices (:func:`_trial_devices`): a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it counts as at its baseline but leaves no cell to sample. A trial command that reads ``{phase}`` or ``{trial_id}`` may choose its training input by them, so nothing is comparable under it.
+
+    :param Experiment experiment: The config whose phase is judged.
+    :param Phase phase: The inheriting phase.
+    :param Mapping[str, Winner] inherited: The parents' winners by phase name.
+    :param Callable[[Winner], bool] | None environment: Accepts a parent's winner trained under the phase's trainer environment; with it a winner must also be a finished measurement. ``None`` judges the configuration alone, as for dry-run stand-ins before the parent has run.
+    :return InheritedMeasurement | None: The first such parent in ``inherits`` order, or ``None`` when none measured the configuration or the input cannot be composed.
+    """
+    if not phase.search_space or any(name not in inherited for name in phase.inherits):
+        return None
+    layer = _inherited_override_payload(phase, inherited)
+    try:
+        baselines = inherited_baselines(experiment, phase, layer)
+    except (TypeError, ValueError):
+        return None
+    defaults = trainer_default_keys(experiment, phase, layer)
+    if len(baselines) + len(defaults) != len(phase.search_space):
+        return None
+    phases = {configured.name: configured for configured in experiment.phases}
+    gates = sorted(gate.model_dump_json() for gate in phase.gates)
+    devices = _trial_devices(phase)
+    try:
+        fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
+        if "phase" in fields or _TRIAL_NUMBER_BINDING[1:-1] in fields:
+            return None
+        wanted = _comparison_input(
+            experiment,
+            phase.name,
+            winner_overrides(phase, layer, phase.fixed_overrides, baselines),
+        )
+        if wanted is None:
+            return None
+        found = None
+        for name in phase.inherits:
+            winner = inherited[name]
+            source = phases[name]
+            # The cheap checks come first, so a parent's input is rendered only when it
+            # qualifies otherwise and a parent that cannot qualify cannot fail the search.
+            if (
+                (
+                    environment is None
+                    or (
+                        winner.trial_number >= 0
+                        and math.isfinite(winner.metric)
+                        and environment(winner)
+                    )
+                )
+                and source.repeats == phase.repeats
+                and sorted(gate.model_dump_json() for gate in source.gates) == gates
+                and _trial_devices(source) == devices
+                and _comparison_input(experiment, name, winner.effective_overrides) == wanted
+            ):
+                found = name, winner
+                break
+    except (TypeError, ValueError):
+        return None
+    if found is None:
+        return None
+    parent, winner = found
+    return InheritedMeasurement(
+        parent=parent,
+        winner=winner,
+        baselines=baselines,
+        defaults=defaults,
+        cells=None if defaults else _measured_cells(phase, winner, baselines),
+    )
+
+
+def _measured_cells(phase: Phase, winner: Winner, baselines: JsonObject) -> tuple[JsonObject, ...]:
+    """Return the phase's params at the measured configuration, one per repeat member the winner ran.
+
+    The parent ran under the same ``repeats``, so each of its members is a cell of the phase. A stand-in winner has run no members, so the configured repeat values stand for them.
+
+    :param Phase phase: The inheriting phase.
+    :param Winner winner: The parent's winner that measured the configuration.
+    :param JsonObject baselines: The searched keys' baseline values.
+    :return tuple[JsonObject, ...]: One params mapping per member, or the baselines alone without repeats.
+    """
+    if phase.repeats is None:
+        return (dict(baselines),)
+    values: list[JsonValue] = (
+        [member["repeat"] for member in winner.repeats["members"]]
+        if winner.repeats is not None
+        else list(phase.repeats.values)
+    )
+    return tuple({**baselines, phase.repeats.key: value} for value in values)
