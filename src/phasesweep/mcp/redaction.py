@@ -238,7 +238,11 @@ def status_payload(
         }
         finished_trials_total = sum(phase.trials.get(state, 0) for state in FINISHED_TRIAL_STATES)
         finished_trials_this_run = sum(generation_counts[state] for state in FINISHED_TRIAL_STATES)
-        finished_trials_before_run = max(0, finished_trials_total - finished_trials_this_run)
+        # A taken row trained nothing in any run, so it is counted in taken_trials alone, as the
+        # CLI summary counts it (PhaseCounts.taken); the three counts sum to the total.
+        finished_trials_before_run = max(
+            0, finished_trials_total - finished_trials_this_run - phase.taken_trials
+        )
         target_finished_trials = phase.n_trials
         phases.append(
             {
@@ -253,7 +257,9 @@ def status_payload(
                     max(0, target_finished_trials - finished_trials_total) if available else None
                 ),
                 "target_already_satisfied": (
-                    finished_trials_before_run >= target_finished_trials if available else None
+                    finished_trials_before_run + phase.taken_trials >= target_finished_trials
+                    if available
+                    else None
                 ),
                 "interrupted_reruns": phase.interrupted_reruns if available else None,
                 "interrupted_reruns_earlier_attempt": (

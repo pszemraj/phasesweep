@@ -420,8 +420,9 @@ class PhaseStatusPayload(_ToolPayload):
     finished_trials_before_run: int | None = Field(
         ge=0,
         description=(
-            "Finished rows not owned by the queried run, including any trial the run filled "
-            "from a parent's winner; null when unavailable."
+            "Finished rows a run before the queried one trained, never a trial filled from a "
+            "parent's winner (taken_trials counts those), so it plus finished_trials_this_run "
+            "plus taken_trials is finished_trials_total; null when unavailable."
         ),
     )
     attempts_this_run: int | None = Field(
@@ -446,8 +447,8 @@ class PhaseStatusPayload(_ToolPayload):
     )
     target_already_satisfied: bool | None = Field(
         description=(
-            "Whether the trials finished before this run, a trial it filled from a parent's "
-            "winner among them, already met target_finished_trials; null when counts are "
+            "Whether no trial needed training in this run: the trials finished before it, with "
+            "any taken from a parent's winner, met target_finished_trials; null when counts are "
             "unavailable."
         )
     )

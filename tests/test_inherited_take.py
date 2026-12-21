@@ -207,9 +207,10 @@ def test_a_take_reads_as_a_take_on_every_surface_and_a_phase_without_one_does_no
             item["attempts_this_run"],
             item["finished_trials_this_run"],
             item["finished_trials_before_run"],
+            item["target_already_satisfied"],
         )
         for name, item in by_phase.items()
-    } == {"p": (0, 3, 3, 0), "c": (1, 1, 1, 1)}
+    } == {"p": (0, 3, 3, 0, False), "c": (1, 1, 1, 0, False)}
 
 
 @pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
@@ -256,6 +257,40 @@ def test_a_take_in_the_first_slot_prints_after_the_phase_start_line_that_counts_
         "##:##:##  c  trial 1  RUNNING  y=1",
     ]
     assert child[3].startswith("##:##:##  c  trial 1  COMPLETE  loss 1.25  ")
+
+
+def test_mcp_status_counts_a_run_whose_only_work_was_a_take_apart_from_earlier_trials(
+    tmp_path: Path,
+) -> None:
+    """After a run of the parent alone, a child whose one cell is the take trains nothing: MCP counts that trial as taken, none as finished before the run or in it, and says no trial needed training."""
+    trainer, launches = _trainer(tmp_path)
+    child: JsonObject = {
+        "n_trials": 1,
+        "search_space": {"y": {"type": "categorical", "choices": [0]}},
+    }
+    run_experiment(_experiment(tmp_path, trainer, child=child, parent_only=True))
+    experiment = _experiment(tmp_path, trainer, child=child)
+    run_experiment(experiment)
+    assert count_launches(launches) == 3
+
+    capture = read_result(experiment)[0]
+    status = status_payload(
+        "srv",
+        run_result_snapshot(capture, [], represented_config_fingerprint=None).status,
+        {"run_id": "run-1"},
+        tracking_delivery=None,
+        result_source="current_shared_study",
+        elapsed_seconds=None,
+    )["phases"]
+    assert isinstance(status, list)
+    (item,) = [item for item in status if isinstance(item, dict) and item["phase"] == "c"]
+    assert (
+        item["finished_trials_total"],
+        item["finished_trials_before_run"],
+        item["finished_trials_this_run"],
+        item["taken_trials"],
+        item["target_already_satisfied"],
+    ) == (1, 0, 0, 1, True)
 
 
 def test_a_phase_that_takes_nothing_prints_no_take_text(
