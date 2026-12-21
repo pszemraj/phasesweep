@@ -42,6 +42,7 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import (
     TRIALS_CSV_FILENAME,
     _experiment_dir,
+    _reference_phase,
     _trial_dir_reference,
     _trials_csv_path,
 )
@@ -680,7 +681,7 @@ def _inherited_advisory(
         *([f"at {' '.join(param_facts(baselines))}"] if baselines else []),
         *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
     ]
-    if trial_dir is not None and trial_dir.partition("/")[0] != phase.name:
+    if trial_dir is not None and _reference_phase(trial_dir) != phase.name:
         return Advisory(
             f"no trial beat the configuration it inherited: the winner, {name} "
             f"{objective_text(metric)}, is {parent} winner trial {measured.trial_number}, "

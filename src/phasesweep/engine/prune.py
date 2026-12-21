@@ -75,6 +75,7 @@ from phasesweep.engine.paths import (
     _generations_dir,
     _parse_trial_dir_name,
     _phase_dir,
+    _reference_phase,
     _trial_dir_reference,
     _winner_paths,
 )
@@ -576,7 +577,7 @@ def _kept_directories(rows: Mapping[str, _PhaseRows]) -> dict[str, str]:
     kept: dict[str, str] = {}
     for holder, found in rows.items():
         for reference, reason in found.kept.items():
-            if reference.partition("/")[0] == holder:
+            if _reference_phase(reference) == holder:
                 kept[reference] = reason
             else:
                 kept.setdefault(reference, f"for phase {holder}: {reason}")

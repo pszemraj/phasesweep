@@ -94,6 +94,15 @@ def _trial_dir_reference(trial_dir: Path) -> str:
     return f"{trial_dir.parent.name}/{trial_dir.name}"
 
 
+def _reference_phase(reference: str) -> str:
+    """Return the phase a trial directory reference names, the directory's own phase.
+
+    :param str reference: ``<phase>/<name>``, as :func:`_trial_dir_reference` writes it.
+    :return str: ``<phase>``.
+    """
+    return reference.partition("/")[0]
+
+
 def _parse_trial_dir_reference(value: object, *, label: str) -> str:
     """Parse a trial directory reference as :func:`_trial_dir_reference` writes it.
 
