@@ -353,8 +353,8 @@ def test_two_measured_studies_of_one_reading_name_their_winners_by_study(tmp_pat
     plan = prune_ops._phase_plan(
         experiment,
         experiment.phases[0],
-        [current, earlier],
-        [current, earlier],
+        both := [current, earlier],
+        {"p": prune_ops._read_rows(experiment, experiment.phases[0], both, both, [])},
         prune_ops._recorded_winner_directories(experiment, []),
         set(),
         [],
@@ -418,8 +418,8 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     plan = prune_ops._phase_plan(
         experiment,
         experiment.phases[0],
-        [study, sibling],
-        [study, sibling],
+        both := [study, sibling],
+        {"p": prune_ops._read_rows(experiment, experiment.phases[0], both, both, [])},
         prune_ops._recorded_winner_directories(experiment, []),
         set(),
         [],

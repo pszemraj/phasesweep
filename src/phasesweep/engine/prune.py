@@ -606,35 +606,24 @@ def _phase_plan(
     experiment: Experiment,
     phase: Phase,
     studies: Sequence[optuna.Study],
-    recovered: Sequence[optuna.Study],
+    rows: Mapping[str, _PhaseRows],
     winners: Mapping[str, str],
     kept_links: set[Path],
     configs: Sequence[Experiment],
-    *,
-    adopted: Sequence[optuna.Study] = (),
-    rows: Mapping[str, _PhaseRows] | None = None,
 ) -> PhasePrune:
     """Judge each trial directory of one phase.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
-    :param Sequence[optuna.Study] recovered: Those studies as the next run's recovery leaves them.
+    :param Mapping[str, _PhaseRows] rows: What the rows of every phase that can need a directory say (:func:`_read_rows`), this phase's among them, so a directory another phase's study needs is kept.
     :param Mapping[str, str] winners: Generation of a winner record naming each directory, by its
         ``<phase>/<name>`` reference.
     :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
-    :param Sequence[optuna.Study] adopted: The addressed study at each point where the next run
-        can check the trial it would select while carrying recorded trials, the whole walk last
-        (``AdoptionPlan.checked``), defaults to none.
-    :param Mapping[str, _PhaseRows] | None rows: What every configured phase's rows say, read
-        once by :func:`plan_prune`, so a directory another phase's study needs is kept; defaults
-        to this phase's own rows read from ``studies``, ``recovered``, ``configs`` and ``adopted``.
     :return PhasePrune: The phase's entries and leftovers.
     """
     phase_dir = _phase_dir(experiment, phase.name)
-    if rows is None:
-        rows = {phase.name: _read_rows(experiment, phase, studies, recovered, configs, adopted)}
     found = rows[phase.name]
     kept_for = _kept_directories(rows)
     measurements = _shared_measurements(studies)
@@ -941,11 +930,10 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             experiment,
             phase,
             studies[phase.name],
-            recovered[phase.name],
+            rows,
             winners,
             kept_links,
             by_phase[phase.name],
-            rows=rows,
         )
         for phase in experiment.phases
     )
