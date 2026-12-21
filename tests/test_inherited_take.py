@@ -267,7 +267,14 @@ def test_a_taken_cell_that_wins_the_child_publishes_and_carries(tmp_path: Path) 
     assert winners["c"].attempt_id == winners["p"].attempt_id
     assert winners["c"].trial_dir == winners["p"].trial_dir
     assert str(winners["c"].trial_dir).startswith("p/")
+    # The child's winner is the parent's own row, so it is not compared with itself.
+    advisory = (
+        "no trial beat the configuration it inherited: the winner, loss 0.25, is p winner "
+        f"trial {winners['p'].trial_number}, taken at y=0 instead of training it again"
+    )
+    assert winners["c"].advisory_facts == (advisory,)
     shown = invoke_cli(["show-winners", str(config)]).output
+    assert advisory in shown.replace("\n  ", " ")
     assert str(_experiment_dir(experiment) / str(winners["c"].trial_dir)) in shown
     carried = run_experiment(experiment, from_phase="c")
     assert carried["c"].attempt_id == winners["c"].attempt_id
@@ -304,6 +311,12 @@ def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
     assert sorted(row.params["seed"] for row in taken) == [1, 2]
     assert all(row.params["y"] == 0 for row in taken)
     assert count_launches(launches) == 6 + 4 - 2
+    # The child's winning group is the taken one, so its advisory says so.
+    assert winners["c"].advisory_facts == (
+        "no trial beat the configuration it inherited: the winner, "
+        f"loss {winners['p'].metric:g}, is p winner trial {winners['p'].trial_number}, "
+        "taken at y=0 instead of training it again",
+    )
 
 
 @pytest.mark.parametrize(

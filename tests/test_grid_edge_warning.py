@@ -432,15 +432,23 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
         winners = run_experiment(experiment)
     depth, lr = winners["depth"], winners["lr"]
     # A winner at the inherited lr=3 is the parent's configuration again, which leaves the
-    # parent's winner no alternative to name.
-    again, keep = (
-        (" is that configuration measured again", "")
+    # parent's winner no alternative to name. The child's draw of that cell is the parent's own
+    # measurement, taken instead of trained again, so the advisory says the winner is that row.
+    fact, keep = (
+        (
+            f"the winner, objective {lr.metric:g}, is depth winner trial {depth.trial_number}, "
+            "taken at lr=3 instead of training it again",
+            "",
+        )
         if 3 in choices
-        else ("", "; or use `depth`'s measured winner")
+        else (
+            f"winner objective {lr.metric:g}, depth winner trial {depth.trial_number} measured "
+            f"{depth.metric:g} at lr=3",
+            "; or use `depth`'s measured winner",
+        )
     )
     expected = (
-        f"no trial beat the configuration it inherited: winner objective {lr.metric:g}{again}, "
-        f"depth winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values "
+        f"no trial beat the configuration it inherited: {fact}; add values "
         "to search_space and raise n_trials to cover the enlarged grid; the study keeps its "
         f"finished trials{keep}"
         if advises

@@ -352,6 +352,7 @@ def select_winner(
     if flagged and emit_advisories:
         log.warning(PhaseWarning(phase_name or study.study_name, "; ".join(flagged)))
     environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
+    trial_dir = _trial_dir_reference(_required_trial_dir(best))
     advisory_facts: list[str] = []
     if phase is not None and emit_advisories:
         params = best.params if winning is None else winning.params
@@ -368,6 +369,7 @@ def select_winner(
             params,
             inherited or {},
             trainer_env_digest=environment_digest,
+            trial_dir=trial_dir,
         )
         for advisory in (edge, cost, start):
             if advisory is not None:
@@ -389,7 +391,7 @@ def select_winner(
         gates=gates,
         generation_id=str(best.user_attrs[GENERATION_ID_ATTR]),
         attempt_id=str(best.user_attrs[ATTEMPT_ID_ATTR]),
-        trial_dir=_trial_dir_reference(_required_trial_dir(best)),
+        trial_dir=trial_dir,
         objective_provenance=objective_provenance,
         trainer_env_digest=environment_digest,
         trainer_input=dict(best.user_attrs[TRAINER_INPUT_ATTR]),
@@ -623,10 +625,11 @@ def _inherited_advisory(
     inherited: Mapping[str, Winner],
     *,
     trainer_env_digest: str | None,
+    trial_dir: str | None = None,
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. A winner whose directory is under another phase is the parent's measurement the phase took instead of training it again, so the advisory says that instead of comparing the row with itself.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
@@ -634,6 +637,8 @@ def _inherited_advisory(
     :param Mapping[str, object] params: The winning params, the winning group's for repeats.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
     :param str | None trainer_env_digest: The selected trial's recorded trainer environment.
+    :param str | None trial_dir: The winner's directory as a winner record names it,
+        ``<phase>/<name>``, or ``None`` when it is not known, defaults to None.
     :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
     """
     if trainer_env_digest is None:
@@ -675,6 +680,13 @@ def _inherited_advisory(
         *([f"at {' '.join(param_facts(baselines))}"] if baselines else []),
         *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
     ]
+    if trial_dir is not None and trial_dir.partition("/")[0] != phase.name:
+        return Advisory(
+            f"no trial beat the configuration it inherited: the winner, {name} "
+            f"{objective_text(metric)}, is {parent} winner trial {measured.trial_number}, "
+            + " ".join(["taken", *where, "instead of training it again"]),
+            (further,) if same else (further, keep),
+        )
     return Advisory(
         f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}"
         f"{' is that configuration measured again' if same else ''}, "

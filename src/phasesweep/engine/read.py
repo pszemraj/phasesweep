@@ -714,6 +714,7 @@ def phase_winner_view(
             winner.params,
             inherited or {},
             trainer_env_digest=winner.trainer_env_digest,
+            trial_dir=winner.trial_dir,
         )
         if config_matches and phase is not None
         else None
