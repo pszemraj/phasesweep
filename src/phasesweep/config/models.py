@@ -46,7 +46,6 @@ from phasesweep.config.search import (
     _numeric_spellings,
     _placeholder_values_for,
     _validate_sampler_search_space,
-    draws_discrete_cells,
     phase_draws,
     sampler_search_space,
     sampler_warnings,
@@ -323,23 +322,24 @@ def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObjec
 
 
 def _unrecognized_cell_warnings(experiment: Experiment) -> Iterator[str]:
-    """Warn per phase about searched keys no config layer sets, which keep a child from recognizing the cell its parent measured.
+    """Warn per grid phase about searched keys no config layer sets, which keep a child from recognizing the cell its parent measured.
 
-    A grid or a seeded random sampler over countable axes can take a parent's measurement of a drawn cell, but only where every searched key has a value to compare; a key left to the trainer's own default has none.
+    A child takes its parent's measurement of a drawn cell only where every searched key has a value to compare; a key left to the trainer's own default has none. Only a grid is named: it draws every cell, so one at the trainer's default is certain to train again, while a random draw lands there by chance and the sentence would mostly be noise.
 
     :param Experiment experiment: Loaded experiment.
-    :return Iterator[str]: One sentence per inheriting phase naming every such key.
+    :return Iterator[str]: One sentence per inheriting grid phase naming every such key.
     """
     for phase, layer in _inherited_layers(experiment):
-        if not draws_discrete_cells(phase):
+        if phase.sampler.type != "grid":
             continue
         if unset := trainer_default_keys(experiment, phase, layer):
-            keys = unset[0] if len(unset) == 1 else f"{', '.join(unset[:-1])} and {unset[-1]}"
-            verb = "has" if len(unset) == 1 else "have"
+            one = len(unset) == 1
+            keys = unset[0] if one else f"{', '.join(unset[:-1])} and {unset[-1]}"
             yield (
-                f"Phase {phase.name!r}: search_space {keys} {verb} no value in trainer_config or "
-                "an inherited phase, so the cell its parent already measured cannot be "
-                f"recognized and trains again; set {keys} in trainer_config."
+                f"Phase {phase.name!r}: search_space {keys} {'has' if one else 'have'} no value "
+                "in trainer_config or an inherited phase, so a grid cell at the trainer's "
+                f"{'default' if one else 'defaults'} trains again what its parent measured; set "
+                f"{keys} in trainer_config."
             )
 
 

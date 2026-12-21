@@ -298,46 +298,33 @@ def test_a_trainer_base_placeholder_is_not_an_inherited_search_value(tmp_path: P
     assert _warnings(tmp_path, trainer_config={"dataset": "{phase}"}, phases=phases) == []
 
 
-_CELL_WARNING = "so the cell its parent already measured cannot be recognized and trains again"
+_CELL_WARNING = "trains again what its parent measured"
 
 
 @pytest.mark.parametrize(
-    ("space", "sampler"),
+    "space",
     [
-        ({"lr": {"type": "categorical", "choices": [0.1, 0.2, 0.3, 0.4, 0.5]}}, {"type": "grid"}),
-        (
-            {"lr": {"type": "categorical", "choices": [0.1, 0.2, 0.3, 0.4, 0.5]}},
-            {"type": "random", "seed": 0},
-        ),
-        ({"lr": {"type": "int", "low": 1, "high": 9, "log": True}}, {"type": "random", "seed": 1}),
-        (
-            {"lr": {"type": "float", "low": 0.1, "high": 0.5, "step": 0.1}},
-            {"type": "random", "seed": 0},
-        ),
-        ({"lr": {"type": "float", "low": 0.1, "high": 0.5, "step": 0.1}}, {"type": "grid"}),
+        {"lr": {"type": "categorical", "choices": [0.1, 0.2, 0.3, 0.4, 0.5]}},
+        {"lr": {"type": "float", "low": 0.1, "high": 0.5, "step": 0.1}},
     ],
-    ids=[
-        "grid",
-        "seeded-random-categorical",
-        "seeded-random-int",
-        "seeded-random-step",
-        "step-grid",
-    ],
+    ids=["choices", "stepped-range"],
 )
-def test_a_child_that_cannot_recognize_its_parents_cell_warns(
-    tmp_path: Path, space: dict[str, object], sampler: dict[str, object]
+def test_a_grid_child_that_cannot_recognize_its_parents_cell_warns(
+    tmp_path: Path, space: dict[str, object]
 ) -> None:
-    """A grid or seeded random child over countable axes names a searched key no layer sets."""
+    """A grid child names a searched key no layer sets, whose cell at the trainer's default trains again."""
     phases = [
         phase_payload(name="a"),
-        phase_payload(name="b", inherits=["a"], search_space=space, sampler=sampler, n_trials=5),
+        phase_payload(
+            name="b", inherits=["a"], search_space=space, sampler={"type": "grid"}, n_trials=5
+        ),
     ]
 
     (warning,) = [w for w in _warnings(tmp_path, phases=phases) if _CELL_WARNING in w]
 
     assert warning == (
         "Phase 'b': search_space lr has no value in trainer_config or an inherited phase, "
-        f"{_CELL_WARNING}; set lr in trainer_config."
+        f"so a grid cell at the trainer's default {_CELL_WARNING}; set lr in trainer_config."
     )
 
 
@@ -359,84 +346,36 @@ def test_a_child_with_several_unset_keys_names_them_all(tmp_path: Path) -> None:
 
     assert warning == (
         "Phase 'b': search_space lr, wd and bs have no value in trainer_config or an inherited "
-        f"phase, {_CELL_WARNING}; set lr, wd and bs in trainer_config."
+        f"phase, so a grid cell at the trainer's defaults {_CELL_WARNING}; set lr, wd and bs in "
+        "trainer_config."
     )
 
 
 @pytest.mark.parametrize(
     ("child", "trainer_config", "parent"),
     [
-        pytest.param(
-            {"search_space": {"lr": {"type": "categorical", "choices": [0.1, 0.3]}}},
-            {"lr": 0.1},
-            {},
-            id="trainer-config-sets-it",
-        ),
-        pytest.param(
-            {"search_space": {"lr": {"type": "categorical", "choices": [0.1, 0.3]}}},
-            {},
-            {"fixed_overrides": {"lr": 0.1}},
-            id="inherited-phase-sets-it",
-        ),
-        pytest.param(
-            {
-                "search_space": {"lr": {"type": "categorical", "choices": [0.1, 0.3]}},
-                "inherits": [],
-            },
-            {},
-            {},
-            id="no-parent",
-        ),
-        pytest.param(
-            {
-                "search_space": {"lr": {"type": "categorical", "choices": [0.1, 0.3]}},
-                "sampler": {"type": "random"},
-            },
-            {},
-            {},
-            id="unseeded-random",
-        ),
-        pytest.param(
-            {
-                "search_space": {"lr": {"type": "categorical", "choices": [0.1, 0.3]}},
-                "sampler": {"type": "tpe", "seed": 0},
-            },
-            {},
-            {},
-            id="tpe",
-        ),
-        pytest.param(
-            {"search_space": {"lr": {"type": "float", "low": 0.1, "high": 0.5}}},
-            {},
-            {},
-            id="continuous-axis",
-        ),
-        pytest.param(
-            {
-                "search_space": {
-                    "lr": {"type": "categorical", "choices": [0.1, 0.3]},
-                    "wd": {"type": "float", "low": 0.0, "high": 0.1},
-                },
-            },
-            {},
-            {},
-            id="one-continuous-axis-among-countable-ones",
-        ),
+        pytest.param({}, {"lr": 0.1}, {}, id="trainer-config-sets-it"),
+        pytest.param({}, {}, {"fixed_overrides": {"lr": 0.1}}, id="inherited-phase-sets-it"),
+        pytest.param({"inherits": []}, {}, {}, id="no-parent"),
+        pytest.param({"sampler": {"type": "random", "seed": 0}}, {}, {}, id="seeded-random"),
+        pytest.param({"sampler": {"type": "tpe", "seed": 0}}, {}, {}, id="tpe"),
     ],
 )
-def test_no_unrecognized_cell_warning_where_the_cell_can_be_recognized_or_never_drawn(
+def test_no_unrecognized_cell_warning_where_the_cell_is_recognized_or_only_drawn_by_chance(
     tmp_path: Path,
     child: dict[str, object],
     trainer_config: dict[str, object],
     parent: dict[str, object],
 ) -> None:
-    """A set value, a root phase, an unseeded, adaptive or continuous sampler stay silent."""
-    phases = [
-        phase_payload(name="a", **parent),
-        phase_payload(
-            **{"name": "b", "inherits": ["a"], "sampler": {"type": "random", "seed": 0}, **child}
-        ),
-    ]
+    """A set value, a root phase and a sampler that reaches the trainer's default only by chance stay silent."""
+    grid = {
+        "name": "b",
+        "inherits": ["a"],
+        "sampler": {"type": "grid"},
+        "n_trials": 2,
+        "search_space": {"lr": {"type": "categorical", "choices": [0.1, 0.3]}},
+    }
+    phases = [phase_payload(name="a", **parent), phase_payload(**{**grid, **child})]
 
     warnings = _warnings(tmp_path, trainer_config=trainer_config, phases=phases)
 
@@ -465,7 +404,7 @@ def test_packaged_configs_search_the_values_their_inherited_phases_ran_at(config
 
 @pytest.mark.parametrize("config", _PACKAGED_CONFIGS, ids=lambda path: str(path.relative_to(REPO)))
 def test_packaged_configs_leave_no_inherited_cell_unrecognizable(config: Path) -> None:
-    """Every shipped config's inheriting grid or seeded random phases search keys that something sets."""
+    """Every shipped config's inheriting grid phases search keys that something sets."""
     warnings = experiment_warnings(load_experiment(config))
 
     assert not [warning for warning in warnings if _CELL_WARNING in warning]
