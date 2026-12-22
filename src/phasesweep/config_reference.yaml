@@ -7,7 +7,7 @@
 # The file is one UTF-8 YAML mapping. An unknown or duplicate key, or a value that breaks a constraint stated here, fails config load with an error naming it.
 # Paths: a relative workdir, journal path or execution.cwd resolves against the config file's directory, after symlinks. A leading ~ expands from HOME.
 # Local extractor and gate paths are relative, nonempty and free of NUL and .. segments. stdout.log and stderr.log are the captured streams of the attempt read.
-# Other paths name files in the trial directory. One read for a value or digest must resolve inside it, so a symlink out of it fails the read or gate.
+# Other paths start in the trial directory. Links out are allowed for presence and file or directory size checks, but fail a value or digest read.
 # JSON evidence is parsed strictly: duplicate names or NaN and Infinity tokens invalidate the file. A JSON key is a dotted path of nonempty object keys.
 # YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats. A plan warning names such trainer strings.
 # Numeric keys accept numeric strings, reject booleans and must be finite. Bounds are inclusive, and a lower bound may not exceed its upper bound.
@@ -24,13 +24,13 @@ experiment: string (required)
 
 # Shell command template for one attempt, run by /bin/sh -c in execution.cwd with the trainer environment. It must exit 0 and leave no child running.
 # {config_path}, {overrides} or {overrides_path} carries the trainer input, as override_format says, for example python train.py --config {config_path}.
-# {trial_dir}, {phase}, {trial_id} and {run_name} carry the absolute trial directory, phase, study trial number and run name. Write {{ and }} for literal braces.
-# Recommended: save checkpoints under {trial_dir} and load the latest at start. An interrupted attempt reruns this command there and otherwise restarts at step 0.
+# Use {trial_dir} (absolute path), {phase}, {trial_id} (the trial number that opened the directory) and {run_name}. Write {{ and }} for literal braces.
+# Recommended: save checkpoints under {trial_dir} and load the latest at startup. Reruns reuse the directory when possible. The trainer must restore progress.
 # Warning: exit 0 can score an earlier attempt's result. Quoting and reruns: ../../docs/config.md#trainer-contract
 trial_command: string (required)
 
 # ---------- Objective ----------
-# A read by metric.extractor that fails, or that yields a value that is not a finite number, fails the trial.
+# Invalid or non-finite results fail the trial. For pending reads and retries with no result, see ../../docs/config.md#objective-evidence-constraints-and-gates
 
 # Primary objective: the scalar each trial reports and how trials rank. PhaseSweep does no pruning, evaluation scheduling or checkpoint selection.
 # Selection records advisory confound verdicts on the winner: ../../docs/runtime.md#confound-verdicts
@@ -377,12 +377,12 @@ storage: string | null = null
 # Directory for per-experiment generations, attempt directories, logs and winner files. Write . for the config file's directory; "" fails config load.
 # Warning: changing execution.cwd does not move it. Give trainer outputs a trial-specific path through trainer_config or trial_command.
 # Warning: a run deletes nothing under it, so have the trainer bound its own checkpoints. phasesweep prune CONFIG --confirm deletes what no later run needs.
-# Each trial records the git commit of execution.cwd, and its uncommitted diff to tracked files goes to an owner-only code/<digest>.patch.
+# When Git can read the trainer's commit, each launch records it and saves uncommitted changes to tracked files in an owner-only code/<digest>.patch.
 # See: ../../docs/runtime.md#output-layout
 workdir: string = "./runs"
 
 # Operator-defined identifiers of inputs outside this YAML and the trainer's git work tree, such as dataset_revision and dependency versions.
-# Keys and values are nonblank strings. Each trial records the trainer's git commit and tracked-file changes apart, so tracked trainer code needs no entry.
+# Keys and values are nonblank strings. Tracked trainer code needs no entry when PhaseSweep can record its Git state.
 # Warning: values are copied into each generation's shareable reproducibility.json, so they must not hold secrets.
 # Recommended: change a value whenever its input changes. A study with trials then refuses the changed fingerprint, so run under a new experiment name.
 provenance: map[string, string] = {}
@@ -390,7 +390,7 @@ provenance: map[string, string] = {}
 # ---------- Constraints ----------
 # A measured value outside a constraint's bounds makes the attempt infeasible: it keeps its real objective value for the sampler but cannot win.
 # Every constraint is read even after one is violated.
-# A read that fails, or a value that is not a finite number, fails the attempt at once, before later constraints and gates are read.
+# A failed constraint read or non-finite value stops extraction before later constraints and gates. The same recovery rules apply as for the objective.
 
 # Feasibility bounds on additional scalars, separate from metric ranking. Each item is one constraint.
 constraints: list[object] = []
@@ -422,7 +422,7 @@ observe: list[object] = []
 
 # ---------- MLflow target and ownership ----------
 # env may set MLFLOW_TRACKING_URI, MLFLOW_EXPERIMENT_ID or MLFLOW_EXPERIMENT_NAME only to the mlflow block's own value, and never MLFLOW_RUN_ID.
-# Requires: constraint and observation names and override keys make valid MLflow keys after their phasesweep.* prefix, so acc@1 fails config load.
+# Requires: constraint and observation names and override keys must fit MLflow key rules after prefixing. See ../../docs/mlflow.md#result-delivery-and-recovery
 
 # Native MLflow integration on one existing experiment: the source of the objective's metrics and the destination of PhaseSweep's result projections.
 # Requires: metric.extractor of type mlflow, and no W&B reader or gate anywhere. Local constraints and gates stay allowed.
@@ -461,8 +461,8 @@ mlflow: object | null = null
 
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
-# Before new trials, a changed env or inherit_env value or mlflow target stops the run and names it. Trials whose trainer failed pin no inherit_env value.
-# A name in inherit_env or passthrough_env unset at launch and not in env is named by run --dry-run and at launch; it refuses only if trials recorded it.
+# New trials must match the study's tracked environment. Trainer failures pin no inherited value. MLflow checks the store and experiment separately.
+# Before launching, run and its dry run warn about listed names missing from the composed trainer environment, except the base variables listed below.
 # See: ../../docs/config.md#trainer-contract
 
 # Explicit trainer environment values, as YAML strings. A name must be nonempty and free of = and NUL, and a value free of NUL.
@@ -476,14 +476,14 @@ env: map[string, string] = {}
 execution: object = {}
   # Working directory of every trainer process, recorded relative to workdir's parent when under it. Write . for the config's directory; "" fails config load.
   # validate checks the trainer directory. Launch and run --dry-run check it only for phases that would start trials, before any phase starts.
-  # Unset: the directory phasesweep was started from, or the catalog entry's cwd under MCP. A study with trials refuses a run, not a read, from elsewhere.
+  # Unset: the CLI's starting directory or the catalog entry's cwd under MCP. A changed trainer directory can block a run while still allowing inspection.
   # Recommended: set it, or use absolute interpreter and script paths in trial_command, so the command resolves the same way from every invocation.
   # See: ../../docs/config.md#source-checkout-preflight before running a trainer from a source checkout.
   cwd: string | null = null
 
   # Which ambient variables the trainer inherits: none, a list of names added to what none keeps, or all of them.
   # none keeps only PATH, HOME, LANG, LC_ALL, TMPDIR, USER, LOGNAME and TZ when set, dropping PYTHONPATH, HF_HOME, proxies and CUDA_VISIBLE_DEVICES.
-  # Only listed names are recorded with each trial and compared; those kept by none, or by all, are not. List one, such as PATH, to pin it.
+  # Among inherited values, only listed names are recorded and compared. List a base variable such as PATH to pin it. Managed tracker targets have separate rules.
   # A list's names are unique, nonempty, unpadded, free of = and NUL, and neither TMPDIR nor a passthrough_env name; [] and none are one study.
   # Warning: listed names with TOKEN, KEY, SECRET, PASSWORD or CREDENTIAL get a plan warning, since credentials belong in passthrough_env.
   inherit_env: "all" | "none" | list[string] = "none"
@@ -576,15 +576,15 @@ LogRegexExtractor:
   # Each numeric match is an observation. The reader skips captures that float() cannot parse and accepts nan, inf and 1_0.
   pattern: string (required)
 
-  # Which observation is used: last or first by position in the file, min or max by value, the first of equal extremes. first decodes no line after its match.
+  # Select by position (first or last) or value (min or max, first match on ties). first stops matching after one number but still hashes the whole log.
   # min and max fail the read on any non-finite match, selected or not.
   select: "last" | "first" | "min" | "max" = "last"
 
 # Requires: the top-level mlflow block.
 # See: ../../docs/mlflow.md#select-metrics-and-require-evidence
 MlflowExtractor:
-  # Variant mlflow: read the native unscoped metric history of the attempt's MLflow run once it has finished. A model- or dataset-scoped point fails the read.
-  # A run the trainer ended as FAILED or KILLED fails the read. Under run_mode trainer, an unfinished run is polled until mlflow.timeout_seconds runs out.
+  # Variant mlflow: read native unscoped metric history. A model- or dataset-scoped point fails the read. A checkpoint retry can use earlier runs.
+  # FAILED or KILLED on the attempt's own run fails the read. In trainer mode PhaseSweep polls an unfinished run for up to mlflow.timeout_seconds.
   type: "mlflow" (required)
 
   # Exact nonempty metric name as the trainer logs it, for example eval_loss or eval/loss, with no alias, summary fallback or fuzzy match.
