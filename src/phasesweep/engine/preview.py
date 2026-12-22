@@ -321,16 +321,8 @@ def _addressed_study(
         plan = plan_adoption(
             experiment, phase, inherited, study, siblings, study_name=name, lending=lending
         )
-    if plan is not None:
-        remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-        if (
-            plan.taken
-            or plan.whole_run.total
-            or plan.partial
-            or plan.launches != (remaining, remaining)
-        ):
-            return name, study, plan
-    if not trials:
+    adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
+    if not trials and not adopts:
         note = new_study_note(
             experiment,
             phase,
@@ -339,7 +331,11 @@ def _addressed_study(
         )
         if note is not None:
             out.notes.append(note)
-    return name, study, None
+    if plan is None:
+        return name, study, None
+    remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
+    unchanged = not adopts and not plan.taken and plan.launches == (remaining, remaining)
+    return name, study, None if unchanged else plan
 
 
 def validate_trial_targets(experiment: Experiment) -> None:
@@ -894,7 +890,7 @@ def _preview_launches(
     :param dict[str, Winner] inherited_winners: Winners that supply the phase's inherited values.
     :param int launches: Number of physical launches still required.
     :param int reruns: Required launches that resume or retry an earlier trial.
-    :param int finished: Trials that already count toward the target, none of them taken.
+    :param int finished: Trials that already count toward the target, none of them in ``taken``.
     :param PhaseOutlook out: Receives the verdict and the example command.
     :param int conditional_reruns: Additional budget for repeat member failures, defaults to zero.
     :param int taken: Trials taken from ``lender``'s winner instead of launched, defaults to zero.
@@ -921,7 +917,7 @@ def _launch_verdict(
 
     :param int launches: Physical launches still required.
     :param int reruns: Those that resume or retry an earlier trial.
-    :param int finished: Trials that already count toward the target, none of them taken.
+    :param int finished: Trials that already count toward the target, none of them in ``taken``.
     :param int taken: Trials taken from ``lender``'s winner instead of launched.
     :param str | None lender: The inherited phase whose winner they are.
     :return str: Such as ``would launch 1 trial and take 1 from depth's winner``.

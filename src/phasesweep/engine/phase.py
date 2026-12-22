@@ -1288,14 +1288,15 @@ def _run_phase(
         phase_fingerprint=phase_fingerprint,
         verify_evidence=True,
     )
-    if not study.get_trials(deepcopy=False):
+    # A study that holds only the rows just taken is as new as an empty one.
+    if len(study.get_trials(deepcopy=False)) == len(takes):
         note = new_study_note(experiment, phase, inherited, others)
         if note is not None:
             report.info("%s  %s", phase.name, note)
     # Every phase checks the study it selects from once adoption has added its candidates; the
     # run's preflight checked root studies before that, so only this check notes pruned trials.
     _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
-    if others:
+    if others or takes:
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
     if isinstance(resumed, Winner):

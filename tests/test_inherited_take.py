@@ -291,6 +291,40 @@ def test_a_take_reads_as_a_take_on_every_surface_and_a_phase_without_one_does_no
     } == {"p": (0, 3, 3, 0, False), "c": (1, 1, 1, 0, False)}
 
 
+def test_a_child_that_only_takes_names_its_new_study_and_its_trial_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """When the parent's new winner starts a new child study that one take fills, the dry run and the run both say why the study is new, and the run lists the ``trials.csv`` it wrote without a launch."""
+    _wide_terminal(tmp_path, monkeypatch)
+    trainer, launches = _trainer(tmp_path)
+    child: JsonObject = {
+        "n_trials": 1,
+        "search_space": {"y": {"type": "categorical", "choices": [0]}},
+    }
+
+    def experiment(*xs: int, parent_only: bool = False) -> Experiment:
+        parent: JsonObject = {
+            "n_trials": len(xs),
+            "search_space": {"x": {"type": "categorical", "choices": list(xs)}},
+        }
+        return _experiment(tmp_path, trainer, parent=parent, child=child, parent_only=parent_only)
+
+    run_experiment(experiment(0, 1))
+    grown = experiment(0, 1, 2)
+    run_experiment(experiment(0, 1, 2, parent_only=True))
+    config = write_experiment_config(tmp_path / "exp.yaml", grown)
+    capsys.readouterr()
+    note = "inherits x: 2, so it starts a new study; the earlier study keeps its 1 trial."
+
+    assert note in invoke_cli(["run", str(config), "--dry-run"]).output
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    shown = capsys.readouterr().err
+    assert f"  c  {note}" in shown
+    assert "/c/trials.csv" in shown.partition("\nWritten\n")[2]
+    assert count_launches(launches) == 3
+
+
 @pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
 def test_a_take_prints_after_the_phase_start_line_that_counts_it(
     tmp_path: Path,
@@ -923,6 +957,30 @@ def test_a_changed_reading_rereads_the_taken_row_without_retraining(
     if change == "gated-parent":
         (verdict,) = json.loads(str(taken.user_attrs[GATES_ATTR]))
         assert (verdict["type"], verdict["passed"]) == ("json_scalar_bound", True)
+
+
+def test_an_accepted_partial_result_carries_its_take_without_the_parent(tmp_path: Path) -> None:
+    """A phase deadline accepts a grid child that holds only a take of the grid's last position. A new gate the parent lacks keeps the parent from lending again, so the re-read carries the recorded take alone, at the same position, and replays the accepted result without a launch."""
+    trainer, launches = _trainer(tmp_path, hold_y=2)
+    child: JsonObject = {
+        "n_trials": 4,
+        "timeout_seconds_per_phase": 3.0,
+        "allow_incomplete_on_timeout": True,
+        "sampler": {"type": "grid", "seed": 0},
+        "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
+    }
+    first = run_experiment(_experiment(tmp_path, trainer, child=child))
+    launched = count_launches(launches)
+
+    gated = _experiment(tmp_path, trainer, child={**child, "gates": [_FILE]})
+    second = run_experiment(gated)
+
+    assert count_launches(launches) == launched
+    assert second["c"].attempt_id == first["c"].attempt_id == first["p"].attempt_id
+    before, after = _studies(gated)
+    for study in (before, after):
+        (taken,) = _taken(study)
+        assert _draw_positions(study.get_trials(deepcopy=False))[taken.number] == 3
 
 
 def test_an_in_memory_chain_takes_from_the_parent_it_ran(tmp_path: Path) -> None:
