@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,7 +82,10 @@ from phasesweep.engine.state import (
     constraint_attr,
 )
 from phasesweep.engine.study_policy import (
+    _AcceptedPartialDecision,
+    _at_accepted_partial_target,
     _failure_advice,
+    _load_accepted_partial_decision,
     _PhasePolicyState,
     _raise_answer,
     _raised_target_step,
@@ -226,7 +229,13 @@ class StudyRanking:
     group: RankedGroup | None
 
 
-def rank_study(study: optuna.Study, experiment: Experiment, phase: Phase | None) -> StudyRanking:
+def rank_study(
+    study: optuna.Study,
+    experiment: Experiment,
+    phase: Phase | None,
+    *,
+    without: Collection[int] = (),
+) -> StudyRanking:
     """Rank a study's feasible COMPLETE trials, or its complete repeat groups, and pick the best.
 
     An exact tie in the signed value goes to the lowest draw position. A study with a
@@ -236,13 +245,18 @@ def rank_study(study: optuna.Study, experiment: Experiment, phase: Phase | None)
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase | None phase: Phase supplying the repeat axis of a study without a record, or
         ``None`` to rank single trials.
+    :param Collection[int] without: Trial numbers the ranking leaves out, defaults to none.
     :return StudyRanking: The ranking, whose ``members`` is empty when nothing ranks.
     """
     trials = study.get_trials(deepcopy=False)
     axis = None if phase is None else study_repeat_axis(study, phase)
-    groups = None if axis is None else _rank_groups(trials, experiment, axis)
+    groups = None if axis is None else _rank_groups(trials, experiment, axis, without)
     scored = (
-        [(t, value) for t in trials if (value := _ranked_value(t, experiment)) is not None]
+        [
+            (t, value)
+            for t in trials
+            if t.number not in without and (value := _ranked_value(t, experiment)) is not None
+        ]
         if groups is None
         else [pair for group in groups.groups for pair in groups.members[group.representative]]
     )
@@ -258,6 +272,24 @@ def rank_study(study: optuna.Study, experiment: Experiment, phase: Phase | None)
         key=lambda group: (sign * group.aggregate, min(positions[n] for n in group.numbers)),
     )
     return StudyRanking(trials, groups, scored, groups.members[winning.representative], winning)
+
+
+def accepted_partial(
+    study: optuna.Study, experiment: Experiment, phase: Phase
+) -> _AcceptedPartialDecision | None:
+    """Return the accepted partial result that ends the phase short of its target, if one does.
+
+    It stands for its winner, so it ends nothing once a changed bound or gate leaves no trial that ranks: the phase then trains the rest of its target.
+
+    :param optuna.Study study: The phase's study, live or an in-memory copy.
+    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
+    :param Phase phase: Phase whose target and opt-in are judged.
+    :return _AcceptedPartialDecision | None: The decision, or ``None`` when the phase continues.
+    """
+    decision = _load_accepted_partial_decision(study)
+    if not _at_accepted_partial_target(decision, phase):
+        return None
+    return decision if rank_study(study, experiment, phase).members else None
 
 
 def select_winner(
@@ -696,7 +728,10 @@ def _inherited_advisory(
 
 
 def _rank_groups(
-    trials: Sequence[optuna.trial.FrozenTrial], experiment: Experiment, axis: RepeatAxis
+    trials: Sequence[optuna.trial.FrozenTrial],
+    experiment: Experiment,
+    axis: RepeatAxis,
+    without: Collection[int] = (),
 ) -> _GroupRanking:
     """Group a repeats phase's trials by configuration and keep the complete groups.
 
@@ -705,6 +740,7 @@ def _rank_groups(
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study.
     :param Experiment experiment: Parsed experiment supplying the eligibility bounds.
     :param RepeatAxis axis: The phase's repeat axis.
+    :param Collection[int] without: Trial numbers the ranking leaves out, defaults to none.
     :return _GroupRanking: Every group's standing trials, the complete groups, and the eligible
         trials in incomplete groups.
     """
@@ -717,7 +753,11 @@ def _rank_groups(
     members: dict[int, list[tuple[optuna.trial.FrozenTrial, float]]] = {}
     for found in standing.values():
         found.sort(key=lambda trial: trial.number)
-        scored = [(t, value) for t in found if (value := _ranked_value(t, experiment)) is not None]
+        scored = [
+            (t, value)
+            for t in found
+            if t.number not in without and (value := _ranked_value(t, experiment)) is not None
+        ]
         # Repeat values are distinct, so one member per value is as many members as values,
         # each value matched.
         if len(scored) == len(found) == len(axis.values) and all(
@@ -739,7 +779,9 @@ def _rank_groups(
         incomplete_group=[
             t.number
             for t in trials
-            if t.number not in ranked and _ranked_value(t, experiment) is not None
+            if t.number not in ranked
+            and t.number not in without
+            and _ranked_value(t, experiment) is not None
         ],
     )
 

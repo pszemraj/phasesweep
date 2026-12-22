@@ -103,7 +103,6 @@ from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
     OVERRIDES_ATTR,
-    PHASE_DECISION_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     STUDY_SCHEMA_ATTR,
@@ -136,6 +135,7 @@ from phasesweep.engine.study_policy import (
     _record_reruns,
     _recovery_action,
     _recovery_advice,
+    _retire_partial_decision,
     _settled_trial_count,
     _streak_trials_all_infeasible,
     _validate_recorded_adoption_target,
@@ -1285,7 +1285,7 @@ def _run_phase(
             functools.partial(studies_of_phase, study._storage, experiment.experiment),
             _environment_identity(experiment, phase.name, require_wandb_online=False),
         )
-        if phase.inherits and next_slot(study, phase) is not None
+        if phase.inherits and next_slot(study, experiment, phase) is not None
         else None
     )
     plan = None
@@ -1408,8 +1408,7 @@ def _run_phase(
         run.resume_from(_load_phase_policy_state(study, experiment))
     if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
         study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
-    if resume.partial_decision is not None:
-        study.set_user_attr(PHASE_DECISION_ATTR, None)
+    _retire_partial_decision(study)
     try:
         try:
             _record_allocation_context(

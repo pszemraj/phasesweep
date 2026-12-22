@@ -77,6 +77,7 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
+from phasesweep.engine.selection import accepted_partial, rank_study
 from phasesweep.engine.state import (
     _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
@@ -84,7 +85,6 @@ from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
     OVERRIDES_ATTR,
-    PHASE_DECISION_ATTR,
     RERUN_OF_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
@@ -109,6 +109,7 @@ from phasesweep.engine.study_policy import (
     _record_accepted_partial_decision,
     _record_recovery_boundary,
     _recorded_outcome_sequence,
+    _retire_partial_decision,
     _scheduled_reruns,
     _standing_abort,
     _trial_environment,
@@ -230,7 +231,7 @@ class _Candidate(NamedTuple):
     """A kept attempt another study of the phase holds, as a slot of this study can take it."""
 
     owner: ProducingAttempt
-    #: Draw position in the study that launched it.
+    #: Draw position in the study that launched it, or in the first that took it from a parent's winner.
     position: int
     #: Whether it finished with a success or failure; otherwise it was interrupted.
     terminal: bool
@@ -245,6 +246,26 @@ class _Candidate(NamedTuple):
     def content(self) -> optuna.trial.FrozenTrial:
         """Return the row whose result a slot takes when the attempt is not read again."""
         return self.owner.trial if self.recorded is None else self.recorded[1]
+
+    @property
+    def placed_ahead(self) -> bool:
+        """Say whether the phase put the attempt at its position by its configuration, before its turn."""
+        return DRAW_POSITION_ATTR in self.owner.trial.user_attrs
+
+    def fills_draw(self, phase: Phase, params: Mapping[str, object], at: int) -> bool:
+        """Say whether the attempt stands for a grid or random draw.
+
+        A random draw belongs to its position, so an attempt drawn at another one never stands for it. One taken from a parent's winner was matched by its configuration, which fills any draw of it.
+
+        :param Phase phase: The phase whose sampler makes the draw.
+        :param Mapping[str, object] params: The draw's parameters.
+        :param int at: The draw's position.
+        :return bool: Whether it trained these parameters as this draw.
+        """
+        positioned = phase.sampler.type == "random" and phase_draws(phase)
+        return (not positioned or self.placed_ahead or self.position == at) and _same_value(
+            self.owner.trial.params, params
+        )
 
     @property
     def measured(self) -> bool:
@@ -485,8 +506,6 @@ class _PartialReplay(NamedTuple):
     decision: _AcceptedPartialDecision
     attempts: list[_Candidate]
     retry_sources: dict[str, str]
-    #: Draw positions the sibling recorded for attempts it placed ahead of their turn, by attempt ID.
-    ahead: dict[str, int]
 
 
 def _replay_slot(
@@ -519,14 +538,17 @@ def _replay_slot(
     return Slot(source)
 
 
-def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()) -> Slot | None:
+def next_slot(
+    study: optuna.Study, experiment: Experiment, phase: Phase, launching: Collection[int] = ()
+) -> Slot | None:
     """Return the trial a run of the study allocates next: the one budget rule.
 
     A queued rerun runs first, then the reruns :func:`_scheduled_reruns` owes, then a new draw,
-    and every slot spends one trial of the target. A study holding an accepted partial result at
-    the target allocates nothing.
+    and every slot spends one trial of the target. A study an accepted partial result ends
+    (:func:`phasesweep.engine.selection.accepted_partial`) allocates nothing.
 
     :param optuna.Study study: A live study or an in-memory copy of one.
+    :param Experiment experiment: Current config, whose bounds decide what ranks.
     :param Phase phase: The phase whose target applies.
     :param Collection[int] launching: Rows whose rerun the run launches, each holding one trial
         of the target, defaults to none.
@@ -534,9 +556,10 @@ def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()
         result holds it.
     """
     trials = study.get_trials(deepcopy=False)
-    if len(_finished_trials(trials)) + len(launching) >= _trial_target(
-        phase, trials
-    ) or _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
+    if (
+        len(_finished_trials(trials)) + len(launching) >= _trial_target(phase, trials)
+        or accepted_partial(study, experiment, phase) is not None
+    ):
         return None
     by_number = {trial.number: trial for trial in trials}
     for trial in trials:
@@ -760,6 +783,36 @@ def _assumed_verdict(
     return value, attrs
 
 
+def _position_ahead(
+    experiment: Experiment,
+    phase: Phase,
+    mirror: optuna.Study,
+    candidates: Sequence[_Candidate],
+    held: Collection[int],
+    cells: int | None,
+) -> int | None:
+    """Find the open draw a kept attempt was placed at ahead of its turn.
+
+    The target can end before that draw, so the attempt returns to it before the walk draws in order. Otherwise a new reading would drop a measurement the last one counted and train another in its place.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param optuna.Study mirror: In-memory copy of the study, left as it is.
+    :param Sequence[_Candidate] candidates: Kept attempts the next slot can take.
+    :param Collection[int] held: Draw positions the study's rows hold.
+    :param int | None cells: The grid's size, or ``None`` for another sampler.
+    :return int | None: The position, or ``None`` when no such attempt's draw is open.
+    """
+    for candidate in candidates:
+        at = candidate.position
+        if not candidate.placed_ahead or at in held or (cells is not None and at >= cells):
+            continue
+        probe = mirror_study(experiment, phase, mirror, study_name=mirror.study_name)
+        if candidate.fills_draw(phase, ask_draw(probe, phase, at).params, at):
+            return at
+    return None
+
+
 def walk(
     experiment: Experiment,
     phase: Phase,
@@ -774,7 +827,7 @@ def walk(
 ) -> Iterator[Adopt | Launch]:
     """Walk a study's next slots, filling each with the oldest kept attempt that trained it.
 
-    An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
+    An attempt placed ahead of its turn returns to its draw first (:func:`_position_ahead`). An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
     The unfilled rerun of an interrupted trial holds its trial of the target and the walk goes
     on; every other unfilled slot ends it.
 
@@ -813,7 +866,7 @@ def walk(
     while pool:
         trials = mirror.get_trials(deepcopy=False)
         if replay is None:
-            slot = next_slot(mirror, phase, launching)
+            slot = next_slot(mirror, experiment, phase, launching)
         else:
             slot = _replay_slot(pool[0], trials, replay)
         if slot is None:
@@ -828,8 +881,11 @@ def walk(
                 candidate
                 for candidate in candidates
                 if candidate.terminal
-                and _same_value(candidate.owner.trial.params, params)
-                and (replay is not None or not positioned or candidate.position == at)
+                and (
+                    _same_value(candidate.owner.trial.params, params)
+                    if replay is not None
+                    else candidate.fills_draw(phase, params, at)
+                )
             )
             attempt_id = slot.rerun.user_attrs.get(ATTEMPT_ID_ATTR)
             draw = draws.get(attempt_id) if isinstance(attempt_id, str) else None
@@ -837,10 +893,8 @@ def walk(
             if draw is not None and match is not None and match.draw != draw:
                 match = next((candidate for candidate in eligible if candidate.draw == draw), match)
         else:
-            ahead = (
-                None
-                if replay is None
-                else replay.ahead.get(pool[0].owner.trial.user_attrs[ATTEMPT_ID_ATTR])
+            ahead = _position_ahead(
+                experiment, phase, mirror, candidates, positions.values(), cells
             )
             at = next_draw_position(positions) if ahead is None else ahead
             if cells is not None and at >= cells:
@@ -857,8 +911,7 @@ def walk(
                     (
                         candidate
                         for candidate in candidates
-                        if _same_value(candidate.owner.trial.params, asked.params)
-                        and (not positioned or candidate.position == at)
+                        if candidate.fills_draw(phase, asked.params, at)
                     ),
                     None,
                 )
@@ -1280,9 +1333,7 @@ def _write_adopted(
     :param Adopt step: The row.
     :param bool launch_follows: Whether the slot after this row needs a launch.
     """
-    if study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
-        # Adoption only gets a slot after the old decision stops governing the target.
-        study.set_user_attr(PHASE_DECISION_ATTR, None)
+    _retire_partial_decision(study)
     if step.waiting is not None:
         _settle_waiting(study, step.waiting.number)
     study.add_trial(_with_abort(step) if launch_follows else step.row)
@@ -1315,6 +1366,8 @@ def _partial_replay(
     draws: Mapping[str, str],
 ) -> _PartialReplay | None:
     """Find the newest compatible accepted boundary the study can replay without allocating work.
+
+    Trials re-read under the new settings are assumed to measure. A boundary whose recorded trials then leave nothing to rank is none to replay.
 
     :param Experiment experiment: Current config.
     :param Phase phase: Phase whose requested target governs the boundary.
@@ -1387,12 +1440,7 @@ def _partial_replay(
                     retry_sources[attempt_id] = predecessor
                     break
         attempts = [available[attempt_id] for attempt_id in admitted if attempt_id in missing]
-        ahead = {
-            attempt_id: position
-            for attempt_id in missing
-            if type(position := admitted[attempt_id].user_attrs.get(DRAW_POSITION_ATTR)) is int
-        }
-        replay = _PartialReplay(decision, attempts, retry_sources, ahead)
+        replay = _PartialReplay(decision, attempts, retry_sources)
         probe = mirror_study(experiment, phase, study, study_name=study.study_name)
         placed = [
             step.candidate
@@ -1407,21 +1455,30 @@ def _partial_replay(
             )
             if isinstance(step, Adopt)
         ]
-        if required <= {item.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for item in placed}:
+        if (
+            required <= {item.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for item in placed}
+            and rank_study(probe, experiment, phase).members
+        ):
             return replay._replace(attempts=placed)
     return None
 
 
-def carry_partial_decision(study: optuna.Study, replay: _PartialReplay) -> bool:
+def carry_partial_decision(
+    study: optuna.Study, experiment: Experiment, phase: Phase, replay: _PartialReplay
+) -> bool:
     """Accept the sibling's timeout boundary with this study's durable counts.
 
+    Nothing is accepted without a trial that ranks, as when a deadline ends a live phase, so the run trains the rest of the target.
+
     :param optuna.Study study: The study holding the whole accepted cohort.
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
     :param _PartialReplay replay: The sibling decision whose timeout scope carries.
-    :return bool: Whether the combined cohort is partial, so its boundary was written.
+    :return bool: Whether the combined cohort is partial and ranks, so its boundary was written.
     """
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    if finished == replay.decision.trial_target:
+    if finished == replay.decision.trial_target or not rank_study(study, experiment, phase).members:
         return False
     _record_accepted_partial_decision(
         study,
@@ -1446,8 +1503,8 @@ def _replay_walk(
 ) -> Iterator[Adopt | Launch]:
     """Place a sibling's accepted cohort, then fill the slots after it with other kept attempts.
 
-    Kept attempts the cohort does not hold fill the slots after it through the ordinary walk.
-    Nothing launches before a carried boundary, so the first slot none fills ends the walk.
+    Kept attempts the cohort does not hold fill the slots after it through the ordinary walk,
+    which the first slot none fills ends.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1559,6 +1616,13 @@ def adopt_kept_attempts(
             flush(False)
             return read(candidate)
 
+        def continues() -> bool:
+            """Say whether the phase trains on past these rows rather than carry a boundary.
+
+            :return bool: Whether no replayed boundary will be accepted.
+            """
+            return replay is None or not rank_study(mirror, experiment, phase).members
+
         steps = (
             walk(experiment, phase, mirror, pool, read_after_flush, draws=draws)
             if replay is None
@@ -1568,16 +1632,15 @@ def adopt_kept_attempts(
         )
         for step in steps:
             if isinstance(step, Launch):
-                # No launch follows rows adopted before a carried boundary.
-                flush(replay is None)
+                flush(continues())
             else:
                 if launched_under is not None:
                     _validate_environment_cohort(study, launched_under, (step.row,))
                 held.append(step)
         # The kept attempts ran out, so any slot left launches.
-        flush(replay is None and next_slot(mirror, phase) is not None)
+        flush(continues() and next_slot(mirror, experiment, phase) is not None)
     if replay is not None:
-        carry_partial_decision(study, replay)
+        carry_partial_decision(study, experiment, phase, replay)
     if adoption.total:
         report.info(
             "%s  %s%s; no kept trial was retrained.",

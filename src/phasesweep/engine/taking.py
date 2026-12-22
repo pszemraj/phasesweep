@@ -38,7 +38,6 @@ from phasesweep.engine.reread import (
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GATES_ATTR,
-    PHASE_DECISION_ATTR,
     TRIAL_OUTCOME_ATTR,
     Winner,
     _finished_trials,
@@ -50,6 +49,7 @@ from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _record_recovery_boundary,
     _rerun_slots,
+    _retire_partial_decision,
     _standing_abort,
     _undrawn_cells,
     _validate_environment_cohort,
@@ -254,7 +254,7 @@ def take_winner(
 ) -> list[Take]:
     """Fill the draws at a parent's winning configuration with its measurement, before the phase launches anything.
 
-    Each row records the draw position it fills, so the launches that follow run side by side past it. Only a draw the target reaches is filled, and none the phase measured itself under another reading: a parent's winner never stands for a retry, nor for a result that is about to be re-read. A phase whose own trials, in this study or kept from another reading, ran under another trainer environment takes nothing: its launch is refused, and the row would put two environments in one ranking. Each row is one storage write, so a stop between two members keeps the first and the next run takes the rest.
+    Each row records the draw position it fills, so the launches that follow run side by side past it. Only a draw the target reaches is filled, and none that a trial the phase trained under another reading is about to fill: a parent's winner never stands for a retry, nor for a result that is about to be re-read. A phase whose own trials, in this study or kept from another reading, ran under another trainer environment takes nothing: its launch is refused, and the row would put two environments in one ranking. Each row is one storage write, so a stop between two members keeps the first and the next run takes the rest.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -278,7 +278,7 @@ def take_winner(
     except (StudyFingerprintMismatchError, StudySchemaMismatchError):
         return []
     kept = [
-        candidate.owner.trial
+        candidate
         for candidate in pool
         # The parent's winner now replaces a copy of an earlier one.
         if candidate.terminal and directory_phase(candidate.owner.trial) == phase.name
@@ -286,12 +286,7 @@ def take_winner(
     wanted = [
         member
         for member in lending.members
-        if (attempt_id := member.row.user_attrs[ATTEMPT_ID_ATTR]) not in present
-        and not any(
-            trial.user_attrs[ATTEMPT_ID_ATTR] != attempt_id
-            and _same_value(inheritance_cell(phase, trial.params), member.row.params)
-            for trial in kept
-        )
+        if member.row.user_attrs[ATTEMPT_ID_ATTR] not in present
     ]
     probe = mirror_study(experiment, phase, study, study_name=study.study_name)
     positions = _draw_positions(trials)
@@ -302,6 +297,12 @@ def take_winner(
         position = next_draw_position(positions)
         proposal = ask_draw(probe, phase, position)
         positions[proposal.number] = position
+        own = next(
+            (item for item in kept if item.fills_draw(phase, proposal.params, position)), None
+        )
+        if own is not None:
+            kept.remove(own)
+            continue
         cell = inheritance_cell(phase, proposal.params)
         for index, member in enumerate(wanted):
             if _same_value(member.row.params, cell):
@@ -310,9 +311,8 @@ def take_winner(
     if filled and abort is not None:
         # The recovery boundary comes before the first row past a retired abort.
         _record_recovery_boundary(study, phase)
-    if filled and study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
-        # A partial result accepted below the current target no longer governs it.
-        study.set_user_attr(PHASE_DECISION_ATTR, None)
+    if filled:
+        _retire_partial_decision(study)
     takes = []
     for member, proposal in filled:
         measured = _parsed_trial_outcome(member.row.user_attrs[TRIAL_OUTCOME_ATTR])

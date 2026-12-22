@@ -90,7 +90,7 @@ class AdoptionPlan:
     launches: tuple[int, int]
     #: Extra retry slots if the projected launches fail, by re-read outcome.
     conditional_reruns: tuple[int, int]
-    #: Whether a compatible study's accepted partial boundary carries over.
+    #: Whether a compatible study's accepted partial boundary carries over if every re-read measures.
     partial: bool
     #: The phase's other studies the projections adopt from, then the studies of the parent whose
     #: winner they take, which own the attempts they carry.
@@ -221,9 +221,14 @@ def plan_adoption(
                 else:
                     adoption.count(step, experiment, phase)
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
-            partial = carry_partial_decision(left, replay)
+            partial = carry_partial_decision(left, experiment, phase, replay)
+            trials = left.get_trials(deepcopy=False)
+            target = _trial_target(phase, trials)
+            # Without a trial that ranks no boundary carries, and the phase trains on.
+            launches = 0 if partial else max(0, target - len(_finished_trials(trials)))
+            conditional = conditional_member_retries(phase, target, launches) if launches else 0
             checked: tuple[optuna.Study, ...] = (left,)
-            projections.append((left, adoption, adoption, checked, 0, 0, partial))
+            projections.append((left, adoption, adoption, checked, launches, conditional, partial))
             continue
         whole_run = Adoption()
         first: optuna.Study | None = None
@@ -278,7 +283,7 @@ def plan_adoption(
                 break
             launches += 1
         if first is None:
-            launch_follows = next_slot(mirror, phase) is not None
+            launch_follows = next_slot(mirror, experiment, phase) is not None
             first = (
                 _left_for_launch(experiment, phase, mirror, last, study_name, None)
                 if launch_follows

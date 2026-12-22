@@ -66,7 +66,7 @@ from phasesweep.engine.ledger import (
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
+from phasesweep.engine.optuna import _trial_count_state, _trial_run_state, taken_rows
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_record_path,
@@ -569,6 +569,14 @@ def _read_rows(
             for row in ranking.trials
             if (directory := _recorded_trial_dir(row)) is not None
         }
+        if taken := taken_rows(study):
+            # The run can take a newer winner of the parent in place of these rows, which leaves
+            # the best of the phase's own trials to select.
+            found.keep_selection(
+                rank_study(study, experiment, phase, without=taken),
+                names,
+                "winner if the parent's next result replaces the one taken from it",
+            )
         if index == 0:
             found.keep_selection(ranking, names, "winner after carrying recorded trials")
             continue

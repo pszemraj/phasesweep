@@ -36,7 +36,7 @@ from phasesweep.engine.fingerprints import _inherited_override_payload
 from phasesweep.engine.optuna import _measured_trial_count, study_named, winning_trial
 from phasesweep.engine.publication import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
-from phasesweep.engine.selection import _phase_refusal, select_winner
+from phasesweep.engine.selection import _phase_refusal, accepted_partial, select_winner
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     Winner,
@@ -45,9 +45,6 @@ from phasesweep.engine.state import (
     _recorded_identity,
 )
 from phasesweep.engine.study_policy import (
-    _AcceptedPartialDecision,
-    _at_accepted_partial_target,
-    _load_accepted_partial_decision,
     _PhasePolicyState,
     _standing_abort,
     _validate_trial_target,
@@ -303,7 +300,7 @@ def _load_winner(
 
     if winner.completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:
         # Without the opt-in, running the phase continues the work its deadline left
-        # (study_policy._at_accepted_partial_target), so that step leads.
+        # (selection.accepted_partial), so that step leads.
         finish = (
             "finish its interrupted trials" if experiment.persistent else "run it again in full"
         )
@@ -558,7 +555,6 @@ class _PhaseResume:
 
     policy_state: _PhasePolicyState
     phase_fingerprint: str
-    partial_decision: _AcceptedPartialDecision | None
     recovery_abort: JsonObject | None
 
 
@@ -583,14 +579,13 @@ def _judge_recorded_phase(
     :param bool verify_evidence: Whether this is the run's own judgement, which re-proves a replayed winner's evidence and reports its advisories, rather than a preview's.
     :raises TrialTargetRefusedError: ``phase.n_trials`` is below what the study's records allow.
     :raises PhaseAbortRefusedError: A recorded abort or failure streak still stops the phase.
-    :raises TimeoutError: An accepted partial-timeout decision replays with no feasible trial.
     :raises StudySchemaMismatchError: Durable phase state contradicts the study's trials.
     :raises TrialEvidenceMissingError: A replayed winner's evidence is missing or altered.
     :return _PhaseResume | Winner: The validated state, or the replayed partial-timeout winner.
     """
     _validate_trial_target(study, phase, experiment)
-    partial_decision = _load_accepted_partial_decision(study)
-    if _at_accepted_partial_target(partial_decision, phase):
+    partial_decision = accepted_partial(study, experiment, phase)
+    if partial_decision is not None:
         trials = study.get_trials(deepcopy=False)
         if (
             policy_state.max_sequence != partial_decision.outcome_sequence
@@ -616,7 +611,7 @@ def _judge_recorded_phase(
                 timeout_scope=partial_decision.timeout_scope,
             ),
             study_outcome_sequence=policy_state.max_sequence,
-            deadline_scope=partial_decision.timeout_scope,
+            deadline_scope=None,
             verify_evidence=verify_evidence,
         )
     refusal = _phase_refusal(experiment, phase, study, policy_state)
@@ -625,7 +620,6 @@ def _judge_recorded_phase(
     return _PhaseResume(
         policy_state=policy_state,
         phase_fingerprint=phase_fingerprint,
-        partial_decision=partial_decision,
         recovery_abort=_standing_abort(phase, study, policy_state)[0],
     )
 

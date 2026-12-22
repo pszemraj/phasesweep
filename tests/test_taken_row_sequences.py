@@ -11,7 +11,6 @@ from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment
 from phasesweep.engine.errors import NoFeasibleTrialError, StudyFingerprintMismatchError
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase
-from phasesweep.engine.prune import plan_prune
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_DIR_ATTR, directory_phase
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject
@@ -207,34 +206,26 @@ def test_a_kept_take_behind_untrained_draws_refuses_a_launch_under_another_envir
     assert count_launches(launches) == 3
 
 
-@pytest.mark.parametrize(
-    "gates",
-    [[], [{"type": "required_file", "path": "r.json"}]],
-    ids=["populated", "new-reading"],
-)
-def test_a_raised_target_never_ranks_a_kept_take_with_draws_trained_under_another_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gates: list[JsonObject]
+def test_a_changed_reading_keeps_a_take_and_so_refuses_another_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Raising the target would rank a take from an aborted run with two draws trained under another environment. Status and prune explain why the run would refuse, even when a new gate addresses an absent or empty study."""
+    """A child took its parent's winner and aborted on its own cells. Under another value of a tracked variable, a new metric with a target that ends before the taken draw still ranks the take, so the run refuses to train beside it; under the recorded value it keeps the take and trains nothing twice."""
     trainer, launches = write_launching_trainer(
         tmp_path,
         """
-        parent = os.environ["TAKE_PROBE"] == "parent"
-        if parent and args.y:
+        if args.y and os.environ["TAKE_PROBE"] == "parent" and not saves:
             raise SystemExit(1)
-        loss = 1 if parent else 5 + args.y
-        out.write_text(json.dumps({"loss": loss, "loss2": 2 * loss}))
+        out.write_text(json.dumps({"loss": 1 + args.y, "loss2": 2 + 2 * args.y}))
         """,
     )
 
-    def experiment(key: str, n_trials: int, limit: int, *checks: JsonObject) -> Experiment:
+    def experiment(key: str, n_trials: int, limit: int) -> Experiment:
         return parent_child_experiment(
             tmp_path,
             trainer,
             parent={**_ONE_CELL, "n_trials": 1},
             child={
                 "n_trials": n_trials,
-                "gates": list(checks),
                 "allow_partial_grid": True,
                 "max_consecutive_failures": limit,
                 # This seed draws the parent's y=0 last.
@@ -248,26 +239,19 @@ def test_a_raised_target_never_ranks_a_kept_take_with_draws_trained_under_anothe
     monkeypatch.setenv("TAKE_PROBE", "parent")
     with pytest.raises(PhaseSweepError, match="aborted"):
         run_experiment(experiment("loss", 4, 1))
-    monkeypatch.setenv("TAKE_PROBE", "child")
     shorter = experiment("loss2", 3, 2)
-    assert run_experiment(shorter)["c"].metric == 12
-    assert count_launches(launches) == 4
+    monkeypatch.setenv("TAKE_PROBE", "child")
+    for _ in range(2):
+        with pytest.raises(StudyFingerprintMismatchError, match='TAKE_PROBE "parent" -> "child"'):
+            run_experiment(shorter)
+    assert count_launches(launches) == 2
 
-    raised = experiment("loss2", 4, 2, *gates)
-    config = write_experiment_config(tmp_path / "exp.yaml", raised)
-    for dry_run in (True, False):
-        with pytest.raises(StudyFingerprintMismatchError, match="environments for `TAKE_PROBE`"):
-            run_experiment(raised, dry_run=dry_run)
-        for options in ([], ["--trials"]):
-            shown = " ".join(invoke_cli(["status", str(config), *options]).output.split())
-            assert "different recorded trainer environments for `TAKE_PROBE`" in shown
-            assert "Run the same configuration to reuse" not in shown
+    monkeypatch.setenv("TAKE_PROBE", "parent")
+    (tmp_path / "saves").touch()
+    winners = run_experiment(shorter)
 
-    with pytest.raises(StudyFingerprintMismatchError, match="environments for `TAKE_PROBE`"):
-        plan_prune(raised)
-    assert [entry.params for entry in plan_prune(shorter).deletions] == [{"y": 3}]
-    assert run_experiment(shorter)["c"].metric == 12
-    assert count_launches(launches) == 4
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    assert count_launches(launches) == 3
 
 
 def test_an_accepted_partial_child_replays_beside_the_take_of_a_new_parent_winner(
@@ -466,3 +450,149 @@ def test_a_parent_that_retrains_in_a_taken_directory_keeps_what_the_child_read(
     assert count_launches(launches) == 3
     assert winners["c"].attempt_id == first["p"].attempt_id
     assert winners["c"].metric == pytest.approx(2 * first["p"].metric)
+
+
+def _launch_scores(tmp_path: Path, scores: list[float]) -> tuple[Path, Path]:
+    """Drop a trainer whose launches score ``scores`` in turn and write their number to ``other.json`` and, once ``saves`` exists, ``model.bin``."""
+    return write_launching_trainer(
+        tmp_path,
+        f"""
+        loss = {scores!r}[launch - 1]
+        out.write_text(json.dumps({{"loss": loss, "loss2": loss}}))
+        (out.parent / "other.json").write_text(json.dumps({{"size": launch}}))
+        if saves:
+            (out.parent / "model.bin").write_text(str(launch))
+        """,
+    )
+
+
+def test_a_changed_reading_keeps_a_taken_row_placed_ahead_of_its_turn(tmp_path: Path) -> None:
+    """The grid draws the taken cell last. With the target lowered to what an interrupted run measured, a gate every trial passes re-reads both measurements, launches nothing and leaves the winner alone."""
+    trainer, launches = write_xy_trainer(tmp_path, hold_y=3.0)
+
+    def experiment(n_trials: int, *gates: JsonObject) -> Experiment:
+        child: JsonObject = {
+            "n_trials": n_trials,
+            "allow_partial_grid": True,
+            "sampler": {"type": "grid", "seed": 0},
+            "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
+            "gates": list(gates),
+        }
+        return parent_child_experiment(tmp_path, trainer, child=child)
+
+    with held_run(tmp_path, write_experiment_config(tmp_path / "exp.yaml", experiment(4))):
+        pass
+    kept = run_experiment(experiment(2))
+    launched = count_launches(launches)
+    measured = [
+        row.params["y"] for row in phase_trials(experiment(2), "c") if row.value is not None
+    ]
+    assert measured == [0, 2]
+
+    winners = run_experiment(experiment(2, {"type": "required_file", "path": "r.json"}))
+
+    assert count_launches(launches) == launched
+    assert winners["c"].attempt_id == kept["c"].attempt_id == kept["p"].attempt_id
+
+
+@pytest.mark.parametrize("together", [False, True], ids=["one-edit-at-a-time", "both-edits"])
+def test_two_edits_give_the_same_cohort_together_as_one_at_a_time(
+    tmp_path: Path, together: bool
+) -> None:
+    """A seeded random child draws y=0, 1, 0. It trained the first two under a gate its parent lacks. Dropping the gate and raising the target gives the third draw the parent's measurement either way, and keeps both of the child's own."""
+    trainer, launches = _launch_scores(tmp_path, [0.25, 5.0, 1.0])
+
+    def experiment(n_trials: int, *gates: JsonObject, parent_only: bool = False) -> Experiment:
+        child: JsonObject = {
+            "n_trials": n_trials,
+            "sampler": {"type": "random", "seed": 0},
+            "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
+            "gates": list(gates),
+        }
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**_ONE_CELL, "n_trials": 1},
+            child=child,
+            parent_only=parent_only,
+        )
+
+    run_experiment(experiment(2, parent_only=True))
+    (tmp_path / "saves").touch()
+    run_experiment(experiment(2, _MODEL))
+    if not together:
+        run_experiment(experiment(2))
+    winners = run_experiment(experiment(3))
+
+    assert count_launches(launches) == 3
+    assert sorted(str(row.value) for row in _newest_rows(experiment(3), "c")) == [
+        "0.25",
+        "1.0",
+        "5.0",
+    ]
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+
+
+def test_prune_keeps_the_trial_that_wins_once_the_parent_replaces_a_taken_one(
+    tmp_path: Path,
+) -> None:
+    """The child's best row is one it took. After the parent retrained that configuration worse, the next run takes the new measurement instead and selects the child's own best trial, so a prune before that run keeps its checkpoint."""
+    trainer, launches = _launch_scores(tmp_path, [5.0, 1.0, 3.0, 2.0])
+
+    def experiment(goal: str, parent: JsonObject, *, parent_only: bool = False) -> Experiment:
+        built = parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**_ONE_CELL, **parent},
+            child={
+                "n_trials": 3,
+                "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2]}},
+            },
+            parent_only=parent_only,
+        )
+        metric = built.metric.model_copy(update={"goal": goal})
+        return built.model_copy(update={"metric": metric})
+
+    run_experiment(experiment("minimize", {"n_trials": 1}))
+    (tmp_path / "saves").touch()
+    retried: JsonObject = {"n_trials": 2, "gates": [_MODEL]}
+    run_experiment(experiment("maximize", retried, parent_only=True))
+    final = experiment("maximize", retried)
+    config = write_experiment_config(tmp_path / "exp.yaml", final)
+
+    result = invoke_cli(["prune", str(config), "--confirm"])
+    assert result.exit_code == 0, result.output
+    winners = run_experiment(final)
+
+    assert count_launches(launches) == 4
+    assert winners["c"].metric == 3.0
+    assert (tmp_path / "runs" / "t" / str(winners["c"].trial_dir) / "r.json").exists()
+
+
+def test_a_child_keeps_the_file_it_read_on_a_taken_row_another_gate_failed(
+    tmp_path: Path,
+) -> None:
+    """The child's reading passed the taken trial's ``other.json`` and failed it for a file no trial writes. Once a retry of the parent rewrote the directory, a corrected child still reads the ``other.json`` that trial left."""
+    trainer, launches = _launch_scores(tmp_path, [5.0, 6.0, 4.0])
+    missing: JsonObject = {"type": "required_file", "path": "never.txt"}
+
+    def experiment(parent: JsonObject, *gates: JsonObject) -> Experiment:
+        return parent_child_experiment(
+            tmp_path, trainer, parent={**_ONE_CELL, **parent}, child={"gates": list(gates)}
+        )
+
+    first: JsonObject = {"n_trials": 1}
+    later: JsonObject = {"n_trials": 2, "gates": [_MODEL]}
+    taken = run_experiment(experiment(first))["p"].attempt_id
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment(first, _OTHER, missing))
+    (tmp_path / "saves").touch()
+    corrected = {**_OTHER, "max": 2}
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment(later, _OTHER, missing))
+    launched = count_launches(launches)
+
+    winners = run_experiment(experiment(later, corrected))
+
+    assert count_launches(launches) == launched
+    assert (winners["c"].attempt_id, winners["c"].metric) == (taken, 5.0)

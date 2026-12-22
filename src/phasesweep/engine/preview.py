@@ -325,7 +325,7 @@ def _addressed_study(
                 lambda parent: recorded.studies.get(parent, ()),
                 _environment_identity(experiment, phase.name, require_wandb_online=False),
             )
-            if phase.inherits and (study is None or next_slot(study, phase) is not None)
+            if phase.inherits and (study is None or next_slot(study, experiment, phase) is not None)
             else None
         )
         plan = plan_adoption(
@@ -870,6 +870,9 @@ def _preview_adoption(
         )
         evidence = "re-read" if placeholder else "recorded"
         out.verdict = f"{reached}: would select from the {evidence} evidence"
+        if plan.partial and upper:
+            _warn_possible_launches(phase, upper, conditional=conditional)
+            return PhasePreview(winner=winner, launches=None, reruns=0)
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if low > 0:
         if phase.inherits or source is None:
@@ -903,17 +906,25 @@ def _preview_adoption(
         else "launch count unresolved"
     )
     if high_or_unknown is not None:
-        depends_on = "the re-read results"
-        if conditional:
-            depends_on += " and any repeat member failures"
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                f"may need to launch up to {plural(upper, 'trial')} depending on {depends_on}",
-            )
-        )
+        _warn_possible_launches(phase, upper, conditional=conditional)
     winner = _preview_trial_command(experiment, phase, inherited_winners, out)
     return PhasePreview(winner=winner, launches=None, reruns=0)
+
+
+def _warn_possible_launches(phase: Phase, most: int, *, conditional: bool) -> None:
+    """Warn how many trials a phase may launch once its kept trials are read again.
+
+    :param Phase phase: The phase.
+    :param int most: The most launches either verdict on the re-reads leaves.
+    :param bool conditional: Whether that counts retries of failed repeat members.
+    """
+    failures = " and any repeat member failures" if conditional else ""
+    log.warning(
+        PhaseWarning(
+            phase.name,
+            f"may need to launch up to {plural(most, 'trial')} depending on the re-read results{failures}",
+        )
+    )
 
 
 def replay_study_names(

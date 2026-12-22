@@ -30,13 +30,16 @@ from tests.conftest import (
     cli_refusal_text,
     count_launches,
     cut_trial_at_phase_deadline,
+    invoke_cli,
     killed_while_training,
     make_experiment,
     make_trial_context,
     parent_child_experiment,
     phase_study,
     phase_trials,
+    write_experiment_config,
     write_flaky_trainer,
+    write_launching_trainer,
     write_trainer,
     write_trial_zero_trainer,
     write_xy_trainer,
@@ -340,6 +343,53 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
     completion = run_experiment(experiment)["p"].completion
     assert (completion["finished_trials"], completion["incomplete"]) == (3, False)
     assert count_launches(launches) == 1 + 3
+
+
+@pytest.mark.parametrize("change", ["bound", "gate"])
+@pytest.mark.integration
+def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A partial result was accepted with one of two cells measured. Once a new bound, or a new gate that has the trial read again, rejects that trial, the same target trains the other cell instead of failing on the accepted result every time."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch == 2:
+            {announce_start(started)}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": 5 if launch == 1 else 1}}))
+        """,
+    )
+
+    def experiment(*, changed: bool) -> Experiment:
+        parent: JsonObject = {
+            "n_trials": 2,
+            "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
+            "timeout_seconds_per_phase": 90.0 if changed else 60.0,
+            "allow_incomplete_on_timeout": True,
+        }
+        if changed and change == "gate":
+            parent["gates"] = [
+                {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
+            ]
+        built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+        if not changed or change == "gate":
+            return built
+        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": 3})})
+
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+    assert run_experiment(experiment(changed=False))["p"].completion["incomplete"] is True
+    assert killed_while_training(cut)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment(changed=True))
+    preview = invoke_cli(["run", str(config), "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert ("launch 1 trial" if change == "bound" else "may need to launch") in preview.output
+
+    winner = run_experiment(experiment(changed=True))["p"]
+
+    assert (winner.metric, winner.completion["incomplete"]) == (1.0, False)
+    assert count_launches(launches) == 3
 
 
 @pytest.mark.parametrize("feasible", [True, False], ids=["feasible", "outside-bound"])

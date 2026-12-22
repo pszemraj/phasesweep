@@ -310,17 +310,28 @@ class _AcceptedPartialDecision:
 def _at_accepted_partial_target(
     decision: _AcceptedPartialDecision | None, phase: Phase
 ) -> typing.TypeGuard[_AcceptedPartialDecision]:
-    """Check whether an accepted partial result governs the phase's current target.
+    """Check whether a partial result was accepted at the phase's current target.
+
+    Whether it still ends the phase also depends on its trials (:func:`phasesweep.engine.selection.accepted_partial`).
 
     :param _AcceptedPartialDecision | None decision: Recorded decision, if any.
     :param Phase phase: Phase whose current target and opt-in are judged.
-    :return bool: Whether the decision governs this target.
+    :return bool: Whether it was accepted at this target.
     """
     return (
         decision is not None
         and phase.n_trials == decision.trial_target
         and phase.allow_incomplete_on_timeout
     )
+
+
+def _retire_partial_decision(study: optuna.Study) -> None:
+    """Drop an accepted partial result that no longer ends the phase.
+
+    :param optuna.Study study: The live study, or an in-memory copy.
+    """
+    if study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
+        study.set_user_attr(PHASE_DECISION_ATTR, None)
 
 
 class _AllocationRecord(TypedDict):
@@ -1909,6 +1920,8 @@ def _reached_study_refusals(
     :param dict[str, AdoptionPlan] | None preview_plans: If given, receives plans by study name.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
+    from phasesweep.engine.selection import accepted_partial
+
     siblings = checked if siblings is None else siblings
     reached: list[tuple[Phase, optuna.Study]] = []
     for _, phase in experiment.phases_from(from_phase):
@@ -1929,10 +1942,9 @@ def _reached_study_refusals(
                 experiment, phase, study, siblings[phase.name]
             )
             judged = study if plan is None else plan.failed
-            partial = _load_accepted_partial_decision(judged)
             judged_trials = judged.get_trials(deepcopy=False)
             finished = len(_finished_trials(judged_trials))
-            needs_new_trials = not _at_accepted_partial_target(partial, phase) and (
+            needs_new_trials = accepted_partial(judged, experiment, phase) is None and (
                 _trial_target(phase, judged_trials) > finished
                 if plan is None
                 else min(plan.launches) > 0

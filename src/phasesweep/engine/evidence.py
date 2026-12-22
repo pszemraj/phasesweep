@@ -168,8 +168,8 @@ class _SharedFiles:
 
     #: Each objective and constraint file and trainer input, as the ledger records it.
     measurements: set[_SharedMeasurement] = field(default_factory=set)
-    #: Every measured attempt by ID, with the value files that the JSON gates of the
-    #: readings that measured it read; no record holds their digests.
+    #: Every measured attempt by ID, with the value files that the JSON gates of every reading
+    #: of it read, whatever its verdict; no record holds their digests.
     gate_values: dict[str, set[str]] = field(default_factory=dict)
 
 
@@ -223,10 +223,13 @@ def _measured_files(
 def _shared_measurements(studies: Iterable[optuna.Study]) -> dict[str, _SharedFiles]:
     """Index what measured attempts read from directories a later launch or prune may change.
 
+    Once one reading measured an attempt, the gates of every reading of it count: a reading that failed it on one gate still passed it on the files of the others.
+
     :param Iterable[optuna.Study] studies: Studies including the phases that took these measurements.
     :return dict[str, _SharedFiles]: The files by the original trainer directory's phase and name.
     """
     by_directory: dict[str, _SharedFiles] = {}
+    gated: dict[tuple[str, str], set[str]] = {}
     for study in studies:
         gate_values = {
             path.relative
@@ -234,16 +237,19 @@ def _shared_measurements(studies: Iterable[optuna.Study]) -> dict[str, _SharedFi
             if path.kind == "value"
         }
         for trial in study.get_trials(deepcopy=False):
-            identity = _selection_candidate_identity(trial)
-            if identity is None:
+            attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
+            if not trial.state.is_finished() or not isinstance(attempt_id, str):
                 continue
             try:
                 directory = _trial_dir_reference(_required_trial_dir(trial))
             except ValueError:
                 continue
-            attempt_id = identity[1]
+            read = gated.setdefault((directory, attempt_id), set())
+            read.update(gate_values)
+            if _selection_candidate_identity(trial) is None:
+                continue
             shared = by_directory.setdefault(directory, _SharedFiles())
-            shared.gate_values.setdefault(attempt_id, set()).update(gate_values)
+            shared.gate_values[attempt_id] = read
             if (trainer_input := _trainer_input_measurement(trial, attempt_id)) is not None:
                 shared.measurements.add(trainer_input)
             try:
