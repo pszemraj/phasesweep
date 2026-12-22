@@ -614,7 +614,7 @@ def _accepted_trial_target(study: optuna.Study) -> int:
 def _trial_target_floor(study: optuna.Study, experiment: Experiment) -> tuple[int, str]:
     """Return the lowest ``n_trials`` the study's recorded state allows, and the reason.
 
-    Finished trials stand, and so do the targets a recorded decision was taken at: the raised
+    Finished trials stand, and so do the targets a recorded decision was taken at: the
     target that resumed the phase past an abort, and the target a standing abort stopped at,
     which only a higher one retires. A target a launch accepted but never reached records no
     decision, so a run after an interruption may lower it.
@@ -628,8 +628,8 @@ def _trial_target_floor(study: optuna.Study, experiment: Experiment) -> tuple[in
     floors = [(finished, f"already has {plural(finished, 'finished trial')}")]
     recovery = _load_recovery_record(study)
     if recovery is not None:
-        raised = recovery.trial_target
-        floors.append((raised, f"continued past an abort when n_trials was raised to {raised}"))
+        resumed = recovery.trial_target
+        floors.append((resumed, f"continued past an abort at n_trials={resumed}"))
     abort = _load_phase_policy_state(study, experiment).abort
     if abort is not None and isinstance(stopped := abort["trial_target"], int):
         floors.append((stopped, f"aborted at n_trials={stopped}"))
