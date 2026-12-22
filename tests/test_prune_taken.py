@@ -16,9 +16,12 @@ from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     count_launches,
     invoke_cli,
+    make_experiment,
     parent_child_experiment,
+    parent_child_phases,
     phase_trials,
     write_experiment_config,
+    write_linked_checkpoint_trainer,
     write_xy_trainer,
 )
 
@@ -86,6 +89,41 @@ def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(
     assert (root / str(after["p"].trial_dir)).is_dir()
     assert (root / taken).is_dir()
     assert not any((root / reference).exists() for reference in deleted)
+
+
+@pytest.mark.parametrize("omit_child", [False, True])
+def test_prune_follows_a_childs_gate_inside_the_parents_checkpoint(
+    tmp_path: Path, omit_child: bool
+) -> None:
+    """A gate added after a take protects the file it read through the original checkpoint's links."""
+    trainer = write_linked_checkpoint_trainer(tmp_path)
+
+    def experiment(*gates: JsonObject) -> Experiment:
+        child: JsonObject = {
+            "n_trials": 1,
+            "search_space": {"y": {"type": "categorical", "choices": [0]}},
+            "gates": list(gates),
+        }
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            trainer_config={"y": 0},
+            phases=parent_child_phases(_TWO_CELLS, child),
+        )
+
+    run_experiment(experiment())
+    gated = experiment(
+        {"type": "artifact_size", "path": "checkpoint", "source": "directory", "min_bytes": 5}
+    )
+    winners = run_experiment(gated)
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    weights = _experiment_dir(gated) / str(winners["c"].trial_dir) / "checkpoint" / "weights"
+    assert weights.read_bytes() == b"model"
+    pruning = gated.model_copy(update={"phases": gated.phases[:1]}) if omit_child else gated
+    config = write_experiment_config(tmp_path / "prune.yaml", pruning)
+    invoke_cli(["prune", str(config), "--confirm"])
+    assert weights.read_bytes() == b"model"
+    assert run_experiment(gated)["c"].attempt_id == winners["c"].attempt_id
 
 
 def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> None:

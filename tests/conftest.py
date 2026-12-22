@@ -1346,6 +1346,36 @@ def single_trial_confound(trial_number: int) -> ConfoundBlock:
     }
 
 
+def write_linked_checkpoint_trainer(tmp_path: Path) -> Path:
+    """Write a trainer whose second trial links through a shared directory to the first trial's weights.
+
+    :param Path tmp_path: Trainer and shared directory root.
+    :return Path: The trainer script. Phase q fails to allow a stop before publication.
+    """
+    return write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import os
+        from pathlib import Path
+        trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        if trial.parent.name == "q":
+            raise SystemExit(1)
+        number = int(os.environ["PHASESWEEP_TRIAL_ID"])
+        checkpoint = trial / "checkpoint"
+        if number == 0:
+            checkpoint.mkdir()
+            (checkpoint / "weights").write_bytes(b"model")
+        else:
+            shared = Path(__file__).parent / "shared"
+            shared.mkdir()
+            weights = next(trial.parent.glob("trial_00000__*/checkpoint/weights"))
+            (shared / "weights").symlink_to(weights)
+            checkpoint.symlink_to(shared, target_is_directory=True)
+        print(f"x={1 - number}")
+        """,
+    )
+
+
 def write_trainer(path: Path, body: str) -> Path:
     """Write an executable Python trainer script to ``path``.
 

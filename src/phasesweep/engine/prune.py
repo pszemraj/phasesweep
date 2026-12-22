@@ -66,7 +66,7 @@ from phasesweep.engine.ledger import (
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.optuna import _trial_count_state, _trial_run_state, taken_from
+from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_record_path,
@@ -96,7 +96,6 @@ from phasesweep.engine.state import (
     _finished_trials,
     _recorded_identity,
     _recorded_trial_dir,
-    _required_trial_dir,
     _unreplaced_attempts,
 )
 from phasesweep.engine.study_policy import (
@@ -407,6 +406,20 @@ class _PhaseRows:
     #: Why no directory of the phase can be judged, if a row's directory record is unusable.
     unresolved: str | None = None
 
+    def record(self, trial: optuna.trial.FrozenTrial) -> str | None:
+        """Index a trial under its original directory, which may belong to a parent.
+
+        :param optuna.trial.FrozenTrial trial: A row of this phase's study.
+        :raises ValueError: The recorded directory is unusable.
+        :return str | None: Its directory reference, or None for a row with no directory.
+        """
+        directory = _recorded_trial_dir(trial)
+        if directory is None:
+            return None
+        reference = _trial_dir_reference(directory)
+        self.rows.setdefault(reference, []).append(trial)
+        return reference
+
     def keep(self, reference: str | None, reason: str) -> None:
         """Keep a directory for a reason unless an earlier reason keeps it.
 
@@ -512,13 +525,12 @@ def _read_rows(
         names: dict[int, str] = {}
         for trial in trials:
             try:
-                recorded = _recorded_trial_dir(trial)
+                reference = found.record(trial)
             except ValueError as exc:
                 found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
                 return found
-            if recorded is not None:
-                names[trial.number] = reference = _trial_dir_reference(recorded)
-                found.rows.setdefault(reference, []).append(trial)
+            if reference is not None:
+                names[trial.number] = reference
                 if not rank_with and trial.state == optuna.trial.TrialState.COMPLETE:
                     found.keep(reference, "an interrupted reading has no saved bounds")
         for config in rank_with:
@@ -940,11 +952,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         rows[name] = _PhaseRows(attempts={})
         for study in studies[name]:
             for trial in study.get_trials(deepcopy=False):
-                if taken_from(name, trial) is not None:
-                    rows[name].keep(
-                        _trial_dir_reference(_required_trial_dir(trial)),
-                        "phase omitted from the config",
-                    )
+                rows[name].keep(rows[name].record(trial), "phase omitted from the config")
     # A child can add a gate on a file its parent never read, then stop selecting the row.
     measurements = _shared_measurements(
         study for readings in studies.values() for study in readings
@@ -962,9 +970,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         )
         for phase in experiment.phases
     )
-    plan = PrunePlan(
-        _keep_linked_directories(experiment, phases, artifact_paths, kept_links, studies)
-    )
+    plan = PrunePlan(_keep_linked_directories(experiment, phases, artifact_paths, kept_links, rows))
     journal = resolved_ledger_path(experiment)
     removed = {entry.path.resolve() for entry in plan.deletions}
     removed.update(path.resolve() for phase in plan.phases for path, _ in phase.leftovers)
@@ -982,7 +988,7 @@ def _gate_links(
     """Collect the paths a kept directory's artifact gates test, and the file links of a gate tree it reaches elsewhere.
 
     :param Path directory: A kept trial directory.
-    :param Iterable[ReadPath] readers: Its phase's ``artifact`` and ``tree`` gate paths.
+    :param Iterable[ReadPath] readers: The ``artifact`` and ``tree`` gates of every phase reading this directory.
     :param set[Path] links: Collects the gate paths and the file links found.
     :param set[Path] inspected_trees: Gate trees already walked, shared across directories.
     """
@@ -1007,7 +1013,7 @@ def _keep_linked_directories(
     phases: tuple[PhasePrune, ...],
     artifact_paths: dict[str, set[ReadPath]],
     kept_links: set[Path],
-    studies: Mapping[str, Sequence[optuna.Study]],
+    rows: Mapping[str, _PhaseRows],
 ) -> tuple[PhasePrune, ...]:
     """Keep each directory a kept link points into, until no kept link reaches a deletion.
 
@@ -1019,14 +1025,14 @@ def _keep_linked_directories(
     :param tuple[PhasePrune, ...] phases: Every configured phase's judged entries and leftovers.
     :param dict[str, set[ReadPath]] artifact_paths: Gate paths by phase, including removed phases.
     :param set[Path] kept_links: Links found in kept directories while their sizes were measured.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Ledger rows identifying removed phases' trial roots.
+    :param Mapping[str, _PhaseRows] rows: Directories each phase reads, including removed phases and taken rows.
     :raises PruneRefusedError: A kept link depends on a stopped prune's leftover, which cannot
         be kept, or a directory could not be listed.
     :return tuple[PhasePrune, ...]: The phases, each linked-into directory kept with the link
         that reaches it.
     """
     deletions = {
-        entry.path.resolve(): (phase.phase.name, entry)
+        entry.path.resolve(): entry
         for phase in phases
         for entry in phase.entries
         if entry.kept is None
@@ -1044,21 +1050,30 @@ def _keep_linked_directories(
         for entry in experiment_dir.iterdir():
             if entry.is_dir():
                 artifact_paths.setdefault(entry.name, set())
-    for phase_name, readers in artifact_paths.items():
+    # A child can gate a taken row after the take. Follow its gates only in the
+    # directories it reads, including ones a kept link reaches later in the walk.
+    inherited: dict[str, set[ReadPath]] = {}
+    for holder, found in rows.items():
+        for reference in found.rows:
+            if _reference_phase(reference) != holder:
+                inherited.setdefault(reference, set()).update(artifact_paths[holder])
+
+    def readers(directory: Path) -> set[ReadPath]:
+        return artifact_paths[directory.parent.name].union(
+            inherited.get(_trial_dir_reference(directory), ())
+        )
+
+    for phase_name in artifact_paths:
         if phase_name not in kept:
-            recorded = {
-                path.name
-                for study in studies.get(phase_name, ())
-                for trial in study.get_trials(deepcopy=False)
-                if (path := _recorded_trial_dir(trial)) is not None
-            }
+            recorded = rows.get(phase_name)
             kept[phase_name] = [
                 path for path, _ in _trial_directories(_phase_dir(experiment, phase_name))
             ]
             for directory in kept[phase_name]:
-                _tree_size(directory, kept_links, trial_root=directory.name in recorded)
+                root = recorded is not None and _trial_dir_reference(directory) in recorded.rows
+                _tree_size(directory, kept_links, trial_root=root)
         for directory in kept[phase_name]:
-            _gate_links(directory, readers, kept_links, inspected_trees)
+            _gate_links(directory, readers(directory), kept_links, inspected_trees)
     reasons: dict[Path, str] = {}
     # In path order, so that the same tree always reports the same link as the reason.
     pending = {path: path for path in sorted(kept_links)}
@@ -1077,7 +1092,7 @@ def _keep_linked_directories(
                     remediation=f"Move the linked file out of {location} and update the link.",
                 )
             if location in deletions:
-                phase_name, linked = deletions.pop(location)
+                linked = deletions.pop(location)
                 shown = (
                     origin.relative_to(experiment_dir)
                     if origin.is_relative_to(experiment_dir)
@@ -1086,7 +1101,7 @@ def _keep_linked_directories(
                 reasons[linked.path] = f"{shown} links into it"
                 links: set[Path] = set()
                 _tree_size(linked.path, links)
-                _gate_links(linked.path, artifact_paths.get(phase_name, ()), links, inspected_trees)
+                _gate_links(linked.path, readers(linked.path), links, inspected_trees)
                 pending.update((link, link) for link in sorted(links) if link not in pending)
             if location.is_symlink():
                 pending.setdefault(location.parent / location.readlink(), origin)

@@ -67,6 +67,7 @@ from tests.conftest import (
     requires_nonroot,
     trial_outcome,
     write_experiment_config,
+    write_linked_checkpoint_trainer,
     write_trainer,
 )
 from tests.ledger_fixtures import tree_changes, tree_snapshot
@@ -1808,28 +1809,7 @@ def test_prune_keeps_files_measured_through_a_symlinked_gate_directory(
     tmp_path: Path, partial: bool
 ) -> None:
     """A winner's gate protects linked files even when a downstream failure stops publication."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import os
-        from pathlib import Path
-        trial = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
-        if trial.parent.name == "q":
-            raise SystemExit(1)
-        number = int(os.environ["PHASESWEEP_TRIAL_ID"])
-        checkpoint = trial / "checkpoint"
-        if number == 0:
-            checkpoint.mkdir()
-            (checkpoint / "weights").write_bytes(b"model")
-        else:
-            shared = Path(__file__).parent / "shared"
-            shared.mkdir()
-            weights = next(trial.parent.glob("trial_00000__*/checkpoint/weights"))
-            (shared / "weights").symlink_to(weights)
-            checkpoint.symlink_to(shared, target_is_directory=True)
-        print(f"x={1 - number}")
-        """,
-    )
+    trainer = write_linked_checkpoint_trainer(tmp_path)
     gate = ArtifactSizeGate(
         type="artifact_size", path="checkpoint", source="directory", min_bytes=5
     )
