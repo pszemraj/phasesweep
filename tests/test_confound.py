@@ -63,18 +63,19 @@ _NOISE_REMEDY = (
 )
 # The spread remedies name finalists only and price a repeat as the new value it displaces.
 _REPEAT_SPREAD_REMEDY = (
-    "Two runs of one configuration differed by at least the winner's lead, so rerunning the "
-    "leading configurations could reorder them; this assumes the noise is similar across "
-    "configurations. If the choice among them is cheap, any of them will do. If it decides "
-    "something expensive, run just those finalists with repeats; each repeat is a trial that "
-    "could have tried a new value near them instead."
+    "Two runs of one configuration near the winner differed by at least the winner's lead, so the "
+    "order of the leading configurations is within noise; this assumes similar noise among them. "
+    "Read the choice from the trend across neighboring values; if it is flat, any of them will "
+    "do. If the choice decides something expensive, run just those finalists in a new phase with "
+    "repeats; each of its trials could have tried a new value near them instead."
 )
 _GROUP_SPREAD_REMEDY = (
-    "Another configuration's mean is within the noise band of the winner's, so rerunning the "
-    "leading configurations could reorder them; the band assumes the noise is similar across "
-    "configurations. If the choice among them is cheap, any of them will do. If it decides "
-    "something expensive, run just those finalists with more repeats; each added repeat is a "
-    "trial that could have tried a new value near them instead."
+    "Another configuration's mean is within the noise band of the winner's, so the order of the "
+    "leading configurations is within noise; the band assumes the noise is similar across "
+    "configurations. Read the choice from the trend across neighboring values; if it is flat, "
+    "any of them will do. If the choice decides something expensive, run just those finalists in "
+    "a new phase with more repeats; each of its trials could have tried a new value near them "
+    "instead."
 )
 # A repeats phase judges its groups by the noise band and records no repeated-run fields.
 _NO_REPEATED_RUNS: dict[str, object] = {
@@ -644,6 +645,27 @@ def test_lead_beyond_the_spread_of_repeated_runs_records_it_without_flagging() -
         None,
         pytest.approx(0.003),
     )
+
+
+@pytest.mark.parametrize("winner_ran_twice", [True, False], ids=["winner", "nearest"])
+def test_a_diverged_configuration_never_sets_the_noise_of_the_leaders(
+    winner_ran_twice: bool,
+) -> None:
+    """Two runs of a configuration near divergence score 3.1 and 9.8. The winner's lead of 0.05 is judged by its own two runs, or by those of the repeated configuration that scored closest to it, which agree within 0.003."""
+    trials = _trials(
+        (_COMPLETE, 0.500, 2),
+        (_COMPLETE, 0.503, 2) if winner_ran_twice else (_COMPLETE, 0.550, 3),
+        (_COMPLETE, 0.553, 3),
+        (_COMPLETE, 3.1, 10),
+        (_COMPLETE, 9.8, 10),
+    )
+
+    tie = _assess(trials, trials)["checks"]["tie"]
+
+    assert tie["verdict"] == "ok"
+    assert tie["detail"]["repeated_configurations"] == 2
+    assert tie["detail"]["widest_repeat"] == ([0, 1] if winner_ran_twice else [1, 2])
+    assert tie["detail"]["widest_difference"] == pytest.approx(0.003)
 
 
 def test_lead_compares_against_the_closest_other_configuration_when_maximizing() -> None:

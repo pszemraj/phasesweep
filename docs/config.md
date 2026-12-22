@@ -240,7 +240,7 @@ Add a value while the promising region, its slope or curvature, or an interactio
 
   For the [tie check](runtime.md#confound-verdicts), with pooled standard deviation 0.012 and a gap of 0.005, it takes about 46 seeds per configuration to clear the band. Three seeds resolve gaps near 0.027 with two configurations or 0.022 with five.
 
-  Similar noise levels make pooling informative. A noisier configuration gets too narrow a band, and quieter ones get too wide a band. Near divergence, inspect the individual spreads before treating the tie verdict as decisive. A phase without repeats that measured one configuration more than once has its winner's lead checked against the widest difference between two runs of that configuration.
+  Similar noise levels make pooling informative. A noisier configuration gets too narrow a band, and quieter ones get too wide a band. Near divergence, inspect the individual spreads before treating the tie verdict as decisive. A phase without repeats that measured some configuration more than once has its winner's lead checked against the widest difference between two runs of the winner's configuration, or of the repeated one that scored closest to it.
 
   When the tie check flags a gap inside the noise band, use cost to choose between options. [Stop between stages](#stopping-between-stages) to decide before a child runs. Choosing by a held-out observation makes it a selection signal.
 

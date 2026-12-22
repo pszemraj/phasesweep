@@ -218,8 +218,8 @@ class TieSummary(_SnapshotModel):
 
     Without repeats, it flags another configuration that matched the winner's value exactly,
     and, when some configuration ran more than once, a winner's lead no larger than the widest
-    difference between two runs of one configuration; without such runs, ok says nothing
-    about the margin. With mean repeats, it also flags groups whose mean is within the noise
+    difference between two runs of the winner's configuration, or of the repeated one that
+    scored closest to it; without such runs, ok says nothing about the margin. With mean repeats, it also flags groups whose mean is within the noise
     band pooled over every ranked configuration. A unit is a trial, or a complete repeat group
     in a repeats phase.
     """
@@ -270,8 +270,9 @@ class TieSummary(_SnapshotModel):
     )
     widest_difference: NonNegativeFloat | None = Field(
         description=(
-            "Widest difference between two ranked runs of one configuration. Null unless "
-            "repeated_configurations is positive."
+            "Widest difference between two ranked runs of the winner's configuration, or of "
+            "the repeated one that scored closest to it. Null unless repeated_configurations "
+            "is positive."
         )
     )
     lead: NonNegativeFloat | None = Field(

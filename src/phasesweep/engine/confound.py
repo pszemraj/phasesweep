@@ -109,7 +109,7 @@ class TieDetail(TypedDict):
 
 
 class _RepeatSpread(NamedTuple):
-    """How far apart two runs of one configuration scored, beside the winner's lead."""
+    """How far apart runs of the repeated configuration nearest the winner scored, beside the winner's lead."""
 
     configurations: int
     pair: list[int]
@@ -465,8 +465,11 @@ def _tie_detail(
 def _repeat_spread(
     ranked: Sequence[optuna.trial.FrozenTrial], winner: optuna.trial.FrozenTrial
 ) -> _RepeatSpread | None:
-    """Find the widest difference between two ranked runs of one configuration, and the lead.
+    """Find how far apart runs of one configuration scored near the winner, and the winner's lead.
 
+    The noise that could reorder the leaders is the noise at their scores, and a configuration
+    near divergence scatters far more. So the spread is that of the winner's own configuration
+    when it ran more than once, else of the repeated configuration that scored closest to it.
     Each configuration scores by its best run. The winner is the best ranked run, so every
     other run lies on one side of it and the best other configuration is the run closest to
     it, whichever direction the metric has.
@@ -482,9 +485,13 @@ def _repeat_spread(
         configurations.setdefault(configuration_key(trial.params), []).append(
             (_ranked_score(trial), trial.number)
         )
-    repeated = [sorted(runs) for runs in configurations.values() if len(runs) > 1]
     own = configuration_key(winner.params)
     best = _ranked_score(winner)
+    repeated = [
+        (configuration != own, min((abs(score - best), number) for score, number in runs), runs)
+        for configuration, runs in configurations.items()
+        if len(runs) > 1
+    ]
     others = [
         (abs(score - best), number)
         for configuration, runs in configurations.items()
@@ -493,12 +500,9 @@ def _repeat_spread(
     ]
     if not repeated or not others:
         return None
-    difference, pair = min(
-        ((runs[-1][0] - runs[0][0], sorted((runs[0][1], runs[-1][1]))) for runs in repeated),
-        key=lambda each: (-each[0], each[1]),
-    )
+    (low, first), *_, (high, last) = sorted(min(repeated)[2])
     lead, runner_up = min(others)
-    return _RepeatSpread(len(repeated), pair, difference, runner_up, lead)
+    return _RepeatSpread(len(repeated), sorted((first, last)), high - low, runner_up, lead)
 
 
 def _ranked_score(trial: optuna.trial.FrozenTrial) -> float:
@@ -1095,16 +1099,17 @@ def _tie_remedy(detail: TieDetail) -> str | None:
     :return str | None: The remedy, or ``None`` for an exact tie between median groups, which
         no noise was judged for.
     """
-    if detail["within_noise"]:
+    # Repeats that agree exactly leave only exact ties within noise, which more seeds cannot settle.
+    if detail["within_noise"] and detail["pooled_sd"]:
         return (
-            "Another configuration's mean is within the noise band of the winner's, so "
-            "rerunning the leading configurations could reorder them; the band assumes the "
-            "noise is similar across configurations. If the choice among them is cheap, any of "
-            "them will do. If it decides something expensive, run just those finalists with "
-            "more repeats; each added repeat is a trial that could have tried a new value near "
-            "them instead."
+            "Another configuration's mean is within the noise band of the winner's, so the "
+            "order of the leading configurations is within noise; the band assumes the noise is "
+            "similar across configurations. Read the choice from the trend across neighboring "
+            "values; if it is flat, any of them will do. If the choice decides something "
+            "expensive, run just those finalists in a new phase with more repeats; each of its "
+            "trials could have tried a new value near them instead."
         )
-    if detail["repeated_configurations"] is None:
+    if detail["repeated_configurations"] is None and not detail["within_noise"]:
         return None
     if detail["tied_trials"]:
         return (
@@ -1112,11 +1117,12 @@ def _tie_remedy(detail: TieDetail) -> str | None:
             "compare more distinct values around them."
         )
     return (
-        "Two runs of one configuration differed by at least the winner's lead, so rerunning "
-        "the leading configurations could reorder them; this assumes the noise is similar "
-        "across configurations. If the choice among them is cheap, any of them will do. If it "
-        "decides something expensive, run just those finalists with repeats; each repeat is a "
-        "trial that could have tried a new value near them instead."
+        "Two runs of one configuration near the winner differed by at least the winner's lead, so "
+        "the order of the leading configurations is within noise; this assumes similar noise "
+        "among them. Read the choice from the trend across neighboring values; if it is flat, "
+        "any of them will do. If the choice decides something expensive, run just those "
+        "finalists in a new phase with repeats; each of its trials could have tried a new value "
+        "near them instead."
     )
 
 
