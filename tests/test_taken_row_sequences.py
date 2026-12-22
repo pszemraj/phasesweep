@@ -452,13 +452,15 @@ def test_a_parent_that_retrains_in_a_taken_directory_keeps_what_the_child_read(
     assert winners["c"].metric == pytest.approx(2 * first["p"].metric)
 
 
-def _launch_scores(tmp_path: Path, scores: list[float]) -> tuple[Path, Path]:
-    """Drop a trainer whose launches score ``scores`` in turn and write their number to ``other.json`` and, once ``saves`` exists, ``model.bin``."""
+def _launch_scores(
+    tmp_path: Path, scores: list[float], loss2: list[float] | None = None
+) -> tuple[Path, Path]:
+    """Drop a trainer whose launches score ``scores`` in turn, and ``loss2`` under that key, ``scores`` again by default. Each writes its number to ``other.json`` and, once ``saves`` exists, ``model.bin``."""
     return write_launching_trainer(
         tmp_path,
         f"""
-        loss = {scores!r}[launch - 1]
-        out.write_text(json.dumps({{"loss": loss, "loss2": loss}}))
+        scores = {{"loss": {scores!r}[launch - 1], "loss2": {loss2 or scores!r}[launch - 1]}}
+        out.write_text(json.dumps(scores))
         (out.parent / "other.json").write_text(json.dumps({{"size": launch}}))
         if saves:
             (out.parent / "model.bin").write_text(str(launch))
@@ -531,6 +533,35 @@ def test_two_edits_give_the_same_cohort_together_as_one_at_a_time(
         "5.0",
     ]
     assert winners["c"].attempt_id == winners["p"].attempt_id
+
+
+def test_an_earlier_take_fills_a_draw_only_where_the_child_trained_none(tmp_path: Path) -> None:
+    """The child took the parent's first attempt and trained the same configuration again for a later draw. A new metric key makes the parent's second attempt its winner, which takes the first draw. The child's own attempt, now its best, keeps the draw it was trained for, and the first attempt fills the next draw of the configuration once the target reaches it."""
+    trainer, launches = _launch_scores(
+        tmp_path, [1.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0], [2.0, 1.0, 0.5, 0.1, 0.6, 3.0, 3.0]
+    )
+
+    def experiment(n_trials: int, key: str) -> Experiment:
+        sampler: JsonObject = {"type": "random", "seed": 0}
+        child: JsonObject = {
+            "n_trials": n_trials,
+            "sampler": sampler,
+            "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
+        }
+        parent = {**_ONE_CELL, "n_trials": 2, "sampler": sampler}
+        return parent_child_experiment(tmp_path, trainer, parent=parent, child=child, key=key)
+
+    first = run_experiment(experiment(4, "loss"))
+    launched = count_launches(launches)
+
+    winner = run_experiment(experiment(4, "loss2"))["c"]
+
+    assert winner.metric == 0.1
+    assert count_launches(launches) == launched
+    run_experiment(experiment(7, "loss2"))
+    rows = _newest_rows(experiment(7, "loss2"), "c")
+    assert rows[-1].user_attrs[ATTEMPT_ID_ATTR] == first["p"].attempt_id
+    assert count_launches(launches) == launched + 2
 
 
 def test_prune_keeps_the_trial_that_wins_once_the_parent_replaces_a_taken_one(

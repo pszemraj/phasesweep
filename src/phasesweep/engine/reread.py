@@ -13,7 +13,7 @@ import copy
 import heapq
 import logging
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
@@ -777,6 +777,28 @@ def _assumed_verdict(
     return value, attrs
 
 
+def _best_fit(
+    candidates: Iterable[_Candidate], at: int, draw: str | None = None
+) -> _Candidate | None:
+    """Pick the attempt that fills a slot out of those that can.
+
+    One of the same physical draw goes first, then one that trained at the slot's position, so an attempt that fits several draws leaves each to the attempt made for it. The oldest goes first among equals.
+
+    :param Iterable[_Candidate] candidates: Kept attempts that can fill the slot, oldest first.
+    :param int at: The slot's draw position.
+    :param str | None draw: The physical draw a rerun repeats, if known.
+    :return _Candidate | None: The attempt, or ``None`` without one.
+    """
+    return min(
+        candidates,
+        key=lambda candidate: (
+            draw is not None and candidate.draw != draw,
+            candidate.position != at,
+        ),
+        default=None,
+    )
+
+
 def _position_ahead(
     experiment: Experiment,
     phase: Phase,
@@ -883,9 +905,7 @@ def walk(
             )
             attempt_id = slot.rerun.user_attrs.get(ATTEMPT_ID_ATTR)
             draw = draws.get(attempt_id) if isinstance(attempt_id, str) else None
-            match = next(eligible, None)
-            if draw is not None and match is not None and match.draw != draw:
-                match = next((candidate for candidate in eligible if candidate.draw == draw), match)
+            match = _best_fit(eligible, at, draw)
         else:
             ahead = _position_ahead(
                 experiment, phase, mirror, candidates, positions.values(), cells
@@ -901,13 +921,13 @@ def walk(
                 # A queued retry can already be counted in launching or be deferred until after
                 # a partial replay.
                 asked = ask_draw(mirror, phase, ahead)
-                match = next(
+                match = _best_fit(
                     (
                         candidate
                         for candidate in candidates
                         if candidate.fills_draw(phase, asked.params, at)
                     ),
-                    None,
+                    at,
                 )
         if match is None:
             if replay is not None:
@@ -919,7 +939,13 @@ def walk(
             if (
                 not through_launches
                 or (slot.rerun is None and adaptive)
-                or (positioned and all(candidate.position <= at for candidate in pool))
+                or (
+                    positioned
+                    and all(
+                        candidate.position <= at and not candidate.placed_ahead
+                        for candidate in pool
+                    )
+                )
             ):
                 return
             # The projected launch leaves its slot finished in the assumed state.
@@ -1359,7 +1385,7 @@ def _partial_replay(
     pool: Sequence[_Candidate],
     draws: Mapping[str, str],
 ) -> _PartialReplay | None:
-    """Find the newest compatible accepted boundary the study can replay without allocating work.
+    """Find the study's own accepted boundary, or the newest compatible one it can replay without allocating work.
 
     Trials re-read under the new settings are assumed to measure. A boundary whose recorded trials then leave nothing to rank is none to replay.
 
@@ -1373,12 +1399,17 @@ def _partial_replay(
     """
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    current = _load_accepted_partial_decision(study)
     if (
-        (current is not None and current.trial_target >= phase.n_trials)
-        or finished >= _trial_target(phase, trials)
+        finished >= _trial_target(phase, trials)
         or _load_phase_policy_state(study, experiment).abort is not None
     ):
+        return None
+    own = accepted_partial(study, experiment, phase)
+    if own is not None:
+        # The study holds its accepted cohort, and trials another reading trained since fill on.
+        return _PartialReplay(own, [], {}) if pool else None
+    current = _load_accepted_partial_decision(study)
+    if current is not None and current.trial_target >= phase.n_trials:
         return None
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in trials}
     available = {item.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: item for item in pool}
@@ -1460,14 +1491,14 @@ def _partial_replay(
 def carry_partial_decision(
     study: optuna.Study, experiment: Experiment, phase: Phase, replay: _PartialReplay
 ) -> bool:
-    """Accept the sibling's timeout boundary with this study's durable counts.
+    """Accept the replayed timeout boundary with this study's durable counts.
 
     Nothing is accepted without a trial that ranks, as when a deadline ends a live phase, so the run trains the rest of the target.
 
     :param optuna.Study study: The study holding the whole accepted cohort.
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
-    :param _PartialReplay replay: The sibling decision whose timeout scope carries.
+    :param _PartialReplay replay: The decision whose timeout scope carries.
     :return bool: Whether the combined cohort is partial and ranks, so its boundary was written.
     """
     trials = study.get_trials(deepcopy=False)
@@ -1495,7 +1526,7 @@ def _replay_walk(
     draws: Mapping[str, str],
     replay: _PartialReplay,
 ) -> Iterator[Adopt | Launch]:
-    """Place a sibling's accepted cohort, then fill the slots after it with other kept attempts.
+    """Place an accepted cohort, then fill the slots after it with other kept attempts.
 
     Kept attempts the cohort does not hold fill the slots after it through the ordinary walk,
     which the first slot none fills ends.
@@ -1516,6 +1547,7 @@ def _replay_walk(
         assert isinstance(step, Adopt)  # A replay ends at a slot it cannot fill.
         rest.remove(step.candidate)
         yield step
+    _retire_partial_decision(mirror)
     for step in walk(experiment, phase, mirror, rest, read, draws=draws):
         yield step
         if isinstance(step, Launch):
@@ -1588,14 +1620,14 @@ def adopt_kept_attempts(
         held: list[Adopt] = []
 
         def flush(launch_follows: bool) -> None:
-            """Write and count any held adoption once the following slot is known.
+            """Write and count the held adoptions once the following slot is known.
 
-            :param bool launch_follows: Whether a new trial follows this row.
+            :param bool launch_follows: Whether a new trial follows these rows.
             """
-            if held:
-                row = held.pop()
+            for row in held:
                 _write_adopted(study, row, launch_follows=launch_follows)
                 adoption.count(row, experiment, phase)
+            held.clear()
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
@@ -1606,8 +1638,11 @@ def adopt_kept_attempts(
             :return optuna.trial.FrozenTrial: The row under the current reading settings.
             """
             # The walk reads only for a slot a kept attempt fills, so the held row is followed by
-            # no launch, and writing it first keeps it across a stop during this read.
-            flush(False)
+            # no launch, and writing it first keeps it across a stop during this read. An
+            # interrupted attempt needs no read and trips no abort, so the finished row before it
+            # stays held for a launch that follows them both.
+            if candidate.terminal:
+                flush(False)
             return read(candidate)
 
         def continues() -> bool:

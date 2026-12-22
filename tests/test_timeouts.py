@@ -12,7 +12,12 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
-from phasesweep.engine.errors import NoFeasibleTrialError, PhaseTimeoutError, WinnerIntegrityError
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
+    PhaseTimeoutError,
+    WinnerIntegrityError,
+)
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.read import read_status
@@ -350,7 +355,7 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
 def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
-    """A partial result was accepted with one of two cells measured. Once a new bound, or a new gate that has the trial read again, rejects that trial, the same target trains the other cell instead of failing on the accepted result every time."""
+    """A partial result was accepted with one of two cells measured. Once a new bound, or a new gate that has the trial read again, rejects that trial, the same target trains the other cell instead of failing on the accepted result every time. Undoing the change keeps both cells."""
     started = tmp_path / "started"
     trainer, launches = write_launching_trainer(
         tmp_path,
@@ -389,6 +394,51 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     winner = run_experiment(experiment(changed=True))["p"]
 
     assert (winner.metric, winner.completion["incomplete"]) == (1.0, False)
+    undone = run_experiment(experiment(changed=False))["p"]
+    assert (undone.metric, undone.completion["incomplete"]) == (1.0, False)
+    assert count_launches(launches) == 3
+
+
+def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new gate fails the one measured trial, which reaches the failure limit, and the trial the deadline cut comes after it. The preview warns of the abort, and the run stops at the limit, launches nothing and leaves a study that a raised limit continues."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch == 2:
+            {announce_start(started)}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": 5 if launch == 1 else 1}}))
+        """,
+    )
+    gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
+
+    def experiment(limit: int, *gates: JsonObject) -> Experiment:
+        parent: JsonObject = {
+            "n_trials": 2,
+            "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
+            "timeout_seconds_per_phase": 60.0,
+            "allow_incomplete_on_timeout": True,
+            "max_consecutive_failures": limit,
+            "gates": list(gates),
+        }
+        return parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
+
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+    run_experiment(experiment(1))
+    assert killed_while_training(cut)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment(1, gate))
+    preview = invoke_cli(["run", str(config), "--dry-run"])
+    assert "aborts if every re-read fails" in preview.output
+    assert "may need to launch" not in preview.output
+    for dry_run in (False, True, False):
+        with pytest.raises(PhaseAbortRefusedError, match="max_consecutive_failures=1"):
+            run_experiment(experiment(1, gate), dry_run=dry_run)
+    assert count_launches(launches) == 2
+
+    assert run_experiment(experiment(2, gate))["p"].metric == 1.0
     assert count_launches(launches) == 3
 
 

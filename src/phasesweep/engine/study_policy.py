@@ -173,9 +173,9 @@ def _abort_decision(
     :param str | None cause: The outcome's recorded cause, if any.
     :param str | None fatal_policy: The fatal policy of a ``"fatal"`` outcome.
     :return JsonObject | None: The abort record at the next completion sequence, or ``None``
-        when the outcome trips nothing.
+        when the outcome trips nothing, as an interruption never does.
     """
-    if abort_recorded:
+    if abort_recorded or outcome == "interrupted":
         return None
     sequence = completion_sequence + 1
     if outcome == "fatal":

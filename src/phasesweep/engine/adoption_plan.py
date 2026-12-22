@@ -55,7 +55,6 @@ from phasesweep.engine.study_policy import (
     validate_adopted_environment,
 )
 from phasesweep.engine.taking import Lending, take_winner
-from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import plural
 
 
@@ -97,30 +96,52 @@ class AdoptionPlan:
     siblings: tuple[optuna.Study, ...]
 
 
+def _extend_tail(tail: list[Adopt], step: Adopt) -> None:
+    """Add an adopted row to the ones a following launch is judged after.
+
+    :param list[Adopt] tail: The last finished row and the interrupted ones after it.
+    :param Adopt step: The row adopted next.
+    """
+    if step.candidate.terminal:
+        tail.clear()
+    tail.append(step)
+
+
+def _tripped(tail: Sequence[Adopt]) -> bool:
+    """Say whether the adopted rows' failure streak stops the launch after them.
+
+    :param Sequence[Adopt] tail: The last finished row and the interrupted ones after it.
+    :return bool: Whether one carries an abort.
+    """
+    return any(step.abort is not None for step in tail)
+
+
 def _left_for_launch(
     experiment: Experiment,
     phase: Phase,
     mirror: optuna.Study,
-    last: Adopt | None,
+    tail: Sequence[Adopt],
     study_name: str,
     upto: int | None,
 ) -> optuna.Study:
     """Copy a walked mirror as a run leaves the study before its first launch.
 
-    The last adopted row carries the abort its streak trips, as ``_write_adopted`` writes it.
+    The last finished row carries the abort its streak trips, as ``_write_adopted`` writes it.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param optuna.Study mirror: The walked in-memory study.
-    :param Adopt | None last: The last row adopted before the launch, if any.
+    :param Sequence[Adopt] tail: The last finished row adopted before the launch, if any, and
+        the interrupted ones after it.
     :param str study_name: The study's address.
     :param int | None upto: Number of the trial the launch was asked on, or ``None`` for all.
     :return optuna.Study: The projected study.
     """
-    if last is None or last.abort is None:
+    if not _tripped(tail):
         return mirror_study(experiment, phase, mirror, study_name=study_name, upto=upto)
-    left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=last.row.number)
-    left.add_trial(_with_abort(last))
+    left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=tail[0].row.number)
+    for step in tail:
+        left.add_trial(_with_abort(step))
     return left
 
 
@@ -208,6 +229,9 @@ def plan_adoption(
             # The run adopts nothing past an abort the config does not retire.
             pool = []
         adoption = Adoption()
+        # The last finished row adopted and the interrupted ones after it: the first carries the
+        # abort its streak trips if a launch follows them.
+        tail: list[Adopt] = []
         read = assumed_reader(experiment, assumed)
         if assumed == _COMPLETE and retired:
             replay = _partial_replay(experiment, phase, mirror, others, pool, draws)
@@ -219,6 +243,7 @@ def plan_adoption(
                 if isinstance(step, Launch):
                     asked = step.asked
                 else:
+                    _extend_tail(tail, step)
                     adoption.count(step, experiment, phase)
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
             partial = carry_partial_decision(left, experiment, phase, replay)
@@ -226,6 +251,9 @@ def plan_adoption(
             target = _trial_target(phase, trials)
             # Without a trial that ranks no boundary carries, and the phase trains on.
             launches = 0 if partial else max(0, target - len(_finished_trials(trials)))
+            if launches and _tripped(tail):
+                left = _left_for_launch(experiment, phase, mirror, tail, study_name, asked)
+                launches = 0
             conditional = conditional_member_retries(phase, target, launches) if launches else 0
             checked: tuple[optuna.Study, ...] = (left,)
             projections.append((left, adoption, adoption, checked, launches, conditional, partial))
@@ -234,8 +262,6 @@ def plan_adoption(
         first: optuna.Study | None = None
         # The run checks its selection again after the adoptions between two launch batches.
         between: list[optuna.Study] = []
-        last: Adopt | None = None
-        abort: JsonObject | None = None
         # Every slot is adopted or launched, so the launches are the finished trials the target
         # still needs after the adopted ones, unless a stop comes first. The target is read once
         # the walk has projected the re-reads, since a re-read that fails a repeat member owes it
@@ -255,41 +281,40 @@ def plan_adoption(
         ):
             if isinstance(step, Adopt):
                 whole_run.count(step, experiment, phase)
+                _extend_tail(tail, step)
                 if first is None:
                     adoption.count(step, experiment, phase)
-                    last = step
                 elif assumed == _COMPLETE:
                     later.append(step.row)
                 else:
                     # Only the projection whose launches all fail is judged at each check.
                     between.append(mirror_study(experiment, phase, mirror, study_name=study_name))
-                abort = step.abort
                 unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
                 continue
             if (
                 first is None
                 and step.slot.rerun is not None
                 and _trial_interrupted(step.slot.rerun)
-                and abort is None
+                and not _tripped(tail)
             ):
                 # The run adopts past an interrupted trial's rerun and launches it with the
                 # first batch (:func:`walk`).
                 launches += 1
                 continue
             if first is None:
-                first = _left_for_launch(experiment, phase, mirror, last, study_name, step.asked)
-            if abort is not None:
+                first = _left_for_launch(experiment, phase, mirror, tail, study_name, step.asked)
+            if _tripped(tail):
                 stopped = True
                 break
             launches += 1
         if first is None:
             launch_follows = next_slot(mirror, experiment, phase) is not None
             first = (
-                _left_for_launch(experiment, phase, mirror, last, study_name, None)
+                _left_for_launch(experiment, phase, mirror, tail, study_name, None)
                 if launch_follows
                 else mirror_study(experiment, phase, mirror, study_name=study_name)
             )
-            stopped = abort is not None and launch_follows
+            stopped = launch_follows and _tripped(tail)
         conditional = 0
         if not stopped:
             # The walked target less the rows finished before the walk or adopted in it counts

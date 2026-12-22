@@ -764,75 +764,72 @@ def _preview_adoption(
     conditional = any(plan.conditional_reruns)
     placeholder = plan.adoption.rereads > 0
     verdicts: list[_PhaseResume | Winner | PhaseSweepError | None] = []
-    if not plan.partial:
-        for projected in (plan.complete, plan.failed):
-            try:
-                verdict = _judge_recorded_phase(
+    for projected in (plan.complete, plan.failed):
+        try:
+            verdict = _judge_recorded_phase(
+                experiment,
+                phase,
+                inherited_winners,
+                projected,
+                policy_state=_load_phase_policy_state(projected, experiment),
+                phase_fingerprint=_phase_fingerprint(experiment, phase, inherited_winners),
+                verify_evidence=False,
+            )
+            trials = projected.get_trials(deepcopy=False)
+            if isinstance(verdict, _PhaseResume) and len(_finished_trials(trials)) >= _trial_target(
+                phase, trials
+            ):
+                verdict = _replay_met_target(
                     experiment,
                     phase,
                     inherited_winners,
                     projected,
-                    policy_state=_load_phase_policy_state(projected, experiment),
-                    phase_fingerprint=_phase_fingerprint(experiment, phase, inherited_winners),
+                    verdict,
                     verify_evidence=False,
                 )
-                trials = projected.get_trials(deepcopy=False)
-                if isinstance(verdict, _PhaseResume) and len(
-                    _finished_trials(trials)
-                ) >= _trial_target(phase, trials):
-                    verdict = _replay_met_target(
-                        experiment,
-                        phase,
-                        inherited_winners,
-                        projected,
-                        verdict,
-                        verify_evidence=False,
-                    )
-                verdicts.append(verdict)
-            except TrialEvidenceMissingError as exc:
-                # A trial whose first reading failed has no evidence record to select by until the
-                # run re-reads it. A trial kept as recorded has its evidence checked below.
-                verdicts.append(None if placeholder and projected is plan.complete else exc)
-            except PhaseSweepError as exc:
-                verdicts.append(exc)
-        refusals = [verdict for verdict in verdicts if isinstance(verdict, PhaseSweepError)]
-        attempts = [
-            {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in projected.get_trials(deepcopy=False)}
-            for projected in (plan.complete, plan.failed)
-        ]
-        lone_reread = plan.adoption.rereads <= 1 and attempts[0] == attempts[1]
-        if len(refusals) == len(verdicts) and (
-            type(refusals[0]) is type(refusals[1]) or lone_reread
-        ):
-            raise _refusal_over_both_verdicts(phase, plan, refusals)
-        if len(refusals) == len(verdicts):
-            low, high_or_unknown = 0, None
-        elif refusals:
-            kept = 1 if isinstance(verdicts[0], PhaseSweepError) else 0
-            study = (plan.complete, plan.failed)[kept]
-            upper = plan.launches[kept] + plan.conditional_reruns[kept]
-            conditional = plan.conditional_reruns[kept] > 0
-            if kept:
-                low, high_or_unknown = 0, plan.launches[1]
-            elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
-                low = plan.launches[0]
-                retries = retry_target_ceiling(phase, finished=0, measured=0, retried=0) is not None
-                high_or_unknown = None if retries else low
-        for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
-            if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
-                continue
-            if isinstance(judged, PhaseAbortRefusedError):
-                log.warning(
-                    PhaseWarning(
-                        phase.name,
-                        f"aborts if every re-read {outcome} "
-                        f"(max_consecutive_failures={phase.max_consecutive_failures})",
-                    )
+            verdicts.append(verdict)
+        except TrialEvidenceMissingError as exc:
+            # A trial whose first reading failed has no evidence record to select by until the
+            # run re-reads it. A trial kept as recorded has its evidence checked below.
+            verdicts.append(None if placeholder and projected is plan.complete else exc)
+        except PhaseSweepError as exc:
+            verdicts.append(exc)
+    refusals = [verdict for verdict in verdicts if isinstance(verdict, PhaseSweepError)]
+    attempts = [
+        {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in projected.get_trials(deepcopy=False)}
+        for projected in (plan.complete, plan.failed)
+    ]
+    lone_reread = plan.adoption.rereads <= 1 and attempts[0] == attempts[1]
+    if len(refusals) == len(verdicts) and (type(refusals[0]) is type(refusals[1]) or lone_reread):
+        raise _refusal_over_both_verdicts(phase, plan, refusals)
+    if len(refusals) == len(verdicts):
+        low, high_or_unknown = 0, None
+    elif refusals:
+        kept = 1 if isinstance(verdicts[0], PhaseSweepError) else 0
+        study = (plan.complete, plan.failed)[kept]
+        upper = plan.launches[kept] + plan.conditional_reruns[kept]
+        conditional = plan.conditional_reruns[kept] > 0
+        if kept:
+            low, high_or_unknown = 0, plan.launches[1]
+        elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
+            low = plan.launches[0]
+            retries = retry_target_ceiling(phase, finished=0, measured=0, retried=0) is not None
+            high_or_unknown = None if retries else low
+    for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
+        if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
+            continue
+        if isinstance(judged, PhaseAbortRefusedError):
+            log.warning(
+                PhaseWarning(
+                    phase.name,
+                    f"aborts if every re-read {outcome} "
+                    f"(max_consecutive_failures={phase.max_consecutive_failures})",
                 )
-            elif isinstance(judged, PhaseSweepError):
-                log.warning(
-                    PhaseWarning(phase.name, f"is refused if every re-read {outcome}: {judged}")
-                )
+            )
+        elif isinstance(judged, PhaseSweepError):
+            log.warning(
+                PhaseWarning(phase.name, f"is refused if every re-read {outcome}: {judged}")
+            )
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     if plan.adoption.carried or plan.taken:
