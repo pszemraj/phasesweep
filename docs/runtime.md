@@ -486,7 +486,7 @@ The warning is not stored; a run that replays the phase logs it again, and `show
 - The child `inherits` the parent and searches at least one key. Its sampler is `grid`, or `random` with a seed over parameters that all take countable values: categorical, int, or float with a `step`. `tpe` and `cmaes` never take, because their draws depend on the results so far.
 - Every searched key has a value in `trainer_config` or an inherited phase, and the cell lies inside the child's search space, written as the same number type: `0` and `0.0` reach the trainer as different text, and a plan warning names such a key.
 - The trial command uses neither `{phase}` nor `{trial_id}`. The effective trainer input must match after overrides and `{phase}` substitution and must be independent of `{trial_id}`. Output placeholders `{trial_dir}` and `{run_name}` are allowed.
-- The GPU policy, device count under `whole_node`, and `repeats` key, values (in any order) and `reduce` match. Physical GPU indices can differ.
+- The GPU policy, device count under `whole_node`, and `repeats` key, values (in any order) and `reduce` match. Physical GPU indices can differ. The comparison uses the repeat value that reaches the trainer, so a placeholder that it replaces in `trainer_config` has no effect.
 - Every gate the child has is one of the parent's gates. A child with no gates qualifies, so a gate can sit on the one phase where the gated quantity varies.
 - The parent's winner trained under the [tracked environment](#resolve-a-changed-study-or-trainer-environment) the child launches with. Its study must still be available under the parent's current reading settings. With `storage: null`, only a parent run in the same invocation can supply measurements.
 

@@ -188,6 +188,21 @@ def test_a_searched_key_at_the_trainers_default_leaves_no_cell() -> None:
     assert (found.baselines, found.defaults, found.cells) == ({}, ["y"], None)
 
 
+@pytest.mark.parametrize("placeholder", ["{phase}", "{trial_id}"])
+@pytest.mark.parametrize("key", ["seed", "tag"])
+def test_repeat_values_replace_only_their_own_placeholder(key: str, placeholder: str) -> None:
+    """A placeholder under the repeat key never reaches the trainer, but one at another key does."""
+    experiment = _experiment(
+        parent={**_REPEATS, "n_trials": 6},
+        child={**_REPEATS, "n_trials": 4},
+        trainer_config={"y": 0, key: placeholder},
+    )
+    found = measured_inheritance(
+        experiment, experiment.phase("c"), {"p": _winner()}, environment=_same_environment
+    )
+    assert (found is not None) == (key == "seed")
+
+
 def test_a_repeats_winner_gives_one_cell_per_member() -> None:
     """Under the parent's repeats, each member of its winning group is a cell of the child at that member's repeat value, in the record's order."""
     experiment = _experiment(parent={**_REPEATS, "n_trials": 6}, child={**_REPEATS, "n_trials": 4})

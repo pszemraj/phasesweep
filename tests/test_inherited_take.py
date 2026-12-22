@@ -513,6 +513,7 @@ def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
     experiment = _experiment(
         tmp_path,
         trainer,
+        trainer_config={"y": 0, "seed": "{trial_id}"},
         parent={**_REPEATS, "n_trials": 6},
         child={
             "repeats": {"key": "seed", "values": child_values},

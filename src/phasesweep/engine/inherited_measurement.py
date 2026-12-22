@@ -10,7 +10,7 @@ from typing import NamedTuple
 from phasesweep.config.composition import (
     inherited_baselines,
     trainer_default_keys,
-    winner_overrides,
+    trial_overrides,
 )
 from phasesweep.config.models import Experiment, Phase, _trial_command_fields
 from phasesweep.config.search import Repeats
@@ -122,10 +122,15 @@ def measured_inheritance(
         fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
         if "phase" in fields or _TRIAL_NUMBER_BINDING[1:-1] in fields:
             return None
+        # Winners export no repeat key, but each trial overrides that key in trainer_config.
+        # _same_repeats checks the whole axis, so one common value suffices on both sides.
+        repeat: JsonObject = {}
+        if phase.repeats is not None:
+            repeat[phase.repeats.key] = phase.repeats.values[0]
         wanted = _comparison_input(
             experiment,
             phase.name,
-            winner_overrides(phase, layer, phase.fixed_overrides, baselines),
+            trial_overrides(phase, layer, {**baselines, **repeat}),
         )
         if wanted is None:
             return None
@@ -140,7 +145,8 @@ def measured_inheritance(
                 _same_repeats(source.repeats, phase.repeats)
                 and gates <= {gate.model_dump_json() for gate in source.gates}
                 and _trial_devices(source) == devices
-                and _comparison_input(experiment, name, winner.effective_overrides) == wanted
+                and _comparison_input(experiment, name, {**winner.effective_overrides, **repeat})
+                == wanted
                 and (environment is None or environment(winner))
             ):
                 found = name, winner
