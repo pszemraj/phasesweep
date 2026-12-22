@@ -70,6 +70,7 @@ from phasesweep.engine.optuna import (
     _trial_run_state,
     _trial_target,
     next_draw_position,
+    taken_from,
     tpe_feasibility,
 )
 from phasesweep.engine.paths import _experiment_dir
@@ -369,6 +370,8 @@ def kept_attempts(
     :return tuple[list[_Candidate], dict[str, str]]: Compatible terminal and interrupted
         attempts and the mapping from attempt IDs to physical draws for adaptive samplers.
     """
+    from phasesweep.engine.ledger import parent_studies_for
+
     compatible = _compatible_studies(experiment, phase, study, others)
     if not compatible:
         return [], {}
@@ -384,7 +387,8 @@ def kept_attempts(
     has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
     positions: dict[str, dict[int, int]] = {}
     pool = []
-    owners = producing_attempts((study, *compatible), root=_experiment_dir(experiment))
+    root = _experiment_dir(experiment)
+    owners = producing_attempts((study, *compatible), root=root)
     for other in (*compatible, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
         reading = recorded_reading(other)
@@ -407,6 +411,21 @@ def kept_attempts(
                 measurements.setdefault(attempt_id, []).append(
                     GateMeasurement(trial, gates, original)
                 )
+    if has_artifacts:
+        # A row taken from a parent's winner keeps the verdicts of this phase's gates alone, while
+        # the parent's study recorded one for each gate it had.
+        parents = parent_studies_for(compatible)
+        trained = producing_attempts(parents, root=root)
+        taken = owners.keys() & trained.keys() - present
+        for other in parents:
+            gates = recorded_gates(recorded_reading(other))
+            for trial in other.get_trials(deepcopy=False):
+                attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
+                if gates and attempt_id in taken and trial.state.is_finished():
+                    original = trained[attempt_id].study.study_name == other.study_name
+                    measurements.setdefault(attempt_id, []).append(
+                        GateMeasurement(trial, gates, original)
+                    )
     # An adaptive draw is identified by the earliest physical attempt along its rerun chain.
     draws: dict[str, str] = {}
     if phase.sampler.type in _ADAPTIVE_SAMPLERS:
@@ -1303,6 +1322,7 @@ def _partial_replay(
         return None
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in trials}
     available = {item.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: item for item in pool}
+    taken = [trial.params for trial in trials if taken_from(phase.name, trial) is not None]
     for other in reversed(_compatible_studies(experiment, phase, study, others)):
         decision = _load_accepted_partial_decision(other)
         if not _at_accepted_partial_target(decision, phase):
@@ -1326,14 +1346,21 @@ def _partial_replay(
             for attempt_id, trial in admitted.items()
             if RERUN_OF_ATTR not in trial.user_attrs
         }
-        required = counted - present
+        # The study's own take of a parent's later winner stands for the sibling's earlier one.
+        replaced = {
+            attempt_id
+            for attempt_id, trial in admitted.items()
+            if taken_from(phase.name, trial) is not None
+            and any(_same_value(trial.params, params) for params in taken)
+        }
+        required = counted - present - replaced
         if (
             len(counted) != decision.finished_trials
             or finished + len(required) > phase.n_trials
             or not required <= available.keys()
         ):
             continue
-        missing = required | ((roots - present) & available.keys())
+        missing = required | ((roots - present - replaced) & available.keys())
         represented = present | missing
         retry_sources: dict[str, str] = {}
         for attempt_id in missing:

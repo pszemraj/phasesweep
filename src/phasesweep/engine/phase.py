@@ -132,6 +132,7 @@ from phasesweep.engine.study_policy import (
     _recovery_advice,
     _settled_trial_count,
     _streak_trials_all_infeasible,
+    _validate_recorded_adoption_target,
     _validate_study_direction,
     _validate_study_schema,
     attempts_elsewhere,
@@ -597,17 +598,9 @@ def _keep_earlier_attempt_files(
     """
     with run.outcome_lock:
         if run.shared_measurements is None:
-            takers = studies_taking_from(
-                run.phase.name,
-                (
-                    study
-                    for name in run.experiment.phases_inheriting(run.phase.name)
-                    for study in studies_of_phase(
-                        run.study._storage, run.experiment.experiment, name
-                    )
-                ),
+            run.shared_measurements = _shared_measurements(
+                (*run.other_studies, *studies_taking_from(run.study))
             )
-            run.shared_measurements = _shared_measurements((*run.other_studies, *takers))
         shared = run.shared_measurements.get(trial_dir.name, _SharedFiles())
     recorded = set(shared.measurements)
     for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:
@@ -1289,6 +1282,10 @@ def _run_phase(
         if phase.inherits and next_slot(study, phase) is not None
         else None
     )
+    if lending is not None or (phase.inherits and others):
+        # Rows taken or kept before a refused target would count against the one the user restores.
+        # The run's preflight checks a phase that inherits nothing.
+        _validate_recorded_adoption_target(experiment, phase, study, others, lending)
     takes = take_winner(experiment, phase, study, others, lending)
     adopt_kept_attempts(
         experiment,

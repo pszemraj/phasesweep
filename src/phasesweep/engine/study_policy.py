@@ -118,6 +118,7 @@ from phasesweep.runtime.terminal import plural, shell_word
 
 if typing.TYPE_CHECKING:
     from phasesweep.engine.adoption_plan import AdoptionPlan
+    from phasesweep.engine.taking import Lending
 
 log = logging.getLogger(__name__)
 
@@ -684,6 +685,7 @@ def _validate_recorded_adoption_target(
     phase: Phase,
     study: optuna.Study,
     siblings: Sequence[optuna.Study],
+    lending: Lending | None = None,
 ) -> AdoptionPlan | None:
     """Check an addressed study's target after projecting its kept attempts.
 
@@ -691,6 +693,8 @@ def _validate_recorded_adoption_target(
     :param Phase phase: Phase whose requested target is checked.
     :param optuna.Study study: The addressed study, after recovery or its projection.
     :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
+    :param Lending | None lending: An inherited parent's winner the phase is about to take,
+        defaults to None.
     :raises TrialTargetRefusedError: The target does not fit the projected study.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
     """
@@ -704,6 +708,7 @@ def _validate_recorded_adoption_target(
         study,
         siblings,
         study_name=study.study_name,
+        lending=lending,
     )
     _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
     return plan

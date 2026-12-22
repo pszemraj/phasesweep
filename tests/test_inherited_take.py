@@ -126,14 +126,15 @@ def test_the_starter_trains_three_trials_and_takes_the_depth_winner_at_its_base_
 
 
 def _stop_at_take(number: int) -> AbstractContextManager[object]:
-    """Shut the run down as it is about to write its ``number``-th take, counted from one."""
+    """Shut the run down as it is about to write its ``number``-th take to the ledger, counted from one; the target check before it projects the takes in memory."""
     build = taking_ops._adopted_row
     calls = itertools.count(1)
 
-    def stop(*args: object) -> optuna.trial.FrozenTrial:
-        if next(calls) == number:
+    def stop(phase: Phase, study: optuna.Study, *args: object) -> optuna.trial.FrozenTrial:
+        projected = isinstance(study._storage, optuna.storages.InMemoryStorage)
+        if not projected and next(calls) == number:
             raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-        return build(*args)
+        return build(phase, study, *args)
 
     return patch.object(taking_ops, "_adopted_row", stop)
 

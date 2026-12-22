@@ -679,17 +679,29 @@ def producer_studies_for(
     return (*own, *parent_studies_for(own))
 
 
-def studies_taking_from(phase_name: str, studies: Iterable[optuna.Study]) -> list[optuna.Study]:
-    """Pick the studies of other phases that hold a row trained in a phase's directories.
+def studies_taking_from(study: optuna.Study) -> list[optuna.Study]:
+    """Load the studies of other phases that hold a row trained in the directories of a study's phase.
+
+    They come from the ledger, not the config: a child phase left out of one run still holds its row when it is configured again.
 
     What such a study reads there must outlive a later launch in the directory, as what the
     phase's own studies read must.
 
-    :param str phase_name: The phase about to launch in one of its directories.
-    :param Iterable[optuna.Study] studies: Studies of any phases, from one capture or storage.
+    :param optuna.Study study: A study of the phase about to launch in one of its directories.
+    :raises StudyStorageUnavailableError: The storage could not be read.
     :return list[optuna.Study]: Those with a row taken from the phase.
     """
-    return [study for study in studies if phase_name in taken_rows(study).values()]
+    owner = _study_phase(study.study_name)
+    if owner is None:
+        return []
+    experiment_name, phase_name = owner
+    return [
+        other
+        for name, names in _study_names_by_phase(study._storage, experiment_name).items()
+        if name != phase_name
+        for other in _phase_studies(study._storage, names)
+        if phase_name in taken_rows(other).values()
+    ]
 
 
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
