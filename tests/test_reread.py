@@ -114,8 +114,10 @@ def _stop_after_adopted_rows(rows: int) -> Callable[..., None]:
     return write_then_stop
 
 
-def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(tmp_path: Path) -> None:
-    """Every trial failed at extraction under a typo; the corrected key completes them all unlaunched."""
+def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every trial failed at extraction under a typo; the corrected key completes them all unlaunched, and the dry run says so instead of a refusal over evidence no reading has recorded yet."""
     trainer, launches = _counting_trainer(tmp_path)
     typo = _experiment(tmp_path, trainer, _metric("los"))
     with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
@@ -123,6 +125,10 @@ def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(tmp_pa
     assert _launches(launches) == 3
 
     fixed = _experiment(tmp_path, trainer, _metric("loss"))
+    caplog.set_level(logging.INFO)
+    run_experiment(fixed, dry_run=True)
+    assert "would select from the re-read evidence" in caplog.text
+    assert "refused" not in caplog.text
     winners = run_experiment(fixed)
 
     assert _launches(launches) == 3
@@ -133,6 +139,32 @@ def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(tmp_pa
     assert [t.number for t in trials] == [
         t.number for t in addressed_phase_study(typo).get_trials()
     ]
+
+
+def test_a_dry_run_allows_the_one_trial_a_corrected_key_would_measure(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A fixed configuration's only trial failed at extraction under a typo. A dry run of the corrected key plans the re-read, and the child phase behind it, instead of refusing both outcomes; the run then measures the trial without launching it."""
+    trainer, launches = _counting_trainer(tmp_path)
+    fixed = Phase(name="p", n_trials=1, gpu_policy="none", fixed_overrides={"x": 2})
+    child = _phases()[0].model_copy(
+        update={
+            "name": "c",
+            "inherits": ["p"],
+            "search_space": {"y": CategoricalParam(type="categorical", choices=[1, 2, 3])},
+        }
+    )
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(_experiment(tmp_path, trainer, _metric("los"), phases=[fixed, child]))
+    corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[fixed, child])
+    caplog.set_level(logging.INFO)
+
+    run_experiment(corrected, dry_run=True)
+
+    assert "would select from the re-read evidence" in caplog.text
+    assert "c  would launch 3 trials" in caplog.text
+    assert run_experiment(corrected)["p"].metric == 1.0
+    assert _launches(launches) == 1 + 3
 
 
 def test_reread_uses_recorded_trainer_exit_after_evidence_worker_timeout(tmp_path: Path) -> None:
@@ -231,6 +263,8 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     before = tree_snapshot(tmp_path)
     run_experiment(fixed, dry_run=True)
     assert "warning: aborts if every re-read fails (max_consecutive_failures=5)" in caplog.text
+    assert "warning: is refused if every re-read measures" in caplog.text
+    caplog.clear()
     run_experiment(corrected, dry_run=True)
     assert "warning: is refused if every re-read measures" in caplog.text
     assert "may need to launch" not in caplog.text

@@ -757,7 +757,7 @@ def _preview_adoption(
     conditional = any(plan.conditional_reruns)
     placeholder = plan.adoption.rereads > 0
     if not plan.partial:
-        verdicts: list[_PhaseResume | Winner | PhaseSweepError] = []
+        verdicts: list[_PhaseResume | Winner | PhaseSweepError | None] = []
         for projected in (plan.complete, plan.failed):
             try:
                 verdict = _judge_recorded_phase(
@@ -782,6 +782,10 @@ def _preview_adoption(
                         verify_evidence=False,
                     )
                 verdicts.append(verdict)
+            except TrialEvidenceMissingError as exc:
+                # A trial whose first reading failed has no evidence record to select by until the
+                # run re-reads it. A trial kept as recorded has its evidence checked below.
+                verdicts.append(None if placeholder and projected is plan.complete else exc)
             except PhaseSweepError as exc:
                 verdicts.append(exc)
         refusals = [verdict for verdict in verdicts if isinstance(verdict, PhaseSweepError)]
