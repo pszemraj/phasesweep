@@ -85,6 +85,7 @@ from phasesweep.engine.study_policy import (
     _trial_target_floor,
     _validate_study_direction,
     same_cohort,
+    validate_adopted_environment,
     warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts, stand_in_take
@@ -740,6 +741,7 @@ def _preview_adoption(
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
+    validate_adopted_environment(experiment, phase, plan)
     if plan.whole_run.total:
         # The note names every kept row the run adopts, between launches too; the verdict counts
         # the rows taken from a parent's winner.

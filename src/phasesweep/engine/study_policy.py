@@ -696,6 +696,7 @@ def _validate_recorded_adoption_target(
     :param Lending | None lending: An inherited parent's winner the phase is about to take,
         defaults to None.
     :raises TrialTargetRefusedError: The target does not fit the projected study.
+    :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
     """
     from phasesweep.engine.adoption_plan import plan_adoption
@@ -711,7 +712,26 @@ def _validate_recorded_adoption_target(
         lending=lending,
     )
     _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
+    if plan is not None:
+        validate_adopted_environment(experiment, phase, plan)
     return plan
+
+
+def validate_adopted_environment(experiment: Experiment, phase: Phase, plan: AdoptionPlan) -> None:
+    """Refuse to add kept or taken trials to a study whose trials ran under another trainer environment.
+
+    Kept trials can fill the whole target, and then no launch compares environments before the
+    study is ranked. A study whose trials all share one environment is only replayed, so it passes
+    whatever this invocation composes.
+
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: The phase.
+    :param AdoptionPlan plan: The projection of the study with the trials it would add.
+    :raises StudyFingerprintMismatchError: The trials ran under more than one environment.
+    """
+    if plan.taken or plan.whole_run.total:
+        identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
+        _validate_environment_cohort(plan.complete, identity, plan.later, launching=False)
 
 
 def _allocation_contexts(study: optuna.Study) -> list[_AllocationRecord]:
@@ -1500,6 +1520,8 @@ def _validate_environment_cohort(
     study: optuna.Study,
     current: EnvironmentIdentity,
     later: Sequence[optuna.trial.FrozenTrial] = (),
+    *,
+    launching: bool = True,
 ) -> None:
     """Refuse to allocate into a different or unknown environment cohort.
 
@@ -1514,8 +1536,11 @@ def _validate_environment_cohort(
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
+    :param bool launching: Whether trials are about to launch under ``current``, defaults to True.
+        Otherwise the trials only have to share one cohort, whichever it is.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
-    :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort.
+    :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort,
+        or to more than one.
     """
     trials = [
         trial
@@ -1546,7 +1571,7 @@ def _validate_environment_cohort(
             f"Study {study.study_name!r} contains populated trial(s) without a "
             f"semantic trainer-environment identity: {missing}.",
         )
-    if recorded != {current.digest}:
+    if len(recorded) > 1 or (launching and recorded != {current.digest}):
         # A name tracked for only some trials cannot be restored by listing or unlisting it.
         # Either choice would still disagree with one of the recorded environments.
         if len(recorded) > 1 and mappings:

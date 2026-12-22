@@ -240,6 +240,53 @@ def test_a_kept_take_behind_untrained_draws_refuses_a_launch_under_another_envir
     assert count_launches(launches) == 3
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "run"])
+def test_a_raised_target_never_ranks_a_kept_take_with_draws_trained_under_another_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    """Under one value the child took its parent's winner, then its first draw crashed and the phase aborted. Under another value and a corrected metric, a shorter target trained the next two draws. Raising the target would fill it with the take and launch nothing. It is refused and leaves the study as it was, so the shorter target still publishes its own best draw."""
+    trainer, launches = _launching_trainer(
+        tmp_path,
+        """
+        parent = os.environ["TAKE_PROBE"] == "parent"
+        if parent and args.y:
+            raise SystemExit(1)
+        loss = 1 if parent else 5 + args.y
+        out.write_text(json.dumps({"loss": loss, "loss2": 2 * loss}))
+        """,
+    )
+
+    def experiment(key: str, n_trials: int, limit: int) -> Experiment:
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**_ONE_CELL, "n_trials": 1},
+            child={
+                "n_trials": n_trials,
+                "allow_partial_grid": True,
+                "max_consecutive_failures": limit,
+                # This seed draws the parent's y=0 last.
+                "sampler": {"type": "grid", "seed": 0},
+                "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
+            },
+            key=key,
+            execution=ExecutionContext(inherit_env=["TAKE_PROBE"]),
+        )
+
+    monkeypatch.setenv("TAKE_PROBE", "parent")
+    with pytest.raises(PhaseSweepError, match="aborted"):
+        run_experiment(experiment("loss", 4, 1))
+    monkeypatch.setenv("TAKE_PROBE", "child")
+    assert run_experiment(experiment("loss2", 3, 2))["c"].metric == 12
+    assert count_launches(launches) == 4
+
+    with pytest.raises(StudyFingerprintMismatchError, match="environments for `TAKE_PROBE`"):
+        run_experiment(experiment("loss2", 4, 2), dry_run=dry_run)
+
+    assert run_experiment(experiment("loss2", 3, 2))["c"].metric == 12
+    assert count_launches(launches) == 4
+
+
 def test_an_accepted_partial_child_replays_beside_the_take_of_a_new_parent_winner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
