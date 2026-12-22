@@ -130,6 +130,36 @@ def test_a_taken_cell_that_wins_the_child_leaves_one_run_that_wins_both_phases(
     assert _shown(uploads)[shared].tags["phasesweep.winner"] == "true"
 
 
+def test_a_taken_run_never_inherits_from_the_childs_other_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child of two independent phases takes the first one's winner. That run trained before the second phase and gets no tag naming it as a parent."""
+    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    config = chain.model_dump(mode="json", exclude_unset=True)
+    config["trainer_config"]["optimizer"]["decay"] = 0
+    config["phases"][1] |= {
+        "inherits": [],
+        "n_trials": 1,
+        "search_space": {"optimizer.rate": {"type": "categorical", "choices": [0]}},
+    }
+    config["phases"].append(
+        config["phases"][1]
+        | {
+            "name": "decay",
+            "inherits": ["depth", "rate"],
+            "search_space": {"optimizer.decay": {"type": "categorical", "choices": [0]}},
+        }
+    )
+    experiment = Experiment.model_validate(config)
+
+    winners, generation = _published(experiment)
+
+    assert winners["decay"].attempt_id == winners["depth"].attempt_id
+    run = _shown(uploads)[_winner_run(uploads, "depth")]
+    assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == "depth,decay"
+    assert not [key for key in run.tags if key.startswith("phasesweep.inherits.")]
+
+
 def test_a_trained_child_cell_that_wins_keeps_one_phase_per_run_and_its_inherits_tag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

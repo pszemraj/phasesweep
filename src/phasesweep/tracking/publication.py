@@ -971,11 +971,15 @@ def _save_generation_intents(
             tags={
                 **({} if bindings[name]["attempt_id"] in superseded else {WINNER_TAG: "true"}),
                 f"{WINNER_GENERATION_TAG_PREFIX}{generation_id}": won[bindings[name]["run_id"]],
-                **{
-                    f"phasesweep.inherits.{parent}": bindings[parent]["run_id"]
-                    for parent in publication.inherits[name]
-                    if bindings[parent]["run_id"] != bindings[name]["run_id"]
-                },
+                # A run a child took trained under another phase, which inherited other parents.
+                **(
+                    {
+                        f"phasesweep.inherits.{parent}": bindings[parent]["run_id"]
+                        for parent in publication.inherits[name]
+                    }
+                    if bindings[name]["phase"] == name
+                    else {}
+                ),
             },
             summary={"phase": name, **references[name]},
         )
