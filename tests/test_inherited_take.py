@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import optuna
 import pytest
+import yaml
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
@@ -46,6 +47,7 @@ from tests.conftest import (
     make_experiment,
     run_log_text,
     write_experiment_config,
+    write_trainer,
 )
 from tests.conftest import parent_child_experiment as _experiment
 from tests.conftest import parent_child_phases as _phases
@@ -89,6 +91,28 @@ def _raise_for_phase(phase: str, error: BaseException) -> Callable[..., object]:
         return _ADOPT(experiment, adopting, *args, **kwargs)
 
     return adopt
+
+
+def _interrupt_held_launch(tmp_path: Path, config: Path) -> list[str]:
+    """Run a config until the trainer it holds has started, stop the run with SIGINT, and return its command."""
+    command = [str(console_script("phasesweep")), "run", str(config)]
+    started = tmp_path / "started"
+    runner = subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ)
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert runner.poll() is None, "the run ended before the child's launch started"
+            assert time.monotonic() < deadline, "the child's launch never started"
+            time.sleep(0.05)
+        runner.send_signal(signal.SIGINT)
+        assert runner.wait(timeout=60) != 0
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.wait()
+    return command
 
 
 def _lender_attempts(winner: Winner) -> set[str | None]:
@@ -708,28 +732,70 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
     assert taking_ops.take_winner(experiment, experiment.phase("c"), study, (), lending) == []
 
 
+def test_a_child_reports_what_happened_to_the_attempt_it_took(tmp_path: Path) -> None:
+    """The parent's winner is the rerun of an interrupted trial, so the child whose winner is that attempt says so too: in ``show-winners`` and in the counts ``status`` and MCP read."""
+    trainer, launches = _trainer(tmp_path, hold_x=2.0)
+    experiment = _experiment(tmp_path, trainer)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    _interrupt_held_launch(tmp_path, config)
+
+    winners = run_experiment(experiment)
+
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    assert count_launches(launches) == 5
+    parent, child = invoke_cli(["show-winners", str(config)]).output.split("=== c ===")
+    assert "# interrupted: 1 of 3 results came from a rerun, the winner among them" in parent
+    assert "# interrupted: 1 of 2 results came from a rerun, the winner among them" in child
+    status = yaml.safe_load(invoke_cli(["status", str(config)]).output)
+    assert [phase["interrupted_reruns"] for phase in status["phases"]] == [1, 1]
+
+
+def test_a_take_from_an_earlier_winner_is_compared_with_the_parents_new_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A repeated draw of the parent's configuration scores better and becomes its winner. The child inherits the same values, so it keeps the earlier winner it took and says what the new one measured instead of calling its own row that trial."""
+    _wide_terminal(tmp_path, monkeypatch)
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        ap.add_argument("--y", type=float, default=0.0)
+        args, _ = ap.parse_known_args()
+        with open({str(tmp_path / "launches.txt")!r}, "a+") as handle:
+            handle.write("launch\\n")
+            handle.seek(0)
+            launch = len(handle.readlines())
+        Path(args.out).write_text(json.dumps({{"loss": args.y + 1 / launch}}))
+        """,
+    )
+
+    def experiment(n_trials: int) -> Experiment:
+        parent: JsonObject = {
+            "n_trials": n_trials,
+            "sampler": {"type": "random", "seed": 0},
+            "search_space": {"x": {"type": "categorical", "choices": [2]}},
+        }
+        return _experiment(tmp_path, trainer, parent=parent)
+
+    run_experiment(experiment(1))
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment(2))
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    assert (
+        "no trial beat the configuration it inherited: winner loss 1 is that configuration "
+        "measured again, p winner trial 1 measured 0.333333 at y=0" in capsys.readouterr().err
+    )
+
+
 def test_an_interrupted_child_launch_reruns_alone_beside_the_take(tmp_path: Path) -> None:
     """SIGINT while the child trains its other cell keeps the take; the next run launches only that cell again and refuses nothing."""
     trainer, launches = _trainer(tmp_path, hold_y=1.0)
     experiment = _experiment(tmp_path, trainer)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
-    command = [str(console_script("phasesweep")), "run", str(config)]
-    started = tmp_path / "started"
-    runner = subprocess.Popen(
-        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ)
-    )
-    try:
-        deadline = time.monotonic() + 60
-        while not started.exists():
-            assert runner.poll() is None, "the run ended before the child's launch started"
-            assert time.monotonic() < deadline, "the child's launch never started"
-            time.sleep(0.05)
-        runner.send_signal(signal.SIGINT)
-        assert runner.wait(timeout=60) != 0
-    finally:
-        if runner.poll() is None:
-            runner.kill()
-            runner.wait()
+    command = _interrupt_held_launch(tmp_path, config)
     interrupted = count_launches(launches)
     assert interrupted == 4
 

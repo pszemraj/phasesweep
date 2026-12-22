@@ -831,7 +831,15 @@ def phase_trial_stats(
         generation_counts,
         running_attempts,
         published_trial_available=published_history_issue(studies, published) is None,
-        reruns=_interrupted_reruns(trials, producers=producers, root=root),
+        reruns=_interrupted_reruns(
+            trials,
+            producers=(
+                producers
+                if not taken or study is None
+                else producing_attempts(producer_studies_for(study, studies), root=root)
+            ),
+            root=root,
+        ),
         taken=len(_finished_trials(trial for trial in trials if trial.number in taken)),
     )
 

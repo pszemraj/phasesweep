@@ -32,17 +32,17 @@ from phasesweep.engine.evidence import (
 )
 from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.inherited_measurement import measured_inheritance
-from phasesweep.engine.ledger import phase_studies_for
+from phasesweep.engine.ledger import producer_studies_for
 from phasesweep.engine.optuna import (
     _draw_positions,
     _grid_axis_kind,
     _trial_count_state,
     _trial_run_state,
+    taken_rows,
 )
 from phasesweep.engine.paths import (
     TRIALS_CSV_FILENAME,
     _experiment_dir,
-    _reference_phase,
     _trial_dir_reference,
     _trials_csv_path,
 )
@@ -630,7 +630,7 @@ def _inherited_advisory(
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. A winner whose directory is under another phase is the parent's measurement the phase took instead of training it again, so the advisory says that instead of comparing the row with itself.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. A winner in a directory of the parent's winner is that measurement, taken instead of trained again, so the advisory says that instead of comparing the row with itself. Once the parent has another winner, a row taken from its earlier one is compared like any other.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
@@ -681,7 +681,12 @@ def _inherited_advisory(
         *([f"at {' '.join(param_facts(baselines))}"] if baselines else []),
         *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
     ]
-    if trial_dir is not None and _reference_phase(trial_dir) != phase.name:
+    lent = (
+        [measured.trial_dir]
+        if measured.repeats is None
+        else [member["trial_dir"] for member in measured.repeats["members"]]
+    )
+    if trial_dir is not None and trial_dir in lent:
         return Advisory(
             f"no trial beat the configuration it inherited: the winner, {name} "
             f"{objective_text(metric)}, is {parent} winner trial {measured.trial_number}, "
@@ -829,11 +834,15 @@ def _ranked_code_sources(
         trial, oldest first, ``None`` for an attempt that recorded none.
     """
     sources: dict[int, list[CodeState | None]] = {}
-    reruns = [trial for trial in ranked if RERUN_OF_ATTR in trial.user_attrs]
+    # A row taken from a parent's winner carries no link to the attempts before it; its producer does.
+    taken = taken_rows(study)
+    reruns = [
+        trial for trial in ranked if RERUN_OF_ATTR in trial.user_attrs or trial.number in taken
+    ]
     if len(ranked) < 2 or not reruns:
         return sources
     by_number = {trial.number: trial for trial in trials}
-    attempts = producing_attempts(phase_studies_for(study), root=root)
+    attempts = producing_attempts(producer_studies_for(study), root=root)
     launches = directory_launches(attempts, root)
     for trial in reruns:
         # A malformed ancestor must not turn a code revision advisory into a refusal.

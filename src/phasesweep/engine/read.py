@@ -51,6 +51,7 @@ from phasesweep.engine.ledger import (
     ValidatedLedger,
     log_storage_read_failure,
     phase_trial_stats,
+    producer_studies_for,
     read_every_phase_study,
     refuse_missing_tree,
     resolved_ledger_path,
@@ -669,7 +670,9 @@ def phase_winner_view(
     study = study_named(studies, winner.study_name)
     trials = None if study is None else study.get_trials(deepcopy=False)
     root = _experiment_dir(experiment)
-    producers = producing_attempts(studies, root=root)
+    producers = producing_attempts(
+        studies if study is None else producer_studies_for(study, studies), root=root
+    )
     standing = _winning_trials(
         winner.trial_number,
         None if winner.source is None else winner.source.attempt_id,
@@ -1771,7 +1774,12 @@ def _trial_table(
         pruned=pruned,
         checkpoint_warnings=() if winner is None else winner.checkpoint_warnings,
         reruns=_interrupted_reruns(
-            trials, standing, producers=producing_attempts(studies, root=root), root=root
+            trials,
+            standing,
+            producers=producing_attempts(
+                studies if study is None else producer_studies_for(study, studies), root=root
+            ),
+            root=root,
         ),
         code_states=tuple(code_groups) if len(code_groups) > 1 else (),
         taken=() if study is None else tuple(sorted(Counter(taken_rows(study).values()).items())),
