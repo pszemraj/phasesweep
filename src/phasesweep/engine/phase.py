@@ -1318,6 +1318,7 @@ def _run_phase(
             reruns=reruns,
             study=None,
             taken=taken,
+            taking=bool(takes),
         )
     )
     log_takes(experiment, phase, study, takes)

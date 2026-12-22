@@ -247,8 +247,8 @@ def test_inspection_returns_the_sampler_warning_of_a_phase_inside_its_startup_tr
 
     assert warnings == [
         "Phase 'p': tpe with n_trials=2 <= n_startup_trials=10 samples every trial at random; "
-        "use sampler type random with a seed, or set sampler.n_startup_trials below n_trials so "
-        "TPE adapts."
+        "set sampler.n_startup_trials below n_trials so TPE adapts, or, before the first trial, "
+        "use sampler type random with a seed."
     ]
 
 

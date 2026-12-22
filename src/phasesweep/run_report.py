@@ -212,6 +212,7 @@ def phase_start(
     reruns: int,
     study: str | None,
     taken: Mapping[str, int] | None = None,
+    taking: bool = False,
 ) -> ProgressLine:
     """Build the line that opens a phase: what it will run, or that it replays.
 
@@ -222,25 +223,26 @@ def phase_start(
     :param int remaining: Trials still needed to reach ``phase.n_trials``, none of them taken.
     :param int reruns: Reruns among those, for interrupted trials and retried grid cells.
     :param str | None study: The Optuna study a dry run names, or None for a live run.
-    :param Mapping[str, int] | None taken: Trials a parent's winner fills without training,
-        those already in the study and those still to come, by the phase that trained them,
-        defaults to none.
+    :param Mapping[str, int] | None taken: Trials a parent's winner filled without training,
+        by the phase that trained them, defaults to none.
+    :param bool taking: Whether this run added any of them, so that a phase with nothing to run
+        selects anew instead of replaying, defaults to False.
     :return ProgressLine: The block to log.
     """
-    taking = [] if not taken else [taken_clause(taken)]
+    takes = [taken_clause(taken)] if taken else []
     if remaining == 0:
         clauses = [
             "nothing to run",
-            *([] if taking and not finished else [f"{plural(finished, 'trial')} already finished"]),
-            *taking,
-            "replaying the recorded result",
+            *([] if takes and not finished else [f"{plural(finished, 'trial')} already finished"]),
+            *takes,
+            *([] if taking else ["replaying the recorded result"]),
         ]
     else:
         clauses = [f"{plural(remaining, 'trial')} to run"]
         if reruns:
             clauses.append(rerun_clause(reruns))
         clauses.append(f"{phase.n_jobs} at a time")
-        clauses.extend(taking)
+        clauses.extend(takes)
         if finished:
             clauses.append(f"{finished} already finished")
     tail = [] if study is None else [f"study {study}"]

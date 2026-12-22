@@ -293,9 +293,9 @@ def sampler_warnings(phase: Phase) -> list[str]:
     if sampler.type == "tpe" and draws and phase.n_trials <= sampler.n_startup_trials:
         warnings.append(
             f"Phase {phase.name!r}: tpe with n_trials={phase.n_trials} <= "
-            f"n_startup_trials={sampler.n_startup_trials} samples every trial at random; use "
-            "sampler type random with a seed, or set sampler.n_startup_trials below n_trials so "
-            "TPE adapts."
+            f"n_startup_trials={sampler.n_startup_trials} samples every trial at random; set "
+            "sampler.n_startup_trials below n_trials so TPE adapts, or, before the first trial, "
+            "use sampler type random with a seed."
         )
     if sampler.type in ("tpe", "cmaes") and draws and phase.n_jobs > 1:
         warnings.append(

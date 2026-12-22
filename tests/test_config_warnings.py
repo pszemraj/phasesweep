@@ -44,8 +44,8 @@ def test_preview_renders_config_warnings(
     expected = (
         "move them to execution.passthrough_env",
         "a store_true flag",
-        "samples every trial at random; use sampler type random with a seed, or set "
-        "sampler.n_startup_trials below n_trials so TPE adapts.",
+        "samples every trial at random; set sampler.n_startup_trials below n_trials so TPE "
+        "adapts, or, before the first trial, use sampler type random with a seed.",
         "Write 1e-4 as 1.0e-4",
     )
 
@@ -331,7 +331,8 @@ def test_a_grid_child_that_cannot_recognize_its_parents_cell_warns(
 
     assert warning == (
         "Phase 'b': search_space lr has no value in trainer_config or an inherited phase, "
-        f"so a grid cell at the trainer's default {_CELL_WARNING}; set lr in trainer_config."
+        f"so a grid cell at the trainer's default {_CELL_WARNING}; set lr in trainer_config "
+        "before the first trial."
     )
 
 
@@ -354,7 +355,7 @@ def test_a_child_with_several_unset_keys_names_them_all(tmp_path: Path) -> None:
     assert warning == (
         "Phase 'b': search_space lr, wd and bs have no value in trainer_config or an inherited "
         f"phase, so a grid cell at the trainer's defaults {_CELL_WARNING}; set lr, wd and bs in "
-        "trainer_config."
+        "trainer_config before the first trial."
     )
 
 

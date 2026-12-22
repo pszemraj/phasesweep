@@ -196,6 +196,12 @@ def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trai
             ],
         ),
         (
+            {"finished": 0, "remaining": 0, "taken": {"depth": 2}, "taking": True},
+            0,
+            ["learning_rate  nothing to run, 2 taken from depth"],
+            ["learning_rate  nothing to run, 2 taken from depth"],
+        ),
+        (
             {"finished": 1, "remaining": 0, "taken": {"depth": 1}},
             0,
             [
@@ -215,7 +221,14 @@ def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trai
             ["learning_rate  1 trial to run, 1 at a time,", "               1 already finished"],
         ),
     ],
-    ids=["one-take-ahead", "reruns-and-finished", "takes-only", "finished-and-taken", "no-take"],
+    ids=[
+        "one-take-ahead",
+        "reruns-and-finished",
+        "takes-replayed",
+        "takes-only",
+        "finished-and-taken",
+        "no-take",
+    ],
 )
 def test_the_phase_start_line_counts_takes_apart_from_trained_trials(
     facts: dict[str, object], reruns: int, at_80: list[str], at_60: list[str]
