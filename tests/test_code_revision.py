@@ -35,15 +35,19 @@ from phasesweep.engine.state import CODE_STATE_ATTR, RERUN_OF_ATTR
 from phasesweep.runtime.gpu import GpuAssignment, GpuPool
 from phasesweep.runtime.terminal import display_path
 from tests.conftest import (
+    count_launches,
+    held_run,
     invoke_cli,
     invoke_cli_boundary,
     make_experiment,
+    parent_child_experiment,
     phase_trials,
     write_constant_trainer,
     write_experiment_config,
     write_param_echo_trainer,
     write_trainer,
     write_trial_zero_trainer,
+    write_xy_trainer,
 )
 from tests.ledger_fixtures import (
     published_generation_id,
@@ -515,6 +519,37 @@ def test_a_new_commit_between_runs_warns_and_flags_the_winner(
     assert f"# winner code: commit {first_head}\n" in shown.output
     table = invoke_cli(["status", str(config), *top_up, "--trials"]).output
     assert f"  code c1: commit {first_head[:12]}\n  code c2: commit {second_head[:12]}\n" in table
+
+
+@pytest.mark.integration
+def test_a_taken_winner_brings_the_commits_its_interrupted_training_ran_under(
+    tmp_path: Path, hermetic_git: None
+) -> None:
+    """The parent's trial is interrupted under one commit and finishes under the next, which also trains the child's other cell. The child's check counts both commits for the row it took, as the parent's own directory history does."""
+    repo = tmp_path / "repo"
+    first_head = _committed_repo(repo)
+    trainer, launches = write_xy_trainer(tmp_path, hold_x=2.0)
+    experiment = parent_child_experiment(
+        tmp_path,
+        trainer,
+        parent={"n_trials": 1, "search_space": {"x": {"type": "categorical", "choices": [2]}}},
+        execution=ExecutionContext(cwd=str(repo)),
+    )
+    with held_run(tmp_path, write_experiment_config(tmp_path / "experiment.yaml", experiment)):
+        pass
+    (repo / "tracked.txt").write_text("v2\n")
+    _git(repo, "commit", "-q", "-am", "change the trainer")
+    second_head = _git(repo, "rev-parse", "HEAD")
+
+    winners = run_experiment(experiment)
+
+    assert count_launches(launches) == 1 + 1 + 1
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    generation_id = published_generation_id(experiment)
+    assert generation_id is not None
+    check = winner_payload(experiment, generation_id, "c")["confound"]["checks"]["code_revision"]
+    assert check["verdict"] == "heterogeneous"
+    assert {state["commit"] for state in check["detail"]["states"]} == {first_head, second_head}
 
 
 @pytest.mark.integration
