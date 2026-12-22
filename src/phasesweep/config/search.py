@@ -98,27 +98,19 @@ class FloatParam(_RangeParam):
     def inherited_point(self, value: float) -> float | None:
         """Find the point matching a baseline or draw, allowing roundoff on stepped axes.
 
-        A trainer setting or random draw can accumulate a few binary rounding
-        errors. Use the precision at the point itself so an absolute tolerance
-        cannot erase a tiny learning rate. A midpoint belongs to neither step.
+        A trainer setting or a random draw reached by float arithmetic misses its step by a
+        rounding error. The tolerance is the fraction of a step within which Optuna itself
+        accepts a stepped value, so it scales with the axis and holds where a range crosses zero.
 
         :param float value: A baseline or a sampled float.
         :return float | None: The matching point, or None outside the space.
         """
         if self.step is None:
             return value if self.low <= value <= self.high else None
-        low, step = Fraction(str(self.low)), Fraction(str(self.step))
-        position = (Fraction(str(value)) - low) / step
-        index = round(position)
-        target = low + index * step
-        if (
-            index < 0
-            or target > Fraction(str(self.high))
-            or abs(position - index) == Fraction(1, 2)
-        ):
-            return None
-        point = float(target)
-        return point if abs(value - point) <= 4 * math.ulp(point) else None
+        index = round((value - self.low) / self.step)
+        point = float(Fraction(str(self.low)) + index * Fraction(str(self.step)))
+        close = abs(value - point) < 1e-8 * self.step
+        return point if close and self.low <= point <= self.high else None
 
 
 class IntParam(_RangeParam):

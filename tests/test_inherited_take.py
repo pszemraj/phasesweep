@@ -599,10 +599,10 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     [
         ("grid", 0.3, 0.3),
         ("grid", 0.1 + 0.2, 0.3),
-        ("grid", 0.4 + 4 * math.ulp(0.4), 0.4),
-        ("grid", 0.3 + 5 * math.ulp(0.3), None),
+        ("grid", math.nextafter(0.4, 1), 0.4),
+        ("grid", 0.3001, None),
         ("random", 0.3, 0.1 + 0.2),
-        ("random", 0.3 + 5 * math.ulp(0.3), None),
+        ("random", 0.3001, None),
     ],
     ids=["exact", "arithmetic", "endpoint", "off-grid", "random-draw", "off-step-random"],
 )

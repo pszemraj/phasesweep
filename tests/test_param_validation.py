@@ -145,6 +145,22 @@ def test_grid_rejects_oversized_cardinality_before_materializing_values(
         )
 
 
+@pytest.mark.parametrize(
+    ("low", "high", "step"),
+    [(0.1, 0.5, 0.1), (-0.7, 0.7, 0.1), (1e-5, 1e-3, 1e-5), (0.0, 100.0, 0.1)],
+    ids=["dropout", "across-zero", "tiny-rate", "wide"],
+)
+def test_every_step_point_matches_the_float_drawn_there(
+    low: float, high: float, step: float
+) -> None:
+    """A seeded random draw is ``low + i * step`` in float arithmetic, and it is the point a config spells."""
+    param = FloatParam(type="float", low=low, high=high, step=step)
+    points = [round(low + index * step, 12) for index in range(round((high - low) / step) + 1)]
+    drawn = [min(low + index * step, high) for index in range(len(points))]
+    assert drawn != points
+    assert [param.inherited_point(value) for value in drawn] == points
+
+
 @pytest.mark.parametrize("sampler", ["random", "tpe", "cmaes", "grid"])
 @pytest.mark.parametrize(
     "param",
