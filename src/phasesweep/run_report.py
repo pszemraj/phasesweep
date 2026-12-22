@@ -25,6 +25,7 @@ from phasesweep.runtime.terminal import (
     REPORT_LOGGER,
     ReportBlock,
     Style,
+    and_list,
     display_path,
     fit_lines,
     hang,
@@ -89,7 +90,7 @@ def taken_clause(taken: Mapping[str, int]) -> str:
     :param Mapping[str, int] taken: Positive counts by the phase that trained the measurement.
     :return str: For example ``1 taken from depth``, or ``3 taken from depth and width``.
     """
-    return f"{sum(taken.values()):,} taken from {' and '.join(sorted(taken))}"
+    return f"{sum(taken.values()):,} taken from {and_list(sorted(taken))}"
 
 
 @dataclass(frozen=True)
@@ -210,7 +211,6 @@ def phase_start(
     finished: int,
     remaining: int,
     reruns: int,
-    study: str | None,
     taken: Mapping[str, int] | None = None,
     taking: bool = False,
 ) -> ProgressLine:
@@ -222,7 +222,6 @@ def phase_start(
         them taken.
     :param int remaining: Trials still needed to reach ``phase.n_trials``, none of them taken.
     :param int reruns: Reruns among those, for interrupted trials and retried grid cells.
-    :param str | None study: The Optuna study a dry run names, or None for a live run.
     :param Mapping[str, int] | None taken: Trials a parent's winner filled without training,
         by the phase that trained them, defaults to none.
     :param bool taking: Whether this run added any of them, so that a phase with nothing to run
@@ -245,8 +244,7 @@ def phase_start(
         clauses.extend(takes)
         if finished:
             clauses.append(f"{finished} already finished")
-    tail = [] if study is None else [f"study {study}"]
-    return progress_line(experiment, phase, clauses, tail, separator=", ")
+    return progress_line(experiment, phase, clauses, separator=", ")
 
 
 def winner_line(experiment: Experiment, phase: Phase, winner: Winner) -> ProgressLine:

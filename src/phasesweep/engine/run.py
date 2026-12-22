@@ -89,7 +89,7 @@ from phasesweep.runtime.shutdown import (
     service_pending_shutdown,
     signal_handler_scope,
 )
-from phasesweep.runtime.terminal import PhaseWarning
+from phasesweep.runtime.terminal import PhaseWarning, and_list
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 if TYPE_CHECKING:
@@ -166,7 +166,7 @@ def _trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
             continue
         unset = found.defaults
         one = len(unset) == 1
-        keys = unset[0] if one else f"{', '.join(unset[:-1])} and {unset[-1]}"
+        keys = and_list(unset)
         yield (
             f"Phase {phase.name!r}: search_space {keys} {'has' if one else 'have'} no value "
             "in trainer_config or an inherited phase, so a grid cell at the trainer's "

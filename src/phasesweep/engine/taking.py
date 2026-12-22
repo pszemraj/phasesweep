@@ -24,6 +24,7 @@ from phasesweep.engine.optuna import (
     _trial_target,
     next_draw_position,
     study_named,
+    taken_from,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import log_trial_line
@@ -42,6 +43,7 @@ from phasesweep.engine.state import (
     Winner,
     _finished_trials,
     _parsed_trial_outcome,
+    _winning_trials,
     directory_phase,
 )
 from phasesweep.engine.study_policy import (
@@ -142,12 +144,8 @@ def _lender_rows(
     ):
         return None
     trials = lender.get_trials(deepcopy=False)
-    numbers = (
-        [winner.trial_number]
-        if winner.repeats is None
-        else [member["trial_number"] for member in winner.repeats["members"]]
-    )
-    rows = [trials[number] for number in numbers]
+    standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
+    rows = [trials[number] for number in standing]
     return rows if all(same_cohort(identity, lender, row) for row in rows) else None
 
 
@@ -188,9 +186,7 @@ def lent_attempts(
     # The judge calls the predicate last and stops at the first winner it accepts.
     (rows,) = accepted
     # A parent's winner can itself be a row taken from a grandparent, trained in its directory.
-    elsewhere = {
-        name for row in rows if (name := directory_phase(row)) is not None and name != found.parent
-    }
+    elsewhere = {name for row in rows if (name := taken_from(found.parent, row)) is not None}
     studies = (
         *phase_studies(found.parent),
         *(other for name in sorted(elsewhere) for other in phase_studies(name)),

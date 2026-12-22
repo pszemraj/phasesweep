@@ -672,6 +672,11 @@ def _inherited_advisory(
     ]
 
     def attempts(source: Winner) -> set[str | None]:
+        """Name the attempts a winner stands on.
+
+        :param Winner source: The phase's winner or its parent's.
+        :return set[str | None]: One attempt, or one per repeat member.
+        """
         return set(_winning_trials(source.trial_number, source.attempt_id, source.repeats).values())
 
     if winner.attempt_id is not None and attempts(winner) == attempts(measured):

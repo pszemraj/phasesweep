@@ -114,7 +114,7 @@ from phasesweep.formats import (
 )
 from phasesweep.runtime.json import JsonObject, json_map, versioned_object
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
-from phasesweep.runtime.terminal import plural, shell_word
+from phasesweep.runtime.terminal import and_list, plural, shell_word
 
 if typing.TYPE_CHECKING:
     from phasesweep.engine.adoption_plan import AdoptionPlan
@@ -1397,7 +1397,7 @@ def _recorded_environment_step(change: _EnvironmentChange, purpose: str) -> str:
         parts.append(f"without {_listed_names(change.unset)}")
     if parts:
         actions.append(f"run {' and '.join(parts)}")
-    joined = " and ".join([", ".join(actions[:-1]), actions[-1]] if len(actions) > 1 else actions)
+    joined = and_list(actions)
     step = f"{joined[:1].upper()}{joined[1:]} {purpose}"
     if not parts:
         return step

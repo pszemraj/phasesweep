@@ -236,7 +236,7 @@ def test_the_phase_start_line_counts_takes_apart_from_trained_trials(
     experiment = grid_experiment()
 
     def lines(width: int) -> list[str]:
-        block = phase_start(experiment, experiment.phases[1], reruns=reruns, study=None, **facts)
+        block = phase_start(experiment, experiment.phases[1], reruns=reruns, **facts)
         return block.render(width, color=False)
 
     assert lines(80) == at_80

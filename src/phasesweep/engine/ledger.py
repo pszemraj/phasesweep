@@ -63,7 +63,6 @@ from phasesweep.engine.state import (
     _interrupted_reruns,
     _study_schema_supported,
     _unique_trial_outcomes,
-    directory_phase,
 )
 from phasesweep.errors import (
     FRESH_STUDY,
@@ -619,38 +618,21 @@ def studies_of_phase(
     return _phase_studies(storage, names, addressed=addressed)
 
 
-def directory_phases(studies: Iterable[optuna.Study]) -> set[str]:
-    """Name the phases whose directories the studies' rows recorded.
-
-    A child phase can hold a row its parent trained, whose directory stays under the parent.
-
-    :param Iterable[optuna.Study] studies: Phase studies.
-    :return set[str]: The phase component of every recorded trial directory.
-    """
-    return {
-        phase
-        for study in studies
-        for trial in study.get_trials(deepcopy=False)
-        if (phase := directory_phase(trial)) is not None
-    }
-
-
 def parent_studies_for(studies: Sequence[optuna.Study]) -> tuple[optuna.Study, ...]:
     """Load the studies of the phases that trained the rows a phase's studies took from a parent's winner.
 
     :param Sequence[optuna.Study] studies: Studies of one phase, live or captured, the first in the storage that holds the parents.
     :raises StudyStorageUnavailableError: The storage could not be read.
-    :return tuple[optuna.Study, ...]: Every study of each phase the rows' directories are under (:func:`directory_phases`) but their own, empty when no row was taken.
+    :return tuple[optuna.Study, ...]: Every study of each phase the rows were taken from (:func:`taken_rows`), empty when no row was taken.
     """
     owner = _study_phase(studies[0].study_name) if studies else None
     if owner is None:
         return ()
-    experiment_name, phase_name = owner
-    foreign = sorted(directory_phases(studies) - {phase_name})
+    foreign = sorted({phase for study in studies for phase in taken_rows(study).values()})
     if not foreign:
         return ()
     storage = studies[0]._storage
-    names = _study_names_by_phase(storage, experiment_name)
+    names = _study_names_by_phase(storage, owner[0])
     return tuple(
         other for name in foreign for other in _phase_studies(storage, names.get(name, ()))
     )

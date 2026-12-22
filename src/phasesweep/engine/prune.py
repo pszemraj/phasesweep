@@ -1059,6 +1059,11 @@ def _keep_linked_directories(
                 inherited.setdefault(reference, set()).update(artifact_paths[holder])
 
     def readers(directory: Path) -> set[ReadPath]:
+        """Collect the gate paths of every phase that reads a trial directory.
+
+        :param Path directory: A trial directory.
+        :return set[ReadPath]: Its own phase's gate paths, and those of phases that took its trial.
+        """
         return artifact_paths[directory.parent.name].union(
             inherited.get(_trial_dir_reference(directory), ())
         )

@@ -1339,7 +1339,6 @@ def _run_phase(
             finished=finished - sum(taken.values()),
             remaining=remaining,
             reruns=reruns,
-            study=None,
             taken=taken,
             taking=bool(takes),
         )

@@ -113,23 +113,15 @@ def producing_attempts(
     return {attempt_id: matches[0] for attempt_id, matches in owners.items() if len(matches) == 1}
 
 
-def taken_phase(producer: ProducingAttempt) -> str:
-    """Name the phase that trained a measurement another phase took.
-
-    :param ProducingAttempt producer: The row that allocated the attempt, in the trainer's phase.
-    :return str: The phase of the producing study.
-    """
-    owner = _study_phase(producer.study.study_name)
-    return producer.study.study_name if owner is None else owner[1]
-
-
 def taken_label(producer: ProducingAttempt) -> str:
     """Name the trial that trained a measurement another phase took, as ``<phase> trial <n>``.
 
     :param ProducingAttempt producer: The row that allocated the attempt, in the trainer's phase.
     :return str: The phase and the trial number it shows in its own table.
     """
-    return f"{taken_phase(producer)} trial {producer.trial.number}"
+    owner = _study_phase(producer.study.study_name)
+    phase = producer.study.study_name if owner is None else owner[1]
+    return f"{phase} trial {producer.trial.number}"
 
 
 def taken_labels(

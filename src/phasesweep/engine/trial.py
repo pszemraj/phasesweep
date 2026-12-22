@@ -93,7 +93,7 @@ from phasesweep.runtime.process import (
     ProcessResult,
     run_supervised,
 )
-from phasesweep.runtime.terminal import PhaseWarning
+from phasesweep.runtime.terminal import PhaseWarning, and_list
 from phasesweep.tracking.models import MLFLOW_TARGET_ENV, compose_mlflow_environment
 
 log = logging.getLogger("phasesweep.engine.trial")
@@ -343,16 +343,6 @@ def _unset_listed_names(
     )
 
 
-def _name_list(names: Sequence[str]) -> str:
-    """Quote names for a sentence: ``A``, ``A`` and ``B``, ``A``, ``B`` and ``C``.
-
-    :param Sequence[str] names: At least one name.
-    :return str: The names in backticks, the last joined by "and".
-    """
-    quoted = [f"`{name}`" for name in names]
-    return quoted[0] if len(quoted) == 1 else f"{', '.join(quoted[:-1])} and {quoted[-1]}"
-
-
 def unset_listed_sentence(
     unset: UnsetListedNames, *, where: Literal["launch", "mcp", "mcp-stripped"]
 ) -> str | None:
@@ -363,7 +353,7 @@ def unset_listed_sentence(
     :return str | None: The sentence, or None when nothing is unset.
     """
     clauses = [
-        f"{key} lists {_name_list(names)}"
+        f"{key} lists {and_list([f'`{name}`' for name in names])}"
         for key, names in (
             ("execution.inherit_env", unset.inherit),
             ("execution.passthrough_env", unset.passthrough),
