@@ -128,7 +128,7 @@ A live `get_run_results` can show winners already recorded for the represented g
 | `represented_generation_id` | Generation whose winners and completeness the response describes; null when no generation can be represented. |
 | `run_wrote_generation` | For a run ID, whether the run has written its own generation. If it has not, the `*_this_run` counters are zero. For an [experiment ID](#sweeps-started-outside-mcp), whether a current generation exists. Null when the terminal snapshot is unavailable. |
 | `winner_generation` | Per-winner enum comparing the source trial's generation: `represented_generation` belongs to the represented generation; `prior_generation` belongs to an earlier one; `unknown` means no represented generation is available for comparison. It is not a generation ID. |
-| `winner_source` | The source kind, phase and trial number that supplied this winner. A carried winner does not establish that the requested run measured it again. |
+| `winner_source` | The source kind and the winning row's phase and trial number. A child can select a row taken from a parent. Use `phasesweep status CONFIG --trials` to see which trial trained it. |
 | `result_context` | `represented_generation` uses that generation's recorded metric name, goal, and phase plan; `current_config` uses the loaded configuration when no recorded semantics are available. |
 | `published_config_matches_current` | The same [configuration comparison](runtime.md#read-winners) as `show-winners`. For a frozen result, the represented generation's config snapshot supplies the recorded trainer directory. If that snapshot is unavailable, an exact fingerprint still gives `true`. A mismatch then gives null because the trainer may have moved. `false` marks historical labels. |
 

@@ -12,7 +12,7 @@
 # YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats. A plan warning names such trainer strings.
 # Numeric keys accept numeric strings, reject booleans and must be finite. Bounds are inclusive, and a lower bound may not exceed its upper bound.
 # Values passed to the trainer unchanged (trainer_config, fixed_overrides, choices, repeats.values) keep their YAML type, so quote what must stay a string.
-# Plan warnings print in validate, run --dry-run and at a run's start, and none blocks a run: ../../docs/runtime.md#validate-and-preview
+# validate, run --dry-run and run print advisory plan warnings. Study fingerprint: ../../docs/runtime.md#resolve-a-changed-study-or-trainer-environment
 # Notation: a `| null = null` key may be omitted, which turns its feature off unless an Unset: line says otherwise. TitleCase types are shared blocks.
 
 # ---------- Experiment ----------
@@ -63,16 +63,16 @@ metric: object (required)
 # grid needs a step on every float parameter, no log parameter and at most 4096 combinations, repeat values included, even with allow_partial_grid.
 # On storage null a grid's n_trials is at most the grid size, and a fixed configuration (empty search_space, no repeats) needs n_trials 1.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
-# On persistent storage, validate, the dry run and launch refuse n_trials above the grid size plus failed attempts. A fixed configuration is a one-cell grid.
+# With persistent storage, extra grid slots cover retries, including those already spent. A fixed configuration is a one-cell grid.
 # See: ../../docs/config.md#phase-composition
 
-# Ordered list of phase objects, at least one. Settings that select a phase's study: ../../docs/runtime.md#resolve-a-changed-study-or-trainer-environment
+# Ordered list of phase objects, at least one. Preview the plan and its warnings with run --dry-run. See ../../docs/runtime.md#validate-and-preview
 phases: list[object] (required)
   # Phase name, for example learning_rate: nonempty, with only A-Z a-z 0-9 _ and -, unique ignoring case, and not attempts, generations or tracking in any case.
   # Warning: renaming a phase starts a new study under the new phase name.
   - name: string (required)
 
-    # Target number of finished attempts, an integer >= 1. COMPLETE, INFEASIBLE and FAIL attempts count, and interrupted ones do not.
+    # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from a parent. Interrupted attempts do not.
     # When the target is reached with no eligible feasible attempt, the phase fails. Persistent storage refuses it below the finished attempts or an abort's target.
     # Recommended: one trial per configuration, spending the budget on more distinct values, such as 7 to 8 log-spaced learning rates.
     # See: ../../docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
@@ -90,7 +90,7 @@ phases: list[object] (required)
     # Earlier phases whose winners' effective overrides, their inherited, fixed and sampled keys, become fixed inputs here. Nothing is inherited unless listed.
     # Only phases declared before this one can be listed. trainer_config is not inherited, and an inherited value keeps the phase that produced it as its origin.
     # Warning: only override values are inherited, never weights or checkpoints. Load a checkpoint explicitly through trainer_config or fixed_overrides.
-    # Grid, or seeded random over countable parameters, takes the parent's measured cell instead of training it. A space omitting the inherited value gets a warning.
+    # Grid and seeded random over discrete values can reuse a matching winner. The plan warns if the search space excludes the inherited value.
     inherits: list[string] = []
 
     # Fixed trainer-defined values for every trial of the phase, keyed by dotted paths of nonempty A-Z a-z 0-9 _ - segments, for example optimizer.lr.
@@ -103,7 +103,7 @@ phases: list[object] (required)
     # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are. n_trials above 1 then only retries failed attempts.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
-    # A space with trials may only gain values: none under cmaes, choices only on all-int or all-float grids: ../../docs/config.md#search-spaces-and-samplers
+    # Only numeric ranges (grid, random, tpe) and all-int or all-float grid choices can grow in place. See ../../docs/config.md#search-spaces-and-samplers
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)
@@ -147,7 +147,7 @@ phases: list[object] (required)
         step: int = 1
 
     # Run every configuration once per repeat value, typically seeds, and rank configurations by a reducer over their members instead of by single trials.
-    # Warning: R repeat values multiply the phase's cost by R.
+    # Warning: R repeat values use R trial slots per configuration before retries.
     # Recommended: keep repeats for a few discrete finalists whose gap is near the noise, a one-off seed audit, or a final configuration's spread.
     # Requires: sampler.type grid, or random with sampler.seed on any storage, and allow_partial_grid false.
     # See: ../../docs/config.md#repeats
@@ -175,7 +175,7 @@ phases: list[object] (required)
       # Sampler seed, an integer from 0 to 4294967295, independent of any trainer seed.
       # Requires: set when the phase draws with random, tpe or cmaes on persistent storage.
       # Seeded random, tpe and cmaes draws also use the phase namespace <experiment>::<phase>, so renaming either changes them.
-      # For grid the seed alone fixes the configuration order.
+      # For grid, the seed and the history of search-space changes determine the order, independently of the experiment and phase names.
       # Unset: random, tpe and cmaes draw unseeded, and grid orders as seed 0 does, apart from cells a grown grid appends.
       seed: int | null = null
 
