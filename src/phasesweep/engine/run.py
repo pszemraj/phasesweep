@@ -51,6 +51,7 @@ from phasesweep.engine.preview import (
     _preview_phase,
     place_held_warnings,
 )
+from phasesweep.engine.progress import start_warnings_over
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     PhaseCounts,
@@ -248,6 +249,7 @@ def run_experiment(
         phase is unknown.
     :raises ResumeWinnerMissingError: A skipped phase has no published winner.
     """
+    start_warnings_over()
     # Raise outside validation callbacks that may discard an asynchronous exception.
     with defer_shutdown_signals():
         experiment = Experiment.model_validate(experiment)

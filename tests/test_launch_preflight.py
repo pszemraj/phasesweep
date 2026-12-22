@@ -372,13 +372,14 @@ _TOKEN_SENTENCE = (
 def test_a_real_run_warns_once_before_its_first_trial_that_a_listed_name_is_unset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Two phases' preflights report one unset listed name once, on the console and in ``run.log``, and the run still succeeds."""
-    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+    """Two phases' preflights report one unset listed name once, on the console and in ``run.log``, and the run still succeeds. A dry run earlier in the same process does not use the warning up."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv(_TOKEN, raising=False)
     monkeypatch.setenv("COLUMNS", "500")
     experiment = _unset_token_experiment(tmp_path)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    run_experiment(experiment, dry_run=True)
+    capsys.readouterr()
 
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
 

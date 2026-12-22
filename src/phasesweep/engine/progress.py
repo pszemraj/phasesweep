@@ -30,7 +30,7 @@ _STATE_STYLES: dict[str, Style] = {"FAIL": "error", "INFEASIBLE": "error", "INTE
 
 
 def _warn_once(logger: logging.Logger, key: Hashable, message: object, *args: object) -> None:
-    """Log a warning once per process for its key, which leads with the warning kind.
+    """Log a warning once per run for its key, which leads with the warning kind.
 
     :param logging.Logger logger: Logger that emits the warning.
     :param Hashable key: Warning kind and the identities defining its scope.
@@ -40,6 +40,11 @@ def _warn_once(logger: logging.Logger, key: Hashable, message: object, *args: ob
     if key not in _WARNED:
         _WARNED.add(key)
         logger.warning(message, *args)
+
+
+def start_warnings_over() -> None:
+    """Let a new invocation in this process give its own warnings, whose log an earlier preview or run did not write."""
+    _WARNED.clear()
 
 
 def _warn_deferred_extraction(

@@ -508,8 +508,6 @@ def test_listing_the_variable_every_trial_missed_continues_the_study(
 
     monkeypatch.setenv("PATH", _REAL_PATH)
     for n_trials, listed in ((2, ()), (3, ("MY_DATA_SCALE",))):
-        # The hint prints once per process, and each of these runs would have its own.
-        monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
         caplog.clear()
         with pytest.raises(PhaseSweepError):
             run_experiment(experiment(n_trials, *listed))
