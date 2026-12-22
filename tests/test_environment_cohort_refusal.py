@@ -22,7 +22,7 @@ import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR, TRIAL_DIR_ATTR
@@ -41,6 +41,7 @@ from tests.conftest import (
     addressed_phase_study,
     announce_start,
     cli_refusal_text,
+    count_launches,
     cut_trial_at_phase_deadline,
     invoke_cli_boundary,
     json_key_metric,
@@ -528,6 +529,87 @@ def test_listing_the_variable_every_trial_missed_continues_the_study(
     monkeypatch.setenv("MY_DATA_SCALE", "0.25")
     with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
         run_experiment(experiment(5, "MY_DATA_SCALE"))
+
+
+def test_listing_the_missed_variable_continues_past_a_retry_an_abort_left_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every trial fails on an unlisted variable, and raising the target as the abort says fails again, which leaves one retry queued and never launched. That retry trained nothing, so listing the variable still continues the study and measures every cell."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py", "import os\nprint('x=' + os.environ['MY_DATA_SCALE'])\n"
+    )
+
+    def experiment(n_trials: int, *listed: str) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=n_trials,
+            gpu_policy="none",
+            max_consecutive_failures=3,
+            sampler=Sampler(type="grid"),
+            search_space={"width": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])},
+        )
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            phases=[phase],
+            execution=ExecutionContext(inherit_env=list(listed)),
+        )
+
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("MY_DATA_SCALE", "0.5")
+    for n_trials in (4, 7):
+        with pytest.raises(PhaseSweepError, match="aborted"):
+            run_experiment(experiment(n_trials))
+    rows = phase_trials(experiment(7), "p")
+    assert "WAITING" in {row.state.name for row in rows}
+
+    assert run_experiment(experiment(10, "MY_DATA_SCALE"))["p"].metric == 0.5
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_kept_trials_behind_a_retry_refuse_a_launch_under_another_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    """A phase that inherits nothing measured three members of two repeat groups under one value, and its first member failed. A corrected metric addresses a new study whose next launch retries that member, with the measured ones kept for later draws. Under another value the run is refused before it launches, as its dry run is, so no group averages two environments."""
+    launches = tmp_path / "launches.txt"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import json, os, sys
+        from pathlib import Path
+        with open({str(launches)!r}, "a+") as handle:
+            handle.write("launch\\n")
+            handle.seek(0)
+            if len(handle.readlines()) == 1:
+                sys.exit(1)
+        loss = 5 if os.environ["DATASET"] == "a" else 0
+        Path(sys.argv[sys.argv.index("--out") + 1]).write_text(json.dumps({{"loss": loss, "loss2": loss}}))
+        """,
+    )
+
+    def experiment(n_trials: int, key: str) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=n_trials,
+            gpu_policy="none",
+            max_consecutive_failures=9,
+            sampler=Sampler(type="random", seed=1),
+            repeats=Repeats(key="seed", values=[0, 1]),
+            search_space={"width": FloatParam(type="float", low=0.0, high=1.0)},
+        )
+        whole = _one_cell(tmp_path, trainer, 1, key=key)
+        return whole.model_copy(update={"phases": [phase]})
+
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("DATASET", "a")
+    run_experiment(experiment(4, "loss"))
+    assert count_launches(launches) == 4
+    monkeypatch.setenv("DATASET", "b")
+
+    with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
+        run_experiment(experiment(5, "loss2"), dry_run=dry_run)
+
+    assert count_launches(launches) == 4
 
 
 def _one_cell(tmp_path: Path, trainer: Path, n_trials: int, key: str = "loss") -> Experiment:

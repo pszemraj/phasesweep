@@ -810,7 +810,9 @@ def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> N
         real = optuna.Study.add_trial
         def add_then_die(self, trial):
             real(self, trial)
-            os._exit(9)
+            # The run first plans the fill in memory.
+            if not isinstance(self._storage, optuna.storages.InMemoryStorage):
+                os._exit(9)
         optuna.Study.add_trial = add_then_die
         sys.argv = ["phasesweep", "run", sys.argv[1]]
         main()

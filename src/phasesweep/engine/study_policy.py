@@ -1509,7 +1509,7 @@ def _validate_environment_cohort(
     reading can score, so it is not judged: listing the variable its trainer missed continues
     the study, and its retry starts in a directory of its own (:func:`attempts_elsewhere`). One
     whose trainer finished and whose evidence was refused is judged, since a corrected reading
-    ranks it.
+    ranks it. A queued rerun has trained nothing, and the trial it reruns is judged itself.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
@@ -1520,9 +1520,12 @@ def _validate_environment_cohort(
     trials = [
         trial
         for trial in (*study.get_trials(deepcopy=False), *later)
-        if trial.state != optuna.trial.TrialState.FAIL
-        or _trial_interrupted(trial)
-        or _trainer_seconds(trial) is not None
+        if trial.state != optuna.trial.TrialState.WAITING
+        and (
+            trial.state != optuna.trial.TrialState.FAIL
+            or _trial_interrupted(trial)
+            or _trainer_seconds(trial) is not None
+        )
     ]
     if not trials:
         return

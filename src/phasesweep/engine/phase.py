@@ -1283,9 +1283,8 @@ def _run_phase(
         else None
     )
     plan = None
-    if lending is not None or (phase.inherits and others):
+    if lending is not None or others:
         # Rows taken or kept before a refused target would count against the one the user restores.
-        # The run's preflight checks a phase that inherits nothing.
         plan = _validate_recorded_adoption_target(experiment, phase, study, others, lending)
     takes = take_winner(experiment, phase, study, others, lending)
     adopt_kept_attempts(
