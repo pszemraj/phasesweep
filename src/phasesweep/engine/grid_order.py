@@ -120,7 +120,8 @@ def grid_cell_order(
     its grid's other configurations, each followed by its repeat values in configured order.
 
     :param Sequence[SearchSpaceEntry] search_spaces: The study's search-space history.
-    :param int | None seed: The phase's ``sampler.seed``; None shuffles as seed 0 does.
+    :param int | None seed: The phase's ``sampler.seed``; None shuffles the first space as
+        seed 0 does, and the cells later spaces append in an order of its own.
     :param Repeats | None repeats: The phase's repeat axis.
     :param str phase_name: Phase named in an enumeration error.
     :raises ValueError: The history is empty, a space cannot be enumerated, or a

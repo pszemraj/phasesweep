@@ -103,7 +103,7 @@ phases: list[object] (required)
     # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are. n_trials above 1 then only retries failed attempts.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
-    # Once the phase has trials, its space may only gain values: ../../docs/config.md#search-spaces-and-samplers
+    # A space with trials may only gain values: none under cmaes, choices only on all-int or all-float grids: ../../docs/config.md#search-spaces-and-samplers
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)
@@ -176,7 +176,7 @@ phases: list[object] (required)
       # Requires: set when the phase draws with random, tpe or cmaes on persistent storage.
       # Seeded random, tpe and cmaes draws also use the phase namespace <experiment>::<phase>, so renaming either changes them.
       # For grid the seed alone fixes the configuration order.
-      # Unset: random, tpe and cmaes draw unseeded, and grid orders as seed 0 does.
+      # Unset: random, tpe and cmaes draw unseeded, and grid orders as seed 0 does, apart from cells a grown grid appends.
       seed: int | null = null
 
       # Random startup trials before the tpe model is fitted, an integer >= 0. Only COMPLETE and INFEASIBLE trials count toward it. Changing it keeps the study.
@@ -382,7 +382,7 @@ storage: string | null = null
 workdir: string = "./runs"
 
 # Operator-defined identifiers of inputs outside this YAML and the trainer's git work tree, such as dataset_revision and dependency versions.
-# Keys and values are nonblank strings. Each trial records the trainer's git commit and uncommitted changes apart, so trainer code needs no entry.
+# Keys and values are nonblank strings. Each trial records the trainer's git commit and tracked-file changes apart, so tracked trainer code needs no entry.
 # Warning: values are copied into each generation's shareable reproducibility.json, so they must not hold secrets.
 # Recommended: change a value whenever its input changes. A study with trials then refuses the changed fingerprint, so run under a new experiment name.
 provenance: map[string, string] = {}
@@ -462,7 +462,7 @@ mlflow: object | null = null
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
 # Before new trials, a changed env or inherit_env value or mlflow target stops the run and names it. Trials whose trainer failed pin no inherit_env value.
-# A name in inherit_env or passthrough_env that is unset at launch and absent from env is named by run --dry-run and before the first trial, and never refuses.
+# A name in inherit_env or passthrough_env unset at launch and not in env is named by run --dry-run and at launch; it refuses only if trials recorded it.
 # See: ../../docs/config.md#trainer-contract
 
 # Explicit trainer environment values, as YAML strings. A name must be nonempty and free of = and NUL, and a value free of NUL.

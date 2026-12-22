@@ -263,7 +263,7 @@ def take_winner(
 ) -> list[Take]:
     """Fill the draws at a parent's winning configuration with its measurement, before the phase launches anything.
 
-    Each row records the draw position it fills, so the launches that follow run side by side past it. Only a draw the target reaches is filled, and one no attempt of the phase has trained: a parent's winner never stands for a retry, nor for a result the phase measured itself. A phase whose own trials, in this study or kept from another reading, ran under another trainer environment takes nothing: its launch is refused, and the row would put two environments in one ranking. Each row is one storage write, so a stop between two members keeps the first and the next run takes the rest.
+    Each row records the draw position it fills, so the launches that follow run side by side past it. Only a draw the target reaches is filled, and none the phase measured itself under another reading: a parent's winner never stands for a retry, nor for a result that is about to be re-read. A phase whose own trials, in this study or kept from another reading, ran under another trainer environment takes nothing: its launch is refused, and the row would put two environments in one ranking. Each row is one storage write, so a stop between two members keeps the first and the next run takes the rest.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
