@@ -553,8 +553,14 @@ def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
             "c  would launch 2 trials",
             "c  a draw at y=0 would take p's winner instead of training it",
         ),
+        (
+            {"search_space": {"y": {"type": "categorical", "choices": [1, 2]}}},
+            "c  would launch 2 trials",
+            None,
+        ),
+        ({"sampler": {"type": "tpe", "seed": 0}}, "c  would launch 2 trials", None),
     ],
-    ids=["full-grid", "partial-grid"],
+    ids=["full-grid", "partial-grid", "start-not-searched", "tpe"],
 )
 def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     tmp_path: Path,
@@ -563,20 +569,16 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     verdict: str,
     note: str | None,
 ) -> None:
-    """Before the parent runs, a whole grid's take is certain and counted; a partial grid keeps its count and says which draw would take the parent's winner."""
+    """Before a parent with gates the child lacks runs, a whole grid's take is certain and counted. A partial grid keeps its count and says which draw would take the parent's winner, and a phase that cannot draw the parent's configuration, or whose sampler never takes, says nothing."""
     trainer, _ = _trainer(tmp_path)
     caplog.set_level(logging.INFO)
 
-    run_experiment(_experiment(tmp_path, trainer, child=child), dry_run=True)
+    run_experiment(_experiment(tmp_path, trainer, parent=_GATED, child=child), dry_run=True)
 
     lines = plan_lines(caplog)
     assert verdict in lines
-    if note is None:
-        assert not [line for line in lines if "would take" in line]
-        assert plan_total(caplog).endswith("and take 1 from a parent's winner")
-    else:
-        assert note in lines
-        assert "take" not in plan_total(caplog)
+    assert [line for line in lines if "would take" in line] == ([] if note is None else [note])
+    assert ("take 1 from a parent's winner" in plan_total(caplog)) == ("and take 1" in verdict)
 
 
 @pytest.mark.parametrize(
@@ -604,10 +606,10 @@ def test_a_dry_run_after_the_parent_alone_ran_takes_without_refusing(
     verdict: str,
     total: str,
 ) -> None:
-    """After a run of the parent alone, a dry run of both phases replays the parent and counts the child's take, refusing nothing; the run then launches only what the dry run counted."""
+    """After a run of the parent alone, which has gates the child lacks, a dry run of both phases replays the parent and counts the child's take, refusing nothing; the run then launches only what the dry run counted."""
     trainer, launches = _trainer(tmp_path)
-    run_experiment(_experiment(tmp_path, trainer, child=child, parent_only=True))
-    experiment = _experiment(tmp_path, trainer, child=child)
+    run_experiment(_experiment(tmp_path, trainer, parent=_GATED, parent_only=True))
+    experiment = _experiment(tmp_path, trainer, parent=_GATED, child=child)
     caplog.set_level(logging.INFO)
 
     run_experiment(experiment, dry_run=True)
@@ -625,25 +627,35 @@ def test_a_dry_run_after_the_parent_alone_ran_takes_without_refusing(
     assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in _taken(study)] == [winners["p"].attempt_id]
 
 
-def test_a_dry_run_predicts_the_take_from_a_gated_parent_before_and_after_it_runs(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A parent gated where its child is not: the dry run counts the child's take before the parent runs and again after it ran alone, and the run launches only what it counted."""
+@pytest.mark.parametrize("inherits", [["c"], ["p", "c"]], ids=["child", "parent-and-child"])
+def test_a_grandchild_takes_the_row_its_parent_took(tmp_path: Path, inherits: list[str]) -> None:
+    """The child's winner is the parent's, and the grandchild's start is that same configuration: it takes the one measurement once, from the directory the parent trained in, whether it inherits the child alone or both phases that hold it."""
     trainer, launches = _trainer(tmp_path)
-    experiment = _experiment(tmp_path, trainer, parent=_GATED)
-    verdict = "c  would launch 1 trial and take 1 from p's winner"
-    caplog.set_level(logging.INFO)
+    phases = [
+        *_phases(None, None),
+        Phase.model_validate(
+            {
+                "name": "g",
+                "inherits": inherits,
+                "n_trials": 2,
+                "gpu_policy": "none",
+                "sampler": {"type": "grid"},
+                "search_space": {"z": {"type": "categorical", "choices": [0, 1]}},
+            }
+        ),
+    ]
+    base = _experiment(tmp_path, trainer, trainer_config={"y": 0, "z": 0})
+    experiment = base.model_copy(update={"phases": phases})
 
-    run_experiment(experiment, dry_run=True)
-    assert verdict in plan_lines(caplog)
-    caplog.clear()
-    run_experiment(_experiment(tmp_path, trainer, parent=_GATED, parent_only=True))
-    run_experiment(experiment, dry_run=True)
+    winners = run_experiment(experiment)
 
-    assert verdict in plan_lines(caplog)
-    assert plan_total(caplog).endswith("and take 1 from a parent's winner")
-    run_experiment(experiment)
-    assert count_launches(launches) == 3 + 1
+    assert count_launches(launches) == 3 + 1 + 1
+    (study,) = _studies(experiment, "g")
+    (taken,) = _taken(study)
+    assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["c"].attempt_id == winners["p"].attempt_id
+    before = count_launches(launches)
+    assert run_experiment(experiment)["g"].metric == winners["g"].metric
+    assert count_launches(launches) == before
 
 
 def test_a_shutdown_right_after_the_take_keeps_it_and_launches_only_the_rest(

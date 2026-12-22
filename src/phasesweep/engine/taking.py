@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -40,14 +39,11 @@ from phasesweep.engine.reread import (
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GATES_ATTR,
-    GENERATION_ID_ATTR,
     PHASE_DECISION_ATTR,
-    TRAINER_INPUT_ATTR,
     TRIAL_OUTCOME_ATTR,
     Winner,
     _finished_trials,
     _parsed_trial_outcome,
-    _recorded_trial_dir,
     directory_phase,
 )
 from phasesweep.engine.study_policy import (
@@ -118,20 +114,6 @@ def stand_in_take(
     return found if all(_draw_params_in_domain(cell, domain) for cell in found.cells) else None
 
 
-def _members(winner: Winner) -> list[tuple[int, str | None, float]]:
-    """List the rows a winner stands on: its group's members under ``repeats``, else itself.
-
-    :param Winner winner: A parent's published winner.
-    :return list[tuple[int, str | None, float]]: Each row's trial number, attempt and metric.
-    """
-    if winner.repeats is None:
-        return [(winner.trial_number, winner.attempt_id, winner.metric)]
-    return [
-        (member["trial_number"], member["attempt_id"], member["metric"])
-        for member in winner.repeats["members"]
-    ]
-
-
 def _lender_rows(
     experiment: Experiment,
     winner: Winner,
@@ -140,7 +122,7 @@ def _lender_rows(
 ) -> list[optuna.trial.FrozenTrial] | None:
     """Find the measured rows a parent's winner stands on, as the child can take them now.
 
-    The rows are in the study the winner names, which must still read results as the parent's config does, so the recorded values are current. Each is the winner's own attempt, a finished success with a finite value, trained under the child's launch environment. A member the child's study already holds stays among them: :func:`take_winner` leaves it out, so a stop between two members' takes still lets the next run take the rest.
+    The rows are in the study the winner names, which must still read results as the parent's config does, so the recorded values are current, and each row trained under the child's launch environment. A member the child's study already holds stays among them: :func:`take_winner` leaves it out, so a stop between two members' takes still lets the next run take the rest.
 
     :param Experiment experiment: The config.
     :param Winner winner: A parent's winner.
@@ -157,33 +139,14 @@ def _lender_rows(
         experiment, experiment.phase(owner[1])
     ):
         return None
-    numbered = {trial.number: trial for trial in lender.get_trials(deepcopy=False)}
-    rows = []
-    for number, attempt_id, metric in _members(winner):
-        row = numbered.get(number)
-        if row is None or attempt_id is None:
-            return None
-        outcome = _parsed_trial_outcome(row.user_attrs.get(TRIAL_OUTCOME_ATTR))
-        try:
-            directory = _recorded_trial_dir(row)
-        except ValueError:
-            return None
-        if (
-            row.user_attrs.get(ATTEMPT_ID_ATTR) != attempt_id
-            or row.state != optuna.trial.TrialState.COMPLETE
-            or outcome is None
-            or outcome.outcome != "success"
-            or row.value is None
-            or not math.isfinite(row.value)
-            or row.value != metric
-            or directory is None
-            or not isinstance(row.user_attrs.get(GENERATION_ID_ATTR), str)
-            or not isinstance(row.user_attrs.get(TRAINER_INPUT_ATTR), dict)
-            or not same_cohort(identity, lender, row)
-        ):
-            return None
-        rows.append(row)
-    return rows
+    trials = lender.get_trials(deepcopy=False)
+    numbers = (
+        [winner.trial_number]
+        if winner.repeats is None
+        else [member["trial_number"] for member in winner.repeats["members"]]
+    )
+    rows = [trials[number] for number in numbers]
+    return rows if all(same_cohort(identity, lender, row) for row in rows) else None
 
 
 def lent_attempts(
@@ -246,7 +209,7 @@ def lent_attempts(
     members = []
     for row, cell in zip(rows, found.cells, strict=True):
         attempt_id = row.user_attrs[ATTEMPT_ID_ATTR]
-        assert isinstance(attempt_id, str)  # _lender_rows matched it to the winner's.
+        assert isinstance(attempt_id, str)  # Selection requires it of a winner.
         producer = producers.get(attempt_id)
         content = _read_under(phase, experiment.phase(found.parent), row, cell)
         if producer is None or content is None:
@@ -359,7 +322,7 @@ def take_winner(
     takes = []
     for member, proposal in filled:
         measured = _parsed_trial_outcome(member.row.user_attrs[TRIAL_OUTCOME_ATTR])
-        assert measured is not None  # _lender_rows requires a recorded success.
+        assert measured is not None  # Selection requires it of a winner.
         study.add_trial(
             _adopted_row(phase, study, Slot(None), member.producer, member.row, proposal, measured)
         )

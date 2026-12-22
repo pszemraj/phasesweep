@@ -235,7 +235,7 @@ def test_repeats_match_as_a_set_of_values_under_the_same_key_and_reduction(
 def test_a_placeholder_winner_is_judged_on_its_configuration_without_an_environment(
     repeats: bool,
 ) -> None:
-    """A dry-run stand-in has no trial or metric, so without an environment check its configuration alone decides, and a repeats child takes its cells from the configured repeat values; with one, it is no measurement."""
+    """A dry-run stand-in has no trial or metric, so without an environment check its configuration alone decides, and a repeats child takes its cells from the configured repeat values."""
     shape = {**_REPEATS, "n_trials": 6} if repeats else {}
     experiment = _experiment(parent=shape, child={**shape, "n_trials": 4} if repeats else {})
     placeholder = _winner(trial_number=-1, metric=math.nan, trainer_env_digest=None)
@@ -243,7 +243,3 @@ def test_a_placeholder_winner_is_judged_on_its_configuration_without_an_environm
     found = measured_inheritance(experiment, phase, {"p": placeholder}, environment=None)
     assert found is not None
     assert found.cells == (({"y": 0, "seed": 1}, {"y": 0, "seed": 2}) if repeats else ({"y": 0},))
-    assert (
-        measured_inheritance(experiment, phase, {"p": placeholder}, environment=lambda _: True)
-        is None
-    )

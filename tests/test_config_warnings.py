@@ -414,17 +414,11 @@ _PACKAGED_CONFIGS = sorted(
 
 @pytest.mark.parametrize("config", _PACKAGED_CONFIGS, ids=lambda path: str(path.relative_to(REPO)))
 def test_packaged_configs_search_the_values_their_inherited_phases_ran_at(config: Path) -> None:
-    """Every shipped config's later phases search a space that holds what they inherit."""
-    warnings = experiment_warnings(load_experiment(config))
+    """Every shipped config's later phases search a space that holds what they inherit, over keys that something sets."""
+    experiment = load_experiment(config)
+    warnings = [*experiment_warnings(experiment), *plan_warnings(experiment)]
 
     assert not [warning for warning in warnings if "its inherited phases ran at" in warning]
-
-
-@pytest.mark.parametrize("config", _PACKAGED_CONFIGS, ids=lambda path: str(path.relative_to(REPO)))
-def test_packaged_configs_leave_no_inherited_cell_unrecognizable(config: Path) -> None:
-    """Every shipped config's inheriting grid phases search keys that something sets."""
-    warnings = plan_warnings(load_experiment(config))
-
     assert not [warning for warning in warnings if _CELL_WARNING in warning]
 
 
