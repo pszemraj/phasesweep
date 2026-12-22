@@ -1236,12 +1236,12 @@ def diagnose(
     )
     if runner_exited or runner_ended_with_boot:
         recovery_required = observation.recovery_required
-        # The trials it finished are in the shared study; only its own result snapshot is missing,
-        # so a read of this run id shows none of them while the experiment id's read does.
+        # The trials it finished are in the shared study; only its own result snapshot is missing.
+        # The experiment id names this same run until a newer one, so no MCP read shows them.
         unpublished = (
             "The run ended before it published a result snapshot; the trials it finished are "
-            "kept, and a new run of this experiment resumes from them. get_run_status or "
-            f"get_run_results with run_id {handle.experiment_id!r}, the experiment id, shows them."
+            "kept, and a new run of this experiment resumes from them. Until then the operator "
+            "can read them with `phasesweep status CONFIG --trials`."
         )
         if runner_ended_with_boot:
             remedy = (
@@ -1272,9 +1272,8 @@ def diagnose(
             "cleanup",
             "This run's results are unavailable and are not rebuilt from the shared study; "
             f"{run_log_reference(handle.run_id)} holds the cause. A new run of this experiment "
-            "keeps its finished trials and reports the winners it publishes; get_run_status or "
-            f"get_run_results with run_id {handle.experiment_id!r}, the experiment id, shows "
-            "what is on disk now.",
+            "keeps its finished trials and reports the winners it publishes. Until then the "
+            "operator can read what is on disk with `phasesweep status CONFIG`.",
             agent_retries=True,
         )
         return Diagnosis(_with_cause(snapshot_unavailable, persisted), recorded, False)

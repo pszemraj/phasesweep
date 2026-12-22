@@ -198,7 +198,7 @@ ConfigKey = Annotated[
 AwaitTimeoutSeconds = Annotated[
     int,
     Field(
-        description="Seconds to wait for the run to change before returning its current status.",
+        description="Longest wait in seconds before returning the run's current status.",
         ge=AWAIT_MIN_TIMEOUT_SECONDS,
         le=AWAIT_MAX_TIMEOUT_SECONDS,
     ),
@@ -931,8 +931,8 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_AWAIT_RUN,
         "Await Run",
-        "Wait up to timeout_seconds for a launched run to change, become terminal, or require "
-        "recovery. Call after launch_run and repeat with the same run_id while run.state is "
+        "Wait up to timeout_seconds for a launched run to gain a phase winner, become terminal, or "
+        "require recovery; trial progress alone does not end the wait. Call after launch_run and repeat with the same run_id while run.state is "
         "running, including after reason phase_completed and after a client disconnect; omit "
         f"timeout_seconds for a client-safe {AWAIT_DEFAULT_TIMEOUT_SECONDS}-second wait, and "
         "request longer waits only when the client permits them. Stop immediately if "
