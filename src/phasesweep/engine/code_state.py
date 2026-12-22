@@ -463,13 +463,17 @@ def code_state_facts(experiment: Experiment) -> list[Fact]:
 
     :param Experiment experiment: The experiment.
     :return list[Fact]: The work tree read and the patch directory written, or why nothing is
-        recorded: no git program, or a trainer directory outside any git work tree.
+        recorded: no git program, a trainer directory outside any git work tree, or a work tree
+        without a commit.
     """
     if _git_missing():
         return [Fact("code state", f"not recorded: {_NO_GIT}")]
-    top = _work_tree_top(fingerprint_ops.trainer_directory(experiment))
+    cwd = fingerprint_ops.trainer_directory(experiment)
+    top = _work_tree_top(cwd)
     if top is None:
         return [Fact("code state", "not recorded: the trainer cwd is not in a git work tree")]
+    if _git_stdout(cwd, "rev-parse", "HEAD") is None:
+        return [Fact("code state", "not recorded: the trainer's git work tree has no commit yet")]
     patches = display_path(patch_dir(experiment))
     return [
         Fact("code state", str(top), is_path=True),

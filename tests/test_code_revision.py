@@ -553,19 +553,31 @@ def test_a_taken_winner_brings_the_commits_its_interrupted_training_ran_under(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("initialized", "reason"),
+    [
+        (False, "the trainer cwd is not in a git work tree"),
+        (True, "the trainer's git work tree has no commit yet"),
+    ],
+    ids=["no-work-tree", "no-commit"],
+)
 def test_outside_a_git_work_tree_nothing_is_recorded_or_flagged(
     tmp_path: Path,
     hermetic_git: None,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    initialized: bool,
+    reason: str,
 ) -> None:
-    """A trainer directory outside any work tree records no state, writes no patch and never warns."""
+    """A trainer directory outside any work tree, or in one without a commit yet, records no state, writes no patch and never warns, and ``validate`` says so."""
     plain = tmp_path / "plain"
     plain.mkdir()
+    if initialized:
+        _git(plain, "init", "-q")
     experiment = _experiment_running_in(tmp_path, plain, n_trials=2)
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
     validated = invoke_cli(["validate", str(config)]).output
-    assert "not recorded: the trainer cwd is not in a git work tree" in validated
+    assert f"not recorded: {reason}" in validated
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
 
     assert _recorded_states(experiment) == [None, None]
