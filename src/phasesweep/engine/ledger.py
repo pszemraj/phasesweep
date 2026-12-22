@@ -870,6 +870,7 @@ def read_every_phase_study(
     ledger: ValidatedLedger,
     phase_names: Iterable[str],
     *,
+    include_unlisted: bool = False,
     failures: dict[str, Exception] | None = None,
 ) -> dict[str, list[optuna.Study]]:
     """Read every study of each named phase from one capture, writing nothing.
@@ -878,6 +879,7 @@ def read_every_phase_study(
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger` or :func:`claim_ledger`.
     :param Iterable[str] phase_names: Phases, configured or historical.
+    :param bool include_unlisted: Include phases found only in the experiment's ledger, defaults to False.
     :param dict[str, Exception] | None failures: Collect unreadable phases instead of raising.
     :return dict[str, list[optuna.Study]]: Each phase's studies, oldest first.
     :raises StudyStorageUnavailableError: The format scan did not complete, or the journal could not be read.
@@ -897,6 +899,8 @@ def read_every_phase_study(
             snapshot = ledger.memory_storage
         if snapshot is not None:
             names = _study_names_by_phase(snapshot, ledger.experiment.experiment)
+            if include_unlisted:
+                phases = tuple(dict.fromkeys((*phases, *names)))
     except StudySchemaMismatchError:
         raise
     except Exception as exc:

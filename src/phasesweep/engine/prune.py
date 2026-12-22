@@ -66,7 +66,7 @@ from phasesweep.engine.ledger import (
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
+from phasesweep.engine.optuna import _trial_count_state, _trial_run_state, taken_from
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_record_path,
@@ -96,6 +96,7 @@ from phasesweep.engine.state import (
     _finished_trials,
     _recorded_identity,
     _recorded_trial_dir,
+    _required_trial_dir,
     _unreplaced_attempts,
 )
 from phasesweep.engine.study_policy import (
@@ -894,8 +895,8 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             artifact_paths.setdefault(phase.name, set()).update(
                 path for path in read_paths(config, phase) if path.kind in {"artifact", "tree"}
             )
-    # An interrupted re-read may have only a ledger, including its gate paths.
-    studies = read_every_phase_study(ledger, by_phase)
+    # A take or re-read can commit before the run saves a generation's config.
+    studies = read_every_phase_study(ledger, by_phase, include_unlisted=True)
     moved_tree_roots(ledger, studies)
     # Prune starts no trainer, so it judges the studies as status does, in the trainer
     # directory they record rather than the one prune was started in.
@@ -918,7 +919,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     for phase_name, readings in studies.items():
         for study in readings:
             paths = trial_read_paths(recorded_gates(recorded_reading(study)))
-            artifact_paths[phase_name].update(
+            artifact_paths.setdefault(phase_name, set()).update(
                 path for path in paths if path.kind in {"artifact", "tree"}
             )
     # A child's study can select a row whose directory is under its parent, so every phase's
@@ -934,6 +935,17 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         )
         for phase in experiment.phases
     }
+    # Removed phases keep their trials, including ones trained in another phase's directory.
+    # Without the child's config we cannot tell which of those rows it will select.
+    for name in sorted(studies.keys() - rows.keys()):
+        rows[name] = _PhaseRows(attempts={})
+        for study in studies[name]:
+            for trial in study.get_trials(deepcopy=False):
+                if taken_from(name, trial) is not None:
+                    rows[name].keep(
+                        _trial_dir_reference(_required_trial_dir(trial)),
+                        "phase omitted from the config",
+                    )
     kept_links: set[Path] = set()
     phases = tuple(
         _phase_plan(

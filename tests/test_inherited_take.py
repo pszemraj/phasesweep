@@ -817,6 +817,33 @@ def test_a_grandchild_takes_the_row_its_parent_took(tmp_path: Path, inherits: li
     assert count_launches(launches) == before
 
 
+def test_pruning_without_an_interrupted_child_keeps_the_directory_it_took(tmp_path: Path) -> None:
+    """A child can take a row before it has a saved config and still need it after a parent-only prune."""
+    trainer, launches = _trainer(tmp_path)
+    parent: JsonObject = {
+        "n_trials": 3,
+        "search_space": {"x": {"type": "categorical", "choices": [1, 2, 5]}},
+    }
+    alone = _experiment(tmp_path, trainer, parent=parent, parent_only=True)
+    assert run_experiment(alone)["p"].params == {"x": 2}
+    chain = _experiment(tmp_path, trainer, parent=parent, child={"fixed_overrides": {"x": 1}})
+    # A lower bound rules out x=2, so the parent selects the child's fixed x=1.
+    bounded = chain.model_copy(update={"metric": chain.metric.model_copy(update={"min": 0.7})})
+    stop = PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+    with (
+        patch.object(phase_ops, "adopt_kept_attempts", _raise_for_phase("c", stop)),
+        pytest.raises(PhaseSweepShutdown),
+    ):
+        run_experiment(bounded)
+    (taken,) = _taken(_studies(chain)[0])
+    config = write_experiment_config(tmp_path / "parent.yaml", alone)
+    invoke_cli(["prune", str(config), "--confirm"])
+    assert Path(taken.user_attrs[TRIAL_DIR_ATTR]).is_dir()
+    assert len(list((_experiment_dir(chain) / "p").glob("trial_*"))) == 2
+    assert run_experiment(chain)["c"].attempt_id == taken.user_attrs[ATTEMPT_ID_ATTR]
+    assert count_launches(launches) == 4
+
+
 def test_a_shutdown_right_after_the_take_keeps_it_and_launches_only_the_rest(
     tmp_path: Path,
 ) -> None:
