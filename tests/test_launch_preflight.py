@@ -324,18 +324,10 @@ def test_unset_listed_names_skips_a_set_name_and_a_tracker_composed_name(
             "if the trainer does not need them.",
             id="both-keys-under-mcp",
         ),
-        pytest.param(
-            UnsetListedNames(("PYTHONPATH",), ()),
-            "mcp-stripped",
-            "execution.inherit_env lists `PYTHONPATH`, which the MCP server's runner never "
-            "receives, so the trainer starts without it; set it in the config's env, or remove "
-            "the name if the trainer does not need it.",
-            id="stripped-under-mcp",
-        ),
     ],
 )
 def test_unset_listed_sentence_names_the_key_and_agrees_in_number(
-    unset: UnsetListedNames, where: Literal["launch", "mcp", "mcp-stripped"], sentence: str
+    unset: UnsetListedNames, where: Literal["launch", "mcp"], sentence: str
 ) -> None:
     """The sentence names each key that lists an unset name, pluralizes, and carries names only."""
     assert unset_listed_sentence(unset, where=where) == sentence

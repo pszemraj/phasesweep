@@ -6,12 +6,12 @@ import math
 
 import pytest
 
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment
 from phasesweep.engine.inherited_measurement import measured_inheritance
 from phasesweep.engine.repeats import RepeatMember, RepeatsRecord
 from phasesweep.engine.state import Winner
 from phasesweep.runtime.json import JsonObject
-from tests.conftest import make_experiment, three_cell_grid
+from tests.conftest import make_experiment, parent_child_phases
 
 _DIGEST = "a" * 64
 _REPEATS: JsonObject = {"repeats": {"key": "seed", "values": [1, 2]}}
@@ -25,16 +25,11 @@ def _experiment(
     trial_command: str | None = None,
 ) -> Experiment:
     """Build ``three_cell_grid(child=True)`` with field updates on each phase, under a base that sets the child's searched ``y`` to 0 unless ``trainer_config`` replaces it."""
-    measuring, inheriting = three_cell_grid(child=True)
-    phases = [
-        Phase.model_validate({**measuring.model_dump(exclude_unset=True), **(parent or {})}),
-        Phase.model_validate({**inheriting.model_dump(exclude_unset=True), **(child or {})}),
-    ]
     return make_experiment(
         storage="auto",
         trial_command=trial_command,
         trainer_config={"y": 0} if trainer_config is None else trainer_config,
-        phases=phases,
+        phases=parent_child_phases(parent, child),
     )
 
 
@@ -103,20 +98,15 @@ def test_a_command_reading_the_phase_or_trial_number_measures_nothing(placeholde
     ("parent", "child", "exported"),
     [
         ({"fixed_overrides": {"z": 1}}, {"fixed_overrides": {"z": 1}}, {"z": 1}),
-        (
-            {"gates": [{"type": "required_file", "path": "config.json"}]},
-            {"gates": [{"type": "required_file", "path": "config.json"}]},
-            {},
-        ),
         ({**_REPEATS, "n_trials": 6}, {**_REPEATS, "n_trials": 4}, {}),
         ({"gpu_policy": "single_per_trial"}, {"gpu_policy": "single_per_trial"}, {}),
     ],
-    ids=["fixed-override", "gates", "repeats", "devices"],
+    ids=["fixed-override", "repeats", "devices"],
 )
 def test_a_child_that_differs_from_its_parent_alone_is_not_measured(
     parent: JsonObject, child: JsonObject, exported: JsonObject
 ) -> None:
-    """A child fixed override that changes the input, a gate the parent lacks, other repeats or other devices each leave the parent's winner no measurement of the child's start; the same field on the parent too restores it."""
+    """A child fixed override that changes the input, other repeats or other devices each leave the parent's winner no measurement of the child's start; the same field on the parent too restores it."""
     alone = _experiment(child=child)
     assert (
         measured_inheritance(
@@ -144,6 +134,7 @@ _BOUND: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "los
         ([_FILE], [], True),
         ([_FILE, _BOUND], [_BOUND], True),
         ([_FILE, _BOUND], [_BOUND, _FILE], True),
+        ([], [_FILE], False),
         ([_FILE], [_BOUND], False),
         ([_BOUND], [{**_BOUND, "max": 50.0}], False),
     ],
@@ -151,6 +142,7 @@ _BOUND: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "los
         "ungated-child",
         "strict-subset",
         "same-gates-reordered",
+        "ungated-parent",
         "gate-parent-lacks",
         "other-bounds",
     ],

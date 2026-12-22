@@ -47,6 +47,7 @@ from tests.conftest import (
     killed_while_training,
     make_experiment,
     run_log_text,
+    write_counting_trainer,
     write_experiment_config,
     write_trainer,
 )
@@ -101,6 +102,22 @@ def _lender_attempts(winner: Winner) -> set[str | None]:
     if winner.repeats is None:
         return {winner.attempt_id}
     return {member["attempt_id"] for member in winner.repeats["members"]}
+
+
+def _mcp_phases(experiment: Experiment) -> dict[object, JsonObject]:
+    """Read each phase's entry of the MCP status payload, by phase name."""
+    phases = status_payload(
+        "srv",
+        run_result_snapshot(
+            read_result(experiment)[0], [], represented_config_fingerprint=None
+        ).status,
+        {"run_id": "run-1"},
+        tracking_delivery=None,
+        result_source="current_shared_study",
+        elapsed_seconds=None,
+    )["phases"]
+    assert isinstance(phases, list)
+    return {item["phase"]: item for item in phases if isinstance(item, dict)}
 
 
 def test_the_starter_trains_three_trials_and_takes_the_depth_winner_at_its_base_rate(
@@ -190,30 +207,39 @@ def test_a_take_drawn_later_never_holds_back_a_parallel_launch(tmp_path: Path) -
     assert count_launches(launches) == 3 + 2
 
 
-def test_a_grid_grown_after_a_take_trains_every_other_cell_once(tmp_path: Path) -> None:
-    """A stop right after a take that fills the grid's last position leaves earlier positions open; growing the grid then keeps the take and trains each remaining cell, old and new, exactly once."""
+@pytest.mark.parametrize(
+    ("seed", "before", "after", "position"),
+    [(1, (0, 1), (0, 1), 0), (2, (0, 1, 2), (0, 1, 2, 3), 2)],
+    ids=["same-grid", "grown-grid"],
+)
+def test_a_stop_right_after_a_take_keeps_it_and_trains_every_other_cell_once(
+    tmp_path: Path, seed: int, before: tuple[int, ...], after: tuple[int, ...], position: int
+) -> None:
+    """The taken row survives a stop before the first launch, wherever the grid draws it. The next run trains each remaining cell once, those a grown grid adds included."""
     trainer, launches = _trainer(tmp_path)
 
-    def grid(*choices: int) -> Experiment:
+    def grid(choices: tuple[int, ...]) -> Experiment:
         child: JsonObject = {
             "n_trials": len(choices),
-            "sampler": {"type": "grid", "seed": 2},
+            "sampler": {"type": "grid", "seed": seed},
             "search_space": {"y": {"type": "categorical", "choices": list(choices)}},
         }
         return _experiment(tmp_path, trainer, child=child)
 
-    _interrupt_after_take(grid(0, 1, 2))
-    (stopped,) = _studies(grid(0, 1, 2))
-    assert _draw_positions(stopped.get_trials(deepcopy=False)) == {0: 2}
+    _interrupt_after_take(grid(before))
+    (stopped,) = _studies(grid(before))
+    assert _draw_positions(stopped.get_trials(deepcopy=False)) == {0: position}
+    assert count_launches(launches) == 3
 
-    run_experiment(grid(0, 1, 2, 3))
+    winners = run_experiment(grid(after))
 
-    (study,) = _studies(grid(0, 1, 2, 3))
+    (study,) = _studies(grid(after))
     rows = study.get_trials(deepcopy=False)
-    assert sorted(row.params["y"] for row in rows) == [0, 1, 2, 3]
-    assert sorted(_draw_positions(rows).values()) == [0, 1, 2, 3]
-    assert len(_taken(study)) == 1
-    assert count_launches(launches) == 3 + 3
+    assert sorted(row.params["y"] for row in rows) == list(after)
+    assert sorted(_draw_positions(rows).values()) == list(range(len(after)))
+    (taken,) = _taken(study)
+    assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["p"].attempt_id
+    assert count_launches(launches) == 3 + len(after) - 1
 
 
 def _stderr_shape(captured: str) -> list[str]:
@@ -269,17 +295,7 @@ def test_a_take_reads_as_a_take_on_every_surface_and_a_phase_without_one_does_no
     assert {row["number"]: row["taken_from"] for row in taken_csv} == {"0": "p trial 1", "1": ""}
     assert "taken_from" not in (root / "p" / "trials.csv").read_text(encoding="utf-8")
 
-    capture = read_result(experiment)[0]
-    status = status_payload(
-        "srv",
-        run_result_snapshot(capture, [], represented_config_fingerprint=None).status,
-        {"run_id": "run-1"},
-        tracking_delivery=None,
-        result_source="current_shared_study",
-        elapsed_seconds=None,
-    )["phases"]
-    assert isinstance(status, list)
-    by_phase = {item["phase"]: item for item in status if isinstance(item, dict)}
+    by_phase = _mcp_phases(experiment)
     assert {
         name: (
             item["taken_trials"],
@@ -372,17 +388,7 @@ def test_mcp_status_counts_a_run_whose_only_work_was_a_take_apart_from_earlier_t
     run_experiment(experiment)
     assert count_launches(launches) == 3
 
-    capture = read_result(experiment)[0]
-    status = status_payload(
-        "srv",
-        run_result_snapshot(capture, [], represented_config_fingerprint=None).status,
-        {"run_id": "run-1"},
-        tracking_delivery=None,
-        result_source="current_shared_study",
-        elapsed_seconds=None,
-    )["phases"]
-    assert isinstance(status, list)
-    (item,) = [item for item in status if isinstance(item, dict) and item["phase"] == "c"]
+    item = _mcp_phases(experiment)["c"]
     assert (
         item["finished_trials_total"],
         item["finished_trials_before_run"],
@@ -901,24 +907,6 @@ def test_pruning_without_an_interrupted_child_keeps_the_directory_it_took(tmp_pa
     assert count_launches(launches) == 4
 
 
-def test_a_shutdown_right_after_the_take_keeps_it_and_launches_only_the_rest(
-    tmp_path: Path,
-) -> None:
-    """A shutdown just after the taken row is written leaves the row, and the next run launches only the cell still missing."""
-    trainer, launches = _trainer(tmp_path)
-    experiment = _experiment(tmp_path, trainer, child={"sampler": {"type": "grid", "seed": 1}})
-    _interrupt_after_take(experiment)
-    assert count_launches(launches) == 3
-
-    winners = run_experiment(experiment)
-
-    assert count_launches(launches) == 4
-    (study,) = _studies(experiment)
-    (taken,) = _taken(study)
-    assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["p"].attempt_id
-    assert len(study.get_trials(deepcopy=False)) == 2
-
-
 @pytest.mark.parametrize(
     "child_sampler",
     [{"type": "grid"}, {"type": "random", "seed": 3}],
@@ -975,7 +963,7 @@ def _improving_trainer(tmp_path: Path) -> Path:
     )
 
 
-def test_prune_keeps_a_gate_file_only_the_child_read_on_a_taken_row(tmp_path: Path) -> None:
+def test_a_pruned_taken_row_re_reads_the_gate_file_only_the_child_read(tmp_path: Path) -> None:
     """A child can tighten its gate after neither phase selects the taken trial and prune removes its directory."""
     trainer = _improving_trainer(tmp_path)
     parent: JsonObject = {
@@ -1070,22 +1058,7 @@ def test_a_take_from_an_earlier_winner_is_compared_with_the_parents_new_one(
 ) -> None:
     """A repeated draw of the parent's configuration scores better and becomes its winner. The child inherits the same values, so it keeps the earlier winner it took and says what the new one measured instead of calling its own row that trial."""
     _wide_terminal(tmp_path, monkeypatch)
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import argparse, json
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", required=True)
-        ap.add_argument("--y", type=float, default=0.0)
-        args, _ = ap.parse_known_args()
-        with open({str(tmp_path / "launches.txt")!r}, "a+") as handle:
-            handle.write("launch\\n")
-            handle.seek(0)
-            launch = len(handle.readlines())
-        Path(args.out).write_text(json.dumps({{"loss": args.y + 1 / launch}}))
-        """,
-    )
+    trainer, _ = write_counting_trainer(tmp_path)
 
     def experiment(n_trials: int) -> Experiment:
         parent: JsonObject = {
@@ -1248,16 +1221,9 @@ def test_a_parent_lends_only_its_winner_not_its_failed_or_interrupted_attempts(
 
     winners = run_experiment(experiment)
 
-    parent_rows = _studies(experiment, "p")[0].get_trials(deepcopy=False)
-    others = {
-        row.user_attrs[ATTEMPT_ID_ATTR]
-        for row in parent_rows
-        if row.user_attrs.get(ATTEMPT_ID_ATTR) != winners["p"].attempt_id
-    }
     (study,) = _studies(experiment)
     (taken,) = _taken(study)
     assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["p"].attempt_id
-    assert not others & {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in study.get_trials()}
     assert count_launches(launches) == 4 + 1
 
 

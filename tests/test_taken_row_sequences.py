@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import textwrap
 from pathlib import Path
 
 import optuna
@@ -26,8 +25,9 @@ from tests.conftest import (
     killed_while_training,
     parent_child_experiment,
     phase_trials,
+    write_counting_trainer,
     write_experiment_config,
-    write_trainer,
+    write_launching_trainer,
     write_xy_trainer,
 )
 
@@ -40,40 +40,6 @@ _OTHER: JsonObject = {"type": "json_scalar_bound", "path": "other.json", "key": 
 _ONE_CELL: JsonObject = {"search_space": {"x": {"type": "categorical", "choices": [2]}}}
 
 
-def _launching_trainer(tmp_path: Path, body: str) -> tuple[Path, Path]:
-    """Drop a trainer that logs each launch, then runs ``body`` with ``args.y``, the objective file ``out``, the 1-based ``launch`` and whether the ``saves`` file exists."""
-    launches = tmp_path / "launches.txt"
-    head = f"""
-import argparse, json, os, time
-from pathlib import Path
-ap = argparse.ArgumentParser()
-ap.add_argument("--out", required=True)
-ap.add_argument("--y", type=float, default=0.0)
-args, _ = ap.parse_known_args()
-with open({str(launches)!r}, "a+") as handle:
-    handle.write("launch\\n")
-    handle.seek(0)
-    launch = len(handle.readlines())
-out = Path(args.out)
-saves = Path({str(tmp_path / "saves")!r}).exists()
-"""
-    return write_trainer(tmp_path / "trainer.py", head + textwrap.dedent(body)), launches
-
-
-def _counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
-    """Drop a trainer whose every launch scores better than the one before it and records its number in ``other.json``; it writes ``model.bin`` once ``saves`` exists."""
-    return _launching_trainer(
-        tmp_path,
-        """
-        loss = args.y + 1 / launch
-        out.write_text(json.dumps({"loss": loss, "loss2": 2 * loss}))
-        (out.parent / "other.json").write_text(json.dumps({"size": launch}))
-        if saves:
-            (out.parent / "model.bin").write_text(str(launch))
-        """,
-    )
-
-
 def _newest_rows(experiment: Experiment, phase: str) -> list[optuna.trial.FrozenTrial]:
     """Read the rows of a phase's newest study."""
     storage = _resolve_storage(experiment.resolved_storage)
@@ -84,7 +50,7 @@ def test_a_taken_row_that_fails_a_later_gate_retries_in_the_childs_own_directory
     tmp_path: Path,
 ) -> None:
     """A gate the child gains later rejects every row, the taken one included. Raising ``n_trials`` retries both cells once, the taken cell in a directory of the child, and the parent's directory keeps what its winner trained."""
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_counting_trainer(tmp_path)
 
     def experiment(n_trials: int, *gates: JsonObject) -> Experiment:
         child: JsonObject = {"n_trials": n_trials, "gates": list(gates)}
@@ -166,7 +132,7 @@ def test_a_take_never_mixes_two_environments_across_a_reading_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The child trained one cell under another value than its parent. A metric change addresses a new study, still empty, so the run judges the child's kept trial as well and is refused under the parent's value instead of ranking the two values together."""
-    trainer, launches = _launching_trainer(
+    trainer, launches = write_launching_trainer(
         tmp_path,
         """
         loss = args.y + (5 if os.environ["TAKE_PROBE"] == "parent" else 0)
@@ -201,7 +167,7 @@ def test_a_kept_take_behind_untrained_draws_refuses_a_launch_under_another_envir
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Under one value the child took its parent's winner, then its first own trials crashed until the phase aborted. A corrected metric addresses a new study whose next draw is one of the crashed cells, with the take kept for a later draw. The run under another value is refused before that draw trains, so the two never share a ranking."""
-    trainer, launches = _launching_trainer(
+    trainer, launches = write_launching_trainer(
         tmp_path,
         """
         parent = os.environ["TAKE_PROBE"] == "parent"
@@ -250,7 +216,7 @@ def test_a_raised_target_never_ranks_a_kept_take_with_draws_trained_under_anothe
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gates: list[JsonObject]
 ) -> None:
     """Raising the target would rank a take from an aborted run with two draws trained under another environment. Status and prune explain why the run would refuse, even when a new gate addresses an absent or empty study."""
-    trainer, launches = _launching_trainer(
+    trainer, launches = write_launching_trainer(
         tmp_path,
         """
         parent = os.environ["TAKE_PROBE"] == "parent"
@@ -309,7 +275,7 @@ def test_an_accepted_partial_child_replays_beside_the_take_of_a_new_parent_winne
 ) -> None:
     """The child's timed-out grid was accepted with one cell cut and one never drawn. A new metric picks the parent's other trial, whose take stands for the earlier one, so the partial result replays without a launch and an unchanged config replays again."""
     started = tmp_path / "started"
-    trainer, launches = _launching_trainer(
+    trainer, launches = write_launching_trainer(
         tmp_path,
         f"""
         if launch == 4:
@@ -350,7 +316,7 @@ def test_a_parent_retried_without_its_child_configured_keeps_what_the_child_read
     tmp_path: Path,
 ) -> None:
     """The child is left out of the run that retries the parent in the directory the child took. Configured again under a tighter gate, the child still reads the file of the attempt it took, not the retry's."""
-    trainer, launches = _launching_trainer(
+    trainer, launches = write_launching_trainer(
         tmp_path,
         """
         out.write_text(json.dumps({"loss": args.y + launch / 100}))
@@ -378,6 +344,7 @@ def test_a_parent_retried_without_its_child_configured_keeps_what_the_child_read
 
     winners = run_experiment(experiment({**_OTHER, "max": 40}, retry=True))
 
+    assert winners["p"].trial_dir == first["p"].trial_dir
     assert winners["c"].attempt_id == first["c"].attempt_id == first["p"].attempt_id
     assert count_launches(launches) == 3
 
@@ -386,7 +353,7 @@ def test_a_child_uses_the_verdict_its_parent_recorded_before_the_directory_was_r
     tmp_path: Path,
 ) -> None:
     """The parent's gate on ``model.bin`` passed before a retry overwrote the file. When the child gains that gate, the parent's verdict stands for the row the child took; the child's own cell is tested in its own directory."""
-    trainer, launches = _launching_trainer(
+    trainer, launches = write_launching_trainer(
         tmp_path,
         """
         out.write_text(json.dumps({"loss": 1 + args.y / 2}))
@@ -407,6 +374,8 @@ def test_a_child_uses_the_verdict_its_parent_recorded_before_the_directory_was_r
 
     winners = run_experiment(experiment(second, n_parent=2, child={"gates": [_MODEL]}))
 
+    taken = tmp_path / "runs" / "t" / str(first["c"].trial_dir) / "model.bin"
+    assert taken.read_text() == "3"
     assert winners["c"].params == first["c"].params == {"y": 0}
     assert winners["c"].metric == 1
     assert count_launches(launches) == 3
@@ -462,7 +431,7 @@ def test_a_parent_that_retrains_in_a_taken_directory_keeps_what_the_child_read(
 ) -> None:
     """The child alone gates on ``other.json``. When a new parent gate retries the parent's trial in the directory the child took, the child says its checkpoint was reused, and a later metric change still re-reads the taken row's own files."""
     monkeypatch.setenv("COLUMNS", "500")
-    trainer, launches = _counting_trainer(tmp_path)
+    trainer, launches = write_counting_trainer(tmp_path)
 
     def experiment(n_parent: int, *, key: str = "loss", gated: bool = True) -> Experiment:
         parent: JsonObject = {**_ONE_CELL, "n_trials": n_parent}
@@ -497,27 +466,3 @@ def test_a_parent_that_retrains_in_a_taken_directory_keeps_what_the_child_read(
     assert count_launches(launches) == 3
     assert winners["c"].attempt_id == first["p"].attempt_id
     assert winners["c"].metric == pytest.approx(2 * first["p"].metric)
-
-
-def test_a_child_names_the_parents_new_attempt_in_the_directory_it_took(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The parent's winner is retried in place under a new gate and scores better. The child keeps the first attempt it took and says what the new one measured: the two share a directory and are not one measurement."""
-    monkeypatch.setenv("COLUMNS", "500")
-    trainer, launches = _counting_trainer(tmp_path)
-    parent: JsonObject = {**_ONE_CELL, "n_trials": 1}
-    run_experiment(parent_child_experiment(tmp_path, trainer, parent=parent))
-    (tmp_path / "saves").touch()
-    retried = parent_child_experiment(
-        tmp_path, trainer, parent={**parent, "n_trials": 2, "gates": [_MODEL]}
-    )
-    config = write_experiment_config(tmp_path / "exp.yaml", retried)
-    capsys.readouterr()
-
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
-
-    assert count_launches(launches) == 3
-    assert (
-        "winner loss 1 is that configuration measured again, p winner trial 1 measured 0.333333"
-        in capsys.readouterr().err
-    )

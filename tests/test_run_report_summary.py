@@ -70,22 +70,35 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
     assert all(len(line) <= 60 for line in block[:-1])
 
 
+def _starter_summary(
+    counts: dict[str, PhaseCounts],
+    width: int,
+    *,
+    from_phase: str | None = None,
+    replayed_generation_id: str | None = None,
+) -> list[str]:
+    """Summarize a finished starter chain that wrote no files, for these trial counts."""
+    return summary(
+        grid_experiment(),
+        elapsed=3.0,
+        counts=counts,
+        winners=STARTER_WINNERS,
+        from_phase=from_phase,
+        written=[],
+        next_command="phasesweep status c.yaml --trials",
+        show_winners_command="phasesweep show-winners c.yaml",
+        width=width,
+        color=False,
+        replayed_generation_id=replayed_generation_id,
+    )
+
+
 def test_a_phase_line_with_several_counts_names_the_total_its_taken_count_is_part_of() -> None:
     """A taken trial can be a complete one or one a later gate rejected, so beside both counts the clause claims neither."""
 
     def line(width: int) -> list[str]:
-        block = summary(
-            grid_experiment(),
-            elapsed=3.0,
-            counts={"learning_rate": _counts(complete=2, failed=1, taken=1)},
-            winners=STARTER_WINNERS,
-            from_phase="learning_rate",
-            written=[],
-            next_command="n",
-            show_winners_command="s",
-            width=width,
-            color=False,
-        )
+        counts = {"learning_rate": _counts(complete=2, failed=1, taken=1)}
+        block = _starter_summary(counts, width, from_phase="learning_rate")
         start = next(i for i, text in enumerate(block) if text.startswith("  learning_rate"))
         end = next(i for i, text in enumerate(block) if "winner  trial" in text and i > start)
         return block[start:end]
@@ -102,22 +115,7 @@ def test_a_phase_line_with_several_counts_names_the_total_its_taken_count_is_par
 def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trained() -> None:
     """The headline and the phase line say how many trials a parent's winner filled, and the taken ones are not in the previous run's count."""
     counts = {"depth": _counts(complete=2), "learning_rate": _counts(complete=2, taken=1)}
-
-    def block(width: int) -> list[str]:
-        return summary(
-            grid_experiment(),
-            elapsed=3.0,
-            counts=counts,
-            winners=STARTER_WINNERS,
-            from_phase=None,
-            written=[],
-            next_command="phasesweep status c.yaml --trials",
-            show_winners_command="phasesweep show-winners c.yaml",
-            width=width,
-            color=False,
-        )
-
-    assert block(80) == [
+    assert _starter_summary(counts, 80) == [
         "",
         "Finished in 3.0s: 2 phases, 4 trials (1 taken from a parent's winner), 0 from a",
         "previous run",
@@ -129,7 +127,7 @@ def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trai
         "",
         "Next: phasesweep status c.yaml --trials",
     ]
-    assert block(60) == [
+    assert _starter_summary(counts, 60) == [
         "",
         "Finished in 3.0s: 2 phases, 4 trials (1 taken from a",
         "parent's winner), 0 from a previous run",
@@ -144,21 +142,9 @@ def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trai
         "",
         "Next: phasesweep status c.yaml --trials",
     ]
-    replayed = summary(
-        grid_experiment(),
-        elapsed=0.1,
-        counts=counts,
-        winners=STARTER_WINNERS,
-        from_phase=None,
-        written=[],
-        next_command="n",
-        show_winners_command="s",
-        width=100,
-        color=False,
-        replayed_generation_id="g1",
-    )
+    replayed = _starter_summary(counts, 100, replayed_generation_id="g1")
     assert " ".join(replayed[1:3]) == (
-        "Finished in 0.1s: nothing to run, 4 trials (1 taken from a parent's winner) already "
+        "Finished in 3.0s: nothing to run, 4 trials (1 taken from a parent's winner) already "
         "finished, and generation g1 already publishes these winners."
     )
 

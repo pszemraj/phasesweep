@@ -23,7 +23,7 @@ import yaml
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR, TRIAL_DIR_ATTR
@@ -53,6 +53,7 @@ from tests.conftest import (
     study_with_stamped_environment,
     write_constant_trainer,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
@@ -564,7 +565,31 @@ def test_listing_the_missed_variable_continues_past_a_retry_an_abort_left_queued
     rows = phase_trials(experiment(7), "p")
     assert "WAITING" in {row.state.name for row in rows}
 
-    assert run_experiment(experiment(10, "MY_DATA_SCALE"))["p"].metric == 0.5
+    run_experiment(experiment(10, "MY_DATA_SCALE"))
+    measured = [
+        row.params["width"] for row in phase_trials(experiment(10), "p") if row.value == 0.5
+    ]
+    assert sorted(measured) == [1, 2, 3, 4]
+
+
+def _one_cell(
+    tmp_path: Path, trainer: Path, n_trials: int, key: str = "loss", **phase: object
+) -> Experiment:
+    """Build a one-configuration phase that tracks ``DATASET``, so every trial past the first retries the one before it, with field updates on the phase."""
+    fields: dict[str, object] = {
+        "name": "p",
+        "n_trials": n_trials,
+        "gpu_policy": "none",
+        "sampler": {"type": "grid"},
+        "search_space": {"x": {"type": "categorical", "choices": [1]}},
+    }
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=json_key_metric(key),
+        phases=[Phase.model_validate({**fields, **phase})],
+        execution=ExecutionContext(inherit_env=["DATASET"]),
+    )
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
@@ -572,34 +597,27 @@ def test_kept_trials_behind_a_retry_refuse_a_launch_under_another_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
 ) -> None:
     """A phase that inherits nothing measured three members of two repeat groups under one value, and its first member failed. A corrected metric addresses a new study whose next launch retries that member, with the measured ones kept for later draws. Under another value the run is refused before it launches, as its dry run is, so no group averages two environments."""
-    launches = tmp_path / "launches.txt"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import json, os, sys
-        from pathlib import Path
-        with open({str(launches)!r}, "a+") as handle:
-            handle.write("launch\\n")
-            handle.seek(0)
-            if len(handle.readlines()) == 1:
-                sys.exit(1)
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        if launch == 1:
+            raise SystemExit(1)
         loss = 5 if os.environ["DATASET"] == "a" else 0
-        Path(sys.argv[sys.argv.index("--out") + 1]).write_text(json.dumps({{"loss": loss, "loss2": loss}}))
+        out.write_text(json.dumps({"loss": loss, "loss2": loss}))
         """,
     )
 
     def experiment(n_trials: int, key: str) -> Experiment:
-        phase = Phase(
-            name="p",
-            n_trials=n_trials,
-            gpu_policy="none",
+        return _one_cell(
+            tmp_path,
+            trainer,
+            n_trials,
+            key=key,
             max_consecutive_failures=9,
-            sampler=Sampler(type="random", seed=1),
-            repeats=Repeats(key="seed", values=[0, 1]),
-            search_space={"width": FloatParam(type="float", low=0.0, high=1.0)},
+            sampler={"type": "random", "seed": 1},
+            repeats={"key": "seed", "values": [0, 1]},
+            search_space={"width": {"type": "float", "low": 0.0, "high": 1.0}},
         )
-        whole = _one_cell(tmp_path, trainer, 1, key=key)
-        return whole.model_copy(update={"phases": [phase]})
 
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("DATASET", "a")
@@ -613,36 +631,11 @@ def test_kept_trials_behind_a_retry_refuse_a_launch_under_another_environment(
     assert count_launches(launches) == 4
 
 
-def _one_cell(tmp_path: Path, trainer: Path, n_trials: int, key: str = "loss") -> Experiment:
-    """Build a one-configuration phase that tracks ``DATASET``, so every trial past the first retries the one before it."""
-    phase = Phase(
-        name="p",
-        n_trials=n_trials,
-        gpu_policy="none",
-        sampler=Sampler(type="grid"),
-        search_space={"x": CategoricalParam(type="categorical", choices=[1])},
-    )
-    return make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        metric=json_key_metric(key),
-        phases=[phase],
-        execution=ExecutionContext(inherit_env=["DATASET"]),
-    )
-
-
 def test_a_finished_trainer_whose_result_was_refused_holds_the_study_to_its_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The trainer finished without the key the config names, which a corrected reading can still score. Retrying under another ``DATASET`` is refused, so the two values never end up in one ranking."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import json, sys
-        from pathlib import Path
-        Path(sys.argv[sys.argv.index("--out") + 1]).write_text(json.dumps({"loss2": 1}))
-        """,
-    )
+    trainer = write_constant_trainer(tmp_path, key="loss2", value=1)
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("DATASET", "a")
     with pytest.raises(PhaseSweepError, match="No completed trials"):
@@ -734,6 +727,7 @@ def test_a_retry_back_in_the_first_environment_continues_past_one_from_the_wrong
         row.user_attrs[TRIAL_DIR_ATTR] for row in phase_trials(_one_cell(tmp_path, trainer, 3), "p")
     )
     assert last == first != wrong
+    assert Path(wrong).is_dir()
 
 
 def test_a_retry_follows_the_shared_directory_back_to_its_opener(
@@ -780,33 +774,27 @@ def test_an_accepted_partial_result_replays_every_time_under_another_environment
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A deadline left one of two cells and its partial result was accepted. After a metric change under another ``DATASET``, the result replays on the second identical run as on the first, since neither launches anything."""
-    started, launches = tmp_path / "started", tmp_path / "launches.txt"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
         f"""
-        import json, sys, time
-        from pathlib import Path
-        with open({str(launches)!r}, "a+") as handle:
-            handle.write("launch\\n")
-            handle.seek(0)
-            second = len(handle.readlines()) == 2
-        if second:
+        if launch == 2:
             {announce_start(started)}
             time.sleep(60)
-        Path(sys.argv[sys.argv.index("--out") + 1]).write_text(json.dumps({{"loss": 1, "loss2": 2}}))
+        out.write_text(json.dumps({{"loss": 1, "loss2": 2}}))
         """,
     )
 
     def experiment(key: str) -> Experiment:
-        whole = _one_cell(tmp_path, trainer, 2, key=key)
-        phase = whole.phases[0].model_copy(
-            update={
-                "search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2])},
-                "timeout_seconds_per_phase": 60.0,
-                "allow_incomplete_on_timeout": True,
-            }
+        return _one_cell(
+            tmp_path,
+            trainer,
+            2,
+            key=key,
+            search_space={"x": {"type": "categorical", "choices": [1, 2]}},
+            timeout_seconds_per_phase=60.0,
+            allow_incomplete_on_timeout=True,
         )
-        return whole.model_copy(update={"phases": [phase]})
 
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("DATASET", "a")
@@ -818,7 +806,7 @@ def test_an_accepted_partial_result_replays_every_time_under_another_environment
     replayed = [run_experiment(experiment("loss2"))["p"] for _ in range(2)]
 
     assert [(winner.trial_number, winner.metric) for winner in replayed] == [(0, 2), (0, 2)]
-    assert len(launches.read_text().splitlines()) == 2
+    assert count_launches(launches) == 2
 
 
 def test_moving_a_listed_name_to_passthrough_continues_the_study(

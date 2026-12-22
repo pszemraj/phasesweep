@@ -1024,6 +1024,40 @@ def write_xy_trainer(
     return trainer, launches
 
 
+def write_launching_trainer(tmp_path: Path, body: str) -> tuple[Path, Path]:
+    """Drop a trainer that logs each launch, then runs ``body`` with ``args.y``, the objective file ``out``, the 1-based ``launch`` and whether the ``saves`` file exists."""
+    launches = tmp_path / "launches.txt"
+    head = f"""
+import argparse, json, os, time
+from pathlib import Path
+ap = argparse.ArgumentParser()
+ap.add_argument("--out", required=True)
+ap.add_argument("--y", type=float, default=0.0)
+args, _ = ap.parse_known_args()
+with open({str(launches)!r}, "a+") as handle:
+    handle.write("launch\\n")
+    handle.seek(0)
+    launch = len(handle.readlines())
+out = Path(args.out)
+saves = Path({str(tmp_path / "saves")!r}).exists()
+"""
+    return write_trainer(tmp_path / "trainer.py", head + textwrap.dedent(body)), launches
+
+
+def write_counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
+    """Drop a trainer whose every launch scores better than the one before it and records its number in ``other.json``; it writes ``model.bin`` once ``saves`` exists."""
+    return write_launching_trainer(
+        tmp_path,
+        """
+        loss = args.y + 1 / launch
+        out.write_text(json.dumps({"loss": loss, "loss2": 2 * loss}))
+        (out.parent / "other.json").write_text(json.dumps({"size": launch}))
+        if saves:
+            (out.parent / "model.bin").write_text(str(launch))
+        """,
+    )
+
+
 @contextlib.contextmanager
 def held_run(tmp_path: Path, config: Path) -> Iterator[list[str]]:
     """Run a config in its own process until the launch its trainer holds has started, then stop it with SIGINT.

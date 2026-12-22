@@ -40,7 +40,7 @@ from phasesweep.engine.repeats import (
 )
 from phasesweep.engine.state import CODE_STATE_ATTR, Winner
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
-from phasesweep.mcp.snapshots import ConfoundSummary, capture_result_snapshot
+from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     add_synthetic_trial,
@@ -780,22 +780,6 @@ def test_repeated_run_fields_round_trip_and_reject_a_partial_record() -> None:
         )
 
 
-def test_mcp_tie_summary_carries_the_spread_numbers_and_no_trial_or_params() -> None:
-    """Agents see the count, the widest difference and the lead, never which trials or params."""
-    trials = _winner_repeated()
-    block = _assess(trials, trials)
-    summary = ConfoundSummary.model_validate(
-        _confound_summary(block, winner_trial=3, extractor_kind="log_regex", persistent=True)
-    )
-    tie = summary.tie.model_dump(mode="json")
-    assert (tie["repeated_configurations"], tie["widest_difference"], tie["lead"]) == (
-        2,
-        pytest.approx(0.019),
-        pytest.approx(0.008),
-    )
-    assert not {"widest_repeat", "runner_up", "params"} & set(tie)
-
-
 def _mutated(
     path: tuple[str, ...], value: object, block: ConfoundBlock | None = None
 ) -> Mapping[str, object]:
@@ -1157,3 +1141,4 @@ def test_seeded_random_over_a_small_categorical_reports_a_lead_within_repeated_r
         pytest.approx(0.1),
         pytest.approx(0.01),
     )
+    assert not {"widest_repeat", "runner_up", "params"} & set(tie)

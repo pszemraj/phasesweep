@@ -12,7 +12,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.publication import _validate_generation
 from phasesweep.engine.run import TerminalReport, run_experiment
-from phasesweep.engine.state import Winner, directory_phase
+from phasesweep.engine.state import Winner
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
@@ -248,5 +248,5 @@ def test_a_reading_resolves_the_taken_row_to_the_parents_attempt(
 
     attempt_id = winners[parent].attempt_id
     assert attempt_id is not None
-    assert directory_phase(trials[attempt_id].trial) == parent
-    assert trials[attempt_id].trial.number == winners[parent].trial_number
+    # Both rows name the parent's directory, so only the searched key tells them apart.
+    assert trials[attempt_id].trial.params == winners[parent].params != winners[names[1]].params
