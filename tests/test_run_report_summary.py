@@ -70,8 +70,8 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
     assert all(len(line) <= 60 for line in block[:-1])
 
 
-def test_a_phase_line_keeps_its_taken_count_beside_the_complete_count_it_is_part_of() -> None:
-    """With failures, the taken clause follows the complete count directly, so it never reads as a failed trial having been taken."""
+def test_a_phase_line_with_several_counts_names_the_total_its_taken_count_is_part_of() -> None:
+    """A taken trial can be a complete one or one a later gate rejected, so beside both counts the clause claims neither."""
 
     def line(width: int) -> list[str]:
         block = summary(
@@ -91,12 +91,11 @@ def test_a_phase_line_keeps_its_taken_count_beside_the_complete_count_it_is_part
         return block[start:end]
 
     assert line(80) == [
-        "  learning_rate  2 complete, 1 of them taken from a parent's winner, 1 failed"
+        "  learning_rate  2 complete, 1 failed, 1 of the 3 taken from a parent's winner"
     ]
     assert line(60) == [
-        "  learning_rate  2 complete,",
-        "                 1 of them taken from a parent's winner,",
-        "                 1 failed",
+        "  learning_rate  2 complete, 1 failed,",
+        "                 1 of the 3 taken from a parent's winner",
     ]
 
 

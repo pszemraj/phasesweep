@@ -580,8 +580,10 @@ def summary(
             if counted.interrupted:
                 clauses[-1] += f" ({counted.interrupted} interrupted)"
             if counted.taken:
-                # A taken row is complete, so its clause follows the complete count it is part of.
-                clauses.insert(1, f"{counted.taken} of them taken from a parent's winner")
+                # A later gate can reject a taken row, so beside several counts the clause names
+                # their total instead of seeming to belong to one of them.
+                whole = "them" if len(clauses) == 1 else f"the {counted.counted}"
+                clauses.append(f"{counted.taken} of {whole} taken from a parent's winner")
         counts_lines = _lay_out(
             phase.name, name_width, clauses, (), width - len(INDENT), separator=", "
         )
