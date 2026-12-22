@@ -40,6 +40,7 @@ from phasesweep.mcp.registry import check_catalog
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.scaffold import scaffold_catalog_text
 from phasesweep.runtime import files as runtime_files
+from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
 from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import (
     invoke_cli,
@@ -873,6 +874,21 @@ def test_private_atomic_write_logs_a_directory_fsync_failure(
 
     assert path.read_text() == "committed"
     assert "Directory fsync failed" in caplog.text
+
+
+def test_a_lifecycle_record_survives_a_directory_fsync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A filesystem that refuses a directory fsync does not stop a launch: the attempt's record is in place, with no stage beside it."""
+    patch_directory_fsync_failure(monkeypatch, "simulated directory fsync failure")
+
+    records = tmp_path / "attempt"
+    records.mkdir()
+
+    write_attempt_lifecycle(records, attempt_id="a", state="allocated")
+
+    assert read_attempt_lifecycle(records, expected_attempt_id="a") is not None
+    assert [path.name for path in records.iterdir()] == ["attempt_lifecycle.json"]
 
 
 def test_run_lock_blocks_even_when_processes_target_different_phases(

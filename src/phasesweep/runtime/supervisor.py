@@ -82,7 +82,7 @@ def write_lifecycle_record(
     :param int | None return_code: The trainer root's exit code, only when ``ended_by`` is trainer.
     :param bool | None cleanup_confirmed: Whether the whole group and adopted descendants exited.
     :param float | None duration_seconds: Time to the root's exit, or to cleanup if cancelled.
-    :raises OSError: when the record could not be durably replaced.
+    :raises OSError: when the record could not be replaced.
     """
     payload = {
         "schema_version": schema_version,
@@ -93,18 +93,20 @@ def write_lifecycle_record(
         "cleanup_confirmed": cleanup_confirmed,
         "duration_seconds": duration_seconds,
     }
-    fd, stage = tempfile.mkstemp(prefix=".attempt-lifecycle-", dir=path.parent)
+    fd, stage = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(stage, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        # The record is already visible, and some filesystems refuse a directory fsync outright.
+        with contextlib.suppress(OSError):
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(stage)
