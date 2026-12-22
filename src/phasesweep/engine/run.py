@@ -31,7 +31,7 @@ from phasesweep.config.models import (
     _metric_semantics_payload,
     experiment_warnings,
 )
-from phasesweep.config.search import sampler_warnings, search_space_warnings, space_contains
+from phasesweep.config.search import sampler_warnings, search_space_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
     IncompleteJournalRecordError,
@@ -162,14 +162,7 @@ def _trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
         if phase.sampler.type != "grid":
             continue
         found = measured_inheritance(experiment, phase, inherited, environment=None)
-        if (
-            found is None
-            or found.cells is not None
-            or not all(
-                space_contains(phase.search_space[key], value)
-                for key, value in found.baselines.items()
-            )
-        ):
+        if found is None or found.cells is not None or not found.baselines_in_grid(phase):
             continue
         unset = found.defaults
         one = len(unset) == 1

@@ -88,7 +88,7 @@ from phasesweep.engine.study_policy import (
     validate_adopted_environment,
     warn_unset_listed,
 )
-from phasesweep.engine.taking import lent_attempts, stand_in_take
+from phasesweep.engine.taking import drawable_inheritance, lent_attempts
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.plan_report import PhaseOutlook
@@ -593,7 +593,7 @@ def _stand_in_lender(
         return replace(winner, effective_overrides=overrides)
 
     conditions: list[str] = []
-    found = stand_in_take(
+    found = drawable_inheritance(
         experiment,
         phase,
         {name: marked(won, won.placeholder_keys) for name, won in inherited_winners.items()},
@@ -603,7 +603,7 @@ def _stand_in_lender(
         return None
     if found is None and marks:
         fixed = {key: marks.get(key, value) for key, value in phase.fixed_overrides.items()}
-        found = stand_in_take(
+        found = drawable_inheritance(
             experiment,
             phase.model_copy(update={"fixed_overrides": fixed}),
             {name: marked(won, marks) for name, won in inherited_winners.items()},

@@ -95,23 +95,28 @@ class Take(NamedTuple):
     number: int
 
 
-def stand_in_take(
-    experiment: Experiment, phase: Phase, inherited: Mapping[str, Winner]
+def drawable_inheritance(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, Winner],
+    *,
+    environment: Callable[[Winner], bool] | None = None,
 ) -> InheritedMeasurement | None:
-    """Find the parent whose winner a phase's draw would take, judging the configuration alone.
-
-    A dry run before the parent runs has stand-in winners, so only what the config decides is judged: the configuration, the sampler and the cells' place in the search space.
+    """Find an inherited measurement the phase's sampler can draw.
 
     :param Experiment experiment: The config.
     :param Phase phase: The inheriting phase.
     :param Mapping[str, Winner] inherited: The parents' winners or stand-ins, by phase name.
+    :param Callable[[Winner], bool] | None environment: Check the lending rows, or judge the configuration alone for stand-ins, defaults to None.
     :return InheritedMeasurement | None: The parent and the cells a draw would take, or ``None``.
     """
-    if not draws_discrete_cells(phase):
+    if not phase.inherits or not draws_discrete_cells(phase):
         return None
-    found = measured_inheritance(experiment, phase, inherited, environment=None)
+    found = measured_inheritance(experiment, phase, inherited, environment=environment)
     if found is None or found.cells is None:
         return None
+    if phase.sampler.type == "grid":
+        return found if found.baselines_in_grid(phase) else None
     domain = _domain(phase)
     return found if all(_draw_params_in_domain(cell, domain) for cell in found.cells) else None
 
@@ -169,8 +174,6 @@ def lent_attempts(
     :param EnvironmentIdentity identity: The environment the phase's trials launch under.
     :return Lending | None: The members and the studies that own them, or ``None``.
     """
-    if not phase.inherits or not draws_discrete_cells(phase):
-        return None
     accepted: list[list[optuna.trial.FrozenTrial]] = []
 
     def lends(winner: Winner) -> bool:
@@ -184,14 +187,11 @@ def lent_attempts(
             accepted.append(rows)
         return rows is not None
 
-    found = measured_inheritance(experiment, phase, inherited, environment=lends)
+    found = drawable_inheritance(experiment, phase, inherited, environment=lends)
     if found is None or found.cells is None:
         return None
-    domain = _domain(phase)
     # The judge calls the predicate last and stops at the first winner it accepts.
     (rows,) = accepted
-    if not all(_draw_params_in_domain(cell, domain) for cell in found.cells):
-        return None
     # A parent's winner can itself be a row taken from a grandparent, trained in its directory.
     elsewhere = {
         name for row in rows if (name := directory_phase(row)) is not None and name != found.parent

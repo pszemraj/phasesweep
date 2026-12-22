@@ -593,6 +593,30 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     assert ("take 1 from a parent's winner" in plan_total(caplog)) == ("and take 1" in verdict)
 
 
+@pytest.mark.parametrize(("baseline", "expected"), [(0.3, 3), (0.1 + 0.2, 4)])
+def test_a_grid_preview_only_counts_the_exact_float_it_draws(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, baseline: float, expected: int
+) -> None:
+    """A nearby float reaches the trainer as different text and costs a separate launch."""
+    trainer, launches = _trainer(tmp_path)
+    experiment = _experiment(
+        tmp_path,
+        trainer,
+        trainer_config={"y": baseline},
+        parent={"n_trials": 1, "search_space": {"x": {"type": "categorical", "choices": [2]}}},
+        child={
+            "n_trials": 3,
+            "search_space": {"y": {"type": "float", "low": 0.2, "high": 0.4, "step": 0.1}},
+        },
+    )
+    with caplog.at_level(logging.INFO):
+        run_experiment(experiment, dry_run=True)
+    total = plan_total(caplog)
+    run_experiment(experiment)
+    assert count_launches(launches) == expected
+    assert f"would launch {expected} trials" in total
+
+
 def test_a_dry_run_counts_no_take_from_a_parent_that_launches_under_another_environment(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

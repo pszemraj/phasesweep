@@ -392,6 +392,17 @@ def test_a_child_with_several_unset_keys_names_them_all(tmp_path: Path) -> None:
     [
         pytest.param({}, {"lr": 0.1}, {}, id="trainer-config-sets-it"),
         pytest.param({}, {}, {"fixed_overrides": {"lr": 0.1}}, id="inherited-phase-sets-it"),
+        pytest.param(
+            {
+                "search_space": {
+                    "lr": {"type": "categorical", "choices": [0.1]},
+                    "bs": {"type": "int", "low": 8, "high": 9},
+                }
+            },
+            {"bs": 8.0},
+            {},
+            id="another-key-has-the-wrong-number-type",
+        ),
         pytest.param({"inherits": []}, {}, {}, id="no-parent"),
         pytest.param({"sampler": {"type": "random", "seed": 0}}, {}, {}, id="seeded-random"),
         pytest.param({"sampler": {"type": "tpe", "seed": 0}}, {}, {}, id="tpe"),

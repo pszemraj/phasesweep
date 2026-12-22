@@ -13,8 +13,12 @@ from phasesweep.config.composition import (
     trial_overrides,
 )
 from phasesweep.config.models import Experiment, Phase, _trial_command_fields
-from phasesweep.config.search import Repeats
-from phasesweep.engine.fingerprints import _inherited_override_payload, _semantic_phase_dump
+from phasesweep.config.search import Repeats, grid_search_space
+from phasesweep.engine.fingerprints import (
+    _inherited_override_payload,
+    _same_value,
+    _semantic_phase_dump,
+)
 from phasesweep.engine.state import Winner
 from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256
@@ -34,6 +38,18 @@ class InheritedMeasurement(NamedTuple):
     defaults: list[str]
     #: The child's params at the measured configuration, one per repeat member; ``None`` when ``defaults`` is non-empty, since a trainer's default has no value to sample.
     cells: tuple[JsonObject, ...] | None
+
+    def baselines_in_grid(self, phase: Phase) -> bool:
+        """Check the exact values the grid enumerates, since a nearby float can pass Optuna's range check.
+
+        :param Phase phase: The child grid.
+        :return bool: Whether the grid draws every known starting value with its original type.
+        """
+        axes = grid_search_space(phase.search_space, phase_name=phase.name)
+        return all(
+            any(_same_value(value, draw) for draw in axes[key])
+            for key, value in self.baselines.items()
+        )
 
 
 def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
