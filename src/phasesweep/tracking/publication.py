@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
@@ -803,6 +804,8 @@ def _reading_attempts(
     """Find the bound attempts a published generation read, with the rows it read them from.
 
     The rows are each selecting study's outcomes through its winner's frozen completion sequence.
+    An attempt that only a phase which took it read keeps the number and parameters of the trial
+    that trained it.
 
     :param Experiment experiment: Configured experiment.
     :param ValidatedLedger ledger: The experiment's ledger.
@@ -812,11 +815,16 @@ def _reading_attempts(
         generation records no outcome for, with its tracking directory and binding, and the
         generation's rows by attempt ID.
     """
-    from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
-    from phasesweep.engine.ledger import read_every_phase_study
-    from phasesweep.engine.optuna import study_named, taken_from
-    from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_OUTCOME_ATTR, _parsed_trial_outcome
+    from optuna.trial import TrialState
 
+    from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
+    from phasesweep.engine.ledger import parent_studies_for, read_every_phase_study
+    from phasesweep.engine.optuna import study_named, taken_from
+    from phasesweep.engine.paths import _experiment_dir
+    from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_OUTCOME_ATTR, _parsed_trial_outcome
+    from phasesweep.engine.trial_dirs import producing_attempts
+
+    root = _experiment_dir(experiment)
     bound = {
         path.parent.name: path.parent
         for path in attempt_tracking_records(experiment, BINDING_FILE, None)
@@ -825,6 +833,7 @@ def _reading_attempts(
     for phase, winner in sorted(publication.winners.items()):
         try:
             studies = read_every_phase_study(ledger, [phase])[phase]
+            producers = producing_attempts(parent_studies_for(studies), root=root)
         except (StudyStorageUnavailableError, StudySchemaMismatchError) as exc:
             _warn_unreadable_phase(phase, exc)
             continue
@@ -835,15 +844,24 @@ def _reading_attempts(
         recovered = _cleanup_recovered_trial_numbers(study)
         for trial in study.get_trials(deepcopy=False):
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-            if not isinstance(attempt_id, str) or attempt_id not in bound or attempt_id in trials:
-                continue
-            if taken_from(phase, trial) is not None:
-                # A taken row stands for its parent's attempt, which that phase's own rows read.
+            if not isinstance(attempt_id, str) or attempt_id not in bound:
                 continue
             outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
             if outcome is None or outcome.sequence > sequence:
                 continue
-            trials[attempt_id] = _AttemptTrial(trial, trial.number in recovered)
+            row = trial
+            if taken_from(phase, trial) is not None:
+                producer = producers.get(attempt_id)
+                if producer is None or attempt_id in trials:
+                    continue
+                # The run names the trial that trained it and shows the values this phase read. A
+                # gate only this phase has can reject the result but never fails the run.
+                row = copy.copy(producer.trial)
+                if trial.state == TrialState.COMPLETE:
+                    row.state, row.value = trial.state, trial.value
+                    row.user_attrs = trial.user_attrs
+            # The training phase's own row replaces one built from a taken copy.
+            trials[attempt_id] = _AttemptTrial(row, trial.number in recovered)
     directories = [bound[attempt_id] for attempt_id in trials]
     return _unrecorded_attempts(experiment, publication.generation_id, directories), trials
 

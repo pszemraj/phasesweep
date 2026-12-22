@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import signal
 from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 
-from phasesweep.config.models import Experiment
+from phasesweep.config.models import Experiment, Phase
+from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.ledger import validate_ledger
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.publication import _validate_generation
 from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.engine.state import Winner
 from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationUnavailableError
@@ -49,14 +53,14 @@ def _chain(
     parent["name"], child["name"] = names
     config["storage"] = "auto"
     respond = session.request_operation
-    scores = {names[0]: _PARENT_LOSS, names[1]: child_loss}
 
     def capture(request: JsonObject, **kwargs: object) -> JsonObject:
         result = respond(request, **kwargs)
         if request["action"] == "capture":
             for key, observation in result["observations"].items():
                 if "eval/loss" in key:
-                    observation["value"] = scores[request["binding"]["phase"]]
+                    trained = request["binding"]["phase"]
+                    observation["value"] = child_loss if trained == names[1] else _PARENT_LOSS
         return result
 
     monkeypatch.setattr(session, "request_operation", capture)
@@ -96,10 +100,12 @@ def _winner_run(uploads: list[JsonObject], phase: str) -> str:
     return run_id
 
 
-def _published(experiment: Experiment) -> tuple[dict[str, Winner], str]:
-    """Run the chain and return its winners and generation ID."""
+def _published(
+    experiment: Experiment, *, from_phase: str | None = None
+) -> tuple[dict[str, Winner], str]:
+    """Run the chain, from ``from_phase`` if given, and return its winners and generation ID."""
     reports: list[TerminalReport] = []
-    winners = run_experiment(experiment, terminal_callback=reports.append)
+    winners = run_experiment(experiment, from_phase=from_phase, terminal_callback=reports.append)
     return winners, reports[0].generation_id
 
 
@@ -250,3 +256,132 @@ def test_a_reading_resolves_the_taken_row_to_the_parents_attempt(
     assert attempt_id is not None
     # Both rows name the parent's directory, so only the searched key tells them apart.
     assert trials[attempt_id].trial.params == winners[parent].params != winners[names[1]].params
+
+
+def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another trial of the parent's configuration scores better, and a stop right after the child takes it leaves the parent's publication ending before that trial. A run from the child publishes the parent's earlier winner beside the child's newer one, whose run gets the child's winner artifact and the winner tag and keeps its own trial number."""
+    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    config = chain.model_dump(mode="json", exclude_unset=True)
+    cells = {"depth": ("model.depth", 2), "rate": ("optimizer.rate", 0)}
+    for phase in config["phases"]:
+        key, value = cells[phase["name"]]
+        phase |= {
+            "n_trials": 1,
+            "sampler": {"type": "random", "seed": 0},
+            "search_space": {key: {"type": "categorical", "choices": [value]}},
+        }
+    earlier, first = _published(Experiment.model_validate(config))
+    for phase in config["phases"]:
+        phase["n_trials"] = 2
+    experiment = Experiment.model_validate(config)
+    respond, adopt = session.request_operation, phase_ops.adopt_kept_attempts
+
+    def improve(request: JsonObject, **kwargs: object) -> JsonObject:
+        """Halve the loss of every trial trained after the first publication.
+
+        :param JsonObject request: The worker request.
+        :param object kwargs: The request's transport settings.
+        :return JsonObject: The worker's answer.
+        """
+        result = respond(request, **kwargs)
+        if request["action"] == "capture" and request["binding"]["generation_id"] != first:
+            for key, observation in result["observations"].items():
+                if "eval/loss" in key:
+                    observation["value"] = _PARENT_LOSS / 2
+        return result
+
+    def stop(experiment: Experiment, phase: Phase, *args: object, **kwargs: object) -> object:
+        """Interrupt the child once its takes are written.
+
+        :param Experiment experiment: The config.
+        :param Phase phase: The phase about to adopt its earlier attempts.
+        :param object args: Remaining positional arguments.
+        :param object kwargs: Remaining keyword arguments.
+        :raises PhaseSweepShutdown: The phase is the child.
+        :return object: The parent's adoption result.
+        """
+        if phase.name == "rate":
+            raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+        return adopt(experiment, phase, *args, **kwargs)
+
+    monkeypatch.setattr(session, "request_operation", improve)
+    monkeypatch.setattr(worker, "request_operation", improve)
+    with monkeypatch.context() as interruption, pytest.raises(PhaseSweepShutdown):
+        interruption.setattr(phase_ops, "adopt_kept_attempts", stop)
+        run_experiment(experiment)
+
+    winners, generation = _published(experiment, from_phase="rate")
+
+    assert publication.sync_tracking(experiment)["pending"] == 0
+    assert winners["depth"].attempt_id == earlier["depth"].attempt_id
+    assert winners["rate"].metric == _PARENT_LOSS / 2
+    run = _shown(uploads)[f"run-{winners['rate'].attempt_id}"]
+    assert "winner-rate" in run.artifacts
+    assert run.tags["phasesweep.winner"] == "true"
+    assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == "rate"
+    assert run.tags["phasesweep.trial_number"] == "1"
+
+
+@pytest.mark.parametrize("change", ["name-only", "re-read", "rejected"])
+def test_a_renamed_parents_run_shows_the_childs_reading_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """After the parent is renamed, only the child still reads the run it took. Its run gets the winner artifact and tag while it wins, with the value of a changed metric key. A gate of the child that rejects it takes the winner tag away and leaves the run finished, since the phase that trained it had no such gate."""
+    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    earlier, _ = _published(chain)
+    taken = earlier["rate"].attempt_id
+    assert taken == earlier["depth"].attempt_id
+    config = chain.model_dump(mode="json", exclude_unset=True)
+    config["phases"][0]["name"] = "layers"
+    config["phases"][1]["inherits"] = ["layers"]
+    if change == "re-read":
+        # The renamed parent lacks this gate, so it lends nothing that would replace the copy.
+        config["phases"][1]["gates"] = [{"type": "mlflow_required", "params": ["rate"]}]
+        config["metric"]["extractor"]["metric_key"] = "cost"
+        respond = session.request_operation
+
+        def cheaper(request: JsonObject, **kwargs: object) -> JsonObject:
+            """Lower the cost of the taken run alone.
+
+            :param JsonObject request: The worker request.
+            :param object kwargs: The request's transport settings.
+            :return JsonObject: The worker's answer.
+            """
+            result = respond(request, **kwargs)
+            if request["action"] == "capture" and request["binding"]["attempt_id"] == taken:
+                for key, observation in result["observations"].items():
+                    if "cost" in key:
+                        observation["value"] = 0.5
+            return result
+
+        monkeypatch.setattr(session, "request_operation", cheaper)
+        monkeypatch.setattr(worker, "request_operation", cheaper)
+    elif change == "rejected":
+        config["phases"][1]["gates"] = [{"type": "required_file", "path": "report.txt"}]
+        (trained,) = _experiment_dir(chain).glob("rate/trial_*")
+        (trained / "report.txt").touch()
+    experiment = Experiment.model_validate(config)
+    sent = len(uploads)
+
+    winners, generation = _published(experiment)
+
+    assert publication.sync_tracking(experiment)["pending"] == 0
+    # The delivery record holds the reading even when the run already showed it.
+    record = session.read_record(
+        session.delivery_record_path(experiment, generation, f"attempt-{taken}")
+    )
+    projection = record["projection"]
+    assert record["finish"] == "FINISHED"
+    assert projection["metrics"]["phasesweep.objective"] == (0.5 if change == "re-read" else 1.0)
+    assert projection["tags"]["phasesweep.trial_number"] == "0"
+    if change == "rejected":
+        assert winners["rate"].attempt_id != taken
+        assert "phasesweep.winner" not in projection["tags"]
+        return
+    assert winners["rate"].attempt_id == taken
+    run = _shown(uploads[sent:])[f"run-{taken}"]
+    assert "winner-rate" in run.artifacts
+    assert run.tags["phasesweep.winner"] == "true"
+    assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == "rate"
