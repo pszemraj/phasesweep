@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import itertools
 import json
 import logging
 import os
@@ -10,6 +11,8 @@ import re
 import signal
 import subprocess
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,10 +20,12 @@ import optuna
 import pytest
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.config.models import ExecutionContext, Experiment
-from phasesweep.engine import reread as reread_ops
+from phasesweep.config.models import ExecutionContext, Experiment, Phase
+from phasesweep.engine import phase as phase_ops
+from phasesweep.engine import taking as taking_ops
 from phasesweep.engine.errors import PhaseTimeoutError
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validate_ledger
+from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import inspect_status, read_result, read_winners
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, GATES_ATTR, TRIAL_DIR_ATTR, Winner
@@ -56,6 +61,7 @@ _FILE: JsonObject = {"type": "required_file", "path": "r.json"}
 _BOUND: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 100.0}
 #: A parent gated on both, whose child need not repeat its gates to take its winner.
 _GATED: JsonObject = {"gates": [_FILE, _BOUND]}
+_ADOPT = phase_ops.adopt_kept_attempts
 
 
 def _studies(experiment: Experiment, phase: str = "c") -> tuple[optuna.Study, ...]:
@@ -72,6 +78,17 @@ def _taken(study: optuna.Study, lender: str = "p") -> list[optuna.trial.FrozenTr
         for row in study.get_trials(deepcopy=False)
         if Path(str(row.user_attrs.get(TRIAL_DIR_ATTR))).parent.name == lender
     ]
+
+
+def _raise_for_phase(phase: str, error: BaseException) -> Callable[..., object]:
+    """Stand in for kept-attempt adoption, which follows a phase's takes, and raise in one phase."""
+
+    def adopt(experiment: Experiment, adopting: Phase, *args: object, **kwargs: object) -> object:
+        if adopting.name == phase:
+            raise error
+        return _ADOPT(experiment, adopting, *args, **kwargs)
+
+    return adopt
 
 
 def _lender_attempts(winner: Winner) -> set[str | None]:
@@ -106,15 +123,24 @@ def test_the_starter_trains_three_trials_and_takes_the_depth_winner_at_its_base_
     assert taken.user_attrs[TRIAL_DIR_ATTR].endswith(f"depth/{Path(str(depth.trial_dir)).name}")
 
 
-@pytest.mark.parametrize(
-    ("seed", "taken_number"),
-    [(1, 0), (None, 1)],
-    ids=["before-the-first-launch", "between-batches"],
-)
-def test_the_take_fills_its_own_grid_position(
-    tmp_path: Path, seed: int | None, taken_number: int
+def _stop_at_take(number: int) -> AbstractContextManager[object]:
+    """Shut the run down as it is about to write its ``number``-th take, counted from one."""
+    build = taking_ops._adopted_row
+    calls = itertools.count(1)
+
+    def stop(*args: object) -> optuna.trial.FrozenTrial:
+        if next(calls) == number:
+            raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+        return build(*args)
+
+    return patch.object(taking_ops, "_adopted_row", stop)
+
+
+@pytest.mark.parametrize(("seed", "position"), [(1, 0), (None, 1)], ids=["first", "second"])
+def test_the_take_fills_its_own_grid_position_before_anything_launches(
+    tmp_path: Path, seed: int | None, position: int
 ) -> None:
-    """Whether the starting cell comes first or second in the child's grid order, it is taken at its own position and only the other cell trains; the phase's opening line and its count of this run's attempts name that one launch."""
+    """Wherever the child's grid order puts the starting cell, its take is the study's first row and holds that cell's draw position, so only the other cell trains; the phase's opening line and its count of this run's attempts name that one launch."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child={"sampler": {"type": "grid", "seed": seed}})
 
@@ -123,11 +149,11 @@ def test_the_take_fills_its_own_grid_position(
     assert count_launches(launches) == 4
     (study,) = _studies(experiment)
     (taken,) = _taken(study)
-    assert (taken.number, taken.params) == (taken_number, {"y": 0})
+    assert (taken.number, taken.params) == (0, {"y": 0})
     assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["p"].attempt_id
-    assert [row.params for row in study.get_trials(deepcopy=False)] == (
-        [{"y": 0}, {"y": 1}] if taken_number == 0 else [{"y": 1}, {"y": 0}]
-    )
+    rows = study.get_trials(deepcopy=False)
+    assert [row.params for row in rows] == [{"y": 0}, {"y": 1}]
+    assert _draw_positions(rows) == {0: position, 1: 1 - position}
     assert "c  1 trial to run" in run_log_text(experiment)
     payload = inspect_status(experiment, validate_ledger(experiment)).payload["phases"]
     assert isinstance(payload, list)
@@ -135,6 +161,58 @@ def test_the_take_fills_its_own_grid_position(
     generation_trials = child["generation_trials"]
     assert isinstance(generation_trials, dict)
     assert generation_trials == {"COMPLETE": 1}
+
+
+def test_a_take_drawn_later_never_holds_back_a_parallel_launch(tmp_path: Path) -> None:
+    """The child's trainers each wait for the other to start, and the starting cell sits between them in the grid order, so the phase completes only when no launch waits for the take's turn."""
+    trainer, launches = _trainer(tmp_path, meet_y=2)
+    child: JsonObject = {
+        "n_trials": 3,
+        "n_jobs": 2,
+        "allow_no_gpu_isolation": True,
+        "sampler": {"type": "grid", "seed": 3},
+        "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2]}},
+    }
+    experiment = _experiment(tmp_path, trainer, child=child)
+
+    run_experiment(experiment)
+
+    (study,) = _studies(experiment)
+    rows = study.get_trials(deepcopy=False)
+    assert _draw_positions(rows)[_taken(study)[0].number] == 1
+    assert [row.state for row in rows] == [optuna.trial.TrialState.COMPLETE] * 3
+    assert count_launches(launches) == 3 + 2
+
+
+def test_a_grid_grown_after_a_take_trains_every_other_cell_once(tmp_path: Path) -> None:
+    """A stop right after a take that fills the grid's last position leaves earlier positions open; growing the grid then keeps the take and trains each remaining cell, old and new, exactly once."""
+    trainer, launches = _trainer(tmp_path)
+
+    def grid(*choices: int) -> Experiment:
+        child: JsonObject = {
+            "n_trials": len(choices),
+            "sampler": {"type": "grid", "seed": 2},
+            "search_space": {"y": {"type": "categorical", "choices": list(choices)}},
+        }
+        return _experiment(tmp_path, trainer, child=child)
+
+    stop = PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+    with (
+        patch.object(phase_ops, "adopt_kept_attempts", _raise_for_phase("c", stop)),
+        pytest.raises(PhaseSweepShutdown),
+    ):
+        run_experiment(grid(0, 1, 2))
+    (stopped,) = _studies(grid(0, 1, 2))
+    assert _draw_positions(stopped.get_trials(deepcopy=False)) == {0: 2}
+
+    run_experiment(grid(0, 1, 2, 3))
+
+    (study,) = _studies(grid(0, 1, 2, 3))
+    rows = study.get_trials(deepcopy=False)
+    assert sorted(row.params["y"] for row in rows) == [0, 1, 2, 3]
+    assert sorted(_draw_positions(rows).values()) == [0, 1, 2, 3]
+    assert len(_taken(study)) == 1
+    assert count_launches(launches) == 3 + 3
 
 
 def _stderr_shape(captured: str) -> list[str]:
@@ -163,7 +241,7 @@ def test_a_take_reads_as_a_take_on_every_surface_and_a_phase_without_one_does_no
     shape = _stderr_shape(capsys.readouterr().err)
     assert "##:##:##  p  3 trials to run, 1 at a time" in shape
     assert "##:##:##  c  1 trial to run, 1 at a time, 1 taken from p" in shape
-    assert "##:##:##  c  trial 1  COMPLETE  loss 0.25  2/2  y=0  taken from p trial 1" in shape
+    assert "##:##:##  c  trial 0  COMPLETE  loss 0.25  1/2  y=0  taken from p trial 1" in shape
     (headline,) = [line for line in shape if line.startswith("Finished in ")]
     assert re.fullmatch(
         r"Finished in \d+\.\ds: 2 phases, 5 trials \(1 taken from a parent's winner\), "
@@ -182,12 +260,12 @@ def test_a_take_reads_as_a_take_on_every_surface_and_a_phase_without_one_does_no
     shown = invoke_cli(["status", str(config), "--trials"]).output
     assert "p: 3 of 3 trials, loss (lower is better)" in shown
     assert "c: 2 of 2 trials (1 taken from p), loss (lower is better)" in shown
-    assert re.search(r"\b1\s+0\.25\s+0\s+COMPLETE\s+\S+\s+p trial 1$", shown, re.MULTILINE)
+    assert re.search(r"\b0\s+0\.25\s+0\s+COMPLETE\s+\S+\s+p trial 1$", shown, re.MULTILINE)
     assert re.search(r"\btrial\s+loss\s+y\s+state\s+time\s+taken from$", shown, re.MULTILINE)
     assert shown.count("taken from") == 2
     root = _experiment_dir(experiment)
     taken_csv = list(csv.DictReader((root / "c" / "trials.csv").open(encoding="utf-8")))
-    assert {row["number"]: row["taken_from"] for row in taken_csv} == {"0": "", "1": "p trial 1"}
+    assert {row["number"]: row["taken_from"] for row in taken_csv} == {"0": "p trial 1", "1": ""}
     assert "taken_from" not in (root / "p" / "trials.csv").read_text(encoding="utf-8")
 
     capture = read_result(experiment)[0]
@@ -214,33 +292,19 @@ def test_a_take_reads_as_a_take_on_every_surface_and_a_phase_without_one_does_no
 
 
 @pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
-def test_a_take_in_the_first_slot_prints_after_the_phase_start_line_that_counts_it(
+def test_a_take_prints_after_the_phase_start_line_that_counts_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     resumed: bool,
 ) -> None:
-    """A grid child whose first slot is the take prints its opening line, then the take's trial line, then its launch; also on a run resumed after a stop just before the take was written."""
+    """A child prints its opening line, then the take's trial line, then its launch; also on a run resumed after a stop just before the take was written."""
     _wide_terminal(tmp_path, monkeypatch)
     trainer, _ = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child={"sampler": {"type": "grid", "seed": 1}})
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     if resumed:
-        write = reread_ops._write_adopted
-
-        def stop_before_take(
-            study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool
-        ) -> None:
-            if step.candidate.lender is not None:
-                raise PhaseSweepShutdown(
-                    signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ())
-                )
-            write(study, step, launch_follows=launch_follows)
-
-        with (
-            patch.object(reread_ops, "_write_adopted", stop_before_take),
-            pytest.raises(PhaseSweepShutdown),
-        ):
+        with _stop_at_take(1), pytest.raises(PhaseSweepShutdown):
             run_experiment(experiment)
         (stopped,) = _studies(experiment)
         assert not stopped.get_trials(deepcopy=False)
@@ -552,17 +616,9 @@ def test_a_shutdown_right_after_the_take_keeps_it_and_launches_only_the_rest(
     """A shutdown just after the taken row is written leaves the row, and the next run launches only the cell still missing."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child={"sampler": {"type": "grid", "seed": 1}})
-    write = reread_ops._write_adopted
-
-    def write_then_stop(
-        study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool
-    ) -> None:
-        write(study, step, launch_follows=launch_follows)
-        if step.candidate.lender is not None:
-            raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-
+    stop = PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
     with (
-        patch.object(reread_ops, "_write_adopted", write_then_stop),
+        patch.object(phase_ops, "adopt_kept_attempts", _raise_for_phase("c", stop)),
         pytest.raises(PhaseSweepShutdown),
     ):
         run_experiment(experiment)
@@ -593,19 +649,7 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
         parent={**_REPEATS, "n_trials": 6},
         child={**_REPEATS, "n_trials": 4, "sampler": child_sampler},
     )
-    write = reread_ops._write_adopted
-
-    def write_then_stop(
-        study: optuna.Study, step: reread_ops.Adopt, *, launch_follows: bool
-    ) -> None:
-        write(study, step, launch_follows=launch_follows)
-        if step.candidate.lender is not None:
-            raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-
-    with (
-        patch.object(reread_ops, "_write_adopted", write_then_stop),
-        pytest.raises(PhaseSweepShutdown),
-    ):
+    with _stop_at_take(2), pytest.raises(PhaseSweepShutdown):
         run_experiment(experiment)
     (stopped,) = _studies(experiment)
     assert len(_taken(stopped)) == 1
@@ -627,10 +671,7 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
         _environment_identity(experiment, "c", require_wandb_online=False),
     )
     assert lending is not None
-    pool, _ = reread_ops.kept_attempts(
-        experiment, experiment.phase("c"), study, (), lending=lending
-    )
-    assert pool == []
+    assert taking_ops.take_winner(experiment, experiment.phase("c"), study, (), lending) == []
 
 
 def test_an_interrupted_child_launch_reruns_alone_beside_the_take(tmp_path: Path) -> None:
@@ -825,7 +866,7 @@ def test_no_take_when_the_child_differs_or_its_sampler_cannot_lend(
 def test_seeded_random_draws_the_same_sequence_with_one_launch_fewer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Under seeded random on a discrete axis, the child's draws are those of a run that cannot take, with one launch fewer."""
+    """Under seeded random on a discrete axis, the child draws the same configuration at every draw position as a run that cannot take, with one launch fewer."""
     child: JsonObject = {
         "n_trials": 3,
         "sampler": {"type": "random", "seed": 0},
@@ -845,7 +886,11 @@ def test_seeded_random_draws_the_same_sequence_with_one_launch_fewer(
         experiment = _experiment(root, trainer, child=child, execution=tracked)
         run_experiment(experiment)
         (study,) = _studies(experiment)
-        sequences.append([row.params for row in study.get_trials(deepcopy=False)])
+        rows = study.get_trials(deepcopy=False)
+        positions = _draw_positions(rows)
+        sequences.append(
+            [row.params for row in sorted(rows, key=lambda row: positions[row.number])]
+        )
         counts.append((len(_taken(study)), count_launches(launches) - 3))
 
     assert {"y": 0} in sequences[0]

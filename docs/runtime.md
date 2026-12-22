@@ -155,10 +155,10 @@ phasesweep run  phasesweep_starter
 13:14:47  depth          trial 1  COMPLETE  eval_loss 0.613822  0.7s  2/2  model.n_layers=6
 13:14:47  depth          winner: trial 0  eval_loss 0.413822  model.n_layers=8
 13:14:47  learning_rate  1 trial to run, 1 at a time, 1 taken from depth
-13:14:47  learning_rate  trial 0  RUNNING  optimizer.lr=0.0003
-13:14:47  learning_rate  trial 0  COMPLETE  eval_loss 0.3  0.7s  1/2  optimizer.lr=0.0003
-13:14:48  learning_rate  trial 1  COMPLETE  eval_loss 0.413822  2/2  optimizer.lr=0.0001  taken from depth trial 0
-13:14:48  learning_rate  winner: trial 0  eval_loss 0.3  optimizer.lr=0.0003
+13:14:47  learning_rate  trial 0  COMPLETE  eval_loss 0.413822  1/2  optimizer.lr=0.0001  taken from depth trial 0
+13:14:47  learning_rate  trial 1  RUNNING  optimizer.lr=0.0003
+13:14:48  learning_rate  trial 1  COMPLETE  eval_loss 0.3  0.7s  2/2  optimizer.lr=0.0003
+13:14:48  learning_rate  winner: trial 1  eval_loss 0.3  optimizer.lr=0.0003
 
 Finished in 3.0s: 2 phases, 4 trials (1 taken from a parent's winner), 0 from a previous run
 
@@ -166,8 +166,8 @@ Finished in 3.0s: 2 phases, 4 trials (1 taken from a parent's winner), 0 from a 
                  winner  trial 0  eval_loss 0.413822  model.n_layers=8
                  runs/phasesweep_starter/depth/trial_00000__427a82a35fa741e9b821d63c678fb30e
   learning_rate  2 complete, 1 of them taken from a parent's winner
-                 winner  trial 0  eval_loss 0.3  optimizer.lr=0.0003
-                 runs/phasesweep_starter/learning_rate/trial_00000__1a74729fd30f4851ae3ac2cc9ab4ae74
+                 winner  trial 1  eval_loss 0.3  optimizer.lr=0.0003
+                 runs/phasesweep_starter/learning_rate/trial_00001__1a74729fd30f4851ae3ac2cc9ab4ae74
 
 Written
   runs/phasesweep_starter/generations/43ddc73d84534e679d13d41e93834d02/summary.yaml
@@ -475,7 +475,7 @@ In simulated random sweeps over three parameters with an interior optimum and no
 
 The warning is not stored; a run that replays the phase logs it again, and `show-winners` and MCP results recompute it from the ledger as `edge_advisory` over the finished trials the phase held at selection, with `edge_advisory_status` `available`, `not_at_edge`, or `unavailable` when those trials or the producing config cannot be read. Cells whose every attempt failed are reported by the [`survivorship` check](#confound-verdicts); it looks only at configurations that have trials.
 
-**Taking the parent's measurement.** A child that searches a key its parent fixed, or left in `trainer_config`, has a cell at the value the parent used, and that cell is the exact trainer input the parent's winner trained. When the child draws it, the child takes the winner's measurement instead of launching the trainer. The taken row carries the parent's value, directory and evidence, fills the slot the draw owns and counts toward `n_trials`. The packaged starter therefore trains three trials, two depths and one learning rate, and takes its fourth from the depth winner. A child takes only when all of these hold:
+**Taking the parent's measurement.** A child that searches a key its parent fixed, or left in `trainer_config`, has a cell at the value the parent used, and that cell is the exact trainer input the parent's winner trained. When the child's draws include it, the child takes the winner's measurement instead of launching the trainer. The take is written before the child's first launch, so parallel trials never wait for it. The taken row carries the parent's value, directory and evidence, keeps the [draw position](#interrupted-trials-rerun) of the draw it replaces and counts toward `n_trials`. The packaged starter therefore trains three trials, two depths and one learning rate, and takes its fourth from the depth winner. A child takes only when all of these hold:
 
 - The phase `inherits` the parent, and its sampler is `grid`, or `random` with a seed over parameters that all take countable values: categorical, int, or float with a `step`. `tpe` and `cmaes` never take, because their draws depend on the results so far.
 - Every searched key has a value in `trainer_config` or an inherited phase, and the cell lies inside the child's search space.
@@ -519,7 +519,7 @@ If the directory is missing, its symlink is unusable, or the MLflow run of an ea
 
 An in-place rerun that exits successfully can be scored from [a result an earlier attempt wrote](config.md#objective-evidence-constraints-and-gates), such as when the trainer detects its final checkpoint and exits. Its `reason:` line identifies the earlier result. See the [MLflow](mlflow.md#select-metrics-and-require-evidence) and [W&B](config.md#wb-evidence) evidence rules for tracker results. If a successful in-place rerun leaves nothing to score, the trial is interrupted and reruns from step 0 in a fresh directory without earlier tracker history. Missing evidence fails a [re-read](#correct-a-reading-setting) on the spot. Failed draws retried after a budget increase follow the same rerun rules.
 
-Every trial has a draw position. A trial that is not a rerun takes the next one, 0, 1, 2 and so on, and a rerun takes its source's. Samplers draw by position rather than trial number, so an interruption never repeats or skips a draw; a discrete space can still yield the same configuration twice. Grid and seeded random reproduce an uninterrupted run at any `n_jobs`; seeded TPE and CMA-ES do at `n_jobs: 1`, given the same trial values. [Invariant 29](invariants.md#29-a-seeded-phase-draws-by-position-so-an-interruption-never-repeats-or-skips-a-draw) gives the position contract. Grid shuffles with a fixed seed when none is set, so it reproduces unseeded too. `validate` and the dry run print each phase's capability as `resumable, reproducible` or `resumable`; on `storage: null`, where nothing resumes, as `reproducible, not resumable: in-memory storage` or `not resumable: in-memory storage`. When every phase agrees, one line such as `every phase is resumable, reproducible` replaces the per-phase lines. To have the command rerun by itself after an interruption, see [leaving a sweep unattended](#leaving-a-sweep-unattended).
+Every trial has a draw position. A trial that is not a rerun takes the next free one, 0, 1, 2 and so on, and a rerun takes its source's. A trial [taken from a parent's winner](#retry-fixed-configurations-and-grids) holds the position whose draw it replaces. Samplers draw by position rather than trial number, so an interruption never repeats or skips a draw; a discrete space can still yield the same configuration twice. Grid and seeded random reproduce an uninterrupted run at any `n_jobs`; seeded TPE and CMA-ES do at `n_jobs: 1`, given the same trial values. [Invariant 29](invariants.md#29-a-seeded-phase-draws-by-position-so-an-interruption-never-repeats-or-skips-a-draw) gives the position contract. Grid shuffles with a fixed seed when none is set, so it reproduces unseeded too. `validate` and the dry run print each phase's capability as `resumable, reproducible` or `resumable`; on `storage: null`, where nothing resumes, as `reproducible, not resumable: in-memory storage` or `not resumable: in-memory storage`. When every phase agrees, one line such as `every phase is resumable, reproducible` replaces the per-phase lines. To have the command rerun by itself after an interruption, see [leaving a sweep unattended](#leaving-a-sweep-unattended).
 
 ### Leaving a sweep unattended
 

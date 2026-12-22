@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import itertools
 import json
 import threading
 import warnings
@@ -44,6 +45,7 @@ from phasesweep.engine.grid_order import (
 )
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    DRAW_POSITION_ATTR,
     GENERATION_ID_ATTR,
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ATTR,
@@ -357,18 +359,36 @@ def published_history_issue(
     )
 
 
+def next_draw_position(positions: Mapping[int, int]) -> int:
+    """Return the draw position a study's next new draw takes: the first one no row holds.
+
+    :param Mapping[int, int] positions: The study's draw positions (:func:`_draw_positions`).
+    :return int: The position.
+    """
+    held = set(positions.values())
+    return next(position for position in itertools.count() if position not in held)
+
+
 def _draw_positions(trials: Iterable[optuna.trial.FrozenTrial]) -> dict[int, int]:
-    """Map each trial number to its draw position: the next one, or a rerun's source's.
+    """Map each trial number to its draw position: the one it recorded, a rerun's source's, or the first no earlier row holds.
 
     :param Iterable[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :raises ValueError: A rerun names a source that is not an earlier trial.
     :return dict[int, int]: Draw position by trial number.
     """
     positions: dict[int, int] = {}
+    recorded: set[int] = set()
     next_position = 0
     for trial in sorted(trials, key=lambda candidate: candidate.number):
         source = trial.user_attrs.get(RERUN_OF_ATTR)
         if source is None:
+            position = trial.user_attrs.get(DRAW_POSITION_ATTR)
+            if type(position) is int:
+                positions[trial.number] = position
+                recorded.add(position)
+                continue
+            while next_position in recorded:
+                next_position += 1
             positions[trial.number] = next_position
             next_position += 1
         elif type(source) is int and source in positions:

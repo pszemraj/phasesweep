@@ -1238,8 +1238,9 @@ def _judge_record(
     if not trials:
         return _IdentityVerdict(fingerprint, fresh, rebound_from=record["fingerprint"])
     entries = record["search_spaces"]
-    # The new space starts at the next whole repeat group.
-    drawn = len(set(_draw_positions(trials).values()))
+    # The new space starts at the next whole repeat group past every position held, so a position
+    # still open before a row placed ahead keeps the draw its own space gives it.
+    drawn = max(_draw_positions(trials).values()) + 1
     count = 1 if phase.repeats is None else len(phase.repeats.values)
     first = -(-drawn // count) * count
     base = entries[:-1] if len(entries) > 1 and first <= entries[-1]["first_position"] else entries

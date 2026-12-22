@@ -251,6 +251,10 @@ _TRIAL_OUTCOMES = frozenset({"success", "failure", "interrupted", "fatal"})
 # adopted from another study of the phase it names the row of this study the adopted attempt
 # reruns, never a row of the study that launched it.
 RERUN_OF_ATTR = "phasesweep_rerun_of"
+# On a row added ahead of its turn: the draw position it fills, which later draws skip. A child takes
+# its parent's winner before its first launch, wherever its own order draws that configuration, so
+# parallel launches never wait for the draw to come up.
+DRAW_POSITION_ATTR = "phasesweep_draw_position"
 # Durable boundary established when the operator explicitly raises n_trials
 # after an abort. Outcomes through this sequence belong to the aborted attempt;
 # later failures form the new recovery streak.

@@ -973,6 +973,7 @@ def write_xy_trainer(
     fail_y: float | None = None,
     hold_x: float | None = None,
     hold_y: float | None = None,
+    meet_y: int | None = None,
 ) -> tuple[Path, Path]:
     """Drop a trainer that logs each launch's ``x y seed`` and writes ``loss`` and ``loss2`` for them.
 
@@ -983,6 +984,7 @@ def write_xy_trainer(
     :param float | None fail_y: A y whose launches exit 1, defaults to none.
     :param float | None hold_x: An x whose first launch announces itself in ``started`` and waits a minute, defaults to none.
     :param float | None hold_y: The same for a y, defaults to none.
+    :param int | None meet_y: Launches with a nonzero y that must have started before any of them finishes; one left waiting 20 seconds exits 1, defaults to none.
     :return tuple[Path, Path]: The trainer script and its launch log.
     """
     launches = tmp_path / "launches.txt"
@@ -1006,6 +1008,14 @@ def write_xy_trainer(
         if held and not Path({str(started)!r}).exists():
             {announce_start(started)}
             time.sleep(60)
+        deadline = time.monotonic() + 20
+        while args.y and {meet_y!r}:
+            lines = Path({str(launches)!r}).read_text().splitlines()
+            if sum(line.split()[1] != "0.0" for line in lines) >= {meet_y!r}:
+                break
+            if time.monotonic() > deadline:
+                sys.exit(1)
+            time.sleep(0.05)
         loss = (args.x - 2.5) ** 2 + args.y + 0.01 * args.seed
         Path(args.out).write_text(json.dumps({{"loss": loss, "loss2": 2 * loss}}))
         """,

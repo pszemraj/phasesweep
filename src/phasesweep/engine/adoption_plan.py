@@ -30,7 +30,6 @@ from phasesweep.engine.reread import (
     Adopt,
     Adoption,
     Launch,
-    Lending,
     _compatible_studies,
     _partial_replay,
     _replay_walk,
@@ -50,6 +49,7 @@ from phasesweep.engine.state import (
     _trial_interrupted,
 )
 from phasesweep.engine.study_policy import _load_phase_policy_state, _standing_abort
+from phasesweep.engine.taking import Lending, take_winner
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import plural
 
@@ -58,6 +58,9 @@ from phasesweep.runtime.terminal import plural
 class AdoptionPlan:
     """What adoption would do to a study, projected without reading evidence or writing."""
 
+    #: Rows taken from an inherited parent's winner before anything else, and that parent.
+    taken: int
+    lender: str | None
     #: Rows adopted before the first launch, by kind.
     adoption: Adoption
     #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
@@ -124,7 +127,7 @@ def plan_adoption(
     others: Sequence[optuna.Study],
     *,
     study_name: str,
-    lending: Lending | None,
+    lending: Lending | None = None,
 ) -> AdoptionPlan | None:
     """Project adoption for a read that writes nothing: dry run, preflight, ``validate``, status.
 
@@ -138,7 +141,8 @@ def plan_adoption(
     :param optuna.Study | None study: The addressed study as captured, or ``None`` if absent.
     :param Sequence[optuna.Study] others: The phase's studies.
     :param str study_name: The addressed study's name.
-    :param Lending | None lending: An inherited parent's winner the phase's draws can take.
+    :param Lending | None lending: An inherited parent's winner the phase's draws can take,
+        defaults to None.
     :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
     :return AdoptionPlan | None: The projection, or ``None`` when no compatible study exists
         and nothing is lent.
@@ -182,7 +186,9 @@ def plan_adoption(
         mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
         if lending is None and not _compatible_studies(experiment, phase, mirror, others):
             return None
-        pool, draws = kept_attempts(experiment, phase, mirror, others, lending=lending)
+        # The run takes its parent's winner before it adopts or launches anything.
+        taken = len(take_winner(experiment, phase, mirror, others, lending))
+        pool, draws = kept_attempts(experiment, phase, mirror, others)
         _, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
         if not retired:
             # The run adopts nothing past an abort the config does not retire.
@@ -283,6 +289,8 @@ def plan_adoption(
         (failed, _, failed_run, checked, high, high_retries, _),
     ) = projections
     return AdoptionPlan(
+        taken=taken,
+        lender=None if lending is None else lending.lender,
         adoption=adoption,
         # A re-read in either projection is pending.
         whole_run=max(measured_run, failed_run, key=lambda run: run.rereads),
@@ -452,7 +460,7 @@ def addressed_adoption(
         if phase_study_name(experiment, phase, inherited) != study_name:
             continue
         plan = plan_adoption(
-            experiment, phase, inherited, addressed, studies, study_name=study_name, lending=None
+            experiment, phase, inherited, addressed, studies, study_name=study_name
         )
         if plan is None:
             return None

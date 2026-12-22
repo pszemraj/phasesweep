@@ -702,7 +702,6 @@ def _validate_recorded_adoption_target(
         study,
         siblings,
         study_name=study.study_name,
-        lending=None,
     )
     _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
     return plan

@@ -45,10 +45,10 @@ depth: 2 of 2 trials, eval_loss (lower is better)
 
 learning_rate: 2 of 2 trials (1 taken from depth), eval_loss (lower is better)
           trial  eval_loss  optimizer.lr  state     time  taken from
-              1   0.413822        0.0001  COMPLETE  0.5s  depth trial 0
-  winner      0        0.3        0.0003  COMPLETE  0.5s  -
-  winner trial 0 directory:
-    runs/phasesweep_starter/learning_rate/trial_00000__e762c86f3ffa4f6a95bcfc07fc77388b
+              0   0.413822        0.0001  COMPLETE  0.5s  depth trial 0
+  winner      1        0.3        0.0003  COMPLETE  0.5s  -
+  winner trial 1 directory:
+    runs/phasesweep_starter/learning_rate/trial_00001__e762c86f3ffa4f6a95bcfc07fc77388b
 ```
 
 The depth winner's `model.n_layers: 8` becomes a fixed input to every learning-rate trial: phases inherit parameter values, not weights. The complete [starter YAML](https://github.com/pszemraj/phasesweep/blob/main/src/phasesweep/templates/starter.yaml) and [phase composition guide](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#phase-composition) explain the configuration and its tradeoffs.

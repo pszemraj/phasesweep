@@ -323,7 +323,12 @@ def _addressed_study(
         )
     if plan is not None:
         remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-        if plan.whole_run.total or plan.partial or plan.launches != (remaining, remaining):
+        if (
+            plan.taken
+            or plan.whole_run.total
+            or plan.partial
+            or plan.launches != (remaining, remaining)
+        ):
             return name, study, plan
     if not trials:
         note = new_study_note(
@@ -363,9 +368,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
         )
         name = phase_study_name(experiment, phase, {})
         study = study_named(projected.studies, name)
-        plan = plan_adoption(
-            experiment, phase, {}, study, projected.studies, study_name=name, lending=None
-        )
+        plan = plan_adoption(experiment, phase, {}, study, projected.studies, study_name=name)
         judged = study if plan is None else plan.failed
         trials = [] if judged is None else judged.get_trials(deepcopy=False)
         refusal = trial_target_refusal(
@@ -644,8 +647,7 @@ def _preview_adoption(
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
-    taken, lender = plan.whole_run.taken, plan.whole_run.lender
-    if plan.whole_run.total - taken:
+    if plan.whole_run.total:
         # The note names every kept row the run adopts, between launches too; the verdict counts
         # the rows taken from a parent's winner.
         reading = plan.whole_run.changed_reading(reading_settings(experiment, phase))
@@ -729,7 +731,7 @@ def _preview_adoption(
                 )
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    if plan.adoption.carried or plan.adoption.taken:
+    if plan.adoption.carried or plan.taken:
         try:
             _validate_selection_evidence(
                 experiment,
@@ -743,10 +745,10 @@ def _preview_adoption(
             log.warning(PhaseWarning(phase.name, f"is refused if every re-read fails: {exc}"))
     elif source is not None and source.get_trials(deepcopy=False):
         _validate_selection_evidence(experiment, {phase.name: source}, note_pruned=True)
-    if taken and not plan.partial and high_or_unknown == 0:
-        out.verdict = _launch_verdict(0, 0, finished - plan.adoption.taken, taken, lender)
+    if plan.taken and not plan.partial and high_or_unknown == 0:
+        out.verdict = _launch_verdict(0, 0, finished - plan.taken, plan.taken, plan.lender)
         winner = _placeholder_winner(phase, inherited_winners)
-        return PhasePreview(winner=winner, launches=0, reruns=0, taken=taken)
+        return PhasePreview(winner=winner, launches=0, reruns=0, taken=plan.taken)
     if plan.partial or high_or_unknown == 0:
         reached = (
             f"accepted a partial result at {finished} of {phase.n_trials} trials"
@@ -771,11 +773,11 @@ def _preview_adoption(
             inherited_winners,
             low,
             reruns,
-            finished - plan.adoption.taken,
+            finished - plan.taken,
             out,
             conditional_reruns=max(0, upper - low),
-            taken=taken,
-            lender=lender,
+            taken=plan.taken,
+            lender=plan.lender,
         )
     out.verdict = (
         f"would launch at least {plural(low, 'trial')} to fill the target"

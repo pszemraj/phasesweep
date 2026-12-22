@@ -78,7 +78,6 @@ from phasesweep.engine.reread import (
     adoption_identity,
     launch_batch,
     next_slot,
-    takes_ahead,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -132,7 +131,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_schema,
     warn_unset_listed,
 )
-from phasesweep.engine.taking import lent_attempts
+from phasesweep.engine.taking import lent_attempts, log_takes, take_winner
 from phasesweep.engine.trial import (
     _STOPPED_BY_PHASESWEEP,
     EnvironmentIdentity,
@@ -1270,8 +1269,8 @@ def _run_phase(
         if phase.inherits and next_slot(study, phase) is not None
         else None
     )
-    # The phase's start line counts these takes, so their trial lines print after it.
-    first = adopt_kept_attempts(
+    takes = take_winner(experiment, phase, study, others, lending)
+    adopt_kept_attempts(
         experiment,
         phase,
         study,
@@ -1279,8 +1278,6 @@ def _run_phase(
         deadline,
         generation.generation_id,
         launched_under=None,
-        lending=lending,
-        hold_take_lines=True,
     )
     resumed = _judge_recorded_phase(
         experiment,
@@ -1302,7 +1299,7 @@ def _run_phase(
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
     if isinstance(resumed, Winner):
-        first.print_take_lines()
+        log_takes(experiment, phase, study, takes)
         return resumed
     resume = resumed
 
@@ -1310,24 +1307,19 @@ def _run_phase(
     finished = len(_finished_trials(trials))
     remaining = max(0, _trial_target(phase, trials) - finished)
     reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
-    # A slot a parent's winner fills after a launch trains nothing, so it is not a trial to run.
     taken = Counter(taken_rows(study).values())
-    trained = finished - sum(taken.values())
-    ahead = (
-        takes_ahead(experiment, phase, study, others, lending=lending) if remaining else Counter()
-    )
     report.info(
         phase_start(
             experiment,
             phase,
-            finished=trained,
-            remaining=remaining - sum(ahead.values()),
+            finished=finished - sum(taken.values()),
+            remaining=remaining,
             reruns=reruns,
             study=None,
-            taken=taken + ahead,
+            taken=taken,
         )
     )
-    first.print_take_lines()
+    log_takes(experiment, phase, study, takes)
 
     if remaining == 0:
         return _replay_met_target(
@@ -1410,7 +1402,7 @@ def _run_phase(
                 while True:
                     _log_reruns(experiment, phase, study, recorded_reruns, explain=explain_reruns)
                     settled_before = _settled_trial_count(study)
-                    batch = launch_batch(experiment, phase, study, others, lending=lending)
+                    batch = launch_batch(experiment, phase, study, others)
                     bounded = batch < remaining
                     with defer_parallel_shutdown_exit(phase.n_jobs):
                         study.optimize(
@@ -1447,8 +1439,6 @@ def _run_phase(
                             deadline,
                             generation_id,
                             launched_under=run.environment_identity,
-                            lending=lending,
-                            hold_take_lines=False,
                         )
                         if between.total:
                             _validate_selection_evidence(
