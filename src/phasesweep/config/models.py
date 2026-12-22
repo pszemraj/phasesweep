@@ -45,7 +45,9 @@ from phasesweep.config.search import (
     _numeric_spellings,
     _placeholder_values_for,
     _validate_sampler_search_space,
+    draws_discrete_cells,
     phase_draws,
+    respelled_number,
     sampler_search_space,
     space_contains,
 )
@@ -319,9 +321,9 @@ def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObjec
 
 
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
-    """Warn per phase about searched keys whose space excludes a stable value its inherited phases ran at.
+    """Warn per phase about searched keys whose space excludes a stable value its inherited phases ran at, or draws it as the other number type.
 
-    A parent's repeat key took several values even if its winner exports none of them.
+    A parent's repeat key took several values even if its winner exports none of them. An integer and an equal float reach the trainer as different text, so the phase trains that value again; a stepped range is judged only where the phase could otherwise take its parent's measurement.
 
     :param Experiment experiment: Loaded experiment.
     :return Iterator[str]: One sentence per phase naming every such key.
@@ -332,10 +334,28 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             for parent in phase.inherits
             if (repeats := experiment.phase(parent).repeats) is not None
         }
-        missed = {
+        ran_at = {
             key: value
             for key, value in inherited_baselines(experiment, phase, layer).items()
-            if key not in repeated and not space_contains(phase.search_space[key], value)
+            if key not in repeated
+        }
+        respelled = [
+            f"{key} draws {drawn} where its inherited phases ran at {value}"
+            for key, value in ran_at.items()
+            if (drawn := respelled_number(phase.search_space[key], value)) is not None
+            and (draws_discrete_cells(phase) or not space_contains(phase.search_space[key], value))
+        ]
+        if respelled:
+            yield (
+                f"Phase {phase.name!r}: search_space {' and '.join(respelled)}. A trainer can read "
+                "an integer and a float differently, so that value trains again; write the number "
+                "the same way in both."
+            )
+        missed = {
+            key: value
+            for key, value in ran_at.items()
+            if not space_contains(phase.search_space[key], value)
+            and respelled_number(phase.search_space[key], value) is None
         }
         if missed:
             keys = " and ".join(

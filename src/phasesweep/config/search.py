@@ -167,6 +167,27 @@ def space_contains(param: SearchParam, value: object) -> bool:
     )
 
 
+def respelled_number(param: SearchParam, value: object) -> int | float | None:
+    """Return the equal number of the other type that a search parameter draws for ``value``: ``0.0`` for ``0``, or the reverse.
+
+    :param SearchParam param: A searched parameter.
+    :param object value: The value to look for.
+    :return int | float | None: The number as drawn, or ``None`` when ``value`` is drawn as it is written or not at all.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if isinstance(param, CategoricalParam):
+        drawn = [
+            choice
+            for choice in param.choices
+            if isinstance(choice, int | float) and not isinstance(choice, bool) and choice == value
+        ]
+    else:
+        number = int if isinstance(param, IntParam) else float
+        drawn = [number(value)] if param.step is not None and space_contains(param, value) else []
+    return next((other for other in drawn if type(other) is not type(value)), None)
+
+
 class Repeats(_Frozen):
     """Run every configuration once per repeat value and rank it by a reducer over them."""
 

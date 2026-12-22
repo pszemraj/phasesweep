@@ -215,6 +215,34 @@ def test_a_space_without_the_inherited_value_warns(
 
 
 @pytest.mark.parametrize(
+    ("space", "baseline", "drawn"),
+    [
+        ({"type": "categorical", "choices": [0.0, 0.1]}, 0, "0.0"),
+        ({"type": "float", "low": 0.0, "high": 0.2, "step": 0.1}, 0, "0.0"),
+        ({"type": "int", "low": 2, "high": 8, "step": 2}, 4.0, "4"),
+    ],
+    ids=["choice", "stepped-float", "int-range"],
+)
+def test_a_grid_that_draws_the_inherited_number_as_another_type_names_both_spellings(
+    tmp_path: Path, space: dict[str, object], baseline: float, drawn: str
+) -> None:
+    """The phase retrains what its parent measured, since the trainer gets other text. The warning shows both spellings and never says to add the value, which a choice list holding its equal refuses. A sampler that never takes stays silent over a range holding the number."""
+    phases = _chained({"lr": space})
+    phases[1] |= {"sampler": {"type": "grid"}, "n_trials": 2, "allow_partial_grid": True}
+
+    (warning,) = _warnings(tmp_path, trainer_config={"lr": baseline}, phases=phases)
+
+    assert warning == (
+        f"Phase 'b': search_space lr draws {drawn} where its inherited phases ran at {baseline}. "
+        "A trainer can read an integer and a float differently, so that value trains again; write "
+        "the number the same way in both."
+    )
+    if space["type"] != "categorical":
+        phases[1] |= {"sampler": {"type": "tpe", "seed": 0}, "allow_partial_grid": False}
+        assert _warnings(tmp_path, trainer_config={"lr": baseline}, phases=phases) == []
+
+
+@pytest.mark.parametrize(
     ("phases", "trainer_config"),
     [
         (
