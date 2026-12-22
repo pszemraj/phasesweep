@@ -58,7 +58,7 @@ metric: object (required)
 # Phases run in declared order, and a failed phase ends the run before later phases start.
 # Which value a trainer key gets, lowest to highest: trainer_config, an inherited value, then the phase's own fixed_overrides, search_space or repeats.key.
 # A key may appear in one of fixed_overrides, search_space and repeats.key only, and no key across them and inherited keys may be a dotted prefix of another.
-# A key parents export with different origins must be fixed in fixed_overrides or be repeats.key. A key an inherited phase sampled cannot be searched again.
+# If parents supply a key from different origins, resolve it with fixed_overrides or repeats.key. A key inherited as a sampled value cannot be searched again.
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
 # grid needs a step on every float parameter, no log parameter and at most 4096 combinations, repeat values included, even with allow_partial_grid.
 # On storage null a grid's n_trials is at most the grid size, and a fixed configuration (empty search_space, no repeats) needs n_trials 1.
