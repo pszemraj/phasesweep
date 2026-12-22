@@ -1175,7 +1175,8 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         )
     current_policy_state = _load_phase_policy_state(study, experiment)
     recorded_abort = current_policy_state.abort
-    if accepted_partial_timeout:
+    # With nothing to select, no result was accepted, so a rerun continues the phase.
+    if accepted_partial_timeout and rank_study(study, experiment, phase).members:
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
         _record_accepted_partial_decision(
             study,

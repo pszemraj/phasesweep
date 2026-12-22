@@ -28,15 +28,18 @@ from tests.conftest import (
     addressed_phase_study,
     announce_start,
     cli_refusal_text,
+    count_launches,
     cut_trial_at_phase_deadline,
     killed_while_training,
     make_experiment,
     make_trial_context,
+    parent_child_experiment,
     phase_study,
     phase_trials,
     write_flaky_trainer,
     write_trainer,
     write_trial_zero_trainer,
+    write_xy_trainer,
 )
 
 
@@ -318,6 +321,25 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
     assert completion["measured_trials"] == 1
     assert completion["finished_trials"] == 1
     assert completion["incomplete"] is True
+
+
+@pytest.mark.integration
+def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The opt-in accepts an incomplete phase that has a winner. A deadline that cuts the first trial leaves none, so the run stops as a timeout and the same command then runs the whole phase."""
+    trainer, launches = write_xy_trainer(tmp_path, hold_x=4.0)
+    limits: JsonObject = {"timeout_seconds_per_phase": 8.0, "allow_incomplete_on_timeout": True}
+    experiment = parent_child_experiment(tmp_path, trainer, parent=limits, parent_only=True)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=0, started=tmp_path / "started")
+
+    with pytest.raises(PhaseTimeoutError, match="before any trial completed"):
+        run_experiment(experiment)
+    assert killed_while_training(cut)
+
+    completion = run_experiment(experiment)["p"].completion
+    assert (completion["finished_trials"], completion["incomplete"]) == (3, False)
+    assert count_launches(launches) == 1 + 3
 
 
 @pytest.mark.parametrize("feasible", [True, False], ids=["feasible", "outside-bound"])
