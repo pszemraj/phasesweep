@@ -338,8 +338,7 @@ def rerun_directory_reuse(
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
     :param Sequence[int] reruns: Trial numbers of reruns about to launch.
     :param Path root: The artifact root where the tree is now.
-    :param Container[str] elsewhere: The study's failed attempts that trained under another
-        environment, whose directories no rerun continues.
+    :param Container[str] elsewhere: Failed attempts to skip when choosing a directory.
     :return tuple[list[tuple[int, str]], list[int]]: ``(rerun, directory name)`` for each rerun
         whose directory holds a finished attempt's model, and the reruns that continue an
         earlier attempt's directory.
@@ -540,9 +539,9 @@ def _rerun_directory_sources(
     """Yield earlier attempts in the same directory back to its opener, stopping at one that left nothing to score.
 
     A launch never continues a directory another phase trained in, such as that of a row taken
-    from a parent's winner whose later re-read failed, so the retry opens its own. It skips a failed
-    attempt that trained under another environment, in a directory of its own, and continues the
-    latest one before it.
+    from a parent's winner whose later re-read failed, so the retry opens its own. The environment
+    selects the latest compatible attempt. Its directory can have an older opener that tracked a
+    name a later attempt passed through, so only the directory name matters from there back.
 
     :param Mapping[int, FrozenTrial] trials: The study's trials by number.
     :param FrozenTrial trial: A trial about to launch or one that recorded its directory.
@@ -560,7 +559,7 @@ def _rerun_directory_sources(
             return
         if index and launching_in is not None and taken_from(launching_in, current) is not None:
             return
-        if index and current.user_attrs.get(ATTEMPT_ID_ATTR) in elsewhere:
+        if index and directory is None and current.user_attrs.get(ATTEMPT_ID_ATTR) in elsewhere:
             continue
         try:
             recorded = _recorded_trial_dir(current)
@@ -568,9 +567,9 @@ def _rerun_directory_sources(
             raise _unusable_directory_error(current, exc) from exc
         if recorded is None:
             continue
-        directory = directory or recorded.name
-        # A retry that skipped an attempt continues the directory of one before it.
-        if recorded.name != directory:
+        if directory is None:
+            directory = recorded.name
+        elif recorded.name != directory:
             continue
         if index:
             yield current

@@ -1500,7 +1500,8 @@ def same_cohort(
 def attempts_elsewhere(study: optuna.Study, current: EnvironmentIdentity) -> frozenset[str]:
     """Name a study's failed attempts that trained under another environment than this run launches with.
 
-    Their directories can hold a checkpoint trained on other values, so no retry continues one.
+    A retry skips them when choosing a checkpoint. An eligible attempt can still share its
+    directory with one of them if the set of tracked names changed.
 
     :param optuna.Study study: The study about to launch retries.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.

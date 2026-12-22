@@ -736,6 +736,46 @@ def test_a_retry_back_in_the_first_environment_continues_past_one_from_the_wrong
     assert last == first != wrong
 
 
+def test_a_retry_follows_the_shared_directory_back_to_its_opener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Moving a display setting to pass-through and then dropping it preserves all three attempts' progress in one directory."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import json, sys
+        from pathlib import Path
+        out = Path(sys.argv[sys.argv.index("--out") + 1])
+        checkpoint = out.parent / "step"
+        step = int(checkpoint.read_text()) + 1 if checkpoint.exists() else 1
+        checkpoint.write_text(str(step))
+        if step < 3:
+            sys.exit(1)
+        out.write_text(json.dumps({"loss": step}))
+        """,
+    )
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("TQDM_DISABLE", "1")
+    for n_trials, context in enumerate(
+        (
+            ExecutionContext(inherit_env=["TQDM_DISABLE"]),
+            ExecutionContext(passthrough_env=["TQDM_DISABLE"]),
+        ),
+        start=1,
+    ):
+        experiment = _one_cell(tmp_path, trainer, n_trials).model_copy(
+            update={"execution": context}
+        )
+        with pytest.raises(PhaseSweepError, match="No completed trials"):
+            run_experiment(experiment)
+
+    final = _one_cell(tmp_path, trainer, 3).model_copy(update={"execution": ExecutionContext()})
+    winner = run_experiment(final)["p"]
+    assert (winner.trial_number, winner.metric) == (2, 3)
+    assert run_experiment(final)["p"].attempt_id == winner.attempt_id
+    assert len({row.user_attrs[TRIAL_DIR_ATTR] for row in phase_trials(final, "p")}) == 1
+
+
 def test_an_accepted_partial_result_replays_every_time_under_another_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
