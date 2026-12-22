@@ -143,12 +143,14 @@ def taken_labels(
     :return dict[int, str]: ``<phase> trial <n>`` by the row's trial number, only the phase when
         no loaded study holds the producing row; empty when the study holds no taken row.
     """
-    from phasesweep.engine.ledger import producer_studies_for
+    from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
 
     taken = taken_rows(study)
     if not taken:
         return {}
-    producers = producing_attempts(producer_studies_for(study, phase_studies), root=root)
+    if phase_studies is None:
+        phase_studies = phase_studies_for(study)
+    producers = producing_attempts(producer_studies_for(phase_studies), root=root)
     labels = {}
     for trial in study.get_trials(deepcopy=False):
         if trial.number not in taken:

@@ -656,27 +656,14 @@ def parent_studies_for(studies: Sequence[optuna.Study]) -> tuple[optuna.Study, .
     )
 
 
-def producer_studies_for(
-    study: optuna.Study, phase_studies: Sequence[optuna.Study] | None = None
-) -> tuple[optuna.Study, ...]:
-    """Load the studies that can hold the producing row of each attempt a study holds.
+def producer_studies_for(studies: Sequence[optuna.Study]) -> tuple[optuna.Study, ...]:
+    """Add to a phase's studies those of the phases its taken rows were trained in, so every row's producing row is among them.
 
-    Those are the studies of the study's phase and the parents' (:func:`parent_studies_for`), from
-    the storage that holds it.
-
-    :param optuna.Study study: A phase study, live or captured.
-    :param Sequence[optuna.Study] | None phase_studies: The phase's studies, ``study`` among
-        them, when the caller holds them, defaults to those stored beside ``study``.
+    :param Sequence[optuna.Study] studies: The phase's studies (:func:`phase_studies_for` loads them from one), live or captured.
     :raises StudyStorageUnavailableError: The storage could not be read.
-    :return tuple[optuna.Study, ...]: The phase's studies, then the other phases' studies.
+    :return tuple[optuna.Study, ...]: The phase's studies, then the parents' (:func:`parent_studies_for`).
     """
-    if phase_studies is not None:
-        own = tuple(phase_studies)
-    elif (owner := _study_phase(study.study_name)) is None:
-        return (study,)
-    else:
-        own = studies_of_phase(study._storage, *owner, addressed=study)
-    return (*own, *parent_studies_for(own))
+    return (*studies, *parent_studies_for(studies))
 
 
 def studies_taking_from(study: optuna.Study) -> list[optuna.Study]:
@@ -871,9 +858,7 @@ def phase_trial_stats(
         reruns=_interrupted_reruns(
             trials,
             producers=(
-                producing_attempts((*studies, *parent_studies_for(studies)), root=root)
-                if taken
-                else producers
+                producing_attempts(producer_studies_for(studies), root=root) if taken else producers
             ),
             root=root,
         ),

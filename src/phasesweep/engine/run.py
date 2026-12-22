@@ -598,9 +598,7 @@ def _phase_counts(
         study = study_named(studies, study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         root = path_ops._experiment_dir(experiment)
-        producers = producing_attempts(
-            (*studies, *ledger_ops.parent_studies_for(studies)), root=root
-        )
+        producers = producing_attempts(ledger_ops.producer_studies_for(studies), root=root)
         for warning in reused_checkpoint_warnings(producers, standing, root):
             log.warning(PhaseWarning(phase.name, warning))
     except (PhaseSweepError, OSError) as exc:

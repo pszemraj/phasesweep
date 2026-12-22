@@ -1010,7 +1010,7 @@ def _evidence_reader(
     # A copy of a parent's winner is produced by the parent's row, in the parent's studies.
     attempts = producing_attempts(
         producer_studies_for(
-            study, (study, *(other for other in others if other.study_name != study.study_name))
+            (study, *(other for other in others if other.study_name != study.study_name))
         ),
         root=root,
     )

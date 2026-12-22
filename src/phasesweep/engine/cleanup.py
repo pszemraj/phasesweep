@@ -27,7 +27,7 @@ from phasesweep.engine.attempts import (
     _trial_attempt,
 )
 from phasesweep.engine.errors import StudyStorageUnavailableError
-from phasesweep.engine.ledger import copy_studies_for_recovery, parent_studies_for
+from phasesweep.engine.ledger import copy_studies_for_recovery, producer_studies_for
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -98,7 +98,7 @@ def project_stale_trials(
 
     # A row taken from a parent's winner is verified against the study that trained it, so the
     # copy holds that study too; only the phase's own rows are settled and returned.
-    projected = copy_studies_for_recovery((*studies, *parent_studies_for(studies)))[: len(studies)]
+    projected = copy_studies_for_recovery(producer_studies_for(studies))[: len(studies)]
     evidence_pending = False
     for mirror in projected:
         if mirror.study_name not in running:

@@ -32,7 +32,7 @@ from phasesweep.engine.evidence import (
 )
 from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.inherited_measurement import measured_inheritance
-from phasesweep.engine.ledger import producer_studies_for
+from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
 from phasesweep.engine.optuna import (
     _draw_positions,
     _grid_axis_kind,
@@ -842,7 +842,7 @@ def _ranked_code_sources(
     if len(ranked) < 2 or not reruns:
         return sources
     by_number = {trial.number: trial for trial in trials}
-    attempts = producing_attempts(producer_studies_for(study), root=root)
+    attempts = producing_attempts(producer_studies_for(phase_studies_for(study)), root=root)
     launches = directory_launches(attempts, root)
     for trial in reruns:
         # A malformed ancestor must not turn a code revision advisory into a refusal.

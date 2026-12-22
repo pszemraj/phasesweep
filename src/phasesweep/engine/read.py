@@ -50,8 +50,8 @@ from phasesweep.engine.growth import recorded_growth
 from phasesweep.engine.ledger import (
     ValidatedLedger,
     log_storage_read_failure,
-    parent_studies_for,
     phase_trial_stats,
+    producer_studies_for,
     read_every_phase_study,
     refuse_missing_tree,
     resolved_ledger_path,
@@ -670,7 +670,7 @@ def phase_winner_view(
     study = study_named(studies, winner.study_name)
     trials = None if study is None else study.get_trials(deepcopy=False)
     root = _experiment_dir(experiment)
-    producers = producing_attempts((*studies, *parent_studies_for(studies)), root=root)
+    producers = producing_attempts(producer_studies_for(studies), root=root)
     standing = _winning_trials(
         winner.trial_number,
         None if winner.source is None else winner.source.attempt_id,
@@ -1774,7 +1774,7 @@ def _trial_table(
         reruns=_interrupted_reruns(
             trials,
             standing,
-            producers=producing_attempts((*studies, *parent_studies_for(studies)), root=root),
+            producers=producing_attempts(producer_studies_for(studies), root=root),
             root=root,
         ),
         code_states=tuple(code_groups) if len(code_groups) > 1 else (),
