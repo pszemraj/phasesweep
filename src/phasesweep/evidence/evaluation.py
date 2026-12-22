@@ -1517,7 +1517,9 @@ def _file_gate(
     except (TrialPathError, StaleEvidenceError) as exc:
         return GateResult(gate.type, False, str(exc))
     except FileNotFoundError:
-        return GateResult(gate.type, False, f"{gate.path} is missing", nothing_to_score=ctx.reused)
+        gone = _missing_file_step(ctx, "")
+        detail = f"{gate.path} is missing" + (f": {gone}" if gone else "")
+        return GateResult(gate.type, False, detail, nothing_to_score=ctx.reused)
     except OSError as exc:
         return GateResult(gate.type, False, f"could not read {gate.path}: {exc}")
     if isinstance(gate, RequiredFileGate):

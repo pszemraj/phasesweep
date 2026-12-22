@@ -743,7 +743,7 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
         if trial.state == optuna.trial.TrialState.FAIL
     }
     assert set(failed) == {trial.number for trial in losers}
-    assert all("ckpt.bin is missing" in reason for reason in failed.values())
+    assert all("is missing: the trial directory is gone" in text for text in failed.values())
 
     loser = min(losers, key=lambda trial: float(trial.value or 0))
     bounded = experiment.model_copy(
