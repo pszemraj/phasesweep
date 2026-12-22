@@ -67,7 +67,13 @@ from phasesweep.engine.optuna import (
     _trial_target,
     taken_rows,
 )
-from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trials_csv_path
+from phasesweep.engine.paths import (
+    _attempt_dir,
+    _experiment_dir,
+    _phase_dir,
+    _trial_dir_reference,
+    _trials_csv_path,
+)
 from phasesweep.engine.progress import (
     _log_reruns,
     _log_trial_start,
@@ -601,7 +607,7 @@ def _keep_earlier_attempt_files(
             run.shared_measurements = _shared_measurements(
                 (*run.other_studies, *studies_taking_from(run.study))
             )
-        shared = run.shared_measurements.get(trial_dir.name, _SharedFiles())
+        shared = run.shared_measurements.get(_trial_dir_reference(trial_dir), _SharedFiles())
     recorded = set(shared.measurements)
     for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:
         producing = attempts[launch.attempt_id].trial

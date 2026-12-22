@@ -610,7 +610,7 @@ def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
 def _phase_plan(
     experiment: Experiment,
     phase: Phase,
-    studies: Sequence[optuna.Study],
+    measurements: Mapping[str, _SharedFiles],
     rows: Mapping[str, _PhaseRows],
     winners: Mapping[str, str],
     kept_links: set[Path],
@@ -620,7 +620,7 @@ def _phase_plan(
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
-    :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
+    :param Mapping[str, _SharedFiles] measurements: What every phase read from each directory.
     :param Mapping[str, _PhaseRows] rows: What the rows of every phase that can need a directory say (:func:`_read_rows`), this phase's among them, so a directory another phase's study needs is kept.
     :param Mapping[str, str] winners: Generation of a winner record naming each directory, by its
         ``<phase>/<name>`` reference.
@@ -631,7 +631,6 @@ def _phase_plan(
     phase_dir = _phase_dir(experiment, phase.name)
     found = rows[phase.name]
     kept_for = _kept_directories(rows)
-    measurements = _shared_measurements(studies)
     launches_by_directory = directory_launches(found.attempts, _experiment_dir(experiment))
     saved_values = {
         path.relative
@@ -669,7 +668,7 @@ def _phase_plan(
             continue
         complete = [row for row in named if row.state == optuna.trial.TrialState.COMPLETE]
         shown = complete[-1] if complete else named[-1]
-        shared = measurements.get(name, _SharedFiles())
+        shared = measurements.get(reference, _SharedFiles())
         measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
         # A later launch here may have rewritten an earlier measured attempt's files, so each
         # attempt keeps those its re-read would still take as its own.
@@ -946,12 +945,16 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
                         _trial_dir_reference(_required_trial_dir(trial)),
                         "phase omitted from the config",
                     )
+    # A child can add a gate on a file its parent never read, then stop selecting the row.
+    measurements = _shared_measurements(
+        study for readings in studies.values() for study in readings
+    )
     kept_links: set[Path] = set()
     phases = tuple(
         _phase_plan(
             experiment,
             phase,
-            studies[phase.name],
+            measurements,
             rows,
             winners,
             kept_links,

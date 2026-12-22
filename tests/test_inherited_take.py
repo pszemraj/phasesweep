@@ -68,7 +68,6 @@ _FILE: JsonObject = {"type": "required_file", "path": "r.json"}
 _BOUND: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 100.0}
 #: A parent gated on both, whose child need not repeat its gates to take its winner.
 _GATED: JsonObject = {"gates": [_FILE, _BOUND]}
-_ADOPT = phase_ops.adopt_kept_attempts
 
 
 def _studies(experiment: Experiment, phase: str = "c") -> tuple[optuna.Study, ...]:
@@ -87,15 +86,17 @@ def _taken(study: optuna.Study, lender: str = "p") -> list[optuna.trial.FrozenTr
     ]
 
 
-def _raise_for_phase(phase: str, error: BaseException) -> Callable[..., object]:
-    """Stand in for kept-attempt adoption, which follows a phase's takes, and raise in one phase."""
+def _interrupt_after_take(experiment: Experiment) -> None:
+    """Interrupt the child after it takes a row, before it adopts or launches anything."""
+    original = phase_ops.adopt_kept_attempts
 
-    def adopt(experiment: Experiment, adopting: Phase, *args: object, **kwargs: object) -> object:
-        if adopting.name == phase:
-            raise error
-        return _ADOPT(experiment, adopting, *args, **kwargs)
+    def adopt(config: Experiment, adopting: Phase, *args: object, **kwargs: object) -> object:
+        if adopting.name == "c":
+            raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+        return original(config, adopting, *args, **kwargs)
 
-    return adopt
+    with patch.object(phase_ops, "adopt_kept_attempts", adopt), pytest.raises(PhaseSweepShutdown):
+        run_experiment(experiment)
 
 
 def _lender_attempts(winner: Winner) -> set[str | None]:
@@ -204,12 +205,7 @@ def test_a_grid_grown_after_a_take_trains_every_other_cell_once(tmp_path: Path) 
         }
         return _experiment(tmp_path, trainer, child=child)
 
-    stop = PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-    with (
-        patch.object(phase_ops, "adopt_kept_attempts", _raise_for_phase("c", stop)),
-        pytest.raises(PhaseSweepShutdown),
-    ):
-        run_experiment(grid(0, 1, 2))
+    _interrupt_after_take(grid(0, 1, 2))
     (stopped,) = _studies(grid(0, 1, 2))
     assert _draw_positions(stopped.get_trials(deepcopy=False)) == {0: 2}
 
@@ -833,12 +829,7 @@ def test_pruning_without_an_interrupted_child_keeps_the_directory_it_took(tmp_pa
     chain = _experiment(tmp_path, trainer, parent=parent, child={"fixed_overrides": {"x": 1}})
     # A lower bound rules out x=2, so the parent selects the child's fixed x=1.
     bounded = chain.model_copy(update={"metric": chain.metric.model_copy(update={"min": 0.7})})
-    stop = PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-    with (
-        patch.object(phase_ops, "adopt_kept_attempts", _raise_for_phase("c", stop)),
-        pytest.raises(PhaseSweepShutdown),
-    ):
-        run_experiment(bounded)
+    _interrupt_after_take(bounded)
     (taken,) = _taken(_studies(chain)[0])
     config = write_experiment_config(tmp_path / "parent.yaml", alone)
     invoke_cli(["prune", str(config), "--confirm"])
@@ -854,12 +845,7 @@ def test_a_shutdown_right_after_the_take_keeps_it_and_launches_only_the_rest(
     """A shutdown just after the taken row is written leaves the row, and the next run launches only the cell still missing."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child={"sampler": {"type": "grid", "seed": 1}})
-    stop = PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-    with (
-        patch.object(phase_ops, "adopt_kept_attempts", _raise_for_phase("c", stop)),
-        pytest.raises(PhaseSweepShutdown),
-    ):
-        run_experiment(experiment)
+    _interrupt_after_take(experiment)
     assert count_launches(launches) == 3
 
     winners = run_experiment(experiment)
@@ -912,17 +898,59 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
     assert taking_ops.take_winner(experiment, experiment.phase("c"), study, (), lending) == []
 
 
-def test_a_group_taken_across_two_parent_winners_reports_both_scores(tmp_path: Path) -> None:
-    """A stop between takes and a better parent group leave the child with one member of each."""
-    trainer = write_trainer(
+def _improving_trainer(tmp_path: Path) -> Path:
+    """Write a better score on each successive trial and a separate value a child can gate on."""
+    return write_trainer(
         tmp_path,
         """
         import json, os
         from pathlib import Path
         loss = 1 / (1 + int(os.environ["PHASESWEEP_TRIAL_ID"]))
-        (Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json").write_text(json.dumps({"loss": loss}))
+        directory = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        (directory / "r.json").write_text(json.dumps({"loss": loss}))
+        (directory / "other.json").write_text(json.dumps({"size": 1}))
         """,
     )
+
+
+def test_prune_keeps_a_gate_file_only_the_child_read_on_a_taken_row(tmp_path: Path) -> None:
+    """A child can tighten its gate after neither phase selects the taken trial and prune removes its directory."""
+    trainer = _improving_trainer(tmp_path)
+    parent: JsonObject = {
+        "search_space": {"x": {"type": "categorical", "choices": [2]}},
+        "sampler": {"type": "random", "seed": 0},
+        "n_trials": 2,
+    }
+    run_experiment(_experiment(tmp_path, trainer, parent=parent, parent_only=True))
+    chain = _experiment(tmp_path, trainer, parent=parent)
+    # The child takes the first trial under a temporary bound, before publication.
+    bounded = chain.model_copy(update={"metric": chain.metric.model_copy(update={"min": 0.7})})
+    _interrupt_after_take(bounded)
+    run_experiment(chain)
+    (taken,) = _taken(_studies(chain)[0])
+
+    def gated(limit: int) -> Experiment:
+        gate: JsonObject = {
+            "type": "json_scalar_bound",
+            "path": "other.json",
+            "key": "size",
+            "max": limit,
+        }
+        return _experiment(tmp_path, trainer, parent=parent, child={"gates": [gate]})
+
+    run_experiment(gated(50))
+    config = write_experiment_config(tmp_path / "gated.yaml", gated(50))
+    invoke_cli(["prune", str(config), "--confirm"])
+    assert not Path(taken.user_attrs[TRIAL_DIR_ATTR]).exists()
+    run_experiment(gated(49))
+    (reread,) = _taken(_studies(chain)[-1])
+    assert reread.user_attrs[ATTEMPT_ID_ATTR] == taken.user_attrs[ATTEMPT_ID_ATTR]
+    assert reread.state == optuna.trial.TrialState.COMPLETE
+
+
+def test_a_group_taken_across_two_parent_winners_reports_both_scores(tmp_path: Path) -> None:
+    """A stop between takes and a better parent group leave the child with one member of each."""
+    trainer = _improving_trainer(tmp_path)
 
     def experiment(target: int) -> Experiment:
         return _experiment(

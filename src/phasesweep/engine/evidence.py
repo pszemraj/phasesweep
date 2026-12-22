@@ -22,7 +22,7 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.fingerprints import recorded_gates, recorded_reading
-from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trial_dir_reference
 from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -220,11 +220,11 @@ def _measured_files(
     return measured
 
 
-def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, _SharedFiles]:
-    """Index what measured attempts read from trainer directories a later launch may rewrite.
+def _shared_measurements(studies: Iterable[optuna.Study]) -> dict[str, _SharedFiles]:
+    """Index what measured attempts read from directories a later launch or prune may change.
 
-    :param Sequence[optuna.Study] studies: Studies of the phase whose measurements are kept.
-    :return dict[str, _SharedFiles]: The files by trainer directory name.
+    :param Iterable[optuna.Study] studies: Studies including the phases that took these measurements.
+    :return dict[str, _SharedFiles]: The files by the original trainer directory's phase and name.
     """
     by_directory: dict[str, _SharedFiles] = {}
     for study in studies:
@@ -238,7 +238,7 @@ def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, _SharedFi
             if identity is None:
                 continue
             try:
-                directory = _required_trial_dir(trial).name
+                directory = _trial_dir_reference(_required_trial_dir(trial))
             except ValueError:
                 continue
             attempt_id = identity[1]
