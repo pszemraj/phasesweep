@@ -188,7 +188,7 @@ def test_mcp_reboot_guides_account_for_pending_result_snapshots() -> None:
     runtime = (docs / "runtime.md").read_text(encoding="utf-8").splitlines()
     mcp = (docs / "mcp.md").read_text(encoding="utf-8").splitlines()
     guidance = (
-        next(line for line in runtime if line.startswith("After a killed runner or reboot")),
+        next(line for line in runtime if line.startswith("For a detached MCP run,")),
         next(line for line in mcp if line.startswith("Nothing restarts a detached run.")),
     )
     for paragraph in guidance:

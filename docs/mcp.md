@@ -158,7 +158,7 @@ Each winner includes [confound verdicts](runtime.md#confound-verdicts) with coun
 
 `observed` contains [report-only measurements](config.md#report-only-observations). For a [repeat-group winner](runtime.md#repeat-groups), MCP returns the reducer, spread and `member_trials`. The repeat key and values stay in the full record.
 
-`cost_advisory` reports a [qualifying cheaper repeat group](runtime.md#confound-verdicts), and `edge_advisory` reports a [search edge](runtime.md#retry-fixed-configurations-and-grids). Their status fields distinguish lack of an advisory from unavailable evidence. Only an effective `visible_params: all` policy includes parameter details in these two advisories. `inherited_advisory` reports that the phase's winner did not beat a parent's measurement of its [inherited configuration](runtime.md#retry-fixed-configurations-and-grids). It omits values under every policy. Use `show-winners` for the full comparison and remedies. The advisory and confound calculations use the run's config. Result redaction uses the same effective visibility policy as winner parameters.
+`cost_advisory` reports a [qualifying cheaper repeat group](runtime.md#confound-verdicts), and `edge_advisory` reports a [search edge](runtime.md#a-winner-at-the-edge-of-the-search). Their status fields distinguish lack of an advisory from unavailable evidence. Only an effective `visible_params: all` policy includes parameter details in these two advisories. `inherited_advisory` reports that the phase's winner did not beat a parent's measurement of its [inherited configuration](runtime.md#reuse-the-parents-result). It omits values under every policy. Use `show-winners` for the full comparison and remedies. The advisory and confound calculations use the run's config. Result redaction uses the same effective visibility policy as winner parameters.
 
 Both status and results count `interrupted_reruns`, the finished reruns of interrupted trials whose trainers launched, and `interrupted_reruns_earlier_attempt`, the subset that scored an earlier attempt's result. Confirmed recovery updates those counts in the frozen snapshot. `winner_interrupted_rerun` says whether the winner draws on one of those reruns.
 
@@ -178,16 +178,7 @@ Each run has a UUID-bearing handle in `state_dir/runs/` and its runner log, save
 
 A run's reported `state` and `recovery_required` follow that durable evidence. Within one host boot, a run moves like this:
 
-```mermaid
-flowchart TD
-    launch["launch_run"] --> saved["handle saved before the runner starts"]
-    saved -->|"runner saves its process identity and the server acknowledges it"| running["state: running"]
-    running -->|"runner records its final status and result snapshot after confirmed cleanup"| terminal["state: succeeded, failed, or cancelled"]
-    running -->|"runner gone without a final status, cleanup unconfirmed, or snapshot unfinished"| reserved["state: running<br/>recovery_required: true"]
-    saved -->|"server stops before the runner saves its identity"| unsettled["state: running<br/>recovery_required: true"]
-    reserved -->|"operator runs recover-run and confirms"| terminal
-    unsettled -->|"operator runs recover-run and confirms, or the next launch_run finds that no runner can still start"| removed["abandoned launch removed"]
-```
+![launch_run starts a runner and the run reports running. It ends as succeeded, failed or cancelled. If the runner dies or its cleanup is not confirmed, or the server stopped before the runner started, the run keeps reporting running with recovery_required true until you run recover-run.](images/mcp-run-states.svg)
 
 A run awaiting recovery may still have trials running, so it blocks another launch of that experiment, and of any experiment whose config does not set `allow_concurrent_sweeps: true`. Status, results and cancellation errors give the operator's cleanup remedy and retain the underlying failure. Once recovery settles the run, reads keep its failure diagnosis and identify any missing results. A successful run with uncertain MLflow worker cleanup can still expose its published winners. Follow its remedy to sync tracking and confirm recovery.
 

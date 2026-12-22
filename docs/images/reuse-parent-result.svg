@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" role="img" aria-labelledby="t d">
+  <title id="t">The starter's four trials take three training runs</title>
+  <desc id="d">Phase depth trains n_layers 8 and 6 at lr 0.0001; n_layers 8 wins with eval_loss 0.4138. Phase learning_rate keeps n_layers 8 and tries lr 0.0001 and 0.0003. The first is the configuration depth already trained, so its result is reused. Only lr 0.0003 trains, and wins with 0.3000.</desc>
+  <style>
+    svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #e3f3f0; }
+    @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #17302d; } }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .title { font-size: 25px; font-weight: 650; }
+    .phase { font-size: 19px; font-weight: 650; }
+    .soft { fill: var(--soft); }
+    .score { font-size: 27px; font-weight: 650; }
+    .tag { font-size: 14px; font-weight: 650; }
+    .run { fill: var(--run); }
+    .keep { fill: var(--keep); }
+    .panel { fill: none; stroke: var(--line); stroke-width: 1.5; }
+    .card { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+    .reused { fill: var(--tint); stroke: var(--keep); stroke-width: 2.5; stroke-dasharray: 7 5; }
+    .arrow { fill: none; stroke: var(--keep); stroke-width: 3; }
+  </style>
+  <rect width="960" height="500" rx="14" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">Four trials, three training runs</text>
+  <text x="32" y="75" class="soft">A phase starts from its parent's winner, so it does not train that configuration again.</text>
+
+  <rect x="32" y="100" width="392" height="314" rx="12" class="panel"/>
+  <text x="52" y="132" class="phase">Phase 1: depth</text>
+  <text x="52" y="156" class="soft">tries two values of n_layers</text>
+  <rect x="52" y="174" width="352" height="102" rx="9" class="card"/>
+  <text x="70" y="203" class="mono">n_layers 8</text>
+  <text x="70" y="227" class="mono">lr 0.0001</text>
+  <text x="386" y="216" text-anchor="end" class="score">0.4138</text>
+  <text x="70" y="259" class="tag run">Trained</text>
+  <text x="386" y="259" text-anchor="end" class="tag keep">★ winner</text>
+  <rect x="52" y="292" width="352" height="102" rx="9" class="card"/>
+  <text x="70" y="321" class="mono">n_layers 6</text>
+  <text x="70" y="345" class="mono">lr 0.0001</text>
+  <text x="386" y="334" text-anchor="end" class="score">0.6138</text>
+  <text x="70" y="377" class="tag run">Trained</text>
+
+  <rect x="536" y="100" width="392" height="314" rx="12" class="panel"/>
+  <text x="556" y="132" class="phase">Phase 2: learning_rate</text>
+  <text x="556" y="156" class="soft">keeps n_layers 8, tries two values of lr</text>
+  <rect x="556" y="174" width="352" height="102" rx="9" class="reused"/>
+  <text x="574" y="203" class="mono">n_layers 8</text>
+  <text x="574" y="227" class="mono">lr 0.0001</text>
+  <text x="890" y="216" text-anchor="end" class="score">0.4138</text>
+  <text x="574" y="259" class="tag keep">Reused, no training</text>
+  <rect x="556" y="292" width="352" height="102" rx="9" class="card"/>
+  <text x="574" y="321" class="mono">n_layers 8</text>
+  <text x="574" y="345" class="mono">lr 0.0003</text>
+  <text x="890" y="334" text-anchor="end" class="score">0.3000</text>
+  <text x="574" y="377" class="tag run">Trained</text>
+  <text x="890" y="377" text-anchor="end" class="tag keep">★ winner</text>
+
+  <path d="M406 225 H540" class="arrow"/>
+  <path d="M553 225 L537 216.500 V233.500 Z" fill="var(--keep)"/>
+  <text x="480" y="209" text-anchor="middle" class="tag keep">same</text>
+  <text x="480" y="252" text-anchor="middle" class="tag keep">settings</text>
+
+  <text x="32" y="453" class="soft">Numbers are eval_loss, lower is better. The reused result counts as one of the phase's trials.</text>
+  <text x="32" y="477" class="soft">If the parent's winner is not among the values this phase tries, every trial trains.</text>
+</svg>

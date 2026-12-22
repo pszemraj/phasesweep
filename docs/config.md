@@ -76,7 +76,7 @@ Each exported key has an origin. Two paths can carry a key from the same origin.
 
 A local fixed, sampled or repeat value replaces the inherited value and removes it from the study's inherited inputs. A child can search a new key or one it inherits as fixed. It cannot search a key it inherits as sampled, even through several phases. If an intermediate phase fixes that key, it becomes the new origin and its children can search the key again.
 
-When a child searches a key, include the value its parent used from `fixed_overrides` or `trainer_config`. Match the number type too. For example, a child drawing `0.0` cannot reuse a measurement made with `0`. Stepped floats allow small rounding differences when matching a draw. The plan warns about mismatched number types on discrete draws and values outside the space. It skips repeat axes, trainer-only defaults and values that need runtime substitution. Selection can [compare the winner with the parent's measurement](runtime.md#retry-fixed-configurations-and-grids). A `grid` child, or a seeded `random` child whose parameters are all categorical, int or stepped float, can reuse the parent's measurement if a draw within the budget matches the winning configuration. Each reused trial counts toward `n_trials`. The [runtime guide](runtime.md#retry-fixed-configurations-and-grids) lists what else must match. A `grid` child also gets a plan warning naming each searched key that neither `trainer_config` nor an inherited phase sets, when those keys alone keep it from taking: the trainer's own default is unknown to PhaseSweep, so a grid cell at that default trains again what its parent measured. File formats use nested `trainer_config` paths, so a literal `optimizer.lr` key cannot supply a fallback for a nested `optimizer.lr` search.
+When a child searches a key, include the value its parent used from `fixed_overrides` or `trainer_config`. Match the number type too. For example, a child drawing `0.0` cannot reuse a measurement made with `0`. Stepped floats allow small rounding differences when matching a draw. The plan warns about mismatched number types on discrete draws and values outside the space. It skips repeat axes, trainer-only defaults and values that need runtime substitution. Selection can [compare the winner with the parent's measurement](runtime.md#reuse-the-parents-result). A `grid` child, or a seeded `random` child whose parameters are all categorical, int or stepped float, can reuse the parent's measurement if a draw within the budget matches the winning configuration. Each reused trial counts toward `n_trials`. The [runtime guide](runtime.md#reuse-the-parents-result) lists what else must match. A `grid` child also gets a plan warning naming each searched key that neither `trainer_config` nor an inherited phase sets, when those keys alone keep it from taking: the trainer's own default is unknown to PhaseSweep, so a grid cell at that default trains again what its parent measured. File formats use nested `trainer_config` paths, so a literal `optimizer.lr` key cannot supply a fallback for a nested `optimizer.lr` search.
 
 `phasesweep explain phases` prints the load-time rules on which keys a phase may fix, search or inherit, such as that `optimizer` and `optimizer.lr` cannot coexist, and `phasesweep explain 'phases[].name'` the naming rules.
 
@@ -106,21 +106,9 @@ phases:
     fixed_overrides: {optimizer.family: adamw}
 ```
 
-Each edge below lists the keys a child receives and, in parentheses, the phase where each key originated:
+![Phase architecture searches model.depth and picks 8. Phases optimizer_a and optimizer_b inherit depth 8 and fix optimizer.family to adamw and sgd. Phase resolved_comparison inherits depth 8 from both, must fix optimizer.family itself because they disagree, and takes optimizer.lr from optimizer_a.](images/phase-inheritance.svg)
 
-```mermaid
-flowchart TD
-    arch["architecture<br/>samples model.depth"]
-    a["optimizer_a<br/>fixes optimizer.family: adamw<br/>samples optimizer.lr"]
-    b["optimizer_b<br/>fixes optimizer.family: sgd"]
-    r["resolved_comparison<br/>fixes optimizer.family: adamw"]
-    arch -->|"model.depth (architecture)"| a
-    arch -->|"model.depth (architecture)"| b
-    a -->|"model.depth (architecture)<br/>optimizer.family (optimizer_a)<br/>optimizer.lr (optimizer_a)"| r
-    b -->|"model.depth (architecture)<br/>optimizer.family (optimizer_b)"| r
-```
-
-`model.depth` reaches the final phase along both paths with the same origin, so the diamond is valid and needs no duplicate declaration. `optimizer.family` arrives from two independent origins, so validation refuses the child until it fixes that key; its `adamw` then becomes the origin that descendants inherit.
+`model.depth` reaches the last phase twice from one origin, so nothing needs settling. `optimizer.family` has two origins, so validation refuses the phase until it fixes that key, and its `adamw` becomes the origin for phases that inherit it.
 
 ### Comparing options and handing the best on
 
@@ -177,7 +165,7 @@ Every recorded draw keeps its value, and a failed grid cell keeps its retry. A r
 
 For new choices that require a separate phase, use the [inheritance rules](#phase-composition). Add an independent phase that puts the original phase's other values in `fixed_overrides` and searches only the added choices. For CMA-ES, use seeded `random` or `tpe` over the wider range in the new phase. Compare the two phases' winners by reading both results.
 
-Persistent stochastic searches need `sampler.seed`; [Interrupted trials rerun](runtime.md#interrupted-trials-rerun) explains draw positions and reproducibility. See the [numeric-edge advisory](runtime.md#retry-fixed-configurations-and-grids) and [survivorship check](runtime.md#confound-verdicts) for gaps in coverage.
+Persistent stochastic searches need `sampler.seed`; [Interrupted trials rerun](runtime.md#interrupted-trials-rerun) explains draw positions and reproducibility. See the [numeric-edge advisory](runtime.md#a-winner-at-the-edge-of-the-search) and [survivorship check](runtime.md#confound-verdicts) for gaps in coverage.
 
 ### Repeats
 
@@ -234,7 +222,7 @@ Add a value while the promising region, its slope or curvature, or an interactio
 
 [Hertel, Baldi and Gillen (2020)](https://arxiv.org/abs/2007.14604) illustrate the trade on small reinforcement-learning tasks. In their 100-run PPO2 Cartpole search, selecting from one run per configuration gave mean reward 139.1 on 20 fresh seeds, compared with 123.0 for three runs per configuration and 105.7 for five. Some other comparisons in the study favored repetition. The results do not cover language-model training.
 
-- **Read the trend across distinct values.** Ten learning rates with one trial each can expose a peak that two rates with five seeds cannot locate. Look for worse values on both sides of the promising region. See the [numeric-edge advisory](runtime.md#retry-fixed-configurations-and-grids).
+- **Read the trend across distinct values.** Ten learning rates with one trial each can expose a peak that two rates with five seeds cannot locate. Look for worse values on both sides of the promising region. See the [numeric-edge advisory](runtime.md#a-winner-at-the-edge-of-the-search).
 
   Use a dense log-spaced `grid` or a seeded `random` search over a `log: true` range. `phasesweep status CONFIG --trials` sorts by parameters, and `trials.csv` keeps trial order. PhaseSweep publishes the best measured trial without smoothing. Inspect whether neighboring values support that winner.
 
@@ -458,6 +446,8 @@ Lightning's default `WandbLogger()` honors this environment contract unchanged.
 Use the [trainer environment](#trainer-contract) to pass rotating credentials and proxies to the reader. SDK account credentials also work. The worker request contains no credentials, and previews do not authenticate.
 
 ## Trainer contract
+
+![PhaseSweep writes the trial's settings, runs your command in the trial's own folder and reads one score back. A score inside your bounds is COMPLETE and can win. One outside a bound or constraint is INFEASIBLE. A crash, trial timeout, missing score or failed gate is FAIL. A trial stopped from outside is INTERRUPTED, uses up no trial and runs again.](images/one-trial.svg)
 
 `execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. Relative program paths and `PATH` entries resolve in the trainer's directory. The directory is part of persistent study identity. See [moving a project or its runs](runtime.md#moving-a-project-or-its-runs) and [continuation checks](runtime.md#resolve-a-changed-study-or-trainer-environment) for resolving a mismatch.
 

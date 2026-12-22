@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" role="img" aria-labelledby="t d">
+  <title id="t">You stop a run, then start it again</title>
+  <desc id="d">Trials 0 and 1 finish. Trial 2 is stopped by Ctrl-C at step 600 of 1000. The same command starts again: trial 3 continues trial 2 from step 600 in the same folder, then trial 4 runs. Finished trials are not repeated, and the stopped one does not count toward n_trials.</desc>
+  <style>
+    svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
+    @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; }
+    .title { font-size: 25px; font-weight: 650; }
+    .big { font-size: 18px; font-weight: 650; }
+    .head { font-size: 14px; font-weight: 650; fill: var(--soft); }
+    .tag { font-size: 14px; font-weight: 650; }
+    .small { font-size: 14px; }
+    .soft { fill: var(--soft); }
+    .run { fill: var(--run); }
+    .keep { fill: var(--keep); }
+    .stop { fill: var(--stop); }
+    .mid { text-anchor: middle; }
+    .end { text-anchor: end; }
+    .card { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+    .rule { stroke: var(--line); stroke-width: 1.5; }
+    .arrow { fill: none; stroke: var(--soft); stroke-width: 2.5; }
+    .icon { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect width="960" height="450" rx="14" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">You stop a run, then start it again</text>
+  <text x="32" y="75" class="soft">n_trials: 4, one trial at a time, 1000 steps each</text>
+  <text x="180" y="112" class="head">First run</text><text x="640" y="112" class="head">Same command again</text>
+  <path d="M180 124 H556" class="rule"/><path d="M640 124 H928" class="rule"/>
+  <rect x="561" y="98" width="74" height="246" rx="8" fill="var(--stop)" opacity="0.13"/>
+  <text x="598" y="216" class="tag stop mid">Ctrl-C</text><text x="598" y="236" class="small stop mid">or reboot</text>
+  <text x="32" y="166" class="mono">lr 0.0001</text><rect x="180" y="142" width="140" height="38" rx="7" fill="var(--tint)" stroke="var(--keep)" stroke-width="2"/><text x="250.0" y="167" class="small mid">trial 0</text>
+  <text x="32" y="218" class="mono">lr 0.0003</text><rect x="328" y="194" width="140" height="38" rx="7" fill="var(--tint)" stroke="var(--keep)" stroke-width="2"/><text x="398.0" y="219" class="small mid">trial 1</text>
+  <text x="32" y="270" class="mono">lr 0.001</text><rect x="476" y="246" width="84" height="38" rx="7" fill="var(--card)" stroke="var(--stop)" stroke-width="2" stroke-dasharray="7 5"/><text x="518.0" y="271" class="small mid">trial 2</text><rect x="640" y="246" width="56" height="38" rx="7" fill="var(--warm)" stroke="var(--run)" stroke-width="2"/><text x="668.0" y="271" class="small mid">trial 3</text>
+  <path d="M560 238 V292" stroke="var(--stop)" stroke-width="3"/>
+  <text x="560" y="308" class="small stop end">stopped at step 600</text>
+  <text x="640" y="308" class="small run">continues at step 600</text><text x="640" y="328" class="small run">in the same folder</text>
+  <text x="32" y="372" class="mono">lr 0.003</text><rect x="704" y="348" width="140" height="38" rx="7" fill="var(--warm)" stroke="var(--run)" stroke-width="2"/><text x="774.0" y="373" class="small mid">trial 4</text>
+  <path d="M32 402 H928" class="rule"/>
+  <text x="32" y="430" class="soft">Four trials finish. The stopped one uses up none of them. Your trainer has to load its own checkpoint to continue.</text>
+</svg>

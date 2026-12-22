@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" role="img" aria-labelledby="t d">
+  <title id="t">Each phase passes its values down</title>
+  <desc id="d">Phase architecture searches model.depth and picks 8. Phases optimizer_a and optimizer_b inherit depth 8 and fix optimizer.family to adamw and sgd. Phase resolved_comparison inherits from both. They agree on depth and disagree on optimizer.family, so it must set that key itself.</desc>
+  <style>
+    svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
+    @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); font-size: 16px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; }
+    .title { font-size: 25px; font-weight: 650; }
+    .big { font-size: 18px; font-weight: 650; }
+    .head { font-size: 14px; font-weight: 650; fill: var(--soft); }
+    .tag { font-size: 14px; font-weight: 650; }
+    .small { font-size: 14px; }
+    .soft { fill: var(--soft); }
+    .run { fill: var(--run); }
+    .keep { fill: var(--keep); }
+    .stop { fill: var(--stop); }
+    .mid { text-anchor: middle; }
+    .end { text-anchor: end; }
+    .card { fill: var(--card); stroke: var(--line); stroke-width: 1.5; }
+    .rule { stroke: var(--line); stroke-width: 1.5; }
+    .arrow { fill: none; stroke: var(--soft); stroke-width: 2.5; }
+    .icon { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <rect width="960" height="500" rx="14" fill="var(--bg)"/>
+  <text x="32" y="48" class="title">Each phase passes its values down</text>
+  <text x="32" y="75"><tspan class="run" font-weight="650">Searched</tspan><tspan class="soft"> here, </tspan><tspan font-weight="650">fixed</tspan><tspan class="soft"> here, or </tspan><tspan class="keep" font-weight="650">inherited</tspan><tspan class="soft"> from a parent's winner.</tspan></text>
+  <rect x="32" y="190" width="250" height="102" rx="10" class="card"/>
+  <text x="48" y="220" class="big">architecture</text>
+  <path d="M48 234 H266" class="rule"/><text x="48" y="255" class="mono">model.depth</text><text x="266" y="255" class="mono end run" font-weight="650">8</text><text x="48" y="275" class="small run">searched 6 and 8</text>
+  <rect x="350" y="100" width="262" height="206" rx="10" class="card"/>
+  <text x="366" y="130" class="big">optimizer_a</text>
+  <path d="M366 144 H596" class="rule"/><text x="366" y="165" class="mono">model.depth</text><text x="596" y="165" class="mono end keep" font-weight="650">8</text><text x="366" y="185" class="small keep">from architecture</text>
+  <path d="M366 196 H596" class="rule"/><text x="366" y="217" class="mono">optimizer.family</text><text x="596" y="217" class="mono end " font-weight="650">adamw</text><text x="366" y="237" class="small ">fixed here</text>
+  <path d="M366 248 H596" class="rule"/><text x="366" y="269" class="mono">optimizer.lr</text><text x="596" y="269" class="mono end run" font-weight="650">0.0003</text><text x="366" y="289" class="small run">searched here</text>
+  <rect x="350" y="324" width="262" height="154" rx="10" class="card"/>
+  <text x="366" y="354" class="big">optimizer_b</text>
+  <path d="M366 368 H596" class="rule"/><text x="366" y="389" class="mono">model.depth</text><text x="596" y="389" class="mono end keep" font-weight="650">8</text><text x="366" y="409" class="small keep">from architecture</text>
+  <path d="M366 420 H596" class="rule"/><text x="366" y="441" class="mono">optimizer.family</text><text x="596" y="441" class="mono end " font-weight="650">sgd</text><text x="366" y="461" class="small ">fixed here</text>
+  <rect x="680" y="140" width="248" height="206" rx="10" class="card"/>
+  <text x="696" y="170" class="big">resolved_comparison</text>
+  <path d="M696 184 H912" class="rule"/><text x="696" y="205" class="mono">model.depth</text><text x="912" y="205" class="mono end keep" font-weight="650">8</text><text x="696" y="225" class="small keep">same from both parents</text>
+  <path d="M696 236 H912" class="rule"/><text x="696" y="257" class="mono">optimizer.family</text><text x="912" y="257" class="mono end " font-weight="650">adamw</text><text x="696" y="277" class="small ">must be fixed here</text>
+  <path d="M696 288 H912" class="rule"/><text x="696" y="309" class="mono">optimizer.lr</text><text x="912" y="309" class="mono end keep" font-weight="650">0.0003</text><text x="696" y="329" class="small keep">from optimizer_a</text>
+  <path d="M282 225 C318 225 312 170 338 170" class="arrow"/><path d="M349 170 l-14 -7.5 v15 Z" fill="var(--soft)"/>
+  <path d="M282 258 C318 258 312 385 338 385" class="arrow"/><path d="M349 385 l-14 -7.5 v15 Z" fill="var(--soft)"/>
+  <path d="M612 190 C646 190 642 215 668 215" class="arrow"/><path d="M679 215 l-14 -7.5 v15 Z" fill="var(--soft)"/>
+  <path d="M612 390 C650 390 642 275 668 275" class="arrow"/><path d="M679 275 l-14 -7.5 v15 Z" fill="var(--soft)"/>
+  <text x="640" y="410" class="small soft">The parents disagree on optimizer.family.</text>
+  <text x="640" y="431" class="small soft">Unless this phase sets it, the config</text>
+  <text x="640" y="452" class="small soft">does not load.</text>
+</svg>
