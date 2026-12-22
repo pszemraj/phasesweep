@@ -30,6 +30,7 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     RERUN_OF_ATTR,
+    TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
     _recorded_identity,
     _recorded_trial_dir,
@@ -575,6 +576,42 @@ def _rerun_directory_sources(
             yield current
         if recorded.name == _own_directory_name(current):
             return
+
+
+def resumable_directories(
+    phase_name: str,
+    trials: Mapping[int, FrozenTrial],
+    trial: FrozenTrial,
+    *,
+    attempts: Mapping[str, ProducingAttempt],
+) -> Iterator[Path]:
+    """Yield the directory a launch of an unmeasured draw could continue under each trainer environment its attempts ran in.
+
+    A launch continues the latest attempt of its own environment
+    (:func:`_rerun_directory_sources`), and which one the next run has is not known here.
+
+    :param str phase_name: The phase the draw belongs to.
+    :param Mapping[int, FrozenTrial] trials: The study's trials by number.
+    :param FrozenTrial trial: The draw's latest trial.
+    :param Mapping[str, ProducingAttempt] attempts: Producers to follow for aliases.
+    :raises ProcessCleanupUncertainError: A source is invalid or its recorded directory is malformed.
+    :return Iterator[Path]: The recorded directories, the latest attempt's first.
+    """
+    environments: set[object] = set()
+    for current in _rerun_chain(trials, trial, attempts=attempts):
+        if (
+            current.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+            or taken_from(phase_name, current) is not None
+        ):
+            return
+        try:
+            recorded = _recorded_trial_dir(current)
+        except ValueError as exc:
+            raise _unusable_directory_error(current, exc) from exc
+        environment = current.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
+        if recorded is not None and environment not in environments:
+            environments.add(environment)
+            yield recorded
 
 
 def _own_directory_name(trial: FrozenTrial) -> str | None:

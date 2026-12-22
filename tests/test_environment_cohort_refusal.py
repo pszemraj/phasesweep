@@ -20,6 +20,7 @@ import optuna
 import pytest
 import yaml
 
+import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
@@ -700,7 +701,7 @@ def test_a_retry_continues_a_failed_trials_checkpoint_only_under_its_environment
 def test_a_retry_back_in_the_first_environment_continues_past_one_from_the_wrong_shell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A trial saves a checkpoint under ``DATASET=a`` and exits 1, and its retry is started with ``b`` by mistake and exits 1 too. The next retry, under ``a`` again, continues the first trial's checkpoint, and its result verifies on a later run."""
+    """A trial saves a checkpoint under ``DATASET=a`` and exits 1, and its retry is started with ``b`` by mistake and exits 1 too. A prune in between keeps both directories, so the next retry, under ``a`` again, continues the first trial's checkpoint, and its result verifies on a later run."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -721,6 +722,9 @@ def test_a_retry_back_in_the_first_environment_continues_past_one_from_the_wrong
         with pytest.raises(PhaseSweepError):
             run_experiment(_one_cell(tmp_path, trainer, n_trials))
     monkeypatch.setenv("DATASET", "a")
+    prune_ops.prune_trial_directories(
+        _one_cell(tmp_path, trainer, 2), planned=lambda plan: None, deleted=lambda path, size: None
+    )
 
     for _ in range(2):
         winner = run_experiment(_one_cell(tmp_path, trainer, 3))["p"]
