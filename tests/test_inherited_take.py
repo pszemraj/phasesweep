@@ -23,7 +23,11 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine import taking as taking_ops
-from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
+from phasesweep.engine.errors import (
+    LaunchEnvironmentError,
+    PhaseTimeoutError,
+    StudyFingerprintMismatchError,
+)
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validate_ledger
 from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _experiment_dir
@@ -1072,6 +1076,42 @@ def test_a_changed_environment_between_stages_trains_the_cell_without_refusing(
     (study,) = _studies(experiment)
     assert len(_taken(study)) == (1 if takes else 0)
     assert count_launches(launches) == 3 + (1 if takes else 2)
+
+
+def test_a_new_child_only_needs_the_trainer_if_a_draw_remains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A one-cell child can take the parent's result with no trainer on PATH, but an extra draw needs it."""
+    trainer, launches = _trainer(tmp_path)
+    base: JsonObject = {"y": 0, "z": 0}
+    parent = run_experiment(_experiment(tmp_path, trainer, trainer_config=base, parent_only=True))[
+        "p"
+    ]
+    monkeypatch.setenv("PATH", str(tmp_path))
+    extra = _experiment(tmp_path, trainer, trainer_config=base)
+    for dry_run in (True, False):
+        with pytest.raises(LaunchEnvironmentError, match="program 'python' is not on"):
+            run_experiment(extra, dry_run=dry_run)
+    assert not _studies(extra)
+
+    child: JsonObject = {
+        "n_trials": 1,
+        "search_space": {"y": {"type": "categorical", "choices": [0]}},
+    }
+    chain = _experiment(tmp_path, trainer, trainer_config=base, child=child)
+    grandchild = Phase.model_validate(
+        {
+            **chain.phase("c").model_dump(),
+            "name": "g",
+            "inherits": ["c"],
+            "search_space": {"z": {"type": "categorical", "choices": [0]}},
+        }
+    )
+    chain = chain.model_copy(update={"phases": [*chain.phases, grandchild]})
+    run_experiment(chain, dry_run=True)
+    assert not _studies(chain)
+    assert run_experiment(chain)["g"].attempt_id == parent.attempt_id
+    assert count_launches(launches) == 3
 
 
 def test_a_partial_grid_whose_draws_miss_the_starting_cell_launches_its_target(

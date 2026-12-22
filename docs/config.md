@@ -467,7 +467,7 @@ PhaseSweep sets `PHASESWEEP_TRIAL_DIR`, `PHASESWEEP_TRIAL_ID`, `PHASESWEEP_PHASE
 
 Before the trainer exits, follow the [result file rules](#objective-evidence-constraints-and-gates) and wait for every child, including data loaders and helpers. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation) for the grace period and failure rules.
 
-The plan shows the trainer directory and environment contract. [Inspection commands](runtime.md#inspection-commands) describes when PhaseSweep checks trainer executables. A replay that only reads retained results needs no trainer.
+The plan shows the trainer directory and environment contract. [Inspection commands](runtime.md#inspection-commands) describes when PhaseSweep checks trainer executables. A replay that only reads retained results needs no trainer. The same holds for a new child whose entire budget is filled by its parent's winning trial or repeat group.
 
 `inherit_env: none` starts with the base variables listed by `phasesweep explain execution.inherit_env`. Use `inherit_env: [NAME, ...]` to add selected ambient variables or `inherit_env: all` for the whole environment. In every mode, `execution.passthrough_env` adds the listed variables when set, then explicit `env` values take precedence. Quote `env` values so they remain strings. If the trainer cannot import a package or find a program, inspect its [recorded reason and stderr](runtime.md#following-a-run) before widening inheritance.
 

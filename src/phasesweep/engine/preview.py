@@ -532,9 +532,6 @@ def _preview_phase(
                 experiment, phase, inherited_winners, study, resume, verify_evidence=False
             )
         return _replayed_phase_preview(phase, inherited_winners, winner)
-    if recorded is None or phase.inherits:
-        _launch_preflight(experiment, phase.name, study, later=())
-    check_gpus(experiment, phase, out)
     taken, lender = _stand_in_takes(
         experiment,
         phase,
@@ -544,6 +541,9 @@ def _preview_phase(
         out,
     )
     if remaining > taken:
+        if recorded is None or phase.inherits:
+            _launch_preflight(experiment, phase.name, study, later=())
+        check_gpus(experiment, phase, out)
         warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
     return _preview_launches(
         experiment,
