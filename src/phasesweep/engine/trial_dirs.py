@@ -320,6 +320,7 @@ def reused_checkpoint_warnings(
 
 
 def rerun_directory_reuse(
+    phase_name: str,
     studies: Sequence[Study],
     trials: Mapping[int, FrozenTrial],
     reruns: Sequence[int],
@@ -327,6 +328,7 @@ def rerun_directory_reuse(
 ) -> tuple[list[tuple[int, str]], list[int]]:
     """Find the reruns that launch where an earlier attempt trained, and those that can overwrite a finished model.
 
+    :param str phase_name: The phase the reruns launch in.
     :param Sequence[Study] studies: Every study of the phase that can share a directory.
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
     :param Sequence[int] reruns: Trial numbers of reruns about to launch.
@@ -347,8 +349,12 @@ def rerun_directory_reuse(
     continuing: list[int] = []
     for number in reruns:
         try:
-            sources = list(_rerun_directory_sources(trials, trials[number], attempts=attempts))
-            name = _expected_trial_dir_name(trials, trials[number], attempts=attempts)
+            sources = list(
+                _rerun_directory_sources(
+                    trials, trials[number], attempts=attempts, launching_in=phase_name
+                )
+            )
+            name = _own_directory_name(sources[-1]) if sources else None
         except PhaseSweepError:
             # Its launch refuses the unresolved directory.
             continue
@@ -517,17 +523,25 @@ def _rerun_directory_sources(
     trial: FrozenTrial,
     *,
     attempts: Mapping[str, ProducingAttempt] | None = None,
+    launching_in: str | None = None,
 ) -> Iterator[FrozenTrial]:
     """Yield earlier attempts in the same directory back to its opener, stopping at one that left nothing to score.
+
+    A launch never continues a directory another phase trained in, such as that of a row taken
+    from a parent's winner whose later re-read failed, so the retry opens its own.
 
     :param Mapping[int, FrozenTrial] trials: The study's trials by number.
     :param FrozenTrial trial: A trial about to launch or one that recorded its directory.
     :param Mapping[str, ProducingAttempt] | None attempts: Producers to follow for aliases.
+    :param str | None launching_in: The phase ``trial`` is about to launch in, or ``None`` for a
+        trial that recorded its directory, defaults to None.
     :raises ProcessCleanupUncertainError: A source is invalid or its recorded directory is malformed.
     :return Iterator[FrozenTrial]: Directory sources, from the most recent to the opener.
     """
     for index, current in enumerate(_rerun_chain(trials, trial, attempts=attempts)):
         if index and current.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True:
+            return
+        if index and launching_in is not None and taken_from(launching_in, current) is not None:
             return
         try:
             recorded = _recorded_trial_dir(current)
@@ -624,7 +638,7 @@ def _trial_dir_for_attempt(
     :return TrialDirectory: The directory, rebuilt under the current phase directory, with
         the trial number and attempt that opened it and why it started fresh, if applicable.
     """
-    sources = list(_rerun_directory_sources(trials, trial))
+    sources = list(_rerun_directory_sources(trials, trial, launching_in=phase_name))
     if not sources:
         path = _trial_dir_for(experiment, phase_name, trial.number, attempt_id=attempt_id)
         number = trial.user_attrs.get(RERUN_OF_ATTR)
@@ -664,7 +678,9 @@ def _trial_dir_for_attempt(
             )
     opener = sources[-1]
     if attempts is not None and _required_trial_dir(source).name != _own_directory_name(opener):
-        opener = list(_rerun_directory_sources(trials, trial, attempts=attempts))[-1]
+        opener = list(
+            _rerun_directory_sources(trials, trial, attempts=attempts, launching_in=phase_name)
+        )[-1]
     try:
         name = _required_trial_dir(opener).name
         _, _, opener_attempt = _parse_trial_dir_name(name)

@@ -54,7 +54,12 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
 )
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.ledger import ClaimedLedger, open_phase_study, studies_of_phase
+from phasesweep.engine.ledger import (
+    ClaimedLedger,
+    open_phase_study,
+    studies_of_phase,
+    studies_taking_from,
+)
 from phasesweep.engine.optuna import (
     _measured_trial_count,
     _suggest_all,
@@ -591,7 +596,17 @@ def _keep_earlier_attempt_files(
     """
     with run.outcome_lock:
         if run.shared_measurements is None:
-            run.shared_measurements = _shared_measurements(run.other_studies)
+            takers = studies_taking_from(
+                run.phase.name,
+                (
+                    study
+                    for name in run.experiment.phases_inheriting(run.phase.name)
+                    for study in studies_of_phase(
+                        run.study._storage, run.experiment.experiment, name
+                    )
+                ),
+            )
+            run.shared_measurements = _shared_measurements((*run.other_studies, *takers))
         shared = run.shared_measurements.get(trial_dir.name, _SharedFiles())
     recorded = set(shared.measurements)
     for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:
@@ -1265,6 +1280,7 @@ def _run_phase(
             inherited_winners,
             functools.partial(studies_of_phase, study._storage, experiment.experiment),
             _environment_identity(experiment, phase.name, require_wandb_online=False),
+            study,
         )
         if phase.inherits and next_slot(study, phase) is not None
         else None

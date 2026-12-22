@@ -11,6 +11,7 @@ import shutil
 import signal
 import stat
 import struct
+import subprocess
 import sys
 import termios
 import textwrap
@@ -1021,6 +1022,36 @@ def write_xy_trainer(
         """,
     )
     return trainer, launches
+
+
+@contextlib.contextmanager
+def held_run(tmp_path: Path, config: Path) -> Iterator[list[str]]:
+    """Run a config in its own process until the launch its trainer holds has started, then stop it with SIGINT.
+
+    The body runs while that launch trains. The trainer announces itself as :func:`write_xy_trainer` does.
+
+    :param Path tmp_path: The directory holding the trainer's ``started`` flag.
+    :param Path config: The config to run.
+    :return Iterator[list[str]]: The command, to run again.
+    """
+    command = [str(console_script("phasesweep")), "run", str(config)]
+    started = tmp_path / "started"
+    runner = subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ)
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not started.exists():
+            assert runner.poll() is None, "the run ended before the held launch started"
+            assert time.monotonic() < deadline, "the held launch never started"
+            time.sleep(0.05)
+        yield command
+        runner.send_signal(signal.SIGINT)
+        assert runner.wait(timeout=60) != 0
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.wait()
 
 
 def parent_child_phases(parent: JsonObject | None, child: JsonObject | None) -> list[Phase]:

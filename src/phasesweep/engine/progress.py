@@ -235,7 +235,9 @@ def _log_reruns(
     from phasesweep.engine.paths import _phase_dir
     from phasesweep.engine.trial_dirs import rerun_directory_reuse
 
-    overwriting, continuing = rerun_directory_reuse(phase_studies_for(study), trials, reruns, root)
+    overwriting, continuing = rerun_directory_reuse(
+        phase.name, phase_studies_for(study), trials, reruns, root
+    )
     if len(overwriting) == 1:
         number, name = overwriting[0]
         log.warning(

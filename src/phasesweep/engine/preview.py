@@ -314,6 +314,7 @@ def _addressed_study(
                 inherited_winners,
                 lambda parent: recorded.studies.get(parent, ()),
                 _environment_identity(experiment, phase.name, require_wandb_online=False),
+                study,
             )
             if phase.inherits and (study is None or next_slot(study, phase) is not None)
             else None

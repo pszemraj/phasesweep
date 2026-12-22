@@ -16,6 +16,7 @@ import optuna
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import drawn_cells, draws_discrete_cells
+from phasesweep.engine.errors import StudyFingerprintMismatchError, StudySchemaMismatchError
 from phasesweep.engine.fingerprints import _same_value, reading_settings, recorded_reading
 from phasesweep.engine.inherited_measurement import InheritedMeasurement, measured_inheritance
 from phasesweep.engine.optuna import (
@@ -55,6 +56,7 @@ from phasesweep.engine.study_policy import (
     _rerun_slots,
     _standing_abort,
     _undrawn_cells,
+    _validate_environment_cohort,
     same_cohort,
 )
 from phasesweep.engine.trial import EnvironmentIdentity
@@ -190,20 +192,27 @@ def lent_attempts(
     inherited: Mapping[str, Winner],
     phase_studies: PhaseStudies,
     identity: EnvironmentIdentity,
+    study: optuna.Study | None,
 ) -> Lending | None:
     """Match an inherited parent's winner to the draws of a phase that would train its configuration again.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds, with :func:`_lender_rows` as its environment check. A phase that does not draw discrete cells (:func:`phasesweep.config.search.draws_discrete_cells`) takes nothing: ``tpe`` and ``cmaes`` draw from the results so far, so the draw a preview shows need not be the draw a run makes. Nor does one with a searched key left to the trainer's default or a cell outside its search space; each trains as it would without a parent.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds, with :func:`_lender_rows` as its environment check. A phase that does not draw discrete cells (:func:`phasesweep.config.search.draws_discrete_cells`) takes nothing: ``tpe`` and ``cmaes`` draw from the results so far, so the draw a preview shows need not be the draw a run makes. Nor does one with a searched key left to the trainer's default or a cell outside its search space; each trains as it would without a parent. A phase whose own study ran under another trainer environment takes nothing either: its launch is refused, and a row added first would leave that study holding two environments.
 
     :param Experiment experiment: The config.
     :param Phase phase: The inheriting phase.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
     :param PhaseStudies phase_studies: Loads a phase's studies: a run's storage as it is now, or a dry run's capture.
     :param EnvironmentIdentity identity: The environment the phase's trials launch under.
+    :param optuna.Study | None study: The study the phase addresses, or ``None`` before it exists.
     :return Lending | None: The members and the studies that own them, or ``None``.
     """
     if not phase.inherits or not draws_discrete_cells(phase):
         return None
+    if study is not None:
+        try:
+            _validate_environment_cohort(study, identity)
+        except (StudyFingerprintMismatchError, StudySchemaMismatchError):
+            return None
     accepted: list[list[optuna.trial.FrozenTrial]] = []
 
     def lends(winner: Winner) -> bool:
@@ -315,7 +324,8 @@ def take_winner(
     kept = [
         candidate.owner.trial
         for candidate in kept_attempts(experiment, phase, study, others)[0]
-        if candidate.terminal
+        # The parent's winner now replaces a copy of an earlier one.
+        if candidate.terminal and directory_phase(candidate.owner.trial) == phase.name
     ]
     wanted = [
         member

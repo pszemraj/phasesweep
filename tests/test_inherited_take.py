@@ -10,7 +10,6 @@ import os
 import re
 import signal
 import subprocess
-import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -40,6 +39,7 @@ from tests.conftest import (
     console_script,
     count_launches,
     cut_trial_at_phase_deadline,
+    held_run,
     invoke_cli,
     invoke_cli_boundary,
     json_key_metric,
@@ -91,28 +91,6 @@ def _raise_for_phase(phase: str, error: BaseException) -> Callable[..., object]:
         return _ADOPT(experiment, adopting, *args, **kwargs)
 
     return adopt
-
-
-def _interrupt_held_launch(tmp_path: Path, config: Path) -> list[str]:
-    """Run a config until the trainer it holds has started, stop the run with SIGINT, and return its command."""
-    command = [str(console_script("phasesweep")), "run", str(config)]
-    started = tmp_path / "started"
-    runner = subprocess.Popen(
-        command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ)
-    )
-    try:
-        deadline = time.monotonic() + 60
-        while not started.exists():
-            assert runner.poll() is None, "the run ended before the child's launch started"
-            assert time.monotonic() < deadline, "the child's launch never started"
-            time.sleep(0.05)
-        runner.send_signal(signal.SIGINT)
-        assert runner.wait(timeout=60) != 0
-    finally:
-        if runner.poll() is None:
-            runner.kill()
-            runner.wait()
-    return command
 
 
 def _lender_attempts(winner: Winner) -> set[str | None]:
@@ -727,6 +705,7 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
         winners,
         lambda name: _studies(experiment, name),
         _environment_identity(experiment, "c", require_wandb_online=False),
+        study,
     )
     assert lending is not None
     assert taking_ops.take_winner(experiment, experiment.phase("c"), study, (), lending) == []
@@ -737,7 +716,8 @@ def test_a_child_reports_what_happened_to_the_attempt_it_took(tmp_path: Path) ->
     trainer, launches = _trainer(tmp_path, hold_x=2.0)
     experiment = _experiment(tmp_path, trainer)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
-    _interrupt_held_launch(tmp_path, config)
+    with held_run(tmp_path, config):
+        pass
 
     winners = run_experiment(experiment)
 
@@ -795,7 +775,8 @@ def test_an_interrupted_child_launch_reruns_alone_beside_the_take(tmp_path: Path
     trainer, launches = _trainer(tmp_path, hold_y=1.0)
     experiment = _experiment(tmp_path, trainer)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
-    command = _interrupt_held_launch(tmp_path, config)
+    with held_run(tmp_path, config) as command:
+        pass
     interrupted = count_launches(launches)
     assert interrupted == 4
 

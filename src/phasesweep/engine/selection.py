@@ -370,7 +370,7 @@ def select_winner(
             params,
             inherited or {},
             trainer_env_digest=environment_digest,
-            trial_dir=trial_dir,
+            attempt_id=str(best.user_attrs[ATTEMPT_ID_ATTR]),
         )
         for advisory in (edge, cost, start):
             if advisory is not None:
@@ -626,11 +626,11 @@ def _inherited_advisory(
     inherited: Mapping[str, Winner],
     *,
     trainer_env_digest: str | None,
-    trial_dir: str | None = None,
+    attempt_id: str | None = None,
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. A winner in a directory of the parent's winner is that measurement, taken instead of trained again, so the advisory says that instead of comparing the row with itself. Once the parent has another winner, a row taken from its earlier one is compared like any other.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. A winner that is an attempt of the parent's winner is that measurement, taken instead of trained again, so the advisory says that instead of comparing the row with itself. Once the parent has another winner, a row taken from its earlier one is compared like any other.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
@@ -638,8 +638,8 @@ def _inherited_advisory(
     :param Mapping[str, object] params: The winning params, the winning group's for repeats.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
     :param str | None trainer_env_digest: The selected trial's recorded trainer environment.
-    :param str | None trial_dir: The winner's directory as a winner record names it,
-        ``<phase>/<name>``, or ``None`` when it is not known, defaults to None.
+    :param str | None attempt_id: The attempt that measured the winner, the group's named member
+        under repeats, or ``None`` when it is not known, defaults to None.
     :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
     """
     if trainer_env_digest is None:
@@ -682,11 +682,11 @@ def _inherited_advisory(
         *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
     ]
     lent = (
-        [measured.trial_dir]
+        [measured.attempt_id]
         if measured.repeats is None
-        else [member["trial_dir"] for member in measured.repeats["members"]]
+        else [member["attempt_id"] for member in measured.repeats["members"]]
     )
-    if trial_dir is not None and trial_dir in lent:
+    if attempt_id is not None and attempt_id in lent:
         return Advisory(
             f"no trial beat the configuration it inherited: the winner, {name} "
             f"{objective_text(metric)}, is {parent} winner trial {measured.trial_number}, "

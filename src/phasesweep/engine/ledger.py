@@ -667,6 +667,19 @@ def producer_studies_for(
     )
 
 
+def studies_taking_from(phase_name: str, studies: Iterable[optuna.Study]) -> list[optuna.Study]:
+    """Pick the studies of other phases that hold a row trained in a phase's directories.
+
+    What such a study reads there must outlive a later launch in the directory, as what the
+    phase's own studies read must.
+
+    :param str phase_name: The phase about to launch in one of its directories.
+    :param Iterable[optuna.Study] studies: Studies of any phases, from one capture or storage.
+    :return list[optuna.Study]: Those with a row taken from the phase.
+    """
+    return [study for study in studies if phase_name in taken_rows(study).values()]
+
+
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
     """Open live the studies a complete snapshot of the same journal holds.
 
