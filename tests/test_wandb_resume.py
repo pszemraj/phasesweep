@@ -31,6 +31,7 @@ from phasesweep.formats import EVIDENCE_BASELINE_SCHEMA_VERSION
 from tests.conftest import (
     ClockFactory,
     addressed_phase_study,
+    json_key_metric,
     make_experiment,
     make_trial_context,
     parent_child_phases,
@@ -916,10 +917,11 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("objective", ["wandb", "json"])
 def test_a_child_without_its_parents_wandb_gate_takes_and_verifies_the_parents_capture(
-    tmp_path: Path, wandb_worker_sdk: Callable[[str], None]
+    tmp_path: Path, wandb_worker_sdk: Callable[[str], None], objective: str
 ) -> None:
-    """A parent gated on a W&B summary key lends its winner to a child with no gates: the parent's capture also read the gate's key, and the child's selection and a run from the child verify it without training."""
+    """A parent gated on a W&B summary key lends its winner to a child with no gates: the parent's capture also read the gate's key, or alone read W&B when the objective is a local file, and the child's selection and a run from the child verify it without training."""
     tracker = _fake_wandb(wandb_worker_sdk, tmp_path)
     launches = tmp_path / "launches"
     trainer = write_trainer(
@@ -931,10 +933,14 @@ def test_a_child_without_its_parents_wandb_gate_takes_and_verifies_the_parents_c
         ap = argparse.ArgumentParser()
         ap.add_argument("--x", type=float, default=1.0)
         ap.add_argument("--y", type=float, default=0.0)
+        ap.add_argument("--out", required=True)
         args, _ = ap.parse_known_args()
         with Path({str(launches)!r}).open("a") as out:
             print("launch", file=out)
-        log_run("finished", (args.x - 2.5) ** 2 + args.y)
+        loss = (args.x - 2.5) ** 2 + args.y
+        Path(args.out).write_text(json.dumps({{"x": loss}}))
+        if "WANDB_RUN_ID" in os.environ:
+            log_run("finished", loss)
         """,
     )
     gate = WandbSummaryRequiredGate(
@@ -957,8 +963,8 @@ def test_a_child_without_its_parents_wandb_gate_takes_and_verifies_the_parents_c
     )
     experiment = make_experiment(
         persistent=tmp_path,
-        trainer=trainer,
-        metric=Metric(extractor=extractor),
+        trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
+        metric=Metric(extractor=extractor) if objective == "wandb" else json_key_metric("x"),
         trainer_config={"y": 0},
         phases=parent_child_phases({"gates": [gate.model_dump(mode="json")]}, None),
     )

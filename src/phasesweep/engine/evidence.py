@@ -890,8 +890,6 @@ def _verify_trial_evidence_dir(
             raise TrialEvidenceMissingError(
                 f"{subject} MLflow evidence disagrees with its bound attempt: {as_sentence(exc)}"
             ) from exc
-    elif capture is not None:
-        raise TrialEvidenceMissingError(f"{subject} has undeclared remote evidence.")
     if isinstance(verification.extractor, WandbExtractor) and (
         capture is None
         or source.get("metric_key") != verification.extractor.metric_key
