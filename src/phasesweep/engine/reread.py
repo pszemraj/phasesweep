@@ -30,6 +30,7 @@ from phasesweep.engine.attempts import (
     read_finished_attempt,
     uncopied_value_files,
 )
+from phasesweep.engine.bounds import recorded_constraints
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     WinnerIntegrityError,
@@ -67,6 +68,7 @@ from phasesweep.engine.optuna import (
     _PositionGridSampler,
     _sampling_trial_for_reread,
     _suggest_all,
+    _trial_count_state,
     _trial_run_state,
     _trial_target,
     next_draw_position,
@@ -1185,7 +1187,17 @@ class Adoption:
         if step.candidate.rereads:
             self.rereads += 1
             producer = step.candidate.owner.trial
-            self.changed += (step.row.state, step.row.value) != (producer.state, producer.value)
+            # A constraint the earlier reading never read rejected nothing under it.
+            read = recorded_constraints(producer, experiment)
+            earlier = experiment.model_copy(
+                update={
+                    "constraints": [each for each in experiment.constraints if each.name in read]
+                }
+            )
+            self.changed += (_trial_count_state(step.row, experiment), step.row.value) != (
+                _trial_count_state(producer, earlier),
+                producer.value,
+            )
         elif step.candidate.measured:
             self.carried += 1
         elif step.candidate.terminal:

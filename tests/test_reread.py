@@ -141,6 +141,32 @@ def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(
     ]
 
 
+@pytest.mark.parametrize(
+    ("first", "corrected"), [(None, "mem"), ("mem", "acc")], ids=["rejects", "accepts"]
+)
+def test_a_re_read_counts_the_trials_a_constraint_newly_rejects_or_accepts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, first: str | None, corrected: str
+) -> None:
+    """The scores stay the same, so only the bound tells which outcomes changed. A constraint the first reading never read rejected nothing under it."""
+    trainer, launches = _counting_trainer(tmp_path)
+
+    def experiment(key: str | None) -> Experiment:
+        # x is 1, 2 and 4: mem is ten times it and acc is x itself.
+        limits = (
+            []
+            if key is None
+            else [Constraint(name="limit", max=15, extractor=_metric(key).extractor)]
+        )
+        return _experiment(tmp_path, trainer, _metric("loss"), constraints=limits)
+
+    run_experiment(experiment(first))
+    caplog.set_level(logging.INFO)
+    run_experiment(experiment(corrected))
+
+    assert "(2 changed outcome)" in caplog.text
+    assert _launches(launches) == 3
+
+
 def test_a_dry_run_allows_the_one_trial_a_corrected_key_would_measure(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
