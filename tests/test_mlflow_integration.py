@@ -1228,20 +1228,13 @@ def test_a_creation_left_pending_in_a_store_given_up_is_retired_without_a_search
     """A run creation that got no answer before the store was lost is retired without a search once ``--new-store`` moves the study to an experiment with another ID, so a plain sync then ends with nothing pending."""
     from phasesweep.tracking import mlflow as worker
     from phasesweep.tracking import session
-    from phasesweep.tracking.session import creation_window_end, pending_creation_records
+    from phasesweep.tracking.session import pending_creation_records
 
     uri, client, experiment_id, process = offline_server
     name = client.get_experiment(experiment_id).name
 
     def addressed(n_trials: int) -> Experiment:
-        # A short request window lets the unanswered creation expire within the test.
-        experiment = _addressed_experiment(
-            tmp_path, n_trials, tracking_uri=uri, experiment_name=name
-        )
-        assert experiment.mlflow is not None
-        return experiment.model_copy(
-            update={"mlflow": experiment.mlflow.model_copy(update={"timeout_seconds": 3})}
-        )
+        return _addressed_experiment(tmp_path, n_trials, tracking_uri=uri, experiment_name=name)
 
     run_experiment(addressed(1))
     respond = session.request_operation
@@ -1257,7 +1250,8 @@ def test_a_creation_left_pending_in_a_store_given_up_is_retired_without_a_search
         patch.setattr(worker, "request_operation", attempt_creation_unanswered)
         run_experiment(topped_up)
     [intent] = pending_creation_records(topped_up)
-    window = creation_window_end(topped_up, intent)
+    # Age the intent past the window in which its lost request could still create the run.
+    os.utime(intent, (0, 0))
     process.terminate()
     process.wait(timeout=15)
 
@@ -1266,7 +1260,6 @@ def test_a_creation_left_pending_in_a_store_given_up_is_retired_without_a_search
     with mlflow_http_server(lost, migrated_store, port=urlsplit(uri).port) as (_, served, _):
         served.create_experiment("unrelated")
         assert served.create_experiment(name) != experiment_id
-        time.sleep(max(0.0, window - time.time()))
         sync_tracking(topped_up, new_store=True)
         assert sync_tracking(topped_up)["pending"] == 0
 
