@@ -24,11 +24,7 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine import taking as taking_ops
-from phasesweep.engine.errors import (
-    LaunchEnvironmentError,
-    PhaseTimeoutError,
-    StudyFingerprintMismatchError,
-)
+from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validate_ledger
 from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _experiment_dir
@@ -1177,24 +1173,14 @@ def test_a_changed_environment_between_stages_trains_the_cell_without_refusing(
     [{"type": "grid", "seed": 1}, {"type": "random", "seed": 0}],
     ids=["partial-grid", "seeded-random"],
 )
-def test_a_new_child_only_needs_the_trainer_if_a_draw_remains(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    sampler: JsonObject,
+def test_a_dry_run_carries_a_known_take_into_the_next_phase(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: JsonObject
 ) -> None:
-    """A known take supplies the next phase's exact draw with no trainer on PATH, but an extra draw needs it."""
+    """A phase filled by a recorded winner hands the next phase that winner, so its preview knows the draws it takes."""
     trainer, launches = _trainer(tmp_path)
     base: JsonObject = {"y": 0, "z": 0}
     initial = _experiment(tmp_path, trainer, trainer_config=base, parent_only=True)
     parent = run_experiment(initial)["p"]
-    monkeypatch.setenv("PATH", str(tmp_path))
-    extra = _experiment(tmp_path, trainer, trainer_config=base)
-    for dry_run in (True, False):
-        with pytest.raises(LaunchEnvironmentError, match="program 'python' is not on"):
-            run_experiment(extra, dry_run=dry_run)
-    assert not _studies(extra)
-
     child: JsonObject = {
         "n_trials": 1,
         "search_space": {"y": {"type": "categorical", "choices": [0]}},

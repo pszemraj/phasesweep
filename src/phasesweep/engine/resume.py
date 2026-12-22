@@ -18,7 +18,7 @@ import phasesweep.engine.study_policy as study_policy_ops
 from phasesweep.config.composition import winner_overrides
 from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import draws_discrete_cells, trial_target_refusal
+from phasesweep.config.search import trial_target_refusal
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
@@ -33,12 +33,7 @@ from phasesweep.engine.errors import (
     target_above_ceiling,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
-from phasesweep.engine.optuna import (
-    _measured_trial_count,
-    _trial_target,
-    study_named,
-    winning_trial,
-)
+from phasesweep.engine.optuna import _measured_trial_count, study_named, winning_trial
 from phasesweep.engine.publication import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.selection import _phase_refusal, select_winner
@@ -378,7 +373,7 @@ def _preflight_missing_reached_phase_environments(
     *,
     from_phase: str | None,
 ) -> None:
-    """Check new phases before recovery unless a parent winner could fill the entire target.
+    """Check, before recovery, that each reached phase with no durable study could start its trials.
 
     When ``execution.inherit_env`` lists PATH, so the other phases recorded the one the shell
     supplied, and theirs has the missing program, the first refusal offers that recorded
@@ -394,17 +389,10 @@ def _preflight_missing_reached_phase_environments(
     """
     recorded = [study for studies in existing_studies.values() for study in studies]
     for _index, phase in experiment.phases_from(from_phase):
-        if phase.name in existing_studies:
-            continue
-        # A parent can supply at most one configuration. The phase checks any remaining
-        # launches once recovery and parent selection settle which draws it can take.
-        if recorded and phase.inherits and draws_discrete_cells(phase):
-            members = 1 if phase.repeats is None else len(phase.repeats.values)
-            if _trial_target(phase, ()) == members:
-                continue
-        study_policy_ops._launch_preflight(
-            experiment, phase.name, None, later=(), recorded=recorded
-        )
+        if phase.name not in existing_studies:
+            study_policy_ops._launch_preflight(
+                experiment, phase.name, None, later=(), recorded=recorded
+            )
 
 
 def _reject_fixed_targets_without_study(
