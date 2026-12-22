@@ -273,7 +273,10 @@ def take_winner(
     pool = kept_attempts(experiment, phase, study, others)[0]
     try:
         _validate_environment_cohort(
-            study, lending.identity, [candidate.owner.trial for candidate in pool]
+            study,
+            lending.identity,
+            [candidate.owner.trial for candidate in pool],
+            root=_experiment_dir(experiment),
         )
     except (StudyFingerprintMismatchError, StudySchemaMismatchError):
         return []

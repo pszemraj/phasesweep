@@ -67,7 +67,7 @@ def producing_attempts(
         directory was recorded, defaults to None.
     :return dict[str, ProducingAttempt]: Unambiguous producing rows by attempt ID.
     """
-    from phasesweep.engine.study_policy import _allocation_contexts
+    from phasesweep.engine.study_policy import _allocated_generations
 
     numbered = {
         study.study_name: {trial.number: trial for trial in study.get_trials(deepcopy=False)}
@@ -83,10 +83,7 @@ def producing_attempts(
     }
     owners: dict[str, list[ProducingAttempt]] = defaultdict(list)
     configs = cache(_load_generation_experiment)
-    generations = {
-        study.study_name: {record["generation_id"] for record in _allocation_contexts(study)}
-        for study in studies
-    }
+    generations = {study.study_name: set(_allocated_generations(study)) for study in studies}
     have_allocations = any(generations.values())
     for study in studies:
         owner = _study_phase(study.study_name)

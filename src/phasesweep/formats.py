@@ -19,7 +19,7 @@ ABORT_RECORD_SCHEMA_VERSION = 1
 PHASE_RECOVERY_SCHEMA_VERSION = 2
 PHASE_DECISION_SCHEMA_VERSION = 4
 TRAINER_INPUT_SCHEMA_VERSION = 1
-ALLOCATION_CONTEXT_SCHEMA_VERSION = 1
+ALLOCATION_CONTEXT_SCHEMA_VERSION = 2
 # Objective-evidence provenance, a trial attr copied into each winner record.
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 10
 # Log-regex evaluation revision, hashed into provenance. Revision 4 matches with UTF-8 replacement.

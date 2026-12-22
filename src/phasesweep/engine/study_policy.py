@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
-from typing import Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple
 
 import optuna
 
@@ -58,11 +58,11 @@ from phasesweep.engine.optuna import (
     _trial_target,
     study_named,
 )
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     METRIC_EXTRACTOR_LABEL,
     PHASE_DECISION_ATTR,
@@ -71,7 +71,6 @@ from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
-    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     _failure_reason_starts,
@@ -81,6 +80,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _rerun_source,
     _stopped_before_launch,
+    _trainer_never_started,
     _trainer_seconds,
     _trial_interrupted,
     _unique_trial_outcomes,
@@ -332,14 +332,6 @@ def _retire_partial_decision(study: optuna.Study) -> None:
     """
     if study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
         study.set_user_attr(PHASE_DECISION_ATTR, None)
-
-
-class _AllocationRecord(TypedDict):
-    """One validated allocation boundary and its trainer environment."""
-
-    generation_id: str
-    first_trial_number: int
-    trainer_environment: str
 
 
 def _load_accepted_partial_decision(
@@ -742,80 +734,41 @@ def validate_adopted_environment(experiment: Experiment, phase: Phase, plan: Ado
     """
     if plan.taken or plan.whole_run.total:
         identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
-        _validate_environment_cohort(plan.complete, identity, plan.later, launching=False)
+        _validate_environment_cohort(
+            plan.complete, identity, plan.later, root=_experiment_dir(experiment), launching=False
+        )
 
 
-def _allocation_contexts(study: optuna.Study) -> list[_AllocationRecord]:
-    """Return the valid allocation records of a study's durable context.
+def _allocated_generations(study: optuna.Study) -> list[str]:
+    """Return the generations whose runs launched trials into a study.
 
     :param optuna.Study study: Study holding the allocation context.
-    :return list[_AllocationRecord]: Valid allocation records, ordered by creation.
+    :return list[str]: The generation IDs, oldest first.
     """
     try:
-        allocations = versioned_object(
+        generations = versioned_object(
             study.user_attrs.get(_ALLOCATION_CONTEXT_ATTR),
             record="the allocation context",
             version=ALLOCATION_CONTEXT_SCHEMA_VERSION,
-        ).get("allocations")
+        ).get("generations")
     except ValueError:
         return []
-    if not isinstance(allocations, list):
+    if not isinstance(generations, list):
         return []
-    records: list[_AllocationRecord] = []
-    for record in allocations:
-        if not isinstance(record, dict):
-            continue
-        generation_id, first, environment = (
-            record.get("generation_id"),
-            record.get("first_trial_number"),
-            record.get("trainer_environment"),
-        )
-        if (
-            not isinstance(generation_id, str)
-            or not generation_id
-            or type(first) is not int
-            or first < 0
-            or not isinstance(environment, str)
-            or not environment
-        ):
-            continue
-        records.append(
-            {
-                "generation_id": generation_id,
-                "first_trial_number": first,
-                "trainer_environment": environment,
-            }
-        )
-    return records
+    return [generation for generation in generations if isinstance(generation, str)]
 
 
-def _record_allocation_context(
-    study: optuna.Study,
-    *,
-    generation_id: str,
-    trainer_environment: str,
-) -> None:
-    """Persist the trainer environment before Optuna allocates a trial.
+def _record_allocation_context(study: optuna.Study, *, generation_id: str) -> None:
+    """Persist the generation before Optuna allocates one of its trials.
 
     :param optuna.Study study: Study about to allocate work.
     :param str generation_id: Generation that owns the pending allocation.
-    :param str trainer_environment: Semantic trainer-environment digest.
     """
-    trials = study.get_trials(deepcopy=False)
-    first_trial_number = max((trial.number for trial in trials), default=-1) + 1
-    records = _allocation_contexts(study)
-    records.append(
-        {
-            "generation_id": generation_id,
-            "first_trial_number": first_trial_number,
-            "trainer_environment": trainer_environment,
-        }
-    )
     study.set_user_attr(
         _ALLOCATION_CONTEXT_ATTR,
         {
             "schema_version": ALLOCATION_CONTEXT_SCHEMA_VERSION,
-            "allocations": records,
+            "generations": [*_allocated_generations(study), generation_id],
         },
     )
 
@@ -1214,25 +1167,6 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     return [trial.number for trial in study.get_trials(deepcopy=False)[first:]]
 
 
-def _trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> str | None:
-    """Return a trial's environment digest, or its allocation's when it never launched.
-
-    :param optuna.Study study: Study containing the allocation context.
-    :param optuna.trial.FrozenTrial trial: The trial.
-    :return str | None: The digest, or ``None`` when unknown.
-    """
-    attrs = trial.user_attrs
-    recorded = attrs.get(TRAINER_ENV_DIGEST_ATTR)
-    if isinstance(recorded, str) and recorded:
-        return recorded
-    if any(attr in attrs for attr in (TRIAL_DIR_ATTR, ATTEMPT_ID_ATTR, GENERATION_ID_ATTR)):
-        return None
-    for record in reversed(_allocation_contexts(study)):
-        if trial.number >= record["first_trial_number"]:
-            return record["trainer_environment"]
-    return None
-
-
 _NO_RECORDED_ENVIRONMENT = (
     "No trial from the other cohort recorded its environment, so the difference cannot be named."
 )
@@ -1471,22 +1405,20 @@ def _environment_mappings(
 
 def _trial_cohort(
     current: EnvironmentIdentity,
-    study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
     mappings: Mapping[str, Mapping[str, str]],
 ) -> str | None:
     """Return the environment digest a trial has as the current config compares it.
 
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
-    :param optuna.Study study: Study holding the trial's allocation context.
     :param optuna.trial.FrozenTrial trial: The trial.
     :param Mapping[str, Mapping[str, str]] mappings: :func:`_environment_mappings` of the trials
         it is judged among.
     :return str | None: The digest to set beside ``current.digest``, or ``None`` when the trial
         has no environment identity.
     """
-    environment = _trial_environment(study, trial)
-    if environment is None:
+    environment = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
+    if not isinstance(environment, str) or not environment:
         return None
     return current.cohort_digest(environment, mappings.get(environment))
 
@@ -1505,7 +1437,7 @@ def same_cohort(
     :return bool: Whether its environment, as the current config compares it, is this one.
     """
     mappings = _environment_mappings([*study.get_trials(deepcopy=False), trial])
-    return _trial_cohort(current, study, trial, mappings) == current.digest
+    return _trial_cohort(current, trial, mappings) == current.digest
 
 
 def attempts_elsewhere(study: optuna.Study, current: EnvironmentIdentity) -> frozenset[str]:
@@ -1524,7 +1456,7 @@ def attempts_elsewhere(study: optuna.Study, current: EnvironmentIdentity) -> fro
         attempt_id
         for trial in trials
         if isinstance(attempt_id := trial.user_attrs.get(ATTEMPT_ID_ATTR), str)
-        and _trial_cohort(current, study, trial, mappings) != current.digest
+        and _trial_cohort(current, trial, mappings) != current.digest
     )
 
 
@@ -1533,21 +1465,23 @@ def _validate_environment_cohort(
     current: EnvironmentIdentity,
     later: Sequence[optuna.trial.FrozenTrial] = (),
     *,
+    root: Path,
     launching: bool = True,
 ) -> None:
     """Refuse to allocate into a different or unknown environment cohort.
 
     Each trial is compared as the current config would compare it: names the config passes
-    through are left out of the recorded mapping, which a trial that never launched shares
-    with any trial recorded under the same digest. A trial whose trainer failed holds nothing any
+    through are left out of the recorded mapping. A trial whose trainer failed holds nothing any
     reading can score, so it is not judged: listing the variable its trainer missed continues
     the study, and its retry starts in a directory of its own (:func:`attempts_elsewhere`). One
     whose trainer finished and whose evidence was refused is judged, since a corrected reading
-    ranks it. A queued rerun has trained nothing, and the trial it reruns is judged itself.
+    ranks it. A queued rerun and a trial stopped before its trainer started have trained nothing
+    under any environment.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
+    :param Path root: The artifact root where the tree is now, which holds the attempt records.
     :param bool launching: Whether trials are about to launch under ``current``, defaults to True.
         Otherwise the trials only have to share one cohort, whichever it is.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
@@ -1560,7 +1494,7 @@ def _validate_environment_cohort(
         if trial.state != optuna.trial.TrialState.WAITING
         and (
             trial.state != optuna.trial.TrialState.FAIL
-            or _trial_interrupted(trial)
+            or (_trial_interrupted(trial) and not _trainer_never_started(trial, root))
             or _trainer_seconds(trial) is not None
         )
     ]
@@ -1571,7 +1505,7 @@ def _validate_environment_cohort(
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
     for trial in trials:
-        environment = _trial_cohort(current, study, trial, mappings)
+        environment = _trial_cohort(current, trial, mappings)
         if environment is None:
             missing.append(trial.number)
             continue
@@ -1881,7 +1815,7 @@ def _launch_preflight(
     """
     identity = _environment_identity(experiment, phase_name)
     if study is not None:
-        _validate_environment_cohort(study, identity, later)
+        _validate_environment_cohort(study, identity, later, root=_experiment_dir(experiment))
     _require_launch_target(experiment, current=identity, recorded=recorded)
     return identity
 

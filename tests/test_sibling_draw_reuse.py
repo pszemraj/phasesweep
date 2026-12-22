@@ -34,7 +34,7 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
 )
-from phasesweep.engine.study_policy import _allocation_contexts, _record_reruns
+from phasesweep.engine.study_policy import _allocated_generations, _record_reruns
 from phasesweep.engine.trial import TrialResult
 from phasesweep.engine.trial_dirs import producing_attempts
 from phasesweep.evidence.models import JsonExtractor
@@ -593,8 +593,7 @@ def test_an_adopted_attempt_belongs_to_the_study_that_launched_it(tmp_path: Path
         study.study_name: {
             row.user_attrs[ATTEMPT_ID_ATTR]
             for row in study.trials
-            if row.user_attrs[GENERATION_ID_ATTR]
-            in {record["generation_id"] for record in _allocation_contexts(study)}
+            if row.user_attrs[GENERATION_ID_ATTR] in _allocated_generations(study)
         }
         for study in (addressed_phase_study(first), addressed_phase_study(second))
     }

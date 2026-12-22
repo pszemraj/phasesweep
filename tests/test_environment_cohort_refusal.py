@@ -14,19 +14,27 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
 from pathlib import Path
 
 import optuna
 import pytest
 import yaml
 
+import phasesweep.engine.phase as phase_ops
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
-from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR, TRIAL_DIR_ATTR
+from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
+    TRAINER_ENV_ATTR,
+    TRAINER_ENV_DIGEST_ATTR,
+    TRIAL_DIR_ATTR,
+)
 from phasesweep.engine.study_policy import (
     _environment_cohort_remediation,
     _EnvironmentChange,
@@ -87,7 +95,7 @@ def _identity(experiment: Experiment) -> EnvironmentIdentity:
 def _refused(study: optuna.Study, current: EnvironmentIdentity) -> StudyFingerprintMismatchError:
     """Return the refusal for ``current`` against ``study``."""
     with pytest.raises(StudyFingerprintMismatchError) as caught:
-        _validate_environment_cohort(study, current)
+        _validate_environment_cohort(study, current, root=Path())
     assert type(caught.value) is StudyFingerprintMismatchError
     assert caught.value.action is OperatorAction.FIX_CONFIG
     assert str(caught.value).startswith(
@@ -321,7 +329,7 @@ def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
     if "WANDB_API_KEY" in execution.passthrough_env:
         assert before.values["WANDB_API_KEY"] == "first-secret"
         assert after.values["WANDB_API_KEY"] == "rotated-secret"
-    _validate_environment_cohort(study, after)
+    _validate_environment_cohort(study, after, root=Path())
 
 
 @pytest.mark.integration
@@ -531,6 +539,72 @@ def test_listing_the_variable_every_trial_missed_continues_the_study(
     monkeypatch.setenv("MY_DATA_SCALE", "0.25")
     with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
         run_experiment(experiment(5, "MY_DATA_SCALE"))
+
+
+@pytest.mark.parametrize("stopped", ["before-its-attempt", "before-its-trainer"])
+def test_listing_the_missed_variable_continues_past_a_trial_an_abort_kept_from_launching(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: str
+) -> None:
+    """Two trials run at once. The first fails on an unlisted variable and aborts the phase before the second one's trainer starts. The second trained nothing under either environment, so listing the variable and raising the target continues the study."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py", "import os\nprint('x=' + os.environ['MY_DATA_SCALE'])\n"
+    )
+
+    def experiment(n_trials: int, *listed: str) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=n_trials,
+            n_jobs=2,
+            gpu_policy="none",
+            allow_no_gpu_isolation=True,
+            max_consecutive_failures=1,
+            sampler=Sampler(type="random", seed=1),
+            search_space={"width": IntParam(type="int", low=1, high=64)},
+        )
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            phases=[phase],
+            execution=ExecutionContext(inherit_env=list(listed)),
+        )
+
+    objective, prepare = phase_ops._objective, phase_ops.prepare_trainer_input
+    second = threading.local()
+
+    def wait_for_the_abort() -> None:
+        """Hold the second trial's worker until the first trial aborted the phase."""
+        deadline = time.monotonic() + 60
+        while not second.run.aborted:
+            assert time.monotonic() < deadline, "the first trial never aborted the phase"
+            time.sleep(0.01)
+
+    def objective_after(run: phase_ops._PhaseExecution, trial: optuna.Trial) -> float:
+        """Hold the second trial before it has an attempt, or let it reach its trainer input."""
+        if trial.number == 1:
+            second.run = run
+            if stopped == "before-its-attempt":
+                wait_for_the_abort()
+        return objective(run, trial)
+
+    def prepare_after(**kwargs: object) -> object:
+        """Hold the second trial once it has an attempt."""
+        if hasattr(second, "run"):
+            wait_for_the_abort()
+        return prepare(**kwargs)
+
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("MY_DATA_SCALE", "0.5")
+    with monkeypatch.context() as ordered, pytest.raises(PhaseSweepError, match="aborted"):
+        ordered.setattr(phase_ops, "_objective", objective_after)
+        ordered.setattr(phase_ops, "prepare_trainer_input", prepare_after)
+        run_experiment(experiment(2))
+    first, unlaunched = phase_trials(experiment(2), "p")
+    assert first.state == unlaunched.state == optuna.trial.TrialState.FAIL
+    assert (ATTEMPT_ID_ATTR in unlaunched.user_attrs) is (stopped == "before-its-trainer")
+
+    winners = run_experiment(experiment(3, "MY_DATA_SCALE"))
+
+    assert winners["p"].metric == 0.5
 
 
 def test_listing_the_missed_variable_continues_past_a_retry_an_abort_left_queued(

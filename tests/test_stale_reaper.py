@@ -49,7 +49,6 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
 )
-from phasesweep.engine.study_policy import _record_allocation_context
 from phasesweep.errors import OperatorAction, ProcessCleanupUncertainError
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
@@ -404,11 +403,10 @@ _MISSING = object()
 
 
 @pytest.mark.integration
-def test_allocation_context_covers_first_environment_write_failure(
+def test_a_trial_that_stopped_before_recording_its_environment_blocks_no_later_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A failed first environment write does not poison abort recovery."""
-
+    """A trial whose first environment write failed never launched, so a raised target continues the study."""
     trainer = write_trainer(tmp_path, "print('x=1.0')")
     exp = make_experiment(
         workdir=tmp_path / "runs",
@@ -866,47 +864,6 @@ def test_study_scan_confirms_a_terminal_trial_whose_launch_withheld_its_payload(
             "withheld", stale.attempt_dir, stale.trial_dir, "old-generation", "p", stale.number
         ): False
     }
-
-
-def test_registry_settlement_keeps_the_allocation_environment_across_an_interrupted_outcome_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A registered RUNNING trial that recorded no environment takes its allocation's digest before its outcome, as the study scan's does, so an interrupted settlement leaves it for the retry."""
-    experiment = make_experiment(
-        experiment="registry-environment",
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'ledger.journal'}",
-    )
-    study = new_phase_study(experiment, "p")
-    _record_allocation_context(study, generation_id="old-generation", trainer_environment="e" * 64)
-    trial = study.ask()
-    trial_dir, attempt_dir = make_stale_trial_dirs(experiment, "p", trial.number, "env-attempt")
-    write_attempt_lifecycle(attempt_dir, attempt_id="env-attempt", state="allocated")
-    _register_active_attempt(
-        experiment,
-        attempt_id="env-attempt",
-        phase_name="p",
-        study_name=study.study_name,
-        trial_number=trial.number,
-        trial_dir=trial_dir,
-        attempt_dir=attempt_dir,
-        generation_id="old-generation",
-    )
-    with monkeypatch.context() as interrupted:
-        patch_rejected_trial_user_attr(interrupted, TRIAL_OUTCOME_ATTR, "outcome write stopped")
-        with pytest.raises(StudyStorageUnavailableError, match="outcome write stopped"):
-            _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
-    [stored] = study.get_trials(deepcopy=False)
-    assert stored.state == optuna.trial.TrialState.RUNNING
-    assert stored.user_attrs[TRAINER_ENV_DIGEST_ATTR] == "e" * 64
-
-    report = _PreflightCleanupReport()
-    _preflight_active_attempts(experiment, report, confirm=True)
-
-    [stored] = study.get_trials(deepcopy=False)
-    assert stored.state == optuna.trial.TrialState.FAIL
-    assert stored.user_attrs[TRAINER_ENV_DIGEST_ATTR] == "e" * 64
-    assert report.recovered_attempt_ids == {"env-attempt"}
 
 
 @pytest.mark.integration

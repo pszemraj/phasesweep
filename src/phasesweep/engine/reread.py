@@ -86,7 +86,6 @@ from phasesweep.engine.state import (
     FINISHED_TRIAL_STATES,
     OVERRIDES_ATTR,
     RERUN_OF_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     PhaseIdentityRecord,
@@ -112,7 +111,6 @@ from phasesweep.engine.study_policy import (
     _retire_partial_decision,
     _scheduled_reruns,
     _standing_abort,
-    _trial_environment,
     _undrawn_cells,
     _validate_environment_cohort,
 )
@@ -712,10 +710,6 @@ def _adopted_row(
         policy=measured.policy,
     )
     attrs = {**content.user_attrs, TRIAL_OUTCOME_ATTR: outcome}
-    if not attrs.get(TRAINER_ENV_DIGEST_ATTR):
-        environment = _trial_environment(owner.study, owner.trial)
-        if environment is not None:
-            attrs[TRAINER_ENV_DIGEST_ATTR] = environment
     attrs.pop(DRAW_POSITION_ATTR, None)
     if slot.rerun is not None:
         source = slot.waiting or slot.rerun
@@ -1635,7 +1629,9 @@ def adopt_kept_attempts(
                 flush(continues())
             else:
                 if launched_under is not None:
-                    _validate_environment_cohort(study, launched_under, (step.row,))
+                    _validate_environment_cohort(
+                        study, launched_under, (step.row,), root=_experiment_dir(experiment)
+                    )
                 held.append(step)
         # The kept attempts ran out, so any slot left launches.
         flush(continues() and next_slot(mirror, experiment, phase) is not None)

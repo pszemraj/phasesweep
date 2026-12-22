@@ -18,7 +18,6 @@ from phasesweep.engine.attempts import (
     _PreflightCleanupReport,
     _record_cleanup_recovery,
     _record_stale_trial_outcome,
-    _record_trial_environment,
     _record_unfinished_trial_outcome,
     _retire_active_attempt,
     _settle_stale_attempt,
@@ -107,7 +106,6 @@ def project_stale_trials(
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
             settlement = _stale_trial_settlement(trial, outcome, _experiment_dir(experiment))
-            _record_trial_environment(mirror, trial)
             if settlement.state == "EVIDENCE_PENDING":
                 evidence_pending = True
                 if not assume_pending_failures:

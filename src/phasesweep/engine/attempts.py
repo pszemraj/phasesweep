@@ -43,7 +43,6 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
     TRAINER_INPUT_ATTR,
     TRIAL_OUTCOME_ATTR,
     RecoveredTrialState,
@@ -574,19 +573,6 @@ def _record_recovery_interruption(study: optuna.Study, trial: optuna.trial.Froze
         _record_stale_trial_outcome(study, trial)
 
 
-def _record_trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-    """Record the environment digest a stale trial's allocation implies when the trial recorded none.
-
-    :param optuna.Study study: Study holding the trial and its allocation context.
-    :param optuna.trial.FrozenTrial trial: The trial as read before settlement.
-    """
-    from phasesweep.engine.study_policy import _trial_environment
-
-    environment = _trial_environment(study, trial)
-    if environment is not None and environment != trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR):
-        optuna.Trial(study, trial._trial_id).set_user_attr(TRAINER_ENV_DIGEST_ATTR, environment)
-
-
 def _settle_stale_attempt(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
@@ -635,7 +621,6 @@ def _settle_stale_attempt(
     if confirm and terminal:
         _record_cleanup_recovery(study, trial)
     elif confirm:
-        _record_trial_environment(study, trial)
         # A registry entry is written before the trial's own identity attributes.
         ids = () if record is None else (record.attempt_id, record.generation_id)
         try:

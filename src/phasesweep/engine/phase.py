@@ -1411,11 +1411,7 @@ def _run_phase(
     _retire_partial_decision(study)
     try:
         try:
-            _record_allocation_context(
-                study,
-                generation_id=generation_id,
-                trainer_environment=environment_identity.digest,
-            )
+            _record_allocation_context(study, generation_id=generation_id)
             recorded_reruns = _record_reruns(study, phase)
             explain_reruns = True
             timeout = (
