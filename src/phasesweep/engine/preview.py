@@ -567,7 +567,7 @@ def _stand_in_lender(
 ) -> tuple[InheritedMeasurement, tuple[str, ...]] | None:
     """Find the parent whose winner a phase's draw may take once the run has it, and what that still depends on.
 
-    A phase that keeps what its parent selects starts from the parent's configuration whatever that is. Each value no phase has selected yet is therefore judged as a mark of its own, equal only to itself. A phase that fixes such a key to one value, or combines it with another parent's, matches only if the run selects the values that parent trained with, which is judged by giving the key the same mark everywhere. Trials the parent has yet to launch run under the phase's environment, and those it recorded may not have.
+    A phase that keeps what its parent selects starts from the parent's configuration whatever that is. Each value no phase has selected yet is therefore judged as a mark of its own, equal only to itself. A phase that fixes such a key to one value, or combines it with another parent's, matches only if the run selects the values that parent trained with, which is judged by giving the key the same mark everywhere. The parent's trials, recorded or yet to launch, may run under another trainer environment than the phase's, as when only the parent has a W&B gate, and a winner trained there lends nothing.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
@@ -613,12 +613,16 @@ def _stand_in_lender(
     if found is None:
         return None
     identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
-    if not all(
+    launched = _environment_identity(experiment, found.parent, require_wandb_online=False)
+    shared = {launched.digest == identity.digest} | {
         same_cohort(identity, study, row)
         for study in studies.get(found.parent, ())
         for row in study.get_trials(deepcopy=False)
         if _trainer_seconds(row) is not None
-    ):
+    }
+    if True not in shared:
+        return None
+    if False in shared:
         conditions.append("it ran under this trainer environment")
     return found, tuple(conditions)
 

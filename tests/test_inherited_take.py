@@ -53,6 +53,7 @@ from tests.conftest import parent_child_experiment as _experiment
 from tests.conftest import parent_child_phases as _phases
 from tests.conftest import write_xy_trainer as _trainer
 from tests.plan_helpers import plan_lines, plan_total
+from tests.tracking_helpers import switchable_wandb
 
 pytestmark = pytest.mark.integration
 
@@ -589,6 +590,42 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     assert verdict in lines
     assert [line for line in lines if "would take" in line] == ([] if note is None else [note])
     assert ("take 1 from a parent's winner" in plan_total(caplog)) == ("and take 1" in verdict)
+
+
+def test_a_dry_run_counts_no_take_from_a_parent_that_launches_under_another_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wandb_worker_sdk: Callable[[str], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only the parent has a W&B gate, which sets ``WANDB_PROJECT`` itself, while the child tracks the listed one. The child cannot take the parent's winner, so the dry run counts every trainer the run launches."""
+    switchable_wandb(wandb_worker_sdk, tmp_path)
+    monkeypatch.setenv("WANDB_PROJECT", "p")
+    trainer, launches = _trainer(tmp_path)
+    gate: JsonObject = {
+        "type": "wandb_summary_required",
+        "base_url": "http://localhost",
+        "entity": "e",
+        "project": "p",
+        "keys": ["x"],
+        "poll_seconds": 0.05,
+    }
+    experiment = _experiment(
+        tmp_path,
+        trainer,
+        parent={"gates": [gate]},
+        execution=ExecutionContext(inherit_env=["WANDB_PROJECT"]),
+    )
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment, dry_run=True)
+    lines = plan_lines(caplog)
+    total = plan_total(caplog)
+    run_experiment(experiment)
+
+    assert "c  would launch 2 trials" in lines
+    assert f"would launch {count_launches(launches)} trials across 2 phases" in total
+    assert not any("would take" in line for line in lines) and "take" not in total
 
 
 @pytest.mark.parametrize(
