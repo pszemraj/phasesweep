@@ -541,6 +541,12 @@ def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
     )
 
 
+_IF_SELECTED = (
+    "c  a draw at y=0 would take p's winner instead of training it, if the run selects the values p "
+    "trained with"
+)
+
+
 @pytest.mark.parametrize(
     ("child", "verdict", "note"),
     [
@@ -560,9 +566,9 @@ def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
             None,
         ),
         ({"sampler": {"type": "tpe", "seed": 0}}, "c  would launch 2 trials", None),
-        ({"fixed_overrides": {"x": 1}}, "c  would launch 2 trials", None),
-        ({"fixed_overrides": {"x": 2}}, "c  would launch 2 trials", None),
-        ({"fixed_overrides": {"x": 4}}, "c  would launch 2 trials", None),
+        ({"fixed_overrides": {"x": 1}}, "c  would launch 2 trials", _IF_SELECTED),
+        ({"fixed_overrides": {"x": 2}}, "c  would launch 2 trials", _IF_SELECTED),
+        ({"fixed_overrides": {"x": 4}}, "c  would launch 2 trials", _IF_SELECTED),
     ],
     ids=["full-grid", "partial-grid", "start-not-searched", "tpe", "fixes-1", "fixes-2", "fixes-4"],
 )
@@ -573,7 +579,7 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     verdict: str,
     note: str | None,
 ) -> None:
-    """Before a parent with gates the child lacks runs, a whole grid's take is certain and counted. A partial grid keeps its count and says which draw would take the parent's winner, and a phase that cannot draw the parent's configuration, or whose sampler never takes, says nothing. Nor does one that fixes the key the parent searches, at any of its values: which one the parent selects is unknown."""
+    """Before a parent with gates the child lacks runs, a whole grid's take is certain and counted. A partial grid keeps its count and says which draw would take the parent's winner, and a phase that cannot draw the parent's configuration, or whose sampler never takes, says nothing. One that fixes the key the parent searches keeps its count at any value, since which one the parent selects is unknown, and says what the take depends on."""
     trainer, _ = _trainer(tmp_path)
     caplog.set_level(logging.INFO)
 
@@ -629,6 +635,95 @@ def test_a_dry_run_after_the_parent_alone_ran_takes_without_refusing(
     assert count_launches(launches) == 3 + experiment.phase("c").n_trials - 1
     (study,) = _studies(experiment)
     assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in _taken(study)] == [winners["p"].attempt_id]
+
+
+def test_a_dry_run_says_what_a_take_beside_a_second_unrun_parent_depends_on(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The child combines the parent's winner with another phase's selection. Its draw is the parent's configuration only if that phase keeps the base value, so the dry run counts both cells and names the condition. The run selects that value and takes one of them."""
+    trainer, launches = _trainer(tmp_path)
+    built = _experiment(tmp_path, trainer, trainer_config={"y": 0, "z": 0})
+    parent, child = built.phases
+    other = Phase.model_validate(
+        {
+            **parent.model_dump(exclude_unset=True),
+            "name": "q",
+            "n_trials": 1,
+            "search_space": {"z": {"type": "categorical", "choices": [0]}},
+        }
+    )
+    combined = child.model_copy(update={"inherits": ["p", "q"]})
+    experiment = built.model_copy(update={"phases": [parent, other, combined]})
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment, dry_run=True)
+
+    lines = plan_lines(caplog)
+    assert "c  would launch 2 trials" in lines
+    assert [line for line in lines if "would take" in line] == [_IF_SELECTED]
+    winners = run_experiment(experiment)
+    assert count_launches(launches) == 3 + 1 + 1
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+
+
+def test_a_dry_run_notes_the_take_of_a_grown_child_whose_fixed_parent_must_re_read(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One edit changes the metric and adds the inherited start value to the child's grid. The parent has yet to re-read its only trial, so the dry run counts the new cell beside the kept ones and notes that it would be taken, as the run then does."""
+    trainer, launches = _trainer(tmp_path)
+    parent: JsonObject = {"search_space": {}, "fixed_overrides": {"x": 2}, "n_trials": 1}
+
+    def experiment(key: str, choices: list[int]) -> Experiment:
+        space: JsonObject = {"y": {"type": "categorical", "choices": [*choices]}}
+        child: JsonObject = {"search_space": space, "n_trials": len(choices)}
+        return _experiment(tmp_path, trainer, key=key, parent=parent, child=child)
+
+    run_experiment(experiment("loss", [1, 2]))
+    before = count_launches(launches)
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment("loss2", [1, 2, 0]), dry_run=True)
+
+    lines = plan_lines(caplog)
+    assert "c  would launch 1 trial (2 already finished)" in lines
+    assert "c  a draw at y=0 would take p's winner instead of training it" in lines
+    winners = run_experiment(experiment("loss2", [1, 2, 0]))
+    assert count_launches(launches) == before
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+
+
+def test_a_dry_run_promises_no_take_from_a_parent_measured_in_another_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The parent trained under another value of a tracked variable and only re-reads for a new metric, so its winner is unknown to the dry run and lends nothing. The dry run counts both cells, says what a take depends on, and the run launches both."""
+    trainer, launches = _trainer(tmp_path)
+
+    def experiment(key: str, *, parent_only: bool = False) -> Experiment:
+        return _experiment(
+            tmp_path,
+            trainer,
+            key=key,
+            parent_only=parent_only,
+            execution=ExecutionContext(inherit_env=["TAKE_PROBE"]),
+        )
+
+    monkeypatch.setenv("TAKE_PROBE", "a")
+    run_experiment(experiment("loss", parent_only=True))
+    monkeypatch.setenv("TAKE_PROBE", "b")
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment("loss2"), dry_run=True)
+
+    lines = plan_lines(caplog)
+    assert "c  would launch 2 trials" in lines
+    (note,) = [line for line in lines if "would take" in line]
+    assert note == (
+        "c  a draw at y=0 would take p's winner instead of training it, if it ran under this "
+        "trainer environment"
+    )
+    before = count_launches(launches)
+    run_experiment(experiment("loss2"))
+    assert count_launches(launches) == before + 2
 
 
 def test_a_dry_run_refuses_a_changed_sampler_seed_as_the_run_does(tmp_path: Path) -> None:

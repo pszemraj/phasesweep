@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import optuna
@@ -53,6 +53,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.growth import describe_gains
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
+from phasesweep.engine.inherited_measurement import InheritedMeasurement
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
 from phasesweep.engine.optuna import (
     _measured_draw_positions,
@@ -74,6 +75,7 @@ from phasesweep.engine.state import (
     Winner,
     _finished_trials,
     _recorded_identity,
+    _trainer_seconds,
 )
 from phasesweep.engine.study_policy import (
     _launch_preflight,
@@ -82,6 +84,7 @@ from phasesweep.engine.study_policy import (
     _reached_study_refusals,
     _trial_target_floor,
     _validate_study_direction,
+    same_cohort,
     warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts, stand_in_take
@@ -452,7 +455,7 @@ def _preview_phase(
             study_name = name
         if plan is not None:
             return _preview_adoption(
-                experiment, phase, inherited_winners, study, plan, study_name, out
+                experiment, phase, inherited_winners, study, plan, study_name, recorded.studies, out
             )
         if study is not None:
             running = recorded.running.get(study.study_name, 0)
@@ -529,9 +532,16 @@ def _preview_phase(
             )
         return _replayed_phase_preview(phase, inherited_winners, winner)
     if recorded is None or phase.inherits:
-        _launch_preflight(experiment, phase.name, study)
+        _launch_preflight(experiment, phase.name, study, later=())
     check_gpus(experiment, phase, out)
-    taken, lender = _stand_in_takes(experiment, phase, inherited_winners, trials, out)
+    taken, lender = _stand_in_takes(
+        experiment,
+        phase,
+        inherited_winners,
+        trials,
+        {} if recorded is None else recorded.studies,
+        out,
+    )
     if remaining > taken:
         warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
     return _preview_launches(
@@ -548,46 +558,114 @@ def _preview_phase(
     )
 
 
+def _stand_in_lender(
+    experiment: Experiment,
+    phase: Phase,
+    inherited_winners: Mapping[str, Winner],
+    studies: Mapping[str, Sequence[optuna.Study]],
+) -> tuple[InheritedMeasurement, tuple[str, ...]] | None:
+    """Find the parent whose winner a phase's draw may take once the run has it, and what that still depends on.
+
+    A phase that keeps what its parent selects starts from the parent's configuration whatever that is. Each value no phase has selected yet is therefore judged as a mark of its own, equal only to itself. A phase that fixes such a key to one value, or combines it with another parent's, matches only if the run selects the values that parent trained with, which is judged by giving the key the same mark everywhere. Trials the parent has yet to launch run under the phase's environment, and those it recorded may not have.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: The phase being previewed.
+    :param Mapping[str, Winner] inherited_winners: Winners or stand-ins for earlier phases.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every recorded phase's studies.
+    :return tuple[InheritedMeasurement, tuple[str, ...]] | None: The parent and the conditions on
+        its take, none when it is certain, or ``None`` when no draw can take a winner to come.
+    """
+    marks: JsonObject = {
+        key: f"<{key} selected by a run>"
+        for winner in inherited_winners.values()
+        for key in winner.placeholder_keys
+    }
+
+    def marked(winner: Winner, keys: Iterable[str]) -> Winner:
+        """Replace a winner's values for some keys with their marks.
+
+        :param Winner winner: A parent's winner or stand-in.
+        :param Iterable[str] keys: The keys to mark.
+        :return Winner: The winner with those keys marked.
+        """
+        overrides = {**winner.effective_overrides, **{key: marks[key] for key in keys}}
+        return replace(winner, effective_overrides=overrides)
+
+    conditions: list[str] = []
+    found = stand_in_take(
+        experiment,
+        phase,
+        {name: marked(won, won.placeholder_keys) for name, won in inherited_winners.items()},
+    )
+    if found is not None and found.winner.trial_number >= 0:
+        # A recorded parent's winner that lends nothing to a run lends nothing here either.
+        return None
+    if found is None and marks:
+        fixed = {key: marks.get(key, value) for key, value in phase.fixed_overrides.items()}
+        found = stand_in_take(
+            experiment,
+            phase.model_copy(update={"fixed_overrides": fixed}),
+            {name: marked(won, marks) for name, won in inherited_winners.items()},
+        )
+        if found is not None:
+            conditions.append(f"the run selects the values {found.parent} trained with")
+    if found is None:
+        return None
+    identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
+    if not all(
+        same_cohort(identity, study, row)
+        for study in studies.get(found.parent, ())
+        for row in study.get_trials(deepcopy=False)
+        if _trainer_seconds(row) is not None
+    ):
+        conditions.append("it ran under this trainer environment")
+    return found, tuple(conditions)
+
+
+def _possible_take_note(found: InheritedMeasurement, conditions: Sequence[str]) -> str:
+    """Say which draw would take a parent's winner and what that depends on.
+
+    :param InheritedMeasurement found: The parent and the phase's values at its configuration.
+    :param Sequence[str] conditions: What the take depends on besides the draws.
+    :return str: The note.
+    """
+    condition = f", if {' and '.join(conditions)}" if conditions else ""
+    return (
+        f"a draw at {' '.join(param_facts(found.baselines))} would take {found.parent}'s winner "
+        f"instead of training it{condition}"
+    )
+
+
 def _stand_in_takes(
     experiment: Experiment,
     phase: Phase,
     inherited_winners: dict[str, Winner],
     trials: Sequence[optuna.trial.FrozenTrial],
+    studies: Mapping[str, Sequence[optuna.Study]],
     out: PhaseOutlook,
 ) -> tuple[int, str | None]:
     """Count the draws a fresh phase takes from a parent's winner that has not run yet.
 
-    The parent's winner is a stand-in, but a phase that keeps what its parent selects starts from the parent's configuration whatever that is, and the parent's trials launch under the phase's environment, so the take is certain when the phase draws every cell of a whole grid. Each value no phase has selected yet is judged as a mark of its own, equal only to itself, so a phase that fixes such a key to one value, or combines it with another parent's, promises no take. When the grid is partial or the sampler random, whether a draw lands on the configuration is not known before the run, and a note says what happens if it does.
+    The take is certain when nothing else decides it (:func:`_stand_in_lender`) and the phase draws every cell of a whole grid. When the grid is partial or the sampler random, whether a draw lands on the configuration is not known before the run. A note then says what happens if it does.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners or stand-ins for earlier phases.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase's recorded trials.
-    :param PhaseOutlook out: Receives the note for a take that depends on the draws.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every recorded phase's studies.
+    :param PhaseOutlook out: Receives the note for a take that is not certain.
     :return tuple[int, str | None]: The draws taken and the parent that lends them.
     """
     if trials:
         return 0, None
-    unselected = {
-        name: replace(
-            winner,
-            effective_overrides={
-                key: f"<{key} selected by a run>" if key in winner.placeholder_keys else value
-                for key, value in winner.effective_overrides.items()
-            },
-        )
-        for name, winner in inherited_winners.items()
-    }
-    found = stand_in_take(experiment, phase, unselected)
-    if found is None or found.cells is None or found.winner.trial_number >= 0:
-        # A recorded parent's winner that lends nothing to a run lends nothing here either.
+    lender = _stand_in_lender(experiment, phase, inherited_winners, studies)
+    if lender is None:
         return 0, None
-    if phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase):
+    found, conditions = lender
+    whole_grid = phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase)
+    if whole_grid and not conditions and found.cells is not None:
         return len(found.cells), found.parent
-    out.notes.append(
-        f"a draw at {' '.join(param_facts(found.baselines))} would take {found.parent}'s winner "
-        "instead of training it"
-    )
+    out.notes.append(_possible_take_note(found, conditions))
     return 0, None
 
 
@@ -646,6 +724,7 @@ def _preview_adoption(
     source: optuna.Study | None,
     plan: AdoptionPlan,
     study_name: str,
+    studies: Mapping[str, Sequence[optuna.Study]],
     out: PhaseOutlook,
 ) -> PhasePreview:
     """Preview a phase whose study would adopt kept attempts from the phase's other studies.
@@ -656,6 +735,7 @@ def _preview_adoption(
     :param optuna.Study | None source: The addressed study, if it already exists.
     :param AdoptionPlan plan: Adoption projections for the addressed study.
     :param str study_name: The addressed study's name.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every recorded phase's studies.
     :param PhaseOutlook out: Receives the verdict, study, notes and example command.
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
@@ -777,6 +857,12 @@ def _preview_adoption(
             _launch_preflight(experiment, phase.name, study, later=plan.later)
         warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
         check_gpus(experiment, phase, out)
+    # The plan counts the takes from a recorded winner, and this parent has yet to re-read its own.
+    lender = _stand_in_lender(experiment, phase, inherited_winners, studies)
+    if lender is not None and lender[0].cells is not None:
+        held = [row.params for row in trials]
+        if not all(cell in held for cell in lender[0].cells):
+            out.notes.append(_possible_take_note(*lender))
     if low == high_or_unknown:
         out.study = study_name
         reruns = min(low, _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment)))
