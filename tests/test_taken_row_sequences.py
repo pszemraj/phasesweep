@@ -12,6 +12,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment
 from phasesweep.engine.errors import NoFeasibleTrialError, StudyFingerprintMismatchError
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase
+from phasesweep.engine.prune import plan_prune
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_DIR_ATTR, directory_phase
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject
@@ -240,11 +241,15 @@ def test_a_kept_take_behind_untrained_draws_refuses_a_launch_under_another_envir
     assert count_launches(launches) == 3
 
 
-@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "run"])
+@pytest.mark.parametrize(
+    "gates",
+    [[], [{"type": "required_file", "path": "r.json"}]],
+    ids=["populated", "new-reading"],
+)
 def test_a_raised_target_never_ranks_a_kept_take_with_draws_trained_under_another_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gates: list[JsonObject]
 ) -> None:
-    """Under one value the child took its parent's winner, then its first draw crashed and the phase aborted. Under another value and a corrected metric, a shorter target trained the next two draws. Raising the target would fill it with the take and launch nothing. It is refused and leaves the study as it was, so the shorter target still publishes its own best draw."""
+    """Raising the target would rank a take from an aborted run with two draws trained under another environment. Status and prune explain why the run would refuse, even when a new gate addresses an absent or empty study."""
     trainer, launches = _launching_trainer(
         tmp_path,
         """
@@ -256,13 +261,14 @@ def test_a_raised_target_never_ranks_a_kept_take_with_draws_trained_under_anothe
         """,
     )
 
-    def experiment(key: str, n_trials: int, limit: int) -> Experiment:
+    def experiment(key: str, n_trials: int, limit: int, *checks: JsonObject) -> Experiment:
         return parent_child_experiment(
             tmp_path,
             trainer,
             parent={**_ONE_CELL, "n_trials": 1},
             child={
                 "n_trials": n_trials,
+                "gates": list(checks),
                 "allow_partial_grid": True,
                 "max_consecutive_failures": limit,
                 # This seed draws the parent's y=0 last.
@@ -277,13 +283,24 @@ def test_a_raised_target_never_ranks_a_kept_take_with_draws_trained_under_anothe
     with pytest.raises(PhaseSweepError, match="aborted"):
         run_experiment(experiment("loss", 4, 1))
     monkeypatch.setenv("TAKE_PROBE", "child")
-    assert run_experiment(experiment("loss2", 3, 2))["c"].metric == 12
+    shorter = experiment("loss2", 3, 2)
+    assert run_experiment(shorter)["c"].metric == 12
     assert count_launches(launches) == 4
 
-    with pytest.raises(StudyFingerprintMismatchError, match="environments for `TAKE_PROBE`"):
-        run_experiment(experiment("loss2", 4, 2), dry_run=dry_run)
+    raised = experiment("loss2", 4, 2, *gates)
+    config = write_experiment_config(tmp_path / "exp.yaml", raised)
+    for dry_run in (True, False):
+        with pytest.raises(StudyFingerprintMismatchError, match="environments for `TAKE_PROBE`"):
+            run_experiment(raised, dry_run=dry_run)
+        for options in ([], ["--trials"]):
+            shown = " ".join(invoke_cli(["status", str(config), *options]).output.split())
+            assert "different recorded trainer environments for `TAKE_PROBE`" in shown
+            assert "Run the same configuration to reuse" not in shown
 
-    assert run_experiment(experiment("loss2", 3, 2))["c"].metric == 12
+    with pytest.raises(StudyFingerprintMismatchError, match="environments for `TAKE_PROBE`"):
+        plan_prune(raised)
+    assert [entry.params for entry in plan_prune(shorter).deletions] == [{"y": 3}]
+    assert run_experiment(shorter)["c"].metric == 12
     assert count_launches(launches) == 4
 
 

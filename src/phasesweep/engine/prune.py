@@ -98,7 +98,11 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _unreplaced_attempts,
 )
-from phasesweep.engine.study_policy import _accepted_trial_target, _scheduled_reruns
+from phasesweep.engine.study_policy import (
+    _accepted_trial_target,
+    _scheduled_reruns,
+    validate_adopted_environment,
+)
 from phasesweep.engine.trial_dirs import (
     DirectoryLaunch,
     ProducingAttempt,
@@ -772,6 +776,8 @@ def _project_carried_readings(
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
         run's recovery leaves it (:func:`_recovered_studies`).
+    :raises StudyFingerprintMismatchError: The run needed before pruning would mix trainer
+        environments.
     :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown,
         before or after a launch, carries trials only if its launches do not trip the failure
         streak first, or its study depends on a parent winner the next run selects first while
@@ -813,19 +819,21 @@ def _project_carried_readings(
                 )
         if projected is None:
             continue
-        if not rereads:
-            if projected.plan.launch_dependent:
-                raise PruneReadingChangedError(
-                    f"Phase {phase.name!r} carries some finished trials only if its new trials "
-                    "do not first trip max_consecutive_failures, so prune cannot tell which "
-                    "trial the next run selects.",
-                    remediation="Run this config first, then prune.",
-                )
+        if not rereads and not projected.plan.launch_dependent:
             if projected.plan.whole_run.total:
                 # The run checks its selection before its first launch and again after carrying
                 # rows between launches, so the study at each check is judged.
                 carried[phase.name] = projected.plan.checked
             continue
+        # Only a prune that needs a run first depends on that run's environment checks.
+        validate_adopted_environment(experiment, phase, projected.plan)
+        if not rereads:
+            raise PruneReadingChangedError(
+                f"Phase {phase.name!r} carries some finished trials only if its new trials "
+                "do not first trip max_consecutive_failures, so prune cannot tell which "
+                "trial the next run selects.",
+                remediation="Run this config first, then prune.",
+            )
         changes = format_changed_keys(projected.changes) or "reading settings"
         raise PruneReadingChangedError(
             f"The reading settings of phase {phase.name!r} changed since "
@@ -849,6 +857,8 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         must re-read finished trials or select a parent winner first.
     :raises PruneReadingChangedError: Without ``active``, the next run of this config re-reads
         finished trials, or reads a finished trainer's result first.
+    :raises StudyFingerprintMismatchError: Without ``active``, the run needed before pruning
+        would mix trainer environments.
     :raises PhaseSweepError: With ``active``, the active operation has yet to read a finished
         trainer's result.
     :raises ArtifactRootConflictError: The tree is a copy sharing what it writes or signals with
@@ -895,7 +905,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     recovered = _recovered_studies(experiment, studies, active=active)
     try:
         carried = _project_carried_readings(judge, recovered)
-    except PruneReadingChangedError as exc:
+    except (PruneReadingChangedError, StudyFingerprintMismatchError) as exc:
         if not active:
             raise
         # A run of this config started now is refused while one holds the lock, and the one in
@@ -1142,6 +1152,8 @@ def prune_trial_directories(
     :raises ExperimentLockBusyError: Another operation holds the experiment's lock.
     :raises ArtifactRootConflictError: A study publishes into another tree.
     :raises PruneRefusedError: The plan cannot be computed, or a file could not be copied.
+    :raises StudyFingerprintMismatchError: The run needed before pruning would mix trainer
+        environments.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: The plan that was carried out.
     """

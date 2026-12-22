@@ -49,7 +49,11 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _trial_interrupted,
 )
-from phasesweep.engine.study_policy import _load_phase_policy_state, _standing_abort
+from phasesweep.engine.study_policy import (
+    _load_phase_policy_state,
+    _standing_abort,
+    validate_adopted_environment,
+)
 from phasesweep.engine.taking import Lending, take_winner
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import plural
@@ -407,8 +411,9 @@ def pending_reread(
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
     :param Sequence[str] unsettled: Parents whose winner the next run selects again first,
         defaults to none.
-    :raises StudyFingerprintMismatchError: A study with these inherited values has another
-        training identity (:func:`adoption_identity`).
+    :raises StudyFingerprintMismatchError: The training identity changed or the kept trials
+        would mix trainer environments.
+    :raises StudySchemaMismatchError: A kept trial lacks its environment identity.
     :return PendingRereadNotice | TrialEvidenceMissingError | None: The notice, the run's refusal
         when the recorded winner's evidence is gone or changed, or ``None`` when the next run
         has no finished trial to reuse.
@@ -419,6 +424,7 @@ def pending_reread(
     projected = addressed_adoption(experiment, phase, study_name, studies)
     if projected is None:
         return None
+    validate_adopted_environment(experiment, phase, projected.plan)
     reused = projected.plan.whole_run
     finished = reused.rereads + reused.carried
     if not finished:
