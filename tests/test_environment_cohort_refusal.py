@@ -35,7 +35,7 @@ from phasesweep.engine.trial import (
     EnvironmentIdentity,
     _environment_identity,
 )
-from phasesweep.errors import OperatorAction
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.runtime.terminal import shell_word, wrap
 from tests.conftest import (
     addressed_phase_study,
@@ -44,6 +44,7 @@ from tests.conftest import (
     run_log_text,
     study_with_stamped_environment,
     write_constant_trainer,
+    write_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
 
@@ -482,6 +483,47 @@ def test_a_rotated_listed_credential_is_named_without_either_value(
 
 
 @pytest.mark.integration
+def test_listing_the_variable_every_trial_missed_continues_the_study(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Trials that all failed on a variable the config did not list define no cohort, so listing it, as the failure's hint says, and raising the target measures in the same study. A name that is listed and still unset is reported as unset, and a measured trial does hold the study to its value."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py", "import os\nprint('x=' + os.environ['MY_DATA_SCALE'])\n"
+    )
+
+    def experiment(n_trials: int, *listed: str) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=n_trials,
+            max_consecutive_failures=9,
+            sampler=Sampler(type="random", seed=1),
+            search_space={"width": IntParam(type="int", low=1, high=64)},
+        )
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            phases=[phase],
+            execution=ExecutionContext(inherit_env=list(listed)),
+        )
+
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    for n_trials, listed in ((2, ()), (3, ("MY_DATA_SCALE",))):
+        # The hint prints once per process, and each of these runs would have its own.
+        monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+        caplog.clear()
+        with pytest.raises(PhaseSweepError):
+            run_experiment(experiment(n_trials, *listed))
+    assert "execution.inherit_env lists MY_DATA_SCALE, which is not set" in caplog.text
+
+    monkeypatch.setenv("MY_DATA_SCALE", "0.5")
+    winners = run_experiment(experiment(4, "MY_DATA_SCALE"))
+
+    assert (winners["p"].trial_number, winners["p"].metric) == (3, 0.5)
+    monkeypatch.setenv("MY_DATA_SCALE", "0.25")
+    with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
+        run_experiment(experiment(5, "MY_DATA_SCALE"))
+
+
 def test_moving_a_listed_name_to_passthrough_continues_the_study(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

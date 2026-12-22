@@ -81,6 +81,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _rerun_source,
     _stopped_before_launch,
+    _trial_interrupted,
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
@@ -1474,7 +1475,9 @@ def _validate_environment_cohort(
 
     Each trial is compared as the current config would compare it: names the config passes
     through are left out of the recorded mapping, which a trial that never launched shares
-    with any trial recorded under the same digest.
+    with any trial recorded under the same digest. A failed trial measured nothing a later
+    result is compared with, so it is not judged: listing the variable its trainer missed
+    continues the study.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
@@ -1482,7 +1485,11 @@ def _validate_environment_cohort(
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort.
     """
-    trials = [*study.get_trials(deepcopy=False), *later]
+    trials = [
+        trial
+        for trial in (*study.get_trials(deepcopy=False), *later)
+        if trial.state != optuna.trial.TrialState.FAIL or _trial_interrupted(trial)
+    ]
     if not trials:
         return
     mappings = _environment_mappings(trials)

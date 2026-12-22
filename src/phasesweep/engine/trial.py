@@ -1014,7 +1014,14 @@ def extract_trial_result(
         ):
             last_line = "" if stderr_line is None else f' Last stderr line: "{stderr_line}".'
             quoted = None if stderr_match is None else stderr_match.group("name")
-            if quoted is None:
+            unset = _unset_listed_names(experiment.execution, {**os.environ, **experiment.env})
+            if quoted in unset.inherit or quoted in unset.passthrough:
+                key = "inherit_env" if quoted in unset.inherit else "passthrough_env"
+                advice = (
+                    f"execution.{key} lists {quoted}, which is not set in that environment; set "
+                    "it there."
+                )
+            elif quoted is None:
                 advice = (
                     "If it needs another ambient variable, list it in execution.inherit_env, or "
                     "in execution.passthrough_env when it is a credential or its value never "
