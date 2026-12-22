@@ -6,6 +6,7 @@ import csv
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -593,28 +594,68 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     assert ("take 1 from a parent's winner" in plan_total(caplog)) == ("and take 1" in verdict)
 
 
-@pytest.mark.parametrize(("baseline", "expected"), [(0.3, 3), (0.1 + 0.2, 4)])
-def test_a_grid_preview_only_counts_the_exact_float_it_draws(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, baseline: float, expected: int
+@pytest.mark.parametrize(
+    ("sampler", "baseline", "draw"),
+    [
+        ("grid", 0.3, 0.3),
+        ("grid", 0.1 + 0.2, 0.3),
+        ("grid", 0.4 + 4 * math.ulp(0.4), 0.4),
+        ("grid", 0.3 + 5 * math.ulp(0.3), None),
+        ("random", 0.3, 0.1 + 0.2),
+        ("random", 0.3 + 5 * math.ulp(0.3), None),
+    ],
+    ids=["exact", "arithmetic", "endpoint", "off-grid", "random-draw", "off-step-random"],
+)
+def test_an_inherited_float_matches_its_stepped_draw(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    sampler: str,
+    baseline: float,
+    draw: float | None,
 ) -> None:
-    """A nearby float reaches the trainer as different text and costs a separate launch."""
+    """Preview and execution agree on roundoff. A take keeps the sampler's float and the parent's original measurement through a re-read."""
     trainer, launches = _trainer(tmp_path)
-    experiment = _experiment(
-        tmp_path,
-        trainer,
-        trainer_config={"y": baseline},
-        parent={"n_trials": 1, "search_space": {"x": {"type": "categorical", "choices": [2]}}},
-        child={
-            "n_trials": 3,
-            "search_space": {"y": {"type": "float", "low": 0.2, "high": 0.4, "step": 0.1}},
-        },
-    )
+
+    def config(key: str = "loss") -> Experiment:
+        return _experiment(
+            tmp_path,
+            trainer,
+            trainer_config={"y": baseline},
+            parent={"n_trials": 1, "search_space": {"x": {"type": "categorical", "choices": [2]}}},
+            child={
+                "n_trials": 3,
+                "sampler": {"type": sampler, "seed": 0},
+                "search_space": {"y": {"type": "float", "low": 0.2, "high": 0.4, "step": 0.1}},
+            },
+            key=key,
+        )
+
+    experiment = config()
+    # A seeded random draw is certain only after the parent has run.
+    if sampler == "random" and draw is not None:
+        run_experiment(experiment.model_copy(update={"phases": experiment.phases[:1]}))
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
     total = plan_total(caplog)
-    run_experiment(experiment)
+    expected = 4 if draw is None else 3
+    assert f"would launch {expected - count_launches(launches)} trials" in total
+    if draw is None:
+        assert "would take" not in caplog.text
+        assert f"does not contain {baseline}" in caplog.text
+    else:
+        assert "does not contain" not in caplog.text
+    winners = run_experiment(experiment)
     assert count_launches(launches) == expected
-    assert f"would launch {expected} trials" in total
+    assert float(launches.read_text().splitlines()[0].split()[1]) == baseline
+    (study,) = _studies(experiment)
+    if draw is None:
+        assert not _taken(study)
+        return
+    (taken,) = _taken(study)
+    assert taken.params == {"y": draw}
+    assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["p"].attempt_id
+    run_experiment(config("loss2"))
+    assert count_launches(launches) == expected
 
 
 def test_a_dry_run_counts_no_take_from_a_parent_that_launches_under_another_environment(

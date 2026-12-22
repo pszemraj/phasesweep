@@ -162,7 +162,7 @@ def _trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
         if phase.sampler.type != "grid":
             continue
         found = measured_inheritance(experiment, phase, inherited, environment=None)
-        if found is None or found.cells is not None or not found.baselines_in_grid(phase):
+        if found is None or found.cells is not None or not found.baselines_in_space(phase):
             continue
         unset = found.defaults
         one = len(unset) == 1

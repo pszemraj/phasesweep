@@ -215,6 +215,26 @@ def test_a_space_without_the_inherited_value_warns(
 
 
 @pytest.mark.parametrize(
+    ("axis", "baseline"),
+    [
+        ({"type": "categorical", "choices": [0.3]}, 0.1 + 0.2),
+        ({"type": "float", "low": 0.0, "high": 1e-12, "step": 1e-12}, 1e-20),
+        (
+            {"type": "float", "low": 10000.0, "high": 10000.000000000004, "step": 4e-12},
+            10000.000000000002,
+        ),
+    ],
+    ids=["explicit-choice", "tiny-rate", "half-step"],
+)
+def test_roundoff_never_absorbs_an_explicit_choice_or_an_ambiguous_step(
+    tmp_path: Path, axis: dict[str, object], baseline: float
+) -> None:
+    """An explicit choice stays exact, and near zero or between close steps the baseline stays outside the space."""
+    warnings = _warnings(tmp_path, trainer_config={"lr": baseline}, phases=_chained({"lr": axis}))
+    assert any("lr does not contain" in warning for warning in warnings)
+
+
+@pytest.mark.parametrize(
     ("space", "baseline", "drawn"),
     [
         ({"type": "categorical", "choices": [0.0, 0.1]}, 0, "0.0"),

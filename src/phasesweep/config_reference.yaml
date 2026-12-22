@@ -126,9 +126,9 @@ phases: list[object] (required)
         # Sample on a logarithmic scale. It needs low above 0 and no step.
         log: bool = false
 
-        # Spacing between allowed values, greater than 0. high - low must be a whole number of steps, compared on Python's shortest decimal spelling.
-        # So 0.0 to 1.0 by 0.1 is valid. grid rounds each point to 12 decimals, and points that then collapse, leave low to high or drift off low + i * step fail.
-        # Unset: continuous sampling.
+        # Positive spacing. high - low must be a whole number of steps in Python's shortest decimal spelling. Unset for continuous sampling.
+        # grid rounds points to 12 decimals and rejects any that collapse, leave the range or drift off low + i * step.
+        # Inheritance matches floats within four units in the last place of the nearest step point. Midpoints never match.
         step: float | null = null
 
         # Variant int: sample an integer between low and high. The trainer receives a Python int.

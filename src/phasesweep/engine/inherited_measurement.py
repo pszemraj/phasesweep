@@ -13,12 +13,8 @@ from phasesweep.config.composition import (
     trial_overrides,
 )
 from phasesweep.config.models import Experiment, Phase, _trial_command_fields
-from phasesweep.config.search import Repeats, grid_search_space
-from phasesweep.engine.fingerprints import (
-    _inherited_override_payload,
-    _same_value,
-    _semantic_phase_dump,
-)
+from phasesweep.config.search import Repeats, inheritance_cell, respelled_number, space_contains
+from phasesweep.engine.fingerprints import _inherited_override_payload, _semantic_phase_dump
 from phasesweep.engine.state import Winner
 from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256
@@ -32,22 +28,22 @@ class InheritedMeasurement(NamedTuple):
     #: The inherited phase whose winner measured the configuration.
     parent: str
     winner: Winner
-    #: The searched keys' baseline values (:func:`phasesweep.config.composition.inherited_baselines`).
+    #: The searched keys' baseline values, matched to the child's stepped float axes.
     baselines: JsonObject
     #: Searched keys no config layer sets, which ran at the trainer's own defaults.
     defaults: list[str]
     #: The child's params at the measured configuration, one per repeat member; ``None`` when ``defaults`` is non-empty, since a trainer's default has no value to sample.
     cells: tuple[JsonObject, ...] | None
 
-    def baselines_in_grid(self, phase: Phase) -> bool:
-        """Check the exact values the grid enumerates, since a nearby float can pass Optuna's range check.
+    def baselines_in_space(self, phase: Phase) -> bool:
+        """Apply the same value and type checks as the plan warnings to every known baseline.
 
-        :param Phase phase: The child grid.
-        :return bool: Whether the grid draws every known starting value with its original type.
+        :param Phase phase: The child phase.
+        :return bool: Whether the sampler can draw each baseline with its original type.
         """
-        axes = grid_search_space(phase.search_space, phase_name=phase.name)
         return all(
-            any(_same_value(value, draw) for draw in axes[key])
+            space_contains(phase.search_space[key], value)
+            and respelled_number(phase.search_space[key], value) is None
             for key, value in self.baselines.items()
         )
 
@@ -172,6 +168,9 @@ def measured_inheritance(
     if found is None:
         return None
     parent, winner = found
+    # Compare the original trainer inputs above. Only matching them to the
+    # child's draws allows roundoff on a searched axis.
+    baselines = inheritance_cell(phase, baselines)
     return InheritedMeasurement(
         parent=parent,
         winner=winner,

@@ -665,9 +665,10 @@ def _adopted_row(
 ) -> optuna.trial.FrozenTrial:
     """Build the row a slot takes from an attempt's content as read under this study.
 
-    A rerun keeps the sampling state of the row it reruns; a new draw takes the proposal's, with
-    the draw position it was asked at when that is not the next one, or the attempt's own for an
-    adaptive sampler. The outcome takes this study's next completion sequence.
+    A rerun keeps the sampling state of the row it reruns. A new draw keeps the proposal's
+    exact parameters and position even when an inherited value matches by roundoff. An
+    adaptive sampler keeps the attempt's own state. The outcome takes this study's next
+    completion sequence.
 
     :param Phase phase: The phase, whose search space an adaptive new draw takes.
     :param optuna.Study study: The study, or its in-memory copy.
@@ -710,7 +711,7 @@ def _adopted_row(
         value=content.value,
         datetime_start=content.datetime_start,
         datetime_complete=content.datetime_complete,
-        params=dict(content.params),
+        params=dict(content.params if proposal is None else proposal.params),
         distributions=distributions,
         user_attrs=attrs,
         system_attrs=system_attrs,

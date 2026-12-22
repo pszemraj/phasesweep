@@ -21,6 +21,7 @@ from phasesweep.config.search import (
     conditional_member_retries,
     draws_whole_groups,
     grid_cardinality,
+    inheritance_cell,
     retry_target_ceiling,
     trial_target_refusal,
 )
@@ -878,7 +879,7 @@ def _preview_adoption(
     # The plan counts the takes from a recorded winner, and this parent has yet to re-read its own.
     lender = _stand_in_lender(experiment, phase, inherited_winners, studies)
     if lender is not None and lender[0].cells is not None:
-        held = [row.params for row in trials]
+        held = [inheritance_cell(phase, row.params) for row in trials]
         if not all(cell in held for cell in lender[0].cells):
             out.notes.append(_possible_take_note(*lender))
     if low == high_or_unknown:

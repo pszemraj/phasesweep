@@ -95,6 +95,31 @@ class FloatParam(_RangeParam):
     high: ConfigFloat
     step: ConfigFloat | None = Field(default=None, gt=0)
 
+    def inherited_point(self, value: float) -> float | None:
+        """Find the point matching a baseline or draw, allowing roundoff on stepped axes.
+
+        A trainer setting or random draw can accumulate a few binary rounding
+        errors. Use the precision at the point itself so an absolute tolerance
+        cannot erase a tiny learning rate. A midpoint belongs to neither step.
+
+        :param float value: A baseline or a sampled float.
+        :return float | None: The matching point, or None outside the space.
+        """
+        if self.step is None:
+            return value if self.low <= value <= self.high else None
+        low, step = Fraction(str(self.low)), Fraction(str(self.step))
+        position = (Fraction(str(value)) - low) / step
+        index = round(position)
+        target = low + index * step
+        if (
+            index < 0
+            or target > Fraction(str(self.high))
+            or abs(position - index) == Fraction(1, 2)
+        ):
+            return None
+        point = float(target)
+        return point if abs(value - point) <= 4 * math.ulp(point) else None
+
 
 class IntParam(_RangeParam):
     """Integer search parameter, optionally log-scaled or stepped."""
@@ -148,10 +173,29 @@ SearchParam = Annotated[
 ]
 
 
+def inheritance_cell(phase: Phase, params: JsonObject) -> JsonObject:
+    """Match inherited values and draws on the phase's stepped float axes.
+
+    :param Phase phase: The phase searching these keys.
+    :param JsonObject params: The parent's baselines or a child's sampled values.
+    :return JsonObject: Comparison values, leaving the trainer input and sampler draw untouched.
+    """
+    cell = dict(params)
+    for key, value in params.items():
+        axis = phase.search_space.get(key)
+        if (
+            isinstance(value, float)
+            and isinstance(axis, FloatParam)
+            and (point := axis.inherited_point(value)) is not None
+        ):
+            cell[key] = point
+    return cell
+
+
 def space_contains(param: SearchParam, value: object) -> bool:
     """Say whether a search parameter can draw ``value``.
 
-    A choice matches by the canonical JSON the study identity digests, so ``8`` and ``8.0`` differ as they do on the trainer's wire; a range holds a number within its bounds and on its step lattice.
+    Choices match by canonical JSON. A range holds a number within its bounds and on its step lattice, allowing float roundoff as in :meth:`FloatParam.inherited_point`.
 
     :param SearchParam param: A searched parameter.
     :param object value: The value to look for.
@@ -162,6 +206,8 @@ def space_contains(param: SearchParam, value: object) -> bool:
         return any(canonical_json_sha256(choice) == wanted for choice in param.choices)
     if isinstance(value, bool) or not isinstance(value, int | float):
         return False
+    if isinstance(param, FloatParam) and isinstance(value, float):
+        return param.inherited_point(value) is not None
     return param.low <= value <= param.high and (
         param.step is None or lattice_steps(value, param.low, param.step) is not None
     )

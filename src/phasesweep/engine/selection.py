@@ -14,7 +14,12 @@ from pathlib import Path
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, SearchParam, grid_cardinality
+from phasesweep.config.search import (
+    CategoricalParam,
+    SearchParam,
+    grid_cardinality,
+    inheritance_cell,
+)
 from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
 from phasesweep.engine.code_state import CodeState, trial_code_state
@@ -636,7 +641,7 @@ def _inherited_advisory(
     if found is None:
         return None
     parent, measured, baselines, defaults, _cells = found
-    metric, params = winner.metric, winner.params
+    metric, params = winner.metric, inheritance_cell(phase, winner.params)
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
     if sign * metric < sign * measured.metric:
         return None

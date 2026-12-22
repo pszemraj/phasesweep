@@ -81,7 +81,7 @@ from phasesweep.runtime.files import (
     local_storage_url,
 )
 from phasesweep.runtime.json import JsonObject, number_or_none
-from phasesweep.runtime.terminal import Fact, ReportFields, param_text
+from phasesweep.runtime.terminal import Fact, ReportFields
 from phasesweep.tracking.models import MlflowSettings
 
 OverrideFormat = Literal["yaml_file", "argparse", "hydra", "json_file"]
@@ -358,9 +358,7 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             and respelled_number(phase.search_space[key], value) is None
         }
         if missed:
-            keys = " and ".join(
-                f"{key} does not contain {param_text(value)}" for key, value in missed.items()
-            )
+            keys = " and ".join(f"{key} does not contain {value}" for key, value in missed.items())
             fact, remedy = (
                 ("the value", "widen the space or add that value")
                 if len(missed) == 1

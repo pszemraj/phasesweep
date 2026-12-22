@@ -14,7 +14,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import drawn_cells, draws_discrete_cells
+from phasesweep.config.search import drawn_cells, draws_discrete_cells, inheritance_cell
 from phasesweep.engine.errors import StudyFingerprintMismatchError, StudySchemaMismatchError
 from phasesweep.engine.fingerprints import _same_value, reading_settings, recorded_reading
 from phasesweep.engine.inherited_measurement import InheritedMeasurement, measured_inheritance
@@ -30,8 +30,6 @@ from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.reread import (
     Slot,
     _adopted_row,
-    _domain,
-    _draw_params_in_domain,
     ask_draw,
     kept_attempts,
     mirror_study,
@@ -113,12 +111,9 @@ def drawable_inheritance(
     if not phase.inherits or not draws_discrete_cells(phase):
         return None
     found = measured_inheritance(experiment, phase, inherited, environment=environment)
-    if found is None or found.cells is None:
+    if found is None or found.cells is None or not found.baselines_in_space(phase):
         return None
-    if phase.sampler.type == "grid":
-        return found if found.baselines_in_grid(phase) else None
-    domain = _domain(phase)
-    return found if all(_draw_params_in_domain(cell, domain) for cell in found.cells) else None
+    return found
 
 
 def _lender_rows(
@@ -298,7 +293,7 @@ def take_winner(
         if (attempt_id := member.row.user_attrs[ATTEMPT_ID_ATTR]) not in present
         and not any(
             trial.user_attrs[ATTEMPT_ID_ATTR] != attempt_id
-            and _same_value(trial.params, member.row.params)
+            and _same_value(inheritance_cell(phase, trial.params), member.row.params)
             for trial in kept
         )
     ]
@@ -311,8 +306,9 @@ def take_winner(
         position = next_draw_position(positions)
         proposal = ask_draw(probe, phase, position)
         positions[proposal.number] = position
+        cell = inheritance_cell(phase, proposal.params)
         for index, member in enumerate(wanted):
-            if _same_value(member.row.params, proposal.params):
+            if _same_value(member.row.params, cell):
                 filled.append((wanted.pop(index), proposal))
                 break
     if filled and abort is not None:
