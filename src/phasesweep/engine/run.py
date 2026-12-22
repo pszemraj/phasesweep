@@ -599,7 +599,7 @@ def _phase_counts(
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         root = path_ops._experiment_dir(experiment)
         producers = producing_attempts(
-            studies if study is None else ledger_ops.producer_studies_for(study, studies), root=root
+            (*studies, *ledger_ops.parent_studies_for(studies)), root=root
         )
         for warning in reused_checkpoint_warnings(producers, standing, root):
             log.warning(PhaseWarning(phase.name, warning))

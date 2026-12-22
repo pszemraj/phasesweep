@@ -635,13 +635,34 @@ def directory_phases(studies: Iterable[optuna.Study]) -> set[str]:
     }
 
 
+def parent_studies_for(studies: Sequence[optuna.Study]) -> tuple[optuna.Study, ...]:
+    """Load the studies of the phases that trained the rows a phase's studies took from a parent's winner.
+
+    :param Sequence[optuna.Study] studies: Studies of one phase, live or captured, the first in the storage that holds the parents.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :return tuple[optuna.Study, ...]: Every study of each phase the rows' directories are under (:func:`directory_phases`) but their own, empty when no row was taken.
+    """
+    owner = _study_phase(studies[0].study_name) if studies else None
+    if owner is None:
+        return ()
+    experiment_name, phase_name = owner
+    foreign = sorted(directory_phases(studies) - {phase_name})
+    if not foreign:
+        return ()
+    storage = studies[0]._storage
+    names = _study_names_by_phase(storage, experiment_name)
+    return tuple(
+        other for name in foreign for other in _phase_studies(storage, names.get(name, ()))
+    )
+
+
 def producer_studies_for(
     study: optuna.Study, phase_studies: Sequence[optuna.Study] | None = None
 ) -> tuple[optuna.Study, ...]:
     """Load the studies that can hold the producing row of each attempt a study holds.
 
-    Those are the studies of the study's phase and of every other phase its rows' directories
-    are under (:func:`directory_phases`), from the storage that holds it.
+    Those are the studies of the study's phase and the parents' (:func:`parent_studies_for`), from
+    the storage that holds it.
 
     :param optuna.Study study: A phase study, live or captured.
     :param Sequence[optuna.Study] | None phase_studies: The phase's studies, ``study`` among
@@ -649,22 +670,13 @@ def producer_studies_for(
     :raises StudyStorageUnavailableError: The storage could not be read.
     :return tuple[optuna.Study, ...]: The phase's studies, then the other phases' studies.
     """
-    owner = _study_phase(study.study_name)
-    if owner is None:
-        return (study,) if phase_studies is None else tuple(phase_studies)
-    experiment_name, phase_name = owner
-    own = (
-        studies_of_phase(study._storage, experiment_name, phase_name, addressed=study)
-        if phase_studies is None
-        else tuple(phase_studies)
-    )
-    foreign = sorted(directory_phases(own) - {phase_name})
-    if not foreign:
-        return own
-    names = _study_names_by_phase(study._storage, experiment_name)
-    return own + tuple(
-        other for name in foreign for other in _phase_studies(study._storage, names.get(name, ()))
-    )
+    if phase_studies is not None:
+        own = tuple(phase_studies)
+    elif (owner := _study_phase(study.study_name)) is None:
+        return (study,)
+    else:
+        own = studies_of_phase(study._storage, *owner, addressed=study)
+    return (*own, *parent_studies_for(own))
 
 
 def studies_taking_from(phase_name: str, studies: Iterable[optuna.Study]) -> list[optuna.Study]:
@@ -847,9 +859,9 @@ def phase_trial_stats(
         reruns=_interrupted_reruns(
             trials,
             producers=(
-                producers
-                if not taken or study is None
-                else producing_attempts(producer_studies_for(study, studies), root=root)
+                producing_attempts((*studies, *parent_studies_for(studies)), root=root)
+                if taken
+                else producers
             ),
             root=root,
         ),
