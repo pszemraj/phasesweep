@@ -106,7 +106,7 @@ log = logging.getLogger(__name__)
 class RecordedStudies:
     """One read-only study snapshot and its projected recovery and adoption."""
 
-    studies: Mapping[str, Sequence[optuna.Study]]
+    studies: dict[str, Sequence[optuna.Study]]
     running: Mapping[str, int]
     plans: Mapping[str, AdoptionPlan]
 
@@ -729,7 +729,7 @@ def _preview_adoption(
     source: optuna.Study | None,
     plan: AdoptionPlan,
     study_name: str,
-    studies: Mapping[str, Sequence[optuna.Study]],
+    studies: dict[str, Sequence[optuna.Study]],
     out: PhaseOutlook,
 ) -> PhasePreview:
     """Preview a phase whose study would adopt kept attempts from the phase's other studies.
@@ -740,7 +740,7 @@ def _preview_adoption(
     :param optuna.Study | None source: The addressed study, if it already exists.
     :param AdoptionPlan plan: Adoption projections for the addressed study.
     :param str study_name: The addressed study's name.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every recorded phase's studies.
+    :param dict[str, Sequence[optuna.Study]] studies: The preview's studies, updated with any fully determined selection for later phases.
     :param PhaseOutlook out: Receives the verdict, study, notes and example command.
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
@@ -762,8 +762,8 @@ def _preview_adoption(
     )
     conditional = any(plan.conditional_reruns)
     placeholder = plan.adoption.rereads > 0
+    verdicts: list[_PhaseResume | Winner | PhaseSweepError | None] = []
     if not plan.partial:
-        verdicts: list[_PhaseResume | Winner | PhaseSweepError | None] = []
         for projected in (plan.complete, plan.failed):
             try:
                 verdict = _judge_recorded_phase(
@@ -779,7 +779,7 @@ def _preview_adoption(
                 if isinstance(verdict, _PhaseResume) and len(
                     _finished_trials(trials)
                 ) >= _trial_target(phase, trials):
-                    _replay_met_target(
+                    verdict = _replay_met_target(
                         experiment,
                         phase,
                         inherited_winners,
@@ -848,11 +848,20 @@ def _preview_adoption(
             log.warning(PhaseWarning(phase.name, f"is refused if every re-read fails: {exc}"))
     elif source is not None and source.get_trials(deepcopy=False):
         _validate_selection_evidence(experiment, {phase.name: source}, note_pruned=True)
-    if plan.taken and not plan.partial and high_or_unknown == 0:
-        out.verdict = _launch_verdict(0, 0, finished - plan.taken, plan.taken, plan.lender)
-        winner = _placeholder_winner(phase, inherited_winners)
-        return PhasePreview(winner=winner, launches=0, reruns=0, taken=plan.taken)
     if plan.partial or high_or_unknown == 0:
+        # A result made entirely of recorded measurements can itself lend to a later
+        # phase. Give that phase the exact winner and the projection its rows live in.
+        if not placeholder and verdicts and isinstance(verdicts[0], Winner):
+            winner = verdicts[0]
+            studies[phase.name] = (
+                *(other for other in studies.get(phase.name, ()) if other.study_name != study_name),
+                study,
+            )
+        else:
+            winner = _placeholder_winner(phase, inherited_winners)
+        if plan.taken and not plan.partial:
+            out.verdict = _launch_verdict(0, 0, finished - plan.taken, plan.taken, plan.lender)
+            return PhasePreview(winner=winner, launches=0, reruns=0, taken=plan.taken)
         reached = (
             f"accepted a partial result at {finished} of {phase.n_trials} trials"
             if plan.partial
@@ -860,7 +869,6 @@ def _preview_adoption(
         )
         evidence = "re-read" if placeholder else "recorded"
         out.verdict = f"{reached}: would select from the {evidence} evidence"
-        winner = _placeholder_winner(phase, inherited_winners)
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if low > 0:
         if phase.inherits or source is None:

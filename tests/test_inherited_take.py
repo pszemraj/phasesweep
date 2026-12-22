@@ -1078,15 +1078,22 @@ def test_a_changed_environment_between_stages_trains_the_cell_without_refusing(
     assert count_launches(launches) == 3 + (1 if takes else 2)
 
 
+@pytest.mark.parametrize(
+    "sampler",
+    [{"type": "grid", "seed": 1}, {"type": "random", "seed": 0}],
+    ids=["partial-grid", "seeded-random"],
+)
 def test_a_new_child_only_needs_the_trainer_if_a_draw_remains(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sampler: JsonObject,
 ) -> None:
-    """A one-cell child can take the parent's result with no trainer on PATH, but an extra draw needs it."""
+    """A known take supplies the next phase's exact draw with no trainer on PATH, but an extra draw needs it."""
     trainer, launches = _trainer(tmp_path)
     base: JsonObject = {"y": 0, "z": 0}
-    parent = run_experiment(_experiment(tmp_path, trainer, trainer_config=base, parent_only=True))[
-        "p"
-    ]
+    initial = _experiment(tmp_path, trainer, trainer_config=base, parent_only=True)
+    parent = run_experiment(initial)["p"]
     monkeypatch.setenv("PATH", str(tmp_path))
     extra = _experiment(tmp_path, trainer, trainer_config=base)
     for dry_run in (True, False):
@@ -1104,11 +1111,20 @@ def test_a_new_child_only_needs_the_trainer_if_a_draw_remains(
             **chain.phase("c").model_dump(),
             "name": "g",
             "inherits": ["c"],
-            "search_space": {"z": {"type": "categorical", "choices": [0]}},
+            "sampler": sampler,
+            "allow_partial_grid": sampler["type"] == "grid",
+            "search_space": {
+                "z": {
+                    "type": "categorical",
+                    "choices": [0, 1] if sampler["type"] == "grid" else [0],
+                }
+            },
         }
     )
     chain = chain.model_copy(update={"phases": [*chain.phases, grandchild]})
-    run_experiment(chain, dry_run=True)
+    with caplog.at_level(logging.INFO):
+        run_experiment(chain, dry_run=True)
+    assert "g  would take 1 trial from c's winner and launch none" in plan_lines(caplog)
     assert not _studies(chain)
     assert run_experiment(chain)["g"].attempt_id == parent.attempt_id
     assert count_launches(launches) == 3
