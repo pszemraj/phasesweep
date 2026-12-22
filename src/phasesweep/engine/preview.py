@@ -45,6 +45,7 @@ from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _judge_record,
     _phase_fingerprint,
+    _verify_recorded_identity,
     new_study_note,
     phase_study_name,
     reading_settings,
@@ -305,6 +306,10 @@ def _addressed_study(
     if study is not None:
         _validate_study_direction(study, experiment.metric.goal)
     trials = () if study is None else study.get_trials(deepcopy=False)
+    if study is not None and phase.inherits:
+        # The projection walks a refused config under its recorded identity, and the ledger
+        # preflight checks only a phase that inherits nothing.
+        _verify_recorded_identity(study, experiment, phase)
     plan = recorded.plans.get(name)
     if study is None or phase.inherits:
         lending = (
@@ -552,7 +557,7 @@ def _stand_in_takes(
 ) -> tuple[int, str | None]:
     """Count the draws a fresh phase takes from a parent's winner that has not run yet.
 
-    The parent's winner is a stand-in, but the configuration the phase starts from is the parent's at whatever it selects, and the parent's trials launch under the phase's environment, so the take is certain when the phase draws every cell of a whole grid. Otherwise whether a draw lands on the configuration is not known before the run, and a note says what happens if it does.
+    The parent's winner is a stand-in, but a phase that keeps what its parent selects starts from the parent's configuration whatever that is, and the parent's trials launch under the phase's environment, so the take is certain when the phase draws every cell of a whole grid. Each value no phase has selected yet is judged as a mark of its own, equal only to itself, so a phase that fixes such a key to one value, or combines it with another parent's, promises no take. When the grid is partial or the sampler random, whether a draw lands on the configuration is not known before the run, and a note says what happens if it does.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
@@ -561,7 +566,19 @@ def _stand_in_takes(
     :param PhaseOutlook out: Receives the note for a take that depends on the draws.
     :return tuple[int, str | None]: The draws taken and the parent that lends them.
     """
-    found = None if trials else stand_in_take(experiment, phase, inherited_winners)
+    if trials:
+        return 0, None
+    unselected = {
+        name: replace(
+            winner,
+            effective_overrides={
+                key: f"<{key} selected by a run>" if key in winner.placeholder_keys else value
+                for key, value in winner.effective_overrides.items()
+            },
+        )
+        for name, winner in inherited_winners.items()
+    }
+    found = stand_in_take(experiment, phase, unselected)
     if found is None or found.cells is None or found.winner.trial_number >= 0:
         # A recorded parent's winner that lends nothing to a run lends nothing here either.
         return 0, None

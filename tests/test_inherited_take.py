@@ -23,7 +23,7 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine import taking as taking_ops
-from phasesweep.engine.errors import PhaseTimeoutError
+from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validate_ledger
 from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _experiment_dir
@@ -559,8 +559,11 @@ def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
             None,
         ),
         ({"sampler": {"type": "tpe", "seed": 0}}, "c  would launch 2 trials", None),
+        ({"fixed_overrides": {"x": 1}}, "c  would launch 2 trials", None),
+        ({"fixed_overrides": {"x": 2}}, "c  would launch 2 trials", None),
+        ({"fixed_overrides": {"x": 4}}, "c  would launch 2 trials", None),
     ],
-    ids=["full-grid", "partial-grid", "start-not-searched", "tpe"],
+    ids=["full-grid", "partial-grid", "start-not-searched", "tpe", "fixes-1", "fixes-2", "fixes-4"],
 )
 def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     tmp_path: Path,
@@ -569,7 +572,7 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     verdict: str,
     note: str | None,
 ) -> None:
-    """Before a parent with gates the child lacks runs, a whole grid's take is certain and counted. A partial grid keeps its count and says which draw would take the parent's winner, and a phase that cannot draw the parent's configuration, or whose sampler never takes, says nothing."""
+    """Before a parent with gates the child lacks runs, a whole grid's take is certain and counted. A partial grid keeps its count and says which draw would take the parent's winner, and a phase that cannot draw the parent's configuration, or whose sampler never takes, says nothing. Nor does one that fixes the key the parent searches, at any of its values: which one the parent selects is unknown."""
     trainer, _ = _trainer(tmp_path)
     caplog.set_level(logging.INFO)
 
@@ -625,6 +628,29 @@ def test_a_dry_run_after_the_parent_alone_ran_takes_without_refusing(
     assert count_launches(launches) == 3 + experiment.phase("c").n_trials - 1
     (study,) = _studies(experiment)
     assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in _taken(study)] == [winners["p"].attempt_id]
+
+
+def test_a_dry_run_refuses_a_changed_sampler_seed_as_the_run_does(tmp_path: Path) -> None:
+    """A partial grid under another seed draws other cells, so the run refuses to extend it. The dry run refuses with the same text, though the extension would take the parent's winner."""
+    trainer, launches = _trainer(tmp_path)
+
+    def extended(n_trials: int, seed: int) -> Experiment:
+        child: JsonObject = {
+            "n_trials": n_trials,
+            "allow_partial_grid": True,
+            "sampler": {"type": "grid", "seed": seed},
+        }
+        return _experiment(tmp_path, trainer, child=child)
+
+    run_experiment(extended(1, 0))
+    refusals = []
+    for dry_run in (True, False):
+        with pytest.raises(StudyFingerprintMismatchError) as refused:
+            run_experiment(extended(2, 2), dry_run=dry_run)
+        refusals.append(str(refused.value))
+
+    assert refusals[0] == refusals[1]
+    assert count_launches(launches) == 4
 
 
 @pytest.mark.parametrize("inherits", [["c"], ["p", "c"]], ids=["child", "parent-and-child"])
