@@ -82,6 +82,8 @@ class Lending:
     members: tuple[LentMember, ...]
     #: The studies of every phase the members' rows and directories are in.
     studies: tuple[optuna.Study, ...]
+    #: The trainer environment the members ran under, as the phase launches now.
+    identity: EnvironmentIdentity
 
 
 class Take(NamedTuple):
@@ -155,27 +157,20 @@ def lent_attempts(
     inherited: Mapping[str, Winner],
     phase_studies: PhaseStudies,
     identity: EnvironmentIdentity,
-    study: optuna.Study | None,
 ) -> Lending | None:
     """Match an inherited parent's winner to the draws of a phase that would train its configuration again.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds, with :func:`_lender_rows` as its environment check. A phase that does not draw discrete cells (:func:`phasesweep.config.search.draws_discrete_cells`) takes nothing: ``tpe`` and ``cmaes`` draw from the results so far, so the draw a preview shows need not be the draw a run makes. Nor does one with a searched key left to the trainer's default or a cell outside its search space; each trains as it would without a parent. A phase whose own study ran under another trainer environment takes nothing either: its launch is refused, and a row added first would leave that study holding two environments.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds, with :func:`_lender_rows` as its environment check. A phase that does not draw discrete cells (:func:`phasesweep.config.search.draws_discrete_cells`) takes nothing: ``tpe`` and ``cmaes`` draw from the results so far, so the draw a preview shows need not be the draw a run makes. Nor does one with a searched key left to the trainer's default or a cell outside its search space; each trains as it would without a parent.
 
     :param Experiment experiment: The config.
     :param Phase phase: The inheriting phase.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
     :param PhaseStudies phase_studies: Loads a phase's studies: a run's storage as it is now, or a dry run's capture.
     :param EnvironmentIdentity identity: The environment the phase's trials launch under.
-    :param optuna.Study | None study: The study the phase addresses, or ``None`` before it exists.
     :return Lending | None: The members and the studies that own them, or ``None``.
     """
     if not phase.inherits or not draws_discrete_cells(phase):
         return None
-    if study is not None:
-        try:
-            _validate_environment_cohort(study, identity)
-        except (StudyFingerprintMismatchError, StudySchemaMismatchError):
-            return None
     accepted: list[list[optuna.trial.FrozenTrial]] = []
 
     def lends(winner: Winner) -> bool:
@@ -215,7 +210,7 @@ def lent_attempts(
         if producer is None or content is None:
             return None
         members.append(LentMember(producer, content))
-    return Lending(found.parent, tuple(members), studies)
+    return Lending(found.parent, tuple(members), studies, identity)
 
 
 def _read_under(
@@ -268,7 +263,7 @@ def take_winner(
 ) -> list[Take]:
     """Fill the draws at a parent's winning configuration with its measurement, before the phase launches anything.
 
-    Each row records the draw position it fills, so the launches that follow run side by side past it. Only a draw the target reaches is filled, and one no attempt of the phase has trained: a parent's winner never stands for a retry, nor for a result the phase measured itself. Each row is one storage write, so a stop between two members keeps the first and the next run takes the rest.
+    Each row records the draw position it fills, so the launches that follow run side by side past it. Only a draw the target reaches is filled, and one no attempt of the phase has trained: a parent's winner never stands for a retry, nor for a result the phase measured itself. A phase whose own trials, in this study or kept from another reading, ran under another trainer environment takes nothing: its launch is refused, and the row would put two environments in one ranking. Each row is one storage write, so a stop between two members keeps the first and the next run takes the rest.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -284,9 +279,16 @@ def take_winner(
         return []
     trials = study.get_trials(deepcopy=False)
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in trials}
+    pool = kept_attempts(experiment, phase, study, others)[0]
+    try:
+        _validate_environment_cohort(
+            study, lending.identity, [candidate.owner.trial for candidate in pool]
+        )
+    except (StudyFingerprintMismatchError, StudySchemaMismatchError):
+        return []
     kept = [
         candidate.owner.trial
-        for candidate in kept_attempts(experiment, phase, study, others)[0]
+        for candidate in pool
         # The parent's winner now replaces a copy of an earlier one.
         if candidate.terminal and directory_phase(candidate.owner.trial) == phase.name
     ]

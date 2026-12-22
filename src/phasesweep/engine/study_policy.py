@@ -81,6 +81,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _rerun_source,
     _stopped_before_launch,
+    _trainer_seconds,
     _trial_interrupted,
     _unique_trial_outcomes,
     _unreplaced_attempts,
@@ -1466,6 +1467,25 @@ def same_cohort(
     return _trial_cohort(current, study, trial, mappings) == current.digest
 
 
+def attempts_elsewhere(study: optuna.Study, current: EnvironmentIdentity) -> frozenset[str]:
+    """Name a study's failed attempts that trained under another environment than this run launches with.
+
+    Their directories can hold a checkpoint trained on other values, so no retry continues one.
+
+    :param optuna.Study study: The study about to launch retries.
+    :param EnvironmentIdentity current: Semantic environment this invocation composes.
+    :return frozenset[str]: The attempt IDs.
+    """
+    trials = study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.FAIL,))
+    mappings = _environment_mappings(trials)
+    return frozenset(
+        attempt_id
+        for trial in trials
+        if isinstance(attempt_id := trial.user_attrs.get(ATTEMPT_ID_ATTR), str)
+        and _trial_cohort(current, study, trial, mappings) != current.digest
+    )
+
+
 def _validate_environment_cohort(
     study: optuna.Study,
     current: EnvironmentIdentity,
@@ -1475,9 +1495,11 @@ def _validate_environment_cohort(
 
     Each trial is compared as the current config would compare it: names the config passes
     through are left out of the recorded mapping, which a trial that never launched shares
-    with any trial recorded under the same digest. A failed trial measured nothing a later
-    result is compared with, so it is not judged: listing the variable its trainer missed
-    continues the study.
+    with any trial recorded under the same digest. A trial whose trainer failed holds nothing any
+    reading can score, so it is not judged: listing the variable its trainer missed continues
+    the study, and its retry starts in a directory of its own (:func:`attempts_elsewhere`). One
+    whose trainer finished and whose evidence was refused is judged, since a corrected reading
+    ranks it.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
@@ -1488,7 +1510,9 @@ def _validate_environment_cohort(
     trials = [
         trial
         for trial in (*study.get_trials(deepcopy=False), *later)
-        if trial.state != optuna.trial.TrialState.FAIL or _trial_interrupted(trial)
+        if trial.state != optuna.trial.TrialState.FAIL
+        or _trial_interrupted(trial)
+        or _trainer_seconds(trial) is not None
     ]
     if not trials:
         return

@@ -621,6 +621,26 @@ def _completed_trainer_duration(
     return None if seconds is None else float(seconds)
 
 
+#: The recorded outcomes a re-read replaces; an interruption or a fatal outcome stands as it was.
+_REREAD_OUTCOMES = frozenset({"success", "failure"})
+
+
+def _trainer_seconds(trial: FrozenTrial) -> float | None:
+    """Return a finished trial's trainer time when its trainer exited successfully.
+
+    :param FrozenTrial trial: The producing row, else the row holding the attempt.
+    :return float | None: The trainer's seconds, or ``None`` when the trial is copied unread.
+    """
+    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+    if (
+        trial.state.name not in {"COMPLETE", "FAIL"}
+        or outcome is None
+        or outcome.outcome not in _REREAD_OUTCOMES
+    ):
+        return None
+    return _completed_trainer_duration(trial, None, rechecking_evidence=True)
+
+
 def _trial_lifecycle(trial: FrozenTrial | Trial, root: Path) -> AttemptLifecycle | None:
     """Read the attempt lifecycle record in the directory a trial recorded for its attempt.
 

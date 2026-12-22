@@ -78,7 +78,6 @@ from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
-    _trainer_seconds,
     adopt_kept_attempts,
     adoption_identity,
     launch_batch,
@@ -113,6 +112,7 @@ from phasesweep.engine.state import (
     _finished_trials,
     _parsed_trial_outcome,
     _recorded_identity,
+    _trainer_seconds,
     _trial_lifecycle,
     _trial_outcome_payload,
 )
@@ -134,6 +134,7 @@ from phasesweep.engine.study_policy import (
     _streak_trials_all_infeasible,
     _validate_study_direction,
     _validate_study_schema,
+    attempts_elsewhere,
     warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts, log_takes, take_winner
@@ -681,6 +682,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             attempt_id=attempt_id,
             recovered=frozenset(_cleanup_recovered_trial_numbers(run.study)),
             attempts=attempts,
+            elsewhere=(
+                attempts_elsewhere(run.study, run.environment_identity) if attempts else frozenset()
+            ),
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()
@@ -1281,7 +1285,6 @@ def _run_phase(
             inherited_winners,
             functools.partial(studies_of_phase, study._storage, experiment.experiment),
             _environment_identity(experiment, phase.name, require_wandb_online=False),
-            study,
         )
         if phase.inherits and next_slot(study, phase) is not None
         else None
@@ -1419,7 +1422,14 @@ def _run_phase(
             )
             try:
                 while True:
-                    _log_reruns(experiment, phase, study, recorded_reruns, explain=explain_reruns)
+                    _log_reruns(
+                        experiment,
+                        phase,
+                        study,
+                        recorded_reruns,
+                        identity=environment_identity,
+                        explain=explain_reruns,
+                    )
                     settled_before = _settled_trial_count(study)
                     batch = launch_batch(experiment, phase, study, others)
                     bounded = batch < remaining

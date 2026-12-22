@@ -75,6 +75,7 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.state import (
+    _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
     DRAW_POSITION_ATTR,
     FAILURE_REASON_ATTR,
@@ -86,11 +87,11 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     PhaseIdentityRecord,
-    _completed_trainer_duration,
     _finished_trials,
     _parsed_trial_outcome,
     _ParsedTrialOutcome,
     _recorded_identity,
+    _trainer_seconds,
     _trial_interrupted,
     _trial_outcome_payload,
     constraint_attr,
@@ -133,28 +134,10 @@ from phasesweep.runtime.terminal import REPORT_LOGGER, plural
 log = logging.getLogger(__name__)
 report = logging.getLogger(REPORT_LOGGER)
 
-#: The recorded outcomes a re-read replaces; an interruption or a fatal outcome stands as it was.
-_REREAD_OUTCOMES = frozenset({"success", "failure"})
 #: Outcomes of attempts another study can take: a fatal outcome is no training result.
 _ADOPTED_OUTCOMES = _REREAD_OUTCOMES | {"interrupted"}
 _ADAPTIVE_SAMPLERS = frozenset({"tpe", "cmaes"})
 _COMPLETE = optuna.trial.TrialState.COMPLETE
-
-
-def _trainer_seconds(trial: optuna.trial.FrozenTrial) -> float | None:
-    """Return a finished trial's trainer time when its trainer exited successfully.
-
-    :param optuna.trial.FrozenTrial trial: The producing row, else the row holding the attempt.
-    :return float | None: The trainer's seconds, or ``None`` when the trial is copied unread.
-    """
-    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-    if (
-        trial.state not in {optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL}
-        or outcome is None
-        or outcome.outcome not in _REREAD_OUTCOMES
-    ):
-        return None
-    return _completed_trainer_duration(trial, None, rechecking_evidence=True)
 
 
 class Deadline(NamedTuple):

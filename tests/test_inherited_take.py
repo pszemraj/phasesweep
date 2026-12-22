@@ -717,7 +717,6 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
         winners,
         lambda name: _studies(experiment, name),
         _environment_identity(experiment, "c", require_wandb_online=False),
-        study,
     )
     assert lending is not None
     assert taking_ops.take_winner(experiment, experiment.phase("c"), study, (), lending) == []

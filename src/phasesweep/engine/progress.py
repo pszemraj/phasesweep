@@ -7,6 +7,7 @@ one as it finishes; recovery reports the trials it settles as trial lines marked
 from __future__ import annotations
 
 import logging
+import typing
 from collections.abc import Hashable, Mapping, Sequence
 
 import optuna
@@ -20,6 +21,9 @@ from phasesweep.engine.state import DURATION_ATTR, _rerun_source
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
 from phasesweep.run_report import duration_text, progress_line, report
 from phasesweep.runtime.terminal import PhaseWarning, Style, objective_text, param_facts, param_text
+
+if typing.TYPE_CHECKING:
+    from phasesweep.engine.trial import EnvironmentIdentity
 
 # Warnings keep the phase channel that run.log readers match on.
 log = logging.getLogger("phasesweep.engine.phase")
@@ -198,6 +202,7 @@ def _log_reruns(
     study: optuna.Study,
     reruns: Sequence[int],
     *,
+    identity: EnvironmentIdentity,
     explain: bool = True,
 ) -> None:
     """Report each rerun, optionally explain its source's cause, and warn about directory reuse.
@@ -211,12 +216,13 @@ def _log_reruns(
     :param optuna.Study study: That study.
     :param Sequence[int] reruns: Newly queued trial numbers, as
         :func:`~phasesweep.engine.study_policy._record_reruns` returns them.
+    :param EnvironmentIdentity identity: The trainer environment the reruns launch under.
     :param bool explain: Whether to print the source's cause on the rerun line.
     """
     if not reruns:
         return
     # The study rules import this module, so they load on first use.
-    from phasesweep.engine.study_policy import _rerun_slots
+    from phasesweep.engine.study_policy import _rerun_slots, attempts_elsewhere
 
     rows = study.get_trials(deepcopy=False)
     launching = {row.number for row in _rerun_slots(rows, phase)}
@@ -241,7 +247,12 @@ def _log_reruns(
     from phasesweep.engine.trial_dirs import rerun_directory_reuse
 
     overwriting, continuing = rerun_directory_reuse(
-        phase.name, phase_studies_for(study), trials, reruns, root
+        phase.name,
+        phase_studies_for(study),
+        trials,
+        reruns,
+        root,
+        elsewhere=attempts_elsewhere(study, identity),
     )
     if len(overwriting) == 1:
         number, name = overwriting[0]

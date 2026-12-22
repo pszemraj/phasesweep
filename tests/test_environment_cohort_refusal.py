@@ -22,10 +22,10 @@ import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.config.search import IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
-from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
+from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR, TRIAL_DIR_ATTR
 from phasesweep.engine.study_policy import (
     _environment_cohort_remediation,
     _EnvironmentChange,
@@ -40,10 +40,14 @@ from phasesweep.runtime.terminal import shell_word, wrap
 from tests.conftest import (
     addressed_phase_study,
     cli_refusal_text,
+    invoke_cli_boundary,
+    json_key_metric,
     make_experiment,
+    phase_trials,
     run_log_text,
     study_with_stamped_environment,
     write_constant_trainer,
+    write_experiment_config,
     write_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
@@ -520,6 +524,91 @@ def test_listing_the_variable_every_trial_missed_continues_the_study(
     monkeypatch.setenv("MY_DATA_SCALE", "0.25")
     with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
         run_experiment(experiment(5, "MY_DATA_SCALE"))
+
+
+def _one_cell(tmp_path: Path, trainer: Path, n_trials: int, key: str = "loss") -> Experiment:
+    """Build a one-configuration phase that tracks ``DATASET``, so every trial past the first retries the one before it."""
+    phase = Phase(
+        name="p",
+        n_trials=n_trials,
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1])},
+    )
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=json_key_metric(key),
+        phases=[phase],
+        execution=ExecutionContext(inherit_env=["DATASET"]),
+    )
+
+
+def test_a_finished_trainer_whose_result_was_refused_holds_the_study_to_its_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The trainer finished without the key the config names, which a corrected reading can still score. Retrying under another ``DATASET`` is refused, so the two values never end up in one ranking."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import json, sys
+        from pathlib import Path
+        Path(sys.argv[sys.argv.index("--out") + 1]).write_text(json.dumps({"loss2": 1}))
+        """,
+    )
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("DATASET", "a")
+    with pytest.raises(PhaseSweepError, match="No completed trials"):
+        run_experiment(_one_cell(tmp_path, trainer, 1))
+    monkeypatch.setenv("DATASET", "b")
+
+    with pytest.raises(StudyFingerprintMismatchError, match='DATASET "a" -> "b"'):
+        run_experiment(_one_cell(tmp_path, trainer, 2))
+
+    monkeypatch.setenv("DATASET", "a")
+    winners = run_experiment(_one_cell(tmp_path, trainer, 1, key="loss2"))
+    assert (winners["p"].trial_number, winners["p"].metric) == (0, 1)
+
+
+@pytest.mark.parametrize("dataset", ["a", "b"], ids=["same-value", "changed-value"])
+def test_a_retry_continues_a_failed_trials_checkpoint_only_under_its_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dataset: str,
+) -> None:
+    """The first trial trains on ``DATASET=a``, saves a checkpoint and exits 1. Its retry resumes that checkpoint under the same value; under another it opens a directory of its own, says why, and trains on the new value alone."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import json, os, sys
+        from pathlib import Path
+        out = Path(sys.argv[sys.argv.index("--out") + 1])
+        checkpoint = out.parent / "checkpoint.json"
+        resumed = checkpoint.exists()
+        trained = [*(json.loads(checkpoint.read_text()) if resumed else []), os.environ["DATASET"]]
+        checkpoint.write_text(json.dumps(trained))
+        if not resumed and trained == ["a"]:
+            sys.exit(1)
+        out.write_text(json.dumps({"loss": len(trained)}))
+        """,
+    )
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("COLUMNS", "500")
+    monkeypatch.setenv("DATASET", "a")
+    with pytest.raises(PhaseSweepError):
+        run_experiment(_one_cell(tmp_path, trainer, 1))
+    monkeypatch.setenv("DATASET", dataset)
+    config = write_experiment_config(tmp_path / "exp.yaml", _one_cell(tmp_path, trainer, 2))
+    capsys.readouterr()
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    shown = capsys.readouterr().err
+    first, retry = phase_trials(_one_cell(tmp_path, trainer, 2), "p")
+    continued = first.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
+    assert (continued, retry.value) == ((True, 2) if dataset == "a" else (False, 1))
+    assert ("trained under a different trainer environment" in shown) == (dataset == "b")
 
 
 def test_moving_a_listed_name_to_passthrough_continues_the_study(
