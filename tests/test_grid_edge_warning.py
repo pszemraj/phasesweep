@@ -691,7 +691,7 @@ def _inherited_text(
     child: dict[str, object],
     *,
     parent: dict[str, object] | None = None,
-    params: dict[str, object] | None = None,
+    params: dict[str, JsonValue] | None = None,
 ) -> str | None:
     """Judge a winner at 0.6 and ``params`` in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields."""
     measuring = _grid("lr", [1, 2], **(parent or {}))
@@ -710,14 +710,14 @@ def _inherited_text(
         metric=0.5,
         trainer_env_digest="a" * 64,
     )
-    advisory = _inherited_advisory(
-        experiment,
-        phase,
-        0.6,
-        params or {},
-        {"lr": measured},
+    selected = Winner(
+        trial_number=0,
+        params=params or {},
+        effective_overrides={},
+        metric=0.6,
         trainer_env_digest=measured.trainer_env_digest,
     )
+    advisory = _inherited_advisory(experiment, phase, selected, {"lr": measured})
     return None if advisory is None else advisory.text
 
 

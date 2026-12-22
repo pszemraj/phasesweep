@@ -73,6 +73,7 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _required_trial_dir,
     _validate_observed_block,
+    _winning_trials,
     constraint_attr,
 )
 from phasesweep.engine.study_policy import (
@@ -354,29 +355,6 @@ def select_winner(
         log.warning(PhaseWarning(phase_name or study.study_name, "; ".join(flagged)))
     environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
     trial_dir = _trial_dir_reference(_required_trial_dir(best))
-    advisory_facts: list[str] = []
-    if phase is not None and emit_advisories:
-        params = best.params if winning is None else winning.params
-        edge = _edge_advisory(phase, trials, params, persistent=experiment.persistent)
-        cost = (
-            None
-            if winning is None or groups is None
-            else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
-        )
-        start = _inherited_advisory(
-            experiment,
-            phase,
-            metric,
-            params,
-            inherited or {},
-            trainer_env_digest=environment_digest,
-            attempt_id=str(best.user_attrs[ATTEMPT_ID_ATTR]),
-        )
-        for advisory in (edge, cost, start):
-            if advisory is not None:
-                log.warning(PhaseWarning(phase.name, advisory.text))
-                advisory_facts.append(advisory.fact)
-
     winner = Winner(
         trial_number=best.number,
         params={
@@ -403,8 +381,21 @@ def select_winner(
             else observed_means([member["observed"] for member in record["members"]])
         ),
         repeats=record,
-        advisory_facts=tuple(advisory_facts),
     )
+    if phase is not None and emit_advisories:
+        edge = _edge_advisory(phase, trials, winner.params, persistent=experiment.persistent)
+        cost = (
+            None
+            if winning is None or groups is None
+            else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
+        )
+        start = _inherited_advisory(experiment, phase, winner, inherited or {})
+        facts = []
+        for advisory in (edge, cost, start):
+            if advisory is not None:
+                log.warning(PhaseWarning(phase.name, advisory.text))
+                facts.append(advisory.fact)
+        winner.advisory_facts = tuple(facts)
     if verify_evidence:
         assert phase is not None
         _verify_winner_evidence(experiment, phase, winner)
@@ -621,38 +612,31 @@ def _search_further(phase: Phase, grow: Sequence[str], *, persistent: bool, beyo
 def _inherited_advisory(
     experiment: Experiment,
     phase: Phase,
-    metric: float,
-    params: Mapping[str, object],
+    winner: Winner,
     inherited: Mapping[str, Winner],
-    *,
-    trainer_env_digest: str | None,
-    attempt_id: str | None = None,
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. A winner that is an attempt of the parent's winner is that measurement, taken instead of trained again, so the advisory says that instead of comparing the row with itself. Once the parent has another winner, a row taken from its earlier one is compared like any other.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. Only identical sets of attempts represent the same measurement. A stop between repeat members can leave a child with some members from an earlier parent winner even when the last member matches.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
-    :param float metric: The winner's metric, its group's reduced value under repeats.
-    :param Mapping[str, object] params: The winning params, the winning group's for repeats.
+    :param Winner winner: The selected trial or repeat group.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
-    :param str | None trainer_env_digest: The selected trial's recorded trainer environment.
-    :param str | None attempt_id: The attempt that measured the winner, the group's named member
-        under repeats, or ``None`` when it is not known, defaults to None.
     :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
     """
-    if trainer_env_digest is None:
+    if winner.trainer_env_digest is None:
         return None
     found = measured_inheritance(
         experiment,
         phase,
         inherited,
-        environment=lambda winner: winner.trainer_env_digest == trainer_env_digest,
+        environment=lambda parent: parent.trainer_env_digest == winner.trainer_env_digest,
     )
     if found is None:
         return None
     parent, measured, baselines, defaults, _cells = found
+    metric, params = winner.metric, winner.params
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
     if sign * metric < sign * measured.metric:
         return None
@@ -681,12 +665,11 @@ def _inherited_advisory(
         *([f"at {' '.join(param_facts(baselines))}"] if baselines else []),
         *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
     ]
-    lent = (
-        [measured.attempt_id]
-        if measured.repeats is None
-        else [member["attempt_id"] for member in measured.repeats["members"]]
-    )
-    if attempt_id is not None and attempt_id in lent:
+
+    def attempts(source: Winner) -> set[str | None]:
+        return set(_winning_trials(source.trial_number, source.attempt_id, source.repeats).values())
+
+    if winner.attempt_id is not None and attempts(winner) == attempts(measured):
         return Advisory(
             f"no trial beat the configuration it inherited: the winner, {name} "
             f"{objective_text(metric)}, is {parent} winner trial {measured.trial_number}, "

@@ -881,6 +881,50 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
     assert taking_ops.take_winner(experiment, experiment.phase("c"), study, (), lending) == []
 
 
+def test_a_group_taken_across_two_parent_winners_reports_both_scores(tmp_path: Path) -> None:
+    """A stop between takes and a better parent group leave the child with one member of each."""
+    trainer = write_trainer(
+        tmp_path,
+        """
+        import json, os
+        from pathlib import Path
+        loss = 1 / (1 + int(os.environ["PHASESWEEP_TRIAL_ID"]))
+        (Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json").write_text(json.dumps({"loss": loss}))
+        """,
+    )
+
+    def experiment(target: int) -> Experiment:
+        return _experiment(
+            tmp_path,
+            trainer,
+            parent={
+                **_REPEATS,
+                "search_space": {"x": {"type": "categorical", "choices": [2]}},
+                "sampler": {"type": "random", "seed": 0},
+                "n_trials": target,
+            },
+            child={
+                **_REPEATS,
+                "search_space": {"y": {"type": "categorical", "choices": [0]}},
+                "n_trials": 2,
+            },
+        )
+
+    with _stop_at_take(2), pytest.raises(PhaseSweepShutdown):
+        run_experiment(experiment(2))
+    resumed = experiment(4)
+    winners = run_experiment(resumed)
+    parent, child = winners["p"], winners["c"]
+    assert len(_lender_attempts(parent) & _lender_attempts(child)) == 1
+    assert child.metric == 0.625
+    expected = (
+        "winner loss 0.625 is that configuration measured again, p winner trial 3 measured 0.291667"
+    )
+    assert expected in child.advisory_facts[0]
+    _, views = read_result(resumed)
+    assert expected in (views[-1].inherited_advisory or "")
+
+
 def test_a_child_reports_what_happened_to_the_attempt_it_took(tmp_path: Path) -> None:
     """The parent's winner is the rerun of an interrupted trial, so the child whose winner is that attempt says so too: in ``show-winners`` and in the counts ``status`` and MCP read."""
     trainer, launches = _trainer(tmp_path, hold_x=2.0)
