@@ -39,9 +39,12 @@ from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.runtime.terminal import shell_word, wrap
 from tests.conftest import (
     addressed_phase_study,
+    announce_start,
     cli_refusal_text,
+    cut_trial_at_phase_deadline,
     invoke_cli_boundary,
     json_key_metric,
+    killed_while_training,
     make_experiment,
     phase_trials,
     run_log_text,
@@ -210,17 +213,17 @@ def test_remediation_prefix_restores_values_and_unsets_added_names(
     assert changed.remediation is not None
     assert changed.remediation.startswith(
         "Run with the recorded `TZ` to continue this study (prefix the command with "
-        "`env TZ=Europe/Berlin`), or set a new `experiment` name"
+        "`env TZ=Europe/Berlin`), give the phase a new `name`"
     )
     assert "PATH: only recorded: /opt/first/bin." in str(path)
     assert path.remediation is not None
     assert path.remediation.startswith(
         "Run with the recorded `PATH` to continue this study (prefix the command with "
-        f"`env PATH={_AMBIENT['PATH']}`), or set a new `experiment` name"
+        f"`env PATH={_AMBIENT['PATH']}`), give the phase a new `name`"
     )
     hand_over = (
         "move `PS_COHORT_ADDED` to execution.passthrough_env if its value does not change "
-        "results, or set a new `experiment` name"
+        "results, give the phase a new `name`"
     )
     assert added.remediation is not None
     assert added.remediation.startswith(
@@ -249,8 +252,8 @@ def test_a_listing_change_is_undone_in_the_config(monkeypatch: pytest.MonkeyPatc
     assert refused.remediation == (
         "List `HF_HOME` in execution.inherit_env again, stop listing `TZ` in "
         "execution.inherit_env and run with the recorded `HF_HOME` to continue this study "
-        "(prefix the command with `env HF_HOME=/data/hf-cache`), or set a new `experiment` name "
-        "to start a fresh study."
+        "(prefix the command with `env HF_HOME=/data/hf-cache`), give the phase a new `name` to "
+        "run only it again from scratch, or set a new `experiment` name to start a fresh study."
     )
 
 
@@ -477,8 +480,9 @@ def test_a_rotated_listed_credential_is_named_without_either_value(
     log = run_log_text(experiment)
     assert text.count("Compared with trial 1: PS_SERVICE_TOKEN changed.") == 2
     assert caught.value.remediation == (
-        "Move `PS_SERVICE_TOKEN` to execution.passthrough_env to continue this study, or set a "
-        "new `experiment` name to start a fresh study."
+        "Move `PS_SERVICE_TOKEN` to execution.passthrough_env to continue this study, give the "
+        "phase a new `name` to run only it again from scratch, or set a new `experiment` name to "
+        "start a fresh study."
     )
     assert "PS_SERVICE_TOKEN changed" in log
     for secret in ("first-made-up-secret", "second-made-up-secret"):
@@ -609,6 +613,86 @@ def test_a_retry_continues_a_failed_trials_checkpoint_only_under_its_environment
     continued = first.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
     assert (continued, retry.value) == ((True, 2) if dataset == "a" else (False, 1))
     assert ("trained under a different trainer environment" in shown) == (dataset == "b")
+
+
+def test_a_retry_back_in_the_first_environment_continues_past_one_from_the_wrong_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trial saves a checkpoint under ``DATASET=a`` and exits 1, and its retry is started with ``b`` by mistake and exits 1 too. The next retry, under ``a`` again, continues the first trial's checkpoint, and its result verifies on a later run."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import json, os, sys
+        from pathlib import Path
+        out = Path(sys.argv[sys.argv.index("--out") + 1])
+        checkpoint = out.parent / "checkpoint.json"
+        if not checkpoint.exists():
+            checkpoint.write_text(json.dumps([os.environ["DATASET"]]))
+            sys.exit(1)
+        trained = [*json.loads(checkpoint.read_text()), os.environ["DATASET"]]
+        out.write_text(json.dumps({"loss": trained.count("a") + 10 * trained.count("b")}))
+        """,
+    )
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    for n_trials, dataset in enumerate(("a", "b"), start=1):
+        monkeypatch.setenv("DATASET", dataset)
+        with pytest.raises(PhaseSweepError):
+            run_experiment(_one_cell(tmp_path, trainer, n_trials))
+    monkeypatch.setenv("DATASET", "a")
+
+    for _ in range(2):
+        winner = run_experiment(_one_cell(tmp_path, trainer, 3))["p"]
+        assert (winner.trial_number, winner.metric) == (2, 2)
+
+    first, wrong, last = (
+        row.user_attrs[TRIAL_DIR_ATTR] for row in phase_trials(_one_cell(tmp_path, trainer, 3), "p")
+    )
+    assert last == first != wrong
+
+
+def test_an_accepted_partial_result_replays_every_time_under_another_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deadline left one of two cells and its partial result was accepted. After a metric change under another ``DATASET``, the result replays on the second identical run as on the first, since neither launches anything."""
+    started, launches = tmp_path / "started", tmp_path / "launches.txt"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import json, sys, time
+        from pathlib import Path
+        with open({str(launches)!r}, "a+") as handle:
+            handle.write("launch\\n")
+            handle.seek(0)
+            second = len(handle.readlines()) == 2
+        if second:
+            {announce_start(started)}
+            time.sleep(60)
+        Path(sys.argv[sys.argv.index("--out") + 1]).write_text(json.dumps({{"loss": 1, "loss2": 2}}))
+        """,
+    )
+
+    def experiment(key: str) -> Experiment:
+        whole = _one_cell(tmp_path, trainer, 2, key=key)
+        phase = whole.phases[0].model_copy(
+            update={
+                "search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2])},
+                "timeout_seconds_per_phase": 60.0,
+                "allow_incomplete_on_timeout": True,
+            }
+        )
+        return whole.model_copy(update={"phases": [phase]})
+
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("DATASET", "a")
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+    run_experiment(experiment("loss"))
+    assert killed_while_training(cut)
+    monkeypatch.setenv("DATASET", "b")
+
+    replayed = [run_experiment(experiment("loss2"))["p"] for _ in range(2)]
+
+    assert [(winner.trial_number, winner.metric) for winner in replayed] == [(0, 2), (0, 2)]
+    assert len(launches.read_text().splitlines()) == 2
 
 
 def test_moving_a_listed_name_to_passthrough_continues_the_study(

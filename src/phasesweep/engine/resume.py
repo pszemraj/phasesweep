@@ -390,7 +390,9 @@ def _preflight_missing_reached_phase_environments(
     recorded = [study for studies in existing_studies.values() for study in studies]
     for _index, phase in experiment.phases_from(from_phase):
         if phase.name not in existing_studies:
-            study_policy_ops._launch_preflight(experiment, phase.name, None, recorded=recorded)
+            study_policy_ops._launch_preflight(
+                experiment, phase.name, None, later=(), recorded=recorded
+            )
 
 
 def _reject_fixed_targets_without_study(

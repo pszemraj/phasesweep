@@ -1282,10 +1282,11 @@ def _run_phase(
         if phase.inherits and next_slot(study, phase) is not None
         else None
     )
+    plan = None
     if lending is not None or (phase.inherits and others):
         # Rows taken or kept before a refused target would count against the one the user restores.
         # The run's preflight checks a phase that inherits nothing.
-        _validate_recorded_adoption_target(experiment, phase, study, others, lending)
+        plan = _validate_recorded_adoption_target(experiment, phase, study, others, lending)
     takes = take_winner(experiment, phase, study, others, lending)
     adopt_kept_attempts(
         experiment,
@@ -1345,7 +1346,9 @@ def _run_phase(
             experiment, phase, inherited_winners, study, resume, verify_evidence=True
         )
 
-    environment_identity = _launch_preflight(experiment, phase.name, study)
+    environment_identity = _launch_preflight(
+        experiment, phase.name, study, later=() if plan is None else plan.later
+    )
     warn_unset_listed(experiment, environment_identity)
 
     from phasesweep.evidence.models import compile_wandb_query

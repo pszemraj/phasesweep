@@ -539,8 +539,9 @@ def _rerun_directory_sources(
     """Yield earlier attempts in the same directory back to its opener, stopping at one that left nothing to score.
 
     A launch never continues a directory another phase trained in, such as that of a row taken
-    from a parent's winner whose later re-read failed, nor one whose failed attempt trained under
-    another environment, so the retry opens its own.
+    from a parent's winner whose later re-read failed, so the retry opens its own. It skips a failed
+    attempt that trained under another environment, in a directory of its own, and continues the
+    latest one before it.
 
     :param Mapping[int, FrozenTrial] trials: The study's trials by number.
     :param FrozenTrial trial: A trial about to launch or one that recorded its directory.
@@ -552,22 +553,28 @@ def _rerun_directory_sources(
     :raises ProcessCleanupUncertainError: A source is invalid or its recorded directory is malformed.
     :return Iterator[FrozenTrial]: Directory sources, from the most recent to the opener.
     """
+    directory: str | None = None
     for index, current in enumerate(_rerun_chain(trials, trial, attempts=attempts)):
         if index and current.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True:
             return
         if index and launching_in is not None and taken_from(launching_in, current) is not None:
             return
         if index and current.user_attrs.get(ATTEMPT_ID_ATTR) in elsewhere:
-            return
+            continue
         try:
             recorded = _recorded_trial_dir(current)
         except ValueError as exc:
             raise _unusable_directory_error(current, exc) from exc
-        if recorded is not None:
-            if index:
-                yield current
-            if recorded.name == _own_directory_name(current):
-                return
+        if recorded is None:
+            continue
+        directory = directory or recorded.name
+        # A retry that skipped an attempt continues the directory of one before it.
+        if recorded.name != directory:
+            continue
+        if index:
+            yield current
+        if recorded.name == _own_directory_name(current):
+            return
 
 
 def _own_directory_name(trial: FrozenTrial) -> str | None:

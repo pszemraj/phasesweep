@@ -196,6 +196,50 @@ def test_a_take_never_mixes_two_environments_across_a_reading_change(
     assert count_launches(launches) == 2
 
 
+def test_a_kept_take_behind_untrained_draws_refuses_a_launch_under_another_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under one value the child took its parent's winner, then its first own trials crashed until the phase aborted. A corrected metric addresses a new study whose next draw is one of the crashed cells, with the take kept for a later draw. The run under another value is refused before that draw trains, so the two never share a ranking."""
+    trainer, launches = _launching_trainer(
+        tmp_path,
+        """
+        parent = os.environ["TAKE_PROBE"] == "parent"
+        if parent and args.y:
+            raise SystemExit(1)
+        loss = args.y + (5 if parent else 0)
+        out.write_text(json.dumps({"loss": loss, "loss2": 2 * loss}))
+        """,
+    )
+
+    def experiment(key: str, limit: int) -> Experiment:
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**_ONE_CELL, "n_trials": 1},
+            child={
+                "n_trials": 4,
+                "max_consecutive_failures": limit,
+                # This seed draws y=2 and y=3 before the parent's y=0.
+                "sampler": {"type": "grid", "seed": 0},
+                "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
+            },
+            key=key,
+            execution=ExecutionContext(inherit_env=["TAKE_PROBE"]),
+        )
+
+    monkeypatch.setenv("TAKE_PROBE", "parent")
+    with pytest.raises(PhaseSweepError, match="aborted"):
+        run_experiment(experiment("loss", 2))
+    assert count_launches(launches) == 3
+    monkeypatch.setenv("TAKE_PROBE", "child")
+
+    for _ in range(2):
+        with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
+            run_experiment(experiment("loss2", 9))
+
+    assert count_launches(launches) == 3
+
+
 def test_an_accepted_partial_child_replays_beside_the_take_of_a_new_parent_winner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

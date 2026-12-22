@@ -71,7 +71,7 @@ def test_cohort_refusal_comes_before_the_program_check(monkeypatch: pytest.Monke
         StudyFingerprintMismatchError,
         match="PATH: only recorded: /opt/old/bin; only current: /opt/new/bin",
     ):
-        _launch_preflight(experiment, "p", study)
+        _launch_preflight(experiment, "p", study, later=())
 
 
 @pytest.mark.parametrize(

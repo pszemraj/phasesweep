@@ -1391,6 +1391,11 @@ def _recorded_environment_step(change: _EnvironmentChange, purpose: str) -> str:
     return f"{step} (prefix the command with `{' '.join(prefix)}`)"
 
 
+#: Keeps the results of every other phase, where a new experiment name trains them all again. It
+#: names no phase, so phases refused for one change still share one fix.
+_RERUN_PHASE = "give the phase a new `name` to run only it again from scratch"
+
+
 def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
     """Name the way back to a study's recorded environment, or the way out of it.
 
@@ -1411,7 +1416,7 @@ def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
         if change.unset
         else ""
     )
-    return f"{way_back}, {hand_over}or {FRESH_STUDY}."
+    return f"{way_back}, {hand_over}{_RERUN_PHASE}, or {FRESH_STUDY}."
 
 
 def _environment_mappings(
@@ -1555,7 +1560,7 @@ def _validate_environment_cohort(
                     remediation=(
                         f"Move {names} to execution.passthrough_env if "
                         f"{'its value does' if len(mixed) == 1 else 'their values do'} not "
-                        f"change results, or {FRESH_STUDY}."
+                        f"change results, {_RERUN_PHASE}, or {FRESH_STUDY}."
                     ),
                 )
         change = _environment_difference(current, elsewhere)
@@ -1817,17 +1822,18 @@ def _launch_preflight(
     phase_name: str,
     study: optuna.Study | None,
     *,
+    later: Sequence[optuna.trial.FrozenTrial],
     recorded: Sequence[optuna.Study] = (),
-    later: Sequence[optuna.trial.FrozenTrial] = (),
 ) -> EnvironmentIdentity:
     """Refuse a phase launch whose trials could not start, before any trial is allocated.
 
     :param Experiment experiment: Experiment supplying the trainer environment and command.
     :param str phase_name: Phase about to allocate trials.
     :param optuna.Study | None study: The phase's existing study, or ``None`` when it has none.
+    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the phase would add after its
+        first launch (``AdoptionPlan.later``), which that launch must share an environment with.
     :param Sequence[optuna.Study] recorded: The experiment's other existing studies, whose
         recorded environment can remedy a missing program when ``inherit_env`` lists PATH.
-    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials projected after the first launch.
     :return EnvironmentIdentity: The trainer environment the phase launches with.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
     :raises StudyFingerprintMismatchError: The study's trials ran under another environment.
@@ -1897,9 +1903,8 @@ def _reached_study_refusals(
             partial = _load_accepted_partial_decision(judged)
             judged_trials = judged.get_trials(deepcopy=False)
             finished = len(_finished_trials(judged_trials))
-            needs_new_trials = (
+            needs_new_trials = not _at_accepted_partial_target(partial, phase) and (
                 _trial_target(phase, judged_trials) > finished
-                and not _at_accepted_partial_target(partial, phase)
                 if plan is None
                 else min(plan.launches) > 0
             )
