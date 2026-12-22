@@ -461,7 +461,7 @@ mlflow: object | null = null
 
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
-# Before new trials, a mismatch in tracked env or inherit_env values or the mlflow target stops the run and names each difference.
+# Before new trials, a changed env or inherit_env value or mlflow target stops the run and names it. Trials whose trainer failed pin no inherit_env value.
 # A name in inherit_env or passthrough_env that is unset at launch and absent from env is named by run --dry-run and before the first trial, and never refuses.
 # See: ../../docs/config.md#trainer-contract
 
