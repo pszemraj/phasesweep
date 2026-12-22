@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import functools
 import json
+import re
 from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
@@ -19,7 +19,15 @@ from phasesweep.engine.state import Winner
 from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256
 
-_TRIAL_NUMBER_BINDING = "{trial_id}"
+#: The shell variables that carry what ``{phase}`` and ``{trial_id}`` do.
+_IDENTITY_VARIABLE = re.compile(r"\bPHASESWEEP_(?:PHASE|TRIAL_ID)\b")
+_TRIAL_NUMBER = "__phasesweep_trial_id__"
+#: What each trial's own values in the base config compare as. An override that spells one of the placeholders reaches the trainer as that text, so it compares as another input.
+_PER_TRIAL = {
+    "{trial_id}": _TRIAL_NUMBER,
+    "{trial_dir}": "__phasesweep_trial_dir__",
+    "{run_name}": "__phasesweep_run_name__",
+}
 
 
 class InheritedMeasurement(NamedTuple):
@@ -78,26 +86,21 @@ def _same_repeats(parent: Repeats | None, child: Repeats | None) -> bool:
 def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject) -> str | None:
     """Render the input with its known phase binding and require it to be the same for every trial.
 
-    A trial's directory and run name say where it writes, so they stay as written: an output path under ``{trial_dir}`` is how a config hands the trainer its directory. A trial number can seed the trainer, so an input that depends on it is not comparable.
+    A trial's directory and run name say where it writes, so they compare alike: an output path under ``{trial_dir}`` is how a config hands the trainer its directory. A trial number can seed the trainer, so an input that depends on it is not comparable.
 
     :param Experiment experiment: Config supplying the trainer base and override format.
     :param str phase: Phase name to substitute.
     :param JsonObject overrides: Override layer for the compared trainer input.
     :return str | None: Comparable input, or None if it can depend on the trial's number.
     """
-    compose = functools.partial(
-        compose_trainer_input, experiment.trainer_config, overrides, experiment.override_format
+    composed = compose_trainer_input(
+        experiment.trainer_config,
+        overrides,
+        experiment.override_format,
+        substitutions={**_PER_TRIAL, "{phase}": phase},
     )
-    known = {"{phase}": phase}
-    wire = json.dumps(compose(substitutions=known), sort_keys=True)
-    # Overrides and mapping keys can contain literal placeholder text.
-    numbered = {**known, _TRIAL_NUMBER_BINDING: "0"}
-    if (
-        _TRIAL_NUMBER_BINDING in wire
-        and json.dumps(compose(substitutions=numbered), sort_keys=True) != wire
-    ):
-        return None
-    return wire
+    wire = json.dumps(composed, sort_keys=True)
+    return None if _TRIAL_NUMBER in wire or _IDENTITY_VARIABLE.search(wire) else wire
 
 
 def measured_inheritance(
@@ -109,7 +112,7 @@ def measured_inheritance(
 ) -> InheritedMeasurement | None:
     """Find the inherited parent whose winner trained exactly the configuration a phase's trials receive with every searched key at its baseline.
 
-    The compared input is what such a trial receives: the parent layer, the phase's fixed overrides and the baselines, rendered with the phase's name. A parent's winner measured it when it trained on that same input under the same ``repeats`` (:func:`_same_repeats`), with every gate of the phase among its own, and on the same devices (:func:`_trial_devices`): a parent's winner passed all of its own phase's gates, so it passes any of them, which includes a phase with none, but a gate the parent does not have, or has with other bounds, may reject it; on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it counts as at its baseline but leaves no cell to sample. A trial command that reads ``{phase}`` or ``{trial_id}`` may choose its training input by them, so nothing is comparable under it.
+    The compared input is what such a trial receives: the parent layer, the phase's fixed overrides and the baselines, rendered with the phase's name. A parent's winner measured it when it trained on that same input under the same ``repeats`` (:func:`_same_repeats`), with every gate of the phase among its own, and on the same devices (:func:`_trial_devices`): a parent's winner passed all of its own phase's gates, so it passes any of them, which includes a phase with none, but a gate the parent does not have, or has with other bounds, may reject it; on other devices it trained differently. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it counts as at its baseline but leaves no cell to sample. A trial command that reads ``{phase}`` or ``{trial_id}``, or the variable that carries either, may choose its training input by them, so nothing is comparable under it. A script that reads such a variable itself is not seen.
 
     :param Experiment experiment: The config whose phase is judged.
     :param Phase phase: The inheriting phase.
@@ -132,7 +135,7 @@ def measured_inheritance(
     devices = _trial_devices(phase)
     try:
         fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
-        if "phase" in fields or _TRIAL_NUMBER_BINDING[1:-1] in fields:
+        if fields & {"phase", "trial_id"} or _IDENTITY_VARIABLE.search(experiment.trial_command):
             return None
         # Winners export no repeat key, but each trial overrides that key in trainer_config.
         # _same_repeats checks the whole axis, so one common value suffices on both sides.

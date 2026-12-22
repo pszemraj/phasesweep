@@ -84,9 +84,19 @@ def test_a_parent_winner_on_the_childs_starting_input_is_the_measurement() -> No
     )
 
 
-@pytest.mark.parametrize("placeholder", ["{phase}", "{trial_id}"])
+@pytest.mark.parametrize(
+    "placeholder",
+    [
+        "{phase}",
+        "{trial_id}",
+        "$PHASESWEEP_PHASE",
+        "$PHASESWEEP_TRIAL_ID",
+        "${{PHASESWEEP_TRIAL_ID}}",
+        "$((PHASESWEEP_TRIAL_ID+1))",
+    ],
+)
 def test_a_command_reading_the_phase_or_trial_number_measures_nothing(placeholder: str) -> None:
-    """A trial command that reads the phase name or the trial number may choose its training input by them, so no parent's input is comparable."""
+    """A trial command that reads the phase name or the trial number, as a placeholder or as the shell variable PhaseSweep sets to the same value, may choose its training input by them, so no parent's input is comparable."""
     experiment = _experiment(trial_command=f"echo {{overrides}} --tag {placeholder}")
     found = measured_inheritance(
         experiment, experiment.phase("c"), {"p": _winner()}, environment=_same_environment
@@ -168,6 +178,31 @@ def test_an_environment_the_predicate_rejects_measures_nothing() -> None:
         environment=_same_environment,
     )
     assert found is None
+
+
+def test_a_base_run_name_is_not_an_override_spelled_alike() -> None:
+    """The base config's ``{run_name}`` reaches the trainer filled in. An override with the same text reaches it as written, so a parent that swept to it trained another input."""
+    experiment = _experiment(
+        trainer_config={"y": 0, "tag": "{run_name}"},
+        parent={"fixed_overrides": {"tag": "{run_name}"}},
+        child={"fixed_overrides": {"tag": "{run_name}"}},
+    )
+    trained = {"x": 2, "tag": "{run_name}"}
+    assert (
+        measured_inheritance(
+            experiment,
+            experiment.phase("c"),
+            {"p": _winner(effective_overrides=trained)},
+            environment=_same_environment,
+        )
+        is not None
+    )
+    assert (
+        measured_inheritance(
+            experiment, experiment.phase("c"), {"p": _winner()}, environment=_same_environment
+        )
+        is None
+    )
 
 
 def test_a_searched_key_at_the_trainers_default_leaves_no_cell() -> None:
