@@ -259,7 +259,7 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     with pytest.raises(error) as refused:
         run_experiment(experiment)
     if damage == "missing":
-        assert f"was started with {journal.resolve()}, which is missing" in str(refused.value)
+        assert f"Journal {journal.resolve()} is missing;" in str(refused.value)
     if damage == "rolled-back":
         assert "below the published completion boundary" in str(refused.value)
     assert _generation_path(experiment).read_bytes() == generation

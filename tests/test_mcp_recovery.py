@@ -768,13 +768,8 @@ def test_operator_recovery_refuses_engine_lock_contention_before_signalling(
         result = recover_run_cli(registry.state_dir, run_id, confirm=True)
 
     assert result.exit_code != 0
-    assert "Another phasesweep process" in result.output
-    assert "Wait for the process that holds this experiment's lock" in " ".join(
-        result.output.split()
-    )
-    assert "only if the user wants it stopped" not in result.output
-    assert "MCP cannot cancel a CLI operation" not in result.output
-    assert "start a new run" not in result.output
+    assert "Another phasesweep process is using experiment" in result.output
+    assert "fix:" not in result.output
     cleanup.assert_not_called()
     assert store.cleanup_uncertain_path(run_id).is_file()
     assert not store.cleanup_recovery_path(run_id).exists()

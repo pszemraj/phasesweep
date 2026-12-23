@@ -48,10 +48,7 @@ def test_mcp_check_wraps_lock_notice_only_on_a_terminal(
         tmp_path, {"tiny": mcp_experiment_config_text(tmp_path, name="tiny")}
     )
     argv = ["mcp", "check", "--catalog", str(catalog)]
-    notice = (
-        "PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock directory "
-        "are not seen from here"
-    )
+    notice = "sweeps and GPU leases under another lock directory are not seen"
     redirected = invoke_cli(argv)
     assert redirected.stderr == ""
     assert redirected.output.split("\nlock dir:\n", 1)[1] == (f"  {locks}\n  {notice}\n")
@@ -60,14 +57,8 @@ def test_mcp_check_wraps_lock_notice_only_on_a_terminal(
     suffix = terminal.text.split("\nlock dir:\n", 1)[1].splitlines()
     assert suffix[0] == f"  {locks}"
     expected = {
-        80: [
-            "  PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock directory are",
-            "  not seen from here",
-        ],
-        60: [
-            "  PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another",
-            "  lock directory are not seen from here",
-        ],
+        80: [f"  {notice}"],
+        60: ["  sweeps and GPU leases under another lock directory are not", "  seen"],
     }
     assert suffix[1:] == expected[columns]
 

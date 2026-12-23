@@ -682,12 +682,10 @@ def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
     """
     experiment = make_experiment(persistent=tmp_path)
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    busy = f"Another phasesweep process is using experiment {experiment.experiment!r}"
     warnings = {
-        "validate": "another operation is active. A run started now is refused until it ends.",
-        "run": (
-            "another operation is active. Counts below assume a restart from this snapshot. "
-            "In-flight trials can still finish without a rerun."
-        ),
+        "validate": f"{busy}.",
+        "run": f"{busy}; the counts below can change until it ends.",
     }
     with _experiment_lock(experiment):
         for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
@@ -695,7 +693,7 @@ def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
             assert result.exit_code == 0, result.output
             output = " ".join(result.output.split())
             assert output.count(warnings[argv[0]]) == 1
-            assert output.count("another operation is active") == 1
+            assert output.count(busy) == 1
     assert not (tmp_path / "studies.journal").exists()
 
 

@@ -210,7 +210,7 @@ def test_a_relocated_lock_directory_is_named_with_what_it_hides(
     experiment = make_experiment(persistent=tmp_path / "b", trainer=trainer, n_trials=1)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     locks = os.environ["PHASESWEEP_LOCK_DIR"]
-    hides = "PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock directory are not seen from here"
+    hides = "sweeps and GPU leases under another lock directory are not seen"
 
     for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
         text = " ".join(invoke_cli(argv).output.split())

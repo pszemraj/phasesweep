@@ -1923,7 +1923,7 @@ def test_confirm_refuses_while_another_holder_has_the_lock(
         assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == 0
         report = capsys.readouterr().out
 
-    assert "Another phasesweep process holds the lock" in refusal
+    assert "Another phasesweep process is using experiment" in refusal
     assert (
         f"Another phasesweep process is using experiment {experiment.experiment!r}, so --confirm "
         "is refused."

@@ -16,7 +16,6 @@ from typing import IO, ClassVar
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from phasesweep.errors import OperatorAction, PhaseSweepError
-from phasesweep.runtime.terminal import shell_word
 
 log = logging.getLogger("phasesweep.runtime.files")
 
@@ -127,10 +126,8 @@ def broken_symlink_detail(
             link = f"symlink {component} -> {target}"
             if exc.errno == errno.ENOENT:
                 return f"{link} has a missing target"
-            if exc.errno == errno.ENOTDIR:
-                return f"{link} has a non-directory component in its target path"
-            if exc.errno == errno.ELOOP:
-                return f"{link} could not be followed (too many symbolic links)"
+            if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+                return f"{link} cannot be followed: {exc.strerror}"
         else:
             if (component != path or require_directory) and not stat.S_ISDIR(info.st_mode):
                 return f"symlink {component} -> {target} does not point to a directory"
@@ -193,9 +190,7 @@ def phasesweep_home() -> Path | None:
 
 #: What a relocated lock directory hides: sweep markers and GPU leases are only as wide as the
 #: lock directory, so a process that relocates it, as tests and sandboxes do, sees no other.
-LOCK_DIR_OVERRIDE_HIDES = (
-    f"{_LOCK_DIR_ENV}: sweeps and GPU leases under another lock directory are not seen from here"
-)
+LOCK_DIR_OVERRIDE_HIDES = "sweeps and GPU leases under another lock directory are not seen"
 
 
 def lock_dir_override() -> str | None:
@@ -247,14 +242,13 @@ def lock_dir(*, create: bool = True) -> Path:
             home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
         except KeyError as exc:
             raise UnsafeLockPathError(
-                f"No OS account home exists for uid {os.geteuid()}; provision an absolute "
-                f"lock directory and set {_LOCK_DIR_ENV}.",
+                f"No OS account home exists for uid {os.geteuid()}, and {_LOCK_DIR_ENV} is not "
+                "set.",
                 action=OperatorAction.FIX_CONFIG,
             ) from exc
         if not home.is_absolute():
             raise UnsafeLockPathError(
-                f"The OS account home is not absolute; provision an absolute lock directory "
-                f"and set {_LOCK_DIR_ENV}.",
+                f"OS account home {home} is not absolute, and {_LOCK_DIR_ENV} is not set.",
                 action=OperatorAction.FIX_CONFIG,
             )
         path = home / ".cache" / "phasesweep" / "locks"
@@ -267,10 +261,7 @@ def lock_dir(*, create: bool = True) -> Path:
         raise UnsafeLockPathError(f"{name} cannot be used: {dangling}.")
     if override:
         if not path.exists():
-            raise UnsafeLockPathError(
-                f"{name} does not exist.",
-                remediation=f"Create it with `mkdir -p -m 700 {shell_word(str(path))}`.",
-            )
+            raise UnsafeLockPathError(f"{name} does not exist.")
         if not path.is_dir():
             raise UnsafeLockPathError(f"{name} is not a directory.")
         _require_writable(path, name)
@@ -289,8 +280,8 @@ def lock_dir(*, create: bool = True) -> Path:
 def _require_writable(directory: Path, name: str) -> None:
     """Refuse a lock directory in which this user cannot create lock files.
 
-    The step is the default one, another directory: a mode change does nothing for a directory
-    this user does not own or one on a read-only mount.
+    The refusal offers no step. A mode change does nothing for a directory this user does not own
+    or one on a read-only mount, and sweeps under another directory do not see each other.
 
     :param Path directory: Existing directory that must accept new entries.
     :param str name: How the refusal names the directory.
@@ -428,7 +419,7 @@ def ensure_private_dir(path: Path) -> None:
         detail = broken_symlink_detail(path.parent, path.name, require_directory=True)
         if detail is None:
             raise
-        raise OSError(f"{detail}; mount or create the target, or remove the link") from exc
+        raise OSError(detail) from exc
     # The umask can strip bits from the creation mode.
     path.chmod(PRIVATE_DIR_MODE)
 
@@ -458,10 +449,7 @@ def read_bytes_below(path: Path, *, root: Path) -> bytes:
         fails.
     :return bytes: Exact file contents.
     """
-    try:
-        relative = path.relative_to(root)
-    except ValueError as exc:
-        raise OSError(f"artifact {path} is outside {root}") from exc
+    relative = path.relative_to(root) if path.is_relative_to(root) else Path()
     if not relative.parts or any(part in {".", ".."} for part in relative.parts):
         raise OSError(f"artifact {path} is not a file below {root}")
     root_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC

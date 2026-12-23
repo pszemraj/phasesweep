@@ -26,12 +26,8 @@ from phasesweep.engine.locking import (
     _run_lock_paths,
     experiment_is_busy,
 )
-from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.run import run_experiment
-from phasesweep.errors import (
-    FRESH_STUDY,
-    PhaseSweepError,
-)
+from phasesweep.errors import PhaseSweepError
 from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.registry import check_catalog
 from phasesweep.mcp.runs import RunStore
@@ -82,11 +78,11 @@ def test_busy_probe_observes_run_locks_without_creating_paths(tmp_path: Path) ->
         assert {path: path.read_bytes() for path in home.rglob("*") if path.is_file()} == before
         with pytest.raises(ExperimentLockBusyError) as busy, _experiment_lock(experiment):
             pytest.fail("the probe released the live operation's locks")
-        assert busy.value.remediation == (
-            "Wait for the process that holds this experiment's lock to finish, then retry."
+        assert str(busy.value) == (
+            f"Another phasesweep process is using experiment {experiment.experiment!r} "
+            f"(lock file: {_run_lock_paths(experiment)[0]})."
         )
-        assert "MCP" not in str(busy.value.remediation)
-        assert "only if the user" not in str(busy.value.remediation)
+        assert busy.value.remediation is None
     assert not experiment_is_busy(experiment)
 
 
@@ -210,7 +206,7 @@ def test_an_artifact_root_holding_only_its_lock_reads_as_never_run(
 def test_run_refused_for_a_held_experiment_lock_exits_75(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A run that finds its experiment locked exits 75 and names the wait, so a supervisor reruns it."""
+    """A run that finds its experiment locked exits 75 and says so, so a supervisor reruns it."""
     experiment = make_experiment(persistent=tmp_path)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     holder = runtime_files.try_lock_file(_run_lock_paths(experiment)[0])
@@ -221,7 +217,9 @@ def test_run_refused_for_a_held_experiment_lock_exits_75(
         runtime_files.unlock_file(holder)
 
     assert status == 75
-    assert "fix: Wait for the process that holds this experiment's lock" in capsys.readouterr().err
+    stderr = capsys.readouterr().err
+    assert f"Another phasesweep process is using experiment {experiment.experiment!r}" in stderr
+    assert "fix:" not in stderr
 
 
 @pytest.mark.parametrize(
@@ -310,13 +308,13 @@ def test_state_beneath_symlinked_directories_works_end_to_end(
 def test_lock_dir_rejects_missing_or_non_directory_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A missing or non-directory override names the problem, and a missing one the command that creates it."""
+    """A missing or non-directory override names the path, the variable and the problem. No step creates a missing one: sweeps under a misspelt second directory do not see each other."""
     override = tmp_path / "operator managed locks"
     monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(override))
     with pytest.raises(runtime_files.UnsafeLockPathError, match="does not exist") as missing:
         runtime_files.lock_dir()
     assert f"Lock directory {override} (PHASESWEEP_LOCK_DIR) does not exist." == str(missing.value)
-    assert f"`mkdir -p -m 700 '{override}'`" in (missing.value.remediation or "")
+    assert missing.value.remediation is None
     assert not override.exists()
 
     override.write_text("")
@@ -400,18 +398,17 @@ def test_lock_dir_names_a_dangling_component_in_previews_and_creation(
 def test_a_state_path_beneath_a_dangling_symlink_names_the_link_and_its_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A ``PHASESWEEP_HOME``, account home or ``PHASESWEEP_LOCK_DIR`` symlinked to a disk that is not mounted refuses with the link and a way out, not a bare ``File exists`` or a ``mkdir`` that fails on the link."""
+    """A ``PHASESWEEP_HOME``, account home or ``PHASESWEEP_LOCK_DIR`` symlinked to a disk that is not mounted refuses with the link and its missing target, not a bare ``File exists``."""
     dangling = tmp_path / "dangling"
     dangling.symlink_to("nowhere")
     detail = f"symlink {dangling} -> nowhere has a missing target"
-    way_out = "; mount or create the target, or remove the link"
     config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tmp_path))
 
     monkeypatch.setenv("PHASESWEEP_HOME", str(dangling / "ps"))
     argv = ["mcp", "init-catalog", "--from", str(config), "-o", str(tmp_path / "catalog.yaml")]
     assert invoke_cli_boundary(argv, monkeypatch) == 2
     err = capsys.readouterr().err
-    assert f"phasesweep mcp init-catalog: {detail}{way_out}" in err
+    assert f"phasesweep mcp init-catalog: {detail}" in err
     assert "File exists" not in err
 
     monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(dangling))
@@ -437,23 +434,21 @@ def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
     """Every preflight reports the lock directory a launch would refuse, and reads still probe it."""
     override = tmp_path / "missing-locks"
     monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(override))
-    problem = f"could not check whether the experiment is active: Lock directory {override}"
+    problem = f"Lock directory {override} (PHASESWEEP_LOCK_DIR) does not exist."
     config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tmp_path))
 
     for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
         result = invoke_cli(argv)
         assert result.exit_code == 0, result.output
-        assert problem in " ".join(result.output.split())
-        assert f"fix: Create it with `mkdir -p -m 700 {override}`" in " ".join(
-            result.output.split()
-        )
+        assert f"a launch would be refused: {problem}" in " ".join(result.output.split())
+        assert "fix:" not in result.output
 
     catalog = write_mcp_config_catalog(
         tmp_path, {"exp": mcp_experiment_config_text(tmp_path)}, allow={"launch": True}
     )
     (entry,) = check_catalog(catalog).entries
-    assert f"Lock directory {override}" in (entry.error or "")
-    assert f"mkdir -p -m 700 {override}" in (entry.suggestion or "")
+    assert problem in (entry.error or "")
+    assert entry.suggestion is None
 
 
 @requires_nonroot
@@ -605,7 +600,7 @@ def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
     capsys: pytest.CaptureFixture[str],
     gone: str,
 ) -> None:
-    """A run tree whose explicit journal lay on a drive that is not mounted, with no link on its path, its directory gone or the journal alone: `status`, the prune report, the dry run, `run`, a confirmed prune and sync-tracking exit 1 naming the journal and the step to restore it or, if it was deleted, to set a new `experiment` name, `show-winners` still reads the publication, and nothing is created at the empty mount point; following that last step, with the same `storage`, starts a fresh study."""
+    """A run tree whose explicit journal lay on a drive that is not mounted, with no link on its path, its directory gone or the journal alone: `status`, the prune report, the dry run, `run`, a confirmed prune and sync-tracking exit 1 naming the journal, `show-winners` still reads the publication, and nothing is created at the empty mount point; a new `experiment` name with the same `storage` starts a fresh study."""
     drive = tmp_path / "drive"
     journal = (
         drive / "ledgers" / "study.journal" if gone == "directory" else drive / "study.journal"
@@ -634,18 +629,13 @@ def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
     )
     run_experiment(experiment)
     missing = runtime_files.journal_file_path(f"journal:///{journal}")
-    fact = (
-        f"artifact root {_artifact_root_identity(experiment)} was started with {missing}, "
-        "which is missing."
-    )
+    fact = f"Journal {missing} is missing; this experiment's trials are recorded in it."
     drive.rename(tmp_path / "unmounted")
     drive.mkdir()
 
     result = invoke_cli(["validate", str(config)])
     assert result.exit_code == 0, result.output
-    assert f"a launch would be refused: Cannot use storage ledger: {fact}" in " ".join(
-        result.output.split()
-    )
+    assert f"a launch would be refused: {fact}" in " ".join(result.output.split())
     for argv in (
         ["status", str(config)],
         ["status", str(config), "--trials"],
@@ -658,10 +648,7 @@ def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
         assert invoke_cli_boundary(argv, monkeypatch) == 1, argv
         stderr = " ".join(capsys.readouterr().err.split())
         assert fact in stderr, argv
-        assert (
-            f"fix: Mount or restore what holds {missing}, then retry; if the journal moved with "
-            f"the project, set `storage:` to its new path; if it was deleted, {FRESH_STUDY}."
-        ) in stderr, argv
+        assert "fix:" not in stderr, argv
         assert "Traceback" not in stderr, argv
         assert not any(drive.iterdir()), argv
     assert invoke_cli_boundary(["show-winners", str(config)], monkeypatch) == 0
@@ -670,12 +657,12 @@ def test_missing_journal_of_a_started_tree_is_refused_and_never_created(
     assert published_generation_id(fresh) is not None
 
 
-def test_a_project_moved_with_the_journal_its_storage_names_is_told_to_name_the_new_path(
+def test_a_project_moved_with_the_journal_its_storage_names_continues_under_the_new_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A project moved together with the journal its `storage:` names by absolute path is refused under the old path with the step to name the new one, and following that step continues the study without launching a trainer."""
+    """A project moved together with the journal its `storage:` names by absolute path is refused while `storage:` names the old path, naming the missing journal, and continues the study without launching a trainer once `storage:` names the new one."""
     old, new = tmp_path / "old", tmp_path / "new"
     old.mkdir()
     launches = tmp_path / "launches"
@@ -717,7 +704,7 @@ def test_a_project_moved_with_the_journal_its_storage_names_is_told_to_name_the_
 
     assert invoke_cli_boundary(["run", str(new / "s.yaml")], monkeypatch) == 1
     stderr = " ".join(capsys.readouterr().err.split())
-    assert "if the journal moved with the project, set `storage:` to its new path;" in stderr
+    assert f"Journal {old / 'runs' / 'demo.journal'} is missing;" in stderr
     assert invoke_cli_boundary(["run", str(config(new))], monkeypatch) == 0
     assert launches.read_text(encoding="utf-8").count("launch") == 2
 

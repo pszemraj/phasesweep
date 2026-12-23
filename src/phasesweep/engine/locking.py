@@ -29,12 +29,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.ledger import ensure_ledger_directory, refuse_missing_tree
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
-from phasesweep.errors import (
-    FRESH_STUDY,
-    OperatorAction,
-    PhaseSweepError,
-    with_fix,
-)
+from phasesweep.errors import OperatorAction, PhaseSweepError, with_fix
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
@@ -119,8 +114,8 @@ BUSY_PROBE_ERRORS: tuple[type[Exception], ...] = (
     UnsafeLockPathError,
     PlatformCapabilityError,
 )
-#: How a preview reports a lock probe that could not run, the lock directory's refusal after it.
-BUSY_PROBE_FAILED = "could not check whether the experiment is active: %s"
+#: How a catalog check reports a lock probe that could not run, the lock directory's refusal after it.
+BUSY_PROBE_FAILED = "a launch would be refused: %s"
 
 
 def experiment_is_busy(experiment: Experiment, *, root_only: bool = False) -> bool:
@@ -188,7 +183,7 @@ def unreachable_launch_path(experiment: Experiment) -> PhaseSweepError | None:
 
     :param Experiment experiment: Experiment whose configured paths are checked.
     :return PhaseSweepError | None: The refusal naming the link and its target, or the missing
-        journal and the step to restore it, or ``None``.
+        journal, or ``None``.
     """
     path = Path(experiment.workdir).expanduser().absolute() / experiment.experiment
     detail = broken_symlink_detail(Path(path.anchor), path.relative_to(path.anchor))
@@ -207,19 +202,9 @@ def unreachable_launch_path(experiment: Experiment) -> PhaseSweepError | None:
             )
     journal = absent_tree_journal(experiment)
     if journal is not None:
-        # A `storage:` path that names the journal outright still names the old place after
-        # the project moved with its journal; one inside the tree under `auto` moves with it.
-        moved = (
-            ""
-            if experiment.storage == "auto"
-            else " if the journal moved with the project, set `storage:` to its new path;"
-        )
         return PhaseSweepError(
-            f"Cannot use storage ledger: artifact root {_artifact_root_identity(experiment)} "
-            f"was started with {journal}, which is missing.",
+            f"Journal {journal} is missing; this experiment's trials are recorded in it.",
             action=OperatorAction.RESTORE_LEDGER,
-            remediation=f"Mount or restore what holds {journal}, then retry;{moved} if it was "
-            f"deleted, {FRESH_STUDY}.",
         )
     return None
 
@@ -314,7 +299,7 @@ def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
     """Probe an experiment's locks and the sweep guard for a preview, warning instead of refusing.
 
     An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it
-    with the step the launch's own refusal would print; they report a launch that could not
+    in the words of the launch's own refusal; they report a launch that could not
     write its artifact root or journal directory, or that the sweep guard would refuse, the
     same way. A copy sharing what it writes or signals with its standing original is refused
     before its original's lock or sweep is probed, as the launch's lock refuses it: ``validate``
@@ -336,6 +321,8 @@ def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
     if counts and unreachable is not None and study_started(experiment):
         # ``status`` refuses the same tree (:func:`phasesweep.engine.read.require_study`).
         raise unreachable
+    refusal: Exception | None
+    busy: bool | None = False
     try:
         # A file in a directory's place is a config error even if another launch check fails.
         refusal = unwritable_launch_directory(experiment)
@@ -347,20 +334,18 @@ def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
             raise copied
         if copied is None and probe_launch_locks(experiment):
             log.warning(
-                "another operation is active. Counts below assume a restart from this "
-                "snapshot. In-flight trials can still finish without a rerun."
-                if counts
-                else "another operation is active. A run started now is refused until it ends."
+                "Another phasesweep process is using experiment %r%s",
+                experiment.experiment,
+                "; the counts below can change until it ends." if counts else ".",
             )
             return True
         refusal = refusal or copied or concurrent_sweep_refusal(experiment)
     except BUSY_PROBE_ERRORS as exc:
-        step = exc.remediation if isinstance(exc, PhaseSweepError) else None
-        log.warning("%s", with_fix(BUSY_PROBE_FAILED % exc, step))
-        return None
+        refusal, busy = exc, None
     if refusal is not None:
-        log.warning("%s", with_fix(f"a launch would be refused: {refusal}", refusal.remediation))
-    return False
+        step = refusal.remediation if isinstance(refusal, PhaseSweepError) else None
+        log.warning("%s", with_fix(f"a launch would be refused: {refusal}", step))
+    return busy
 
 
 #: A sweep's marker in the lock directory, named after a token no other sweep shares.
@@ -553,8 +538,8 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
     marker = directory / f"{_SWEEP_MARKER_PREFIX}{token}{_SWEEP_MARKER_SUFFIX}"
     staged = directory / f".{marker.name}.tmp"
     handle = try_lock_file(staged)
-    if handle is None:
-        raise UnsafeLockPathError(f"Sweep marker {staged} is held by another process.")
+    # The name holds a fresh random token, so no other process has the file open.
+    assert handle is not None
     try:
         root = _artifact_root_identity(experiment)
         handle.write(
@@ -663,12 +648,8 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
                     # The holder may run another config or an experiment name linked to
                     # the same directory, since the locks live with the state it uses.
                     raise ExperimentLockBusyError(
-                        f"Another phasesweep process holds the lock experiment "
-                        f"{experiment.experiment!r} needs (lock file: {path}).",
-                        remediation=(
-                            "Wait for the process that holds this experiment's lock to finish, "
-                            "then retry."
-                        ),
+                        f"Another phasesweep process is using experiment "
+                        f"{experiment.experiment!r} (lock file: {path})."
                     )
                 time.sleep(min(0.002, remaining))
             handles.append(handle)
