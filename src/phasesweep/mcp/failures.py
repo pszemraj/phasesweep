@@ -684,7 +684,7 @@ def response_failure(
     handle: RunHandle,
     *,
     view: RunnerView,
-    observation: RunObservation | None = None,
+    observation: RunObservation,
     force_snapshot_unavailable: bool = False,
     publication_integrity: McpPublicationState | None = None,
 ) -> JsonObject | None:
@@ -696,14 +696,12 @@ def response_failure(
     :param RunStore runs: Store holding the run's durable state.
     :param RunHandle handle: Run being read.
     :param RunnerView view: The read's derivation of the runner.
-    :param RunObservation | None observation: The read's observation, or ``None`` to observe here.
+    :param RunObservation observation: The read's observation of the run.
     :param bool force_snapshot_unavailable: The response reports the terminal snapshot unavailable.
     :param McpPublicationState | None publication_integrity: The response's publication verdict,
         or ``None`` when it reports none.
     :return JsonObject | None: The failure, or ``None`` when the run has none.
     """
-    if observation is None:
-        observation = runs.observe(handle, view=view)
     diagnosis = diagnose(
         runs,
         handle,
