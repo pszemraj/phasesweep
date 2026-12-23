@@ -374,8 +374,7 @@ def _preflight_missing_reached_phase_environments(
     """Check, before recovery, that each reached phase with no durable study could start its trials.
 
     When ``execution.inherit_env`` lists PATH, so the other phases recorded the one the shell
-    supplied, and theirs has the missing program, the first refusal offers that recorded
-    environment as the remedy.
+    supplied, and theirs has the missing program, the first refusal says so.
 
     :param Experiment experiment: Parsed experiment supplying phase environments.
     :param Mapping[str, Sequence[optuna.Study]] existing_studies: Durable studies found under

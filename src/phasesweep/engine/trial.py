@@ -394,7 +394,6 @@ class EnvironmentIdentity:
     :ivar str digest: Hash of ``tracked``.
     :ivar dict[str, str] tracked: Semantic environment values, the study cohort.
     :ivar dict[str, str] values: Launch environment, including pass-through and ambient values.
-    :ivar frozenset[str] compared: Names whose values the config compares, set or not.
     :ivar frozenset[str] passed_through: Names the config passes through, whose values it
         declares never matter, in a recorded environment as in this one.
     """
@@ -402,7 +401,6 @@ class EnvironmentIdentity:
     digest: str
     tracked: dict[str, str]
     values: dict[str, str]
-    compared: frozenset[str]
     passed_through: frozenset[str]
 
     def comparable(self, recorded: Mapping[str, str]) -> dict[str, str]:
@@ -522,7 +520,6 @@ def _environment_identity(
         digest=environment_digest(tracked),
         tracked=tracked,
         values=env,
-        compared=frozenset(cohort_names - passthrough),
         passed_through=passthrough,
     )
 

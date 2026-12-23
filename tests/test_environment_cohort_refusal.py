@@ -32,11 +32,7 @@ from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     StudyFingerprintMismatchError,
 )
-from phasesweep.engine.launch_environment import (
-    _environment_cohort_remediation,
-    _EnvironmentChange,
-    _validate_environment_cohort,
-)
+from phasesweep.engine.launch_environment import _validate_environment_cohort
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -50,7 +46,6 @@ from phasesweep.engine.trial import (
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
-from phasesweep.runtime.terminal import shell_word, wrap
 from tests.conftest import (
     addressed_phase_study,
     announce_start,
@@ -81,6 +76,7 @@ _AMBIENT = {
 }
 #: The shell's own ``PATH``, which a case that launches a real trainer needs to find ``python``.
 _REAL_PATH = os.environ.get("PATH", "")
+_FIX = "Restore that environment to continue this study, or give the phase a new `name`."
 
 
 @pytest.fixture(autouse=True)
@@ -97,8 +93,8 @@ def _identity(experiment: Experiment) -> EnvironmentIdentity:
     return _environment_identity(experiment, "p")
 
 
-def _refused(study: optuna.Study, current: EnvironmentIdentity) -> StudyFingerprintMismatchError:
-    """Return the refusal for ``current`` against ``study``."""
+def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
+    """Return the refusal text for ``current`` against ``study``."""
     with pytest.raises(StudyFingerprintMismatchError) as caught:
         _validate_environment_cohort(study, make_experiment().phases[0], current, root=Path())
     assert type(caught.value) is StudyFingerprintMismatchError
@@ -106,14 +102,8 @@ def _refused(study: optuna.Study, current: EnvironmentIdentity) -> StudyFingerpr
     assert str(caught.value).startswith(
         f"Study {study.study_name!r} ran its trials under a different trainer environment"
     )
-    assert caught.value.remediation is not None
-    assert caught.value.remediation not in str(caught.value)
-    return caught.value
-
-
-def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
-    """Return the refusal text for ``current`` against ``study``."""
-    return str(_refused(study, current))
+    assert caught.value.remediation == _FIX
+    return str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -202,88 +192,20 @@ def test_environment_mutation_names_each_difference(
     assert expected in _refusal(study, _identity(experiment))
 
 
-def test_remediation_prefix_restores_values_and_unsets_added_names(
+def test_a_listing_change_names_the_dropped_and_the_new_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The pasteable prefix restores whole values and removes newly added variables.
-
-    A search path's difference names only the entries that differ, so the prefix is where the
-    recorded value appears whole.
-    """
-    experiment = make_experiment(
-        execution=ExecutionContext(inherit_env=["PS_COHORT_ADDED", "TZ", "PATH"])
-    )
-    study = study_with_stamped_environment(_identity(experiment))
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-
-    changed = _refused(study, _identity(experiment))
-    monkeypatch.setenv("TZ", _AMBIENT["TZ"])
-    monkeypatch.setenv("PATH", "/usr/bin")
-    path = _refused(study, _identity(experiment))
-    monkeypatch.setenv("PATH", _AMBIENT["PATH"])
-    monkeypatch.setenv("PS_COHORT_ADDED", "new")
-    added = _refused(study, _identity(experiment))
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-    mixed = _refused(study, _identity(experiment))
-
-    assert changed.remediation is not None
-    assert changed.remediation.startswith(
-        "Run with the recorded `TZ` to continue this study (prefix the command with "
-        "`env TZ=Europe/Berlin`). If its value cannot change results, move `TZ` to "
-        "execution.passthrough_env; otherwise give the phase a new `name`."
-    )
-    assert "PATH: only recorded: /opt/first/bin." in str(path)
-    assert path.remediation is not None
-    assert path.remediation.startswith(
-        "Run with the recorded `PATH` to continue this study (prefix the command with "
-        f"`env PATH={_AMBIENT['PATH']}`). If its value cannot change results, move `PATH` to"
-    )
-    assert added.remediation is not None
-    assert added.remediation.startswith(
-        "Run without `PS_COHORT_ADDED` to continue this study (prefix the command with "
-        "`env -u PS_COHORT_ADDED`). If its value cannot change results, move `PS_COHORT_ADDED` "
-        "to execution.passthrough_env; otherwise give the phase a new `name`."
-    )
-    assert mixed.remediation is not None
-    assert mixed.remediation.startswith(
-        "Run with the recorded `TZ` and without `PS_COHORT_ADDED` to continue this study "
-        "(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`). If their values "
-        "cannot change results, move `TZ`, `PS_COHORT_ADDED` to execution.passthrough_env; "
-        "otherwise give the phase a new `name`."
-    )
-
-
-def test_a_listing_change_is_undone_in_the_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A recorded name the config dropped is listed again; a base name it newly lists is unlisted, since unsetting it would change what the trainer gets."""
+    """In an unchanged shell, a name the config stopped listing reads as removed and one it newly lists as added."""
     monkeypatch.setenv("HF_HOME", "/data/hf-cache")
     study = study_with_stamped_environment(
         _identity(make_experiment(execution=ExecutionContext(inherit_env=["HF_HOME"])))
     )
 
-    refused = _refused(
-        study, _identity(make_experiment(execution=ExecutionContext(inherit_env=["TZ"])))
+    relisted = _identity(make_experiment(execution=ExecutionContext(inherit_env=["TZ"])))
+
+    assert 'added TZ="Europe/Berlin"; removed HF_HOME (was "/data/hf-cache").' in _refusal(
+        study, relisted
     )
-
-    assert 'added TZ="Europe/Berlin"; removed HF_HOME (was "/data/hf-cache").' in str(refused)
-    assert refused.remediation == (
-        "List `HF_HOME` in execution.inherit_env again, stop listing `TZ` in "
-        "execution.inherit_env and run with the recorded `HF_HOME` to continue this study "
-        "(prefix the command with `env HF_HOME=/data/hf-cache`). If its value cannot change "
-        "results, move `HF_HOME` to execution.passthrough_env; otherwise give the phase a new "
-        "`name`."
-    )
-
-
-def _change(restore: dict[str, str]) -> _EnvironmentChange:
-    """Return a difference whose only step restores ``restore``."""
-    return _EnvironmentChange("", restore, (), (), (), ())
-
-
-def test_recorded_prefix_preserves_non_shell_names_and_literal_backticks() -> None:
-    """A recorded assignment stays one argument and one copyable span at narrow widths."""
-    step = _environment_cohort_remediation(_change({"TRAIN.MODE": "a`b    c"}))
-    for width in (None, 60, 80):
-        assert any(r"`env $'TRAIN.MODE=a\x60b    c'`" in line for line in wrap(step, width))
 
 
 @pytest.mark.parametrize(
@@ -459,7 +381,7 @@ def _with_targets(experiment: Experiment, n_trials: int) -> Experiment:
 def test_two_phases_refused_for_one_cohort_share_one_fix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both topped-up phases name the changed listed ``TZ`` in the message, and the fix line carries the step once."""
+    """Both topped-up phases name the changed listed ``TZ`` in the message, and the fix line states the remedy once."""
     experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext(inherit_env=["TZ"]))
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
@@ -468,8 +390,7 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
 
     refusal = caught.value
     assert str(refusal).count('TZ "Europe/Berlin" -> "Asia/Tokyo"') == 2
-    assert refusal.remediation == _environment_cohort_remediation(_change({"TZ": "Europe/Berlin"}))
-    assert cli_refusal_text(refusal).endswith(f"\nfix: {refusal.remediation}")
+    assert cli_refusal_text(refusal).endswith(f"\nfix: {_FIX}")
 
 
 def _assert_topped_up(experiment: Experiment) -> None:
@@ -483,7 +404,7 @@ def _assert_topped_up(experiment: Experiment) -> None:
 def test_a_rotated_listed_credential_is_named_without_either_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The refusal and run.log name a credential-looking variable and point to pass-through, never printing a value."""
+    """The refusal and run.log name a credential-looking variable without printing a value."""
     monkeypatch.setenv("PS_SERVICE_TOKEN", "first-made-up-secret")
     experiment = _two_phase_study(
         tmp_path, monkeypatch, ExecutionContext(inherit_env=["PS_SERVICE_TOKEN"])
@@ -496,10 +417,6 @@ def test_a_rotated_listed_credential_is_named_without_either_value(
     text = cli_refusal_text(caught.value)
     log = run_log_text(experiment)
     assert text.count("Compared with trial 1: PS_SERVICE_TOKEN changed.") == 2
-    assert caught.value.remediation == (
-        "Move `PS_SERVICE_TOKEN` to execution.passthrough_env to continue this study, or give "
-        "the phase a new `name`."
-    )
     assert "PS_SERVICE_TOKEN changed" in log
     for secret in ("first-made-up-secret", "second-made-up-secret"):
         assert secret not in text
@@ -767,7 +684,7 @@ def test_a_failed_trial_whose_retry_ran_holds_no_later_launch(
 def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A trial trains on ``DATASET=a``, saves a checkpoint and dies on a variable the config does not list. From a shell with another ``DATASET`` the retry is refused before it launches and names both ways to continue. Under ``a``, with the missed variable now listed, it launches at step 0 in a directory of its own, since the checkpoint trained without that variable."""
+    """A trial trains on ``DATASET=a``, saves a checkpoint and dies on a variable the config does not list. From a shell with another ``DATASET`` the retry is refused before it launches, naming only the variable that changed. Under ``a``, with the missed variable now listed, it launches at step 0 in a directory of its own, since the checkpoint trained without that variable."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -797,11 +714,6 @@ def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
         run_experiment(listed(2))
 
     assert "LATE_SCALE" not in str(refused.value)
-    assert refused.value.remediation is not None
-    assert refused.value.remediation.startswith(
-        "Run with the recorded `DATASET` to continue this study (prefix the command with "
-        "`env DATASET=a`). If its value cannot change results, move `DATASET` to"
-    )
     monkeypatch.setenv("DATASET", "a")
     winner = run_experiment(listed(2))["p"]
     first, retry = phase_trials(listed(2), "p")
@@ -1079,7 +991,7 @@ def test_a_changed_shell_continues_a_default_study_and_records_no_base_variable(
 def test_a_path_in_another_order_is_refused_with_the_recorded_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Order decides which entry a lookup finds first, so it stays a difference, and the message restores it."""
+    """Order decides which entry a lookup finds first, so it stays a difference, and the message shows the recorded order."""
     monkeypatch.setenv("PATH", "/opt/a/bin:/usr/bin:/opt/a/bin:/opt/b/bin")
     experiment = make_experiment(execution=ExecutionContext(inherit_env=["PATH"]))
     study = study_with_stamped_environment(_identity(experiment))
@@ -1098,7 +1010,7 @@ def test_a_path_in_another_order_is_refused_with_the_recorded_value(
 def test_missing_program_refusal_points_to_the_source_of_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_source: str
 ) -> None:
-    """The shell prefix can restore a missing trainer only when the config lists PATH and leaves its value to the shell."""
+    """A program the recorded PATH has is said to be there only when the config leaves PATH to the shell."""
     bin_dir = tmp_path / "venv-bin"
     bin_dir.mkdir()
     program = bin_dir / "ps-probe-train"
@@ -1120,11 +1032,8 @@ def test_missing_program_refusal_points_to_the_source_of_path(
         phases=phases,
         execution=ExecutionContext(inherit_env=["PATH"]),
     )
-    # A fixed base, since the refusal prints the recorded PATH with repeated entries removed
-    # and the invoking shell's PATH may repeat one.
     base = os.pathsep.join(("/usr/bin", "/bin"))
-    recorded = f"{bin_dir}{os.pathsep}{base}"
-    monkeypatch.setenv("PATH", recorded)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{base}")
     run_experiment(experiment.model_copy(update={"phases": phases[:1]}))
     if path_source == "config":
         experiment = experiment.model_copy(update={"env": {"PATH": base}})
@@ -1145,7 +1054,5 @@ def test_missing_program_refusal_points_to_the_source_of_path(
         caught.value
     )
     assert caught.value.remediation == (
-        "Run with the recorded `PATH` to continue this experiment (prefix the command with "
-        f"`env {shell_word('PATH=' + recorded)}`), or put 'ps-probe-train' on the PATH PhaseSweep is "
-        "launched with."
+        "Restore that PATH, or put 'ps-probe-train' on the PATH PhaseSweep is launched with."
     )

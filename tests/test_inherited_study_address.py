@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from pathlib import Path
 
 import optuna
@@ -377,7 +376,7 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
     caplog: pytest.LogCaptureFixture,
     inserted: bool,
 ) -> None:
-    """Trials another chain trained only save work, so ones from another environment are left alone, and the dry run names the variable that would reuse them. Until a run placed them prune refuses, because the next run may start from either shell."""
+    """Trials another chain trained only save work, so ones from another environment are left alone, and the dry run names the variable that differs. Until a run placed them prune refuses, because the next run may start from either shell."""
     trainer, calls = _sum_trainer(tmp_path)
 
     def chain(middle: bool, ys: tuple[int, ...]) -> Experiment:
@@ -398,7 +397,6 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         run_experiment(edited, dry_run=True)
     assert 'DATA_TAG "a" -> "b"' in caplog.text
-    assert "to reuse them (prefix the command with `env DATA_TAG=a`)" in caplog.text
 
     run_experiment(edited)
 
@@ -428,17 +426,15 @@ def test_a_refused_shell_leaves_the_study_as_the_shell_it_names_can_finish_it(
     before = _child_studies(grown, "last")
     monkeypatch.setenv("DATA_TAG", "a")
 
-    with pytest.raises(StudyFingerprintMismatchError, match='DATA_TAG "b" -> "a"') as refused:
+    with pytest.raises(StudyFingerprintMismatchError, match='DATA_TAG "b" -> "a"'):
         run_experiment(grown)
 
     assert _child_studies(grown, "last") == before
-    named = re.search(r"`env DATA_TAG=(\w+)`", str(refused.value.remediation))
-    assert named is not None
-    monkeypatch.setenv("DATA_TAG", named[1])
+    monkeypatch.setenv("DATA_TAG", "b")
     assert run_experiment(grown)["last"].metric == 3
     finished = _newest_last_study(grown).get_trials(states=[TrialState.COMPLETE])
     assert sorted(trial.params["y"] for trial in finished) == [0, 1]
-    assert {trial.user_attrs[TRAINER_ENV_ATTR]["DATA_TAG"] for trial in finished} == {named[1]}
+    assert {trial.user_attrs[TRAINER_ENV_ATTR]["DATA_TAG"] for trial in finished} == {"b"}
 
 
 @pytest.mark.integration
@@ -789,10 +785,10 @@ def test_a_changed_reading_reuses_the_phases_own_trials_from_any_shell(
 
 
 @pytest.mark.integration
-def test_the_note_on_a_changed_variable_offers_only_trials_the_run_can_reuse(
+def test_the_note_on_a_changed_variable_counts_only_trials_a_study_can_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The dry run names the variable before the inserted phase has a winner. Once the run has taken that winner, its study belongs to this environment and going back is no longer advised."""
+    """The dry run states the difference before the inserted phase has a winner, and the run states it once it has taken that winner."""
     trainer, _ = _sum_trainer(tmp_path)
 
     def chain(middle: bool) -> Experiment:
@@ -806,13 +802,12 @@ def test_the_note_on_a_changed_variable_offers_only_trials_the_run_can_reuse(
     fact = "ts 2 finished trials ran under another trainer environment. Compared with trial"
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         run_experiment(chain(True), dry_run=True)
-        assert fact in caplog.text and "to reuse them" in caplog.text
+        assert fact in caplog.text
         assert "kept if those values stay the same" not in caplog.text
         caplog.clear()
         run_experiment(chain(True))
 
     assert f"starts a new study, since i{fact}" in caplog.text
-    assert "to reuse them" not in caplog.text
 
 
 @pytest.mark.integration

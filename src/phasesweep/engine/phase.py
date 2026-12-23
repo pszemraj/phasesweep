@@ -1345,10 +1345,7 @@ def _run_phase(
     # the trials of a study that trained the same input, now or between launches.
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if chosen is None and not adopts and len(study.get_trials(deepcopy=False)) == len(takes):
-        # The rows just taken tie the study to this environment, so no other can continue it.
-        changed = changed_environment_note(
-            experiment, phase, inherited, siblings, with_step=not takes
-        )
+        changed = changed_environment_note(experiment, phase, inherited, siblings)
         note = (
             new_study_note(experiment, phase, inherited, siblings)
             if changed is None

@@ -267,9 +267,9 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
     )
     target = _config(tmp_path, trainer, grown)
     for dry in (True, False):
-        with pytest.raises(StudyFingerprintMismatchError) as refusal:
+        with pytest.raises(StudyFingerprintMismatchError, match="environments for `TZ`") as refusal:
             run_experiment(target.model_copy(update={"execution": pinned}), dry_run=dry)
-        assert "move `TZ` to execution.passthrough_env" in refusal.value.remediation
+        assert refusal.value.remediation == "Give the phase a new `name`."
         assert _launches(launches) == 2
 
     fixed = target.model_copy(update={"execution": passed})

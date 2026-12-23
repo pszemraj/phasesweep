@@ -69,7 +69,6 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.inherited_measurement import PER_TRIAL_STAND_INS
 from phasesweep.engine.launch_environment import (
     _environment_difference,
-    _recorded_environment_step,
     _validate_environment_cohort,
     phase_environment,
 )
@@ -488,8 +487,6 @@ def changed_environment_note(
     phase: Phase,
     inherited: Mapping[str, JsonValue] | None,
     others: Sequence[optuna.Study],
-    *,
-    with_step: bool = True,
 ) -> str | None:
     """Say that a changed tracked variable keeps a phase from reusing its finished trials.
 
@@ -498,7 +495,6 @@ def changed_environment_note(
     :param Mapping[str, JsonValue] | None inherited: The parent layer it inherits now, or
         ``None`` for studies already known to train alike (:func:`continued_studies`).
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :param bool with_step: Whether to name the run that reuses them, defaults to ``True``.
     :return str | None: What follows ``since``, or ``None`` when no variable stands in the way.
     """
     domain = _domain(phase)
@@ -517,12 +513,11 @@ def changed_environment_note(
         change = _environment_difference(
             _environment_identity(experiment, phase.name, require_wandb_online=False), reusable
         )
-        if not change.named:
+        if change is None:
             return None
-        step = f" {_recorded_environment_step(change, 'to reuse them')}." if with_step else ""
         return (
             f"its {plural(len(reusable), 'finished trial')} ran under another trainer "
-            f"environment. {change.description}{step}"
+            f"environment. {change}"
         )
     return None
 
