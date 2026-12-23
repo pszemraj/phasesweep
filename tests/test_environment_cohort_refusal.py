@@ -78,7 +78,7 @@ _AMBIENT = {
 _REAL_PATH = os.environ.get("PATH", "")
 _FIX = (
     "List each changed variable in `execution.passthrough_env` if its value cannot change "
-    "results, otherwise give the phase a new `name`."
+    "results, otherwise train the phase again under a new `name`."
 )
 
 

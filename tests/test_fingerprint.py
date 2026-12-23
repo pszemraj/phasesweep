@@ -251,7 +251,7 @@ def test_passthrough_token_rotation_resumes_persistent_study(
 
 @pytest.mark.integration
 def test_a_changed_configured_credential_is_named_without_its_values(tmp_path: Path) -> None:
-    """A changed-config refusal names an ``env`` entry that looks like a credential, hiding both values."""
+    """A changed-config refusal names an ``env`` entry that looks like a credential, hiding both values. Following its step continues the study."""
     trainer = write_constant_trainer(tmp_path)
     experiment = make_experiment(
         persistent=tmp_path, trainer=trainer, env={"PS_API_KEY": "first-made-up-key"}, n_trials=1
@@ -265,6 +265,14 @@ def test_a_changed_configured_credential_is_named_without_its_values(tmp_path: P
     message = str(caught.value)
     assert "Changed: env.PS_API_KEY: <hidden> -> <hidden>." in message
     assert "made-up-key" not in message
+    assert caught.value.remediation == (
+        "List each changed variable in `execution.passthrough_env` if its value cannot change "
+        "results, otherwise train the phase again under a new `name`."
+    )
+
+    listed = ExecutionContext(passthrough_env=["PS_API_KEY"])
+    run_experiment(_with_trial_target(rotated.model_copy(update={"execution": listed}), 2))
+    assert len(addressed_phase_study(experiment).trials) == 2
 
 
 @pytest.mark.integration

@@ -92,6 +92,13 @@ def continue_or_new_phase(how: str) -> PathFreeStep:
     )
 
 
+#: The step when the value of a trainer variable changed. A variable the config passes through is
+#: not compared, so listing it continues the study without retraining.
+CHANGED_VARIABLES_STEP = PathFreeStep(
+    "List each changed variable in `execution.passthrough_env` if its value cannot change "
+    "results, otherwise train the phase again under a new `name`."
+)
+
 FRESH_STUDY = "train everything again under a new `experiment` name"
 
 

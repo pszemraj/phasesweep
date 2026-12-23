@@ -271,7 +271,7 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
             run_experiment(target.model_copy(update={"execution": pinned}), dry_run=dry)
         assert refusal.value.remediation == (
             "List each changed variable in `execution.passthrough_env` if its value cannot change "
-            "results, otherwise give the phase a new `name`."
+            "results, otherwise train the phase again under a new `name`."
         )
         assert _launches(launches) == 2
 
