@@ -801,7 +801,7 @@ def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
 def test_trials_read_under_two_earlier_settings_have_no_one_old_value(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """After loss and then acc, a change to mem names the key alone: the reader last ran acc, and the trials were first read as loss."""
+    """After loss and then acc, a change to mem names the key alone and counts no changed outcomes: the reader last ran acc, and the trials were first read as loss."""
     trainer, _ = _counting_trainer(tmp_path)
     for key in ("loss", "acc"):
         run_experiment(_experiment(tmp_path, trainer, _metric(key)))
@@ -819,7 +819,7 @@ def test_trials_read_under_two_earlier_settings_have_no_one_old_value(
         run_experiment(changed, dry_run=dry_run)
         lines = plan_lines(caplog) if dry_run else caplog.messages
         expected = f"p  reading settings changed (metric.extractor.key): {reuses} 3 finished trials"
-        assert any(line.startswith(expected) for line in lines)
+        assert expected in lines
 
 
 @pytest.mark.integration

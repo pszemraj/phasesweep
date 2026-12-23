@@ -1496,16 +1496,24 @@ class Adoption:
             nobody made.
         """
         current = _extracted_reading(reading) if self.rereads else reading
-        earlier: list[JsonObject] = []
-        for source in self.readings:
-            previous = _extracted_reading(source) if self.rereads else source
-            if previous not in earlier:
-                earlier.append(previous)
+        earlier = self._earlier()
         changes = [
             each for previous in earlier for each in _changed_payload_keys(previous, current)
         ]
         keys = ", ".join(sorted({path for path, _, _ in changes}))
         return ReadingChanges(keys, format_changed_keys(changes) if len(earlier) == 1 else keys)
+
+    def _earlier(self) -> list[JsonObject]:
+        """Return the distinct :attr:`readings`, by extraction alone when any trial is re-read.
+
+        :return list[JsonObject]: The readings, in adoption order.
+        """
+        earlier: list[JsonObject] = []
+        for source in self.readings:
+            previous = _extracted_reading(source) if self.rereads else source
+            if previous not in earlier:
+                earlier.append(previous)
+        return earlier
 
     def changed_reading(self, reading: JsonObject) -> str:
         """Name the reading settings that changed for the adopted scores.
@@ -1525,7 +1533,9 @@ class Adoption:
         """
         parts = []
         if self.rereads:
-            notes = [] if planned else [f"{self.changed} changed outcome"]
+            # The count compares with the launching study's outcomes, which a later reading replaced.
+            counted = not planned and len(self._earlier()) == 1
+            notes = [f"{self.changed} changed outcome"] if counted else []
             could = "cannot" if planned else "could not"
             for count, verb, names, tail in (
                 (self.untested, "pass", self.untested_gates, "gone"),
