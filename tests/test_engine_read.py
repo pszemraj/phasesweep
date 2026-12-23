@@ -504,7 +504,7 @@ def test_read_status_addresses_child_from_the_validated_parent_winner(
     monkeypatch.setattr(engine_read, "read_every_phase_study", capture_then_publish_parent)
     assert read_status(experiment)["phases"][1]["trials"] == {"COMPLETE": 1}
     live.unlink()
-    trial_tables = read_trial_tables(experiment, latest=True)
+    trial_tables = read_trial_tables(experiment)
     assert len(trial_tables.phases[1].rows) == 1
     assert trial_tables.winner_generations["parent"] == (generation_id, True)
     live.unlink()

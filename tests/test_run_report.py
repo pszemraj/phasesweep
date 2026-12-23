@@ -979,9 +979,7 @@ def test_a_repeats_run_summary_lists_each_winning_member_by_its_whole_path(
 
     lines = capsys.readouterr().err.splitlines()
     members = sorted(
-        row["trial"]
-        for row in read_trial_tables(experiment, latest=True).phases[0].rows
-        if row["winner"] == "*"
+        row["trial"] for row in read_trial_tables(experiment).phases[0].rows if row["winner"] == "*"
     )
     assert len(members) == 2
     written = lines.index("Written")

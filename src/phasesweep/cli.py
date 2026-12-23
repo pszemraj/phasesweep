@@ -1114,7 +1114,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     # A live run's own summary run has no record until its closeout, so only an idle read asks.
     unsaved = unsaved_tracking_comment(config) if active is False and copied is None else None
     if show_trials:
-        tables = read_trial_tables(config, latest=True)
+        tables = read_trial_tables(config)
         running = tables.unsettled_trials
     else:
         inspection = inspect_status(config, validate_ledger(config), run_active=active is True)

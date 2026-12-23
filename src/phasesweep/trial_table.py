@@ -451,7 +451,7 @@ def render_trial_tables(
     :return str: The experiment name, the generation line, then each phase's heading and table.
     """
     sources = set(tables.winner_generations.values())
-    represented = tables.represented_generation_id or tables.published_generation_id
+    represented = tables.represented_generation_id
     mixed_sources = len(sources) > 1
     if mixed_sources:
         generation = "winners come from different generations; each phase names its own"

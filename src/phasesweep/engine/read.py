@@ -1735,11 +1735,10 @@ def _repeat_group_views(
     return tuple(views)
 
 
-def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialTables:
-    """Read every configured phase's trial table, marking the represented winners, writing nothing.
+def read_trial_tables(experiment: Experiment) -> TrialTables:
+    """Read every configured phase's trial table, marking its latest winner, writing nothing.
 
     :param Experiment experiment: Experiment whose phases are read.
-    :param bool latest: Mark each phase's latest winner instead of the published one.
     :raises ArtifactRootConflictError: The root is unreadable or bound to another ledger.
     :raises StudySchemaMismatchError: A phase's study uses an unsupported schema.
     :return TrialTables: One table per configured phase, in declaration order.
@@ -1747,19 +1746,12 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     ledger = validate_ledger(experiment)
     selection = _read_generation_selection(experiment)
     publication = selection.publication
-    published_generation_id = selection.published_id
-    represented_generation_id = selection.latest_id if latest else published_generation_id
     tables: list[TrialTable] = []
     unreadable: StudyStorageUnavailableError | None = None
     names = [phase.name for phase in experiment.phases]
     every: dict[str, list[optuna.Study]] = {name: [] for name in names}
-    latest_records = _capture_winners(experiment, publication, selection.latest_id, names)
-    represented = (
-        latest_records
-        if represented_generation_id == selection.latest_id
-        else _capture_winners(experiment, publication, represented_generation_id, names)
-    )
-    overrides = _latest_parent_overrides(experiment, publication, latest_records)
+    latest = _capture_winners(experiment, publication, selection.latest_id, names)
+    overrides = _latest_parent_overrides(experiment, publication, latest)
     studies: Mapping[str, optuna.Study] = {}
     pending: Mapping[str, PhaseRefusal] = {}
     judge = experiment
@@ -1774,11 +1766,11 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
         for view in _represented_winners(
             experiment,
             publication,
-            represented_generation_id,
+            selection.latest_id,
             names,
-            winners=represented,
+            winners=latest,
             captured=every,
-            fallback_published=latest,
+            fallback_published=True,
         )
     }
     refusals = _phase_refusals(judge, studies, pending)
@@ -1796,11 +1788,11 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
         )
     return TrialTables(
         experiment=experiment.experiment,
-        published_generation_id=published_generation_id,
+        published_generation_id=selection.published_id,
         publication_integrity=publication.state,
         publication_error=publication.error,
         phases=tuple(tables),
-        represented_generation_id=represented_generation_id,
+        represented_generation_id=selection.latest_id,
         winner_generations={
             name: (view.generation_id, view.is_published)
             for name, view in winners.items()
