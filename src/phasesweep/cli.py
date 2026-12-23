@@ -37,10 +37,8 @@ from phasesweep.config.reference import (
 )
 from phasesweep.config.run_overrides import (
     SET_SYNTAX,
-    CreatedKey,
     SetPathError,
     apply_set,
-    created_key_notes,
 )
 from phasesweep.engine.adoption_plan import PendingNotice
 from phasesweep.engine.code_state import (
@@ -746,28 +744,24 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
     """
     from pydantic import ValidationError
 
-    created: list[CreatedKey] = []
-
     def assign(payload: dict[object, object]) -> None:
-        """Apply invocation settings and record any keys they create.
+        """Apply invocation settings.
 
         :param dict[object, object] payload: Parsed configuration edited before model validation.
         :raises click.BadParameter: A setting cannot address a configuration value.
         """
         for setting in settings:
             try:
-                new_key = apply_set(payload, setting)
+                apply_set(payload, setting)
             except SetPathError as exc:
                 raise click.BadParameter(str(exc), param_hint="--set") from exc
-            if new_key is not None:
-                created.append(new_key)
 
     try:
         return load_experiment(path, edit=assign)
     except ConfigError:
         raise
     except ValidationError as exc:
-        detail = "\n".join([describe_validation_error(exc), *created_key_notes(exc, created)])
+        detail = describe_validation_error(exc)
         raise ConfigError(f"{path}{' (overrides)' if settings else ''}: {detail}") from exc
     except ValueError as exc:
         raise ConfigError(f"{path}: {exc}") from exc

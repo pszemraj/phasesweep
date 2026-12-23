@@ -695,26 +695,31 @@ def test_set_refuses_a_dotted_trainer_key_split_into_nested_mappings(
 
 
 @pytest.mark.parametrize(
-    ("setting", "created"),
+    ("setting", "refusal"),
     [
-        ("phases[0].n_trial=2", "phases[0].n_trial"),
-        ("phases.0.serach_space.x.low=1", "phases.0.serach_space"),
-        ("phases[lr].sampler.sed=3", "phases[lr].sampler.sed"),
-        ("unknown=1", "unknown"),
+        ("phases[0].n_trial=2", "phases.0.n_trial: unknown key; closest: phases[].n_trials"),
+        (
+            "phases.0.serach_space.x.low=1",
+            "phases.0.serach_space: unknown key; closest: phases[].search_space",
+        ),
+        (
+            "phases[lr].sampler.sed=3",
+            "phases.0.sampler.sed: unknown key; closest: phases[].sampler.seed",
+        ),
+        ("unknown=1", "unknown: unknown key"),
     ],
 )
-def test_set_names_the_argument_that_created_a_key_validation_rejects(
+def test_set_refuses_a_key_the_config_does_not_have(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     setting: str,
-    created: str,
+    refusal: str,
 ) -> None:
-    """A schema typo is reported against the ``--set`` that created the key."""
+    """A schema typo in ``--set`` is refused as the same typo in the file is."""
     message = _refused(_two_phase_config(tmp_path), monkeypatch, capsys, setting)
 
-    assert "Extra inputs are not permitted" in message
-    assert f"--set {setting.partition('=')[0]!r} created {created!r}" in message
+    assert message.rstrip().endswith(refusal)
     assert not (tmp_path / "original").exists()
 
 
@@ -738,8 +743,8 @@ def test_set_diagnostics_name_the_key_but_never_the_value(
     setting: str,
     key: str,
 ) -> None:
-    """Values can be credentials, so refusals quote the key as config errors hide input."""
+    """Values can be credentials, so refusals name the key as config errors hide input."""
     message = _refused(_two_phase_config(tmp_path), monkeypatch, capsys, setting)
 
-    assert repr(key) in message
+    assert key in message
     assert "123456789" not in message

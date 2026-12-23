@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import yaml
-from pydantic import ValidationError
 
 from phasesweep.config.io import describe_yaml_error, load_yaml_document
 from phasesweep.config.reference import pin_documentation_links
@@ -30,25 +29,11 @@ _SEARCH_FIELDS = frozenset(
     name for model in (FloatParam, IntParam, CategoricalParam) for name in model.model_fields
 )
 
-Location = tuple[str | int, ...]
+_MALFORMED = "not a valid key path"
 
 
 class SetPathError(ValueError):
     """A ``--set`` assignment that cannot be parsed or cannot address the config."""
-
-
-@dataclass(frozen=True)
-class CreatedKey:
-    """A mapping key an assignment added to the config.
-
-    :param str setting: The assignment as the user wrote it.
-    :param str written: The key path up to and including the new key, as written.
-    :param Location location: The same position as a validation error ``loc``.
-    """
-
-    setting: str
-    written: str
-    location: Location
 
 
 @dataclass(frozen=True)
@@ -67,13 +52,12 @@ class _Segment:
     end: int
 
 
-def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
+def apply_set(payload: dict[object, object], setting: str) -> None:
     """Assign one ``KEY=VALUE`` setting by editing the parsed mapping in place.
 
     :param dict[object, object] payload: Parsed config mapping to edit, in which no two positions share a mapping or list (:func:`phasesweep.config.io.load_yaml_document`). Absent mapping keys can be created, and list positions must already exist.
     :param str setting: ``KEY=VALUE`` with a YAML ``VALUE``.
-    :raises SetPathError: The key is malformed or does not address the payload, the value is not valid YAML, or a dotted step would split a trainer key in a phase's ``fixed_overrides`` or ``search_space``.
-    :return CreatedKey | None: The first mapping key this assignment created, so a later validation error there can name the setting.
+    :raises SetPathError: The key is malformed or does not address the payload, the value is not a YAML value the config can hold, or a dotted step would split a trainer key in a phase's ``fixed_overrides`` or ``search_space``.
     """
     segments, raw = _parse_key(setting)
     try:
@@ -83,11 +67,10 @@ def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
             f"{_shown(setting)}: the value is not valid YAML: {describe_yaml_error(exc, raw)}"
         ) from None
     except ValueError as exc:
-        raise SetPathError(f"{_shown(setting)}: the value is not valid YAML: {exc}") from exc
+        raise SetPathError(f"{_shown(setting)}: {exc}") from exc
     key = setting[: segments[-1].end]
     container: object = payload
     location: list[str | int] = []
-    created: CreatedKey | None = None
     before = 0
     for index, segment in enumerate(segments):
         last = index == len(segments) - 1
@@ -99,8 +82,6 @@ def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
                 if keyed is not None and not last and not segment.bracketed:
                     _check_trainer_key(setting, segments, index, container, keyed)
                 container[name] = {}
-                if created is None:
-                    created = CreatedKey(setting, key[: segment.end], (*location, name))
             if last:
                 container[name] = value
             else:
@@ -120,45 +101,6 @@ def apply_set(payload: dict[object, object], setting: str) -> CreatedKey | None:
                 f"segment {segment.text!r} cannot descend into the {kind} value at {prefix!r}",
             )
         before = segment.end
-    return created
-
-
-def created_key_notes(exc: ValidationError, created: Sequence[CreatedKey]) -> list[str]:
-    """Name the assignments that created a key where validation failed.
-
-    :param ValidationError exc: Validation failure of the derived config.
-    :param Sequence[CreatedKey] created: Keys the run's assignments created.
-    :return list[str]: One note per assignment whose new key holds or contains an error.
-    """
-    notes: list[str] = []
-    for error in exc.errors(include_input=False):
-        for key in created:
-            if _at_or_below(error["loc"], key.location):
-                note = (
-                    f"note: --set {_shown(key.setting)} created {key.written!r} (the config "
-                    "had no such key), and validation failed at or below it."
-                )
-                if note not in notes:
-                    notes.append(note)
-    return notes
-
-
-def _at_or_below(loc: Location, location: Location) -> bool:
-    """Report whether an error ``loc`` is the given position or lies beneath it, skipping pydantic union tags once the path has started.
-
-    :param Location loc: Validation error location, including any union tags.
-    :param Location location: Created config key's location without union tags.
-    :return bool: Whether the error belongs to the created key or one of its descendants.
-    """
-    matched = 0
-    for part in loc:
-        if matched == len(location):
-            return True
-        if part == location[matched]:
-            matched += 1
-        elif matched == 0 or not isinstance(part, str):
-            return False
-    return matched == len(location)
 
 
 def _parse_key(setting: str) -> tuple[list[_Segment], str]:
@@ -177,20 +119,20 @@ def _parse_key(setting: str) -> tuple[list[_Segment], str]:
             break
         if char == "[":
             if expect_name:
-                raise _path_error(setting, f"the '[' at offset {pos} has no name before it")
+                raise _path_error(setting, _MALFORMED)
             end, name = _read_bracket(setting, pos)
             segments.append(_Segment(name, True, setting[pos:end], end))
             pos = end
         elif char == ".":
             if expect_name:
-                raise _path_error(setting, f"empty path segment before the '.' at offset {pos}")
+                raise _path_error(setting, _MALFORMED)
             expect_name = True
             pos += 1
         elif char == "]":
-            raise _path_error(setting, f"unmatched ']' at offset {pos}")
+            raise _path_error(setting, _MALFORMED)
         else:
             if not expect_name:
-                raise _path_error(setting, f"{char!r} at offset {pos} must follow a '.'")
+                raise _path_error(setting, _MALFORMED)
             end = pos
             while end < len(setting) and setting[end] not in _NAME_END:
                 end += 1
@@ -200,9 +142,9 @@ def _parse_key(setting: str) -> tuple[list[_Segment], str]:
     else:
         raise _path_error(setting, "expected KEY=VALUE")
     if not segments:
-        raise _path_error(setting, "expected KEY=VALUE with a nonempty KEY")
+        raise _path_error(setting, "expected KEY=VALUE")
     if expect_name:
-        raise _path_error(setting, "empty path segment: the key ends with a '.'")
+        raise _path_error(setting, _MALFORMED)
     return segments, setting[pos + 1 :]
 
 
@@ -226,7 +168,7 @@ def _read_bracket(setting: str, start: int) -> tuple[int, str]:
         else:
             chars.append(char)
             pos += 1
-    raise _path_error(setting, f"the '[' at offset {start} has no closing ']'")
+    raise _path_error(setting, _MALFORMED)
 
 
 def _list_position(setting: str, segment: _Segment, prefix: str, items: list[object]) -> int:
@@ -236,7 +178,7 @@ def _list_position(setting: str, segment: _Segment, prefix: str, items: list[obj
     :param _Segment segment: Numeric index or bracketed name to resolve.
     :param str prefix: Path identifying the list in an error message.
     :param list[object] items: Existing list elements; resolution never extends the list.
-    :raises SetPathError: The index is out of range or the name does not identify exactly one element.
+    :raises SetPathError: The index is out of range or no element has the name.
     :return int: Zero-based position of the selected element.
     """
     if _INDEX.fullmatch(segment.name):
@@ -251,19 +193,12 @@ def _list_position(setting: str, segment: _Segment, prefix: str, items: list[obj
     if not segment.bracketed:
         raise _path_error(
             setting,
-            f"segment {segment.text!r} is not a list index after {prefix!r}; "
-            f"select an element by its name with [NAME]",
+            f"segment {segment.text!r} is not an index of the list {prefix!r}",
         )
     names = [item.get("name") if isinstance(item, dict) else None for item in items]
-    matches = [i for i, name in enumerate(names) if name == segment.name]
-    if len(matches) == 1:
-        return matches[0]
-    if matches:
-        raise _path_error(
-            setting,
-            f"segment {segment.text!r}: {len(matches)} elements of {prefix!r} are named "
-            f"{segment.name!r}; use an index",
-        )
+    # Validation refuses two elements with one name, so a second match needs no error here.
+    if segment.name in names:
+        return names.index(segment.name)
     known = ", ".join(name for name in names if isinstance(name, str)) or "none"
     raise _path_error(
         setting,
@@ -321,15 +256,9 @@ def _check_trainer_key(
     trainer_key = ".".join(names[:count])
     escaped = trainer_key.replace("\\", "\\\\").replace("]", "\\]")
     corrected = f"{key[: segments[start - 1].end]}[{escaped}]{key[rest[count - 1].end :]}"
-    added = (
-        f"the key {names[0]!r} holding a mapping that replaces the trainer's whole {names[0]!r}"
-        if keyed == "fixed_overrides"
-        else f"a parameter for the trainer key {names[0]!r}"
-    )
     raise _path_error(
         setting,
-        f"{keyed} takes whole trainer keys, so the dots would add {added}; write "
-        f"{trainer_key!r} in brackets: --set {shell_word(f'{corrected}=VALUE')}",
+        f"{keyed} takes whole trainer keys: --set {shell_word(f'{corrected}=VALUE')}",
     )
 
 
