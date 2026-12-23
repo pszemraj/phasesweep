@@ -101,7 +101,7 @@ If an interrupted re-read has no config snapshot covering its accepted target, p
 - A trainer finished but its result still needs to be read. For other `RUNNING` trials left by a stopped run, prune uses the same recovery prediction as the dry run.
 - A parent's next winner determines a child's study, and another of the child's studies holds finished trials or the child would reuse some.
 
-When prune prints a `phasesweep run` command, run it and retry pruning. If that run would mix [tracked environments](#resolve-a-changed-study-or-trainer-environment), prune names the conflict so you can resolve it first. If a run already holds the lock, the preview exits 75 and tells you to retry once the run records the pending result or ends.
+When prune prints a `phasesweep run` command, run it and retry pruning. If that run would mix [tracked environments](#resolve-a-changed-study-or-trainer-environment), the run refuses and names the conflict to resolve first. If a run already holds the lock, the preview exits 75 and tells you to retry once the run records the pending result or ends.
 
 **If you are short of disk space,** you don't have to finish that run before pruning. It normally places the finished trials before it starts a new one, so press Ctrl-C when the first new trial starts, prune, and run the config again to continue. Prune still refuses if that trial belongs to a phase whose winner decides a later phase's study. Leave the later phase out of the config for the prune, which then keeps every directory of that phase, and put it back afterwards. If you also added search values, a new trial can come before some of the finished ones, and prune keeps refusing until that trial finishes.
 
