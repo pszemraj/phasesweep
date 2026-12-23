@@ -178,7 +178,6 @@ class InterruptedReruns:
     says whether the winner stands on a rerun.
     """
 
-    results: int = 0
     reruns: int = 0
     earlier_attempt: int = 0
     winner: bool = False
@@ -201,7 +200,6 @@ class PhaseCounts:
     earlier: int = 0
     taken: int = 0
     winner_dirs: tuple[Path, ...] = ()
-    reruns: InterruptedReruns = InterruptedReruns()
 
     @property
     def counted(self) -> int:
@@ -791,21 +789,16 @@ def _interrupted_reruns(
     from phasesweep.engine.trial_dirs import _rerun_chain
 
     by_number = {trial.number: trial for trial in trials}
-    results = [
-        trial
-        for trial in _finished_trials(by_number.values())
-        if counted is None or trial.number in counted
-    ]
     reruns = [
         trial
-        for trial in results
-        if any(
+        for trial in _finished_trials(by_number.values())
+        if (counted is None or trial.number in counted)
+        and any(
             _trial_interrupted(source) and not _trainer_never_started(source, root)
             for source in islice(_rerun_chain(by_number, trial, attempts=producers), 1, None)
         )
     ]
     return InterruptedReruns(
-        results=len(results),
         reruns=len(reruns),
         earlier_attempt=sum(
             1 for trial in reruns if trial.user_attrs.get(EARLIER_ATTEMPT_RESULT_ATTR) is True

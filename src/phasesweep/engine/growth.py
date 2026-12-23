@@ -7,7 +7,6 @@ Optuna fixes a categorical's choices; random and TPE grow a widened range that k
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -22,13 +21,7 @@ from phasesweep.config.search import (
 )
 from phasesweep.engine.grid_order import _SEARCH_PARAM, _json_text
 from phasesweep.engine.optuna import _grid_axis_kind
-from phasesweep.engine.state import PhaseIdentityRecord
 from phasesweep.runtime.json import JsonObject
-
-#: What a phase that retrains nothing and loads carries: an inheriting phase may not search a key
-#: the phase it inherits sampled, so it takes no ``inherits`` and sets the other values itself.
-#: ``{phase}`` is the phase being grown.
-STANDALONE_PHASE = "with no `inherits` and `{phase}`'s other values set in `fixed_overrides`"
 
 
 @dataclass(frozen=True)
@@ -136,28 +129,3 @@ def describe_gains(gained: Mapping[str, Sequence[str]], *, sampler: Sampler) -> 
     return "; ".join(
         f"{key} {', '.join(f'{sign}{value}' for value in values)}" for key, values in gained.items()
     )
-
-
-def recorded_growth(record: PhaseIdentityRecord) -> tuple[tuple[int, str], ...]:
-    """Name each growth a study's identity records, judged under its recorded sampler.
-
-    :param PhaseIdentityRecord record: The study's identity record.
-    :raises pydantic.ValidationError: The record holds an invalid sampler or search parameter.
-    :return tuple[tuple[int, str], ...]: ``(first_position, gains)`` per growth, such as
-        ``(12, "lr +0.003, +0.01")``.
-    """
-    phase = record["payload"].get("phase")
-    raw_sampler = phase.get("sampler") if isinstance(phase, dict) else None
-    sampler = Sampler.model_validate(raw_sampler)
-    steps: list[tuple[int, str]] = []
-    for before, entry in itertools.pairwise(record["search_spaces"]):
-        gained: dict[str, tuple[str, ...]] = {}
-        for key, new in sorted(entry["search_space"].items()):
-            old = before["search_space"].get(key)
-            if old == new or not isinstance(old, dict) or not isinstance(new, dict):
-                continue
-            if values := _search_space_growth(old, new, sampler=sampler).gained:
-                gained[key] = values
-        if gained:
-            steps.append((entry["first_position"], describe_gains(gained, sampler=sampler)))
-    return tuple(steps)

@@ -1284,5 +1284,4 @@ def test_a_trial_stopped_before_launch_is_replaced_not_rerun(
     assert ("in trial 0's directory" in caplog.text) == allocated
     (table,) = read_trial_tables(experiment).phases
     assert "rerun_of" not in table.columns
-    assert table.reruns.reruns == 0
     assert table.rows[0]["reason"] == ("stopped by SIGINT; never launched, replaced by trial 1")

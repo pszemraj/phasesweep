@@ -56,7 +56,6 @@ from phasesweep.engine.state import (
     PhaseCounts,
     Winner,
     _finished_trials,
-    _interrupted_reruns,
     _recorded_trial_dir,
     _stands_under_winner,
     _unreplaced_attempts,
@@ -582,7 +581,6 @@ def _phase_counts(
         ),
         taken=len(_finished_trials(trial for trial in trials if trial.number in taken)),
         winner_dirs=tuple(directory for directory in standing_dirs if directory is not None),
-        reruns=_interrupted_reruns(trials, standing, producers=producers, root=root),
     )
 
 

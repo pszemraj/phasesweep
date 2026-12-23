@@ -812,20 +812,6 @@ class Experiment(_Frozen):
         """
         return next(phase for phase in self.phases if phase.name == name)
 
-    def phases_inheriting(self, name: str) -> tuple[str, ...]:
-        """Name every phase that inherits ``name``, directly or through another phase.
-
-        :param str name: Phase whose dependents are wanted.
-        :return tuple[str, ...]: Dependent phase names in declaration order, without ``name``.
-        """
-        reached = {name}
-        dependents = []
-        for candidate in self.phases:
-            if candidate.name not in reached and reached.intersection(candidate.inherits):
-                reached.add(candidate.name)
-                dependents.append(candidate.name)
-        return tuple(dependents)
-
     def phases_from(self, from_phase: str | None) -> Iterator[tuple[int, Phase]]:
         """Yield the phases a run starting at ``from_phase`` reaches, in order.
 

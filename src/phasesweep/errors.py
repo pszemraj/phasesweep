@@ -94,15 +94,6 @@ def phase_names(names: Sequence[str]) -> str:
     return ", ".join(f"`{name}`" for name in names)
 
 
-def rename_step(name: str) -> str:
-    """Say how to start a phase over under a new name, which gives it a new study.
-
-    :param str name: The phase to rename.
-    :return str: A clause, such as ``give `a` a new `name`, which runs it again from scratch``.
-    """
-    return f"give `{name}` a new `name`, which runs it again from scratch"
-
-
 # A ledger the config names holds every experiment's studies, so a new `experiment` name alone
 # leaves the unsupported study in it, and a new ledger alone leaves the tree bound to the old one.
 FRESH_FORMAT_STUDY = "set a new `experiment` name, and a new ledger if `storage` names one"

@@ -100,18 +100,15 @@ def _damaged_evidence(subject: str) -> TrialEvidenceMissingError:
     return TrialEvidenceMissingError(f"{subject}: its recorded evidence is damaged.")
 
 
-def _trial_objective_provenance(
-    trial: optuna.trial.FrozenTrial, *, subject: str | None = None
-) -> JsonObject:
+def _trial_objective_provenance(trial: optuna.trial.FrozenTrial) -> JsonObject:
     """Decode a trial's frozen objective-evidence provenance record.
 
     :param optuna.trial.FrozenTrial trial: Trial whose provenance attr is read.
-    :param str | None subject: The trial as a refusal names it, defaults to ``Trial <number>``.
     :return JsonObject: The parsed record.
     :raises TrialEvidenceMissingError: The record is absent, corrupt, or has an
         unsupported shape.
     """
-    subject = subject or f"Trial {trial.number}"
+    subject = f"Trial {trial.number}"
     try:
         parsed: object = json.loads(trial.user_attrs[OBJECTIVE_PROVENANCE_ATTR])
     except (KeyError, TypeError, ValueError):

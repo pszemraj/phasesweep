@@ -92,7 +92,6 @@ def _table(
         uncounted=uncounted,
         groups=groups,
         refusal=refusal,
-        growth=(),
     )
 
 

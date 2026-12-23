@@ -239,7 +239,6 @@ def test_trainer_whose_payload_never_crossed_is_interrupted_and_rerun(
     assert rerun.user_attrs[RERUN_OF_ATTR] == 0
     assert launches.read_text() == "launch\n"
     (table,) = read_trial_tables(experiment).phases
-    assert table.reruns.reruns == 0
     assert "rerun_of" not in table.columns
 
 
