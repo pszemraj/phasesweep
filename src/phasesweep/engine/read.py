@@ -1813,27 +1813,11 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
             tables.append(_trial_table(experiment, phase, None, None, available=False))
             continue
         study = studies.get(phase.name)
-        refusal = refusals.get(phase.name)
-        if study is None:
-            tables.append(
-                _trial_table(
-                    experiment,
-                    phase,
-                    None,
-                    winners.get(phase.name),
-                    refusal=refusal,
-                )
-            )
-            continue
         winner = winners.get(phase.name)
+        if study is not None and winner is not None and winner.study_name != study.study_name:
+            winner = None
         tables.append(
-            _trial_table(
-                experiment,
-                phase,
-                study,
-                winner if winner is not None and winner.study_name == study.study_name else None,
-                refusal=refusal,
-            )
+            _trial_table(experiment, phase, study, winner, refusal=refusals.get(phase.name))
         )
     return TrialTables(
         experiment=experiment.experiment,
