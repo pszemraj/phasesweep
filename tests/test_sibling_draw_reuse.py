@@ -1032,7 +1032,7 @@ def test_returning_to_an_initialized_study_adopts_a_finished_sibling_rerun(
     donor = donor_study.trials[-1]
     donor_path = Path(donor.user_attrs[TRIAL_DIR_ATTR])
     assert donor_path != interrupted_dir
-    _record_reruns(recorded, raised)
+    _record_reruns(recorded, raised, 5)
     queued = recorded.trials[-1]
     assert queued.state == optuna.trial.TrialState.WAITING
     launches_before = _launches(launches)

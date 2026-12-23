@@ -54,6 +54,7 @@ from phasesweep.engine.optuna import (
     _trial_run_state,
     _trial_target,
     _undrawn_cells,
+    _untried_draws,
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir
@@ -645,7 +646,7 @@ def _trial_target_floor(
     target that resumed the phase past an abort, and the target a standing abort stopped at,
     which only a higher one retires. A target a launch accepted but never reached records no
     decision, so a run after an interruption may lower it. Nor does an abort that only ended
-    the retries of a phase whose result stands.
+    the retries, of a phase whose result stands or whose grid has grown since.
 
     :param optuna.Study study: Study whose recorded state is read.
     :param Phase phase: The phase.
@@ -666,6 +667,7 @@ def _trial_target_floor(
         abort is not None
         and isinstance(stopped := abort["trial_target"], int)
         and not retries_ended(study, experiment, phase)
+        and not _grew_once_tried(phase, study)
     ):
         floors.append((stopped, f"aborted at n_trials={stopped}"))
     # On a tie the finished count is the reason given: it is the one that cannot change.
@@ -683,23 +685,23 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
     """
     floor, reason = _trial_target_floor(study, phase, experiment)
     name = phase.name
-    if phase.n_trials < floor:
-        raise TrialTargetRefusedError(
-            f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}.",
-            remediation=f"Set phases[{name}].n_trials to at least {floor}.",
-            phase=name,
-            n_trials_at_least=floor,
-        )
     # Seeded random repeats draw the groups n_trials has room for, so only a grid can come short.
     grid = phase.sampler.type == "grid" and not phase.allow_partial_grid
     trials = study.get_trials(deepcopy=False)
     undrawn = _undrawn_cells(phase, trials) if grid else 0
-    if not undrawn:
-        return
-    # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
-    running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
-    finished = len(_finished_trials(trials))
-    minimum = finished + running + _pending_rerun_count(study, None) + undrawn
+    minimum = floor
+    if undrawn:
+        # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
+        running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
+        held = len(_finished_trials(trials)) + running + _pending_rerun_count(study, None)
+        minimum = max(floor, held + undrawn)
+    if phase.n_trials < floor:
+        raise TrialTargetRefusedError(
+            f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}.",
+            remediation=f"Set phases[{name}].n_trials to at least {minimum}.",
+            phase=name,
+            n_trials_at_least=minimum,
+        )
     if phase.n_trials < minimum:
         raise TrialTargetRefusedError(
             f"Phase {name!r}: n_trials={phase.n_trials} leaves too few trials for "
@@ -1106,12 +1108,17 @@ def _recovery_advice(
     :return str: The advice.
     """
     trials = study.get_trials(deepcopy=False)
+    states = {_trial_count_state(trial, experiment) for trial in trials}
     infeasible = _streak_trials_all_infeasible(study, _load_phase_policy_state(study, experiment))
     if infeasible:
         lead = (
             "The tripping trials were outside the metric bounds or constraints. "
             f"{REJUDGE_BOUNDS_STEP} "
         )
+    elif not _untried_draws(phase, trials) and "INFEASIBLE" in states and "COMPLETE" not in states:
+        # Every draw was tried, so a result inside the bounds is all the phase still lacks.
+        infeasible = True
+        lead = f"Every result is outside the metric bounds or constraints. {REJUDGE_BOUNDS_STEP} "
     elif any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
         lead = f"{unreadable_objective_step(persistent=True)} "
     else:
@@ -1150,7 +1157,7 @@ def _recovery_advice(
         return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
     # No raise retires the abort, so every draw was measured.
     exhausted = answer.exhausted_target
-    if any(_trial_count_state(trial, experiment) == "COMPLETE" for trial in trials):
+    if "COMPLETE" in states:
         return f"{lead}Nothing is left to run or retry."
     # Corrected bounds replay only a streak; a fatal abort stands under any bounds.
     bounds = "correct the bounds, or " if _tripped_streak(abort) is not None else ""
@@ -1165,15 +1172,22 @@ def _recovery_advice(
     )
 
 
-def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
+def _record_reruns(study: optuna.Study, phase: Phase | None, failures_left: int) -> list[int]:
     """Queue WAITING reruns for interrupted trials and the grid retries a raised target permits.
+
+    A queued trial launches before any draw, so a retry the failure limit leaves queued would run
+    before a value added to the grid later. No more are queued than can fail before the limit.
 
     :param optuna.Study study: Study about to allocate work.
     :param Phase | None phase: Phase whose target above grid cardinality may retry failed cells.
+    :param int failures_left: Consecutive failures that would reach the limit.
     :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
     trials = study.get_trials(deepcopy=False)
     sources = _scheduled_reruns(trials, phase)
+    interrupted = sum(map(_trial_interrupted, sources))
+    waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
+    sources = sources[: max(interrupted, failures_left - waiting)]
     first = len(trials)
     for source in sources:
         study.add_trial(

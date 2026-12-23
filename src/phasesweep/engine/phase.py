@@ -305,6 +305,14 @@ class _PhaseExecution:
     fatal_lock: threading.Lock = field(default_factory=threading.Lock)
     workers: _WorkerTrials = field(default_factory=_WorkerTrials)
 
+    @property
+    def failures_left(self) -> int:
+        """Count the consecutive failures that would still reach the limit.
+
+        :return int: The failures, at least one while the phase may launch.
+        """
+        return self.phase.max_consecutive_failures - self.consecutive_failures
+
     def resume_from(self, policy_state: _PhasePolicyState) -> None:
         """Continue the completion order the durable outcome ledger replays.
 
@@ -1435,7 +1443,7 @@ def _run_phase(
     try:
         try:
             _record_allocation_context(study, generation_id=generation_id)
-            recorded_reruns = _record_reruns(study, phase)
+            recorded_reruns = _record_reruns(study, phase, run.failures_left)
             explain_reruns = True
             timeout = (
                 None
@@ -1507,7 +1515,7 @@ def _run_phase(
                                 break
                         if optimize_deadline is not None:
                             timeout = max(0.0, optimize_deadline - time.monotonic())
-                    recorded_reruns = _record_reruns(study, phase)
+                    recorded_reruns = _record_reruns(study, phase, run.failures_left)
                     explain_reruns = False
                     if not recorded_reruns and not bounded:
                         break

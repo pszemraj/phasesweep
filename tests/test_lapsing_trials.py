@@ -13,9 +13,13 @@ import phasesweep.engine.phase as phase_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import sampler_warnings
-from phasesweep.engine.errors import PhaseTrialsFailedError
-from phasesweep.engine.state import ATTEMPT_ID_ATTR
-from phasesweep.errors import PhaseSweepError
+from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
+    TrialTargetRefusedError,
+)
+from phasesweep.engine.state import ATTEMPT_ID_ATTR, _finished_trials
+from phasesweep.errors import PhaseSweepError, operator_step
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
@@ -461,6 +465,97 @@ def test_a_child_whose_retries_ended_is_told_to_search_further_not_to_finish(
 
     assert "no trial beat the configuration it inherited" in caplog.text
     assert "allow_incomplete_on_timeout" not in caplog.text
+
+
+def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
+    tmp_path: Path,
+) -> None:
+    """The inherited configuration is drawn first and taken, so nothing after it breaks the streak. With every value measured the phase is complete all the same."""
+    trainer, launches = _trainer(tmp_path)
+    parent = _experiment(tmp_path, trainer, "grid", 3, fixed_overrides={"y": 0})
+    child = Phase.model_validate(
+        {
+            "name": "q",
+            "gpu_policy": "none",
+            "inherits": ["p"],
+            "sampler": {"type": "grid"},
+            "n_trials": 6,
+            "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3, 4, 5]}},
+        }
+    )
+    experiment = parent.model_copy(
+        update={
+            "phases": [*parent.phases, child],
+            "metric": parent.metric.model_copy(update={"max": 0.5}),
+        }
+    )
+
+    for _ in range(2):
+        assert run_experiment(experiment)["q"].params == {"y": 0}
+
+    assert len(_launched(launches)) == 3 + 5
+
+
+def test_the_failure_limit_leaves_no_retry_queued_ahead_of_a_later_value(tmp_path: Path) -> None:
+    """A queued trial launches before any draw, so leftover retries would reach the limit again before the new value trains."""
+    failing = [f"{x} 0 0" for x in (4, 5, 6, 7)]
+    trainer, launches = _trainer(tmp_path, *failing, always=True)
+
+    def grid(*choices: int) -> Experiment:
+        space = {"x": {"type": "categorical", "choices": list(choices)}}
+        return _experiment(
+            tmp_path, trainer, "grid", 30, max_consecutive_failures=3, search_space=space
+        )
+
+    # The limit must not fall before every value was tried, whatever order the grid draws them in.
+    experiment = grid(1, 2, 3, 4, 5, 6, 7)
+    first = _experiment(
+        tmp_path, trainer, "grid", 7, search_space=experiment.phases[0].search_space
+    )
+    run_experiment(first)
+    run_experiment(experiment)
+    assert not [t for t in addressed_phase_study(experiment).trials if not t.state.is_finished()]
+    before = len(_launched(launches))
+
+    assert run_experiment(grid(1, 2, 3, 4, 5, 6, 7, 8))["p"].params == {"x": 3}
+
+    assert _launched(launches)[before] == "8 0 0"
+
+
+@pytest.mark.parametrize("n_trials", [5, 6])
+def test_a_grid_grown_past_its_retries_names_the_one_target_that_covers_it(
+    tmp_path: Path, n_trials: int
+) -> None:
+    """The limit ended the retries below the old ``n_trials``, so only the finished trials and the new value count."""
+    trainer, _ = _trainer(tmp_path, "1 0 0", always=True)
+    run_experiment(_experiment(tmp_path, trainer, "grid", 20, max_consecutive_failures=4))
+    space = {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}}
+
+    def grown(target: int) -> Experiment:
+        return _experiment(
+            tmp_path, trainer, "grid", target, max_consecutive_failures=4, search_space=space
+        )
+
+    finished = len(_finished_trials(addressed_phase_study(grown(20)).trials))
+    with pytest.raises(TrialTargetRefusedError) as refused:
+        run_experiment(grown(n_trials))
+    assert refused.value.n_trials_at_least == finished + 1
+    run_experiment(grown(finished + 1))
+
+
+def test_bounds_tightened_past_every_result_are_named_before_the_limit(tmp_path: Path) -> None:
+    """The recorded streak failed, but every value was tried, so another round of retries is not what the phase lacks."""
+    trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
+    experiment = _experiment(tmp_path, trainer, "grid", 20, max_consecutive_failures=3)
+    run_experiment(experiment)
+    before = _launched(launches)
+    metric = experiment.metric.model_copy(update={"max": -1.0})
+
+    with pytest.raises(PhaseAbortRefusedError) as refused:
+        run_experiment(experiment.model_copy(update={"metric": metric}))
+
+    assert operator_step(refused.value).startswith("Every result is outside the metric bounds")
+    assert _launched(launches) == before
 
 
 def test_a_changed_reading_keeps_what_a_second_round_of_retries_found(tmp_path: Path) -> None:

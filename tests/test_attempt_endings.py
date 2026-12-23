@@ -413,7 +413,7 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
     assert all(r.levelno < logging.WARNING for r in caplog.records if "trial 0" in r.getMessage())
     parsed = _parsed_trial_outcome(trial.user_attrs[TRIAL_OUTCOME_ATTR])
     assert parsed is not None and parsed.abort is not None
-    assert _record_reruns(phase_study(experiment), None) == []
+    assert _record_reruns(phase_study(experiment), None, 5) == []
 
 
 def test_a_reboot_leaves_its_launching_attempt_interrupted(tmp_path: Path) -> None:

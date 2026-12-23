@@ -325,8 +325,7 @@ def retries_ended(study: optuna.Study, experiment: Experiment, phase: Phase) -> 
     """Say whether a failure streak only ended a phase's retries, so the phase is complete.
 
     The failure limit saves the training a broken phase would waste. Once every draw was tried
-    and a trial the phase trained can win, only retries are left to save: withholding the winner
-    would help nothing. The abort is recorded as any other and judged here, so a corrected
+    and a trial can win, only retries are left to save: withholding the winner would help nothing. The abort is recorded as any other and judged here, so a corrected
     bound, a later success or a config that retires it needs no rule of its own.
 
     :param optuna.Study study: The phase's study, live or an in-memory copy.
@@ -340,7 +339,7 @@ def retries_ended(study: optuna.Study, experiment: Experiment, phase: Phase) -> 
         and not retired
         and _tripped_streak(abort) is not None
         and not _untried_draws(phase, study.get_trials(deepcopy=False))
-        and has_partial_result(study, experiment, phase)
+        and bool(rank_study(study, experiment, phase).members)
     )
 
 

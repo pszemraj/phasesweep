@@ -275,8 +275,7 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     with pytest.raises(NoFeasibleTrialError, match="5 consecutive failed/infeasible trials"):
         run_experiment(_experiment(tmp_path, trainer, _metric("los"), phases=[retry]))
     source = addressed_phase_study(typo).get_trials()
-    assert source[-1].state == optuna.trial.TrialState.WAITING
-    assert _launches(launches) == 5
+    assert _launches(launches) == len(source) == 5
 
     corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[retry])
     caplog.set_level(logging.INFO)
@@ -294,9 +293,8 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     assert addressed_phase_study(typo).user_attrs[TRIAL_TARGET_ATTR] == 6
     copied = addressed_phase_study(corrected).get_trials()
     assert sorted(t.user_attrs[ATTEMPT_ID_ATTR] for t in copied) == sorted(
-        t.user_attrs[ATTEMPT_ID_ATTR] for t in source[:-1]
+        t.user_attrs[ATTEMPT_ID_ATTR] for t in source
     )
-    assert addressed_phase_study(typo).get_trials()[-1].state == optuna.trial.TrialState.WAITING
 
 
 @pytest.mark.integration

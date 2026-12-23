@@ -780,7 +780,7 @@ def _preview_adoption(
         reached = (
             f"accepted a partial result at {finished} of {phase.n_trials} trials"
             if plan.partial
-            else f"target met ({finished} of {_trial_target(phase, trials)} trials recorded)"
+            else f"target met ({finished} of {effective_target(study, experiment, phase)} trials recorded)"
         )
         evidence = "re-read" if placeholder else "recorded"
         out.verdict = f"{reached}: would select from the {evidence} evidence"

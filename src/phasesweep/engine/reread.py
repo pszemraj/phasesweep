@@ -111,6 +111,7 @@ from phasesweep.engine.study_policy import (
     _recorded_environment_step,
     _recorded_outcome_sequence,
     _retire_partial_decision,
+    _retries_failures,
     _scheduled_reruns,
     _standing_abort,
     _validate_environment_cohort,
@@ -1778,8 +1779,8 @@ def launch_batch(
     """Bound launches before the next slot a kept attempt could fill.
 
     Launches stop at that slot so adoption runs again; with none, the whole remaining target
-    launches. A grid with undrawn cells also stops after its queued reruns and those cells, since
-    failed-cell retries are queued only after the last cell is drawn.
+    launches. A phase that retries failures also stops after its queued reruns and undrawn cells,
+    since its next retries are queued only then (:func:`_record_reruns`).
 
     :param Experiment experiment: Current config.
     :param Phase phase: Phase whose target applies.
@@ -1789,9 +1790,9 @@ def launch_batch(
     """
     trials = study.get_trials(deepcopy=False)
     remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-    if undrawn := _undrawn_cells(phase, trials):
+    if _retries_failures(phase):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
-        remaining = min(remaining, waiting + undrawn)
+        remaining = min(remaining, waiting + _undrawn_cells(phase, trials))
     pool, draws = kept_attempts(experiment, phase, study, others)
     if not pool:
         return remaining
