@@ -192,6 +192,11 @@ def _load_winner(
         raise ResumeWinnerMissingError(
             f"Skipped phase {phase.name!r} has no published winner.", remediation=run_it_first
         )
+    if not experiment.persistent:
+        # A journal selects again from the trials it kept, so there the same step trains nothing.
+        run_it_first = (
+            f"Run with `--from-phase {phase.name}`; with `storage: null` it trains again."
+        )
     path = path_ops._generation_winner_path(experiment, publication.generation_id, phase.name)
     winner = publication.winners[phase.name]
 

@@ -1484,7 +1484,7 @@ def test_an_in_memory_winner_can_be_carried_after_its_workdir_moves(tmp_path: Pa
     moved = (project / "runs").rename(disk / "runs")
     relocated = (*resume, "--set", "workdir=../disk/runs")
     changed = _refused(_phasesweep(project, *relocated, "--set", "metric.goal=maximize"))
-    assert "fix: Run with `--from-phase depth`." in changed
+    assert "fix: Run with `--from-phase depth`; with `storage: null` it trains again." in changed
     for command in ((*relocated, "--dry-run"), relocated):
         result = _ok(_phasesweep(project, *command))
         assert "depth skipped: using its validated earlier winner" in result

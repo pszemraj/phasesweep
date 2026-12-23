@@ -690,7 +690,9 @@ def test_from_phase_rejects_stale_parent_winner(
     with pytest.raises(ResumeSelectionChangedError, match="different config") as excinfo:
         run_experiment(exp_v2, from_phase="lr")
     assert excinfo.value.action is OperatorAction.FIX_CONFIG
-    assert excinfo.value.remediation == "Run with `--from-phase arch`."
+    assert excinfo.value.remediation == (
+        "Run with `--from-phase arch`; with `storage: null` it trains again."
+    )
 
 
 @pytest.mark.integration

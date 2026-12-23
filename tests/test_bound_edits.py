@@ -221,6 +221,28 @@ def test_from_phase_requires_reselection_when_bounds_change(
     assert _launches(tmp_path) == 4
 
 
+@pytest.mark.integration
+def test_reselecting_a_phase_without_a_ledger_says_that_it_trains_again(tmp_path: Path) -> None:
+    """With ``storage: null`` no trial is left to select from, so the step that only reselects in a journal says what it costs here."""
+    child = Phase(name="q", n_trials=1, inherits=["p"], fixed_overrides={"x": 0}, gpu_policy="none")
+
+    def experiment(**bounds: float) -> Experiment:
+        built = _experiment(tmp_path, **bounds)
+        return built.model_copy(update={"storage": None, "phases": [*built.phases, child]})
+
+    run_experiment(experiment())
+    assert _launches(tmp_path) == 4
+
+    for dry_run in (True, False):
+        with pytest.raises(ResumeSelectionChangedError) as refused:
+            run_experiment(experiment(min=0.5), from_phase="q", dry_run=dry_run)
+        assert refused.value.remediation == (
+            "Run with `--from-phase p`; with `storage: null` it trains again."
+        )
+    assert run_experiment(experiment(min=0.5), from_phase="p")["p"].metric == 1.0
+    assert _launches(tmp_path) == 4 + 4
+
+
 # Arm a measures 1, 1 and 10 over seeds 1 to 3 and arm b 3 each time: the mean prefers b and
 # the median a. Each launch logs its arm and seed.
 _REPEATS_TRAINER = """
