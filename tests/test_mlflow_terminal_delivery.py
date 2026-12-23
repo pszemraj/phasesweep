@@ -28,7 +28,7 @@ from phasesweep.engine.paths import (
     _generation_record_path,
 )
 from phasesweep.engine.provenance import _write_generation_provenance
-from phasesweep.engine.read import experiment_status, read_status
+from phasesweep.engine.read import experiment_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -62,11 +62,7 @@ from phasesweep.tracking.session import (
     tracking_root,
     write_record,
 )
-from tests.conftest import (
-    addressed_phase_study,
-    lose_record_writes,
-    study_name,
-)
+from tests.conftest import addressed_phase_study, lose_record_writes, read_status, study_name
 from tests.tracking_helpers import (
     RunnerKilled,
     attempt_finish_statuses,

@@ -20,7 +20,6 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.publication import usable_publication
-from phasesweep.engine.read import read_status
 from phasesweep.engine.resume import _load_winner
 from phasesweep.engine.state import PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
@@ -42,6 +41,7 @@ from tests.conftest import (
     parent_child_experiment,
     phase_study,
     phase_trials,
+    read_status,
     write_experiment_config,
     write_flaky_trainer,
     write_launching_trainer,

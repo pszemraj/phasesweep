@@ -26,7 +26,6 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.optuna import tpe_feasibility
 from phasesweep.engine.paths import _experiment_dir, _generation_config_snapshot_path
-from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -43,6 +42,7 @@ from tests.conftest import (
     cut_trial_at_phase_deadline,
     killed_while_training,
     make_experiment,
+    read_status,
     record_accepted_partial_timeout,
     study_name,
     write_trainer,

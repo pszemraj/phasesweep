@@ -49,7 +49,7 @@ from phasesweep.engine.publication import (
     _resolve_publication_pointer,
     usable_publication,
 )
-from phasesweep.engine.read import read_result, read_status
+from phasesweep.engine.read import read_result
 from phasesweep.engine.resume import _load_winner
 from phasesweep.engine.run import TerminalReport
 from phasesweep.mcp.snapshots import capture_result_snapshot
@@ -62,6 +62,7 @@ from tests.conftest import (
     lose_record_writes,
     make_experiment,
     patch_directory_fsync_failure,
+    read_status,
     requires_nonroot,
     temporary_umask,
     write_constant_trainer,

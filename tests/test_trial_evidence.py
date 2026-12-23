@@ -27,7 +27,7 @@ from phasesweep.engine.paths import (
     _phase_dir,
     _trial_dir_for,
 )
-from phasesweep.engine.read import inspect_status, read_result, read_status, read_trial_tables
+from phasesweep.engine.read import inspect_status, read_result, read_trial_tables
 from phasesweep.engine.state import (
     DURATION_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
@@ -49,6 +49,7 @@ from tests.conftest import (
     addressed_phase_study,
     make_experiment,
     phase_trials,
+    read_status,
     write_constant_trainer,
     write_trainer,
 )

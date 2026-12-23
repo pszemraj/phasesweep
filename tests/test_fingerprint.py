@@ -36,7 +36,6 @@ from phasesweep.engine.paths import (
     _generation_winner_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
@@ -65,6 +64,7 @@ from tests.conftest import (
     drop_artifact_root_binding,
     make_experiment,
     phase_study,
+    read_status,
     study_name,
     write_constant_trainer,
     write_trainer,

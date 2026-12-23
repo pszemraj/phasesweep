@@ -22,11 +22,11 @@ import pytest
 import yaml
 
 from phasesweep.config.models import Experiment
-from phasesweep.engine.read import read_result, read_status
+from phasesweep.engine.read import read_result
 from phasesweep.engine.run import run_experiment
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking.publication import delivery_counts, sync_tracking
-from tests.conftest import console_script
+from tests.conftest import console_script, read_status
 from tests.tracking_helpers import migrated_mlflow_store, mlflow_http_server
 
 pytestmark = pytest.mark.integration

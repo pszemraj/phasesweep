@@ -25,13 +25,13 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.engine.errors import ArtifactRootConflictError
-from phasesweep.engine.read import read_result, read_status, read_trial_tables
+from phasesweep.engine.read import read_result, read_trial_tables
 from phasesweep.engine.state import STUDY_SCHEMA_ATTR
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
-from tests.conftest import invoke_cli_boundary
+from tests.conftest import invoke_cli_boundary, read_status
 from tests.ledger_fixtures import (
     LEDGER_MODES,
     Materialized,

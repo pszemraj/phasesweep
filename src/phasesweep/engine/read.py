@@ -854,32 +854,6 @@ def _read_generation_selection(experiment: Experiment) -> GenerationSelection:
     )
 
 
-def read_status(
-    experiment: Experiment,
-    *,
-    generation_id: str | None = None,
-    trial_generation_id: str | None = None,
-    ledger: ValidatedLedger | None = None,
-) -> EngineStatus:
-    """Read path-free progress and represented-result status for one experiment.
-
-    :param Experiment experiment: Experiment whose artifacts and trials are inspected.
-    :param str | None generation_id: Generation to represent, leaving pointer identities unchanged.
-    :param str | None trial_generation_id: Generation whose trials ``generation_trials`` counts.
-    :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
-    :raises ArtifactRootConflictError: The root is unreadable or has different ownership.
-    :raises ValueError: ``generation_id`` or ``trial_generation_id`` is not a safe name.
-    :return EngineStatus: The status payload.
-    """
-    return _read_status(
-        experiment,
-        generation_id=generation_id,
-        trial_generation_id=trial_generation_id,
-        comparison_experiment=None,
-        ledger=ledger,
-    ).payload()
-
-
 def read_result(
     experiment: Experiment,
     *,
@@ -1127,7 +1101,7 @@ def _read_status(
     ledger: ValidatedLedger | None = None,
     selection: GenerationSelection | None = None,
 ) -> StatusCapture:
-    """Capture the status :func:`read_status` projects, with the resolution behind it.
+    """Capture the status of one generation, with the resolution behind it.
 
     :param Experiment experiment: Experiment whose phases are inspected.
     :param str | None generation_id: Generation to represent.

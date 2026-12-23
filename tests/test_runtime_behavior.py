@@ -45,7 +45,7 @@ from phasesweep.engine.paths import (
     _generation_winner_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.read import read_result, read_status
+from phasesweep.engine.read import read_result
 from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.state import (
     CLEANUP_CONFIRMED_ATTR,
@@ -99,6 +99,7 @@ from tests.conftest import (
     patch_rejected_trial_user_attr,
     phase_study,
     phase_trials,
+    read_status,
     requires_nonroot,
     study_name,
     write_constant_trainer,

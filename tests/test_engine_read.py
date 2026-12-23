@@ -24,19 +24,14 @@ from phasesweep.engine.paths import (
     _last_successful_generation_path,
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import (
-    experiment_status,
-    read_result,
-    read_status,
-    read_trial_tables,
-    read_winners,
-)
+from phasesweep.engine.read import experiment_status, read_result, read_trial_tables, read_winners
 from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, json_object
 from tests.conftest import (
     invoke_cli_boundary,
     make_experiment,
     new_phase_study,
+    read_status,
     write_constant_trainer,
     write_experiment_config,
     write_param_echo_trainer,

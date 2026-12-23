@@ -13,10 +13,9 @@ from phasesweep import load_experiment
 from phasesweep.config.io import describe_validation_error
 from phasesweep.config.models import ExecutionContext
 from phasesweep.engine.ledger import _resolve_storage
-from phasesweep.engine.read import read_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.runtime.files import storage_locator
-from tests.conftest import make_experiment, study_name
+from tests.conftest import make_experiment, read_status, study_name
 from tests.experiments import json_metric, phase_payload, write_experiment
 
 

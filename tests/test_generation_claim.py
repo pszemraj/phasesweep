@@ -35,9 +35,9 @@ from phasesweep.engine.paths import (
     _generations_dir,
     _last_successful_generation_path,
 )
-from phasesweep.engine.read import experiment_status, read_status
+from phasesweep.engine.read import experiment_status
 from phasesweep.engine.run import TerminalReport
-from tests.conftest import invoke_cli_boundary, make_experiment
+from tests.conftest import invoke_cli_boundary, make_experiment, read_status
 from tests.experiments import write_experiment
 from tests.ledger_fixtures import published_generation_id
 

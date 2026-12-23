@@ -52,6 +52,7 @@ from phasesweep.engine.fingerprints import _judge_record, _verify_fingerprint, p
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
+from phasesweep.engine.read import EngineStatus, _read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     ATTEMPT_ID_ATTR,
@@ -107,6 +108,21 @@ REPO = Path(__file__).resolve().parent.parent
 requires_nonroot = pytest.mark.skipif(
     os.geteuid() == 0, reason="root bypasses file permissions, so no denial can be provoked"
 )
+
+
+def read_status(experiment: Experiment, *, generation_id: str | None = None) -> EngineStatus:
+    """Return the full status payload, which no command prints whole.
+
+    :param Experiment experiment: Experiment whose artifacts and trials are inspected.
+    :param str | None generation_id: Generation to represent, or the latest.
+    :return EngineStatus: The status payload.
+    """
+    return _read_status(
+        experiment,
+        generation_id=generation_id,
+        trial_generation_id=None,
+        comparison_experiment=None,
+    ).payload()
 
 
 def patch_directory_fsync_failure(

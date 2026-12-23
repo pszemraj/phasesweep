@@ -41,7 +41,6 @@ from phasesweep.engine.paths import (
     _experiment_dir,
 )
 from phasesweep.engine.prune import prune_trial_directories
-from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
@@ -62,6 +61,7 @@ from tests.conftest import (
     make_experiment,
     mark_current_format,
     phase_study,
+    read_status,
     requires_nonroot,
     study_name,
     write_constant_trainer,

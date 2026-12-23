@@ -22,7 +22,6 @@ from phasesweep.engine.errors import (
     TrackingTargetUnavailableError,
 )
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.read import read_status
 from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -46,6 +45,7 @@ from phasesweep.tracking.session import SYNC_TRACKING_STEP, read_record, trackin
 from tests.conftest import (
     addressed_phase_study,
     invoke_cli_boundary,
+    read_status,
     write_experiment_config,
 )
 from tests.tracking_helpers import (
