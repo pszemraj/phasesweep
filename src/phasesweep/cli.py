@@ -367,7 +367,13 @@ def _error_boundary() -> None:
         click.echo("\n".join(refusal_lines(exc, width, label="phasesweep:")), err=True)
         sys.exit(_RETRY_EXIT if exc.action is OperatorAction.RETRY else _FAILURE_EXIT)
     except OSError as exc:
-        click.echo(f"phasesweep: operational error: {exc}", err=True)
+        step = (
+            "Delete something else on the full disk to free a little space, then run the same "
+            "command again."
+            if exc.errno == errno.ENOSPC
+            else None
+        )
+        click.echo(with_fix(f"phasesweep: operational error: {exc}", step), err=True)
         sys.exit(_FAILURE_EXIT)
     except Exception:  # the boundary's purpose is to report bugs
         click.echo("phasesweep: internal error — please report this traceback.", err=True)
