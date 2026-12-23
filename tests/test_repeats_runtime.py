@@ -231,7 +231,7 @@ def test_group_winner_repeats_block_is_manifest_validated(tmp_path: Path) -> Non
     pointer = _resolve_publication_pointer(experiment)
     assert pointer.state == "failed"
     assert pointer.error is not None
-    assert "member metric is not a finite number" in pointer.error
+    assert "no valid repeats block (the repeats block is damaged)" in pointer.error
 
 
 @pytest.mark.integration

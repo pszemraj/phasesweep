@@ -82,7 +82,7 @@ def test_argparse_console_scripts_describe_themselves_and_every_option(
     ("script", "argv", "status", "message"),
     [
         ("phasesweep-fake-train", ["--config", "{missing}"], 2, "cannot read trainer config"),
-        ("phasesweep-fake-train", [], 1, "report_objective() requires PHASESWEEP_OBJECTIVE_PATH"),
+        ("phasesweep-fake-train", [], 1, "report_objective() needs PHASESWEEP_OBJECTIVE_PATH"),
         ("phasesweep-mlflow-train", ["--config", "{missing}"], 2, "cannot read trainer config"),
     ],
 )

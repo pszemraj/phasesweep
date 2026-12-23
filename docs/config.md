@@ -532,7 +532,7 @@ The helper writes atomically to `PHASESWEEP_OBJECTIVE_PATH`, set only for a `jso
 
 `extra` adds finite JSON fields beside the envelope fields. It cannot replace `schema_version`, `status`, `generation_id`, `attempt_id`, `overrides_sha256`, `objective`, or `evaluation`. Convert tensors or NumPy scalars with `.item()` where needed. `observe`, constraints, and gates read those fields with dotted keys, such as `{type: json, path: result.json, key: peak_memory_gb}`.
 
-Outside a trial, or in a trial whose metric extractor is not `json_envelope`, `PHASESWEEP_OBJECTIVE_PATH` is unset. With valid arguments, the call raises `RuntimeError: report_objective() requires PHASESWEEP_OBJECTIVE_PATH; call it from a PhaseSweep trial using a json_envelope metric extractor.` and writes nothing; an unset identity variable raises the same error naming that variable. A trainer that is also run by hand guards the call with `if os.environ.get("PHASESWEEP_OBJECTIVE_PATH"):`.
+Outside a trial, or in a trial whose metric extractor is not `json_envelope`, `PHASESWEEP_OBJECTIVE_PATH` is unset. With valid arguments, the call raises `RuntimeError: report_objective() needs PHASESWEEP_OBJECTIVE_PATH, which PhaseSweep sets in a trial whose metric.extractor is json_envelope.` and writes nothing; an unset identity variable raises the same error naming that variable. A trainer that is also run by hand guards the call with `if os.environ.get("PHASESWEEP_OBJECTIVE_PATH"):`.
 
 Trainers that cannot import the Python helper can publish the same envelope from the managed trial environment:
 
