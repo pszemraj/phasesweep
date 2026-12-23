@@ -472,7 +472,7 @@ class PhaseStatusPayload(_ToolPayload):
         ge=0,
         description=(
             "Of the finished trials, the ones filled from an inherited parent phase's winner "
-            "without training; null when unavailable."
+            "without training, in this run or an earlier one; null when unavailable."
         ),
     )
     winner_present: bool = Field(description="Whether this phase has a winner artifact.")
