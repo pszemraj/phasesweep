@@ -64,6 +64,7 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
+from phasesweep.runtime.reaper import read_proc_starttime
 from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.tracking import mlflow as mlflow_worker
 from tests.conftest import (
@@ -73,7 +74,6 @@ from tests.conftest import (
     make_experiment,
     make_trial_context,
     phase_trials,
-    reaped_pid,
     run_log_text,
     trial_outcome,
     write_experiment_config,
@@ -754,27 +754,28 @@ def _waiting_rerun(source: int) -> optuna.trial.FrozenTrial:
 
 
 def test_a_rerun_refuses_a_directory_whose_source_cleanup_is_unconfirmed(tmp_path: Path) -> None:
-    """A rerun may enter its source's directory only once that attempt's cleanup is confirmed, so two processes never write one directory."""
+    """A rerun may enter its source's directory only once that attempt's processes are gone, so two processes never write one directory. A lifecycle left at ``launching``, as by a disk that filled up while the trial ended, does not block it once they are."""
     experiment = make_experiment(workdir=tmp_path / "runs")
     source_dir = _trial_dir_for(experiment, "p", 0, attempt_id="a0")
     source_attempt = _attempt_dir(source_dir.parent, "a0")
     source_attempt.mkdir(parents=True)
     write_attempt_lifecycle(source_attempt, attempt_id="a0", state="launching")
-    write_trial_identity(source_attempt, attempt_id="a0", pid=reaped_pid(), starttime=1)
     trials = _trials(_interrupted(0, source_dir, "a0"), _waiting_rerun(0))
-
-    with pytest.raises(ProcessCleanupUncertainError, match="may still be running"):
-        _trial_dir_for_attempt(experiment, "p", trials, trials[1], attempt_id="a1")
-
-    write_attempt_lifecycle(
-        source_attempt,
-        attempt_id="a0",
-        state="exited",
-        ended_by="cancelled",
-        cleanup_confirmed=True,
-        duration_seconds=1.0,
-    )
     source_dir.mkdir()
+
+    with subprocess.Popen(["sleep", "60"], start_new_session=True) as trainer:
+        write_trial_identity(
+            source_attempt,
+            attempt_id="a0",
+            pid=trainer.pid,
+            starttime=read_proc_starttime(trainer.pid),
+        )
+        try:
+            with pytest.raises(ProcessCleanupUncertainError, match="may still be running"):
+                _trial_dir_for_attempt(experiment, "p", trials, trials[1], attempt_id="a1")
+        finally:
+            trainer.kill()
+
     assert _trial_dir_for_attempt(
         experiment, "p", trials, trials[1], attempt_id="a1"
     ) == TrialDirectory(source_dir, 0, "a0")
