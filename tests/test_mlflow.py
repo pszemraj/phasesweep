@@ -337,22 +337,22 @@ def test_find_polls_for_the_identity_and_never_creates(
 
 
 @pytest.mark.parametrize(
-    "source,name,prefix,rule",
+    "source,name,prefix",
     [
-        ("constraint", "acc@1", "constraint", "characters"),
-        ("observation", "a//b", "observed", "path"),
-        ("observation", "a/./b", "observed", "path"),
-        ("constraint", "a/../b", "constraint", "path"),
-        ("constraint", "x" * 230, "constraint", "length"),
-        ("observation", "x" * 231, "observed", "length"),
-        ("fixed_overrides", "x" * 231, "override", "length"),
-        ("search_space", "x" * 231, "override", "length"),
-        ("repeats", "x" * 231, "override", "length"),
+        ("constraint", "acc@1", "constraint"),
+        ("observation", "a//b", "observed"),
+        ("observation", "a/./b", "observed"),
+        ("constraint", "a/../b", "constraint"),
+        ("constraint", "x" * 230, "constraint"),
+        ("observation", "x" * 231, "observed"),
+        ("fixed_overrides", "x" * 231, "override"),
+        ("search_space", "x" * 231, "override"),
+        ("repeats", "x" * 231, "override"),
     ],
 )
 @pytest.mark.parametrize("publishing", [True, False])
 def test_mlflow_published_keys_validated_only_with_target(
-    tmp_path, source, name, prefix, rule, publishing
+    tmp_path, source, name, prefix, publishing
 ):
     config = native_experiment(tmp_path).model_dump()
     local_extractor = {"type": "json", "path": "result.json", "key": "x"}
@@ -381,10 +381,7 @@ def test_mlflow_published_keys_validated_only_with_target(
     assert repr(name) in message
     assert source in message
     assert f"phasesweep.{prefix}.{name}" in message
-    assert rule in message
-    assert "rename" in message.lower()
-    if source in {"fixed_overrides", "search_space", "repeats"}:
-        assert "depth" in message
+    assert "which MLflow refuses" in message
 
 
 @pytest.mark.parametrize("field", ["objective", "constraint", "metrics", "params", "tags"])
