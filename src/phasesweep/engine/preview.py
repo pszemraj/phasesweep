@@ -40,6 +40,7 @@ from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _judge_record,
     _phase_fingerprint,
+    _same_value,
     _verify_recorded_identity,
     new_study_note,
     phase_study_name,
@@ -661,7 +662,21 @@ def _preview_adoption(
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
-    validate_adopted_environment(experiment, phase, plan, launching=min(plan.launches) > 0)
+    # The plan counts the takes from a recorded winner. A parent that has yet to re-read its own
+    # lends one too, for each cell the phase does not hold itself.
+    take, lender = 0, plan.lender
+    pending = _stand_in_lender(experiment, phase, inherited_winners, studies)
+    if pending is not None:
+        found, conditions = pending
+        held = plan.complete.get_trials(deepcopy=False)
+        open_cells = sum(
+            not any(_same_value(row.params, cell) for row in held) for cell in found.cells or ()
+        )
+        if not conditions and open_cells <= min(plan.launches):
+            take, lender = open_cells, found.parent
+        elif open_cells:
+            out.notes.append(_possible_take_note(found, conditions))
+    validate_adopted_environment(experiment, phase, plan, launching=min(plan.launches) > take)
     if plan.whole_run.total:
         # The note names every kept row the run adopts, between launches too; the verdict counts
         # the rows taken from a parent's winner.
@@ -670,14 +685,18 @@ def _preview_adoption(
             f"{reading}would {plan.whole_run.describe(planned=True)}; no kept trial would retrain"
         )
     study = plan.complete
-    low = min(plan.launches)
-    high_or_unknown: int | None = plan.most_launches
-    upper = max(
-        plan.most_launches,
-        *(
-            launches + retries
-            for launches, retries in zip(plan.launches, plan.conditional_reruns, strict=True)
-        ),
+    taken = plan.taken + take
+    low = min(plan.launches) - take
+    high_or_unknown: int | None = plan.most_launches - take
+    upper = (
+        max(
+            plan.most_launches,
+            *(
+                launches + retries
+                for launches, retries in zip(plan.launches, plan.conditional_reruns, strict=True)
+            ),
+        )
+        - take
     )
     conditional = any(plan.conditional_reruns)
     placeholder = plan.adoption.rereads > 0
@@ -726,7 +745,7 @@ def _preview_adoption(
             retries = conditional_retries(phase, target, rest)
             upper, conditional = rest + retries, retries > 0
         if not kept and not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
-            low = plan.launches[0]
+            low = plan.launches[0] - take
     for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
         if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
             continue
@@ -761,7 +780,7 @@ def _preview_adoption(
     if plan.partial or high_or_unknown == 0:
         # A result made entirely of recorded measurements can itself lend to a later
         # phase. Give that phase the exact winner and the projection its rows live in.
-        if not placeholder and verdicts and isinstance(verdicts[0], Winner):
+        if not placeholder and not take and verdicts and isinstance(verdicts[0], Winner):
             winner = verdicts[0]
             studies[phase.name] = (
                 *(other for other in studies.get(phase.name, ()) if other.study_name != study_name),
@@ -769,9 +788,9 @@ def _preview_adoption(
             )
         else:
             winner = _placeholder_winner(phase, inherited_winners)
-        if plan.taken and not plan.partial:
-            out.verdict = _launch_verdict(0, 0, finished - plan.taken, plan.taken, plan.lender)
-            return PhasePreview(winner=winner, launches=0, reruns=0, taken=plan.taken)
+        if taken and not plan.partial:
+            out.verdict = _launch_verdict(0, 0, finished - plan.taken, taken, lender)
+            return PhasePreview(winner=winner, launches=0, reruns=0, taken=taken)
         reached = (
             f"accepted a partial result at {finished} of {phase.n_trials} trials"
             if plan.partial
@@ -788,10 +807,6 @@ def _preview_adoption(
             _launch_preflight(experiment, phase.name, study, later=plan.later)
         warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
         check_gpus(experiment, phase, out)
-    # The plan counts the takes from a recorded winner, and this parent has yet to re-read its own.
-    lender = _stand_in_lender(experiment, phase, inherited_winners, studies)
-    if not trials and lender is not None and lender[0].cells is not None:
-        out.notes.append(_possible_take_note(*lender))
     if low == high_or_unknown:
         out.study = study_name
         reruns = min(low, _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment)))
@@ -804,9 +819,11 @@ def _preview_adoption(
             finished - plan.taken,
             out,
             conditional_reruns=max(0, upper - low),
-            taken=plan.taken,
-            lender=plan.lender,
+            taken=taken,
+            lender=lender,
         )
+    if take and pending is not None:
+        out.notes.append(_possible_take_note(*pending))
     out.verdict = (
         f"would launch at least {plural(low, 'trial')} to fill the target"
         if low > 0

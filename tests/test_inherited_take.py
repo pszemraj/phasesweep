@@ -763,7 +763,7 @@ def test_a_dry_run_says_what_a_take_beside_a_second_unrun_parent_depends_on(
 def test_a_grid_grown_to_its_start_takes_that_cell_under_a_changed_metric(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, together: bool
 ) -> None:
-    """The inherited start value joins a child's grid whose other cells are trained, and the metric changes in the same edit or a later one. The new reading's study starts with that cell, so nothing trains, and the dry run names the cell that a parent still to be re-read could save."""
+    """The inherited start value joins a child's grid whose other cells are trained, and the metric changes in the same edit or a later one. The new reading's study starts with that cell, so nothing trains, and the dry run counts the take although the parent has yet to be re-read."""
     trainer, launches = _trainer(tmp_path)
     parent: JsonObject = {"search_space": {}, "fixed_overrides": {"x": 2}, "n_trials": 1}
 
@@ -779,7 +779,7 @@ def test_a_grid_grown_to_its_start_takes_that_cell_under_a_changed_metric(
 
     run_experiment(experiment("loss2", [1, 2, 0]), dry_run=True)
 
-    assert "c  a draw at y=0 would take p's winner instead of training it" in plan_lines(caplog)
+    assert "c  would take 1 trial from p's winner and launch none" in plan_lines(caplog)
     run_experiment(experiment("loss2", [1, 2, 0]))
     assert count_launches(launches) == 3
 
