@@ -692,6 +692,39 @@ def test_a_finished_trainer_whose_result_was_refused_holds_the_study_to_its_envi
     assert (winners["p"].trial_number, winners["p"].metric) == (0, 1)
 
 
+def test_a_failed_trial_whose_retry_ran_holds_no_later_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A first run fails under a tracked ``DATASET``, the variable moves to passthrough and the retry finishes. The failed trial has no checkpoint left to continue, so the config can drop the name altogether and train another value."""
+    fail = tmp_path / "fail"
+    fail.touch()
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if Path({str(fail)!r}).exists():
+            raise SystemExit(1)
+        out.write_text(json.dumps({{"loss": 1}}))
+        """,
+    )
+
+    def experiment(n_trials: int, choices: list[int], context: ExecutionContext) -> Experiment:
+        space = {"x": {"type": "categorical", "choices": choices}}
+        return _one_cell(tmp_path, trainer, n_trials, search_space=space).model_copy(
+            update={"execution": context}
+        )
+
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("DATASET", "a")
+    with pytest.raises(PhaseSweepError, match="No completed trials"):
+        run_experiment(experiment(1, [1], ExecutionContext(inherit_env=["DATASET"])))
+    fail.unlink()
+    run_experiment(experiment(2, [1], ExecutionContext(passthrough_env=["DATASET"])))
+
+    run_experiment(experiment(3, [1, 2], ExecutionContext()))
+
+    assert count_launches(launches) == 3
+
+
 def test_a_failed_trials_checkpoint_continues_only_under_the_values_it_trained_with(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1487,7 +1487,8 @@ def _validate_environment_cohort(
     corrected, and holds the study to its exact environment. One that was stopped, or failed,
     holds a launch, since its retry continues its checkpoint: a stopped trainer to the exact
     environment it was training under, a failed one only to the values it recorded, because a
-    variable it missed may be why it failed. A trial whose trainer never started holds nothing.
+    variable it missed may be why it failed. A trial whose trainer never started, or whose retry
+    launched, holds nothing.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
@@ -1499,13 +1500,17 @@ def _validate_environment_cohort(
     :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort,
         or to more than one.
     """
-    trials = (*study.get_trials(deepcopy=False), *later)
-    exact = [
-        trial
-        for trial in trials
-        if _trainer_finished(trial)
-        or (launching and not _trainer_failed(trial) and not _trainer_never_started(trial, root))
-    ]
+    own = study.get_trials(deepcopy=False)
+    exact = [trial for trial in (*own, *later) if _trainer_finished(trial)]
+    failed: list[optuna.trial.FrozenTrial] = []
+    if launching:
+        launched = [trial for trial in own if not _trainer_never_started(trial, root)]
+        retried = {trial.user_attrs.get(RERUN_OF_ATTR) for trial in launched}
+        for trial in (*(trial for trial in launched if trial.number not in retried), *later):
+            if _trainer_failed(trial):
+                failed.append(trial)
+            elif not _trainer_finished(trial) and not _trainer_never_started(trial, root):
+                exact.append(trial)
     mappings = _environment_mappings(exact)
     missing: list[int] = []
     recorded: set[str] = set()
@@ -1523,13 +1528,11 @@ def _validate_environment_cohort(
             f"Study {study.study_name!r} contains populated trial(s) without a "
             f"semantic trainer-environment identity: {missing}.",
         )
-    if launching and not elsewhere:
+    if not elsewhere:
         elsewhere = [
             trial
-            for trial in trials
-            if _trainer_failed(trial)
-            and not _trainer_never_started(trial, root)
-            and not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
+            for trial in failed
+            if not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
         ]
     if len(recorded) > 1 or (launching and elsewhere):
         # A name tracked for only some trials cannot be restored by listing or unlisting it.
