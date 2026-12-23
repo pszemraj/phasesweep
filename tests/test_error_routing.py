@@ -470,6 +470,9 @@ def test_a_trainer_fix_comes_with_its_raise_and_a_correction_stands_alone(
         f"raise `phases[p].{retiring or 'n_trials'}` {purpose}, then launch again."
     ) in text, text
     assert "retry the failed configurations" not in text
+    if error_type is PhaseTrialsFailedError:
+        # A streak can end a phase that already measured something, or took its parent's result.
+        assert ("none finished feasible" in text) == (retiring is None), text
 
 
 _GROWN_GRID = "add values to the search space and raise `phases[p].n_trials` to cover the new cells"

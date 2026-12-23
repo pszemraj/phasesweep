@@ -859,11 +859,13 @@ def _no_feasible_wording(error: PhaseSweepError, run_id: str) -> str:
         step = f"{_CORRECTIONS}, or {change_search}"
     else:
         step = f"{_CORRECTIONS}, or {_fix_trainer(run_id)} and {more}"
-    return (
-        f"A trial of {_phase_named(phase)} failed (trainer exit, unreadable objective or "
-        "non-finite metric) and none finished feasible; finished trials are kept. "
-        + _relaunch(step)
+    causes = "(trainer exit, unreadable objective or non-finite metric)"
+    failed = (
+        f"A trial of {_phase_named(phase)} failed {causes} and none finished feasible"
+        if retiring is None
+        else f"Consecutive trials of {_phase_named(phase)} failed {causes}, which stopped it"
     )
+    return f"{failed}; finished trials are kept. " + _relaunch(step)
 
 
 def _logged_action_wording(error: PhaseSweepError, run_id: str) -> str:
