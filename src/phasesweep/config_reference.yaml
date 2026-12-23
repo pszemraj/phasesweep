@@ -554,8 +554,7 @@ LogRegexExtractor:
   # A missing or unreadable file, or no numeric match, fails the read. Bytes that are not valid UTF-8 match as replacement characters.
   type: "log_regex" (required)
 
-  # Log file, for example stdout.log. Python logging writes to stderr.log by default.
-  # A trainer log kept across a trial's attempts counts every line once the rerun writes to it.
+  # Log file. Python logging writes to stderr.log by default. A log the trainer keeps across attempts is read whole once the rerun writes to it.
   file: string = "stdout.log"
 
   # Python regular expression whose required group (?P<value>...) captures the whole metric token.
@@ -564,8 +563,9 @@ LogRegexExtractor:
   # Each numeric match is an observation. The reader skips captures that float() cannot parse and accepts nan, inf and 1_0.
   pattern: string (required)
 
-  # Select by position (first or last) or value (min or max, first match on ties). first stops matching after one number but still hashes the whole log.
+  # Select by position (first or last) or value (min or max, first match on ties).
   # min and max fail the read on any non-finite match, selected or not.
+  # stdout.log and stderr.log hold only the last attempt's lines, so min, max and first miss values from before a resume.
   select: "last" | "first" | "min" | "max" = "last"
 
 # Requires: the top-level mlflow block.
