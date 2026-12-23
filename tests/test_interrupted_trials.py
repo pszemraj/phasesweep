@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import optuna
 import pytest
@@ -67,7 +68,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject, JsonValue
-from phasesweep.runtime.process import read_attempt_lifecycle
+from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
 from phasesweep.runtime.reaper import read_boot_id
 from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
@@ -1255,6 +1256,43 @@ def test_recovery_preview_names_trial_group_liveness(
             attempts_module._resolve_attempt(record, confirm=True)
         assert ("process group 12345 was stopped" in caplog.text) is should_signal
     assert signalled == ([12345] if should_signal else [])
+
+
+@pytest.mark.parametrize(
+    ("ended_by", "said"), [("cancelled", "was stopped"), ("trainer", "is gone")]
+)
+def test_recovery_says_a_trainer_was_stopped_only_when_its_guardian_recorded_that(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    ended_by: Literal["cancelled", "trainer"],
+    said: str,
+) -> None:
+    """A trainer its guardian cancelled for this pass is a warning; one that had already finished is not."""
+    write_trial_identity(tmp_path, attempt_id="guarded", pid=12345, starttime=1)
+
+    def settle(*_args: object, guardian_completed: Callable[[], bool], **_kwargs: object) -> bool:
+        """Record the guardian's verdict as its exit does, then let the caller read it."""
+        write_attempt_lifecycle(
+            tmp_path,
+            attempt_id="guarded",
+            state="exited",
+            ended_by=ended_by,
+            return_code=0 if ended_by == "trainer" else None,
+            cleanup_confirmed=True,
+            duration_seconds=1.0,
+        )
+        return guardian_completed()
+
+    monkeypatch.setattr(attempts_module, "cleanup_stale_trial_process", settle)
+    record = _AttemptRecord("guarded", tmp_path, tmp_path, "generation", "p", 0)
+
+    with caplog.at_level(logging.INFO):
+        attempts_module._resolve_attempt(record, confirm=True)
+
+    (line,) = [r for r in caplog.records if "process group 12345" in r.getMessage()]
+    assert f"process group 12345 {said}" in line.getMessage()
+    assert line.levelno == (logging.WARNING if ended_by == "cancelled" else logging.INFO)
 
 
 @pytest.mark.parametrize("allocated", [False, True])

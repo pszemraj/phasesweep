@@ -930,15 +930,19 @@ def _resolve_attempt(
 
     def confirm_guardian_exit() -> bool:
         """Read the verified guardian's final verdict before claiming cleanup."""
-        nonlocal guardian_settled
+        nonlocal guardian_settled, terminated
         lifecycle = read_lifecycle()
-        guardian_settled = (
-            lifecycle is not None
-            and lifecycle.state == "exited"
-            and lifecycle.cleanup_confirmed is True
-            and lifecycle.duration_seconds is not None
-        )
-        return guardian_settled
+        if (
+            lifecycle is None
+            or lifecycle.state != "exited"
+            or lifecycle.cleanup_confirmed is not True
+            or lifecycle.duration_seconds is None
+        ):
+            return False
+        guardian_settled = True
+        # The request can find the trainer already finished, which only the guardian knows.
+        terminated = lifecycle.ended_by == "cancelled"
+        return True
 
     def record_termination() -> None:
         """Preserve interruption intent before marking the group for termination."""
