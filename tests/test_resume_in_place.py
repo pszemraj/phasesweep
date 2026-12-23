@@ -18,7 +18,7 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric, Observation, Phase
+from phasesweep.config.models import Constraint, Experiment, Metric, Observation, Phase
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.evidence import _verify_winner_evidence
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trial_dir_for
@@ -35,6 +35,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
 )
+from phasesweep.engine.trial import ExecutedTrial, extract_trial_result, result_verdict
 from phasesweep.engine.trial_dirs import (
     TrialDirectory,
     _expected_trial_dir_name,
@@ -58,12 +59,18 @@ from phasesweep.evidence.evaluation import (
 from phasesweep.evidence.mlflow import observation_id
 from phasesweep.evidence.models import (
     JsonEnvelopeExtractor,
+    JsonEqualsGate,
     JsonExtractor,
     LogRegexExtractor,
     MlflowExtractor,
+    RequiredFileGate,
 )
 from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
+from phasesweep.runtime.process import (
+    ProcessResult,
+    read_attempt_lifecycle,
+    write_attempt_lifecycle,
+)
 from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.tracking import mlflow as mlflow_worker
 from tests.conftest import (
@@ -220,6 +227,54 @@ def test_an_earlier_attempts_unreadable_envelope_leaves_nothing_to_score(tmp_pat
     with pytest.raises(ExtractorError, match="Invalid JSON envelope") as raised:
         _read(ctx, extractor)
     assert not isinstance(raised.value, NothingToScoreError)
+
+
+@pytest.mark.parametrize("absent", ["gate", "constraint"])
+@pytest.mark.parametrize(
+    ("objective", "rewritten", "outcome"),
+    [
+        ("r.json", True, "failure"),
+        ("r.json", False, "interrupted"),
+        ("stdout.log", False, "failure"),
+    ],
+    ids=["own-file", "earlier-file", "own-stream"],
+)
+def test_a_rerun_that_wrote_its_objective_fails_for_other_missing_evidence(
+    tmp_path: Path, objective: str, rewritten: bool, outcome: str, absent: str
+) -> None:
+    """A rerun whose objective is its own trained, so a gated file or a constraint's file it never wrote fails the trial as in a first attempt, even beside a gate met by an earlier attempt's file; a rerun that left the earlier attempt's objective as it was found its training finished and is owed a fresh directory."""
+    extractor = (
+        JsonExtractor(type="json", path="r.json", key="loss")
+        if objective == "r.json"
+        else LogRegexExtractor(
+            type="log_regex", file="stdout.log", pattern=r"x=(?P<value>[0-9.]+)", select="last"
+        )
+    )
+    (tmp_path / "trial").mkdir()
+    for name in ("r.json", "meta.json"):
+        (tmp_path / "trial" / name).write_text('{"loss": 0.1}', encoding="utf-8")
+    trial_dir, ctx = _resumed_context(tmp_path, extractor)
+    (ctx.attempt_dir / "stdout.log").write_text("x=0.1\n", encoding="utf-8")
+    if rewritten:
+        (trial_dir / "r.json").write_text('{"loss": 0.1}', encoding="utf-8")
+    size = Constraint(
+        name="size", max=1, extractor=JsonExtractor(type="json", path="size.json", key="size")
+    )
+    result = extract_trial_result(
+        experiment=make_experiment(
+            metric=Metric(extractor=extractor), constraints=[size] if absent == "constraint" else []
+        ),
+        executed=ExecutedTrial(ctx, ProcessResult(0, False, -1, 1.0)),
+        gates=[
+            JsonEqualsGate(type="json_equals", path="meta.json", key="loss", value=0.1),
+            RequiredFileGate(type="required_file", path="final.pt"),
+        ],
+    )
+    verdict = result_verdict(result)
+    assert verdict is not None and verdict.outcome == outcome
+    missing = "final.pt is missing" if absent == "gate" else "size.json"
+    assert missing in str(verdict.cause)
+    assert ("wrote no result there" in str(verdict.cause)) is (outcome == "interrupted")
 
 
 def test_a_same_size_copy_preserving_mtime_is_fresh(tmp_path: Path) -> None:

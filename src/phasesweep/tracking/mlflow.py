@@ -719,7 +719,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
         restarted during capture, or lacks a required metric, param, tag or history.
     :raises TimeoutError: The run is still not finished when ``timeout_seconds`` runs out.
     :return JsonObject: The capture, plus ``objective_run_id`` naming the run whose history
-        supplied the objective.
+        supplied the objective and ``objective_logged``, whether the bound run logged it at all.
     """
     from phasesweep.evidence.history import merge_attempt_histories
     from phasesweep.evidence.mlflow import history_position, observation_id, select_observation
@@ -884,7 +884,11 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 "params": {key: params[key] for gate in gates for key in gate.params},
                 "tags": {key: tags[key] for key in sorted(tag_keys)},
             }
-            return {**json_object(capture), "objective_run_id": objective_run}
+            return {
+                **json_object(capture),
+                "objective_run_id": objective_run,
+                "objective_logged": not borrowed and objective_key in run.data.metrics,
+            }
         if status in {"FAILED", "KILLED"}:
             raise ValueError(
                 f"MLflow run {binding['run_id']} ended in {status!r}; only finished runs can "

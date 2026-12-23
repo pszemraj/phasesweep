@@ -464,14 +464,14 @@ class EvidenceUnreadableError(ExtractorError):
 
 
 class NothingToScoreError(ExtractorError):
-    """An attempt in a reused directory left nothing to score there; it is owed a fresh directory."""
+    """Evidence is absent from a reused directory; an attempt that wrote no objective of its own there is owed a fresh one."""
 
 
 def _read_failure(ctx: TrialContext, relative: str, exc: BaseException) -> type[ExtractorError]:
     """Choose the extractor error for a value file that gave no value.
 
-    In a reused directory a missing file, or an unparsed one an earlier attempt wrote, leaves
-    nothing to score; anything else fails the trial.
+    In a reused directory a missing file, or an unparsed one an earlier attempt wrote, is absent
+    evidence; anything else fails the trial.
 
     :param TrialContext ctx: The attempt being read.
     :param str relative: Configured trial-relative path of the file.
@@ -565,8 +565,12 @@ class TrialContext:
     # Value paths and file stamps recorded before the attempt ran.
     baseline: EvidenceBaseline | None = field(default=None, compare=False)
     # Configured value paths read so far from a file an earlier attempt of the trial wrote, and
-    # ``wandb:<run id>`` once an earlier attempt's W&B run scored the capture.
+    # ``wandb:<run id>`` or ``mlflow:<run id>`` once an earlier attempt's run supplied the
+    # captured objective.
     earlier_files: list[str] = field(default_factory=list, compare=False)
+    # The attempt's own MLflow run logged the objective, though an earlier run can still hold
+    # the selected point.
+    logged_objective: bool = field(default=False, compare=False)
     # The baseline of the first later launch in a directory another attempt reused, whose stamps
     # say which shared files are still as this attempt left them, or why there is none to read.
     next_launch: EvidenceBaseline | str | None = field(default=None, compare=False)
@@ -1261,6 +1265,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
             deadline=min(stop, deadline) if deadline is not None else stop,
         )
         source_run = retrieved.pop("objective_run_id", None)
+        logged_objective = retrieved.pop("objective_logged", None) is True
         if not isinstance(source_run, str):
             raise ValueError("MLflow capture names no run for its objective.")
         capture = validate_capture(retrieved)
@@ -1281,6 +1286,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
     # the way an earlier attempt's value file does; delivery still goes to the bound run.
     if binding is None or source_run != binding["run_id"]:
         ctx.earlier_files.append(f"mlflow:{source_run}")
+    ctx.logged_objective = logged_objective
     ctx.mlflow_capture = capture, source_run
     return capture, source_run
 
@@ -1375,7 +1381,7 @@ class GateResult:
     deadline_exhausted: bool = False
     # The tracker gave no answer about the evidence this gate reads; never persisted.
     evidence_unreadable: bool = False
-    # The gate's file is missing or unparsed in a reused directory (:class:`NothingToScoreError`).
+    # The gate's evidence is absent from a reused directory (:class:`NothingToScoreError`).
     nothing_to_score: bool = False
 
 

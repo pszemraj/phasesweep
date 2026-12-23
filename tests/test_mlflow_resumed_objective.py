@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
 from phasesweep.evidence.baseline import EvidenceBaseline
 from phasesweep.evidence.evaluation import (
     NothingToScoreError,
@@ -16,14 +17,16 @@ from phasesweep.evidence.evaluation import (
     run_extractor,
 )
 from phasesweep.evidence.mlflow import observation_id
-from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
+from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate, RequiredFileGate
 from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.process import ProcessResult
 from phasesweep.tracking import session
 from phasesweep.tracking.mlflow import _capture
 from tests.tracking_helpers import (
     bind_mlflow_attempt,
     mlflow_binding,
     mlflow_run,
+    native_experiment,
     run_mlflow_worker_in_process,
 )
 
@@ -52,8 +55,8 @@ def _rerun(
     :param list[tuple[int, float]] earlier_steps: The earlier run's objective history.
     :param str run_mode: Ownership of both runs, defaults to ``managed``.
     :param MlflowRequiredGate | None gate: Optional gate in the query, defaults to None.
-    :param dict[str, float] | None own_metrics: What the rerun's own run logged, defaults to
-        nothing.
+    :param dict[str, float] | None own_metrics: What the rerun's own run logged, an ``eval/loss``
+        at step 150, defaults to nothing.
     :param str earlier_status: The earlier run's MLflow status, defaults to ``FINISHED``.
     :param bool empty_newer: Add a newer earlier attempt whose run logged nothing, defaults to
         False.
@@ -106,7 +109,11 @@ def _rerun(
     earlier.data.params = {"lr": "0.1"}
     earlier.data.tags = {**earlier.data.tags, "dataset": "v2"}
     histories = {
-        ("native-id", "eval/loss"): [],
+        ("native-id", "eval/loss"): [
+            SimpleNamespace(value=value, step=150, timestamp=150)
+            for key, value in own.data.metrics.items()
+            if key == "eval/loss"
+        ],
         ("empty", "eval/loss"): [],
         ("stopped", "eval/loss"): [
             SimpleNamespace(value=v, step=s, timestamp=s) for s, v in earlier_steps
@@ -136,6 +143,31 @@ def test_a_rerun_that_logged_other_metrics_but_not_the_objective_is_not_scored_f
     with pytest.raises(NothingToScoreError, match=r"; its trainer logged train/loss\."):
         run_extractor(ctx, _OBJECTIVE)
     assert ctx.earlier_files == []
+
+
+@pytest.mark.parametrize("logged", [True, False], ids=["logged", "empty"])
+def test_a_rerun_that_logged_the_objective_fails_for_a_missing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, logged: bool
+) -> None:
+    """A rerun whose own run logged the objective trained, so a gated file it never wrote fails the trial even when the selected point is the earlier run's; a rerun that logged nothing found its training finished and is owed a fresh directory."""
+    _, ctx = _rerun(
+        tmp_path,
+        monkeypatch,
+        earlier_steps=[(100, 0.25)],
+        own_metrics={"eval/loss": 0.4} if logged else None,
+    )
+    experiment = native_experiment(tmp_path)
+    metric = experiment.metric.model_copy(update={"extractor": _OBJECTIVE})
+    result = extract_trial_result(
+        experiment=experiment.model_copy(update={"metric": metric, "constraints": []}),
+        executed=ExecutedTrial(ctx, ProcessResult(0, False, -1, 1.0)),
+        gates=[RequiredFileGate(type="required_file", path="final.pt")],
+    )
+    assert result.failure_reason == "evidence gates failed: final.pt is missing"
+    assert result.objective_provenance is not None
+    source = result.objective_provenance["source"]
+    assert isinstance(source, dict) and source["run_id"] == "stopped"
+    assert result.nothing_to_score is not logged
 
 
 @pytest.mark.parametrize("unbound", [False, True], ids=["bound-managed", "unbound-trainer"])
