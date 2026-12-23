@@ -333,25 +333,6 @@ class StatusCapture:
         return status
 
 
-def _recorded_winner(payload: object, phase_name: str, experiment_name: str) -> Winner | None:
-    """Decode a winner file outside the publication at best effort, as an unfinished run shows it.
-
-    :param object payload: The parsed winner file, or ``None`` when it is missing or unreadable.
-    :param str phase_name: Phase the winner is exposed under.
-    :param str experiment_name: Experiment whose study must have selected the winner.
-    :return Winner | None: The winner, its metric read under the name it was recorded with, or
-        ``None`` when the file is missing or malformed.
-    """
-    if not isinstance(payload, Mapping):
-        return None
-    try:
-        return _decode_winner(
-            payload, phase_name, experiment_name=experiment_name, metric_name=None
-        )
-    except ValueError:
-        return None
-
-
 def _capture_winners(
     experiment: Experiment,
     publication: PublicationPointer,
@@ -373,10 +354,14 @@ def _capture_winners(
         return validated.winners
     winners: dict[str, Winner] = {}
     for name in phase_names:
-        path = _generation_winner_path(experiment, generation_id, name)
-        winner = _recorded_winner(read_yaml_or_none(path), name, experiment.experiment)
-        if winner is not None:
-            winners[name] = winner
+        payload = read_yaml_or_none(_generation_winner_path(experiment, generation_id, name))
+        if not isinstance(payload, Mapping):
+            continue
+        # An unfinished run shows what it saved, with each metric under the name it was recorded by.
+        with suppress(ValueError):
+            winners[name] = _decode_winner(
+                payload, name, experiment_name=experiment.experiment, metric_name=None
+            )
     return winners
 
 
