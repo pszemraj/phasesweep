@@ -399,11 +399,19 @@ def reusable_studies(
     :param Mapping[str, object] inherited: The parent layer the phase inherits now.
     :param Sequence[optuna.Study] studies: The phase's studies, oldest first.
     :param Sequence[optuna.trial.FrozenTrial] joined: The trials theirs would join, whose
-        environment decides whatever this invocation composes. Defaults to none, which
-        compares with the environment of this invocation, for a caller that launches.
+        environment decides whatever this invocation composes. Defaults to those of the studies
+        under the same inherited values, and without any to the environment of this invocation.
     :return list[optuna.Study]: The studies a launch from here can continue or adopt from.
     """
     values = _inherited_values(phase, inherited)
+    joined = joined or [
+        trial
+        for study in studies
+        if (record := _recorded_identity(study)) is not None
+        and _same_value(_recorded_inheritance(record), values)
+        for trial in study.get_trials(deepcopy=False)
+        if _trainer_seconds(trial) is not None
+    ]
     identity: EnvironmentIdentity | None = None
     reusable = []
     for study in studies:
@@ -430,29 +438,44 @@ def reusable_studies(
 def changed_environment_note(
     experiment: Experiment,
     phase: Phase,
-    inherited: Mapping[str, JsonValue],
+    inherited: Mapping[str, JsonValue] | None,
     others: Sequence[optuna.Study],
+    *,
+    with_step: bool = True,
 ) -> str | None:
-    """Say that only a changed tracked variable keeps a phase from reusing finished trials.
+    """Say that a changed tracked variable keeps a phase from reusing its finished trials.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase, whose addressed study holds no trials yet.
-    :param Mapping[str, JsonValue] inherited: The parent layer it inherits now.
+    :param Mapping[str, JsonValue] | None inherited: The parent layer it inherits now, or
+        ``None`` while an earlier phase has yet to select it.
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :return str | None: The sentence, or ``None`` when no variable stands in the way.
+    :param bool with_step: Whether to name the run that reuses them, defaults to ``True``.
+    :return str | None: What follows ``since``, or ``None`` when no variable stands in the way.
     """
-    identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
+    domain = _domain(phase)
     for study in reversed(others):
-        finished = _finished_trials(study.get_trials(deepcopy=False))
-        if not finished or not _trained_alike(experiment, phase, inherited, study):
+        reusable = [
+            trial
+            for trial in study.get_trials(deepcopy=False)
+            if _trainer_seconds(trial) is not None
+            and taken_from(trial) is None
+            and _draw_params_in_domain(trial.params, domain)
+        ]
+        if not reusable or not (
+            inherited is None or _trained_alike(experiment, phase, inherited, study)
+        ):
             continue
-        change = _environment_difference(identity, finished)
-        if change.named:
-            return (
-                f"starts a new study, since its {plural(len(finished), 'finished trial')} with "
-                f"the same input ran under another trainer environment. {change.description} "
-                f"{_recorded_environment_step(change, 'to reuse them')}."
-            )
+        change = _environment_difference(
+            _environment_identity(experiment, phase.name, require_wandb_online=False), reusable
+        )
+        if not change.named:
+            return None
+        step = f" {_recorded_environment_step(change, 'to reuse them')}." if with_step else ""
+        return (
+            f"its {plural(len(reusable), 'finished trial')} ran under another trainer "
+            f"environment. {change.description}{step}"
+        )
     return None
 
 

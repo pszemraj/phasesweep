@@ -12,6 +12,7 @@ from phasesweep import run_experiment
 from phasesweep.config.composition import effective_inherited
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
@@ -23,6 +24,7 @@ from phasesweep.engine.prune import PruneReadingChangedError, plan_prune
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.reread import _as_trained
 from phasesweep.engine.state import Winner
+from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import make_experiment, write_trainer
@@ -411,6 +413,66 @@ def test_trials_left_alone_under_another_environment_do_not_make_the_new_study_l
     run_experiment(grown)
 
     assert _calls(calls)[before:] == ["last"] * 2
+
+
+@pytest.mark.integration
+def test_a_changed_reading_reuses_the_phases_own_trials_from_any_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A phase's trials under its own inherited values say which environment it has, so an older chain's trials from this shell never look mixed in."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, *gates: RequiredFileGate) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=(0, 1, 2), sampler="grid")
+        last = spec.phases[-1].model_copy(update={"gates": list(gates)})
+        return spec.model_copy(
+            update={
+                "execution": ExecutionContext(inherit_env=["DATA_TAG"]),
+                "phases": [*spec.phases[:-1], last],
+            }
+        )
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    run_experiment(chain(False))
+    monkeypatch.setenv("DATA_TAG", "b")
+    run_experiment(chain(True))
+    before = _calls(calls)
+    gated = chain(True, RequiredFileGate(type="required_file", path="stdout.log"))
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    notice = inspect_status(gated, validate_ledger(gated)).refusals["last"]
+    assert isinstance(notice, PendingRereadNotice) and notice.finished_trials == 3
+    run_experiment(gated, dry_run=True)
+    run_experiment(gated)
+
+    assert _calls(calls) == before
+
+
+@pytest.mark.integration
+def test_the_note_on_a_changed_variable_offers_only_trials_the_run_can_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The dry run names the variable before the inserted phase has a winner. Once the run has taken that winner, its study belongs to this environment and going back is no longer advised."""
+    trainer, _ = _sum_trainer(tmp_path)
+
+    def chain(middle: bool) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=(0, 1, 7), sampler="grid")
+        return spec.model_copy(update={"execution": ExecutionContext(inherit_env=["DATA_TAG"])})
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    run_experiment(chain(False))
+    monkeypatch.setenv("DATA_TAG", "b")
+    # The taken y=7 is no trial another study can adopt.
+    fact = "ts 2 finished trials ran under another trainer environment. Compared with trial"
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(chain(True), dry_run=True)
+        assert fact in caplog.text and "to reuse them" in caplog.text
+        assert "kept if those values stay the same" not in caplog.text
+        caplog.clear()
+        run_experiment(chain(True))
+
+    assert f"starts a new study, since i{fact}" in caplog.text
+    assert "to reuse them" not in caplog.text
 
 
 @pytest.mark.parametrize(

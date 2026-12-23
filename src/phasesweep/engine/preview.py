@@ -292,11 +292,16 @@ def _addressed_study(
         if not siblings:
             return None, None, None
         groups = "; ".join(f"{parent!r} ({', '.join(keys)})" for parent, keys in stand_ins.items())
+        changed = changed_environment_note(experiment, phase, None, siblings)
+        kept = (
+            "Its finished trials are kept if those values stay the same"
+            if changed is None
+            else f"{changed[:1].upper()}{changed[1:]}"
+        )
         log.warning(
             PhaseWarning(
                 phase.name,
-                f"study and launch count depend on the inherited values selected by {groups}. "
-                "Its finished trials are kept if those values stay the same",
+                f"study and launch count depend on the inherited values selected by {groups}. {kept}",
             )
         )
         return None
@@ -331,8 +336,11 @@ def _addressed_study(
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if not trials and not adopts:
         earlier = [other for other in siblings if other.study_name != name]
-        note = changed_environment_note(experiment, phase, inherited, earlier) or new_study_note(
-            experiment, phase, inherited, earlier
+        changed = changed_environment_note(experiment, phase, inherited, earlier)
+        note = (
+            new_study_note(experiment, phase, inherited, earlier)
+            if changed is None
+            else f"starts a new study, since {changed}"
         )
         if note is not None:
             out.notes.append(note)
