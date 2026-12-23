@@ -142,7 +142,6 @@ from phasesweep.engine.trial_dirs import (
 )
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import artifact_path, read_evidence_baseline
-from phasesweep.evidence.models import Gate
 from phasesweep.run_report import progress_line, report
 from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import (
@@ -1216,48 +1215,6 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
     return read
 
 
-def _untested_artifact_gates(
-    candidate: _Candidate, experiment: Experiment, phase: Phase
-) -> tuple[Gate, ...]:
-    """Name the artifact gates a re-read cannot test after pruning.
-
-    :param _Candidate candidate: A kept attempt filling a slot.
-    :param Experiment experiment: The config naming the artifact root.
-    :param Phase phase: The phase under the current reading.
-    :return tuple[Gate, ...]: The gates with no verdict and no artifact to test.
-    """
-    if not candidate.rereads:
-        return ()
-    try:
-        record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
-    except ProcessCleanupUncertainError:
-        return ()
-    # Only a gone directory leaves a gate untested, whether or not a later launch reused it.
-    verdicts = artifact_gate_verdicts(
-        record, gates=phase.gates, measurements=candidate.measurements, reused=False
-    )
-    return () if verdicts is None else verdicts.untested
-
-
-def _uncopied_value_files(
-    candidate: _Candidate, experiment: Experiment, phase: Phase
-) -> tuple[str, ...]:
-    """Name the value files a re-read cannot read after pruning.
-
-    :param _Candidate candidate: A kept attempt filling a slot.
-    :param Experiment experiment: The config whose reading applies.
-    :param Phase phase: The phase under the current reading.
-    :return tuple[str, ...]: The files with no retained copy and no trial directory.
-    """
-    if not candidate.rereads:
-        return ()
-    try:
-        record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
-    except ProcessCleanupUncertainError:
-        return ()
-    return uncopied_value_files(record, experiment)
-
-
 def _evidence_reader(
     experiment: Experiment,
     phase: Phase,
@@ -1447,31 +1404,16 @@ class Adoption:
             apply to this reading.
         :param Phase phase: The phase whose gates apply to this reading.
         """
-        if step.candidate.lent:
+        candidate = step.candidate
+        if candidate.lent:
             self.taken.append(step.row.number)
             return
-        untested = _untested_artifact_gates(step.candidate, experiment, phase)
-        if untested:
-            self.untested += 1
-            for gate in untested:
-                label = f"{gate.type} {artifact_path(gate)}"
-                if label not in self.untested_gates:
-                    self.untested_gates.append(label)
-        unread = _uncopied_value_files(step.candidate, experiment, phase)
-        if unread:
-            self.unread += 1
-            self.unread_files.extend(path for path in unread if path not in self.unread_files)
-        candidate = step.candidate
         if candidate.rereads:
             if not self.rereads:
                 self.readings.clear()
             self.readings.extend(candidate.readings)
-        elif candidate.measured and candidate.recorded is not None and not self.rereads:
-            reading = recorded_reading(candidate.recorded[0])
-            if reading is not None:
-                self.readings.append(reading)
-        if candidate.rereads:
             self.rereads += 1
+            self._count_missing(candidate, experiment, phase)
             producer = candidate.owner.trial
             # A constraint the earlier reading never read rejected nothing under it.
             read = recorded_constraints(producer, experiment)
@@ -1486,10 +1428,39 @@ class Adoption:
             )
         elif candidate.measured:
             self.carried += 1
+            reading = candidate.recorded and recorded_reading(candidate.recorded[0])
+            if reading and not self.rereads:
+                self.readings.append(reading)
         elif candidate.terminal:
             self.failures += 1
         else:
             self.interrupted += 1
+
+    def _count_missing(self, candidate: _Candidate, experiment: Experiment, phase: Phase) -> None:
+        """Count a re-read that needs an artifact or value file gone with the trial directory.
+
+        :param _Candidate candidate: The kept attempt being re-read.
+        :param Experiment experiment: The config whose reading applies.
+        :param Phase phase: The phase whose gates apply to this reading.
+        """
+        try:
+            record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
+        except ProcessCleanupUncertainError:
+            return
+        # Only a gone directory leaves a gate untested, whether or not a later launch reused it.
+        verdicts = artifact_gate_verdicts(
+            record, gates=phase.gates, measurements=candidate.measurements, reused=False
+        )
+        if verdicts is not None and verdicts.untested:
+            self.untested += 1
+            for gate in verdicts.untested:
+                label = f"{gate.type} {artifact_path(gate)}"
+                if label not in self.untested_gates:
+                    self.untested_gates.append(label)
+        unread = uncopied_value_files(record, experiment)
+        if unread:
+            self.unread += 1
+            self.unread_files.extend(path for path in unread if path not in self.unread_files)
 
     def reading_changes(self, reading: JsonObject) -> ReadingChanges:
         """Compare with every earlier reading of the re-read trials, else with those that recorded the carried scores.
