@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -36,8 +38,10 @@ from tests.conftest import (
     cli_refusal_text,
     make_experiment,
     phase_study,
+    phase_trials,
     study_name,
     trial_outcome,
+    write_constant_trainer,
     write_flag_gated_trainer,
     write_trainer,
     write_trial_zero_trainer,
@@ -364,6 +368,37 @@ def _abort_fatally(
     assert abort is not None
     assert abort["policy"] == "unexpected_objective_exception"
     return experiment, calls
+
+
+@pytest.mark.integration
+def test_a_disk_full_at_a_launch_costs_the_phase_no_trial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The disk fills while a trial's files are written, before its trainer starts. The same command then trains every configuration the phase would have, with ``n_trials`` unchanged."""
+    import phasesweep.engine.phase as phase_module
+
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        gpu_policy="none",
+        n_trials=2,
+        sampler={"type": "random", "seed": 7},
+    )
+
+    def disk_full(*args: object, **kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    with monkeypatch.context() as full:
+        full.setattr(phase_module, "prepare_trainer_input", disk_full)
+        with pytest.raises(OSError, match="No space left"):
+            run_experiment(experiment)
+    [unlaunched] = phase_trials(experiment)
+
+    run_experiment(experiment)
+
+    trained = [trial for trial in phase_trials(experiment) if trial.value is not None]
+    assert len(trained) == 2
+    assert trained[0].params == unlaunched.params
 
 
 @pytest.mark.integration
