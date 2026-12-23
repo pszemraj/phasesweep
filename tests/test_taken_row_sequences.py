@@ -67,15 +67,18 @@ def test_a_running_launch_beside_a_take_reads_as_running(tmp_path: Path) -> None
 def test_a_refused_environment_adds_no_take_to_the_childs_study(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The child started under another value of a tracked variable than its parent. A run under the parent's value is refused before it takes the parent's winner, so the child's value still continues its study."""
+    """The child trained under another value of a tracked variable than its parent, and its grid then gains the cell the parent measured. A run under the parent's value is refused before it takes that result, so one ranking never holds both values and the child's value still continues its study."""
     trainer, launches = write_xy_trainer(tmp_path)
     tracked = ExecutionContext(inherit_env=["TAKE_PROBE"])
 
-    def experiment(n_trials: int, *, parent_only: bool = False) -> Experiment:
+    def experiment(*cells: int, parent_only: bool = False) -> Experiment:
         return parent_child_experiment(
             tmp_path,
             trainer,
-            child={"n_trials": n_trials, "allow_partial_grid": True},
+            child={
+                "n_trials": len(cells),
+                "search_space": {"y": {"type": "categorical", "choices": [*cells]}},
+            },
             parent_only=parent_only,
             execution=tracked,
         )
@@ -88,53 +91,19 @@ def test_a_refused_environment_adds_no_take_to_the_childs_study(
 
     monkeypatch.setenv("TAKE_PROBE", "parent")
     with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
-        run_experiment(experiment(2))
+        run_experiment(experiment(1, 0))
 
-    assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in phase_trials(experiment(2), "c")] == before
+    after = [row.user_attrs[ATTEMPT_ID_ATTR] for row in phase_trials(experiment(1, 0), "c")]
+    assert after == before
     monkeypatch.setenv("TAKE_PROBE", "child")
-    run_experiment(experiment(2))
+    run_experiment(experiment(1, 0))
     assert count_launches(launches) == 3 + 2
 
 
-def test_a_take_never_mixes_two_environments_across_a_reading_change(
+def test_an_accepted_partial_child_keeps_its_parents_configuration_through_every_edit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The child trained one cell under another value than its parent. A metric change addresses a new study, still empty, so the run judges the child's kept trial as well and is refused under the parent's value instead of ranking the two values together."""
-    trainer, launches = write_launching_trainer(
-        tmp_path,
-        """
-        loss = args.y + (5 if os.environ["TAKE_PROBE"] == "parent" else 0)
-        out.write_text(json.dumps({"loss": loss, "loss2": 2 * loss}))
-        """,
-    )
-
-    def experiment(n_trials: int, key: str, *, parent_only: bool = False) -> Experiment:
-        return parent_child_experiment(
-            tmp_path,
-            trainer,
-            parent={**_ONE_CELL, "n_trials": 1},
-            child={"n_trials": n_trials, "allow_partial_grid": True},
-            key=key,
-            parent_only=parent_only,
-            execution=ExecutionContext(inherit_env=["TAKE_PROBE"]),
-        )
-
-    monkeypatch.setenv("TAKE_PROBE", "parent")
-    run_experiment(experiment(1, "loss", parent_only=True))
-    monkeypatch.setenv("TAKE_PROBE", "child")
-    run_experiment(experiment(1, "loss"))
-    monkeypatch.setenv("TAKE_PROBE", "parent")
-
-    with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
-        run_experiment(experiment(2, "loss2"))
-
-    assert count_launches(launches) == 2
-
-
-def test_an_accepted_partial_child_replays_beside_the_take_of_a_new_parent_winner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The child's timed-out grid was accepted with one cell cut and one never drawn. A new metric picks the parent's other trial, whose take stands for the earlier one, so the partial result replays without a launch and an unchanged config replays again."""
+    """The child's timed-out grid was accepted with one cell cut and one never drawn. A new metric picks the parent's other trial, whose take stands for the earlier one, so the partial result replays without a launch and an unchanged config replays again. Under a gate the parent lacks the child trains that configuration itself instead of publishing without it."""
     started = tmp_path / "started"
     trainer, launches = write_launching_trainer(
         tmp_path,
@@ -146,12 +115,13 @@ def test_an_accepted_partial_child_replays_beside_the_take_of_a_new_parent_winne
         """,
     )
 
-    def experiment(key: str) -> Experiment:
+    def experiment(key: str, *gates: JsonObject) -> Experiment:
         return parent_child_experiment(
             tmp_path,
             trainer,
             parent={**_ONE_CELL, "n_trials": 2, "sampler": {"type": "random", "seed": 0}},
             child={
+                "gates": list(gates),
                 "n_trials": 4,
                 "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
                 "timeout_seconds_per_phase": 60.0,
@@ -169,8 +139,10 @@ def test_an_accepted_partial_child_replays_beside_the_take_of_a_new_parent_winne
         winners = run_experiment(experiment("loss2"))
         assert winners["p"].trial_number == 1
         assert winners["c"].attempt_id == winners["p"].attempt_id
-
     assert count_launches(launches) == 4
+
+    gated = run_experiment(experiment("loss", {"type": "required_file", "path": "r.json"}))
+    assert gated["c"].params == first["c"].params == {"y": 0}
 
 
 def test_a_metric_goal_change_previews_a_taken_row_as_the_run_reads_it(tmp_path: Path) -> None:

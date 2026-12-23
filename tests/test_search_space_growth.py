@@ -37,14 +37,16 @@ from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     RERUN_OF_ATTR,
+    Winner,
     _recorded_identity,
 )
 from phasesweep.evidence.models import LogRegexExtractor
-from phasesweep.runtime.json import dump_json
+from phasesweep.runtime.json import JsonObject, dump_json
 from tests.conftest import (
     addressed_phase_study,
     fingerprint_refusal,
     make_experiment,
+    parent_child_experiment,
     phase_study,
     phase_trials,
     write_trainer,
@@ -164,6 +166,56 @@ def _stamped(phase: Phase, *, trials: int = 1) -> optuna.Study:
     _verify_fingerprint(study, make_experiment(phases=[phase]), phase, {})
     study.optimize(lambda trial: float(len(_suggest_all(trial, phase))), n_trials=trials)
     return study
+
+
+def _child_draws(baseline: int, *grids: list[int], repeats: JsonObject) -> list[dict[str, object]]:
+    """List the draws of a child phase that inherits ``y`` at ``baseline`` and searches each of ``grids`` whole, in turn, under ``repeats``."""
+    study = optuna.create_study()
+    for cells in grids:
+        space: JsonObject = {"y": {"type": "categorical", "choices": [*cells]}}
+        experiment = parent_child_experiment(
+            Path("unused"),
+            Path("unused"),
+            child={
+                **repeats,
+                "n_trials": len(cells) * (2 if repeats else 1),
+                "search_space": space,
+            },
+            trainer_config={"y": baseline},
+        )
+        phase = experiment.phase("c")
+        winner = Winner(trial_number=0, params={"x": 2}, effective_overrides={"x": 2}, metric=0.5)
+        _verify_fingerprint(study, experiment, phase, {"p": winner})
+        study.sampler = _build_sampler(phase.sampler, phase.search_space, repeats=phase.repeats)
+        for _ in range(phase.n_trials - len(study.trials)):
+            trial = study.ask()
+            study.tell(trial, len(_suggest_all(trial, phase)))
+    return [trial.params for trial in study.trials]
+
+
+@pytest.mark.parametrize(
+    "repeats",
+    [{}, {"repeats": {"key": "seed", "values": [1, 2]}}],
+    ids=["plain", "repeats"],
+)
+@pytest.mark.parametrize(
+    ("grids", "drawn"),
+    [([[0, 1, 2, 3]], 0), ([[1, 2, 3], [1, 2, 3, 0, 4, 5]], 3)],
+    ids=["new-grid", "grown-grid"],
+)
+def test_a_child_grid_draws_the_configuration_it_inherits_first(
+    grids: list[list[int]], drawn: int, repeats: JsonObject
+) -> None:
+    """The configuration a child inherits comes first in its grid, or first among the cells a grown grid has yet to draw, with its whole repeat group. The other cells keep the seeded shuffle, which is the whole order of a grid without that configuration."""
+    shuffled = _child_draws(9, *grids, repeats=repeats)
+    before = drawn * (2 if repeats else 1)
+    assert shuffled[before]["y"] != 0
+
+    inheriting = _child_draws(0, *grids, repeats=repeats)
+
+    start = [draw for draw in shuffled if draw["y"] == 0]
+    others = [draw for draw in shuffled[before:] if draw["y"] != 0]
+    assert inheriting == [*shuffled[:before], *start, *others]
 
 
 @pytest.mark.integration

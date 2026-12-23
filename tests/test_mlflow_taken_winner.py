@@ -263,20 +263,17 @@ def test_a_reading_resolves_the_taken_row_to_the_parents_attempt(
 def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Another trial of the parent's configuration scores better, and a stop right after the child takes it leaves the parent's publication ending before that trial. A run from the child publishes the parent's earlier winner beside the child's newer one, whose run gets the child's winner artifact and the winner tag and keeps its own trial number."""
+    """The parent alone is published, then another trial of its configuration scores better and a stop right after the child takes it leaves that publication ending before the trial. A run from the child publishes the parent's earlier winner beside the child's newer one, whose run gets the child's winner artifact and the winner tag and keeps its own trial number."""
     chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
     config = chain.model_dump(mode="json", exclude_unset=True)
-    cells = {"depth": ("model.depth", 2), "rate": ("optimizer.rate", 0)}
-    for phase in config["phases"]:
-        key, value = cells[phase["name"]]
-        phase |= {
-            "n_trials": 1,
-            "sampler": {"type": "random", "seed": 0},
-            "search_space": {key: {"type": "categorical", "choices": [value]}},
-        }
-    earlier, first = _published(Experiment.model_validate(config))
-    for phase in config["phases"]:
-        phase["n_trials"] = 2
+    parent = config["phases"][0]
+    parent |= {
+        "n_trials": 1,
+        "sampler": {"type": "random", "seed": 0},
+        "search_space": {"model.depth": {"type": "categorical", "choices": [2]}},
+    }
+    earlier, first = _published(Experiment.model_validate({**config, "phases": [parent]}))
+    parent["n_trials"] = 2
     experiment = Experiment.model_validate(config)
     respond, adopt = session.request_operation, phase_ops.adopt_kept_attempts
 
@@ -319,6 +316,7 @@ def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
     assert publication.sync_tracking(experiment)["pending"] == 0
     assert winners["depth"].attempt_id == earlier["depth"].attempt_id
     assert winners["rate"].metric == _PARENT_LOSS / 2
+    assert str(winners["rate"].trial_dir).startswith("depth/")
     run = _shown(uploads)[f"run-{winners['rate'].attempt_id}"]
     assert "winner-rate" in run.artifacts
     assert run.tags["phasesweep.winner"] == "true"

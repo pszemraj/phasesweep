@@ -658,6 +658,8 @@ def test_rebuilt_winner_references_keep_the_generation_graph(tmp_path, monkeypat
     """Sync rebuilds an older generation from its own phase plan and lineage, not today's."""
     config, _uploads = remote_mlflow_example(tmp_path, monkeypatch)
     config["storage"] = f"journal:///{tmp_path}/study.journal"
+    # Without depth's rate in its grid, the rate phase trains every cell and its winner has its own run.
+    config["phases"][1]["search_space"]["optimizer.rate"]["choices"] = [3, 6]
     if edit == "rewire":
         config["phases"][1]["inherits"] = []
     _fail_mirror(monkeypatch, "intent")
@@ -682,9 +684,7 @@ def test_rebuilt_winner_references_keep_the_generation_graph(tmp_path, monkeypat
         # Extending a finished experiment reuses its studies and publishes anew.
         assert list(run_experiment(edited)) == ["depth", "rate", "momentum"]
 
-    # The generation's rate phase takes depth's winner at its base rate only when it inherits it.
-    delivered = 6 if edit == "append" else 7
-    assert publication.sync_tracking(edited, generation) == {"pending": 0, "delivered": delivered}
+    assert publication.sync_tracking(edited, generation) == {"pending": 0, "delivered": 7}
     delivery = tracking_root(edited) / generation / "delivery"
     assert sorted(path.name for path in delivery.glob("[!a]*.json")) == [
         "generation.json",

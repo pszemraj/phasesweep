@@ -254,7 +254,7 @@ def test_a_grid_that_draws_the_inherited_number_as_another_type_names_both_spell
         "the number the same way in both."
     )
     if space["type"] != "categorical":
-        phases[1] |= {"sampler": {"type": "tpe", "seed": 0}, "allow_partial_grid": False}
+        phases[1] |= {"sampler": {"type": "random", "seed": 0}, "allow_partial_grid": False}
         assert _warnings(tmp_path, trainer_config={"lr": baseline}, phases=phases) == []
 
 

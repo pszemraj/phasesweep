@@ -91,8 +91,7 @@ def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(
 def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> None:
     """A child that took the parent's x=2 row and aborted on its other cell publishes nothing; with the parent's grid grown and not run, prune keeps x=2's directory and the child's failed one, and deletes the parent's x=1."""
     trainer, launches = write_xy_trainer(tmp_path, fail_y=1.0)
-    # Seeded so the taken cell comes first and is written before the other cell aborts.
-    child: JsonObject = {"max_consecutive_failures": 1, "sampler": {"type": "grid", "seed": 1}}
+    child: JsonObject = {"max_consecutive_failures": 1}
     first = parent_child_experiment(tmp_path, trainer, parent=_TWO_CELLS, child=child)
     with pytest.raises(PhaseTrialsFailedError):
         run_experiment(first)
