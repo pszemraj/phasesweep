@@ -37,8 +37,8 @@ def _required_trial_environment(name: str) -> str:
     value = os.environ.get(name)
     if not value:
         raise RuntimeError(
-            f"report_objective() requires {name}; call it from a PhaseSweep trial "
-            "using a json_envelope metric extractor."
+            f"report_objective() needs {name}, which PhaseSweep sets in a trial whose "
+            "metric.extractor is json_envelope."
         )
     return value
 
@@ -108,10 +108,7 @@ def report_objective(
     """
     number = number_or_none(value, real_scalar=True)
     if number is None:
-        raise ValueError(
-            f"value must be a real number, got {value!r}; convert a 0-D tensor or array "
-            "with .item() or float()."
-        )
+        raise ValueError(f"value must be a real number, got {value!r}.")
     try:
         numeric_value = float(number)
     except OverflowError:
