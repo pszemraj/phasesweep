@@ -345,8 +345,8 @@ def test_dropping_a_value_refuses_and_names_it(tmp_path: Path) -> None:
         "[0.0001,0.001,0.003,0.01]."
     )
     assert caught.value.remediation == (
-        "Keep the recorded values and only add new ones to continue this study, or give the phase "
-        "a new `name`."
+        "Keep the recorded values and only add new ones to continue this study, or train the phase "
+        "again under a new `name`."
     )
     assert len(_calls(calls)) == len(_ORIGINAL)
     assert _recorded_identity(phase_study(original)) == recorded

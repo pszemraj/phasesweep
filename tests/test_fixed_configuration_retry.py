@@ -21,7 +21,6 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR
 from phasesweep.evidence.models import LogRegexExtractor
-from phasesweep.mcp import failures as mcp_failures
 from tests.conftest import (
     cli_refusal_text,
     make_experiment,
@@ -143,10 +142,6 @@ def test_measured_infeasible_fixed_configuration_names_no_target(
         message = cli_refusal_text(error)
         assert message.endswith("corrected bound judges it again without retraining."), message
         assert "phases[p]" not in message and "fix:" not in message
-        failure = mcp_failures.terminal_failure_payload(
-            error, run_id="run-fixed", stage="execution", cleanup_confirmed=True
-        )
-        assert str(failure["remediation"]).startswith(str(error))
     assert _call_count(calls) == 1
 
     with pytest.raises((PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError)):

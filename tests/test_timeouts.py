@@ -336,7 +336,9 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
             publication=usable_publication(current),
             studies=None,
         )
-    assert refused.value.remediation == "Run with `--from-phase p`."
+    assert refused.value.remediation == (
+        "Run with `--from-phase p`; with `storage: null` it trains again."
+    )
 
 
 @pytest.mark.integration

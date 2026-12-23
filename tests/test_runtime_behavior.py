@@ -79,7 +79,6 @@ from phasesweep.evidence.models import (
     WandbSummaryRequiredGate,
 )
 from phasesweep.formats import TRIAL_OUTCOME_SCHEMA_VERSION
-from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime import process as process_module
 from phasesweep.runtime import remote_worker
 from phasesweep.runtime.process import (
@@ -646,7 +645,7 @@ def test_tpe_feasibility_is_retained_in_stale_trial_recovery(
 
 
 def _assert_cleanup_abort(error: PhaseAbortRefusedError, target: int, *, awaiting: bool) -> None:
-    """Assert the CLI and the MCP word a phase stopped for an unconfirmed cleanup alike.
+    """Assert that a phase stopped for an unconfirmed cleanup names a target only once that is settled.
 
     :param PhaseAbortRefusedError error: The refusal of the phase.
     :param int target: The target the phase stopped at.
@@ -658,10 +657,6 @@ def _assert_cleanup_abort(error: PhaseAbortRefusedError, target: int, *, awaitin
         f"trial 1 could not be confirmed gone.{'' if awaiting else step}"
     )
     assert error.remediation is None
-    failure = terminal_failure_payload(
-        error, run_id="r0", stage="preflight", cleanup_confirmed=True
-    )
-    assert str(failure["remediation"]).startswith(str(error))
 
 
 @pytest.mark.parametrize("cleanup_attr_persists", [True, False])

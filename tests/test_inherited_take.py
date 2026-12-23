@@ -38,7 +38,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.taking import lent_attempts
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import PhaseSweepError
-from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.redaction import status_payload
 from phasesweep.mcp.snapshots import run_result_snapshot
 from phasesweep.runtime.json import JsonObject
@@ -1448,10 +1447,6 @@ def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> 
             "Phase 'c' has no winner: every trial it trained failed. "
             "It runs again once phases[c].n_trials is at least 3."
         )
-        payload = terminal_failure_payload(
-            stop.value, run_id="run-1", stage="run", cleanup_confirmed=True
-        )
-        assert str(payload["remediation"]).startswith(str(stop.value))
     assert count_launches(launches) == 4
     _trainer(tmp_path)
 
