@@ -920,9 +920,12 @@ def _resolve_attempt(
         elif action == "refuse":
             report(f"process group {identity.pgid} cannot be checked")
         else:
+            # Only a live guardian records how its trainer ends, and only a RUNNING trial, which
+            # has an interruption to record, still waits for a result.
+            kept = action == "guardian" and before_terminate is not None
             report(
                 f"its processes are still running (process group {identity.pgid}); "
-                "--confirm stops them"
+                f"--confirm stops them{', but its result is kept if it finishes first' * kept}"
             )
         return
     terminated = False

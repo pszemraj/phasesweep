@@ -11,6 +11,7 @@ from pathlib import Path
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, sampler_search_space
+from phasesweep.engine.cleanup import stale_running_notice
 from phasesweep.engine.code_state import CodeStateGroup, patch_path
 from phasesweep.engine.paths import TRIALS_CSV_FILENAME
 from phasesweep.engine.read import (
@@ -496,11 +497,7 @@ def activity_comment(experiment: str, running: int | None, width: int | None) ->
             "are as of this read."
         )
     else:
-        verb, trainers = ("is", "its trainer") if running == 1 else ("are", "their trainers")
-        text = (
-            f"No run is active; {plural(running, 'trial')} {verb} recorded RUNNING; the next run "
-            f"stops {trainers} if still running."
-        )
+        text = f"No run is active; {stale_running_notice(running)}"
     if width is None:
         return f"# {text}"
     return "\n".join(wrap(text, width, indent="# ", subsequent_indent="# "))

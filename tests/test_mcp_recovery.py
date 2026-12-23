@@ -329,6 +329,28 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
     assert store.launch_inventory() == ([], set())
 
 
+def test_a_recovery_preview_waits_for_another_process_as_its_confirmation_does(
+    tmp_path: Path,
+) -> None:
+    """While another sweep holds the experiment, the trials on record are its own, so the preview refuses with the confirmed pass's exit status instead of offering to stop them."""
+    config, _app, registry, store = side_effect_app(tmp_path)
+    reg = registry.get("srv")
+    stage_dead_run(store, "srv-dead", config, reg.id, cleanup_uncertain=True, claimed=True)
+    write_launched_stale_trial(config, generation_id="srv-later-run")
+
+    with _experiment_lock(reg.experiment):
+        preview, confirmed = (
+            recover_run_cli(registry.state_dir, "srv-dead", confirm=confirm)
+            for confirm in (False, True)
+        )
+
+    assert preview.exit_code == confirmed.exit_code == 75
+    assert preview.output == (
+        "phasesweep: Another phasesweep process is using experiment 'srv'; recovery can start "
+        "once it ends.\n"
+    )
+
+
 def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

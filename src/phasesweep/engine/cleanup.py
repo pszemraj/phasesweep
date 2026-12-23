@@ -39,6 +39,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     as_sentence,
 )
+from phasesweep.runtime.terminal import plural
 
 _RUNNING = optuna.trial.TrialState.RUNNING
 
@@ -55,6 +56,24 @@ def unread_result_refusal(phase_name: str, unable: str, *, active: bool) -> Phas
     return PhaseSweepError(
         f"Phase {phase_name!r} has a finished trial whose result no run has read yet, so {unable}.",
         action=OperatorAction.RETRY if active else OperatorAction.RUN_RECOVER_RUN,
+    )
+
+
+def stale_running_notice(running: int) -> str:
+    """Say what the next run does with trials recorded RUNNING that no active run owns.
+
+    A trainer that ends after its run keeps its result only if its guardian outlived the run too,
+    which a count from the ledger does not show, so the notice says "can".
+
+    :param int running: How many trials are recorded RUNNING.
+    :return str: Two sentences.
+    """
+    one = running == 1
+    trainer, its = ("trainer", "its") if one else ("trainers", "their")
+    return (
+        f"{plural(running, 'trial')} {'is' if one else 'are'} recorded RUNNING; the next run stops "
+        f"{its} {trainer} if still running. Waiting for the {trainer} to finish can keep {its} "
+        f"{'result' if one else 'results'}."
     )
 
 

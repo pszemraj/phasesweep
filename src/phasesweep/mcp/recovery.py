@@ -26,7 +26,11 @@ from phasesweep.engine.ledger import (
     repair_incomplete_journal_record,
     validate_ledger,
 )
-from phasesweep.engine.locking import _experiment_lock, unreachable_launch_path
+from phasesweep.engine.locking import (
+    _experiment_lock,
+    experiment_is_busy,
+    unreachable_launch_path,
+)
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
@@ -256,6 +260,14 @@ def recover_run(
     )
     transition_lock = store.transition_lock(handle) if confirm else contextlib.nullcontext()
     try:
+        if not confirm and tree_stands and experiment_is_busy(config):
+            # The attempts the tree records now are the other process's, which a confirmed pass
+            # never touches: it is refused at the lock.
+            raise RunRecoveryError(
+                f"Another phasesweep process is using experiment {config.experiment!r}; recovery "
+                "can start once it ends.",
+                action=OperatorAction.RETRY,
+            )
         with signals, recovery_lock, transition_lock:
             if confirm:
                 # The lock is held from this recheck through every signal and write below.

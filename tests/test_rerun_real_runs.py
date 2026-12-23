@@ -423,7 +423,7 @@ def test_a_lowered_target_counts_only_the_reruns_it_launches(
 
 _NO_RUN_ACTIVE = (
     "No run is active; 1 trial is recorded RUNNING; the next run stops its trainer if still "
-    "running."
+    "running. Waiting for the trainer to finish can keep its result."
 )
 _RUN_ACTIVE = (
     "Another phasesweep process is using experiment 't'; counts and winners are as of this read."

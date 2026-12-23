@@ -88,7 +88,8 @@ _STATE = optuna.trial.TrialState
 _OUTCOME = {_STATE.COMPLETE: "success", _STATE.FAIL: "failure"}
 
 _RUNNING_WARNING = (
-    "{name}  warning: 1 trial is recorded RUNNING; the next run stops its trainer if still running."
+    "{name}  warning: 1 trial is recorded RUNNING; the next run stops its trainer if still "
+    "running. Waiting for the trainer to finish can keep its result."
 )
 
 _UNREAD = (

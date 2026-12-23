@@ -29,7 +29,11 @@ from phasesweep.engine.artifact_roots import (
     _check_study_artifact_root,
     refuse_copy_sharing_original,
 )
-from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
+from phasesweep.engine.cleanup import (
+    project_stale_trials,
+    stale_running_notice,
+    unread_result_refusal,
+)
 from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
@@ -477,14 +481,7 @@ def _preview_phase(
         resume = resumed
     out.study = study_name
     if running:
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                f"{plural(running, 'trial')} {'is' if running == 1 else 'are'} recorded RUNNING; "
-                f"the next run stops {'its trainer' if running == 1 else 'their trainers'} if "
-                "still running.",
-            )
-        )
+        log.warning(PhaseWarning(phase.name, stale_running_notice(running)))
     if remaining == 0:
         out.verdict = _nothing_to_run(phase, study, finished, partial=False)
         if study is None or resume is None:

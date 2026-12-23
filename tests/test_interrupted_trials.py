@@ -33,6 +33,7 @@ from phasesweep.engine.attempts import (
     _record_stale_trial_outcome,
     _stale_trial_settlement,
 )
+from phasesweep.engine.cleanup import RecoveryPass
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -75,6 +76,7 @@ from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.terminal import REPORT_LOGGER
 from tests.conftest import (
     add_synthetic_trial,
+    addressed_phase_study,
     make_experiment,
     phase_trials,
     trial_outcome,
@@ -445,12 +447,22 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
         process._unregister(pgid)
 
 
+def _recovery_preview(experiment: Experiment) -> str:
+    """Return the one line a recovery preview prints for the phase's stale trial."""
+    recovery = RecoveryPass(experiment, confirm=False)
+    recovery.registry()
+    recovery.settle("p", addressed_phase_study(experiment))
+    assert recovery.report.inspection_messages is not None
+    (line,) = recovery.report.inspection_messages.values()
+    return line
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("completed", [True, False], ids=["finished", "running"])
 def test_completed_orphan_evidence_survives_runner_sigkill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, completed: bool
 ) -> None:
-    """A hard runner exit lets a finished trainer keep its result and reruns live work once."""
+    """A hard runner exit lets a finished trainer keep its result, as the recovery preview says while its guardian lives to record the exit, and reruns live work once."""
     release = tmp_path / "release"
     started = tmp_path / "started"
     launches = tmp_path / "launches"
@@ -500,6 +512,11 @@ def test_completed_orphan_evidence_survives_runner_sigkill(
             )
             runner.kill()
             runner.wait(timeout=5)
+            state = f"its processes are still running (process group {identity.pgid})"
+            stops = f"Trial 0 of phase 'p': {state}; --confirm stops them"
+            assert _recovery_preview(experiment) == (
+                f"{stops}, but its result is kept if it finishes first."
+            )
             if completed:
                 release.touch()
                 deadline = time.monotonic() + 10
@@ -518,6 +535,7 @@ def test_completed_orphan_evidence_survives_runner_sigkill(
                 while reaper.is_same_live_process(guardian_pid, identity.guardian_starttime):
                     assert time.monotonic() < deadline, "guardian still owns cleanup"
                     time.sleep(0.02)
+                assert _recovery_preview(experiment) == f"{stops}."
                 original_intent = attempts_module._record_recovery_interruption
 
                 def stop_at_intent(study: optuna.Study, stale: optuna.trial.FrozenTrial) -> None:
