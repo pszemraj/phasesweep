@@ -33,26 +33,16 @@ def test_mcp_lock_access_failure_has_operator_remediation() -> None:
     assert "/private/host/locks" not in str(failure)
 
 
-def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
+def test_hardware_nvidia_smi_cannot_list_refuses_all_but_a_cpu_phase(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unreadable mocked CUDA hardware says to fix nvidia-smi or rerun from a host shell, on any host.
-
-    The deliberate CPU opt-out stays ``gpu_policy: none``, which this refusal no longer names.
-    """
+    """Unreadable mocked CUDA hardware refuses a phase that needs GPU leases, while ``gpu_policy: none`` runs without one."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
-    with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs") as failure:
+    with pytest.raises(GpuConfigurationError, match="lists no GPU here, but the driver"):
         GpuPool.for_phase(make_experiment().phases[0])
-
-    step = failure.value.remediation
-    assert step.startswith("Fix nvidia-smi.")
-    assert "sandboxed shell" in step
-    assert "host shell with GPU access" in step
-    assert "sandboxed shell" not in str(failure.value)
-    assert "gpu_policy" not in str(failure.value) + step
 
     cpu = make_experiment(gpu_policy="none").phases[0]
     with GpuPool.for_phase(cpu).acquire() as assignment:

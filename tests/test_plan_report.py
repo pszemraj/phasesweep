@@ -61,13 +61,10 @@ def test_validate_and_the_dry_run_show_the_gpu_pool_s_messages_under_each_phase(
     )
     warning = (
         "warning: Ambient CUDA_VISIBLE_DEVICES='0,-1' cannot be resolved: "
-        "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens. "
+        "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with other entries. "
         "Trials get CUDA_VISIBLE_DEVICES=''."
     )
-    note = (
-        "CUDA_VISIBLE_DEVICES exposes no devices; phase will pin CUDA_VISIBLE_DEVICES='' in "
-        "trial environments without GPU host locks."
-    )
+    note = "CUDA_VISIBLE_DEVICES='' hides every GPU from the trials."
 
     assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 0
     captured = capsys.readouterr()

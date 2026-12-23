@@ -63,12 +63,10 @@ def test_gpu_pool_fails_on_missing_gpus_parallel(monkeypatch):
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     with pytest.raises(GpuConfigurationError) as refused:
         GpuPool.for_phase(make_experiment(n_jobs=4).phases[0])
-    # Explicit gpu_ids are checked against the same empty inventory, so the one way out is
-    # the opt-in.
-    assert str(refused.value) == "n_jobs=4 but no GPUs detected."
-    assert refused.value.remediation == (
-        "Set allow_no_gpu_isolation: true for a CPU-only parallel sweep."
+    assert str(refused.value) == (
+        "n_jobs=4 needs a GPU or allow_no_gpu_isolation: true, and no GPU was found."
     )
+    assert refused.value.remediation is None
 
 
 def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeypatch) -> None:
@@ -160,8 +158,10 @@ def test_cuda_discovery_fails_when_nvidia_smi_is_broken_on_gpu_host(
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_indices", lambda: [])
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
-    with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs.*no GPU locks"):
+    with pytest.raises(GpuConfigurationError) as refused:
         GpuPool.for_phase(make_experiment().phases[0])
+    assert str(refused.value) == "nvidia-smi lists no GPU here, but the driver reports one."
+    assert refused.value.remediation is None
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
         pool = GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
@@ -197,7 +197,8 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
         GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
 
     assert f"Ambient CUDA_VISIBLE_DEVICES={ambient!r}" in str(refused.value)
-    assert ("nvidia-smi reported no GPU indices" in str(refused.value)) is (not inventory)
+    assert ("nvidia-smi lists no GPU" in str(refused.value)) is (not inventory)
+    assert refused.value.remediation is None
     failure = terminal_failure_payload(
         refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
@@ -206,7 +207,6 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
         if inventory
         else "host shell with GPU access"
     )
-    assert step.casefold() in refused.value.remediation.casefold()
     assert step in failure["remediation"]
     assert "allow_no_gpu_isolation" not in failure["remediation"]
     assert repr(ambient) not in failure["remediation"]
@@ -242,9 +242,11 @@ def test_configured_cuda_visibility_overrides_ambient_for_pool(monkeypatch) -> N
 @pytest.mark.parametrize(
     ("entry", "error"),
     [
-        pytest.param("GPU-32ad40d6-019f-386a-321d-3901216c78ad", "are not GPU indices", id="uuid"),
-        pytest.param("03", "are not GPU indices", id="other-spelling"),
-        pytest.param("\u0660", "are not GPU indices", id="non-ascii-digit"),
+        pytest.param(
+            "GPU-32ad40d6-019f-386a-321d-3901216c78ad", "are not nvidia-smi indices", id="uuid"
+        ),
+        pytest.param("03", "are not nvidia-smi indices", id="other-spelling"),
+        pytest.param("\u0660", "are not nvidia-smi indices", id="non-ascii-digit"),
         pytest.param("16", "not in the nvidia-smi inventory", id="absent"),
         pytest.param(",0", "empty", id="leading-empty"),
         pytest.param("0,,1", "empty", id="empty-between-indices"),
@@ -274,7 +276,7 @@ def test_unresolved_ambient_mask_is_not_an_explicit_cpu_opt_in(
     """A stale shell setting cannot authorize parallel CPU trials without isolation."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setattr(gpu, "_detect_gpu_indices", lambda: [])
-    with pytest.raises(GpuConfigurationError, match="n_jobs=2 but no GPUs detected"):
+    with pytest.raises(GpuConfigurationError, match="n_jobs=2 needs a GPU or allow_no_gpu"):
         GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])
     pool = GpuPool.for_phase(make_experiment(n_jobs=2, allow_no_gpu_isolation=True).phases[0])
     with pool.acquire() as assignment:
@@ -377,7 +379,7 @@ def test_gpu_lease_survives_orchestrator_hard_exit(tmp_path, monkeypatch) -> Non
 
         competitor = GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
         with (
-            pytest.raises(GpuLeaseTimeoutError, match="Wallclock deadline"),
+            pytest.raises(GpuLeaseTimeoutError, match="stopped at the phase or run deadline"),
             competitor.acquire(deadline=time.monotonic() + 0.1),
         ):
             pass

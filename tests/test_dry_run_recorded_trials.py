@@ -476,7 +476,7 @@ def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
 
     err = capsys.readouterr().err
-    refusal = err.index("phasesweep: nvidia-smi reported no GPU indices to validate ['7']")
+    refusal = err.index("phasesweep: nvidia-smi lists no GPU, so ['7'] cannot be checked.")
     assert err.index(_LEDGER_REFUSED) < refusal
     assert err.count(_LEDGER_REFUSED) == 1
     assert err.index("argparse passes booleans") < refusal

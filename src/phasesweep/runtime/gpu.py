@@ -24,11 +24,7 @@ from pathlib import Path
 from typing import IO
 
 from phasesweep.config.models import Phase
-from phasesweep.errors import (
-    UNSET_CUDA_VISIBILITY_STEP,
-    AmbientCudaVisibilityError,
-    GpuConfigurationError,
-)
+from phasesweep.errors import AmbientCudaVisibilityError, GpuConfigurationError
 from phasesweep.runtime.files import lock_dir, try_lock_file, unlock_file
 from phasesweep.runtime.shutdown import (
     register_shutdown_waker,
@@ -43,10 +39,7 @@ log = logging.getLogger("phasesweep.runtime.gpu")
 report = logging.getLogger(REPORT_LOGGER)
 _HOST_LOCK_WAIT = ReportText("Waiting for a GPU: another process holds its lock.")
 
-_GPU_HOST_ACCESS_HINT = "In a sandboxed shell, rerun this from a host shell with GPU access."
-_NVIDIA_SMI_BLIND = (
-    "nvidia-smi could not enumerate GPUs, but /proc/driver/nvidia/gpus reports hardware"
-)
+_NVIDIA_SMI_BLIND = "nvidia-smi lists no GPU here, but the driver reports one"
 _CUDA_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 
@@ -165,34 +158,22 @@ def _check_indices(tokens: list[str], *, check_inventory: bool = True) -> None:
             "device list without empty entries."
         )
     if "-1" in tokens:
-        raise GpuConfigurationError(
-            "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens."
-        )
+        raise GpuConfigurationError("CUDA_VISIBLE_DEVICES=-1 cannot be mixed with other entries.")
     malformed = [token for token in tokens if not _CUDA_INDEX.fullmatch(token)]
     if malformed:
-        raise GpuConfigurationError(
-            f"CUDA device entries {malformed} are not GPU indices.",
-            remediation="Name each GPU by its nvidia-smi index in gpu_ids or CUDA_VISIBLE_DEVICES.",
-        )
+        raise GpuConfigurationError(f"CUDA device entries {malformed} are not nvidia-smi indices.")
     if not check_inventory:
         log.info("CUDA inventory check is deferred to the Linux host.")
         return
     indices = _detect_gpu_indices()
     if not indices:
         raise GpuConfigurationError(
-            f"nvidia-smi reported no GPU indices to validate {tokens}.",
-            remediation=(
-                "Fix nvidia-smi or the configured gpu_ids/CUDA_VISIBLE_DEVICES value. "
-                f"{_GPU_HOST_ACCESS_HINT}"
-            ),
-            nvidia_smi_blind=True,
+            f"nvidia-smi lists no GPU, so {tokens} cannot be checked.", nvidia_smi_blind=True
         )
     absent = [token for token in tokens if token not in indices]
     if absent:
         raise GpuConfigurationError(
-            f"CUDA device indices {absent} are not in the nvidia-smi inventory "
-            f"(indices: {indices}).",
-            remediation="Fix gpu_ids or CUDA_VISIBLE_DEVICES.",
+            f"CUDA device indices {absent} are not in the nvidia-smi inventory (indices: {indices})."
         )
 
 
@@ -221,8 +202,7 @@ def _no_gpus_parallel(n_jobs: int, *, host: str = "") -> GpuConfigurationError:
     :return GpuConfigurationError: The refusal to raise.
     """
     return GpuConfigurationError(
-        f"n_jobs={n_jobs} but no GPUs detected{host}.",
-        remediation="Set allow_no_gpu_isolation: true for a CPU-only parallel sweep.",
+        f"n_jobs={n_jobs} needs a GPU or allow_no_gpu_isolation: true, and no GPU was found{host}.",
         opt_in_cures=True,
     )
 
@@ -280,10 +260,7 @@ class GpuPool:
         # Explicit configuration always wins, even at n_jobs==1.
         if phase.gpu_ids is not None:
             if macos and not preview:
-                raise GpuConfigurationError(
-                    "gpu_ids is unavailable on macOS.",
-                    remediation="Remove gpu_ids from the phase.",
-                )
+                raise GpuConfigurationError("gpu_ids is unavailable on macOS.")
             # Phase validation refuses a repeat under whole_node, so its world size holds.
             devices = _lease_once([str(index) for index in phase.gpu_ids], phase.name)
             # A macOS preview checks a config for the Linux host, which checks its own inventory.
@@ -304,7 +281,7 @@ class GpuPool:
         # Only a macOS preview of a Linux CUDA mask can reach this point without the
         # explicit indices that define a whole-node trainer's world size.
         if policy == "whole_node":
-            raise GpuConfigurationError("gpu_policy whole_node needs gpu_ids; list the devices.")
+            raise GpuConfigurationError("gpu_policy whole_node needs gpu_ids.")
         user_cvd = cuda_visible_devices
         if user_cvd is None:
             user_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -322,15 +299,8 @@ class GpuPool:
                     raise
                 fact = f"Ambient CUDA_VISIBLE_DEVICES={user_cvd!r} cannot be resolved: {exc}"
                 if _nvidia_driver_reports_gpus():
-                    step = UNSET_CUDA_VISIBILITY_STEP
                     raise AmbientCudaVisibilityError(
-                        fact,
-                        remediation=(
-                            f"Fix nvidia-smi. {_GPU_HOST_ACCESS_HINT}"
-                            if exc.nvidia_smi_blind
-                            else f"{step[0].upper()}{step[1:]}."
-                        ),
-                        nvidia_smi_blind=exc.nvidia_smi_blind,
+                        fact, nvidia_smi_blind=exc.nvidia_smi_blind
                     ) from exc
                 if n_jobs > 1 and not allow_no_gpu:
                     raise _no_gpus_parallel(n_jobs) from exc
@@ -344,39 +314,23 @@ class GpuPool:
             # an absence: pin it so trial environments actually receive the
             # disable even when a narrowed inherit_env drops the ambient value.
             if user_cvd is not None:
-                log.info(
-                    "CUDA_VISIBLE_DEVICES exposes no devices; phase will pin "
-                    "CUDA_VISIBLE_DEVICES=%r in trial environments without GPU host locks.",
-                    user_cvd,
-                )
+                log.info("CUDA_VISIBLE_DEVICES=%r hides every GPU from the trials.", user_cvd)
                 return cls(devices=[], pinned_visible_devices=user_cvd)
             if _nvidia_driver_reports_gpus():
                 if not allow_no_gpu:
                     raise GpuConfigurationError(
-                        f"{_NVIDIA_SMI_BLIND}, so no GPU locks can be derived.",
-                        remediation=f"Fix nvidia-smi. {_GPU_HOST_ACCESS_HINT}",
-                        opt_in_cures=True,
-                        nvidia_smi_blind=True,
+                        f"{_NVIDIA_SMI_BLIND}.", opt_in_cures=True, nvidia_smi_blind=True
                     )
                 log.warning(
                     PhaseWarning(
                         phase.name,
-                        f"{_NVIDIA_SMI_BLIND}; allow_no_gpu_isolation: true is set, so trials "
-                        "run without GPU host locks or CUDA isolation.",
+                        f"{_NVIDIA_SMI_BLIND}; trials run without GPU leases "
+                        "(allow_no_gpu_isolation: true).",
                     )
                 )
                 return cls(devices=[])
-            if n_jobs <= 1:
-                log.info("No GPUs detected; single-job phase will run without CUDA isolation.")
-                return cls(devices=[])
-            if allow_no_gpu:
-                log.warning(
-                    PhaseWarning(
-                        phase.name,
-                        f"n_jobs={n_jobs}, no GPUs detected — running without "
-                        "CUDA_VISIBLE_DEVICES isolation (allow_no_gpu_isolation: true).",
-                    )
-                )
+            if n_jobs <= 1 or allow_no_gpu:
+                log.info("No GPUs detected; phase will run without GPU leases.")
                 return cls(devices=[])
             raise _no_gpus_parallel(n_jobs)
         _log_pool_size(phase.name, n_jobs, devices, "available")
@@ -401,7 +355,9 @@ class GpuPool:
             return None
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
-            raise GpuLeaseTimeoutError("Wallclock deadline reached while waiting for a GPU lease.")
+            raise GpuLeaseTimeoutError(
+                "stopped at the phase or run deadline before the trainer started"
+            )
         return remaining
 
     def _wait_for_retry(self, deadline: float | None) -> None:
