@@ -13,6 +13,7 @@ from phasesweep.engine.errors import (
     COPY_SHARES_TEXT,
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
+    BudgetBelowOneTrialError,
     ConcurrentSweepError,
     ExperimentLockBusyError,
     IncompleteJournalRecordError,
@@ -92,9 +93,10 @@ FailureCode: TypeAlias = Literal[
 
 FailureStage: TypeAlias = Literal["preflight", "execution", "cleanup"]
 #: Where a sweep no MCP run describes stands: running, published, or stopped by a shutdown
-#: signal, by its time limit, by another recorded error, or with no outcome recorded.
+#: signal, by its time limit with or without a finished trial, by another recorded error, or with
+#: no outcome recorded.
 OutsideSweepOutcome: TypeAlias = Literal[
-    "running", "published", "signal", "timeout", "error", "no_outcome"
+    "running", "published", "signal", "timeout", "budget_below_one_trial", "error", "no_outcome"
 ]
 
 #: Said wherever a killed sweep can leave trainers behind and the next step stops them. A trainer
@@ -473,7 +475,8 @@ class _Route(NamedTuple):
 # PhaseSweepError subclass a run, launch, read or recovery can raise has its own row, so a new
 # class is mapped on purpose; the last row words the base class's direct raises.
 _FAILURE_CODES: tuple[_Route, ...] = (
-    _Route(PhaseTimeoutError, "timeout", lambda e, _r: _with_users_step(str(e), e)),
+    _Route(BudgetBelowOneTrialError, "timeout", lambda e, _r: _with_users_step(str(e), e)),
+    _Route(PhaseTimeoutError, "timeout", lambda e, _r: str(e)),
     _Route(ForeignPidNamespaceError, "cleanup_uncertain", lambda _e, r: _cleanup_text(r)),
     _Route(UnsafeProcessCleanupError, "cleanup_uncertain", lambda _e, r: _cleanup_text(r)),
     _Route(ProcessCleanupUncertainError, "cleanup_uncertain", lambda _e, r: _cleanup_text(r)),
@@ -574,11 +577,14 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
         "cleanup" if cleanup else failure_stage,
         _OTHER_FORMAT if error.remediation == OTHER_FORMAT_STEP else route.wording(error, run_id),
         # Every run starts with a fresh time budget, so a spent one stops a later launch only when
-        # no trial finished in it, which the step to raise it marks.
+        # no trial finished in it.
         retryable=not cleanup
         and (
             error.action is OperatorAction.RETRY
-            or (isinstance(error, PhaseTimeoutError) and error.remediation is None)
+            or (
+                isinstance(error, PhaseTimeoutError)
+                and not isinstance(error, BudgetBelowOneTrialError)
+            )
         ),
     )
 
@@ -658,6 +664,13 @@ def outside_sweep_failure(
             "execution",
             f"The sweep reached its time limit; {NEW_RUN_RESUMES}.",
             retryable=True,
+        )
+    if outcome == "budget_below_one_trial":
+        return failure_payload(
+            "timeout",
+            "execution",
+            "The sweep reached its time limit before it finished a trial. Ask the user to raise "
+            "that limit.",
         )
     if outcome == "no_outcome":
         return failure_payload(

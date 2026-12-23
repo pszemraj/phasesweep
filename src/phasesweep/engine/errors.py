@@ -272,6 +272,10 @@ class PhaseTimeoutError(PhaseSweepError, TimeoutError):
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
+class BudgetBelowOneTrialError(PhaseTimeoutError):
+    """The budget ran out before the run finished a trial, so the same run would stop there again."""
+
+
 def phase_timeout(
     progress: str, *, scope: str | None, experiment: Experiment, phase: Phase, finished: bool
 ) -> PhaseTimeoutError:
@@ -285,7 +289,7 @@ def phase_timeout(
     :param Experiment experiment: Config whose storage decides what a rerun continues.
     :param Phase phase: The phase the deadline stopped.
     :param bool finished: Whether this run finished a trial within the budget.
-    :return PhaseTimeoutError: The failure, with a step only when no trial finished.
+    :return PhaseTimeoutError: The failure; :class:`BudgetBelowOneTrialError` when no trial finished.
     """
     key, seconds = (
         ("timeout_seconds_per_run", experiment.timeout_seconds_per_run)
@@ -294,7 +298,7 @@ def phase_timeout(
     )
     reached = f"Phase {phase.name!r} reached {key}={param_text(seconds)}"
     if not finished:
-        return PhaseTimeoutError(
+        return BudgetBelowOneTrialError(
             f"{reached} before it finished a trial in this run.",
             remediation=PathFreeStep(f"Raise `{key}`."),
         )

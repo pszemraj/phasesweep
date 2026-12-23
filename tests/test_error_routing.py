@@ -22,6 +22,7 @@ from phasesweep.engine.attempts import (
 )
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
+    BudgetBelowOneTrialError,
     IncompleteJournalRecordError,
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -287,6 +288,7 @@ def test_every_phasesweep_error_has_a_failure_code_or_a_reason_it_cannot_reach_m
 
 #: The types whose raises name no path and no sampled value, so MCP gives their own message.
 _FORWARDED: set[type[PhaseSweepError]] = {
+    BudgetBelowOneTrialError,
     PhaseTimeoutError,
     PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
@@ -343,7 +345,7 @@ _RETRY = OperatorAction.RETRY
     ("error", "code", "retryable"),
     [
         (PhaseTimeoutError("m"), "timeout", True),
-        (PhaseTimeoutError("m", remediation="Raise `k`."), "timeout", False),
+        (BudgetBelowOneTrialError("m"), "timeout", False),
         (TimeoutError("m"), "timeout", True),
         (
             PhaseSweepShutdown(signal.SIGTERM, ShutdownCleanupReport(signal.SIGTERM, True, ())),

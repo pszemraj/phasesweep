@@ -1509,6 +1509,14 @@ def test_committed_cli_sweep_survives_a_stale_running_pointer(tmp_path: Path) ->
             f"The sweep reached its time limit; {NEW_RUN_RESUMES}.",
         ),
         (
+            "BudgetBelowOneTrialError",
+            "failed",
+            "timeout",
+            False,
+            "The sweep reached its time limit before it finished a trial. Ask the user to raise "
+            "that limit.",
+        ),
+        (
             "PhaseTrialsFailedError",
             "failed",
             "run_stopped",
@@ -1526,7 +1534,7 @@ def test_committed_cli_sweep_survives_a_stale_running_pointer(tmp_path: Path) ->
             "finish can keep its result.",
         ),
     ],
-    ids=["signal", "timeout", "error", "killed"],
+    ids=["signal", "timeout", "budget-below-one-trial", "error", "killed"],
 )
 def test_a_stopped_cli_sweep_says_how_it_ended(
     tmp_path: Path,
