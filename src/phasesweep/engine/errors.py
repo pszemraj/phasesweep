@@ -323,9 +323,9 @@ class TrackingTargetUnavailableError(PhaseSweepError):
 
 
 def tracker_unreadable(message: str) -> TrackingTargetUnavailableError:
-    """Build the retryable refusal for finished training whose tracker could not be read.
+    """Build the retryable refusal for a launch or finished training whose tracker gave no answer.
 
-    :param str message: The pending trials and the tracker's failure.
+    :param str message: The tracker's failure, with the trials it leaves pending, if any.
     :return TrackingTargetUnavailableError: The refusal.
     """
     return TrackingTargetUnavailableError(message, action=OperatorAction.RETRY)

@@ -51,7 +51,7 @@ Use `phasesweep explain mlflow` for field types, accepted server addresses and p
 
 Select an existing active experiment by name or quoted string ID. The controller needs permission to create and end runs, log metrics, parameters and tags, and upload artifacts. `validate` and `run --dry-run` do not contact the server.
 
-Before allocating the first trial, PhaseSweep resolves the experiment and binds the generation-summary run. It checks the target before each phase and trial launch. A failed check spends no trial slots and, before the first trial, leaves the current generation unchanged. A publication without launches creates its summary during delivery.
+Before allocating the first trial, PhaseSweep resolves the experiment and binds the generation-summary run. It checks the target before each phase and trial launch. A failed check, or a run creation MLflow gives no answer to, stops the run and spends no trial slots, so the next run measures the same values; before the first trial it also leaves the current generation unchanged. A creation MLflow refuses for the run itself, such as a rejected name, fails that trial, as an unanswered one does with `storage: null`, which has no next run. A publication without launches creates its summary during delivery.
 
 PhaseSweep records the address and resolved experiment ID in `<workdir>/<experiment>/tracking/source.json`. To continue the study after a change, keep the same experiment and its recorded runs.
 

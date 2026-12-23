@@ -18,7 +18,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine import guards
 from phasesweep.engine import phase as phase_module
 from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
-from phasesweep.engine.errors import TrackingSyncRefusedError
+from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import claim_ledger, open_phase_study, validate_ledger
 from phasesweep.engine.paths import (
@@ -42,7 +42,11 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
     _trial_interrupted,
 )
-from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError
+from phasesweep.errors import (
+    OperatorAction,
+    ProcessCleanupUncertainError,
+    UnsafeProcessCleanupError,
+)
 from phasesweep.formats import (
     MLFLOW_RECORD_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
@@ -171,6 +175,52 @@ def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
     assert retried.state == TrialState.COMPLETE
     assert retried.params == original.params
     assert retried.user_attrs[RERUN_OF_ATTR] == original.number
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("failure", ["unavailable", "unconfirmed"])
+def test_an_outage_between_two_trials_stops_the_phase_and_spends_no_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A server gone after the first of four trials stops a managed phase before its next launch, and the run after the outage measures every value once, whether or not MLflow may have taken the lost creation."""
+    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+    config["storage"] = "auto"
+    config["phases"] = config["phases"][:1]
+    config["phases"][0]["n_trials"] = 4
+    config["phases"][0]["search_space"]["model.depth"]["choices"] = [1, 2, 3, 4]
+    experiment = Experiment.model_validate(config)
+    respond = session.request_operation
+    created: list[str] = []
+    outage = True
+
+    def tracker(request: JsonObject, **kwargs: object) -> JsonObject:
+        if outage and len(created) == 2:
+            if failure == "unavailable":
+                raise OperationUnavailableError("MLflow create failed (ConnectionError).")
+            raise TimeoutError("MLflow did not answer in time.")
+        if request["action"] == "find":
+            return {"found": False}
+        if request["action"] == "create":
+            created.append(request["binding"]["attempt_id"])
+        return respond(request, **kwargs)
+
+    # The summary run and the first trial's run are created before the server goes away.
+    monkeypatch.setattr(session, "request_operation", tracker)
+    with pytest.raises(TrackingTargetUnavailableError) as stopped:
+        run_experiment(experiment)
+    assert stopped.value.action is OperatorAction.RETRY
+    first, unlaunched = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert first.state == TrialState.COMPLETE and _trial_interrupted(unlaunched)
+    assert len(session.pending_creation_records(experiment)) == (failure == "unconfirmed")
+
+    outage = False
+    run_experiment(experiment)
+
+    trials = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    measured = [t.params["model.depth"] for t in trials if t.state == TrialState.COMPLETE]
+    assert sorted(measured) == [1, 2, 3, 4]
+    assert [t.number for t in trials if t.state != TrialState.COMPLETE] == [unlaunched.number]
+    assert len(created) == len(set(created))
 
 
 @pytest.mark.parametrize("requested", ["FINISHED", "FAILED", "KILLED"])

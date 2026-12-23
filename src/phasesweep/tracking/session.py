@@ -1188,14 +1188,14 @@ def unready_target_text(experiment: Experiment, exc: BaseException) -> str:
     Config load refuses credentials in the tracking URI, so it is printed as is.
 
     :param Experiment experiment: MLflow-backed experiment.
-    :param BaseException exc: The failed request's error; a timeout is worded as the
-        ``timeout_seconds`` it outlasted.
+    :param BaseException exc: The failed request's error; a timeout, or a creation a timeout
+        left unconfirmed, is worded as the ``timeout_seconds`` it outlasted.
     :return str: One sentence naming the URI and the cause.
     """
     settings = experiment.mlflow
     assert settings is not None
     target = f"MLflow at {settings.tracking_uri!r}"
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, TimeoutError) or isinstance(exc.__cause__, TimeoutError):
         return f"{target} did not answer within timeout_seconds ({settings.timeout_seconds:g} s)."
     return f"{target} cannot be used: {str(exc).rstrip('.')}."
 

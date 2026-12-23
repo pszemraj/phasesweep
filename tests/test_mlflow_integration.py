@@ -1220,6 +1220,7 @@ def test_a_creation_left_pending_in_a_store_given_up_is_retired_without_a_search
     offline_server, migrated_store, tmp_path, monkeypatch
 ):
     """A run creation that got no answer before the store was lost is retired without a search once ``--new-store`` moves the study to an experiment with another ID, so a plain sync then ends with nothing pending."""
+    from phasesweep.engine.errors import TrackingTargetUnavailableError
     from phasesweep.tracking import mlflow as worker
     from phasesweep.tracking import session
     from phasesweep.tracking.session import pending_creation_records
@@ -1242,7 +1243,8 @@ def test_a_creation_left_pending_in_a_store_given_up_is_retired_without_a_search
     with monkeypatch.context() as patch:
         patch.setattr(session, "request_operation", attempt_creation_unanswered)
         patch.setattr(worker, "request_operation", attempt_creation_unanswered)
-        run_experiment(topped_up)
+        with pytest.raises(TrackingTargetUnavailableError, match="did not answer within"):
+            run_experiment(topped_up)
     [intent] = pending_creation_records(topped_up)
     # Age the intent past the window in which its lost request could still create the run.
     os.utime(intent, (0, 0))

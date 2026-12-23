@@ -379,13 +379,19 @@ class _PhaseExecution:
 
 @contextlib.contextmanager
 def _tracker_preparation(run: _PhaseExecution, trial: optuna.Trial) -> Iterator[None]:
-    """Stop the phase on a target refusal and fail the trial on any other tracker error.
+    """Stop the phase on a target refusal or an unanswered request, and fail the trial its own request was refused for.
+
+    An outage says nothing about the trial's values, so it leaves the trial for the next run. An
+    in-memory study has no next run, and stopping would lose its finished trials, so there the
+    trial fails and the phase continues.
 
     :param _PhaseExecution run: The phase execution the trial belongs to.
     :param optuna.Trial trial: The trial about to launch.
-    :raises _TrialLeftRunning: The target check refused, or worker cleanup is uncertain.
+    :raises _TrialLeftRunning: The target check refused, a persistent study's request got no
+        answer, or worker cleanup is uncertain.
     :raises _InterruptedTrialError: A request was cut at the optimize deadline.
-    :raises TrialExecutionError: The tracker refused this trial's request.
+    :raises TrialExecutionError: The tracker refused this trial's request, or gave an in-memory
+        study's no answer.
     :return Iterator[None]: The guarded block.
     """
     try:
@@ -398,11 +404,20 @@ def _tracker_preparation(run: _PhaseExecution, trial: optuna.Trial) -> Iterator[
         run.record_fatal(left_running)
         raise left_running from exc
     except (OSError, ValueError, RuntimeError) as exc:
+        from phasesweep.tracking.session import gave_no_answer, unready_target_text
+
         _refuse_launch_during_shutdown()
+        expired = run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline
+        if run.experiment.persistent and gave_no_answer(exc) and not expired:
+            left_running = _TrialLeftRunning(
+                tracker_unreadable(unready_target_text(run.experiment, exc))
+            )
+            run.record_fatal(left_running)
+            raise left_running from exc
         reason = str(exc)
         log.warning(PhaseWarning(run.phase.name, reason, trial=trial.number))
         trial.set_user_attr(FAILURE_REASON_ATTR, reason)
-        if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
+        if expired:
             raise _InterruptedTrialError(reason, report_reason=False) from exc
         raise TrialExecutionError(reason) from exc
 
