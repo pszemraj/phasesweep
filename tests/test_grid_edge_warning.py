@@ -681,8 +681,9 @@ def _inherited_text(
     *,
     parent: dict[str, object] | None = None,
     params: dict[str, JsonValue] | None = None,
+    short: bool = False,
 ) -> str | None:
-    """Judge a winner at 0.6 and ``params`` in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields."""
+    """Judge a winner at 0.6 and ``params`` in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields and ``short`` ends the child at an accepted timeout."""
     measuring = _grid("lr", [1, 2], **(parent or {}))
     phase = Phase.model_validate(
         {"name": "save", "inherits": ["lr"], "n_trials": 2, "gpu_policy": "none", **child}
@@ -706,7 +707,7 @@ def _inherited_text(
         metric=0.6,
         trainer_env_digest=measured.trainer_env_digest,
     )
-    advisory = _inherited_advisory(experiment, phase, selected, {"lr": measured})
+    advisory = _inherited_advisory(experiment, phase, selected, {"lr": measured}, short=short)
     return None if advisory is None else advisory.text
 
 
@@ -787,6 +788,13 @@ def test_a_parent_trained_on_other_devices_measured_nothing_for_the_child(
         {**_save_grid(save_steps=[10, 20]), **child_devices}, parent=parent_devices
     )
     assert (text is not None) is advises
+
+
+def test_a_phase_cut_by_an_accepted_timeout_is_told_to_finish_first() -> None:
+    """Values the timeout left untried come before new ones, and only a run without the opt-in trains them at the same target."""
+    text = _inherited_text(_save_grid(save_steps=[10, 20]), short=True)
+    assert text is not None
+    assert text.endswith("; remove allow_incomplete_on_timeout and rerun to finish the phase")
 
 
 _STANDALONE_SAVE = "with no `inherits` and `save`'s other values set in `fixed_overrides`"

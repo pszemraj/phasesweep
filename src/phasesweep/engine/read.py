@@ -707,7 +707,13 @@ def phase_winner_view(
         )
         edge_status = "not_at_edge" if edge is None else "available"
     start = (
-        _inherited_advisory(experiment, phase, winner, inherited or {})
+        _inherited_advisory(
+            experiment,
+            phase,
+            winner,
+            inherited or {},
+            short=winner.completion.get("incomplete") is True,
+        )
         if config_matches and phase is not None
         else None
     )

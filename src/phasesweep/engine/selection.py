@@ -43,6 +43,7 @@ from phasesweep.engine.optuna import (
     _grid_axis_kind,
     _trial_count_state,
     _trial_run_state,
+    _trial_target,
     taken_rows,
 )
 from phasesweep.engine.paths import (
@@ -452,7 +453,8 @@ def select_winner(
             if winning is None or groups is None
             else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
         )
-        start = _inherited_advisory(experiment, phase, winner, inherited or {})
+        short = len(_finished_trials(trials)) < _trial_target(phase, trials)
+        start = _inherited_advisory(experiment, phase, winner, inherited or {}, short=short)
         facts = []
         for advisory in (edge, cost, start):
             if advisory is not None:
@@ -676,6 +678,8 @@ def _inherited_advisory(
     phase: Phase,
     winner: Winner,
     inherited: Mapping[str, Winner],
+    *,
+    short: bool,
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
@@ -685,6 +689,7 @@ def _inherited_advisory(
     :param Phase phase: The phase whose winner is judged.
     :param Winner winner: The selected trial or repeat group.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
+    :param bool short: Whether an accepted timeout ended the phase short of its target.
     :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
     """
     if winner.trainer_env_digest is None:
@@ -745,7 +750,11 @@ def _inherited_advisory(
         )
     else:
         opening = "no trial beat the configuration it inherited"
-        further = _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
+        further = (
+            "remove allow_incomplete_on_timeout and rerun to finish the phase"
+            if short and experiment.persistent
+            else _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
+        )
     remedies = [further]
     if not same and experiment.phases_inheriting(phase.name):
         remedies.append(f"or point later phases' `inherits` at `{parent}`")
