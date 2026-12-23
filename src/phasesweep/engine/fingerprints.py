@@ -1388,6 +1388,40 @@ def _growth_refusal(phase: Phase, growth: Mapping[str, _GrowthVerdict]) -> tuple
     return None
 
 
+def _keys_a_phase_sets(dump: object) -> set[str]:
+    """Return the trainer keys a recorded phase payload searches, fixes or repeats over.
+
+    :param object dump: The payload's ``phase`` entry.
+    :return set[str]: The dotted keys.
+    """
+    phase = dump if isinstance(dump, Mapping) else {}
+    layers = [phase.get("search_space"), phase.get("fixed_overrides")]
+    keys = {str(key) for layer in layers if isinstance(layer, Mapping) for key in layer}
+    repeats = phase.get("repeats")
+    return keys | {str(repeats["key"])} if isinstance(repeats, Mapping) else keys
+
+
+def _without_moved_keys(
+    changes: list[tuple[str, object, object]], recorded: JsonObject, payload: JsonObject
+) -> list[tuple[str, object, object]]:
+    """Leave out the ``trainer_config`` values that came or went because the phase now sets the key or no longer does.
+
+    A payload omits a value the phase replaces, so adding ``repeats`` over ``seed`` reads as a removed ``trainer_config.seed`` the user never touched.
+
+    :param list[tuple[str, object, object]] changes: Every changed path.
+    :param JsonObject recorded: The recorded payload.
+    :param JsonObject payload: The current payload.
+    :return list[tuple[str, object, object]]: The paths the user changed.
+    """
+    moved = _keys_a_phase_sets(recorded.get("phase")) ^ _keys_a_phase_sets(payload.get("phase"))
+    return [
+        (path, old, new)
+        for path, old, new in changes
+        if _ABSENT not in (old, new)
+        or not any(f"trainer_config.{key}.".startswith(f"{path}.") for key in moved)
+    ]
+
+
 def _mismatch_refusal(
     study_name: str,
     experiment: Experiment,
@@ -1413,7 +1447,7 @@ def _mismatch_refusal(
         trainer-directory name.
     :return StudyFingerprintMismatchError: The refusal, naming the keys that changed.
     """
-    changes = _changed_payload_keys(recorded, payload)
+    changes = _without_moved_keys(_changed_payload_keys(recorded, payload), recorded, payload)
     cwd_step = _recorded_cwd_step(experiment, changes, recorded_root)
     cwd_unset = experiment.execution.cwd is None and cwd_step is not None
     refused = None if growth is None else _growth_refusal(phase, growth)

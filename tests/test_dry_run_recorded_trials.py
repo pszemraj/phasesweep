@@ -17,7 +17,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import IntParam, Sampler
+from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -515,6 +515,26 @@ def test_a_top_up_of_a_changed_phase_is_refused_as_a_changed_study_first(
     assert isinstance(refusal, StudyFingerprintMismatchError)
     assert refusal.remediation is not None
     assert refusal.remediation.startswith(f"Put back {changed}_x high 10, or give ")
+
+
+@pytest.mark.integration
+def test_repeats_over_a_shared_key_are_refused_as_a_change_of_that_phase_alone(
+    tmp_path: Path,
+) -> None:
+    """``repeats`` over a ``trainer_config`` key replaces its value in one phase. The refusal names the ``repeats`` and a new phase name, not a removed shared value and a new experiment, which would train every phase again."""
+    shared = {"trainer_config": {"seed": 0}}
+    first, second = _phase("a", 2), _phase("b", 2, inherits=("a",))
+    run_experiment(_persistent(tmp_path, first, second).model_copy(update=shared))
+    repeated = second.model_copy(update={"repeats": Repeats(key="seed", values=[0, 1])})
+
+    refusal = _refusals_match(
+        _persistent(tmp_path, first, repeated).model_copy(update=shared),
+        tmp_path,
+        StudyFingerprintMismatchError,
+        r"was created with a different config\. Changed: phase\.repeats: null -> \{[^;]*\}\.$",
+    )
+
+    assert "give `b` a new `name`" in str(refusal.remediation)
 
 
 @pytest.mark.integration
