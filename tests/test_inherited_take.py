@@ -37,6 +37,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.taking import lent_attempts
 from phasesweep.engine.trial import _environment_identity
+from phasesweep.errors import PhaseSweepError
 from phasesweep.mcp.redaction import status_payload
 from phasesweep.mcp.snapshots import run_result_snapshot
 from phasesweep.runtime.json import JsonObject
@@ -1316,9 +1317,29 @@ def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(
     assert (completion["finished_trials"], completion["incomplete"]) == (4, False)
 
 
-def test_a_child_whose_own_trials_all_failed_says_so_and_retries_them(tmp_path: Path) -> None:
-    """The one new value crashes, so the child keeps its parent's result and the sweep goes on. The advisory says that nothing new was measured and how to retry; after the fix, the raised target trains that value alone."""
+def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> None:
+    """The one new value crashes, so nothing shows whether the trainer still works and the taken result does not stand for the phase: the run stops there, as does the same command again. After the fix, the raised target trains that value alone."""
     trainer, launches = _trainer(tmp_path, fail_y=1)
+    child: JsonObject = {
+        "n_trials": 2,
+        "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
+    }
+    for _ in range(2):
+        with pytest.raises(PhaseSweepError, match="Every trial this phase trained failed"):
+            run_experiment(_experiment(tmp_path, trainer, child=child))
+    assert count_launches(launches) == 4
+    _trainer(tmp_path)
+
+    winners = run_experiment(_experiment(tmp_path, trainer, child={**child, "n_trials": 3}))
+
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    assert count_launches(launches) == 4 + 1
+
+
+def test_a_child_whose_own_results_were_all_refused_keeps_its_parents(tmp_path: Path) -> None:
+    """The one new value trains to the end but leaves no metric, so the trainer works and the parent's result stands. The advisory says that nothing new was measured and how to retry."""
+    trainer, _launches = _trainer(tmp_path, fail_y=1)
+    trainer.write_text(trainer.read_text().replace("sys.exit(1)", "sys.exit(0)"))
     child: JsonObject = {
         "n_trials": 2,
         "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
@@ -1336,10 +1357,6 @@ def test_a_child_whose_own_trials_all_failed_says_so_and_retries_them(tmp_path: 
     assert winners["c"].advisory_facts == (fact,)
     shown = " ".join(invoke_cli(["show-winners", str(config)]).output.split())
     assert f"{fact}; fix the failure, then raise n_trials and rerun" in shown
-    assert count_launches(launches) == 4
-    _trainer(tmp_path)
-    run_experiment(_experiment(tmp_path, trainer, child={**child, "n_trials": 3}))
-    assert count_launches(launches) == 4 + 1
 
 
 def test_an_in_memory_chain_takes_from_the_parent_it_ran(tmp_path: Path) -> None:

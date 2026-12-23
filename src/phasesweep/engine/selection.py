@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,6 +92,7 @@ from phasesweep.engine.study_policy import (
     _recovery_action,
     _recovery_advice,
     _standing_abort,
+    _trainer_finished,
 )
 from phasesweep.engine.trial_dirs import (
     directory_history,
@@ -267,6 +268,20 @@ def rank_study(
     return StudyRanking(trials, groups, scored, groups.members[winning.representative], winning)
 
 
+def _only_taken_is_left(trials: Sequence[optuna.trial.FrozenTrial], taken: Container[int]) -> bool:
+    """Say whether a phase launched trials, none of whose trainers finished, beside a taken result.
+
+    A phase that trains the configuration it inherits learns from it whether the trainer still works. One that takes that result does not, so it needs another trial whose trainer finished before later phases build on it.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
+    :param Container[int] taken: The numbers of its trials taken from a parent's winner.
+    :return bool: Whether the taken result is all the phase has to select from.
+    """
+    finished = _finished_trials(trials)
+    own = [trial for trial in finished if trial.number not in taken]
+    return 0 < len(own) < len(finished) and not any(map(_trainer_finished, own))
+
+
 def has_partial_result(study: optuna.Study, experiment: Experiment, phase: Phase) -> bool:
     """Say whether a phase cut short of its target has a result of its own to accept.
 
@@ -328,9 +343,15 @@ def select_winner(
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
     ranking = rank_study(study, experiment, phase)
     trials, ranked, winning = ranking.trials, ranking.groups, ranking.group
-    if not ranking.members:
+    only_taken = _only_taken_is_left(trials, taken_rows(study))
+    if only_taken or not ranking.members:
         message = "No completed trials in phase."
-        if ranked is not None:
+        if only_taken:
+            message = (
+                "Every trial this phase trained failed. Only the result taken from its parent is "
+                "left, and it cannot show whether the trainer still works."
+            )
+        elif ranked is not None:
             size, incomplete = len(ranked.axis.values), len(ranked.standing) - len(ranked.groups)
             message = (
                 f"No complete repeat group: a configuration ranks only when all {size} trials "
@@ -342,7 +363,13 @@ def select_winner(
         answer = None if phase is None else _raise_answer(phase, trials, None)
         raise (PhaseTrialsFailedError if failed else PhaseTrialsInfeasibleError)(
             message + _metric_bounds_note(trials, experiment),
-            remediation=_no_feasible_remedy(experiment, trials, phase),
+            remediation=_no_feasible_remedy(experiment, trials, phase)
+            + (
+                " If the values cannot run here, search others, or remove the phase and let later "
+                "phases inherit its parent."
+                if only_taken
+                else ""
+            ),
             phase=phase_name,
             exhausted_target=None if answer is None else answer.exhausted_target,
             raised_n_trials=(
