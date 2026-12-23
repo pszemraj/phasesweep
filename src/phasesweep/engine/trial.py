@@ -930,8 +930,6 @@ def launch_trial(
             cwd=None if trainer_cwd is None else str(trainer_cwd),
             held_lock_fds=(*gpu_lease_fds, *held_sweep_marker_fds(experiment)),
         )
-    for notice in proc_result.notices:
-        log.warning(PhaseWarning(phase_name, notice, trial=trial_id))
 
     ctx = TrialContext(
         phase=phase_name,

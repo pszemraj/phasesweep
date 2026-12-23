@@ -245,15 +245,13 @@ def test_a_persistent_child_is_terminated_after_the_settle_and_named(
     assert result.cleanup_confirmed
     assert result.failure_reason is not None
     assert result.failure_reason.startswith(
-        "trainer root exited with code 0, but the trainer still had live descendants 0.5s later"
+        "the trainer exited 0 but left processes running 0.5s later"
     )
-    assert result.failure_reason.endswith(
-        ". They were terminated. Make the trainer wait for its children before exiting."
-    )
+    assert result.failure_reason.endswith("; they were terminated")
     if sys.platform == "linux":
         executable = Path(sys.executable).resolve().name
-        assert f": {child_pid} ({executable})." in result.failure_reason
-    named = [r.levelno for r in caplog.records if "still had live descendants" in r.getMessage()]
+        assert f" ({child_pid} ({executable}));" in result.failure_reason
+    named = [r.levelno for r in caplog.records if "left processes running" in r.getMessage()]
     assert named == [logging.INFO]
     _assert_exited(attempt_dir, 1)
     assert (attempt_dir / PROCESS_IDENTITY_FILE).exists()
@@ -308,7 +306,7 @@ def test_a_reading_change_never_rescues_a_trainer_that_needed_forced_cleanup(
     }
     (leaked,) = [t for t in addressed_phase_study(fixed).get_trials() if t.params["x"] == 2]
     assert leaked.user_attrs[FAILURE_REASON_ATTR].startswith(
-        "trainer root exited with code 0, but the trainer still had live descendants"
+        "the trainer exited 0 but left processes running"
     )
 
 
@@ -354,7 +352,7 @@ def test_a_killed_launchers_session_escaped_child_holds_the_lease_until_terminat
         True,
     )
     executable = Path(sys.executable).resolve().name
-    named = f"still had live descendants 0.5s later ({child_pid} ({executable}))"
+    named = f"left processes running 0.5s later ({child_pid} ({executable}))"
     assert [r.levelno for r in caplog.records if named in r.getMessage()] == [logging.INFO]
     _assert_exited(attempt_dir, -signal.SIGKILL)
     root_exit = float((marks / "root_exit").read_text())
@@ -686,7 +684,7 @@ def test_a_crash_that_leaves_a_child_running_keeps_its_own_reason(
     )
     run_log = _run_log_path(experiment).read_text(encoding="utf-8")
     assert (
-        f"exited with code 3 but the trainer still had live descendants 0.3s later ({child_pid} ("
+        f"the trainer exited with code 3 but left processes running 0.3s later ({child_pid} ("
         in run_log
     )
 

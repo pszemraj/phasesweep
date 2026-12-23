@@ -11,7 +11,7 @@ import pytest
 
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.tracking import session
 from phasesweep.tracking.records import TrackingAction
 from tests.tracking_helpers import (
@@ -80,7 +80,6 @@ def test_unsent_creation_removes_its_intent_and_can_create_after_reopening(
     assert not session.gave_no_answer(caught.value)
     assert str(cache / "phasesweep/mlflow/workers") in str(caught.value)
     assert "[Errno 28] No space left on device" in str(caught.value)
-    assert caught.value.remediation == WORKER_CACHE_STEP
     assert not path.with_suffix(".pending.json").exists()
     assert not path.exists()
 

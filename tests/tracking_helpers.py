@@ -428,7 +428,7 @@ def leak_tracking_worker(monkeypatch, *, action="publish", name=None):
             cleanup_confirmed=False,
         )
         raise UnsafeProcessCleanupError(
-            f"mlflow worker cleanup is uncertain for attempt {operation_id!r}; recover {directory}."
+            f"The MLflow worker of attempt {operation_id!r} could not be confirmed gone."
         )
 
     monkeypatch.setattr(session, "request_operation", leaky)

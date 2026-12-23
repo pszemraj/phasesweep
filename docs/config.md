@@ -593,7 +593,7 @@ To test resume, repeat the smoke with `experiment: resume_check` and `storage: a
 
 ```text
 04:23:00  contract_check  trial 1  RERUN of trial 0
-                          reason: orchestrator interrupted by SIGINT
+                          reason: stopped by SIGINT
 04:23:00  contract_check  trial 1  RUNNING  in trial 0's directory
 ```
 

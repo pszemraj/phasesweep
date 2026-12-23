@@ -120,7 +120,7 @@ def test_guardian_terminates_a_leader_exited_descendant(
             )
 
         assert result.failure_reason is not None
-        assert "still had live descendants 0.2s later" in result.failure_reason
+        assert "left processes running 0.2s later" in result.failure_reason
         assert result.cleanup_confirmed
         lifecycle = read_attempt_lifecycle(
             attempt_dir, expected_attempt_id="leader-exited-descendant"

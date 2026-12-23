@@ -541,7 +541,7 @@ def test_a_launch_while_a_shutdown_is_serviced_starts_no_process(
         (attempt_dir / "stderr.log").open("w") as stderr,
         pytest.raises(
             ShutdownLaunchRefusedError,
-            match="^trainer launch refused: orchestrator interrupted by SIGTERM$",
+            match="^trainer launch refused: stopped by SIGTERM$",
         ),
     ):
         run_supervised(

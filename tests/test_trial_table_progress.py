@@ -19,7 +19,7 @@ from phasesweep.trial_table import render_trial_tables
 from tests.conftest import eval_loss_metric, make_experiment, trial_outcome
 
 _STATE = optuna.trial.TrialState
-_SIGINT = "orchestrator interrupted by SIGINT"
+_SIGINT = "stopped by SIGINT"
 
 
 def _trial(

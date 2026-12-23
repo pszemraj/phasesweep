@@ -722,5 +722,7 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
     )
     assert lifecycle is not None and lifecycle.state == "exited" and lifecycle.cleanup_confirmed
     assert (lifecycle.ended_by, lifecycle.return_code) == ("guardian_lost", None)
-    assert "Lease guardian" in caplog.text
+    reason = first.user_attrs[FAILURE_REASON_ATTR]
+    assert reason.startswith("the trainer's supervising process ")
+    assert reason.endswith(" ended with exit code -9 while the trainer was running")
     assert "root process exited with code -9" not in caplog.text

@@ -48,10 +48,9 @@ class WorkerPreparationError(PhaseSweepError):
         :param OSError cause: Filesystem error encountered when preparing those files.
         """
         super().__init__(
-            f"Tracker request was not sent: cannot prepare worker cache directory {directory} "
-            f"({cause}).",
+            f"Cannot prepare the tracker worker's cache directory {directory} ({cause}); "
+            "nothing was sent.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=WORKER_CACHE_STEP,
         )
 
 
@@ -232,11 +231,9 @@ def run_worker(
                 attempt_id=run_id,
                 label=f"{backend_name} request",
             )
-        for notice in result.notices:
-            log.warning("%s", notice)
         if not result.cleanup_confirmed:
             raise UnsafeProcessCleanupError(
-                f"{backend} worker cleanup is uncertain for attempt {run_id!r}; recover {attempt_dir}."
+                f"The {backend_name} worker of attempt {run_id!r} could not be confirmed gone."
             )
         response = (
             json_object(json.loads(response_path.read_text(encoding="utf-8")))

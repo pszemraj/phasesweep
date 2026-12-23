@@ -1623,7 +1623,7 @@ def _row_reason(
     :param Experiment experiment: Config whose bounds judge a measured trial.
     :param Mapping[int, int] replacements: Trial queued in each source's place, by source.
     :return str | None: :func:`~phasesweep.engine.bounds.trial_reason`, such as
-        ``orchestrator interrupted by SIGTERM; never launched, replaced by trial 2``.
+        ``stopped by SIGTERM; never launched, replaced by trial 2``.
     """
     reason = trial_reason(trial, experiment)
     replacement = replacements.get(trial.number)

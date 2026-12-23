@@ -1752,7 +1752,7 @@ def killed_while_training(cut: list[ProcessResult]) -> bool:
     :return bool: True for exactly one capped kill of a running trainer.
     """
     return [(p.timed_out, p.timeout_capped_by_wallclock, p.failure_reason) for p in cut] == [
-        (True, True, "phase/run wallclock deadline exceeded")
+        (True, True, "stopped at the phase or run deadline")
     ]
 
 

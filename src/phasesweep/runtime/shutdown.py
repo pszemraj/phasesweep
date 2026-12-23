@@ -206,9 +206,9 @@ def interruption_cause(signum: int) -> str:
     """Return the cause text recorded for a trial the orchestrator's shutdown signal stopped.
 
     :param int signum: The shutdown signal being serviced.
-    :return str: The cause, such as ``orchestrator interrupted by SIGINT``.
+    :return str: The cause, such as ``stopped by SIGINT``.
     """
-    return f"orchestrator interrupted by {signal_name(signum)}"
+    return f"stopped by {signal_name(signum)}"
 
 
 class ShutdownLaunchRefusedError(RuntimeError):
@@ -294,7 +294,9 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
             try:
                 waker()
             except Exception:
-                log.exception("Failed to wake a waiting thread after %s", signal_name(signum))
+                log.debug(
+                    "Failed to wake a waiting thread after %s", signal_name(signum), exc_info=True
+                )
 
         with _launch_lock, _lock:
             registered = dict(_active_children)
@@ -333,9 +335,8 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
         else:
             uncertain = [pgid for pgid in pgids if not confirmed_by_pgid.get(pgid, False)]
             log.error(
-                "Received %s; cleanup is uncertain for %s: %s",
+                "Received %s; process groups %s could not be confirmed gone.",
                 signal_name(signum),
-                plural(len(uncertain), "child group"),
                 uncertain,
             )
 
@@ -380,7 +381,7 @@ def install_signal_handlers() -> None:
     owned = _owned_shutdown_signals(taking_ownership=True)
     stale = [sig for sig in owned if signal.getsignal(sig) is not _shutdown_handler]
     if stale and _process_lifetime_owner:
-        log.warning(
+        log.debug(
             "Shutdown handler(s) for %s were replaced after phasesweep installed its own; "
             "reinstalling them for child cleanup.",
             ", ".join(signal_name(sig) for sig in stale),
@@ -416,8 +417,10 @@ def _restore_host_signal_state(
         try:
             signal.signal(sig, handler)
         except Exception as exc:  # continue past one bad restore
-            log.exception(
-                "Failed to restore the prior handler for %s after scope exit", signal_name(sig)
+            log.debug(
+                "Failed to restore the prior handler for %s after scope exit",
+                signal_name(sig),
+                exc_info=True,
             )
             if restoration_error is None:
                 restoration_error = exc
@@ -485,7 +488,7 @@ def signal_handler_scope() -> Iterator[None]:
         if restoration_error is not None:
             if sys.exc_info()[1] is None:
                 raise restoration_error
-            log.error(
+            log.debug(
                 "Signal handler restoration failed while another exception was already "
                 "propagating out of this scope; not overriding it: %s",
                 restoration_error,
