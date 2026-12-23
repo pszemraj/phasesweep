@@ -6,7 +6,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Metric, Phase
-from phasesweep.config.search import IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     StudyFingerprintMismatchError,
@@ -83,9 +83,55 @@ def _chained_experiment(workdir: Path) -> Experiment:
     )
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("change", ["command", "removed-value", "added-value"])
+def test_from_phase_compares_a_skipped_phase_with_its_study_first(
+    tmp_path: Path, change: str, dry_run: bool
+) -> None:
+    """A skipped phase whose study the config no longer fits is refused as a run of that phase would be, with the changed key's old and new value. A change its study can continue under names the phase to run instead."""
+
+    def experiment(choices: list[int], command: str = "echo x=0.5 {overrides}") -> Experiment:
+        built = _chained_experiment(tmp_path / "runs")
+        parent = built.phases[0].model_copy(
+            update={
+                "n_trials": len(choices),
+                "sampler": Sampler(type="grid"),
+                "search_space": {"lr": CategoricalParam(type="categorical", choices=choices)},
+            }
+        )
+        phases = [parent, built.phases[1]]
+        return built.model_copy(update={"phases": phases, "trial_command": command})
+
+    run_experiment(experiment([1, 2]))
+    changed = {
+        "command": experiment([1, 2], "echo x=0.7 {overrides}"),
+        "removed-value": experiment([1, 3]),
+        "added-value": experiment([1, 2, 3]),
+    }[change]
+
+    with pytest.raises(StudyFingerprintMismatchError) as refused:
+        run_experiment(changed, from_phase="child", dry_run=dry_run)
+
+    if change == "added-value":
+        assert cli_refusal_text(refused.value) == (
+            "Skipped phase 'parent' was selected under a different config.\n"
+            "fix: Run with `--from-phase parent`."
+        )
+        winners = run_experiment(changed, from_phase="parent")
+        assert winners["parent"].completion["finished_trials"] == 3
+        return
+    assert {
+        "command": 'Changed: trial_command: "echo x=0.5 {overrides}" -> "echo x=0.7 {overrides}".',
+        "removed-value": "Changed: phase.search_space.lr.choices: [1,2] -> [1,3].",
+    }[change] in str(refused.value)
+    with pytest.raises(StudyFingerprintMismatchError) as same:
+        run_experiment(changed, from_phase="parent", dry_run=dry_run)
+    assert cli_refusal_text(same.value).startswith(cli_refusal_text(refused.value).split("\n")[0])
+
+
 @pytest.mark.parametrize("changed_setting", ["goal", "goal-and-training", "constraint", "gate"])
 def test_from_phase_names_the_skipped_phase_to_reread(tmp_path: Path, changed_setting: str) -> None:
-    """Changing a reading setting points to the skipped phase that must re-read its trials."""
+    """Changing a reading setting points to the skipped phase that must re-read its trials. A changed trainer input beside it is named first."""
     original = _chained_experiment(tmp_path / "runs")
     previous = run_experiment(original)
     if changed_setting == "constraint":
@@ -109,10 +155,7 @@ def test_from_phase_names_the_skipped_phase_to_reread(tmp_path: Path, changed_se
             run_experiment(changed, from_phase="child", dry_run=dry_run)
         message = cli_refusal_text(refused.value)
         if training_changed:
-            assert message == (
-                "Skipped phase 'parent' was selected under a different config.\n"
-                "fix: Run with `--from-phase parent`."
-            )
+            assert "Changed: phase.fixed_overrides.width: " in message
         else:
             assert message == (
                 "Skipped phase 'parent' was selected under different reading settings.\n"

@@ -434,13 +434,12 @@ Before a claim, failure performs no post-failure study reconciliation and MCP re
 
 `--from-phase NAME` skips the phases before `NAME` and uses their published winners, without retraining them even with `storage: null`. Every ancestor of the phases it runs needs a published winner; an unpublished one can be inspected but does not count. Winners of unrelated earlier phases are carried too. Each is checked against its evidence and keeps its original provenance.
 
-A refusal names what to run instead:
+A refusal names the first skipped phase that has to run. With persistent storage, starting there reuses its recorded trials; with `storage: null`, that phase and those after it train again.
 
-- **No earlier results in the workdir.** Run without `--from-phase`, or from the earliest ancestor it needs. A mistyped `--set workdir=...` is the usual cause, so check the path first. Nothing is written. If only the `workdir` moved, set `workdir` to its new location and keep the same trainer directory.
-- **A skipped phase has no published winner.** Start from the earliest such phase.
-- **Bounds or a skipped phase's `repeats.reduce` changed.** Run from the phase the refusal names, the first skipped phase for bounds and the changed one for `repeats.reduce`, so that it reselects from its recorded trials. With `storage: null` that phase and those after it train again, and the refusal drops `--from-phase` when it is the first phase.
-- **Another setting of a skipped phase or its parents changed.** Start from the phase it names. That run reuses the trials the config still matches and names any setting that must change back.
-- **Reading settings changed.** Start from the skipped phase it names, so that it re-reads its kept trials. With `storage: null`, restore the original settings or run those phases again.
+- **A skipped phase has no published winner.** Start from that phase. If the experiment has earlier results, check the `workdir` first: a mistyped `--set workdir=...` is the usual cause. Nothing is written. If only the `workdir` moved, set `workdir` to its new location and keep the same trainer directory.
+- **Bounds or a skipped phase's `repeats.reduce` changed.** Started there, the phase reselects from its recorded trials.
+- **Another setting of a skipped phase or its parents changed.** The refusal compares the phase's study with the config and names each changed key with its old and new value, as [a run of that phase would](#resolve-a-changed-study-or-trainer-environment). A change the study can continue under, such as an added search value, names the phase to start from instead.
+- **Reading settings changed.** Started there, the phase re-reads its finished trials.
 
 **Continue past an aborted arm.** A run stops when a phase fails. An independent arm can then start with `--from-phase`, without a winner for the aborted one, once its own ancestors have published winners. A first run that stops at the abort publishes none. In that case take the aborted phase out of the config and run without `--from-phase`: the ancestors replay, the other arm trains, and the aborted phase keeps its trials for when you put it back.
 

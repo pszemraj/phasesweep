@@ -100,8 +100,10 @@ def _preflight_skipped_winners(
     :raises ResumeWinnerMissingError: A required skipped phase has no persisted ``winner.yaml``.
     :raises WinnerIntegrityError: A skipped phase's persisted winner is invalid
         or incomplete.
+    :raises StudyFingerprintMismatchError: The study a skipped winner was selected from does not
+        fit the current config.
     :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce``, reading
-        settings or any other part of the config require reselecting a skipped winner.
+        settings or another change the study fits require reselecting a skipped winner.
     :raises TrialEvidenceMissingError: A skipped winner's source trial evidence
         is missing or changed.
     :raises PublicationAccessError: The recorded publication cannot be read as
@@ -198,6 +200,8 @@ def _load_winner(
     :raises ResumeWinnerMissingError: The publication holds no winner for the phase.
     :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
         partial-result policy, or carries a ``repeats`` block that is not the phase's axis.
+    :raises StudyFingerprintMismatchError: The study the winner was selected from does not fit
+        the current config, so running the phase would be refused too.
     :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce``, reading
         settings or any other part of the config require the phase to run or reselect first.
     :raises TrialEvidenceMissingError: The winner's source trial evidence is missing or changed.
@@ -250,6 +254,7 @@ def _load_winner(
         )
     study = None if studies is None else study_named(studies.get(phase.name, ()), winner.study_name)
     if stored_fp != current_fp:
+        reader, read_phase = judge, phase
         if previous is not None and experiment.persistent:
             # A persistent study can re-read its trials when restoring the published reading
             # accounts for the whole mismatch.
@@ -268,8 +273,10 @@ def _load_winner(
                     remediation=run_it_first,
                     changed=("different reading settings",),
                 )
-        # A winner file records only the hash, so the refusal can name no changed key. The run it
-        # asks for compares the study's recorded config and can.
+        # A winner file records only the hash. Its study records the config, so it names the
+        # changed keys, and refuses here what a run of this phase would refuse next.
+        if study is not None:
+            fingerprint_ops._verify_recorded_identity(study, reader, read_phase)
         raise ResumeSelectionChangedError(
             f"Skipped phase {phase.name!r} was selected under a different config.",
             remediation=run_it_first,

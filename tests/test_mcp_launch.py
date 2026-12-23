@@ -25,7 +25,7 @@ import phasesweep.mcp.tools as mcp_tools
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import FloatParam, IntParam, Repeats, Sampler
-from phasesweep.engine.errors import ResumeSelectionChangedError
+from phasesweep.engine.errors import ResumeSelectionChangedError, StudyFingerprintMismatchError
 from phasesweep.engine.locking import _experiment_lock, sweep_marker
 from phasesweep.engine.paths import (
     _artifact_root_identity,
@@ -347,7 +347,7 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
 def test_resume_refusal_names_the_changed_selection_input(
     tmp_path: Path, change: str, cause: str
 ) -> None:
-    """A skipped winner refused over one changed selection input names that input, at the launch gate and in a runner's failure. The gate names the skipped phase's from_phase unless the training config changed, since the run may then refuse that phase's study too."""
+    """A skipped winner refused over one changed selection input names that input, at the launch gate and in a runner's failure. The gate names the skipped phase's from_phase unless the training config changed. The runner reads the ledger, so it refuses that change as the study's own mismatch."""
     trainer = write_constant_trainer(tmp_path)
 
     def experiment(reduce: Literal["mean", "median"], goal: str) -> Experiment:
@@ -387,11 +387,16 @@ def test_resume_refusal_names_the_changed_selection_input(
     )
     assert store.launch_inventory()[0] == []
 
-    with pytest.raises(ResumeSelectionChangedError) as refused:
+    with pytest.raises(StudyFingerprintMismatchError) as refused:
         run_experiment(changed, from_phase="q", dry_run=True)
-    remediation = terminal_failure_payload(
+    failure = terminal_failure_payload(
         refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
-    )["remediation"]
+    )
+    if change == "training":
+        assert failure["code"] == "fingerprint_mismatch"
+        return
+    assert isinstance(refused.value, ResumeSelectionChangedError)
+    remediation = failure["remediation"]
     assert isinstance(remediation, str)
     assert remediation.startswith(f"A phase this launch skipped was selected under {cause}.")
     assert "bounds" not in remediation
