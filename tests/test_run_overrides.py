@@ -249,7 +249,10 @@ def test_published_winner_survives_a_failed_later_generation(
         status["current_generation_id"] if continuation == "append" else published_id
     )
     expected_label = "unpublished" if continuation == "append" else "published"
-    assert f"# winner generation: {expected_generation} ({expected_label})" in winners.output
+    # The run refused before it started leaves the published generation the one shown, so its
+    # winner needs no line of its own.
+    named = f"# winner generation: {expected_generation} ({expected_label})" in winners.output
+    assert named is (continuation != "prepend_drift")
     phases_payload = status["phases"]
     assert isinstance(phases_payload, list) and isinstance(phases_payload[0], dict)
     phase_payload = next(phase for phase in phases_payload if phase["name"] == "p")
@@ -264,10 +267,7 @@ def test_published_winner_survives_a_failed_later_generation(
         published = winners.output.split("=== p ===", 1)[1]
         assert "objective: 0.5" in published and "changed_metric:" not in published
         assert "# original annotation" in published and "changed annotation" not in published
-        assert (
-            f"# Historical experiment result: published generation {published_id} does not "
-            "match the current config."
-        ) in winners.output
+        assert "# This generation does not match the current config." in winners.output
         assert (
             "# Producing argparse trainer base, before phase overrides.\n"
             "trainer_config:\n  caption: original-base"
@@ -289,8 +289,7 @@ def test_unpublished_winner_discloses_semantic_config_drift(tmp_path: Path) -> N
     path.write_text(yaml.safe_dump(payload), encoding="utf-8")
 
     result = invoke_cli(["show-winners", str(path)])
-    assert "# Historical experiment result: unpublished generation" in result.output
-    assert "does not match the current config" in result.output
+    assert "# This generation does not match the current config." in result.output
     assert "objective: 0.5" in result.output
     inspected = invoke_cli(["status", str(path)])
     status = yaml.safe_load(inspected.output)

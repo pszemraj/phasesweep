@@ -122,9 +122,6 @@ def _assert_repeat_summary(saved: bytes, output: str) -> None:
     assert (
         f"# trial_number {full['trial_number']} names the group's last member."
     ) in output.splitlines()
-    assert (
-        "# Choose a checkpoint explicitly from repeats.members below; each member includes its trial_dir."
-    ) in output.splitlines()
 
 
 @pytest.mark.integration
@@ -137,7 +134,7 @@ def test_show_winners_uses_published_repeat_metadata_after_config_drift(tmp_path
     config_path.write_text(yaml.safe_dump(changed), encoding="utf-8")
 
     result = invoke_cli(["show-winners", str(config_path)])
-    assert "# Historical experiment result:" in result.output
+    assert "# This generation does not match the current config." in result.output
     repeated = result.output.split("=== repeated ===\n", 1)[1].split("=== scalar ===", 1)[0]
     _assert_repeat_summary(contents["repeated"], repeated)
     _assert_member_directories(experiment, contents["repeated"])

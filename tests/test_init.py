@@ -146,11 +146,7 @@ def test_init_template_loads_validates_and_scaffolds_a_catalog(
         config = f"{template}.yaml"
         result = invoke_cli(["init", "--template", template], runner=runner)
         assert f"Wrote the {template} template to" in result.output
-        assert f"phasesweep validate {config}" in result.output
-        assert f"phasesweep run {config} --dry-run" in result.output
-        assert f"phasesweep status {config} --trials" in result.output
-        assert f"phasesweep mcp init-catalog --from {config}" in result.output
-        assert "phasesweep explain lists the top-level config keys" in result.output
+        assert result.output.endswith(f"\nNext: phasesweep validate {config}\n")
 
         config_path = Path(config).resolve()
         experiment = load_experiment(config_path)
@@ -297,14 +293,14 @@ def test_init_preserves_question_mark_in_journal_path(tmp_path: Path) -> None:
     assert not (tmp_path / "local").exists()
 
 
-def test_init_prints_next_commands_with_the_expanded_path(
+def test_init_prints_the_next_command_with_the_expanded_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Printed commands must name the written file, not the raw ``-o`` value.
+    """The printed command must name the written file, not the raw ``-o`` value.
 
     Shell quoting suppresses ``~`` expansion, so echoing the unexpanded option
-    value produces commands that address a different, nonexistent path.
+    value produces a command that addresses a different, nonexistent path.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
 
@@ -312,9 +308,7 @@ def test_init_prints_next_commands_with_the_expanded_path(
 
     written = tmp_path / "experiments" / "starter.yaml"
     assert written.is_file()
-    assert f"phasesweep validate {written}" in result.output
-    assert f"phasesweep run {written} --dry-run" in result.output
-    assert f"phasesweep mcp init-catalog --from {written}" in result.output
+    assert f"Next: phasesweep validate {written}\n" in result.output
     assert "~" not in result.output
 
 
@@ -391,21 +385,17 @@ def test_init_losing_publish_race_preserves_other_writer(
     assert not list(tmp_path.glob(".starter.yaml.*.tmp"))
 
 
-def test_init_points_to_template_prerequisites_and_adaptation(tmp_path: Path) -> None:
-    """The generated header owns setup and adaptation advice before launch commands."""
-    result = invoke_cli(["init", "--template", "mlflow", "-o", str(tmp_path)])
-    assert "read the template header for prerequisites and trainer adaptation" in result.output
-    assert result.output.index("template header") < result.output.index("phasesweep validate")
-    assert "Before running:" not in result.output
+def test_the_mlflow_template_header_holds_its_adaptation_advice(tmp_path: Path) -> None:
+    """The generated file owns the setup and adaptation advice."""
+    invoke_cli(["init", "--template", "mlflow", "-o", str(tmp_path)])
     config = (tmp_path / "mlflow.yaml").read_text(encoding="utf-8")
     assert "# For your own trainer, replace the command, the metric and every trainer key" in config
     assert "The cost constraint and the mlflow_required gates belong to the demo." in config
     assert "phasesweep explain mlflow.run_mode" in config
 
 
-def test_init_help_identifies_mlflow_prerequisites() -> None:
-    """MLflow help names its server and experiment prerequisites."""
-    result = invoke_cli(["init", "--help"])
-    text = " ".join(result.output.split())
-    assert "mlflow needs a tracking server and an existing experiment" in text
-    assert "Every one runs as written" not in text
+def test_init_list_identifies_mlflow_prerequisites() -> None:
+    """The template list names the server and experiment the MLflow template needs."""
+    result = invoke_cli(["init", "--list"])
+    (listed,) = [line for line in result.output.splitlines() if line.startswith("mlflow")]
+    assert "requires a tracking server and an existing experiment" in listed

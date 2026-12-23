@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 from pathlib import Path
 
@@ -112,15 +113,14 @@ def test_a_validate_refusal_prints_the_warnings_held_before_it_in_the_phase_colu
 
 
 def _section(lines: list[str], heading: str) -> list[str]:
-    """Return a report's section: its heading line through the line before the next blank.
+    """Return a report's section: its heading line through the line before the next blank or the end.
 
     :param list[str] lines: The report's lines.
     :param str heading: The heading line, such as ``  phases``.
     :return list[str]: The section's lines.
     """
     start = lines.index(heading)
-    end = lines.index("", start)
-    return lines[start:end]
+    return [*itertools.takewhile(bool, lines[start:])]
 
 
 def _chain(tmp_path: Path) -> Experiment:
@@ -247,7 +247,7 @@ def test_a_dry_run_over_recorded_trials_reports_each_phase_and_its_total(
     assert lines[:3] == [
         "phasesweep run --dry-run  t",
         "",
-        "Dry run: no trial launches and no summary is written.",
+        "Dry run: nothing is launched or written.",
     ]
     assert _section(lines, "  plan") == [
         "  plan",

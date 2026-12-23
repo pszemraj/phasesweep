@@ -438,10 +438,7 @@ def test_a_parent_only_stage_then_the_full_config_counts_the_take_apart_from_the
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
 
     shape = _stderr_shape(capsys.readouterr().err)
-    assert (
-        "##:##:##  p  nothing to run, 3 trials already finished, replaying the recorded result"
-        in shape
-    )
+    assert "##:##:##  p  nothing to run, 3 trials already finished" in shape
     assert "##:##:##  c  1 trial to run, 1 at a time, 1 taken from p" in shape
     (headline,) = [line for line in shape if line.startswith("Finished in ")]
     assert re.fullmatch(
@@ -1044,7 +1041,7 @@ def test_a_group_taken_across_two_parent_winners_reports_both_scores(tmp_path: P
 
 
 def test_a_child_reports_what_happened_to_the_attempt_it_took(tmp_path: Path) -> None:
-    """The parent's winner is the rerun of an interrupted trial, so the child whose winner is that attempt says so too: in ``show-winners`` and in the counts ``status`` and MCP read."""
+    """The parent's winner is the rerun of an interrupted trial, so the child whose winner is that attempt counts it too, in the counts ``status`` and MCP read."""
     trainer, launches = _trainer(tmp_path, hold_x=2.0)
     experiment = _experiment(tmp_path, trainer)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
@@ -1055,9 +1052,6 @@ def test_a_child_reports_what_happened_to_the_attempt_it_took(tmp_path: Path) ->
 
     assert winners["c"].attempt_id == winners["p"].attempt_id
     assert count_launches(launches) == 5
-    parent, child = invoke_cli(["show-winners", str(config)]).output.split("=== c ===")
-    assert "# interrupted: 1 of 3 results came from a rerun, the winner among them" in parent
-    assert "# interrupted: 1 of 2 results came from a rerun, the winner among them" in child
     status = yaml.safe_load(invoke_cli(["status", str(config)]).output)
     assert [phase["interrupted_reruns"] for phase in status["phases"]] == [1, 1]
 

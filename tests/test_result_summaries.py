@@ -116,7 +116,7 @@ def test_repeat_summary_includes_losing_infeasible_and_partial_groups(
     assert partial.mean == partial.min == partial.max == 7.0
     assert partial.sd is None and partial.aggregate is None and not partial.eligible
     rendered = render_trial_tables(tables, experiment, csv_root=None, width=80, color=False)
-    assert "Repeat groups (statistics include infeasible measured members):" in rendered
+    assert "\nRepeat groups:\n" in rendered
     assert "n/expected" in rendered and "aggregate" in rendered and "eligible" in rendered
     assert "3/3" in rendered and "1/3" in rendered
 

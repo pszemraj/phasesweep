@@ -308,10 +308,8 @@ def test_dry_run_does_not_launch(tmp_path, caplog, monkeypatch):
     assert not (Path(tmp_path / "runs") / "summary.yaml").exists()
     # An example command is reported for each phase.
     assert [name for name, _placeholders, _command in example_commands(caplog)] == ["a", "b"]
-    # The sampler and what every phase shares are disclosed before any trial would run.
-    text = plan_text(caplog)
-    assert "random seed 0" in text
-    assert "every phase is resumable, reproducible" in text
+    # The sampler is disclosed before any trial would run.
+    assert "random seed 0" in plan_text(caplog)
     assert winners["a"].params["lr"] == exp.phases[0].search_space["lr"].low
     assert winners["b"].effective_overrides["lr"] == winners["a"].params["lr"]
 
@@ -425,7 +423,7 @@ def test_show_winners_renders_historical_annotations_on_config_drift(
     write_config("new hypothesis", "y")
 
     result = invoke_cli(["show-winners", str(config_path)])
-    assert "Historical experiment result" in result.output
+    assert "# This generation does not match the current config.\n" in result.output
     assert "# original hypothesis" in result.output
     assert "new hypothesis" not in result.output
 
@@ -528,7 +526,7 @@ def test_status_from_another_directory_judges_drift_where_the_trainer_ran(
     phases = yaml.safe_load(payload)["phases"]
     assert [phase["winner_config_matches_current"] for phase in phases] == [True]
     output = invoke_cli(["show-winners", str(config_path)]).output
-    assert "Historical experiment result" not in output
+    assert "does not match the current config" not in output
     with pytest.raises(StudyFingerprintMismatchError, match="Changed: execution.cwd"):
         run_experiment(load_experiment(config_path), dry_run=True)
 
@@ -835,7 +833,7 @@ def test_cli_boundary_separates_internal_errors_from_operational_failures(
 def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Counts print first, then the failure is a `phasesweep:` line with a retry step naming the command as typed."""
+    """Counts print first, then the failure is one `phasesweep:` line that points at the warnings above it."""
     monkeypatch.setattr(
         "phasesweep.tracking.publication.sync_tracking",
         lambda *_args, **_kwargs: {"pending": 2, "delivered": 1},
@@ -851,10 +849,7 @@ def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format
     assert status == 1
     assert captured.out == "pending: 2\ndelivered: 1\n"
     assert captured.err == (
-        "phasesweep: MLflow delivery remains pending: 2 records could not be sent or settled; "
-        "the warnings above give each cause.\n"
-        "fix: Once those causes are resolved, run this command again:\n"
-        f"phasesweep sync-tracking {config}\n"
+        "phasesweep: MLflow results are still pending; the warnings above give each cause.\n"
     )
 
 

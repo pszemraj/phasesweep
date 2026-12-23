@@ -29,21 +29,19 @@ from phasesweep.engine.state import (
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
     RERUN_OF_ATTR,
-    InterruptedReruns,
     PhaseCounts,
     Winner,
 )
 from phasesweep.evidence.evaluation import run_extractor
 from phasesweep.evidence.models import LogRegexExtractor, WandbSummaryRequiredGate
 from phasesweep.plan_report import PlanReport
-from phasesweep.run_report import banner, interrupted_clause, summary
+from phasesweep.run_report import banner, summary
 from phasesweep.runtime.console import ConsoleHandler, held_warnings
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportBlock, command_line
 from tests.conftest import (
     FAKE_TRAIN_METRIC,
     grid_experiment,
-    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     make_trial_context,
@@ -53,7 +51,6 @@ from tests.conftest import (
     write_experiment_config,
     write_param_echo_trainer,
 )
-from tests.recovery_helpers import stale_trial_rerun_config
 
 STAMP = "12:00:00  "
 OOM = "non-zero exit code 1; stderr: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"
@@ -487,7 +484,6 @@ def _closing(
                 "                               configured range extends to 0)",
                 "",
                 "Next: phasesweep status c.yaml --trials",
-                "Ways out: phasesweep show-winners c.yaml",
             ],
             id="80",
         ),
@@ -509,7 +505,6 @@ def _closing(
                 "                               0)",
                 "",
                 "Next: phasesweep status c.yaml --trials",
-                "Ways out: phasesweep show-winners c.yaml",
             ],
             id="60",
         ),
@@ -518,7 +513,7 @@ def _closing(
 def test_the_summary_repeats_a_winners_advisories_as_notes_under_it(
     experiment: Experiment, width: int, expected: list[str]
 ) -> None:
-    """Each advisory fact the winner carried is a note under it, and the last lines point to its remedies."""
+    """Each advisory fact the winner carried is a note under it."""
     noted = (
         "no trial beat the configuration it inherited: winner eval_loss 0.28, depth winner "
         "trial 2 measured 0.3 at optimizer.lr=0.0003",
@@ -535,31 +530,22 @@ def test_the_summary_repeats_a_winners_advisories_as_notes_under_it(
     )
 
 
-def test_the_summary_without_advisories_has_no_notes_and_no_ways_out_line(
-    experiment: Experiment,
-) -> None:
+def test_the_summary_without_advisories_has_no_notes(experiment: Experiment) -> None:
     """A run whose winners carried no advisory closes with the Next line alone."""
     lines = _closing(experiment, (), 80)
-    assert not any("note:" in line or "Ways out:" in line for line in lines)
+    assert not any("note:" in line for line in lines)
     assert lines[-1] == "Next: phasesweep status c.yaml --trials"
 
 
-def test_the_replay_only_summary_has_no_phase_block_but_the_ways_out_line(
-    experiment: Experiment,
-) -> None:
-    """A run that only replays prints its advisories as it goes, so its short summary ends with the pointer to them."""
+def test_the_replay_only_summary_has_no_phase_block(experiment: Experiment) -> None:
+    """A run that only replays prints its advisories as it goes, so its summary names only the generation that holds the winners."""
     noted = ("no trial ran below the winner's optimizer.lr=0.0003",)
     assert _closing(experiment, noted, 120, replayed_generation_id="g1") == [
         "",
-        "Finished in 3.0s: nothing to run, 8 trials already finished, and generation g1 already "
-        "publishes these winners.",
+        "Finished in 3.0s: nothing to run; generation g1 already publishes these winners.",
         "",
         "Next: phasesweep status c.yaml --trials",
-        "Ways out: phasesweep show-winners c.yaml",
     ]
-    assert _closing(experiment, (), 120, replayed_generation_id="g1")[-1] == (
-        "Next: phasesweep status c.yaml --trials"
-    )
 
 
 def test_the_summary_prints_a_winner_directory_and_each_written_file_whole(
@@ -870,7 +856,7 @@ def test_banner_shows_the_journal_as_a_path_and_in_memory_storage_as_words() -> 
     experiment = _banner_experiment()
     for storage, value in (
         (experiment.storage, "/srv/runs/phases.journal"),
-        (None, "none (in memory)"),
+        (None, "none (storage: null keeps no trials between runs)"),
     ):
         configured = experiment.model_copy(update={"storage": storage})
         shown = banner(
@@ -1113,7 +1099,7 @@ _EDGE = "no trial ran below the winner's x=1 (tried 1..3, at the configured lowe
 def test_a_replay_only_run_prints_its_winners_advisory_under_the_phase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A phase whose target is met warns about its winner before the winner line, as when it ran, and the short summary points to the same advisories."""
+    """A phase whose target is met warns about its winner before the winner line, as when it ran."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setenv("COLUMNS", "500")
     config = _advised_config(tmp_path)
@@ -1126,10 +1112,7 @@ def test_a_replay_only_run_prints_its_winners_advisory_under_the_phase(
     assert re.match(r"\d\d:\d\d:\d\d  a  warning: ", lines[warning])
     assert "a  winner: trial " in lines[warning + 1]
     assert not any("note:" in line for line in lines)
-    assert lines[-3:-1] == [
-        f"Next: phasesweep status {config} --trials",
-        f"Ways out: phasesweep show-winners {config}",
-    ]
+    assert lines[-2] == f"Next: phasesweep status {config} --trials"
 
 
 @pytest.mark.integration
@@ -1149,29 +1132,3 @@ def test_a_resumed_run_notes_the_advisory_of_a_phase_it_replays(
     summary_b = next(i for i, line in enumerate(lines) if line.startswith("  b  "))
     block = lines[lines.index("  a  3 complete") : summary_b]
     assert f"             note: {_EDGE}" in block
-    assert lines[-2].startswith("Ways out: ")
-
-
-def test_the_summary_says_how_many_results_reran_an_interrupted_trial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A phase whose winner reran an interrupted trial says so under the winner's flagged line, as a fact without a remedy; each zero or false clause is left out."""
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setenv("COLUMNS", "500")
-    _experiment, config = stale_trial_rerun_config(tmp_path)
-
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
-
-    lines = capsys.readouterr().err.splitlines()
-    details = next(i for i, line in enumerate(lines) if line.lstrip().startswith("details: "))
-    assert lines[details + 1] == (
-        "             interrupted: 1 of 2 results came from a rerun, the winner among them"
-    )
-    assert sum("interrupted:" in line for line in lines) == 1
-    winners = invoke_cli(["show-winners", str(config)])
-    assert "\n# interrupted: 1 of 2 results came from a rerun, the winner among them\n" in (
-        winners.output
-    )
-    assert interrupted_clause(InterruptedReruns(results=13, reruns=2, earlier_attempt=1)) == (
-        "2 of 13 results came from a rerun; 1 scored from an earlier attempt's result"
-    )

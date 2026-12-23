@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import re
-import shlex
 import signal
 import time
 from pathlib import Path
@@ -59,7 +58,6 @@ from tests.tracking_helpers import (
 )
 
 _PENDING_STEP = f"results are saved locally. Send them with {SYNC_TRACKING_STEP}."
-_REFUSAL = "its cause is in its warning above."
 
 
 @pytest.mark.integration
@@ -446,13 +444,11 @@ def test_sync_tracking_names_what_keeps_its_records_pending(
     capsys: pytest.CaptureFixture[str],
     failure: str,
 ) -> None:
-    """sync-tracking ends with the step that clears what is left: a retry or a fix in MLflow.
+    """sync-tracking ends with what keeps the results pending.
 
-    A tracker that gives no answer is named with its tracking URI, and the step is a retry. A
-    record MLflow refuses, as for a run deleted in MLflow, is named in its warning, printed on
-    the console under a ``warning:`` label, and the step is to fix that cause in MLflow, since
-    a retry alone meets the same refusal. Either step ends with the command as typed, its
-    ``--set`` and ``--generation`` flags included, on a line of its own.
+    A tracker that gives no answer is named with its tracking URI. A record MLflow refuses, as
+    for a run deleted in MLflow, is named in its warning, printed on the console under a
+    ``warning:`` label, and the closing line points at the warnings.
     """
     sweep = _interrupted_sweep(tmp_path, monkeypatch, persistent=True)
     experiment = sweep.experiment
@@ -479,19 +475,16 @@ def test_sync_tracking_names_what_keeps_its_records_pending(
     assert invoke_cli_boundary(["sync-tracking", *arguments], monkeypatch) == expected_status
 
     error = capsys.readouterr().err
-    command = shlex.join(["phasesweep", "sync-tracking", *arguments]) + "\n"
     if failure == "no-answer":
         assert error.endswith(
-            "phasesweep: MLflow delivery remains pending: MLflow tracking target "
+            "phasesweep: MLflow results are still pending: MLflow tracking target "
             f"experiment_name={experiment.mlflow.experiment_name!r} at "
             f"{experiment.mlflow.tracking_uri!r} did not answer within timeout_seconds.\n"
-            f"fix: Once the server answers, run this command again:\n{command}"
         )
         assert sweep.summaries() == []
     else:
         assert error.endswith(
-            f"phasesweep: MLflow delivery remains pending: MLflow refused 1 record; {_REFUSAL}\n"
-            f"fix: Fix the cause in MLflow, then run this command again:\n{command}"
+            "phasesweep: MLflow results are still pending; the warnings above give each cause.\n"
         )
         assert (
             f"MLflow: attempt record {stem} of generation {sweep.generation} is pending (MLflow "
@@ -538,7 +531,7 @@ def test_a_ctrl_c_during_sync_tracking_says_what_stays_pending_and_exits_130(
     assert lines[-1] == f"phasesweep sync-tracking {config}"
     stopped = next(i for i, line in enumerate(lines) if line.startswith("phasesweep: stopped"))
     assert " ".join(lines[stopped:-1]) == (
-        "phasesweep: stopped with 2 records pending. Rerun the same command to send what is left:"
+        "phasesweep: stopped with 2 results pending. Rerun the same command to send what is left:"
     )
     counts = publication.delivery_counts(sweep.experiment)
     assert (counts.pending, counts.delivered) == (2, 0)

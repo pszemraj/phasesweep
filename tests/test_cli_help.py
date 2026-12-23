@@ -23,7 +23,7 @@ def test_top_level_help_shows_the_whole_sync_tracking_summary() -> None:
 
     line = next(line for line in output.splitlines() if line.lstrip().startswith("sync-tracking"))
 
-    assert line.split(None, 1)[1] == "Reconcile and retry MLflow uploads."
+    assert line.split(None, 1)[1] == "Send pending MLflow results."
     assert "..." not in line
     assert all(len(line) <= 80 for line in output.splitlines())
 
@@ -40,9 +40,8 @@ def test_help_names_the_first_step_and_the_exit_statuses_a_caller_acts_on() -> N
     assert "Start with phasesweep init" in help_text()
     for command in ("run", "sync-tracking", "prune"):
         assert "Exit status 75" in help_text(command), command
-        assert "run the same command again" in help_text(command), command
+        assert "blocked for now" in help_text(command), command
     assert "128+N" in help_text("run")
-    assert "resumes" in help_text("run")
 
 
 def test_sync_tracking_help_names_the_omitted_generation_scope() -> None:

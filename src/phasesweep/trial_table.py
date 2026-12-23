@@ -12,7 +12,6 @@ from pathlib import Path
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, sampler_search_space
 from phasesweep.engine.code_state import CodeStateGroup, patch_path
-from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.paths import TRIALS_CSV_FILENAME
 from phasesweep.engine.read import (
     _REPEAT_GROUP_COLUMN,
@@ -24,12 +23,7 @@ from phasesweep.engine.read import (
 )
 from phasesweep.engine.state import OBSERVED_PREFIX
 from phasesweep.next_steps import refusal_lines
-from phasesweep.run_report import (
-    INTERRUPTED_LABEL,
-    duration_text,
-    interrupted_clause,
-    taken_clause,
-)
+from phasesweep.run_report import duration_text, taken_clause
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
@@ -318,9 +312,9 @@ def _group_lines(
 
     :param Sequence[RepeatGroupView] groups: The phase's repeat groups.
     :param Phase phase: The configured phase, for its search space and repeat key.
-    :param int width: Terminal width the explanatory lines wrap to.
+    :param int width: Columns available to each line.
     :param bool color: Whether to style the winner rows.
-    :return list[str]: Two explanatory lines, then the table.
+    :return list[str]: A blank line and the heading, then the table.
     """
     order, param_columns = _by_params(
         phase,
@@ -357,8 +351,7 @@ def _group_lines(
         columns.append(_Column(f"observed_n:{name}", counts, numeric=True))
     return [
         "",
-        *wrap("Repeat groups (statistics include infeasible measured members):", width),
-        *wrap("Group numbers can change as members arrive.", width),
+        "Repeat groups:",
         *_table_lines(columns, [group.winner for group in ordered], width=width, color=color),
     ]
 
@@ -416,8 +409,6 @@ def _phase_lines(
         ]
         if facts:
             count = f"{count} ({', '.join(facts)})"
-        if (interrupted := interrupted_clause(table.reruns)) is not None:
-            notes.append(f"{INTERRUPTED_LABEL} {interrupted}")
     better = "lower" if experiment.metric.goal == "minimize" else "higher"
     lines = wrap(
         f"{table.phase}: {count}, {experiment.metric.name} ({better} is better)",
@@ -426,17 +417,6 @@ def _phase_lines(
     )
     if table.refusal is not None:
         lines.extend(refusal_lines(table.refusal, width, indent=INDENT))
-    for position, gains in table.growth:
-        lines.extend(
-            wrap(
-                f"search_space grew at draw position {position}: {gains}",
-                width,
-                indent=INDENT,
-                subsequent_indent=INDENT * 2,
-            )
-        )
-    if table.pruned:
-        notes.append(pruned_trials_note(table.pruned))
     notes.extend(table.checkpoint_warnings)
     if winner_generation is not None:
         notes.append(f"winner from {winner_generation}")
@@ -500,22 +480,27 @@ def render_trial_tables(
     return "\n".join(lines)
 
 
-def unsettled_running_comment(running: int, command: str, width: int | None = None) -> str:
-    """Say that trials recorded RUNNING belong to no live run and that a rerun settles them.
+def activity_comment(experiment: str, running: int | None, width: int | None) -> str:
+    """Say who may still change what ``status`` shows: another process, or only the next run.
 
-    :param int running: How many trials the ledger records as RUNNING while no run holds the locks.
-    :param str command: The shell-quoted ``phasesweep run`` command that repeats the invocation.
+    :param str experiment: The experiment's name.
+    :param int | None running: How many trials the ledger records as RUNNING while no process
+        holds the experiment's lock, or ``None`` while one does.
     :param int | None width: Terminal width to wrap to, ``# ``-prefixing each line; ``None`` keeps
         the sentence on one line.
-    :return str: The ``#`` comment, its last line the command.
+    :return str: The ``#`` comment.
     """
-    verb, pronoun = ("is", "it") if running == 1 else ("are", "them")
-    text = (
-        f"No run is active; {plural(running, 'trial')} {verb} recorded RUNNING. Rerun the same "
-        f"config to settle {pronoun}. A trainer still running is stopped, so let it exit first "
-        "to keep its result."
-    )
-    lines = (
-        [f"# {text}"] if width is None else wrap(text, width, indent="# ", subsequent_indent="# ")
-    )
-    return "\n".join([*lines, f"# {command}"])
+    if running is None:
+        text = (
+            f"Another phasesweep process is using experiment {experiment!r}; counts and winners "
+            "are as of this read."
+        )
+    else:
+        verb, trainers = ("is", "its trainer") if running == 1 else ("are", "their trainers")
+        text = (
+            f"No run is active; {plural(running, 'trial')} {verb} recorded RUNNING; the next run "
+            f"stops {trainers} if still running."
+        )
+    if width is None:
+        return f"# {text}"
+    return "\n".join(wrap(text, width, indent="# ", subsequent_indent="# "))

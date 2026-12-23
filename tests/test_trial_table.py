@@ -70,7 +70,6 @@ def _table(
     finished: int | None = None,
     uncounted: tuple[tuple[str, int], ...] = (),
     refusal: PhaseRefusal | None = None,
-    growth: tuple[tuple[int, str], ...] = (),
     target: int = 4,
 ) -> TrialTable:
     """Build a table whose columns are the core ones plus every optional key any row carries.
@@ -93,7 +92,7 @@ def _table(
         uncounted=uncounted,
         groups=groups,
         refusal=refusal,
-        growth=growth,
+        growth=(),
     )
 
 
@@ -174,17 +173,16 @@ def test_a_maximized_metric_says_higher_is_better() -> None:
     assert "depth: 2 of 2 trials, eval_loss (higher is better)" in rendered.splitlines()
 
 
-def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -> None:
-    """Growth notes follow the refusal and its fix, with hanging indents where they wrap."""
+def test_a_refusal_prints_under_the_heading_with_its_fix() -> None:
+    """A phase that would refuse a run says so, and its step, above its rows."""
     phase = _phase("search", n_trials=16, lr=CategoricalParam(type="categorical", choices=[0.001]))
     refusal = PhaseAbortRefusedError(
         "Phase 'search' previously aborted.",
         remediation="Raise phases[search].n_trials and rerun.",
     )
     rows = [_row(index, 0.5, {"lr": 0.001}) for index in range(2)]
-    growth = ((12, "lr +0.003, +0.01"), (14, "lr +0.03"))
     tables = _tables(
-        _table("search", rows, refusal=refusal, growth=growth, target=16),
+        _table("search", rows, refusal=refusal, target=16),
         represented=None,
         published=None,
         winners={},
@@ -192,24 +190,11 @@ def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -
 
     lines = _render(tables, phase).splitlines()
 
-    assert lines[3:8] == [
+    assert lines[3:6] == [
         "search: 2 of 16 trials, eval_loss (lower is better)",
         "  Phase 'search' previously aborted.",
         "  fix: Raise phases[search].n_trials and rerun.",
-        "  search_space grew at draw position 12: lr +0.003, +0.01",
-        "  search_space grew at draw position 14: lr +0.03",
     ]
-
-    long_growth = ((12, "lr " + ", ".join(f"+{n / 1000}" for n in range(3, 12))),)
-    unrefused = _tables(
-        _table("search", rows[:1], growth=long_growth, target=16),
-        represented=None,
-        published=None,
-        winners={},
-    )
-    narrow = _render(unrefused, phase, width=40).splitlines()
-    start = narrow.index("  search_space grew at draw position 12:")
-    assert narrow[start + 1].startswith("    ") and not narrow[start + 1].startswith("     ")
 
 
 def test_storage_null_names_the_last_runs_csv_when_one_exists(
@@ -291,9 +276,7 @@ def test_repeat_groups_mark_every_member_of_the_winning_group(
             "  winner      1        0.7  3     1      2  COMPLETE  0.5s",
             "  winner      2        0.9  3     2      2  COMPLETE  0.5s",
             *directories,
-            "Repeat groups (statistics include infeasible measured",
-            "members):",
-            "Group numbers can change as members arrive.",
+            "Repeat groups:",
             "          group  x  n/expected  reduce  aggregate  mean      sd"
             "  min  max  eligible  observed:acc  observed_n:acc",
             "              5  1         2/3  mean            -   1.5  0.7071    1    2  no"

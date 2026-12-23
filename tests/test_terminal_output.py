@@ -60,7 +60,7 @@ _PAD = " " * 17
 _STARTER_DRY_RUN_AT_80 = [
     "phasesweep run --dry-run  phasesweep_starter",
     "",
-    "Dry run: no trial launches and no summary is written.",
+    "Dry run: nothing is launched or written.",
     "",
     "  objective      eval_loss, minimize",
     f"{_PAD}read by json_envelope: path result.json,",
@@ -88,9 +88,6 @@ _STARTER_DRY_RUN_AT_80 = [
     "      searches optimizer.lr: 0.0001, 0.0003",
     "      grid order: shuffled, not as listed",
     "      comment: Keep the winning depth fixed and compare two learning rates.",
-    "",
-    "    every phase is resumable, reproducible",
-    "    GPU isolation disabled by gpu_policy='none'.",
     "",
     "  plan",
     "    depth          would launch 2 trials",
@@ -163,8 +160,8 @@ def test_a_fix_steps_command_stays_whole_and_flush_left_on_a_terminal(
 
     def refuse(_path: Path, **_: object) -> Experiment:
         raise PhaseTrialsFailedError(
-            "MLflow delivery remains pending.",
-            remediation=f"Once the server answers, run this command again:\n{command}",
+            "MLflow results are still pending.",
+            remediation=f"Send them with:\n{command}",
         )
 
     monkeypatch.setattr("phasesweep.cli.load_experiment", refuse)
@@ -176,8 +173,8 @@ def test_a_fix_steps_command_stays_whole_and_flush_left_on_a_terminal(
     assert status == 1
     assert len(command) > 60
     assert stderr.text.split("\n") == [
-        "phasesweep: MLflow delivery remains pending.",
-        "fix: Once the server answers, run this command again:",
+        "phasesweep: MLflow results are still pending.",
+        "fix: Send them with:",
         command,
         "",
     ]
@@ -222,7 +219,7 @@ def test_validate_wraps_its_rows_under_their_labels_without_dict_syntax(
     assert lines[:10] == [
         "phasesweep validate  phasesweep_starter",
         "",
-        "OK: the config is valid and nothing was launched.",
+        "OK: the config is valid.",
         "",
         "  objective      eval_loss, minimize",
         "                 read by json_envelope: path result.json,",
@@ -371,7 +368,7 @@ def test_a_printed_command_names_a_config_that_starts_with_a_dash_as_a_path(
     """``Path`` drops ``./``, so ``-sweep.yaml`` gets it back and the pasted command parses."""
     monkeypatch.chdir(tmp_path)
     assert invoke_cli_boundary(["init", "-o", "./-sweep.yaml"], monkeypatch) == 0
-    assert "  phasesweep validate ./-sweep.yaml" in capsys.readouterr().out.splitlines()
+    assert "Next: phasesweep validate ./-sweep.yaml" in capsys.readouterr().out.splitlines()
 
     setting = ["--set", "phases[depth].gpu_policy=none"]
     assert invoke_cli_boundary(["validate", "./-sweep.yaml", *setting], monkeypatch) == 0

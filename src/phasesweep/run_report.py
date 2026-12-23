@@ -13,9 +13,8 @@ from dataclasses import dataclass
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import phase_draws
-from phasesweep.engine.code_state import code_states_note
 from phasesweep.engine.confound import _flagged_checks
-from phasesweep.engine.state import InterruptedReruns, PhaseCounts, Winner
+from phasesweep.engine.state import PhaseCounts, Winner
 from phasesweep.evidence.models import compile_wandb_query
 from phasesweep.runtime.files import journal_file_path
 from phasesweep.runtime.terminal import (
@@ -187,10 +186,10 @@ def winner_facts(winner: Winner, metric_name: str) -> tuple[list[str], list[str]
     head = [f"trial {winner.trial_number}", f"{metric_name} {objective_text(winner.metric)}"]
     completion = winner.completion
     if completion.get("incomplete"):
-        head += [
-            f"INCOMPLETE {completion['finished_trials']}/{completion['requested_trials']} finished",
-            f"timeout scope {completion['timeout_scope']}",
-        ]
+        head.append(
+            f"INCOMPLETE {completion['finished_trials']}/{completion['requested_trials']} "
+            f"finished ({completion['timeout_scope']} timeout)"
+        )
     tail = param_facts(winner.params)
     group = winner.repeats
     if group is not None:
@@ -212,20 +211,17 @@ def phase_start(
     remaining: int,
     reruns: int,
     taken: Mapping[str, int] | None = None,
-    taking: bool = False,
 ) -> ProgressLine:
-    """Build the line that opens a phase: what it will run, or that it replays.
+    """Build the line that opens a phase: what it will run, or that it has nothing to run.
 
     :param Experiment experiment: The experiment, for the width of the phase-name column.
-    :param Phase phase: The phase about to run or replay.
+    :param Phase phase: The phase the run reached.
     :param int finished: Trials the phase trained that count toward its target already, none of
         them taken.
     :param int remaining: Trials still needed to reach ``phase.n_trials``, none of them taken.
     :param int reruns: Reruns among those, for interrupted trials and retried grid cells.
     :param Mapping[str, int] | None taken: Trials a parent's winner filled without training,
         by the phase that trained them, defaults to none.
-    :param bool taking: Whether this run added any of them, so that a phase with nothing to run
-        selects anew instead of replaying, defaults to False.
     :return ProgressLine: The block to log.
     """
     takes = [taken_clause(taken)] if taken else []
@@ -234,7 +230,6 @@ def phase_start(
             "nothing to run",
             *([] if takes and not finished else [f"{plural(finished, 'trial')} already finished"]),
             *takes,
-            *([] if taking else ["replaying the recorded result"]),
         ]
     else:
         clauses = [f"{plural(remaining, 'trial')} to run"]
@@ -296,13 +291,15 @@ def _labelled(
 
 
 def storage_text(experiment: Experiment) -> str:
-    """Name where a run records its trials: the journal file, or ``none (in memory)``.
+    """Name where a run records its trials: the journal file, or that nothing outlives the run.
 
     :param Experiment experiment: The experiment; ``auto`` storage resolves under its artifact root.
     :return str: The journal file as :func:`display_path` spells it, or that none is kept.
     """
     url = experiment.resolved_storage
-    return "none (in memory)" if url is None else display_path(journal_file_path(url))
+    if url is None:
+        return "none (storage: null keeps no trials between runs)"
+    return display_path(journal_file_path(url))
 
 
 def trackers_text(experiment: Experiment) -> str:
@@ -449,27 +446,6 @@ def duration_text(seconds: float) -> str:
     return f"{minutes}m{rest:02d}s"
 
 
-#: The label of the line that says how many of a phase's results reran an interrupted trial.
-INTERRUPTED_LABEL = "interrupted:"
-
-
-def interrupted_clause(reruns: InterruptedReruns) -> str | None:
-    """Say how many of a phase's results reran an interrupted trial, as a fact, not a warning.
-
-    :param InterruptedReruns reruns: The phase's counts (:func:`_interrupted_reruns`).
-    :return str | None: Such as ``2 of 13 results came from a rerun, the winner among them; 1
-        scored from an earlier attempt's result``, or ``None`` when no result reran.
-    """
-    if not reruns.reruns:
-        return None
-    text = f"{reruns.reruns} of {plural(reruns.results, 'result')} came from a rerun"
-    if reruns.winner:
-        text += ", the winner among them"
-    if reruns.earlier_attempt:
-        text += f"; {reruns.earlier_attempt} scored from an earlier attempt's result"
-    return text
-
-
 def log_path_lines(path: str, width: int, *, color: bool) -> list[str]:
     """Draw the run log's path whole, on its own line under ``log:`` when it does not fit after it.
 
@@ -504,14 +480,12 @@ def summary(
     :param float elapsed: Wall-clock seconds the engine took.
     :param Mapping[str, PhaseCounts] counts: Trial counts of each phase the run executed.
     :param Mapping[str, Winner] winners: Every phase's winner; the advisories its selection
-        logged (:attr:`Winner.advisory_facts`) are repeated as notes under it, and a replay-only
-        summary, which draws no phase block, still ends with the ways-out line when any carried one.
+        logged (:attr:`Winner.advisory_facts`) are repeated as notes under it.
     :param str | None from_phase: The phase ``--from-phase`` started at; earlier phases are
         reported as skipped.
     :param Sequence[str] written: The files this run wrote, each as :func:`display_path` spells it.
     :param str next_command: The command that reads the result.
-    :param str show_winners_command: The ``show-winners`` command a flagged winner and the
-        closing ways-out line point to.
+    :param str show_winners_command: The ``show-winners`` command a flagged winner points to.
     :param str | None launch_free_generation_id: The generation a run that launched no trial
         wrote only to publish its winners, which the headline names, defaults to None.
     :param int width: Columns available to each line.
@@ -522,8 +496,8 @@ def summary(
     finish = f"Finished in {duration_text(elapsed)}"
     if replayed_generation_id is not None:
         headline = (
-            f"{finish}: nothing to run, {_trials_text(counts)} already finished, "
-            f"and generation {replayed_generation_id} already publishes these winners."
+            f"{finish}: nothing to run; generation {replayed_generation_id} already publishes "
+            "these winners."
         )
     else:
         headline = f"{finish}: {run_totals(counts)}"
@@ -535,28 +509,22 @@ def summary(
     lines = ["", *wrap(headline, width)]
     lines[1] = paint_word(lines[1], finish, "label", color=color)
     next_line = f"{paint('Next:', 'label', color=color)} {next_command}"
-    ways_out = (
-        [f"{paint('Ways out:', 'label', color=color)} {show_winners_command}"]
-        if any(winner.advisory_facts for winner in winners.values())
-        else []
-    )
     if replayed_generation_id is not None:
-        return [*lines, "", next_line, *ways_out]
+        return [*lines, "", next_line]
 
     name_width = max((len(phase.name) for phase in experiment.phases), default=0)
     pad = INDENT + " " * (name_width + len(GAP))
     notes = pad + " " * len(f"{_WINNER_WORD}{GAP}")
 
-    def note(label: str, text: str, style: Style) -> list[str]:
-        """Draw a labelled note under the winner's facts.
+    def note(label: str, text: str) -> list[str]:
+        """Draw a labelled warning under the winner's facts.
 
-        :param str label: The note's label.
-        :param str text: The note.
-        :param Style style: How the console styles the label.
-        :return list[str]: The note's lines.
+        :param str label: The warning's label.
+        :param str text: The warning.
+        :return list[str]: The warning's lines.
         """
         drawn = fit_lines(text, width - len(notes), label=label)
-        drawn[0] = paint_word(drawn[0], label, style, color=color)
+        drawn[0] = paint_word(drawn[0], label, "warning", color=color)
         return [notes + line for line in drawn]
 
     reached = {phase.name for _index, phase in experiment.phases_from(from_phase)}
@@ -594,18 +562,12 @@ def summary(
         drawn[0] = paint_word(drawn[0], _WINNER_WORD, "winner", color=color)
         lines.extend(pad + line for line in drawn)
         if winner.confound is not None and (flagged := _flagged_checks(winner.confound)):
-            lines.extend(note("flagged:", ", ".join(flagged), "warning"))
-            code = winner.confound["checks"]["code_revision"]
-            if code["verdict"] == "heterogeneous":
-                states = code_states_note(code["detail"]["states"], experiment)
-                lines.extend(note("code:", states, "warning"))
+            lines.extend(note("flagged:", ", ".join(flagged)))
             details = paint("details:", "label", color=color)
             lines.append(f"{notes}{details} {show_winners_command}")
         for fact in winner.advisory_facts:
-            lines.extend(note("note:", fact, "warning"))
+            lines.extend(note("note:", fact))
         if counted is not None:
-            if (interrupted := interrupted_clause(counted.reruns)) is not None:
-                lines.extend(note(INTERRUPTED_LABEL, interrupted, "label"))
             lines.extend(
                 pad + paint(display_path(path), "path", color=color) for path in counted.winner_dirs
             )
@@ -613,27 +575,21 @@ def summary(
         # Each path is a line of its own, never wrapped, so a person or agent can copy it.
         lines.extend(["", paint("Written", "label", color=color)])
         lines.extend(INDENT + paint(path, "path", color=color) for path in written)
-    return [*lines, "", next_line, *ways_out]
+    return [*lines, "", next_line]
 
 
 def run_totals(counts: Mapping[str, PhaseCounts]) -> str:
     """Count the phases and trials a run covered, as the summary headline and ``run.log`` say it.
 
+    The part of the trials a parent's winner filled without training is named beside their count.
+
     :param Mapping[str, PhaseCounts] counts: Trial counts toward each executed phase's
         ``n_trials``, as ``status --trials`` counts them, with the previous run's share.
-    :return str: For example ``2 phases, 6 trials, 4 from a previous run``.
+    :return str: For example ``2 phases, 6 trials (1 taken from a parent's winner), 4 from a
+        previous run``.
     """
+    trials = plural(sum(item.counted for item in counts.values()), "trial")
+    if taken := sum(item.taken for item in counts.values()):
+        trials += f" ({taken} taken from a parent's winner)"
     earlier = sum(item.earlier for item in counts.values())
-    return f"{plural(len(counts), 'phase')}, {_trials_text(counts)}, {earlier} from a previous run"
-
-
-def _trials_text(counts: Mapping[str, PhaseCounts]) -> str:
-    """Count the trials in the result, naming the part a parent's winner filled without training.
-
-    :param Mapping[str, PhaseCounts] counts: Trial counts of each phase.
-    :return str: For example ``4 trials`` or ``4 trials (1 taken from a parent's winner)``.
-    """
-    trials = sum(item.counted for item in counts.values())
-    taken = sum(item.taken for item in counts.values())
-    text = plural(trials, "trial")
-    return f"{text} ({taken} taken from a parent's winner)" if taken else text
+    return f"{plural(len(counts), 'phase')}, {trials}, {earlier} from a previous run"

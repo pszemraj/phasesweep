@@ -13,7 +13,6 @@ module and is checked unchanged before every reuse and at module teardown.
 from __future__ import annotations
 
 import logging
-import shlex
 import signal
 from collections.abc import Iterator
 from pathlib import Path
@@ -423,26 +422,27 @@ def test_a_lowered_target_counts_only_the_reruns_it_launches(
 
 
 _NO_RUN_ACTIVE = (
-    "No run is active; 1 trial is recorded RUNNING. Rerun the same config to settle it. "
-    "A trainer still running is stopped, so let it exit first to keep its result."
+    "No run is active; 1 trial is recorded RUNNING; the next run stops its trainer if still "
+    "running."
 )
-_RUN_ACTIVE = "A run is active on this experiment; counts and winners are as of this read."
+_RUN_ACTIVE = (
+    "Another phasesweep process is using experiment 't'; counts and winners are as of this read."
+)
 
 
-def _leading_comment(output: str, expected: str) -> tuple[str, str]:
+def _leading_comment(output: str, expected: str) -> str:
     """Join the leading ``# `` lines of status output up to the end of ``expected``.
 
     A comment wraps to the terminal width in the table form, each line still a comment.
 
-    :return tuple[str, str]: The joined sentence and the line that follows it.
+    :return str: The joined sentence.
     """
     joined = ""
-    lines = output.splitlines()
-    for index, line in enumerate(lines):
+    for line in output.splitlines():
         if not line.startswith("# ") or joined == expected:
-            return joined, lines[index]
+            break
         joined = f"{joined} {line[2:]}".strip()
-    return joined, ""
+    return joined
 
 
 def test_status_tells_a_killed_run_from_a_live_one(harness: RerunHarness) -> None:
@@ -468,14 +468,12 @@ def test_status_tells_a_killed_run_from_a_live_one(harness: RerunHarness) -> Non
     for command in commands:
         shown = CliRunner().invoke(cli, command)
         assert shown.exit_code == 0, shown.output
-        settings = command[command.index("--set") :] if "--set" in command else []
-        rerun = f"# {shlex.join(['phasesweep', 'run', str(config), *settings])}"
-        assert _leading_comment(shown.output, _NO_RUN_ACTIVE) == (_NO_RUN_ACTIVE, rerun)
+        assert _leading_comment(shown.output, _NO_RUN_ACTIVE) == _NO_RUN_ACTIVE
         assert shown.output.count("No run is active") == 1
         with _experiment_lock(experiment):
             live = CliRunner().invoke(cli, command)
         assert live.exit_code == 0, live.output
-        assert _leading_comment(live.output, _RUN_ACTIVE)[0] == _RUN_ACTIVE
+        assert _leading_comment(live.output, _RUN_ACTIVE) == _RUN_ACTIVE
         assert "No run is active" not in live.output
         # A pending re-read's command would start a second run beside the active one.
         assert "phasesweep run" not in live.output

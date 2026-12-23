@@ -1378,7 +1378,6 @@ def _run_phase(
             remaining=plan.launches[0] if plan is not None and plan.later else remaining,
             reruns=reruns,
             taken=taken,
-            taking=bool(takes),
         )
     )
     log_takes(experiment, phase, study, takes)

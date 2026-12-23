@@ -402,7 +402,6 @@ def test_a_dry_run_lists_the_unset_name_with_the_plan_warnings_and_validate_does
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     output = invoke_cli(["validate", str(config)]).output
     assert "not set where phasesweep is launched" not in " ".join(output.split())
-    assert "names any listed environment variable that is unset" in " ".join(output.split())
 
 
 def test_a_set_listed_name_adds_no_warning_and_no_value(

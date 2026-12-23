@@ -160,12 +160,12 @@ def _prune(experiment: Experiment) -> prune_ops.PrunePlan:
     )
 
 
-def test_report_only_changes_nothing_and_prints_the_confirm_command(
+def test_report_only_changes_nothing_and_says_what_a_deletion_costs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Without --confirm prune deletes nothing and ends with the command that deletes, its prose
-    one statement per line when redirected; with ``storage: null`` there is no ledger to judge
-    by, so it refuses."""
+    """Without --confirm prune deletes nothing and ends with the total size and what a deletion
+    loses and keeps, on one line when redirected; with ``storage: null`` there is no ledger to
+    judge by, so it refuses."""
     experiment = _experiment(tmp_path)
     losers = _losers(experiment)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
@@ -177,11 +177,11 @@ def test_report_only_changes_nothing_and_prints_the_confirm_command(
 
     out = capsys.readouterr().out
     assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
-    warning = next(line for line in out.splitlines() if line.startswith("Deleted trainer files"))
-    assert "Retained copies and hard links" in warning
+    cost = out.splitlines()[-1]
+    assert cost.startswith("Total ") and "cannot be restored" in cost
+    assert cost.endswith("the files the metrics were read from are kept.")
     assert f"p: delete {len(losers)} of 4 trial directories" in out
     assert re.search(r"keep +trial_\d{5} .* current winner", out)
-    assert out.rstrip().endswith(f"phasesweep prune {config} --confirm")
     assert invoke_cli_boundary(["prune", str(config), "--set", "storage=null"], monkeypatch) == 1
     refusal = capsys.readouterr().err
     assert "storage: null keeps no ledger" in refusal
@@ -240,7 +240,7 @@ def test_report_identifies_the_directories_that_share_a_trial_number(
         lines = _render_prune_plan(
             plan,
             "exp.yaml",
-            command="phasesweep prune exp.yaml --confirm",
+            experiment="exp",
             confirm=False,
             busy=False,
             width=width,
@@ -279,7 +279,7 @@ def test_a_delete_row_names_the_rerun_that_scored_in_another_trials_directory(
     lines = _render_prune_plan(
         prune_ops.PrunePlan((phase,)),
         "exp.yaml",
-        command="phasesweep prune exp.yaml --confirm",
+        experiment="exp",
         confirm=False,
         busy=False,
         width=None,
@@ -894,7 +894,7 @@ def test_pruned_trials_reread_gates_on_captured_streams(
     )
     assert [trial.value for trial in _rows(gated)] == [trial.value for trial in _rows(experiment)]
     assert not _directory(loser).exists()
-    assert "stdout.log and stderr.log" in report
+    assert "logs and the files the metrics were read from are kept." in report
 
 
 def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -> None:
@@ -1618,10 +1618,7 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
             "`phasesweep status --trials` with the same config shows.",
         ]
     else:
-        assert reported[-2:] == [
-            "fix: Run this config first, then prune.",
-            f"phasesweep run {config}",
-        ]
+        assert f"phasesweep: {refused.value}" in reported
     assert sorted(_experiment_dir(corrected).glob("p/trial_*")) == directories
 
     assert run_experiment(corrected)["p"].trial_number == 1
@@ -1927,7 +1924,10 @@ def test_confirm_refuses_while_another_holder_has_the_lock(
         report = capsys.readouterr().out
 
     assert "Another phasesweep process holds the lock" in refusal
-    assert "--confirm is refused until it stops" in " ".join(report.split())
+    assert (
+        f"Another phasesweep process is using experiment {experiment.experiment!r}, so --confirm "
+        "is refused."
+    ) in " ".join(report.split())
     assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
 
 

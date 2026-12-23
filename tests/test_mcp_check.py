@@ -54,12 +54,10 @@ def test_mcp_check_wraps_lock_notice_only_on_a_terminal(
     )
     redirected = invoke_cli(argv)
     assert redirected.stderr == ""
-    assert redirected.output.split("this server's lock dir:\n", 1)[1] == (
-        f"  {locks}\n  {notice}\n"
-    )
+    assert redirected.output.split("\nlock dir:\n", 1)[1] == (f"  {locks}\n  {notice}\n")
     with terminal_stream("stdout", columns) as terminal:
         assert invoke_cli_boundary(argv, monkeypatch) == 0
-    suffix = terminal.text.split("this server's lock dir:\n", 1)[1].splitlines()
+    suffix = terminal.text.split("\nlock dir:\n", 1)[1].splitlines()
     assert suffix[0] == f"  {locks}"
     expected = {
         80: [
@@ -95,15 +93,6 @@ def test_mcp_check_reports_an_unusable_state_dir_beside_a_failing_entry(tmp_path
     assert "mem   FAIL  storage is null, and an MCP experiment needs a ledger" in result.stdout
     assert result.stderr.startswith("phasesweep mcp check: state_dir is not usable: ")
     assert "\nfix:" not in result.stderr
-
-
-def test_mcp_check_help_states_which_run_records_it_reports() -> None:
-    """The help names the records the check reports, and that a run awaiting recover-run passes."""
-    text = " ".join(invoke_cli(["mcp", "check", "--help"]).output.split())
-
-    assert "report unreadable or orphaned run records" in text
-    assert "still need `phasesweep mcp recover-run`" in text
-    assert "block launches" not in text
 
 
 def test_check_catalog_names_an_unparsable_config_once(tmp_path: Path) -> None:

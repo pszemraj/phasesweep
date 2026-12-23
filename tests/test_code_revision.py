@@ -403,7 +403,7 @@ def test_an_edit_between_two_trials_warns_at_launch_and_in_the_report_and_status
         f"commit {head[:12]} (trial 0); commit {head[:12]} with uncommitted changes "
         f"{second['diff'][:12]} (trial 1)"
     )
-    assert f"code: trials ran under 2 code states: {states}; patches in" in err
+    assert f"code_revision: ranked trials ran under 2 code states: {states}" in err
     status = invoke_cli(["status", str(config)]).output
     assert f"# p: trials ran under 2 code states: {states}; patches in" in status
     table = invoke_cli(["status", str(config), "--trials"]).output.splitlines()
@@ -497,7 +497,6 @@ def test_a_new_commit_between_runs_warns_and_flags_the_winner(
     states = f"commit {first_head[:12]} (trial 0); commit {second_head[:12]} (trial 1)"
     assert f"code_revision: ranked trials ran under 2 code states: {states}" in err
     assert "flagged: code_revision\n" in err
-    assert f"code: trials ran under 2 code states: {states}\n" in err
     grown = _grown(experiment, 2)
     check = _code_check(grown)
     assert check["verdict"] == "heterogeneous"
@@ -592,7 +591,7 @@ def test_outside_a_git_work_tree_nothing_is_recorded_or_flagged(
 def test_an_in_memory_winner_shows_the_commit_its_record_holds(
     tmp_path: Path, hermetic_git: None, monkeypatch: pytest.MonkeyPatch, n_trials: int
 ) -> None:
-    """Under ``storage: null`` no ledger holds the trials, so ``show-winners`` reads the winner's commit from its record's ``code_revision`` check, and when a lone ranked trial leaves that check unrun, it says no ledger was kept instead of blaming git."""
+    """Under ``storage: null`` no ledger holds the trials, so ``show-winners`` reads the winner's commit from its record's ``code_revision`` check, and prints no code line when a lone ranked trial leaves that check unrun."""
     repo = tmp_path / "repo"
     head = _committed_repo(repo)
     experiment = make_experiment(
@@ -607,7 +606,7 @@ def test_an_in_memory_winner_shows_the_commit_its_record_holds(
 
     shown = invoke_cli(["show-winners", str(config)]).output
     if n_trials == 1:
-        assert "# winner code: unknown (storage: null keeps no ledger to read it from)\n" in shown
+        assert "winner code" not in shown
         return
     (state,) = _code_check(experiment)["detail"]["states"]
     assert state["commit"] == head

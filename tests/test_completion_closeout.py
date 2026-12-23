@@ -67,6 +67,4 @@ def test_accepted_incomplete_winner_and_replay_log_counts_and_timeout_scope(
     lines = _winner_lines(experiment)
     assert len(lines) == 2
     for line in lines:
-        assert "INCOMPLETE" in line
-        assert "1/3 finished" in line
-        assert f"timeout scope {guard}" in line
+        assert f"INCOMPLETE 1/3 finished ({guard} timeout)" in line

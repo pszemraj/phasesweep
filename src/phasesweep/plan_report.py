@@ -18,7 +18,6 @@ from phasesweep.config.models import (
 from phasesweep.config.search import (
     CategoricalParam,
     lattice_steps,
-    phase_capability,
     phase_draws,
 )
 from phasesweep.engine.code_state import code_state_facts
@@ -53,10 +52,7 @@ _PHASE_HEADS = ("phase", "trials", "sampler", "at a time", "gpu", "inherits")
 #: Column of the phase table that holds the trial count, which aligns right.
 _TRIALS_COLUMN = 1
 
-_MLFLOW_UNCHECKED = (
-    "MLflow target: unchecked by validate and dry-run; credentials and experiment access are "
-    "checked before the phase's first trial."
-)
+_MLFLOW_UNCHECKED = "MLflow is not contacted by validate or a dry run."
 
 
 @dataclass
@@ -240,9 +236,7 @@ def _phase_lines(
     lines = [INDENT + paint("phases", "label", color=color)]
     if tabular:
         lines.append(paint(_BODY + draw(_PHASE_HEADS), "label", color=color))
-    capabilities = [phase_capability(phase, persistent=experiment.persistent) for phase in phases]
-    shared = len(set(capabilities)) == 1
-    for phase, row, capability in zip(phases, cells, capabilities, strict=True):
+    for phase, row in zip(phases, cells, strict=True):
         if tabular:
             lines.append(_BODY + draw(row))
         else:
@@ -257,13 +251,7 @@ def _phase_lines(
             room = max(width - len(lead), MIN_TEXT_WIDTH)
             lines.extend(hang(lead, pack(facts, room)))
         under = _BODY + INDENT
-        lines.extend(
-            _indented(
-                [*([] if shared else [capability]), *_search_notes(phase), *phase_notes(phase)],
-                width,
-                under,
-            )
-        )
+        lines.extend(_indented([*_search_notes(phase), *phase_notes(phase)], width, under))
         if (item := found_by_phase.get(phase.name)) is not None:
             lines.extend(_indented(item.notes, width, under))
             lines.extend(_warning_lines(item.warnings, width, indent=under, color=color))
@@ -271,12 +259,7 @@ def _phase_lines(
         paragraphs = [" ".join(text.split()) for text in re.split(r"\n\s*\n", phase.comment or "")]
         if comment := "\n\n".join(filter(None, paragraphs)):
             lines.extend(fit_lines(comment, width, label="comment:", indent=under))
-    footers = [f"every phase is {capabilities[0]}"] if shared else []
-    unisolated = [phase.name for phase in phases if phase.gpu_policy == "none"]
-    if unisolated:
-        where = "" if len(unisolated) == len(phases) else f" in {', '.join(unisolated)}"
-        footers.append(f"GPU isolation disabled by gpu_policy='none'{where}.")
-    return [*lines, *(["", *_indented(footers, width, _BODY)] if footers else [])]
+    return lines
 
 
 def _outlook_lines(outlook: DryRunOutlook, width: int, *, color: bool) -> list[str]:
@@ -355,10 +338,10 @@ class PlanReport(ReportBlock):
         ]
         warnings = self.checked_warnings if self.outlook is None else self.outlook.warnings
         if self.outlook is None:
-            opening = wrap("OK: the config is valid and nothing was launched.", width)
+            opening = wrap("OK: the config is valid.", width)
             opening[0] = paint_word(opening[0], "OK:", "winner", color=color)
         else:
-            opening = wrap("Dry run: no trial launches and no summary is written.", width)
+            opening = wrap("Dry run: nothing is launched or written.", width)
         sections = [
             _fact_lines(facts, width, color=color),
             _phase_lines(experiment, width, color=color, found=self.checked),

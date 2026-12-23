@@ -143,9 +143,8 @@ def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trai
         "Next: phasesweep status c.yaml --trials",
     ]
     replayed = _starter_summary(counts, 100, replayed_generation_id="g1")
-    assert " ".join(replayed[1:3]) == (
-        "Finished in 3.0s: nothing to run, 4 trials (1 taken from a parent's winner) already "
-        "finished, and generation g1 already publishes these winners."
+    assert replayed[1] == (
+        "Finished in 3.0s: nothing to run; generation g1 already publishes these winners."
     )
 
 
@@ -174,29 +173,16 @@ def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trai
         (
             {"finished": 0, "remaining": 0, "taken": {"depth": 2}},
             0,
-            ["learning_rate  nothing to run, 2 taken from depth, replaying the recorded result"],
-            [
-                "learning_rate  nothing to run, 2 taken from depth,",
-                "               replaying the recorded result",
-            ],
-        ),
-        (
-            {"finished": 0, "remaining": 0, "taken": {"depth": 2}, "taking": True},
-            0,
             ["learning_rate  nothing to run, 2 taken from depth"],
             ["learning_rate  nothing to run, 2 taken from depth"],
         ),
         (
             {"finished": 1, "remaining": 0, "taken": {"depth": 1}},
             0,
-            [
-                "learning_rate  nothing to run, 1 trial already finished, 1 taken from depth,",
-                "               replaying the recorded result",
-            ],
+            ["learning_rate  nothing to run, 1 trial already finished, 1 taken from depth"],
             [
                 "learning_rate  nothing to run, 1 trial already finished,",
-                "               1 taken from depth,",
-                "               replaying the recorded result",
+                "               1 taken from depth",
             ],
         ),
         (
@@ -209,7 +195,6 @@ def test_summary_counts_the_trials_a_parent_filled_apart_from_those_a_phase_trai
     ids=[
         "one-take-ahead",
         "reruns-and-finished",
-        "takes-replayed",
         "takes-only",
         "finished-and-taken",
         "no-take",
