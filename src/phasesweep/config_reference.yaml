@@ -30,7 +30,7 @@ experiment: string (required)
 trial_command: string (required)
 
 # ---------- Objective ----------
-# Invalid or non-finite results fail the trial, and tpe can keep drawing values that fail. For a diverged run, write a large finite loss instead of NaN.
+# Invalid or non-finite results fail the trial, and tpe can keep drawing values that fail. With tpe, write a large finite loss for a diverged run, not NaN.
 # For pending reads and retries with no result, see ../../docs/config.md#objective-evidence-constraints-and-gates
 # With storage set, a changed metric, constraint or gate re-reads finished trials instead of retraining them: ../../docs/runtime.md#correct-a-reading-setting
 
