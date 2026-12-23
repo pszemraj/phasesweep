@@ -17,7 +17,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import IntParam, Repeats, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -60,6 +60,7 @@ from tests.conftest import (
     count_launches,
     fresh_identity,
     invoke_cli_boundary,
+    json_key_metric,
     make_experiment,
     new_phase_study,
     parent_child_experiment,
@@ -600,6 +601,49 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
     assert count_launches(launches) - before == launched
     assert most is not None
     assert launched <= most <= 2
+
+
+@pytest.mark.integration
+def test_the_dry_run_bound_covers_retries_that_fail_between_passes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A new gate fails two of three kept trials, and their retries fail and pass in turn, so no two failures in a row stop the phase and it spends its whole target. The dry run's bound allows for that."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import json, sys
+        from pathlib import Path
+        out, log = Path(sys.argv[1]), Path(__file__).with_name("launches")
+        launch = len(log.read_text().splitlines()) if log.exists() else 0
+        with log.open("a") as handle:
+            handle.write("launch\\n")
+        out.write_text(json.dumps({"loss": launch, "ok": int(launch in (2, 4, 6))}))
+        """,
+    )
+
+    def experiment(*gates: JsonObject) -> Experiment:
+        cells = CategoricalParam(type="categorical", choices=[1, 2, 3])
+        return make_experiment(
+            persistent=tmp_path,
+            trial_command=f"python {trainer} {{trial_dir}}/r.json {{overrides}}",
+            metric=json_key_metric("loss"),
+            n_trials=7,
+            max_consecutive_failures=2,
+            sampler=Sampler(type="grid"),
+            search_space={"x": cells},
+            gates=list(gates),
+        )
+
+    run_experiment(experiment())
+    launches = tmp_path / "launches"
+    assert count_launches(launches) == 3
+    gated = experiment({"type": "json_scalar_bound", "path": "r.json", "key": "ok", "min": 1})
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(gated, dry_run=True)
+    run_experiment(gated)
+
+    assert count_launches(launches) - 3 == most_launches(caplog, "p") == 4
 
 
 def _two_cell_grid(tmp_path: Path, n_trials: int) -> Experiment:

@@ -687,18 +687,10 @@ def _preview_adoption(
     study = plan.complete
     taken = plan.taken + take
     low = min(plan.launches) - take
-    high_or_unknown: int | None = plan.most_launches - take
-    upper = (
-        max(
-            plan.most_launches,
-            *(
-                launches + retries
-                for launches, retries in zip(plan.launches, plan.conditional_reruns, strict=True)
-            ),
-        )
-        - take
-    )
-    conditional = any(plan.conditional_reruns)
+    most, retries = plan.most_launches
+    high_or_unknown: int | None = most - take
+    upper = most - take + retries
+    conditional = plan.failures_add
     placeholder = plan.adoption.rereads > 0
     verdicts: list[_PhaseResume | Winner | PhaseSweepError | None] = []
     for projected in (plan.complete, plan.failed):
@@ -746,14 +738,19 @@ def _preview_adoption(
             upper, conditional = rest + retries, retries > 0
         if not kept and not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
             low = plan.launches[0] - take
-    for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
+    for outcome, streak, judged in zip(
+        ("measures", "fails"),
+        ("every re-read measures", "enough re-reads in a row fail"),
+        verdicts,
+        strict=True,
+    ):
         if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
             continue
         if isinstance(judged, PhaseAbortRefusedError):
             log.warning(
                 PhaseWarning(
                     phase.name,
-                    f"aborts if every re-read {outcome} "
+                    f"aborts if {streak} "
                     f"(max_consecutive_failures={phase.max_consecutive_failures})",
                 )
             )

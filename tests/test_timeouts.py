@@ -442,7 +442,7 @@ def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ran
 
     assert preview.exit_code == 0, preview.output
     shown = " ".join(preview.output.split())
-    assert "aborts if every re-read fails" in shown
+    assert "aborts if enough re-reads in a row fail" in shown
     assert "may need to launch up to 2 trials depending on the re-read results" in shown
     winner = run_experiment(experiment(changed=True))["p"]
     assert (winner.metric, winner.completion["incomplete"]) == (1, False)
@@ -481,7 +481,7 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     assert killed_while_training(cut)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment(1, gate))
     preview = invoke_cli(["run", str(config), "--dry-run"])
-    assert "aborts if every re-read fails" in preview.output
+    assert "aborts if enough re-reads in a row fail" in preview.output
     assert "may need to launch" not in preview.output
     for dry_run in (False, True, False):
         with pytest.raises(PhaseAbortRefusedError, match="max_consecutive_failures=1"):

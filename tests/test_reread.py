@@ -283,7 +283,10 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     caplog.set_level(logging.INFO)
     before = tree_snapshot(tmp_path)
     run_experiment(corrected, dry_run=True)
-    assert "warning: aborts if every re-read fails (max_consecutive_failures=5)" in caplog.text
+    assert (
+        "warning: aborts if enough re-reads in a row fail (max_consecutive_failures=5)"
+        in caplog.text
+    )
     assert "is refused" not in caplog.text
     assert "p  launch count unresolved" in plan_lines(caplog)
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}

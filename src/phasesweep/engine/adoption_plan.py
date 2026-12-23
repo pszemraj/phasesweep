@@ -79,12 +79,13 @@ class AdoptionPlan:
     failed: optuna.Study
     #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
-    #: Launches that no mix of re-read outcomes exceeds, if every launch measures. A mix can pass
-    #: both of :attr:`launches`: it owes retries that no failure exists for when all measure, and
-    #: that the failure limit stops when all fail.
-    most_launches: int
-    #: Extra retry slots if the projected launches fail, by re-read outcome.
-    conditional_reruns: tuple[int, int]
+    #: Launches that no mix of re-read outcomes exceeds, if every launch measures, and the retries
+    #: that failing launches can add to them. A mix can pass both of :attr:`launches`: it owes
+    #: retries that no failure exists for when all measure, and that the failure limit stops when
+    #: all fail.
+    most_launches: tuple[int, int]
+    #: Whether a failing launch can add one, in either projection or between them.
+    failures_add: bool
     #: Whether a compatible study's accepted partial boundary carries over if every re-read measures.
     partial: bool
     #: The phase's other studies, which own the attempts the projections adopt.
@@ -219,6 +220,7 @@ def plan_adoption(
         replay=replay,
         study_name=study_name,
     )
+    most_launches = _most_launches(phase, complete, failed)
     return AdoptionPlan(
         taken=len(complete.adoption.taken),
         lender=None if lending is None else lending.lender,
@@ -229,8 +231,8 @@ def plan_adoption(
         complete=complete.study,
         failed=failed.study,
         launches=(complete.launches, failed.launches),
-        most_launches=_most_launches(phase, complete, failed),
-        conditional_reruns=(complete.conditional, failed.conditional),
+        most_launches=most_launches,
+        failures_add=max(complete.conditional, failed.conditional, most_launches[1]) > 0,
         partial=complete.partial,
         siblings=tuple(others),
     )
@@ -253,25 +255,27 @@ class _Projection(NamedTuple):
     partial: bool
 
 
-def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> int:
+def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> tuple[int, int]:
     """Bound the launches over every mix of re-read outcomes.
 
-    Each re-read that fails can owe its draw one retry, within the trials of the target that the
+    Each re-read that fails can owe its draw a retry, within the trials of the target that the
     kept ones leave.
 
     :param Phase phase: The phase.
     :param _Projection complete: The projection in which every re-read measures.
     :param _Projection failed: The projection in which every one fails.
-    :return int: The bound, when every launch measures.
+    :return tuple[int, int]: The bound when every launch measures, and the retries that failing
+        launches can add.
     """
     most = max(complete.launches, failed.launches)
     if complete.partial or not retries_failures(phase):
-        return most
+        return most, max(complete.conditional, failed.conditional)
     kept = len(_finished_trials(complete.study.get_trials(deepcopy=False))) + sum(
         _trial_run_state(row) in FINISHED_TRIAL_STATES for row in complete.later
     )
     owed = min(phase.n_trials - kept, complete.launches + complete.whole_run.rereads)
-    return max(most, owed)
+    most = max(most, owed)
+    return most, conditional_retries(phase, kept + most, most + len(complete.later))
 
 
 def _project(
