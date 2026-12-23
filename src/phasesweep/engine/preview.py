@@ -106,7 +106,7 @@ from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.engine.trial_dirs import _unavailable_trial_directory
 from phasesweep.errors import PhaseSweepError
 from phasesweep.plan_report import PhaseOutlook
-from phasesweep.run_report import rerun_clause, taken_clause
+from phasesweep.run_report import nothing_to_run_clauses, rerun_clause
 from phasesweep.runtime.commands import render_command
 from phasesweep.runtime.console import WarningHold
 from phasesweep.runtime.gpu import GpuPool
@@ -623,17 +623,11 @@ def _nothing_to_run(
     :param str condition: What that rests on, defaults to nothing.
     :return str: Such as ``nothing to run, 2 trials already finished, 1 taken from depth``.
     """
-    opening = f"nothing to run{condition}"
     if partial:
-        return f"{opening}, accepted a partial result at {finished} of {phase.n_trials} trials"
+        accepted = f"accepted a partial result at {finished} of {phase.n_trials} trials"
+        return f"nothing to run{condition}, {accepted}"
     taken = Counter(() if study is None else (row.phase for row in taken_rows(study).values()))
-    own = finished - sum(taken.values())
-    clauses = [opening]
-    if own or not taken:
-        clauses.append(f"{plural(own, 'trial')} already finished")
-    if taken:
-        clauses.append(taken_clause(taken))
-    return ", ".join(clauses)
+    return ", ".join(nothing_to_run_clauses(finished - sum(taken.values()), taken, condition))
 
 
 def _preview_adoption(

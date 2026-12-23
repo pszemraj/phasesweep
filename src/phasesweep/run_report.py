@@ -92,6 +92,24 @@ def taken_clause(taken: Mapping[str, int]) -> str:
     return f"{sum(taken.values()):,} taken from {and_list(sorted(taken))}"
 
 
+def nothing_to_run_clauses(
+    finished: int, taken: Mapping[str, int] | None, condition: str = ""
+) -> list[str]:
+    """Say that a phase needs no trial, and which trials meet its target.
+
+    :param int finished: Finished trials the phase trained itself.
+    :param Mapping[str, int] | None taken: Trials it took, by the phase that trained them.
+    :param str condition: What that rests on, defaults to nothing.
+    :return list[str]: The clauses, with the finished trials left out when it only took some.
+    """
+    clauses = [f"nothing to run{condition}"]
+    if finished or not taken:
+        clauses.append(f"{plural(finished, 'trial')} already finished")
+    if taken:
+        clauses.append(taken_clause(taken))
+    return clauses
+
+
 @dataclass(frozen=True)
 class ProgressLine(ReportBlock):
     """A progress line: facts beside a phase name, and a labelled note such as a trial's cause."""
@@ -225,19 +243,15 @@ def phase_start(
         by the phase that trained them, defaults to none.
     :return ProgressLine: The block to log.
     """
-    takes = [taken_clause(taken)] if taken else []
     if remaining == 0:
-        clauses = [
-            "nothing to run",
-            *([] if takes and not finished else [f"{plural(finished, 'trial')} already finished"]),
-            *takes,
-        ]
+        clauses = nothing_to_run_clauses(finished, taken)
     else:
         clauses = [f"{plural(remaining, 'trial')} to run"]
         if reruns:
             clauses.append(rerun_clause(reruns))
         clauses.append(f"{phase.n_jobs} at a time")
-        clauses.extend(takes)
+        if taken:
+            clauses.append(taken_clause(taken))
         if finished:
             clauses.append(f"{finished} already finished")
     return progress_line(experiment, phase, clauses, separator=", ")
