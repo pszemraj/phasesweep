@@ -177,7 +177,7 @@ from phasesweep.errors import (
 )
 from phasesweep.evidence.baseline import read_paths, trial_read_paths
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.run_report import phase_start, report
+from phasesweep.run_report import phase_start, progress_line, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -1276,7 +1276,7 @@ def _run_phase(
             else f"starts a new study, since {changed}"
         )
         if note is not None:
-            report.info("%s  %s", phase.name, note)
+            report.info(progress_line(experiment, phase, (), note=note, note_label=""))
     # Every phase checks the study it selects from once adoption has added its candidates; the
     # run's preflight checked root studies before that.
     _validate_selection_evidence(experiment, {phase.name: study})

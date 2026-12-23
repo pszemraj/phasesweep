@@ -143,6 +143,7 @@ from phasesweep.engine.trial_dirs import (
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import artifact_path, read_evidence_baseline
 from phasesweep.evidence.models import Gate
+from phasesweep.run_report import progress_line, report
 from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import (
     JsonObject,
@@ -150,10 +151,9 @@ from phasesweep.runtime.json import (
     canonical_json_sha256,
     json_object,
 )
-from phasesweep.runtime.terminal import REPORT_LOGGER, plural
+from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
-report = logging.getLogger(REPORT_LOGGER)
 
 #: Outcomes of attempts another study can take: a fatal outcome is no training result.
 _ADOPTED_OUTCOMES = _REREAD_OUTCOMES | {"interrupted"}
@@ -1902,12 +1902,8 @@ def adopt_kept_attempts(
     if replay is not None:
         carry_partial_decision(study, experiment, phase, replay)
     if rows := adoption.describe(planned=False):
-        report.info(
-            "%s  %s%s",
-            phase.name,
-            adoption.changed_reading(reading_settings(experiment, phase)),
-            rows,
-        )
+        changed = adoption.changed_reading(reading_settings(experiment, phase))
+        report.info(progress_line(experiment, phase, (), note=changed + rows, note_label=""))
     return adoption
 
 

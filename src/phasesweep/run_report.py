@@ -133,7 +133,7 @@ class ProgressLine(ReportBlock):
         :return str: The one-line text.
         """
         facts = self.separator.join([*self.head, *self.tail])
-        note = [f"{self.note_label} {self.note}"] if self.note else []
+        note = [f"{self.note_label} {self.note}".lstrip()] if self.note else []
         return GAP.join([self.phase, *([facts] if facts else []), *note])
 
 
@@ -164,7 +164,8 @@ def progress_line(
     :param Sequence[str] head: Facts packed first.
     :param Sequence[str] tail: Facts that may start a line of their own.
     :param str | None note: A note such as the first line of a recorded cause, if any.
-    :param str note_label: The note's label, defaults to ``reason:``.
+    :param str note_label: The note's label, defaults to ``reason:``; empty for a sentence that
+        stands alone.
     :param tuple[str, Style] | None marked: Word to style and its style, if any.
     :param str separator: Text between two facts, defaults to two spaces.
     :return ProgressLine: The block to log.
