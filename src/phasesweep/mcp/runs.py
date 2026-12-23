@@ -946,9 +946,9 @@ class RunStore:
         """Read and classify one run without mutating its persisted evidence.
 
         A dead or unverifiable runner without terminal evidence stays running until recovery
-        reconciles its cleanup: its trials may still run after its locks and sweep marker are
-        gone, so it keeps blocking a launch of its experiment and, through the sweep guard,
-        of any other whose config does not set ``allow_concurrent_sweeps``.
+        reconciles its cleanup: its trials may still run after its locks are gone, so it keeps
+        blocking a launch of its experiment. Another experiment waits only for its trainers,
+        which hold its sweep marker.
 
         :param RunHandle handle: Run whose state and recovery facts are needed.
         :param RunnerView | None view: Runner visibility already derived for this decision.

@@ -44,7 +44,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
 )
 from phasesweep.mcp import runner as mcp_runner
-from phasesweep.mcp.errors import NEW_RUN_RESUMES, SweepsRunningError, run_log_reference
+from phasesweep.mcp.errors import NEW_RUN_RESUMES, ExperimentBusyError, run_log_reference
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
@@ -291,10 +291,12 @@ def test_damaged_storage_recovery_unblocks_launches(
         observation = store.observe(handle)
         assert observation.state == "running"
         assert observation.recovery_required
-        # Its trials may outlive the runner's marker, so another experiment waits for recovery.
-        with pytest.raises(SweepsRunningError) as beside_dead_runner:
-            app.launch("other")
-        assert f"(experiment 't', run_id {run_id!r})" in str(beside_dead_runner.value)
+        with pytest.raises(ExperimentBusyError, match="has a run that needs recovery"):
+            app.launch("t")
+        # Nothing of the dead run is left running, so it holds up no other experiment.
+        other_id = app.launch("other")["run_id"]
+        assert isinstance(other_id, str)
+        assert wait_for_mcp_terminal(app, other_id, timeout=30) == "succeeded"
 
         state_dir = tmp_path / "state"
         for confirm in (False, True):
@@ -369,12 +371,6 @@ def test_damaged_storage_recovery_unblocks_launches(
     assert isinstance(relaunch_status["elapsed_seconds"], int)
     assert relaunch_status["reason"] == "terminal"
     assert relaunch_status["run"]["state"] == "succeeded"
-    other_id = app.launch("other")["run_id"]
-    assert isinstance(other_id, str)
-    assert wait_for_mcp_terminal(app, other_id, timeout=30) == "succeeded"
-    other_status = asyncio.run(app.await_run(other_id, timeout_seconds=30))
-    assert other_status["reason"] == "terminal"
-    assert other_status["run"]["state"] == "succeeded"
 
 
 @pytest.mark.integration

@@ -945,36 +945,45 @@ class PhaseSweepMCP:
         return None, "current_shared_study" if live else "terminal_snapshot_unavailable"
 
     def _sweeps_running(
-        self, reg: RegisteredExperiment, live: Sequence[RunHandle]
+        self, reg: RegisteredExperiment, unsettled: Sequence[RunHandle]
     ) -> SweepsRunningError | None:
         """Refuse, before a spawn, a launch the sweep guard would refuse in the runner.
 
-        This state's live runs count as well as the markers: a runner spawned a moment ago has
-        not taken its marker yet, and a dead runner blocks until recovery settles its trials,
-        which is after their trainers exit and free its marker.
+        This state's live runners count as well as the markers, since one spawned a moment ago
+        has not taken its marker yet. A dead runner counts while a trainer it started holds its
+        marker, and no longer, as for a sweep started with ``phasesweep run``: what recovery
+        still settles concerns its own experiment alone.
 
         :param RegisteredExperiment reg: The experiment to launch; only its config's setting counts.
-        :param Sequence[RunHandle] live: This state's runs observed running.
+        :param Sequence[RunHandle] unsettled: This state's runs of other experiments that are
+            running or await recovery.
         :raises McpToolError: The lock directory cannot be read.
         :return SweepsRunningError | None: The refusal, naming this state's runs by run id and
             catalog id, or ``None`` when the launch may start.
         """
         if reg.experiment.allow_concurrent_sweeps:
             return None
+        # Read before the markers, so a run that ends in between holds neither.
+        alive = {
+            handle.run_id for handle in unsettled if self._runs.launch_lease_held(handle.run_id)
+        }
         try:
             sweeps = running_sweeps(reg.experiment)
         except BUSY_PROBE_ERRORS as exc:
             log.info("sweep marker probe failed for experiment=%s: %s", reg.id, exc)
             raise McpToolError(LOCK_DIR_UNUSABLE) from None
-        blockers: dict[str | None, str] = {
+        marked = {sweep.generation_id for sweep in sweeps}
+        blockers = {
             handle.run_id: handle.experiment_id
-            for handle in sorted(live, key=lambda item: (item.started_at, item.run_id))
+            for handle in sorted(unsettled, key=lambda item: (item.started_at, item.run_id))
+            if handle.run_id in alive | marked
         }
         others = [sweep.experiment for sweep in sweeps if sweep.generation_id not in blockers]
         if not blockers and not others:
             return None
         return SweepsRunningError(
-            [*blockers.items(), *((None, name) for name in dict.fromkeys(others))]
+            [*blockers.items(), *((None, name) for name in dict.fromkeys(others))],
+            dead=[run_id for run_id in blockers if run_id not in alive],
         )
 
     def launch(self, experiment_id: str, from_phase: str | None = None) -> JsonObject:
@@ -998,8 +1007,8 @@ class PhaseSweepMCP:
             would meet, or a required directory is unusable, so the runner would fail its
             preflight.
         :raises LockProbeUnavailableError: The experiment's lock file cannot be read.
-        :raises SweepsRunningError: Another sweep runs on this machine, or another of this
-            state's runs is live, and the experiment's config does not set
+        :raises SweepsRunningError: Another sweep or a trainer it left runs on this machine, or
+            another of this state's runners is alive, and the experiment's config does not set
             ``allow_concurrent_sweeps``.
         :raises RunStateUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
@@ -1041,7 +1050,7 @@ class PhaseSweepMCP:
                 handles, unreadable = self._runs.launch_inventory()
             if unreadable:
                 raise RunStateUnknownError(unreadable)
-            live: list[RunHandle] = []
+            unsettled: list[RunHandle] = []
             for inventory_handle in handles:
                 observation = self._runs.observe(inventory_handle)
                 if observation.state != "running":
@@ -1052,7 +1061,7 @@ class PhaseSweepMCP:
                         inventory_handle.run_id,
                         recovery_required=observation.recovery_required,
                     )
-                live.append(inventory_handle)
+                unsettled.append(inventory_handle)
             # Read before the lock probe, so any generation claimed after this read belongs to
             # a sweep that took the lock after the probe and is newer than this run. A missing
             # or damaged pointer reads as no generation and never stops the launch.
@@ -1097,7 +1106,7 @@ class PhaseSweepMCP:
                 log.info("launch refused for experiment=%s: %s", experiment_id, unwritable)
                 raise McpToolError(EXPERIMENT_TREE_UNWRITABLE)
             # The runner's own marker would refuse it at preflight.
-            sweeps_running = self._sweeps_running(reg, live)
+            sweeps_running = self._sweeps_running(reg, unsettled)
             if sweeps_running is not None:
                 raise sweeps_running
             config_bytes = self._current_config_bytes(reg, refusal)

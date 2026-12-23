@@ -21,11 +21,15 @@ CatalogReloadRefusal: TypeAlias = Literal["invalid", "state_dir_changed"]
 NEW_RUN_RESUMES = "a new run of this experiment keeps its finished trials"
 
 
-def sweeps_running_text(blockers: Sequence[tuple[str | None, str]]) -> str:
+def sweeps_running_text(
+    blockers: Sequence[tuple[str | None, str]], *, dead: Collection[str] = ()
+) -> str:
     """Name the sweeps a launch would run beside and the key that refuses it.
 
     :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if it is
         one of this state's runs, and its experiment.
+    :param Collection[str] dead: Run ids among them whose runner is dead while a trainer it
+        started still runs, which recovery stops.
     :return str: The refusal.
     """
     named = "; ".join(
@@ -35,6 +39,10 @@ def sweeps_running_text(blockers: Sequence[tuple[str | None, str]]) -> str:
     return (
         f"Another sweep is running on this machine{f' ({named})' if named else ''}, and this "
         "config's allow_concurrent_sweeps is false."
+    ) + "".join(
+        f" Run {run_id!r} needs recovery: its runner died and a trainer it started still runs. "
+        f"Ask the user to {recover_run_step(run_id)}."
+        for run_id in dead
     )
 
 
@@ -398,13 +406,16 @@ class ExperimentBusyError(McpToolError):
 class SweepsRunningError(McpToolError):
     """Raised when a launch would start beside another sweep and its config does not opt in."""
 
-    def __init__(self, blockers: Sequence[tuple[str | None, str]]) -> None:
+    def __init__(
+        self, blockers: Sequence[tuple[str | None, str]], *, dead: Collection[str]
+    ) -> None:
         """Name the running sweeps.
 
         :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if
             it is one of this state's runs, and its experiment.
+        :param Collection[str] dead: Run ids among them whose runner is dead.
         """
-        super().__init__(sweeps_running_text(blockers))
+        super().__init__(sweeps_running_text(blockers, dead=dead))
 
 
 class RunStateUnknownError(McpToolError):

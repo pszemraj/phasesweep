@@ -43,6 +43,7 @@ from phasesweep.mcp.errors import (
     RunnerExitedBeforeReceiptError,
     RunStateUnknownError,
     SweepsRunningError,
+    recover_run_step,
 )
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.registry import Registry
@@ -50,7 +51,7 @@ from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
 from phasesweep.mcp.runs import RunStore, UnreadableRecord
 from phasesweep.mcp.tool_names import TOOL_LAUNCH_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
-from phasesweep.runtime.files import open_private_text
+from phasesweep.runtime.files import open_private_text, try_lock_file
 from phasesweep.runtime.reaper import (
     read_boot_id,
     read_pid_namespace,
@@ -69,10 +70,12 @@ from tests.mcp_helpers import (
     PopenCapture,
     call_mcp_tool,
     drift_experiment,
+    live_runs,
     make_mcp_app,
     make_run_handle,
     patch_popen_capture,
     side_effect_app,
+    stage_dead_run,
     write_mcp_catalog,
     write_srv_catalog,
     write_srv_config,
@@ -229,6 +232,45 @@ def test_launch_refuses_beside_another_sweep_before_spawn(
         "allow_concurrent_sweeps is false."
     )
     assert store.launch_inventory()[0] == []
+
+
+@pytest.mark.parametrize("left", ["nothing", "trainer", "runner"])
+def test_a_run_of_another_experiment_blocks_a_launch_only_while_its_processes_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str
+) -> None:
+    """A dead run that awaits recovery refuses no other experiment, as a killed CLI sweep refuses none; one whose trainer still holds the marker does, naming the recovery, and so does a runner that has not taken its marker yet."""
+    config, app, registry, store = side_effect_app(tmp_path)
+    run_id = "other-dead"
+    stage_dead_run(store, run_id, config, "other", cleanup_uncertain=True)
+    other = registry.get("srv").experiment.model_copy(
+        update={"experiment": "other", "workdir": str(tmp_path / "other")}
+    )
+    assert store.observe(live_runs(store)[0]).recovery_required
+    if left == "nothing":
+        patch_popen_capture(monkeypatch)
+        assert app.launch("srv")["state"] == "running"
+        return
+
+    monkeypatch.setattr(mcp_tools.subprocess, "Popen", _fail_popen)
+    with contextlib.ExitStack() as stack:
+        if left == "trainer":
+            stack.enter_context(sweep_marker(other, generation_id=run_id))
+        else:
+            lease = try_lock_file(store.launch_lease_path(run_id))
+            assert lease is not None
+            stack.enter_context(lease)
+        with pytest.raises(SweepsRunningError) as refusal:
+            app.launch("srv")
+
+    recovery = (
+        f" Run {run_id!r} needs recovery: its runner died and a trainer it started still runs. "
+        f"Ask the user to {recover_run_step(run_id)}."
+    )
+    assert str(refusal.value) == (
+        f"Another sweep is running on this machine (experiment 'other', run_id {run_id!r}), and "
+        "this config's allow_concurrent_sweeps is false."
+        f"{recovery if left == 'trainer' else ''}"
+    )
 
 
 @pytest.mark.parametrize("on_host", [True, False], ids=["host", "sandbox"])
