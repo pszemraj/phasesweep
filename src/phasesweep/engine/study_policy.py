@@ -801,16 +801,15 @@ def _scheduled_reruns(
     :param bool after_undrawn: Also count the grid retries that wait for undrawn cells.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
-    interrupted = _unreplaced_attempts(trials, interrupted=True)
-    positions = _draw_positions(trials) if interrupted else {}
-    measured = _measured_draw_positions(trials) if interrupted else set()
-    tried = (
-        {positions[trial.number] for trial in _finished_trials(trials)} if interrupted else set()
-    )
-    sources = sorted(
-        (trial for trial in interrupted if positions[trial.number] not in measured),
-        key=lambda trial: (positions[trial.number] in tried, trial.number),
-    )
+    sources = _unreplaced_attempts(trials, interrupted=True)
+    if sources:
+        positions = _draw_positions(trials)
+        measured = _measured_draw_positions(trials)
+        tried = {positions[trial.number] for trial in _finished_trials(trials)}
+        sources = sorted(
+            (trial for trial in sources if positions[trial.number] not in measured),
+            key=lambda trial: (positions[trial.number] in tried, trial.number),
+        )
     if phase is None:
         return sources
     undrawn = _undrawn_cells(phase, trials)
