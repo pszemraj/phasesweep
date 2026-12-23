@@ -497,7 +497,11 @@ def _read_rows(
         )
         <= 1
     )
-    for study, settled, reading in zip(studies, recovered, readings, strict=True):
+    # The first reason recorded for a directory stands, so the current reading speaks first.
+    for study, settled, reading in sorted(
+        zip(studies, recovered, readings, strict=True),
+        key=lambda each: each[2] is not None and json_text(each[2]) != current,
+    ):
         key = current if reading is None else json_text(reading)
         # An interrupted re-read can commit rows before claiming a generation.
         # A shorter snapshot cannot supply the bounds for an interrupted extension.

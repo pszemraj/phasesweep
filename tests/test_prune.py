@@ -1294,6 +1294,35 @@ def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(
     assert run_experiment(edited)["p"].metric == -3
 
 
+def test_the_winner_of_two_readings_is_named_the_current_winner(tmp_path: Path) -> None:
+    """A trial that wins under the corrected metric and under the one before it is the current winner to a user deciding what to delete by hand."""
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", type=Path, required=True)
+        ap.add_argument("--x", type=int, required=True)
+        args = ap.parse_args()
+        args.out.write_text(json.dumps({"loss": args.x, "corrected": 2 * args.x}))
+        """,
+    )
+    grid = {
+        "search_space": {"x": IntParam(type="int", low=1, high=3)},
+        "sampler": Sampler(type="grid", seed=1),
+        "n_trials": 3,
+    }
+    run_experiment(_experiment(tmp_path, **grid))
+    corrected = _experiment(tmp_path, key="corrected", **grid)
+    winner = run_experiment(corrected)["p"]
+
+    entries = prune_ops.plan_prune(corrected).phases[0].entries
+    kept = {entry.path.name: entry.kept for entry in entries}
+    assert kept[Path(str(winner.trial_dir)).name] == "current winner"
+
+
 def test_prune_refuses_a_changed_reading_beside_a_changed_tmpdir(tmp_path: Path) -> None:
     """``TMPDIR`` is a pass-through name even when ``env`` sets it, so a new value beside a changed reading still leaves the trials to the run that re-reads them."""
     grid = {
