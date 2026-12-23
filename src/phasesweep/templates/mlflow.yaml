@@ -11,6 +11,7 @@ execution:
   cwd: .
 # For your own trainer, replace the command, the metric and every trainer key, the searched ones included.
 # The cost constraint and the mlflow_required gates belong to the demo.
+# Save its checkpoints under {trial_dir}, or a later trial overwrites the winner's: phasesweep explain trial_command
 # Which run the trainer logs into: phasesweep explain mlflow.run_mode
 trial_command: "phasesweep-mlflow-train --config {config_path}"
 trainer_config:
