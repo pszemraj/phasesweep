@@ -70,29 +70,19 @@ from tests.conftest import (
     requires_nonroot,
     study_name,
     trial_outcome,
+    write_experiment_config,
     write_flaky_trainer,
     write_trainer,
     write_xy_trainer,
 )
 from tests.experiments import phase_payload, write_experiment
-from tests.ledger_fixtures import forbid_file_backed_storage, tree_changes, tree_snapshot
-from tests.plan_helpers import example_commands, most_launches, plan_lines, plan_warnings
+from tests.ledger_fixtures import tree_changes, tree_snapshot
+from tests.plan_helpers import example_commands, most_launches, plan_lines
 from tests.recovery_helpers import stamp_artifact_root
 
 _STATE = optuna.trial.TrialState
 
 _OUTCOME = {_STATE.COMPLETE: "success", _STATE.FAIL: "failure"}
-
-_UNREADABLE = (
-    "{name}  warning: recorded trials could not be read, so it is previewed as a fresh phase; "
-    "a real run refuses a ledger it cannot read"
-)
-
-_LEDGER_REFUSED = (
-    "the ledger could not be inspected, and a real run refuses a ledger it cannot read: "
-)
-
-_PLACEHOLDERS = "until 'a' selects a_x"
 
 _RUNNING_WARNING = (
     "{name}  warning: 1 trial is recorded RUNNING; the next run stops its trainer if still running."
@@ -425,48 +415,47 @@ def test_unlaunched_attempts_preview_as_budget_left_not_reruns(
 
 
 @requires_nonroot
-def test_unreadable_trial_data_previews_a_fresh_phase_and_says_so(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+def test_an_unreadable_ledger_ends_the_dry_run_as_it_ends_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A bound tree whose ledger cannot be read keeps the fresh preview, writes nothing, and says so."""
+    """A dry run over a ledger it cannot read prints no plan. It writes nothing and gives the run's own error and exit status."""
     experiment = _persistent(tmp_path, _phase("a", 2), _phase("b", 2, inherits=("a",)))
     _record(experiment, "a", _STATE.COMPLETE, _STATE.COMPLETE, target=2)
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
     ledger = tmp_path / "studies.journal"
     mode = ledger.stat().st_mode
     before = tree_snapshot(tmp_path)
-    attempts = forbid_file_backed_storage(monkeypatch, allow_memory_studies=True)
-    caplog.set_level(logging.INFO)
-    ledger.chmod(0)
-    try:
-        run_experiment(experiment, dry_run=True)
-    finally:
-        ledger.chmod(mode)
 
-    assert attempts == []
-    assert tree_changes(before, tree_snapshot(tmp_path)) == {}
-    assert plan_warnings(caplog)[0].startswith(_LEDGER_REFUSED)
-    assert plan_lines(caplog) == [
-        "a  would launch 2 trials",
-        f"a  study: {study_name(experiment, 'a')}",
-        _UNREADABLE.format(name="a"),
-        "b  would launch 2 trials",
-        "b  study: t::b",
-        _UNREADABLE.format(name="b"),
-    ]
-    assert example_commands(caplog)[-1][1] == _PLACEHOLDERS
+    def refusal(*flags: str) -> tuple[int, str]:
+        status = invoke_cli_boundary(["run", str(config), *flags], monkeypatch)
+        printed = capsys.readouterr()
+        assert "would launch" not in printed.out + printed.err
+        return status, printed.err[printed.err.index("phasesweep: ") :]
+
+    refused = []
+    for flags in (("--dry-run",), ()):
+        ledger.chmod(0)
+        try:
+            refused.append(refusal(*flags))
+        finally:
+            ledger.chmod(mode)
+        if flags:
+            assert tree_changes(before, tree_snapshot(tmp_path)) == {}
+
+    previewed, ran = refused
+    assert previewed == ran
+    assert previewed[0] == 1
+    assert str(ledger) in previewed[1]
 
 
-@requires_nonroot
-def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
+def test_a_late_preview_refusal_keeps_config_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Print the known config and ledger warnings before reporting a later GPU refusal."""
-    ledger = tmp_path / "unreadable.journal"
-    ledger.touch(mode=0)
+    """Print the known config warnings before reporting a later GPU refusal."""
     workdir = tmp_path / "runs"
     config = write_experiment(
         tmp_path / "experiment.yaml",
-        storage=f"journal:///{ledger}",
+        storage=f"journal:///{tmp_path / 'studies.journal'}",
         workdir=str(workdir),
         phases=[
             phase_payload(
@@ -481,11 +470,8 @@ def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
 
     err = capsys.readouterr().err
     refusal = err.index("phasesweep: nvidia-smi lists no GPU, so ['7'] cannot be checked.")
-    assert err.index(_LEDGER_REFUSED) < refusal
-    assert err.count(_LEDGER_REFUSED) == 1
     assert err.index("argparse passes booleans") < refusal
     assert err.count("argparse passes booleans") == 1
-    assert "first   warning: recorded trials could not be read" in err
     assert "total  would launch" not in err
     assert not workdir.exists()
 

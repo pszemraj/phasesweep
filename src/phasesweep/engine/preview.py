@@ -32,7 +32,6 @@ from phasesweep.engine.artifact_roots import (
 from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
 from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
-    StudyStorageUnavailableError,
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
@@ -226,26 +225,20 @@ def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
     return ". ".join(sentences)
 
 
-def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedStudies | None:
+def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedStudies:
     """Read every study of every phase from one write-free ledger capture.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param bool active: Whether another operation held the experiment lock when probed.
     :raises ArtifactRootConflictError: The tree is bound to a different owner.
     :raises StudySchemaMismatchError: A ledger study uses an unsupported schema.
+    :raises StudyStorageUnavailableError: The ledger cannot be read, which a run refuses alike.
     :raises PhaseSweepError: A RUNNING attempt's completed trainer evidence awaits recovery.
-    :return RecordedStudies | None: Each phase's studies, or ``None`` when the ledger is unreadable.
+    :return RecordedStudies: Each phase's studies.
     """
-    try:
-        studies = read_every_phase_study(
-            validate_ledger(experiment), [phase.name for phase in experiment.phases]
-        )
-    except StudyStorageUnavailableError as exc:
-        log.warning(
-            "the ledger could not be inspected, and a real run refuses a ledger it cannot read: %s",
-            exc,
-        )
-        return None
+    studies = read_every_phase_study(
+        validate_ledger(experiment), [phase.name for phase in experiment.phases]
+    )
     recorded: dict[str, Sequence[optuna.Study]] = {}
     running: dict[str, int] = {}
     for phase in experiment.phases:
@@ -363,21 +356,19 @@ def _addressed_study(
 
 def _preview_ledger(
     experiment: Experiment, *, from_phase: str | None, active: bool
-) -> RecordedStudies | None:
+) -> RecordedStudies:
     """Read the ledger and refuse what a launch would refuse over it.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param bool active: Whether another operation held the experiment lock when probed.
-    :raises PhaseSweepError: A launch would refuse the tree or the recorded studies.
-    :return RecordedStudies | None: Each phase's studies and plans, or ``None`` if unreadable.
+    :raises PhaseSweepError: A launch would refuse the tree, its ledger or the recorded studies.
+    :return RecordedStudies: Each phase's studies and plans.
     """
     # A binding matched only by its journal's place is confirmed when the ledger is read below.
     recorded_root = _check_artifact_root_binding(experiment).recorded_root
     refuse_copy_sharing_original(experiment, recorded_root)
     recorded = _read_recorded_phases(experiment, active=active)
-    if recorded is None:
-        return None
     studies = recorded.studies
     _check_published_phase_studies(experiment, studies, from_phase=from_phase)
     for bound_study in (study for every in studies.values() for study in every):
@@ -401,7 +392,7 @@ def _preview_phase(
     experiment: Experiment,
     phase: Phase,
     inherited_winners: dict[str, Winner],
-    recorded: RecordedStudies | None,
+    recorded: RecordedStudies,
     out: PhaseOutlook,
 ) -> PhasePreview:
     """Predict the phase's replay or trial work, and record what the plan says of it.
@@ -409,31 +400,22 @@ def _preview_phase(
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
-    :param RecordedStudies | None recorded: Single study snapshot, or None if unreadable.
+    :param RecordedStudies recorded: Single study snapshot.
     :param PhaseOutlook out: Receives the verdict, study, notes and example command.
     :raises PhaseSweepError: A launch would refuse the phase's recorded state or launch preflight.
     :return PhasePreview: The winner or placeholder, and the trials a launch would run.
     """
-    snapshot = RecordedStudies({}, {}, {}) if recorded is None else recorded
-    addressed = _addressed_study(experiment, phase, inherited_winners, snapshot, out)
+    addressed = _addressed_study(experiment, phase, inherited_winners, recorded, out)
     if isinstance(addressed, str):
         out.verdict = f"launch count unresolved until {addressed}"
         winner = _preview_trial_command(experiment, phase, inherited_winners, out)
         return PhasePreview(winner=winner, launches=None, reruns=0)
     study_name, study, plan = addressed
-    if recorded is None:
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                "recorded trials could not be read, so it is previewed as a fresh phase; "
-                "a real run refuses a ledger it cannot read",
-            )
-        )
     if plan is not None:
         return _preview_adoption(
-            experiment, phase, inherited_winners, study, plan, study_name, snapshot.studies, out
+            experiment, phase, inherited_winners, study, plan, study_name, recorded.studies, out
         )
-    running = 0 if study is None else snapshot.running.get(study.study_name, 0)
+    running = 0 if study is None else recorded.running.get(study.study_name, 0)
     trials = () if study is None else study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     reruns = 0

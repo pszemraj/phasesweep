@@ -630,7 +630,7 @@ def _run_experiment_inner(
             experiment,
             from_phase=from_phase,
             run_deadline=None,
-            studies=None if recorded is None else recorded.studies,
+            studies=recorded.studies,
         )
     for phase in experiment.phases:
         using_preloaded_winner = (
@@ -669,6 +669,7 @@ def _run_experiment_inner(
         skip_until = False
 
         if ledger is None:
+            assert recorded is not None
             outlooks.append(PhaseOutlook(phase.name))
             previews.append(_preview_phase(experiment, phase, inherited, recorded, outlooks[-1]))
             winner = previews[-1].winner
