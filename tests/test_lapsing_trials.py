@@ -438,6 +438,31 @@ def test_a_grid_that_grows_after_its_retries_ended_trains_the_new_value(tmp_path
     assert len(_launched(launches)) == before + len(trained)
 
 
+def test_a_child_whose_retries_ended_is_told_to_search_further_not_to_finish(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The phase is complete, so the advice for a winner that only repeats its parent's is the one for a finished search."""
+    trainer, _ = _trainer(tmp_path, "3 2 0", always=True)
+    space = {"y": {"type": "categorical", "choices": [0, 1, 2]}}
+    parent = _experiment(tmp_path, trainer, "grid", 3)
+    child = Phase.model_validate(
+        {
+            "name": "q",
+            "gpu_policy": "none",
+            "inherits": ["p"],
+            "sampler": {"type": "grid"},
+            "n_trials": 10,
+            "search_space": space,
+        }
+    )
+    experiment = parent.model_copy(update={"phases": [*parent.phases, child]})
+
+    assert run_experiment(experiment)["q"].params == {"y": 0}
+
+    assert "no trial beat the configuration it inherited" in caplog.text
+    assert "allow_incomplete_on_timeout" not in caplog.text
+
+
 def test_a_changed_reading_keeps_what_a_second_round_of_retries_found(tmp_path: Path) -> None:
     """The first round ended the retries it had, so a study that reads the trials again still reaches the later success."""
     trainer, launches = _trainer(tmp_path, "3 0 0", always=True)

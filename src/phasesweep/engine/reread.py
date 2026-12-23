@@ -73,6 +73,7 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_run_state,
     _trial_target,
+    _undrawn_cells,
     taken_from,
     tpe_feasibility,
 )
@@ -112,7 +113,6 @@ from phasesweep.engine.study_policy import (
     _retire_partial_decision,
     _scheduled_reruns,
     _standing_abort,
-    _undrawn_cells,
     _validate_environment_cohort,
 )
 from phasesweep.engine.trial import (

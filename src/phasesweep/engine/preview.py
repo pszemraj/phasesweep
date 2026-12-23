@@ -69,6 +69,7 @@ from phasesweep.engine.resume import (
     _replay_met_target,
     _winner_completion,
 )
+from phasesweep.engine.selection import effective_target, trials_left
 from phasesweep.engine.state import (
     Winner,
     _finished_trials,
@@ -425,7 +426,11 @@ def _preview_phase(
     trials = () if study is None else study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     reruns = 0
-    target = _trial_target(phase, trials)
+    target = (
+        _trial_target(phase, trials)
+        if study is None
+        else effective_target(study, experiment, phase)
+    )
     remaining = max(0, target - finished)
     resume: _PhaseResume | None = None
     phase_fingerprint = _phase_fingerprint(experiment, phase, inherited_winners)
@@ -483,8 +488,6 @@ def _preview_phase(
                 "the preview projects recovery before planning its trials",
             )
         )
-    if resume is not None and resume.retries_ended:
-        remaining, target = 0, finished
     if remaining == 0:
         out.verdict = (
             f"target met ({finished} of {target} trials recorded): would replay its existing result"
@@ -689,8 +692,7 @@ def _preview_adoption(
                 phase_fingerprint=_phase_fingerprint(experiment, phase, inherited_winners),
                 verify_evidence=False,
             )
-            trials = projected.get_trials(deepcopy=False)
-            if isinstance(verdict, _PhaseResume) and not verdict.remaining(phase, trials):
+            if isinstance(verdict, _PhaseResume) and not trials_left(projected, experiment, phase):
                 verdict = _replay_met_target(
                     experiment,
                     phase,
@@ -904,7 +906,7 @@ def replay_addresses(
             )
             if isinstance(resumed, Winner):
                 winners[phase.name] = resumed
-            elif not resumed.remaining(phase, trials):
+            elif not trials_left(study, experiment, phase):
                 winners[phase.name] = _replay_met_target(
                     experiment, phase, inherited_winners, study, resumed, verify_evidence=False
                 )

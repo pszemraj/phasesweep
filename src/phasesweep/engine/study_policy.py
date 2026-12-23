@@ -21,7 +21,6 @@ from phasesweep.config.models import (
     looks_like_credential,
 )
 from phasesweep.config.search import (
-    drawn_cells,
     draws_whole_groups,
     grid_cardinality,
     phase_draws,
@@ -50,11 +49,11 @@ from phasesweep.engine.optuna import (
     _counted_outcome,
     _draw_positions,
     _measured_draw_positions,
-    _retried_attempts,
     _target_raise,
     _trial_count_state,
     _trial_run_state,
     _trial_target,
+    _undrawn_cells,
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir
@@ -804,19 +803,6 @@ def _record_allocation_context(study: optuna.Study, *, generation_id: str) -> No
             "generations": [*_allocated_generations(study), generation_id],
         },
     )
-
-
-def _undrawn_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the draws a phase's target owes that hold no position yet.
-
-    :param Phase phase: Current phase, whose grid or target may have grown.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Existing attempts, including reruns.
-    :return int: Unallocated draws, or zero for a phase whose every slot draws.
-    """
-    cells = drawn_cells(phase, retried=_retried_attempts(trials))
-    if cells is None:
-        return 0
-    return max(0, cells - len(set(_draw_positions(trials).values())))
 
 
 def _retries_failures(phase: Phase) -> bool:
@@ -1912,7 +1898,7 @@ def _reached_study_refusals(
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
     from phasesweep.engine.reread import reusable_studies
-    from phasesweep.engine.selection import accepted_partial, retries_ended
+    from phasesweep.engine.selection import trials_left
 
     siblings = checked if siblings is None else siblings
     reached: list[tuple[Phase, optuna.Study]] = []
@@ -1937,16 +1923,8 @@ def _reached_study_refusals(
                 reusable_studies(experiment, phase, {}, siblings[phase.name]),
             )
             judged = study if plan is None else plan.failed
-            judged_trials = judged.get_trials(deepcopy=False)
-            finished = len(_finished_trials(judged_trials))
-            needs_new_trials = (
-                accepted_partial(judged, experiment, phase) is None
-                and not retries_ended(judged, experiment, phase)
-                and (
-                    _trial_target(phase, judged_trials) > finished
-                    if plan is None
-                    else min(plan.launches) > 0
-                )
+            needs_new_trials = trials_left(judged, experiment, phase) > 0 and (
+                plan is None or min(plan.launches) > 0
             )
             if needs_new_trials:
                 _launch_preflight(

@@ -345,18 +345,34 @@ def retries_ended(study: optuna.Study, experiment: Experiment, phase: Phase) -> 
 
 
 def effective_target(study: optuna.Study, experiment: Experiment, phase: Phase) -> int:
-    """Return the finished trials a phase needs, for a report that must not fail on a damaged record.
+    """Return the finished trials that complete a phase, once the failure limit ended its retries too.
 
-    :param optuna.Study study: The phase's study.
+    A report reads it for a damaged study as well, whose failure streak then ends nothing.
+
+    :param optuna.Study study: The phase's study, live or an in-memory copy.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
-    :return int: The finished count once the failure limit ended the retries, else the target.
+    :return int: The finished count once the retries ended, else :func:`_trial_target`.
     """
     trials = study.get_trials(deepcopy=False)
     with contextlib.suppress(StudySchemaMismatchError):
         if retries_ended(study, experiment, phase):
             return len(_finished_trials(trials))
     return _trial_target(phase, trials)
+
+
+def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> int:
+    """Count the finished trials a recorded phase still needs: none once it is over, however it ended.
+
+    :param optuna.Study study: The phase's study, live or an in-memory copy.
+    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
+    :param Phase phase: The phase.
+    :return int: The trials up to :func:`effective_target`, or 0 for an accepted partial result.
+    """
+    if accepted_partial(study, experiment, phase) is not None:
+        return 0
+    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
+    return max(0, effective_target(study, experiment, phase) - finished)
 
 
 def select_winner(
@@ -495,7 +511,7 @@ def select_winner(
             if winning is None or groups is None
             else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
         )
-        short = len(_finished_trials(trials)) < _trial_target(phase, trials)
+        short = len(_finished_trials(trials)) < effective_target(study, experiment, phase)
         start = _inherited_advisory(experiment, phase, winner, inherited or {}, short=short)
         facts = []
         for advisory in (edge, cost, start):

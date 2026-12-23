@@ -241,6 +241,19 @@ def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     return len(holding) - len(set(holding))
 
 
+def _undrawn_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
+    """Count the draws a phase's target owes that hold no position yet.
+
+    :param Phase phase: Current phase, whose grid or target may have grown.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Existing attempts, including reruns.
+    :return int: Unallocated draws, or zero for a phase whose every slot draws.
+    """
+    cells = drawn_cells(phase, retried=_retried_attempts(trials))
+    if cells is None:
+        return 0
+    return max(0, cells - len(set(_draw_positions(trials).values())))
+
+
 def _untried_draws(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     """Count the draws the phase's ``n_trials`` still pays for that no finished attempt tried.
 

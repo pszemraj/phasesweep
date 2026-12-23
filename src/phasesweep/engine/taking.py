@@ -23,6 +23,7 @@ from phasesweep.engine.optuna import (
     TakenFrom,
     _study_phase,
     _trial_target,
+    _undrawn_cells,
     study_named,
     taken_from,
 )
@@ -53,7 +54,6 @@ from phasesweep.engine.study_policy import (
     _retire_partial_decision,
     _standing_abort,
     _trainer_finished,
-    _undrawn_cells,
     _validate_environment_cohort,
 )
 from phasesweep.engine.trial import EnvironmentIdentity

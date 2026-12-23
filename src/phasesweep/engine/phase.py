@@ -97,7 +97,7 @@ from phasesweep.engine.resume import (
     _winner_completion,
     no_result_timeout,
 )
-from phasesweep.engine.selection import has_partial_result, retries_ended
+from phasesweep.engine.selection import has_partial_result, retries_ended, trials_left
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
@@ -1115,12 +1115,13 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     trials_after = study.get_trials(deepcopy=False)
     finished_after = len(_finished_trials(trials_after))
     measured_after = _measured_trial_count(trials_after)
-    incomplete = finished_after < _trial_target(phase, trials_after)
+    ended = run.aborted and retries_ended(study, experiment, phase)
+    unspent = finished_after < _trial_target(phase, trials_after)
+    incomplete = unspent and not ended
     if incomplete and run.optimize_deadline is not None:
         run.deadline_exhausted |= time.monotonic() >= run.optimize_deadline
     timed_out_incomplete = run.deadline_exhausted and incomplete
     accepted_partial_timeout = phase.allow_incomplete_on_timeout and timed_out_incomplete
-    ended = run.aborted and not timed_out_incomplete and retries_ended(study, experiment, phase)
     if run.aborted and not timed_out_incomplete and not ended:
         aborted_state = _load_phase_policy_state(study, experiment)
         abort = aborted_state.abort
@@ -1156,7 +1157,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             exhausted_target=answer.exhausted_target,
             raised_n_trials=answer.raised_n_trials if persistent else None,
         )
-    if incomplete and ended:
+    if ended and unspent:
         log.warning(
             PhaseWarning(
                 phase.name,
@@ -1164,7 +1165,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
                 "the trials that failed. Raise it or n_trials to retry them.",
             )
         )
-    elif incomplete and not timed_out_incomplete:
+    if incomplete and not timed_out_incomplete:
         interrupted = _pending_rerun_count(study, None)
         if interrupted:
             raise PhaseSweepError(
@@ -1349,7 +1350,7 @@ def _run_phase(
 
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    remaining = resume.remaining(phase, trials)
+    remaining = trials_left(study, experiment, phase)
     reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
     taken = Counter(source.phase for source in taken_rows(study).values())
     # Kept trials the run reads only after its first launch fill slots without training.
