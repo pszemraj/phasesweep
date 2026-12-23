@@ -400,22 +400,18 @@ def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
     )
 
 
-#: Where the reason each trial failed is, which can quote a path. A run that launches no trial logs
-#: none of them, and one that launches the rest of a phase logs only its own.
+#: Where the reason each trial failed is when the run launched none of them, so its log has none.
 _TRIALS_SAY_WHY = "`phasesweep status CONFIG --trials` shows each trial's value or failure."
 
 
-def _failed_trials_wording(error: PhaseSweepError, _run_id: str) -> str:
-    """Give the engine's own text for a phase without a winner, and where its failures are.
+def _replay_wording(error: PhaseSweepError, _run_id: str) -> str:
+    """Give the engine's own text for recorded trials without a winner, and where any failure is.
 
-    :param PhaseSweepError error: The refusal; a phase that launched no trial has the failure its
-        recorded trials gave as its cause.
-    :param str _run_id: Unused; see :data:`_TRIALS_SAY_WHY`.
+    :param PhaseSweepError error: The refusal, whose cause tells failed trials from infeasible ones.
+    :param str _run_id: Unused; the run launched no trial, so its log holds no reason.
     :return str: The remediation.
     """
-    failed = isinstance(error, PhaseTrialsFailedError) or isinstance(
-        error.__cause__, PhaseTrialsFailedError
-    )
+    failed = isinstance(error.__cause__, PhaseTrialsFailedError)
     return f"{error} {_TRIALS_SAY_WHY}" if failed else str(error)
 
 
@@ -541,11 +537,13 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),
     _Route(AmbientCudaVisibilityError, "launch_environment_invalid", _environment_wording),
     _Route(GpuConfigurationError, "launch_environment_invalid", _environment_wording),
-    _Route(PhaseTrialsFailedError, "trials_failed", _failed_trials_wording),
-    _Route(PhaseTrialsInfeasibleError, "trials_infeasible", _forwarded),
     _Route(
-        ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _failed_trials_wording
+        PhaseTrialsFailedError,
+        "trials_failed",
+        lambda error, run_id: _with_log(str(error), run_id),
     ),
+    _Route(PhaseTrialsInfeasibleError, "trials_infeasible", _forwarded),
+    _Route(ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _replay_wording),
     _Route(PhaseSweepError, "run_stopped", _stopped_run_wording),
 )
 
@@ -678,8 +676,8 @@ def outside_sweep_failure(
         return failure_payload(
             "run_stopped",
             "execution",
-            "The sweep stopped on an error; its finished trials are kept. `run.log` in the "
-            "experiment's artifact tree says why.",
+            "The sweep stopped on an error; its finished trials are kept. "
+            f"`{command_line('status', 'CONFIG')}` or `run.log` in its artifact tree says why.",
         )
     return (
         None if publication_integrity is None else _PUBLICATION_FAILURES.get(publication_integrity)

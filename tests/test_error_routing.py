@@ -375,7 +375,7 @@ def test_a_phase_that_stopped_on_an_error_points_at_the_log_instead_of_quoting_i
 def test_a_phase_whose_trials_failed_says_where_their_reasons_are(
     tmp_path: Path, ended: str
 ) -> None:
-    """The run whose trials failed and the next one, which launches none and so logs no reason, both name the command that shows them; no payload carries a trainer's own text."""
+    """The run whose trials failed names its log, and the next one, which launches none and so logs no reason, names the command that shows them; no payload carries a trainer's own text."""
     experiment = make_experiment(
         persistent=tmp_path,
         phases=[
@@ -390,21 +390,22 @@ def test_a_phase_whose_trials_failed_says_where_their_reasons_are(
         trial_command="exit 3",
         execution=ExecutionContext(cwd=str(tmp_path)),
     )
-    codes: list[object] = []
+    told: list[tuple[object, object]] = []
+    texts: list[str] = []
     for _run in range(2):
         with pytest.raises(PhaseSweepError) as raised:
             run_experiment(experiment)
         failure = terminal_failure_payload(
             raised.value, run_id="r0", stage="execution", cleanup_confirmed=True
         )
-        assert failure["remediation"] == (
-            f"{raised.value} `phasesweep status CONFIG --trials` shows each trial's value or "
-            "failure."
-        )
-        codes.append(failure["code"])
-    assert codes == [
-        "trials_failed",
-        "trial_target_refused" if ended == "streak" else "replay_without_feasible_trial",
+        told.append((failure["code"], failure["remediation"]))
+        texts.append(str(raised.value))
+    assert told == [
+        ("trials_failed", f"{texts[0]} {_LOG_SAYS_WHY}"),
+        (
+            "trial_target_refused" if ended == "streak" else "replay_without_feasible_trial",
+            f"{texts[1]} `phasesweep status CONFIG --trials` shows each trial's value or failure.",
+        ),
     ]
 
 

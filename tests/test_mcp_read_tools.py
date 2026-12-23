@@ -1513,8 +1513,8 @@ def test_committed_cli_sweep_survives_a_stale_running_pointer(tmp_path: Path) ->
             "failed",
             "run_stopped",
             False,
-            "The sweep stopped on an error; its finished trials are kept. `run.log` in the "
-            "experiment's artifact tree says why.",
+            "The sweep stopped on an error; its finished trials are kept. "
+            "`phasesweep status CONFIG` or `run.log` in its artifact tree says why.",
         ),
         (
             None,
