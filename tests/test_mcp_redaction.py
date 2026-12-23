@@ -271,7 +271,7 @@ def test_inspection_names_a_grid_that_trains_its_parents_result_again_and_no_val
 
     assert warnings == [
         "phases[b]: lr has no value in trainer_config, so a grid cell at the trainer's default "
-        "trains again what its parent measured."
+        "trains again what its parent measured. It can be set only before the first trial."
     ]
     assert_no_sensitive(warnings, ["0.0625", "0.4375", str(tmp_path)])
 

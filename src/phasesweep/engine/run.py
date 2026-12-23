@@ -166,7 +166,7 @@ def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
         yield (
             f"phases[{phase.name}]: {keys} {'has' if one else 'have'} no value in trainer_config, "
             f"so a grid cell at the trainer's {'default' if one else 'defaults'} trains again what "
-            "its parent measured."
+            f"its parent measured. {'It' if one else 'They'} can be set only before the first trial."
         )
 
 

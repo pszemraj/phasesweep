@@ -384,7 +384,7 @@ def test_a_grid_child_that_cannot_recognize_its_parents_cell_warns(
 
     assert warning == (
         "phases[b]: lr has no value in trainer_config, so a grid cell at the trainer's default "
-        f"{_CELL_WARNING}."
+        f"{_CELL_WARNING}. It can be set only before the first trial."
     )
 
 
@@ -406,7 +406,7 @@ def test_a_child_with_several_unset_keys_names_them_all(tmp_path: Path) -> None:
 
     assert warning == (
         "phases[b]: lr, wd and bs have no value in trainer_config, so a grid cell at the "
-        f"trainer's defaults {_CELL_WARNING}."
+        f"trainer's defaults {_CELL_WARNING}. They can be set only before the first trial."
     )
 
 
