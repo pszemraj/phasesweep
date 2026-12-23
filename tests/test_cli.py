@@ -102,7 +102,7 @@ def _wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
         ),
         (
             {"type": "mlflow", "metric_key": "eval/loss", "select": "min"},
-            ["evaluation_point check: n/a"],
+            ["evaluation_point check: n/a, no evaluation position to compare"],
         ),
     ],
 )

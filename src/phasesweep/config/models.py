@@ -422,7 +422,7 @@ def _evaluation_point_line(metric: Metric) -> str:
     """Name the axis on which the ``evaluation_point`` check can compare the objective's position.
 
     :param Metric metric: Configured optimization metric.
-    :return str: One line with the axis, or ``n/a`` when the objective source records no position.
+    :return str: One line with the axis, or ``n/a`` when the objective source records no position to compare.
     """
     extractor = metric.extractor
     if isinstance(extractor, JsonEnvelopeExtractor | WandbExtractor):
@@ -430,7 +430,7 @@ def _evaluation_point_line(metric: Metric) -> str:
     elif isinstance(extractor, MlflowExtractor) and extractor.select in ("last", "step"):
         axis = "step"
     else:
-        return "evaluation_point check: n/a"
+        return "evaluation_point check: n/a, no evaluation position to compare"
     return f"evaluation_point check: axis {axis!r}"
 
 
