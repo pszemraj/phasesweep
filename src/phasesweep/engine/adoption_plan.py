@@ -75,16 +75,6 @@ class AdoptionPlan:
     #: The study at its first launch when every re-read measures, and when every one fails.
     complete: optuna.Study
     failed: optuna.Study
-    #: The study wherever the run can check the trial it would select, when every re-read and
-    #: launch fails: :attr:`failed`, then after each adoption that follows a launch, then after
-    #: the whole walk. The run checks once after the adoptions between two launch batches; every
-    #: adoption is held here so the set does not depend on where those batches fall. A launch
-    #: that measures either wins a check or leaves the selection on a kept trial, so these
-    #: selections are every kept trial a check can select.
-    checked: tuple[optuna.Study, ...]
-    #: Whether the kept trials the run adopts depend on how its launches end: failed launches
-    #: can complete a failure streak that a kept failure then trips, ending the walk early.
-    launch_dependent: bool
     #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
     #: Extra retry slots if the projected launches fail, by re-read outcome.
@@ -255,13 +245,10 @@ def plan_adoption(
                 left = _left_for_launch(experiment, phase, mirror, tail, study_name, asked)
                 launches = 0
             conditional = conditional_member_retries(phase, target, launches) if launches else 0
-            checked: tuple[optuna.Study, ...] = (left,)
-            projections.append((left, adoption, adoption, checked, launches, conditional, partial))
+            projections.append((left, adoption, adoption, launches, conditional, partial))
             continue
         whole_run = Adoption()
         first: optuna.Study | None = None
-        # The run checks its selection again after the adoptions between two launch batches.
-        between: list[optuna.Study] = []
         # Every slot is adopted or launched, so the launches are the finished trials the target
         # still needs after the adopted ones, unless a stop comes first. The target is read once
         # the walk has projected the re-reads, since a re-read that fails a repeat member owes it
@@ -286,9 +273,6 @@ def plan_adoption(
                     adoption.count(step, experiment, phase)
                 elif assumed == _COMPLETE:
                     later.append(step.row)
-                else:
-                    # Only the projection whose launches all fail is judged at each check.
-                    between.append(mirror_study(experiment, phase, mirror, study_name=study_name))
                 unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
                 continue
             if (
@@ -326,11 +310,10 @@ def plan_adoption(
                 conditional = conditional_member_retries(
                     phase, target, max(0, target - before_launch)
                 )
-        checked = (first, *between, mirror)
-        projections.append((first, adoption, whole_run, checked, launches, conditional, False))
+        projections.append((first, adoption, whole_run, launches, conditional, False))
     (
-        (complete, adoption, measured_run, _, low, low_retries, partial),
-        (failed, _, failed_run, checked, high, high_retries, _),
+        (complete, adoption, measured_run, low, low_retries, partial),
+        (failed, _, failed_run, high, high_retries, _),
     ) = projections
     return AdoptionPlan(
         taken=taken,
@@ -341,11 +324,6 @@ def plan_adoption(
         later=tuple(later),
         complete=complete,
         failed=failed,
-        checked=checked,
-        # A launched slot had no kept trial to take, nor has its retry, so without re-reads both
-        # projections adopt the same kept trials until the one whose launches fail stops at an
-        # abort; only then do their counts differ.
-        launch_dependent=measured_run.total != failed_run.total,
         launches=(low, high),
         conditional_reruns=(low_retries, high_retries),
         partial=partial,

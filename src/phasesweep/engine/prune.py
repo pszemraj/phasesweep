@@ -66,7 +66,7 @@ from phasesweep.engine.ledger import (
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.optuna import _trial_count_state, _trial_run_state, taken_rows
+from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_record_path,
@@ -430,23 +430,15 @@ class _PhaseRows:
         if reference is not None:
             self.kept.setdefault(reference, reason)
 
-    def keep_selection(
-        self,
-        ranking: StudyRanking,
-        names: Mapping[int, str],
-        label: str,
-        group_label: str = "member of the winning repeat group",
-    ) -> None:
+    def keep_selection(self, ranking: StudyRanking, names: Mapping[int, str], label: str) -> None:
         """Protect a study's selected trials and any repeat group still awaiting members.
 
-        :param StudyRanking ranking: Recorded or projected selection.
+        :param StudyRanking ranking: The study's selection.
         :param Mapping[int, str] names: Directory references by trial number in this ranking.
         :param str label: Reason to keep a single winner.
-        :param str group_label: Reason to keep a selected repeat group's members, defaults to
-            the winning group's.
         """
         if ranking.groups is not None:
-            label = group_label
+            label = "member of the winning repeat group"
             for number in ranking.groups.incomplete_group:
                 self.keep(names.get(number), "member of an incomplete repeat group")
         for member, _ in ranking.members:
@@ -459,7 +451,6 @@ def _read_rows(
     studies: Sequence[optuna.Study],
     recovered: Sequence[optuna.Study],
     configs: Sequence[Experiment],
-    adopted: Sequence[optuna.Study] = (),
 ) -> _PhaseRows:
     """Collect which directories each study's rows name, owe work in, or select.
 
@@ -469,9 +460,6 @@ def _read_rows(
     :param Sequence[optuna.Study] recovered: The same studies, in the same order, as the next
         run's recovery leaves them, which its selection reads.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
-    :param Sequence[optuna.Study] adopted: The addressed study at each point where the next run
-        can check the trial it would select while carrying recorded trials, the whole walk last
-        (``AdoptionPlan.checked``), defaults to none.
     :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
     """
@@ -557,35 +545,6 @@ def _read_rows(
             except PhaseSweepError as exc:
                 found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
                 return found
-    # The run refuses at any check whose selection has no directory, even one a trial it carries
-    # later would overtake. It checks after the trials it carries between two launch batches,
-    # wherever those batches fall, so the leader after every carried trial is kept, the final
-    # one first.
-    for index, study in enumerate(reversed(adopted)):
-        ranking = rank_study(study, experiment, phase)
-        # The projection renumbers the rows it takes from each source study.
-        names = {
-            row.number: _trial_dir_reference(directory)
-            for row in ranking.trials
-            if (directory := _recorded_trial_dir(row)) is not None
-        }
-        if taken := taken_rows(study):
-            # The run can take a newer winner of the parent in place of these rows, which leaves
-            # the best of the phase's own trials to select.
-            found.keep_selection(
-                rank_study(study, experiment, phase, without=taken),
-                names,
-                "winner if the parent's next result replaces the one taken from it",
-            )
-        if index == 0:
-            found.keep_selection(ranking, names, "winner after carrying recorded trials")
-            continue
-        found.keep_selection(
-            ranking,
-            names,
-            "leads part-way through carrying recorded trials",
-            "member of a repeat group that leads part-way through carrying recorded trials",
-        )
     return found
 
 
@@ -784,39 +743,37 @@ def _recovered_studies(
     return recovered
 
 
-def _project_carried_readings(
+def _refuse_unplaced_trials(
     experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> dict[str, tuple[optuna.Study, ...]]:
-    """Project the trials the next run carries, before its first launch and between launches.
+) -> None:
+    """Refuse while the next run still has finished trials to bring into the study it reads.
 
-    A target change can carry only part of a source study, and several source studies can
-    supply the same projection. The rows carried by each point where the run checks its
-    selection decide which trial it selects there.
+    A changed reading starts a new study, and the run's own walk decides which draw each finished
+    trial fills there, beside the results a child takes from its parent's next winner. The
+    directories the winner needs follow from that placement, so prune waits for the run to make it.
 
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
         run's recovery leaves it (:func:`_recovered_studies`).
     :raises StudyFingerprintMismatchError: The run needed before pruning would mix trainer
         environments.
-    :raises PruneReadingChangedError: A phase would re-read a trial whose score is unknown,
-        before or after a launch, carries trials only if its launches do not trip the failure
-        streak first, or its study depends on a parent winner the next run selects first while
-        another study of the phase holds finished trials or the addressed one would re-read.
-    :return dict[str, tuple[optuna.Study, ...]]: Phases with adopted rows whose scores are
-        known, with the projected study at each of those checks, the whole walk last.
+    :raises PruneReadingChangedError: A phase would re-read finished trials or carry their scores,
+        before or after a launch, or its study depends on a parent winner the next run selects
+        first while another study of the phase holds finished trials.
     """
     names, unresolved = addressed_study_names(experiment, studies)
-    carried: dict[str, tuple[optuna.Study, ...]] = {}
     for phase in experiment.phases:
         name = names.get(phase.name)
         phase_studies = studies.get(phase.name, ())
         projected = None
         if name is not None:
-            # The run refuses a mismatched training identity, so it re-reads nothing.
+            # The run refuses a mismatched training identity, so it reuses nothing.
             with contextlib.suppress(StudyFingerprintMismatchError):
                 projected = addressed_adoption(experiment, phase, name, phase_studies)
-        # The run also adopts between launches, so a re-read anywhere in it is pending.
-        rereads = 0 if projected is None else projected.plan.whole_run.rereads
+        # The run also adopts between launches, so a trial it reuses anywhere counts. The changed
+        # settings name what needs a re-read when anything does.
+        adopted = None if projected is None else projected.plan.whole_run
+        reused = 0 if adopted is None else adopted.rereads or adopted.carried
         if parents := unresolved.get(phase.name, ()):
             # As status and the dry run say, those parents' next winners choose the study this
             # phase reads. Prune judges only the addressed study and the studies sharing its
@@ -829,7 +786,7 @@ def _project_carried_readings(
                 )
                 for study in phase_studies
             )
-            if elsewhere or rereads:
+            if elsewhere or reused:
                 raise PruneReadingChangedError(
                     f"The next run selects {'a winner' if len(parents) == 1 else 'winners'} for "
                     f"{' and '.join(repr(parent) for parent in parents)} first, and that decides "
@@ -837,31 +794,17 @@ def _project_carried_readings(
                     "trial directories that phase needs.",
                     remediation="Run this config first, then prune.",
                 )
-        if projected is None:
-            continue
-        if not rereads and not projected.plan.launch_dependent:
-            if projected.plan.whole_run.total:
-                # The run checks its selection before its first launch and again after carrying
-                # rows between launches, so the study at each check is judged.
-                carried[phase.name] = projected.plan.checked
+        if projected is None or not reused:
             continue
         # Only a prune that needs a run first depends on that run's environment checks.
         validate_adopted_environment(experiment, phase, projected.plan)
-        if not rereads:
-            raise PruneReadingChangedError(
-                f"Phase {phase.name!r} carries some finished trials only if its new trials "
-                "do not first trip max_consecutive_failures, so prune cannot tell which "
-                "trial the next run selects.",
-                remediation="Run this config first, then prune.",
-            )
         changes = format_changed_keys(projected.changes) or "reading settings"
         raise PruneReadingChangedError(
             f"The reading settings of phase {phase.name!r} changed since "
-            f"{plural(rereads, 'finished trial')} {'was' if rereads == 1 else 'were'} scored "
+            f"{plural(reused, 'finished trial')} {'was' if reused == 1 else 'were'} scored "
             f"({changes}), so prune cannot tell which trial the next run selects.",
-            remediation="Run this config first, which re-reads them without retraining, then prune.",
+            remediation="Run this config first, which reuses them without retraining, then prune.",
         )
-    return carried
 
 
 def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
@@ -874,9 +817,9 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     :raises PruneRefusedError: The experiment keeps no ledger, the historical winner scan cannot
         complete, a phase's ``.pruning`` is not a directory, a kept link depends on a stopped
         prune's leftover, a deletion holds the study journal, or with ``active`` the next run
-        must re-read finished trials or select a parent winner first.
+        must re-read or carry finished trials or select a parent winner first.
     :raises PruneReadingChangedError: Without ``active``, the next run of this config re-reads
-        finished trials, or reads a finished trainer's result first.
+        finished trials or carries their scores, or reads a finished trainer's result first.
     :raises StudyFingerprintMismatchError: Without ``active``, the run needed before pruning
         would mix trainer environments.
     :raises PhaseSweepError: With ``active``, the active operation has yet to read a finished
@@ -924,7 +867,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     # owe work in is read from the rows as recorded.
     recovered = _recovered_studies(experiment, studies, active=active)
     try:
-        carried = _project_carried_readings(judge, recovered)
+        _refuse_unplaced_trials(judge, recovered)
     except (PruneReadingChangedError, StudyFingerprintMismatchError) as exc:
         if not active:
             raise
@@ -950,7 +893,6 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             studies[phase.name],
             recovered[phase.name],
             by_phase[phase.name],
-            carried.get(phase.name, ()),
         )
         for phase in experiment.phases
     }

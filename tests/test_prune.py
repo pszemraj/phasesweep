@@ -1064,6 +1064,7 @@ def test_prune_keeps_an_interrupted_readings_saved_repeat_winner(tmp_path: Path)
     assert all(row.state == optuna.trial.TrialState.COMPLETE for row in rows)
 
     # The original median chooses x=0, its mean would choose x=1, and the current mean chooses x=2.
+    assert run_experiment(current)["p"].metric == 4
     _prune(current)
     assert all(_directory(row).is_dir() == (row.params["x"] != 1) for row in rows)
     assert run_experiment(original)["p"].metric == 0
@@ -1307,33 +1308,6 @@ def test_prune_refuses_a_changed_reading_beside_a_changed_tmpdir(tmp_path: Path)
         prune_ops.plan_prune(edited)
 
 
-def test_prune_keeps_the_winner_of_a_shorter_carried_reading(tmp_path: Path) -> None:
-    """Prune protects the next winner when a new goal carries only the first two grid cells."""
-    original = _experiment(
-        tmp_path,
-        storage="auto",
-        n_trials=3,
-        sampler=Sampler(type="grid", seed=5),
-        search_space={"x": IntParam(type="int", low=1, high=3)},
-        allow_partial_grid=True,
-    )
-    assert run_experiment(original)["p"].metric == 1
-    rows = _rows(original)
-    assert [row.value for row in rows] == [1, 2, 3]
-    edited = original.model_copy(
-        update={
-            "phases": [original.phases[0].model_copy(update={"n_trials": 2})],
-            "metric": original.metric.model_copy(update={"goal": "maximize"}),
-        }
-    )
-    next_winner_dir = _directory(rows[1])
-
-    _prune(edited)
-
-    assert next_winner_dir.is_dir()
-    assert run_experiment(edited)["p"].metric == 2
-
-
 def test_prune_names_the_extractor_of_the_trials_that_need_rereading(tmp_path: Path) -> None:
     """A newer study supplying one carried score cannot explain the other two re-reads."""
     grid = {
@@ -1356,16 +1330,16 @@ def test_prune_names_the_extractor_of_the_trials_that_need_rereading(tmp_path: P
     )
 
 
-@pytest.mark.parametrize("top_up", [True, False], ids=["parent-only top-up", "complete sweep"])
+@pytest.mark.parametrize("earlier", [True, False], ids=["earlier winner", "new gate"])
 def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
-    tmp_path: Path, top_up: bool
+    tmp_path: Path, earlier: bool
 ) -> None:
     """A child study that depends on the parent winner the next run selects is not judged by prune.
 
-    The corrected goal makes the next run select the parent's other trial. After a parent-only
-    top-up that is the earlier winner, whose child study a new gate re-reads; after a complete
-    sweep the child trains anew. Prune and its preview refuse either way, naming the parent and
-    deleting nothing, and after the run they name, prune keeps that run's winner.
+    The parent has another trial to launch, which may win. The child holds finished trials under an
+    earlier winner of the parent, or a new gate has its trials read again. Prune and its preview
+    refuse either way, naming the parent and deleting nothing, and after the run they name, prune
+    keeps that run's winner.
     """
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -1400,36 +1374,34 @@ def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
     metric = Metric(
         goal="maximize", extractor=JsonExtractor(type="json", path="r.json", key="loss")
     )
-    first = parent.model_copy(update={"n_trials": 1}) if top_up else parent
     original = make_experiment(
-        persistent=tmp_path, trainer=trainer, phases=[first, child], metric=metric
+        persistent=tmp_path, trainer=trainer, phases=[parent, child], metric=metric
     )
-    assert run_experiment(original)["parent"].effective_overrides == {"x": 0 if top_up else 1}
-    if top_up:
-        parent_only = original.model_copy(update={"phases": [parent]})
-        assert run_experiment(parent_only)["parent"].effective_overrides == {"x": 1}
-    gated = child.model_copy(
-        update={"gates": [RequiredFileGate(type="required_file", path="ckpt.bin")]}
-    )
-    corrected = original.model_copy(
-        update={"phases": [parent, gated], "metric": metric.model_copy(update={"goal": "minimize"})}
-    )
-    directories = sorted(_experiment_dir(corrected).glob("*/trial_*"))
-    assert len(directories) == 5
+    if earlier:
+        one = parent.model_copy(update={"n_trials": 1})
+        first = run_experiment(original.model_copy(update={"phases": [one, child]}))
+        assert first["parent"].effective_overrides == {"x": 0}
+    assert run_experiment(original)["parent"].effective_overrides == {"x": 1}
+    gate = RequiredFileGate(type="required_file", path="ckpt.bin")
+    edited = child if earlier else child.model_copy(update={"gates": [gate]})
+    larger = {"n_trials": 3, "search_space": {"x": IntParam(type="int", low=0, high=2)}}
+    grown = original.model_copy(update={"phases": [parent.model_copy(update=larger), edited]})
+    directories = sorted(_experiment_dir(grown).glob("*/trial_*"))
+    assert directories
 
     for attempt in (prune_ops.plan_prune, _prune):
         with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
-            attempt(corrected)
+            attempt(grown)
         assert str(refused.value) == (
             "The next run selects a winner for 'parent' first, and that decides which study of "
             "phase 'child' it reads, so prune cannot tell which trial directories that phase needs."
         )
         assert refused.value.remediation == "Run this config first, then prune."
-    assert sorted(_experiment_dir(corrected).glob("*/trial_*")) == directories
+    assert sorted(_experiment_dir(grown).glob("*/trial_*")) == directories
 
-    assert run_experiment(corrected)["child"].metric == 0
-    _prune(corrected)
-    assert run_experiment(corrected)["child"].metric == 0
+    assert run_experiment(grown)["child"].metric == 4
+    _prune(grown)
+    assert run_experiment(grown)["child"].metric == 4
 
 
 @pytest.mark.parametrize("busy", [False, True], ids=["idle", "during a run"])
@@ -1575,7 +1547,7 @@ def test_prune_refuses_while_the_next_run_rereads_a_trial_after_a_launch(
             attempt(grown)
         assert str(refused.value) == refusal
         assert refused.value.remediation == (
-            "Run this config first, which re-reads them without retraining, then prune."
+            "Run this config first, which reuses them without retraining, then prune."
         )
     with _experiment_lock(grown), pytest.raises(prune_ops.PruneRefusedError) as waiting:
         prune_ops.plan_prune(grown, active=True)
@@ -1592,130 +1564,45 @@ def test_prune_refuses_while_the_next_run_rereads_a_trial_after_a_launch(
     assert run_experiment(grown)["p"].metric == 1
 
 
-def test_prune_keeps_a_trial_the_next_run_carries_after_a_launch(tmp_path: Path) -> None:
-    """A recorded score the next run carries between launches can win, so prune keeps its directory.
+@pytest.mark.parametrize("after_launch", [False, True], ids=["at-once", "after-a-launch"])
+def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(
+    tmp_path: Path, after_launch: bool
+) -> None:
+    """A run places the recorded scores a corrected goal carries, and which of them wins follows from that.
 
-    The first run maximizes by mistake. A goal-only correction carries the first grid cell,
-    ``x=3``, as recorded. A value appended to a partial grid then takes the next draw position,
-    so the next run launches ``x=4`` first and carries ``x=2`` after it, while ``x=1``, the
-    winner of the first study under the corrected goal, falls past the target. ``x=2`` wins
-    that run, so prune keeps its directory and the run publishes it.
+    The first run maximizes by mistake. Corrected with a target of two, the grid keeps ``x=3`` and
+    ``x=2`` and drops ``x=1``. With ``x=3`` carried by a one-trial run and a fourth value added,
+    the next run launches ``x=4`` before it carries ``x=2``. Prune and its preview refuse, deleting
+    nothing, and after the run they name, prune keeps ``x=2``, which wins.
     """
-    three = {"x": IntParam(type="int", low=1, high=3)}
     grid = {"sampler": Sampler(type="grid", seed=8), "allow_partial_grid": True}
-    measured = _experiment(tmp_path, n_trials=3, search_space=three, **grid)
-    original = measured.model_copy(
-        update={"metric": measured.metric.model_copy(update={"goal": "maximize"})}
-    )
-    assert run_experiment(original)["p"].metric == 3
-    directories = {row.params["x"]: _directory(row) for row in _rows(original)}
-    assert (
-        run_experiment(_experiment(tmp_path, n_trials=1, search_space=three, **grid))["p"].metric
-        == 3
-    )
-    grown = _experiment(
-        tmp_path, n_trials=3, search_space={"x": IntParam(type="int", low=1, high=4)}, **grid
-    )
-
-    assert directories[2] not in {entry.path for entry in _prune(grown).deletions}
-    assert directories[2].is_dir()
-    assert run_experiment(grown)["p"].metric == 2
-    assert [row.params["x"] for row in _rows(grown)] == [3, 4, 2]
-
-
-@pytest.mark.parametrize(
-    ("seed", "order"),
-    [(2, [3, 2, 4, 1]), (32, [3, 4, 2, 5, 1])],
-    ids=["carried-before-the-first-launch", "carried-between-launches"],
-)
-def test_prune_keeps_a_carried_trial_the_next_run_selects_before_a_later_carry(
-    tmp_path: Path, seed: int, order: list[int]
-) -> None:
-    """A carried trial that leads one of the next run's selection checks keeps its directory.
-
-    After a mistaken maximize and a goal-only fix carrying ``x=3``, the next run over a grown
-    grid carries ``x=2`` before its first launch, or between launches, and checks its directory
-    there before ``x=1``, carried later, wins. Prune keeps ``x=2``; the run publishes ``x=1``.
-    """
     three = {"x": IntParam(type="int", low=1, high=3)}
-    grid = {"sampler": Sampler(type="grid", seed=seed), "allow_partial_grid": True}
     measured = _experiment(tmp_path, n_trials=3, search_space=three, **grid)
     original = measured.model_copy(
         update={"metric": measured.metric.model_copy(update={"goal": "maximize"})}
     )
     assert run_experiment(original)["p"].metric == 3
     directories = {row.params["x"]: _directory(row) for row in _rows(original)}
-    corrected = _experiment(tmp_path, n_trials=1, search_space=three, **grid)
-    assert run_experiment(corrected)["p"].metric == 3
-    space = {"x": IntParam(type="int", low=1, high=len(order))}
-    grown = _experiment(tmp_path, n_trials=len(order), search_space=space, **grid)
+    corrected = _experiment(tmp_path, n_trials=2, search_space=three, **grid)
+    if after_launch:
+        run_experiment(_experiment(tmp_path, n_trials=1, search_space=three, **grid))
+        four = {"x": IntParam(type="int", low=1, high=4)}
+        corrected = _experiment(tmp_path, n_trials=3, search_space=four, **grid)
 
-    kept = {entry.path: entry.kept for entry in _prune(grown).phases[0].entries}
-    assert kept[directories[2]] == "leads part-way through carrying recorded trials"
-    assert run_experiment(grown)["p"].metric == 1
-    assert [row.params["x"] for row in _rows(grown)] == order
-
-
-def test_prune_refuses_while_failed_launches_decide_which_trials_the_next_run_carries(
-    tmp_path: Path,
-) -> None:
-    """A kept failure that ends a streak of failed launches stops the run before later carries.
-
-    The first run maximizes by mistake, and ``x=0`` fails. A goal-only correction carries the
-    first grid cell, ``x=3``. With the grid grown, the next run launches four new values, takes
-    the kept failure, launches ``x=8`` and carries ``x=2``, its winner. Had those four launches
-    failed, the kept failure would have tripped the default ``max_consecutive_failures`` of 5
-    before ``x=2``, so prune and its preview refuse, deleting nothing, and after the run prune
-    keeps its winner.
-    """
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import argparse, json
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", type=Path, required=True)
-        ap.add_argument("--x", type=int, required=True)
-        args = ap.parse_args()
-        if args.x == 0:
-            raise SystemExit(1)
-        args.out.write_text(json.dumps({"loss": float(args.x)}))
-        """,
-    )
-
-    def config(goal: str, n_trials: int, high: int) -> Experiment:
-        """Build the phase over ``x`` in ``0..high``, with ``loss`` read under ``goal``."""
-        return make_experiment(
-            persistent=tmp_path,
-            trainer=trainer,
-            metric=Metric(
-                goal=goal, extractor=JsonExtractor(type="json", path="r.json", key="loss")
-            ),
-            n_trials=n_trials,
-            allow_partial_grid=True,
-            sampler=Sampler(type="grid", seed=85),
-            search_space={"x": IntParam(type="int", low=0, high=high)},
-        )
-
-    original = config("maximize", 4, 3)
-    assert run_experiment(original)["p"].metric == 3
-    directories = {row.params["x"]: _directory(row) for row in _rows(original)}
-    assert run_experiment(config("minimize", 1, 3))["p"].metric == 3
-    grown = config("minimize", 8, 8)
-
+    trials = "1 finished trial was" if after_launch else "2 finished trials were"
     for attempt in (prune_ops.plan_prune, _prune):
         with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
-            attempt(grown)
+            attempt(corrected)
         assert str(refused.value) == (
-            "Phase 'p' carries some finished trials only if its new trials do not first trip "
-            "max_consecutive_failures, so prune cannot tell which trial the next run selects."
+            f"The reading settings of phase 'p' changed since {trials} scored (metric.goal: "
+            '"maximize" -> "minimize"), so prune cannot tell which trial the next run selects.'
         )
-        assert refused.value.remediation == "Run this config first, then prune."
     assert all(directory.is_dir() for directory in directories.values())
 
-    assert run_experiment(grown)["p"].metric == 2
-    assert directories[2] not in {entry.path for entry in _prune(grown).deletions}
-    assert run_experiment(grown)["p"].metric == 2
+    assert run_experiment(corrected)["p"].metric == 2
+    assert [row.params["x"] for row in _rows(corrected)] == ([3, 4, 2] if after_launch else [3, 2])
+    assert directories[2] not in {entry.path for entry in _prune(corrected).deletions}
+    assert run_experiment(corrected)["p"].metric == 2
 
 
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:

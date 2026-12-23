@@ -565,9 +565,9 @@ def test_an_earlier_take_fills_a_draw_only_where_the_child_trained_none(tmp_path
 
 
 def test_prune_keeps_the_trial_that_wins_once_the_parent_replaces_a_taken_one(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The child's best row is one it took. After the parent retrained that configuration worse, the next run takes the new measurement instead and selects the child's own best trial, so a prune before that run keeps its checkpoint."""
+    """The child's best row is one it took. After the parent retrained that configuration worse, the next run takes the new measurement instead and selects the child's own best trial. Prune waits for that run and then keeps the trial's checkpoint."""
     trainer, launches = _launch_scores(tmp_path, [5.0, 1.0, 3.0, 2.0])
 
     def experiment(goal: str, parent: JsonObject, *, parent_only: bool = False) -> Experiment:
@@ -591,6 +591,8 @@ def test_prune_keeps_the_trial_that_wins_once_the_parent_replaces_a_taken_one(
     final = experiment("maximize", retried)
     config = write_experiment_config(tmp_path / "exp.yaml", final)
 
+    assert invoke_cli_boundary(["prune", str(config), "--confirm"], monkeypatch) == 1
+    run_experiment(final)
     result = invoke_cli(["prune", str(config), "--confirm"])
     assert result.exit_code == 0, result.output
     winners = run_experiment(final)

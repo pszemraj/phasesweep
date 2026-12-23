@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
+import signal
 from pathlib import Path
 
 import pytest
 
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment
+from phasesweep.config.models import Experiment, Phase
+from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import PhaseTrialsFailedError
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_reference
 from phasesweep.engine.state import TRIAL_DIR_ATTR
 from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
     count_launches,
     invoke_cli,
+    invoke_cli_boundary,
     make_experiment,
     parent_child_experiment,
     parent_child_phases,
     phase_trials,
     write_experiment_config,
+    write_launching_trainer,
     write_linked_checkpoint_trainer,
     write_xy_trainer,
 )
@@ -151,3 +156,73 @@ def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> 
     assert {reference for reference, kept in plan.items() if kept is None} == {
         _parent_reference(grown, 1.0)
     }
+
+
+def test_prune_waits_for_a_corrected_goal_to_place_the_trials_a_child_took(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A score the child took earlier completes a repeat group of its own that had lost a member, and that group wins once the goal is corrected.
+
+    The child takes the parent's (5, 5) and is interrupted before its run records a winner. A higher bound makes the parent's (7, 7) the winner, which the child takes too, before its own group scores 15 and fails its second member. With the goal corrected, the parent's (8, 8) fills the child's first draws, which frees a 5 to replace the failed member. Prune refuses until a run has placed those trials, and afterwards keeps both winning members' checkpoints, one of them in the parent's directory.
+    """
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        score = [3, 3, 5, 5, 7, 7, 8, 8, 15, None][launch - 1]
+        (out.parent / "model.bin").write_text(str(launch))
+        if score is None:
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": score}))
+        """,
+    )
+
+    def experiment(
+        goal: str, child: int, floor: float | None = None, *, parent_only: bool = False
+    ) -> Experiment:
+        shared: JsonObject = {
+            "repeats": {"key": "seed", "values": [1, 2]},
+            "sampler": {"type": "random", "seed": 0},
+        }
+        x: JsonObject = {"x": {"type": "categorical", "choices": [2]}}
+        y: JsonObject = {"y": {"type": "categorical", "choices": [0]}}
+        built = parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**shared, "n_trials": 8, "search_space": x},
+            child={**shared, "n_trials": child, "search_space": y},
+            parent_only=parent_only,
+        )
+        metric = built.metric.model_copy(update={"goal": goal, "min": floor})
+        return built.model_copy(update={"metric": metric})
+
+    adopt = phase_ops.adopt_kept_attempts
+
+    def stop(experiment: Experiment, phase: Phase, *args: object, **kwargs: object) -> object:
+        """Interrupt the child once its takes are written."""
+        if phase.name == "c":
+            raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+        return adopt(experiment, phase, *args, **kwargs)
+
+    run_experiment(experiment("minimize", 6, parent_only=True))
+    with monkeypatch.context() as interruption, pytest.raises(PhaseSweepShutdown):
+        interruption.setattr(phase_ops, "adopt_kept_attempts", stop)
+        run_experiment(experiment("minimize", 6, 4))
+    run_experiment(experiment("minimize", 6, 6))
+    assert count_launches(launches) == 10
+    corrected = experiment("maximize", 7)
+    config = write_experiment_config(tmp_path / "exp.yaml", corrected)
+
+    assert invoke_cli_boundary(["prune", str(config), "--confirm"], monkeypatch) == 1
+    assert (run_experiment(corrected)["c"].metric, count_launches(launches)) == (10, 10)
+    pruned = invoke_cli(["prune", str(config), "--confirm"])
+    assert pruned.exit_code == 0, pruned.output
+
+    winner = run_experiment(corrected)["c"]
+
+    assert (winner.metric, count_launches(launches)) == (10, 10)
+    assert winner.repeats is not None
+    saved = [
+        (tmp_path / "runs" / "t" / str(member["trial_dir"]) / "model.bin").read_text()
+        for member in winner.repeats["members"]
+    ]
+    assert saved == ["9", "4"]
