@@ -473,7 +473,7 @@ class _Route(NamedTuple):
 # PhaseSweepError subclass a run, launch, read or recovery can raise has its own row, so a new
 # class is mapped on purpose; the last row words the base class's direct raises.
 _FAILURE_CODES: tuple[_Route, ...] = (
-    _Route(PhaseTimeoutError, "timeout", _forwarded),
+    _Route(PhaseTimeoutError, "timeout", lambda e, _r: _with_users_step(str(e), e)),
     _Route(ForeignPidNamespaceError, "cleanup_uncertain", lambda _e, r: _cleanup_text(r)),
     _Route(UnsafeProcessCleanupError, "cleanup_uncertain", lambda _e, r: _cleanup_text(r)),
     _Route(ProcessCleanupUncertainError, "cleanup_uncertain", lambda _e, r: _cleanup_text(r)),
@@ -573,9 +573,13 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
         route.code,
         "cleanup" if cleanup else failure_stage,
         _OTHER_FORMAT if error.remediation == OTHER_FORMAT_STEP else route.wording(error, run_id),
-        # Every run starts with a fresh time budget, so a spent one stops no later launch.
+        # Every run starts with a fresh time budget, so a spent one stops a later launch only when
+        # no trial finished in it, which the step to raise it marks.
         retryable=not cleanup
-        and (error.action is OperatorAction.RETRY or isinstance(error, PhaseTimeoutError)),
+        and (
+            error.action is OperatorAction.RETRY
+            or (isinstance(error, PhaseTimeoutError) and error.remediation is None)
+        ),
     )
 
 

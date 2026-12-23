@@ -343,6 +343,7 @@ _RETRY = OperatorAction.RETRY
     ("error", "code", "retryable"),
     [
         (PhaseTimeoutError("m"), "timeout", True),
+        (PhaseTimeoutError("m", remediation="Raise `k`."), "timeout", False),
         (TimeoutError("m"), "timeout", True),
         (
             PhaseSweepShutdown(signal.SIGTERM, ShutdownCleanupReport(signal.SIGTERM, True, ())),
@@ -363,7 +364,7 @@ _RETRY = OperatorAction.RETRY
 def test_only_a_failure_the_same_launch_can_pass_is_retryable(
     error: BaseException, code: str, retryable: bool
 ) -> None:
-    """A spent budget, a signal and a tracker or ledger that was busy leave nothing to change before the same launch, while every other failure returns until someone changes something."""
+    """A spent budget with no step to raise it, a signal and a tracker or ledger that was busy leave nothing to change before the same launch, while every other failure returns until someone changes something."""
     failure = terminal_failure_payload(
         error, run_id="r0", stage="execution", cleanup_confirmed=True
     )

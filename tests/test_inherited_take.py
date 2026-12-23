@@ -1423,7 +1423,7 @@ def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(
         "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
     }
 
-    with pytest.raises(PhaseTimeoutError, match="continues it with a fresh budget"):
+    with pytest.raises(PhaseTimeoutError, match="before it finished a trial in this run"):
         run_experiment(_experiment(tmp_path, trainer, child=child))
 
     assert count_launches(launches) == 4

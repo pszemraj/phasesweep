@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
 from phasesweep.errors import (
     STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,
+    PathFreeStep,
     PhaseSweepError,
 )
 from phasesweep.runtime.terminal import param_text
@@ -272,29 +273,37 @@ class PhaseTimeoutError(PhaseSweepError, TimeoutError):
 
 
 def phase_timeout(
-    progress: str, *, scope: str | None, experiment: Experiment, phase: Phase
+    progress: str, *, scope: str | None, experiment: Experiment, phase: Phase, finished: bool
 ) -> PhaseTimeoutError:
     """Build the failure of a phase whose budget ran out, or the run's before it was done.
 
-    Every run starts with a fresh budget, so the closing sentence says what a rerun does.
+    Every run starts with a fresh budget, so a rerun continues a phase that got somewhere. A
+    budget in which no trial finished would stop the same work again, so it has to be raised.
 
     :param str progress: How far the phase came, such as ``before it launched a trial``.
     :param str | None scope: ``run`` for the run budget, otherwise the phase budget.
     :param Experiment experiment: Config whose storage decides what a rerun continues.
     :param Phase phase: The phase the deadline stopped.
-    :return PhaseTimeoutError: The failure.
+    :param bool finished: Whether this run finished a trial within the budget.
+    :return PhaseTimeoutError: The failure, with a step only when no trial finished.
     """
-    limit = (
-        f"timeout_seconds_per_run={param_text(experiment.timeout_seconds_per_run)}"
+    key, seconds = (
+        ("timeout_seconds_per_run", experiment.timeout_seconds_per_run)
         if scope == "run"
-        else f"timeout_seconds_per_phase={param_text(phase.timeout_seconds_per_phase)}"
+        else ("timeout_seconds_per_phase", phase.timeout_seconds_per_phase)
     )
+    reached = f"Phase {phase.name!r} reached {key}={param_text(seconds)}"
+    if not finished:
+        return PhaseTimeoutError(
+            f"{reached} before it finished a trial in this run.",
+            remediation=PathFreeStep(f"Raise `{key}`."),
+        )
     rerun = (
         "A rerun continues it with a fresh budget"
         if experiment.persistent
         else STORAGE_NULL_KEEPS_NOTHING
     )
-    return PhaseTimeoutError(f"Phase {phase.name!r} reached {limit} {progress}. {rerun}.")
+    return PhaseTimeoutError(f"{reached} {progress}. {rerun}.")
 
 
 class TrialTargetRefusedError(PhaseSweepError):

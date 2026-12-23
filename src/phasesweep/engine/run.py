@@ -639,7 +639,9 @@ def _run_experiment_inner(
             and run_deadline is not None
             and time.monotonic() >= run_deadline
         ):
-            raise resume_ops._run_deadline_refusal(experiment, phase.name)
+            # A run claims its generation when its first trial launches.
+            trained = generation is not None and generation.claimed
+            raise resume_ops._run_deadline_refusal(experiment, phase.name, finished=trained)
         if (
             using_preloaded_winner
             and preloaded_winners is not None

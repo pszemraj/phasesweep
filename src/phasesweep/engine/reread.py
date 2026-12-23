@@ -169,6 +169,8 @@ class Deadline(NamedTuple):
     at: float
     #: ``"run"`` or ``"phase"``.
     scope: str | None
+    #: Whether this run already finished or re-read a trial within that budget.
+    finished: bool = False
 
 
 def _require_reread_time(
@@ -188,6 +190,7 @@ def _require_reread_time(
             scope=deadline.scope,
             experiment=experiment,
             phase=phase,
+            finished=deadline.finished,
         )
 
 
@@ -1288,6 +1291,7 @@ def _evidence_reader(
         :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
         :return optuna.trial.FrozenTrial: Carried content or the result of re-reading.
         """
+        nonlocal deadline
         trial = candidate.owner.trial
         _require_reread_time(experiment, phase, deadline)
         if not candidate.rereads:
@@ -1388,6 +1392,9 @@ def _evidence_reader(
         )
         row.value = verdict.metric
         row.user_attrs = attrs
+        if deadline is not None:
+            # The row is written before the next read, so a rerun does not read it again.
+            deadline = deadline._replace(finished=True)
         return row
 
     return read

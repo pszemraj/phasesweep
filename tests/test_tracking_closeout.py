@@ -268,7 +268,7 @@ def test_the_pass_before_the_first_trial_never_outlasts_the_run_deadline(
     started = time.monotonic()
 
     with pytest.raises(
-        PhaseTimeoutError, match="timeout_seconds_per_run=3 before it launched a trial"
+        PhaseTimeoutError, match="timeout_seconds_per_run=3 before it finished a trial in this run"
     ):
         run_experiment(experiment)
 

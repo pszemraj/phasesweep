@@ -1075,11 +1075,18 @@ def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> N
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("scope", ["run", "phase"])
+@pytest.mark.parametrize(
+    ("scope", "kept", "ending"),
+    [
+        ("run", 1, "while re-reading finished trials. A rerun continues it with a fresh budget."),
+        ("phase", 1, "while re-reading finished trials. A rerun continues it with a fresh budget."),
+        ("phase", 0, "before it finished a trial in this run."),
+    ],
+)
 def test_reread_keeps_rows_committed_before_its_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, kept: int, ending: str
 ) -> None:
-    """The expired read stays pending, and the next invocation skips the committed row.
+    """The expired read stays pending, and the next invocation skips the committed row. A budget that ended in the first read kept none, so no rerun is promised.
 
     The phase budget starts with the phase, so the re-read before its first launch spends it too.
     """
@@ -1097,24 +1104,25 @@ def test_reread_keeps_rows_committed_before_its_deadline(
 
     def gates(ctx: TrialContext, gates: list[Gate], *, deadline: float | None) -> list[GateResult]:
         reads.append(ctx.trial_id)
-        if len(reads) == 2 and deadline is not None:
+        if len(reads) == kept + 1 and deadline is not None:
             clock.now = deadline - time.monotonic() + 1
         return evaluate(ctx, gates, deadline=deadline)
 
     with monkeypatch.context() as during_read:
         clock = install_manual_clock(during_read, reread_ops, trial_ops, base="real", sleep="real")
         during_read.setattr(trial_ops, "evaluate_gates", gates)
-        with pytest.raises(PhaseTimeoutError, match=f"per_{scope}=60 while re-reading finished"):
+        with pytest.raises(PhaseTimeoutError) as stopped:
             run_experiment(bounded)
-        assert reads == [0, 1]
+        assert str(stopped.value) == f"Phase 'p' reached timeout_seconds_per_{scope}=60 {ending}"
+        assert reads == list(range(kept + 1))
 
     study = addressed_phase_study(changed)
-    assert [trial.number for trial in study.get_trials()] == [0]
+    assert [trial.number for trial in study.get_trials()] == list(range(kept))
     assert PHASE_IDENTITY_ATTR in study.user_attrs
     reads.clear()
     monkeypatch.setattr(trial_ops, "evaluate_gates", gates)
     assert run_experiment(changed)["p"].metric == 1
-    assert reads == [1, 2]
+    assert reads == list(range(kept, 3))
     assert _launches(launches) == 3
 
 

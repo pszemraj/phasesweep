@@ -770,7 +770,7 @@ def test_from_phase_preflight_consumes_run_deadline(
     from phasesweep.engine.errors import PhaseTimeoutError
 
     with pytest.raises(
-        PhaseTimeoutError, match="'lr' reached timeout_seconds_per_run=1 before it started"
+        PhaseTimeoutError, match="'lr' reached timeout_seconds_per_run=1 before it finished a trial"
     ):
         run_experiment(resumed, from_phase="lr")
 

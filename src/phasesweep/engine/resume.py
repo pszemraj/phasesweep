@@ -58,11 +58,14 @@ from phasesweep.errors import OperatorAction
 from phasesweep.runtime.json import JsonObject, json_map
 
 
-def _run_deadline_refusal(experiment: Experiment, phase_name: str) -> PhaseTimeoutError:
+def _run_deadline_refusal(
+    experiment: Experiment, phase_name: str, *, finished: bool
+) -> PhaseTimeoutError:
     """Refuse a phase that the whole-run deadline passed before it could start.
 
     :param Experiment experiment: Experiment whose budget ran out.
     :param str phase_name: Phase the deadline reached before it started.
+    :param bool finished: Whether an earlier phase trained in this run.
     :return PhaseTimeoutError: The routed refusal, for the caller to raise.
     """
     return phase_timeout(
@@ -70,6 +73,7 @@ def _run_deadline_refusal(experiment: Experiment, phase_name: str) -> PhaseTimeo
         scope="run",
         experiment=experiment,
         phase=experiment.phase(phase_name),
+        finished=finished,
     )
 
 
@@ -129,7 +133,7 @@ def _preflight_skipped_winners(
         winners: dict[str, Winner] = {}
         for phase in experiment.phases:
             if run_deadline is not None and time.monotonic() >= run_deadline:
-                raise _run_deadline_refusal(experiment, phase.name)
+                raise _run_deadline_refusal(experiment, phase.name, finished=False)
             if phase.name == from_phase:
                 break
             if phase.name not in required:
@@ -401,12 +405,15 @@ def _winner_completion(
     }
 
 
-def no_result_timeout(experiment: Experiment, phase: Phase, scope: str | None) -> PhaseTimeoutError:
+def no_result_timeout(
+    experiment: Experiment, phase: Phase, scope: str | None, *, finished: bool
+) -> PhaseTimeoutError:
     """Word the timeout of a phase its deadline cut before any trial it trained could win.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase.
     :param str | None scope: The deadline that cut the phase short.
+    :param bool finished: Whether this run finished a trial within that deadline's budget.
     :return PhaseTimeoutError: The timeout to raise.
     """
     return phase_timeout(
@@ -414,6 +421,7 @@ def no_result_timeout(experiment: Experiment, phase: Phase, scope: str | None) -
         scope=scope,
         experiment=experiment,
         phase=phase,
+        finished=finished,
     )
 
 
@@ -457,7 +465,8 @@ def _select_phase_winner(
     except NoFeasibleTrialError as exc:
         if deadline_scope is None:
             raise
-        raise no_result_timeout(experiment, phase, deadline_scope) from exc
+        # The phase met its target or ended its retries, which takes a finished trial.
+        raise no_result_timeout(experiment, phase, deadline_scope, finished=True) from exc
     winner.effective_overrides = winner_overrides(
         phase,
         _inherited_override_payload(phase, inherited_winners),

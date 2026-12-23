@@ -598,7 +598,7 @@ def test_phase_deadline_expiring_before_payload_prevents_trainer_start(
 
     monkeypatch.setattr(module, name, delayed_call)
 
-    with pytest.raises(TimeoutError, match=r"timeout_seconds_per_phase=0\.2 after 0 of 1"):
+    with pytest.raises(TimeoutError, match=r"timeout_seconds_per_phase=0\.2 before it finished a"):
         run_experiment(experiment)
     assert not marker.exists(), "trainer started after the phase deadline expired"
 

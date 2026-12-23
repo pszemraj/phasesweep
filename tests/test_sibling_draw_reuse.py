@@ -352,6 +352,7 @@ def test_fill_preview_counts_donors_outside_its_source(
                     scope="run",
                     experiment=target,
                     phase=target.phases[0],
+                    finished=False,
                 ),
             ),
             pytest.raises(PhaseTimeoutError),
@@ -455,7 +456,11 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
                 deadline_exhausted=True,
             ),
         ) as read,
-        pytest.raises(PhaseTimeoutError, match=f"reached timeout_seconds_per_{scope}=60 "),
+        # The launch before this read finished a trial, so a rerun continues.
+        pytest.raises(
+            PhaseTimeoutError,
+            match=f"reached timeout_seconds_per_{scope}=60 while re-reading finished trials. A rerun",
+        ),
     ):
         run_experiment(target)
 

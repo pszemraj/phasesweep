@@ -233,7 +233,7 @@ _OUTCOME_WRITE_RETRY_DELAYS = (0.05, 0.25)
 _OUTCOME_WRITE_ATTEMPTS = len(_OUTCOME_WRITE_RETRY_DELAYS) + 1
 
 
-def _phase_deadline(phase: Phase, run_deadline: float | None) -> Deadline | None:
+def _phase_deadline(phase: Phase, run_deadline: float | None, *, trained: bool) -> Deadline | None:
     """Fix the phase's one deadline as it starts: the earlier of its own timeout and the run's.
 
     Everything the phase does before its first launch (re-reading kept attempts, MLflow delivery)
@@ -241,13 +241,14 @@ def _phase_deadline(phase: Phase, run_deadline: float | None) -> Deadline | None
 
     :param Phase phase: Phase supplying ``timeout_seconds_per_phase``.
     :param float | None run_deadline: Whole-run ``time.monotonic()`` deadline, if configured.
+    :param bool trained: Whether an earlier phase trained in this run, on the run's budget.
     :return Deadline | None: The phase's deadline and its guard, or ``None`` when unbounded.
     """
     deadline: Deadline | None = None
     if phase.timeout_seconds_per_phase is not None:
         deadline = Deadline(time.monotonic() + phase.timeout_seconds_per_phase, "phase")
     if run_deadline is not None and (deadline is None or run_deadline <= deadline.at):
-        deadline = Deadline(run_deadline, "run")
+        deadline = Deadline(run_deadline, "run", trained)
     return deadline
 
 
@@ -265,6 +266,7 @@ def _require_launch_time(experiment: Experiment, phase: Phase, deadline: Deadlin
             scope=deadline.scope,
             experiment=experiment,
             phase=phase,
+            finished=deadline.finished,
         )
 
 
@@ -281,6 +283,8 @@ class _PhaseExecution:
     gpu_pool: GpuPool
     optimize_deadline: float | None
     timeout_source: str | None
+    # Whether an earlier phase of this run trained on the budget that sets the deadline.
+    trained_before: bool = False
     other_studies: Sequence[optuna.Study] = ()
     # Records the trainer code each trial launches under; None records nothing.
     code_state: CodeStateReader | None = None
@@ -323,6 +327,15 @@ class _PhaseExecution:
             self.finished_trials += 1
         self.finished_ordinals[trial_number] = self.finished_trials
         self.consecutive_failures = _next_consecutive_failures(self.consecutive_failures, outcome)
+
+    def finished_within_budget(self) -> bool:
+        """Say whether this run finished a trial on the budget that sets the deadline.
+
+        :return bool: Whether a trial finished here, or in an earlier phase on the run's budget.
+        """
+        return self.trained_before or any(
+            outcome != "interrupted" for outcome in self.recorded_outcomes.values()
+        )
 
     def stop_launches(self) -> None:
         """Stop every queued and future trial from launching."""
@@ -897,6 +910,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                     scope=run.timeout_source,
                     experiment=experiment,
                     phase=phase,
+                    finished=True,
                 )
             )
             run.record_fatal(left_running)
@@ -1144,14 +1158,17 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     if recorded_abort is not None and timed_out_incomplete:
         _record_recovery_boundary(study, phase)
     if accepted_partial_timeout and not has_partial:
-        # Nothing was recorded as accepted, so a rerun continues the phase.
-        raise no_result_timeout(experiment, phase, run.timeout_source)
+        # Nothing was recorded as accepted, so the phase stays open for a later run.
+        raise no_result_timeout(
+            experiment, phase, run.timeout_source, finished=run.finished_within_budget()
+        )
     if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
         raise phase_timeout(
             f"after {finished_after} of {phase.n_trials} trials",
             scope=run.timeout_source,
             experiment=experiment,
             phase=phase,
+            finished=run.finished_within_budget(),
         )
     return _select_phase_winner(
         experiment,
@@ -1205,7 +1222,8 @@ def _run_phase(
     :raises RuntimeError: Optuna returned short of the target without a timeout or abort.
     :return Winner: The selected phase winner.
     """
-    deadline = _phase_deadline(phase, run_deadline)
+    # A run claims its generation when its first trial launches.
+    deadline = _phase_deadline(phase, run_deadline, trained=generation.claimed)
     inherited = _inherited_override_payload(phase, inherited_winners)
     study_name = phase_study_name(experiment, phase, inherited)
     siblings = [
@@ -1360,6 +1378,7 @@ def _run_phase(
         gpu_pool=gpu_pool,
         optimize_deadline=optimize_deadline,
         timeout_source=None if deadline is None else deadline.scope,
+        trained_before=deadline is not None and deadline.finished,
         other_studies=siblings,
         finished_trials=finished,
     )
@@ -1427,7 +1446,7 @@ def _run_phase(
                             phase,
                             study,
                             others,
-                            deadline,
+                            deadline and deadline._replace(finished=run.finished_within_budget()),
                             generation_id,
                             lending=lending,
                             launched_under=run.environment_identity,

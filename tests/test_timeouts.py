@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -21,10 +22,16 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.resume import _load_winner
-from phasesweep.engine.state import FAILURE_REASON_ATTR, PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
+from phasesweep.engine.state import (
+    FAILURE_REASON_ATTR,
+    PHASE_DECISION_ATTR,
+    TRIAL_OUTCOME_ATTR,
+    Winner,
+)
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import ObjectiveExtractor, compile_wandb_query
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import ProcessResult
 from tests.conftest import (
@@ -143,12 +150,118 @@ def test_wallclock_timeout_refuses_incomplete_winner(tmp_path: Path, guard: str)
         **{f"timeout_seconds_per_{guard}": 0.2},
     )
 
-    with pytest.raises(TimeoutError) as stopped:
+    with pytest.raises(PhaseTimeoutError) as stopped:
         run_experiment(exp)
     assert str(stopped.value) == (
-        f"Phase 'p' reached timeout_seconds_per_{guard}=0.2 after 0 of 3 trials. "
-        "storage: null keeps no completed trials between runs."
+        f"Phase 'p' reached timeout_seconds_per_{guard}=0.2 before it finished a trial in this run."
     )
+    assert stopped.value.remediation == f"Raise `timeout_seconds_per_{guard}`."
+
+
+@pytest.mark.integration
+def test_a_budget_in_which_no_trial_finished_is_raised_rather_than_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deadline cuts trial 1 after trial 0 finished, so a rerun continues the phase and an agent may launch it. The rerun is cut in the same trial and finishes none, as every later one would, so the CLI and MCP then name the budget to raise."""
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        n_trials=3,
+        timeout_seconds_per_phase=600.0,
+        sampler=Sampler(type="random", seed=0),
+    )
+
+    def cut_run(trial_id: int) -> PhaseTimeoutError:
+        cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=trial_id, started=started)
+        with pytest.raises(PhaseTimeoutError) as stopped:
+            run_experiment(experiment)
+        assert killed_while_training(cut)
+        started.unlink()
+        return stopped.value
+
+    def over_mcp(error: PhaseTimeoutError) -> tuple[object, object]:
+        failure = terminal_failure_payload(
+            error, run_id="r0", stage="execution", cleanup_confirmed=True
+        )
+        return failure["remediation"], failure["retryable"]
+
+    reached = "Phase 'p' reached timeout_seconds_per_phase=600"
+    first = cut_run(1)
+    continues = f"{reached} after 1 of 3 trials. A rerun continues it with a fresh budget."
+    assert (str(first), first.remediation) == (continues, None)
+    assert over_mcp(first) == (continues, True)
+
+    second = cut_run(2)
+    unfinished = f"{reached} before it finished a trial in this run."
+    assert (str(second), second.remediation) == (unfinished, "Raise `timeout_seconds_per_phase`.")
+    assert over_mcp(second) == (
+        f"{unfinished} Ask the user to raise `timeout_seconds_per_phase`.",
+        False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("scope", "ending"),
+    [
+        ("run", "after 1 of 2 trials. A rerun continues it with a fresh budget."),
+        ("phase", "before it finished a trial in this run."),
+    ],
+)
+@pytest.mark.integration
+def test_what_an_earlier_phase_trained_counts_on_the_runs_budget_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, ending: str
+) -> None:
+    """The parent trains in this run, then the child takes its result and is cut in its one own trial. A rerun has the parent's share of the run's budget left for that trial, but no more of the child's own budget."""
+    trainer, _launches = write_xy_trainer(tmp_path, hold_y=1.0)
+    child: JsonObject = {
+        "n_trials": 2,
+        "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
+    }
+    if scope == "phase":
+        child["timeout_seconds_per_phase"] = 600.0
+    experiment = parent_child_experiment(tmp_path, trainer, child=child)
+    if scope == "run":
+        experiment = experiment.model_copy(update={"timeout_seconds_per_run": 600.0})
+    cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
+
+    with pytest.raises(PhaseTimeoutError) as stopped:
+        run_experiment(experiment)
+
+    assert killed_while_training(cut)
+    assert str(stopped.value) == f"Phase 'c' reached timeout_seconds_per_{scope}=600 {ending}"
+
+
+@pytest.mark.integration
+def test_a_run_budget_spent_between_phases_counts_only_what_this_run_trained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
+) -> None:
+    """The run's budget ends with the parent. The run that trained the parent is continued by a rerun, and one that only replayed it got nowhere."""
+    run_module = importlib.import_module("phasesweep.engine.run")
+    trainer, launches = write_xy_trainer(tmp_path)
+    experiment = parent_child_experiment(tmp_path, trainer).model_copy(
+        update={"timeout_seconds_per_run": 600.0}
+    )
+    clock = manual_clock(run_module, base="real", sleep="noop")
+    run_phase = run_module._run_phase
+
+    def outlast_the_budget(*args: object, **kwargs: object) -> Winner:
+        winner = run_phase(*args, **kwargs)
+        clock.now += 10_000.0
+        return winner
+
+    monkeypatch.setattr(run_module, "_run_phase", outlast_the_budget)
+    for ending in (
+        "before it started. A rerun continues it with a fresh budget.",
+        "before it finished a trial in this run.",
+    ):
+        with pytest.raises(PhaseTimeoutError) as stopped:
+            run_experiment(experiment)
+        assert str(stopped.value) == f"Phase 'c' reached timeout_seconds_per_run=600 {ending}"
+    assert count_launches(launches) == 3
 
 
 @pytest.mark.integration
@@ -165,7 +278,7 @@ def test_phase_timeout_preempts_active_trial(tmp_path: Path) -> None:
     )
 
     started = time.monotonic()
-    with pytest.raises(TimeoutError, match=r"reached timeout_seconds_per_phase=0\.05 after 0 of 3"):
+    with pytest.raises(TimeoutError, match=r"reached timeout_seconds_per_phase=0\.05 before it "):
         run_experiment(exp)
     elapsed = time.monotonic() - started
 
@@ -311,7 +424,10 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     if not allow_incomplete_on_timeout:
-        with pytest.raises(TimeoutError, match=r"after 1 of 2 trials\."):
+        with pytest.raises(
+            TimeoutError,
+            match=r"after 1 of 2 trials\. storage: null keeps no completed trials between runs\.$",
+        ):
             run_experiment(exp)
         assert killed_while_training(cut)
         return
@@ -327,7 +443,7 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
 def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the_phase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The opt-in accepts an incomplete phase that has a winner. A deadline that cuts the first trial leaves none, so the run stops as a timeout and the same command then runs the whole phase."""
+    """The opt-in accepts an incomplete phase that has a winner. A deadline that cuts the first trial leaves none, so the run stops as a timeout, and a run whose trials fit the budget then trains the whole phase."""
     trainer, launches = write_xy_trainer(tmp_path, hold_x=4.0)
     limits: JsonObject = {"timeout_seconds_per_phase": 8.0, "allow_incomplete_on_timeout": True}
     experiment = parent_child_experiment(tmp_path, trainer, parent=limits, parent_only=True)
@@ -336,8 +452,7 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
     with pytest.raises(PhaseTimeoutError) as stopped:
         run_experiment(experiment)
     assert str(stopped.value) == (
-        "Phase 'p' reached timeout_seconds_per_phase=8 before any trial it trained finished inside "
-        "the metric bounds and constraints. A rerun continues it with a fresh budget."
+        "Phase 'p' reached timeout_seconds_per_phase=8 before it finished a trial in this run."
     )
     assert killed_while_training(cut)
 
