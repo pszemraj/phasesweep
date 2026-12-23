@@ -136,7 +136,7 @@ def test_nonpersistent_storage_rejected_for_mcp(tmp_path: Path) -> None:
 
     (failure,) = registry.failures
     assert failure.experiment_id == "reg_ok"
-    assert "storage must be persistent" in (failure.error or "")
+    assert "storage is null, and an MCP experiment needs a ledger" in (failure.error or "")
 
 
 def test_collecting_load_serves_neither_entry_of_a_repeated_id(tmp_path: Path) -> None:
@@ -168,7 +168,7 @@ def test_mlflow_generation_names_fit_tracking_limits(tmp_path: Path) -> None:
     rejected = Registry.load(_catalog(tmp_path, config, entry_id=entry_id + "a"))
     (failure,) = rejected.failures
     assert failure.experiment_id == entry_id + "a"
-    assert "at most 188" in (failure.error or "")
+    assert "is 189 characters; with an mlflow block the limit is 188" in (failure.error or "")
 
 
 def test_catalog_id_limit_fits_launch_and_cleanup_records(tmp_path: Path) -> None:
@@ -196,5 +196,5 @@ def test_catalog_id_limit_fits_launch_and_cleanup_records(tmp_path: Path) -> Non
         assert store.cleanup_uncertain(pending)
     finally:
         preparation.close()
-    with pytest.raises(CatalogError, match=f"has {limit + 1} characters, but at most {limit}"):
+    with pytest.raises(CatalogError, match=f"is {limit + 1} characters; the limit is {limit}"):
         Registry.load(_catalog(tmp_path, config, entry_id=longest + "a"))

@@ -92,9 +92,9 @@ def test_mcp_check_reports_an_unusable_state_dir_beside_a_failing_entry(tmp_path
     assert (report.state_dir_error or "").startswith("state_dir is not usable: ")
     result = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
     assert result.exit_code == 2
-    assert "mem   FAIL  storage must be persistent" in result.stdout
+    assert "mem   FAIL  storage is null, and an MCP experiment needs a ledger" in result.stdout
     assert result.stderr.startswith("phasesweep mcp check: state_dir is not usable: ")
-    assert "\nfix: set state_dir to a directory path this user can write" in result.stderr
+    assert "\nfix:" not in result.stderr
 
 
 def test_mcp_check_help_states_which_run_records_it_reports() -> None:
