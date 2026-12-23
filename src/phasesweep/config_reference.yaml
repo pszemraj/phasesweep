@@ -32,7 +32,7 @@ trial_command: string (required)
 # ---------- Objective ----------
 # Invalid or non-finite results fail the trial, and tpe can keep drawing values that fail. With tpe, write a large finite loss for a diverged run, not NaN.
 # For pending reads and retries with no result, see ../../docs/config.md#objective-evidence-constraints-and-gates
-# With storage set, a changed metric, constraint or gate re-reads finished trials instead of retraining them: ../../docs/runtime.md#correct-a-reading-setting
+# With storage set, a changed extractor, constraint or gate re-reads finished trials instead of retraining them: ../../docs/runtime.md#correct-a-reading-setting
 
 # Primary objective: the scalar each trial reports and how trials rank. PhaseSweep does no pruning, evaluation scheduling or checkpoint selection.
 # Selection records advisory confound verdicts on the winner: ../../docs/runtime.md#confound-verdicts
@@ -381,8 +381,8 @@ provenance: map[string, string] = {}
 
 # ---------- Constraints ----------
 # A measured value outside a constraint's bounds makes the attempt infeasible: it keeps its real objective value for the sampler but cannot win.
-# Every constraint is read even after one is violated.
-# A failed constraint read or non-finite value stops extraction before later constraints and gates. The same recovery rules apply as for the objective.
+# Every constraint is read even after one is violated. A failed read or non-finite value stops extraction before later constraints and gates.
+# Reads recover as the objective's do, except that a rerun that wrote its objective fails when a constraint's value is missing.
 
 # Feasibility bounds on additional scalars, separate from metric ranking. Each item is one constraint.
 constraints: list[object] = []
