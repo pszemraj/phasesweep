@@ -20,7 +20,7 @@
   </style>
   <rect width="960" height="500" rx="14" fill="var(--bg)"/>
   <text x="32" y="48" class="title">Four trials, three training runs</text>
-  <text x="32" y="75" class="soft">A phase starts from its parent's winner, so it does not train that configuration again.</text>
+  <text x="32" y="75" class="soft">A grid phase starts from its parent's winner, so it does not train that configuration again.</text>
 
   <rect x="32" y="100" width="392" height="314" rx="12" class="panel"/>
   <text x="52" y="132" class="phase">Phase 1: depth</text>

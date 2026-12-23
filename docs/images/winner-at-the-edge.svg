@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 410" role="img" aria-labelledby="t d">
   <title id="t">Did the search go far enough?</title>
-  <desc id="d">Left: the best learning rate is the highest one tried, so a better one may lie further right; PhaseSweep warns. Right: trials on both sides of the best one did worse, so the best value is inside the range.</desc>
+  <desc id="d">Left: the best learning rate is the highest one tried, so a better one may lie further right; PhaseSweep warns. Right: trials on both sides of the best one did worse, so the best value is near it.</desc>
   <style>
     svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --warm: #f9e3d0; --stop: #b3261e; }
     @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --warm: #432a16; --stop: #ff8a7d; } }

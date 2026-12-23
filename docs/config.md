@@ -230,14 +230,14 @@ Add a value while the promising region, its slope or curvature, or an interactio
 
   For the [tie check](runtime.md#confound-verdicts), with pooled standard deviation 0.012 and a gap of 0.005, it takes about 46 seeds per configuration to clear the band. Three seeds resolve gaps near 0.027 with two configurations or 0.022 with five.
 
-  Similar noise levels make pooling informative. A noisier configuration gets too narrow a band, and quieter ones get too wide a band. Near divergence, inspect the individual spreads before treating the tie verdict as decisive. Without `repeats`, the [tie check](runtime.md#confound-verdicts) needs at least two distinct ranked configurations. If one ranked more than once, it compares the winner's lead with the spread of the winner's own runs, or with the spread of the closest repeated configuration if the winner ran once.
+  Similar noise levels make pooling informative. A noisier configuration gets too narrow a band, and quieter ones get too wide a band. Near divergence, inspect the individual spreads before treating the tie verdict as decisive. Without `repeats`, the [tie check](runtime.md#confound-verdicts) needs at least two distinct ranked configurations. If the winner's configuration or the runner-up's ranked more than once, it compares the winner's lead with the spread of the winner's own runs, or of the runner-up's if the winner ran once.
 
   When the tie check flags a gap inside the noise band, use cost to choose between options. [Stop between stages](#stopping-between-stages) to decide before a child runs. Choosing by a held-out observation makes it a selection signal.
 
 - **Audit one baseline if its noise affects a decision.** Leave `search_space` empty, set `sampler: {type: grid}`, and set `repeats` with `n_trials` equal to the number of values. Compare the group's score and spread in `phasesweep show-winners CONFIG`. The audit samples no parameters for a child to inherit.
 - **Use a log range for scale parameters.** Seeded `random` can cover orders of magnitude with `log: true`, a positive `low`, and no custom `step`. Grid needs explicit log-spaced values. See [draw reproducibility](runtime.md#interrupted-trials-rerun).
 - **Size TPE startup to the budget.** TPE starts with `n_startup_trials` random measurements, ten by default. COMPLETE and INFEASIBLE trials count, so failures extend startup. Use seeded `random` or lower `n_startup_trials` if the budget leaves no adaptive draws; changing it keeps a study's finished trials, since it only steers later draws. TPE and CMA-ES learn from single trials, so pin the trainer seed if its variation would obscure the search.
-- **Set a time limit.** Use `timeout_seconds_per_phase` with a trial ceiling you would accept running in full. Set `allow_incomplete_on_timeout: true` to accept an incomplete phase with a feasible winner. A pending evidence read at the deadline can still stop a persistent run before publication. See [continuation rules](runtime.md#timeouts-cleanup-and-continuation).
+- **Set a time limit.** Use `timeout_seconds_per_phase` with a trial ceiling you would accept running in full. Set `allow_incomplete_on_timeout: true` to accept an incomplete phase with a feasible winner it trained itself. A pending evidence read at the deadline can still stop a persistent run before publication. See [continuation rules](runtime.md#timeouts-cleanup-and-continuation).
 - **Set viability bounds from ordinary runs.** A bound inside their spread can create an `INFEASIBLE` streak and abort the phase. See [metric bounds](#objective-evidence-constraints-and-gates).
 - **Keep held-out values report-only.** Use [`observe`](#report-only-observations), for example with [`report_objective(..., extra=...)`](#reporting-an-objective).
 
@@ -447,7 +447,7 @@ Use the [trainer environment](#trainer-contract) to pass rotating credentials an
 
 ## Trainer contract
 
-![PhaseSweep writes the trial's settings, runs your command in the trial's own folder and reads one score back. A score inside your bounds is COMPLETE and can win. One outside a bound or constraint is INFEASIBLE. A crash, trial timeout, missing score or failed gate is FAIL. A trial stopped from outside is INTERRUPTED, uses up no trial and runs again.](images/one-trial.svg)
+![PhaseSweep writes the trial's settings, runs your command and reads one score back. A score inside your bounds is COMPLETE and can win. One outside a bound or constraint is INFEASIBLE. A crash, trial timeout, missing score or failed gate is FAIL. A trial stopped from outside is INTERRUPTED, uses up no trial and runs again.](images/one-trial.svg)
 
 `execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. Relative program paths and `PATH` entries resolve in the trainer's directory. The directory is part of persistent study identity. See [moving a project or its runs](runtime.md#moving-a-project-or-its-runs) and [continuation checks](runtime.md#resolve-a-changed-study-or-trainer-environment) for resolving a mismatch.
 
@@ -461,7 +461,7 @@ The plan shows the trainer directory and environment contract. [Inspection comma
 
 `inherit_env: none` starts with the base variables listed by `phasesweep explain execution.inherit_env`. Use `inherit_env: [NAME, ...]` to add selected ambient variables or `inherit_env: all` for the whole environment. In every mode, `execution.passthrough_env` adds the listed variables when set, then explicit `env` values take precedence. Quote `env` values so they remain strings. If the trainer cannot import a package or find a program, inspect its [recorded reason and stderr](runtime.md#following-a-run) before widening inheritance.
 
-Before new trials, `run` and `run --dry-run` warn about names listed in either environment list that the composed trainer environment lacks. Base variables and `TMPDIR` are exempt, and `env` or a tracker can supply a listed name. `validate` skips this check.
+Before new trials, `run` and `run --dry-run` warn about names listed in either environment list that the composed trainer environment lacks. Base variables, `TMPDIR`, the names PhaseSweep sets for each trial and `CUDA_VISIBLE_DEVICES` are exempt, and `env` or a tracker can supply a listed name. An unset `CUDA_VISIBLE_DEVICES` under `gpu_policy: none` shows the trainer every GPU. `validate` skips this check.
 
 A persistent study tracks explicit `env` values and names listed in `execution.inherit_env`. Base variables and the other variables passed by `all` reach the trainer untracked. To pin a value such as `PATH`, list its name or set it in `env`. Of the `inherit_env` settings, only the choice of `all` enters the study fingerprint. Switching between `none` and `[]` keeps the same study. Managed W&B destinations stay with their attempts. The [MLflow target check](mlflow.md#configure-the-source-experiment) handles the tracking address and experiment selector.
 
@@ -553,6 +553,7 @@ phases:
   - name: learning_rate
     n_trials: 8
     n_jobs: 1
+    sampler: {type: random, seed: 7}
     gpu_policy: whole_node
     gpu_ids: [0, 1, 2, 3, 4, 5, 6, 7]
     search_space:

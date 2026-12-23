@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 690" role="img" aria-labelledby="t d">
   <title id="t">What a rerun does with finished trials after a config edit</title>
-  <desc id="d">Changed limits, labels, bounds or metric goal keep every trial and train nothing. A higher n_trials or added search values train only the new trials. A changed metric key or file, constraint or gate reads the saved results again and trains nothing. A changed trainer command, trainer setting or tracked environment value stops the run until the value is put back or the phase gets a new name. A parent phase with a new winner makes the child train with the new values and keeps the old trials.</desc>
+  <desc id="d">Changed limits, labels, bounds or metric goal keep every trial and train nothing. A higher n_trials, more grid numbers or a wider range train only the new trials. A changed metric key or file, constraint or gate reads the saved results again and trains nothing. A changed trainer command, trainer setting or tracked environment value stops the run until the value is put back or the experiment gets a new name. A parent phase with a new winner makes the child train with the new values and keeps the old trials.</desc>
   <style>
     svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --stop: #b3261e; }
     @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --stop: #ff8a7d; } }
@@ -25,7 +25,7 @@
   <rect width="960" height="690" rx="14" fill="var(--bg)"/>
   <text x="32" y="48" class="title">You edit the config and run again</text>
   <text x="32" y="84" class="head">You change</text>
-  <text x="372" y="84" class="head">Your finished trials</text>
+  <text x="372" y="84" class="head">Finished trials (storage: auto)</text>
   <text x="656" y="84" class="head">What the next run does</text>
 
   <path d="M32 98 H928" class="rule"/>
@@ -39,8 +39,8 @@
 
   <path d="M32 208 H928" class="rule"/>
   <text x="32" y="246" class="big">How much to try</text>
-  <text x="32" y="270" class="soft">a higher n_trials, or</text>
-  <text x="32" y="291" class="soft">more values in search_space</text>
+  <text x="32" y="270" class="soft">a higher n_trials, more grid</text>
+  <text x="32" y="291" class="soft">numbers or a wider range</text>
   <use href="#kept" x="372" y="238"/><use href="#kept" x="424" y="238"/><use href="#kept" x="476" y="238"/><use href="#new" x="528" y="238"/>
   <text x="656" y="246" class="big run">Trains only the new ones</text>
   <text x="656" y="270">Finished trials count toward</text>
@@ -62,7 +62,7 @@
   <use href="#held" x="372" y="458"/><use href="#held" x="424" y="458"/><use href="#held" x="476" y="458"/>
   <text x="656" y="466" class="big stop">Stops and shows old → new</text>
   <text x="656" y="490">Undo the edit to continue, or use</text>
-  <text x="656" y="511">a new name to train it fresh.</text>
+  <text x="656" y="511">a new experiment name.</text>
 
   <path d="M32 538 H928" class="rule"/>
   <text x="32" y="576" class="big">Nothing, but a parent</text>

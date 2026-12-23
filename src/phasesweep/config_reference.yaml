@@ -247,7 +247,7 @@ phases: list[object] (required)
 
     # Accept a feasible winner from fewer than n_trials attempts when a phase or run deadline leaves the phase incomplete, and persist that decision.
     # false fails the run as a timeout. So does a deadline that cuts a persistent study's read of a trial that finished training, whatever this is set to.
-    # A per-trial timeout alone never enables it. Replaying a stored partial result also needs it true.
+    # Neither a per-trial timeout nor a result taken from a parent enables it alone. Replaying a stored partial result also needs it true.
     allow_incomplete_on_timeout: bool = false
 
     # ---------- Phase gates ----------
@@ -460,8 +460,8 @@ mlflow: object | null = null
 
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
-# New trials must match the study's tracked environment. Failed trials pin only their recorded values. MLflow checks the store and experiment separately.
-# Before launching, run and its dry run warn about listed names missing from the composed trainer environment, except the base variables listed below.
+# New trials must match the study's tracked environment. A crashed trainer pins only its recorded values. MLflow checks the store and experiment separately.
+# Before launching, run and its dry run warn about listed names the trainer would lack, except base variables, per-trial names and CUDA_VISIBLE_DEVICES.
 # See: ../../docs/config.md#trainer-contract
 
 # Explicit trainer environment values, as YAML strings. A name must be nonempty and free of = and NUL, and a value free of NUL.

@@ -151,7 +151,7 @@ def _preflight_existing_studies(
     studies = _checked_studies(experiment, loaded, errors, settle=settle)
     recovery.refresh_trials_csv(loaded)
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
-    # retry ceiling nor the need for a trainer is known, and the run reports pending evidence.
+    # effective target nor the need for a trainer is known, and the run reports pending evidence.
     if not report.unreadable_evidence:
         errors.extend(_reached_study_refusals(experiment, studies, from_phase=from_phase))
     _raise_collected_errors(errors)
