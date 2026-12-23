@@ -110,8 +110,6 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
-    _abort_retired,
-    _accepted_trial_target,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _environment_difference,
@@ -799,6 +797,8 @@ class Adopt(NamedTuple):
     waiting: optuna.trial.FrozenTrial | None
     #: The abort the target's failure policy records with the row if a launch follows it.
     abort: JsonObject | None
+    #: Whether the row reaches the failure limit where its own study went on, so the count restarts.
+    continued: bool
 
 
 class Launch(NamedTuple):
@@ -1148,12 +1148,15 @@ def walk(
             consecutive_failures=state.consecutive_failures,
             abort_recorded=state.abort is not None,
         )
+        continued = False
         if abort is not None and not match.rereads:
-            # The outcome is the source study's, so what continues that study past it does here.
-            source_study = match.owner.study
-            stopped = {**abort, "trial_target": _accepted_trial_target(source_study)}
-            if _abort_retired(phase, source_study, stopped):
-                abort = None
+            # The outcome is the source study's, so it stops this one only while it stops that one.
+            origin = match.owner.study
+            standing, retired = _standing_abort(
+                phase, origin, _load_phase_policy_state(origin, experiment)
+            )
+            if standing is None or retired:
+                abort, continued = None, True
         if asked is not None:
             _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
@@ -1161,7 +1164,9 @@ def walk(
         pool.remove(match)
         if match.draw is not None:
             held.add(match.draw)
-        yield Adopt(match, row, slot.waiting, abort)
+        if continued:
+            _record_recovery_boundary(mirror, phase)
+        yield Adopt(match, row, slot.waiting, abort, continued)
 
 
 def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> Reader:
@@ -1502,6 +1507,7 @@ class Adoption:
 
 def _write_adopted(
     study: optuna.Study,
+    phase: Phase,
     step: Adopt,
     *,
     launch_follows: bool,
@@ -1512,6 +1518,7 @@ def _write_adopted(
     when the next slot needs a launch.
 
     :param optuna.Study study: The live study.
+    :param Phase phase: The phase.
     :param Adopt step: The row.
     :param bool launch_follows: Whether the slot after this row needs a launch.
     """
@@ -1519,6 +1526,8 @@ def _write_adopted(
     if step.waiting is not None:
         _settle_waiting(study, step.waiting.number, _FILLED)
     study.add_trial(_with_abort(step) if launch_follows else step.row)
+    if step.continued:
+        _record_recovery_boundary(study, phase)
 
 
 def _with_abort(step: Adopt) -> optuna.trial.FrozenTrial:
@@ -1782,7 +1791,7 @@ def adopt_kept_attempts(
             :param bool launch_follows: Whether a new trial follows these rows.
             """
             for row in held:
-                _write_adopted(study, row, launch_follows=launch_follows)
+                _write_adopted(study, phase, row, launch_follows=launch_follows)
                 adoption.count(row, experiment, phase)
             held.clear()
 

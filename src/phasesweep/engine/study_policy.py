@@ -277,23 +277,16 @@ def _standing_abort(
         )
     if _awaits_cleanup_recovery(study, abort):
         return abort, False
-    # A raised n_trials whose remainder lapsed leaves no slot, so the abort still stands.
-    return abort, finished < target and _abort_retired(phase, study, abort)
-
-
-def _abort_retired(phase: Phase, study: optuna.Study, abort: Mapping[str, object]) -> bool:
-    """Say whether the current ``n_trials``, limit or grid lets a phase work past an abort.
-
-    :param Phase phase: The phase.
-    :param optuna.Study study: The study whose trials tripped the abort.
-    :param Mapping[str, object] abort: The abort.
-    :return bool: Whether one is above what the abort stopped at.
-    """
     streak = _tripped_streak(abort)
-    return _target_raised(phase, abort) or (
-        streak is not None
-        and (phase.max_consecutive_failures > streak or _grew_once_tried(phase, study))
+    # A raised n_trials whose remainder lapsed leaves no slot, so the abort still stands.
+    retired = finished < target and (
+        _target_raised(phase, abort)
+        or (
+            streak is not None
+            and (phase.max_consecutive_failures > streak or _grew_once_tried(phase, study))
+        )
     )
+    return abort, retired
 
 
 def _grew_once_tried(phase: Phase, study: optuna.Study) -> bool:

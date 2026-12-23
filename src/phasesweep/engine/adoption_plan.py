@@ -50,6 +50,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
+    _record_recovery_boundary,
     _standing_abort,
     validate_adopted_environment,
 )
@@ -204,10 +205,14 @@ def plan_adoption(
         # The run takes its parent's winner before it adopts or launches anything.
         taken = len(take_winner(experiment, phase, mirror, others, lending))
         pool, draws = kept_attempts(experiment, phase, mirror, others)
-        _, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
+        abort, retired = _standing_abort(
+            phase, mirror, _load_phase_policy_state(mirror, experiment)
+        )
         if not retired:
             # The run adopts nothing past an abort the config does not retire.
             pool = []
+        elif abort is not None:
+            _record_recovery_boundary(mirror, phase)
         adoption = Adoption()
         # The last finished row adopted and the interrupted ones after it: the first carries the
         # abort its streak trips if a launch follows them.

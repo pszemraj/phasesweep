@@ -25,7 +25,7 @@ from phasesweep.engine.prune import PruneReadingChangedError, plan_prune
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.reread import _as_trained
 from phasesweep.engine.state import TRAINER_ENV_ATTR, Winner
-from phasesweep.errors import PhaseSweepError
+from phasesweep.errors import PhaseSweepError, operator_step
 from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -549,6 +549,79 @@ def test_an_interrupted_study_still_leaves_another_environments_trials_alone(
     assert {trial.user_attrs[TRAINER_ENV_ATTR]["DATA_TAG"] for trial in finished} == {"b"}
     assert (winner.metric, len(finished)) == (4, 3)
     assert 1 <= len(_calls(calls)) - before <= 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("broken", ["1", "2", "3"])
+def test_failures_adopted_between_launches_leave_the_whole_limit_to_the_retries(
+    tmp_path: Path, broken: str
+) -> None:
+    """The raise retired their abort, so a retry that fails again does not end the others before they run."""
+    trainer, _ = _sum_trainer(tmp_path)
+
+    def tune(n_trials: int, *gates: RequiredFileGate) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=False, ys=(7, 1, 2, 3), sampler="grid")
+        return _last(spec, n_trials=n_trials, gates=list(gates), max_consecutive_failures=3)
+
+    (tmp_path / "broken").touch()
+    with pytest.raises(PhaseSweepError, match="3 consecutive failed/infeasible trials"):
+        run_experiment(tune(4))
+    (tmp_path / "broken").write_text(broken)
+
+    winner = run_experiment(tune(9, RequiredFileGate(type="required_file", path="stdout.log")))
+
+    assert winner["last"].params == {"y": 2 if broken == "1" else 1}
+
+
+@pytest.mark.integration
+def test_failures_their_study_went_on_past_do_not_stop_the_one_that_adopts_them(
+    tmp_path: Path,
+) -> None:
+    """The first study was raised past its abort and then interrupted, so inserting a phase asks for no further raise."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, n_trials: int, **fields: object) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=(1, 2, 3), sampler="grid")
+        return _last(spec, n_trials=n_trials, max_consecutive_failures=3, **fields)
+
+    (tmp_path / "broken").touch()
+    with pytest.raises(PhaseSweepError, match="3 consecutive failed/infeasible trials"):
+        run_experiment(chain(False, 3))
+    third = _newest_last_study(chain(False, 3)).trials[2]
+    (tmp_path / "slow").write_text(str(third.params["y"]))
+    with pytest.raises(PhaseTimeoutError):
+        run_experiment(chain(False, 9, timeout_seconds_per_phase=1.5))
+    (tmp_path / "slow").unlink()
+    (tmp_path / "broken").unlink()
+    before = len(_calls(calls))
+
+    assert run_experiment(chain(True, 9))["last"].metric == 4
+
+    assert _calls(calls)[before:] == ["middle", *["last"] * 3]
+
+
+@pytest.mark.integration
+def test_the_dry_run_counts_kept_failures_from_the_raise_that_retired_an_abort(
+    tmp_path: Path,
+) -> None:
+    """Both refuse a study whose other failures reach the limit again, and the dry run promises no launch."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, n_trials: int) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=tuple(range(10, 20)), sampler="grid")
+        return _last(spec, n_trials=n_trials, max_consecutive_failures=3)
+
+    (tmp_path / "broken").touch()
+    for middle, n_trials in ((False, 10), (True, 13)):
+        with pytest.raises(PhaseSweepError, match="3 consecutive failed/infeasible trials"):
+            run_experiment(chain(middle, n_trials))
+    before = _calls(calls)
+
+    for dry_run in (True, False):
+        with pytest.raises(PhaseSweepError) as refused:
+            run_experiment(chain(False, 13), dry_run=dry_run)
+        assert "raise phases[last].n_trials from 13 to 16" in operator_step(refused.value)
+    assert _calls(calls) == before
 
 
 @pytest.mark.integration

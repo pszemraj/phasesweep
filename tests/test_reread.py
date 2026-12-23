@@ -101,11 +101,12 @@ def _stop_after_adopted_rows(rows: int) -> Callable[..., None]:
 
     def write_then_stop(
         study: optuna.Study,
+        phase: Phase,
         step: reread_ops.Adopt,
         *,
         launch_follows: bool,
     ) -> None:
-        write(study, step, launch_follows=launch_follows)
+        write(study, phase, step, launch_follows=launch_follows)
         if len(study.get_trials(deepcopy=False)) == rows:
             raise RuntimeError("stop after adopted rows")
 
