@@ -319,24 +319,29 @@ def _unset_listed_names(
     """Find the listed variables the trainer's composed environment lacks.
 
     A name ``env`` or a tracker supplies is in ``composed``, and the built-in names are inherited
-    when set and never expected, so neither is reported. Under ``inherit_env: all`` only the
-    pass-through names are judged: ``all`` lists none.
+    when set and never expected, so neither is reported. Nor is a name PhaseSweep sets for each
+    trial, or ``CUDA_VISIBLE_DEVICES``, which a lease sets and which otherwise means every GPU
+    when it is unset. Under ``inherit_env: all`` only the pass-through names are judged: ``all``
+    lists none.
 
     :param ExecutionContext execution: Environment contract of the experiment.
     :param Mapping[str, str] composed: The trainer's environment, as in :attr:`EnvironmentIdentity.values`.
     :return UnsetListedNames: The listed names that are not in ``composed``.
     """
-    expected = {*BASE_INHERITED_ENV, *BUILTIN_PASSTHROUGH_ENV}
+    exempt = {
+        *BASE_INHERITED_ENV,
+        *BUILTIN_PASSTHROUGH_ENV,
+        *TRIAL_BOUND_ENV,
+        "CUDA_VISIBLE_DEVICES",
+    }
 
     def missing(names: Sequence[str]) -> tuple[str, ...]:
-        """Sort the names that neither are built in nor reach the trainer.
+        """Sort the names that a launch has to supply and does not.
 
         :param Sequence[str] names: One key's listed names.
         :return tuple[str, ...]: The unset ones.
         """
-        return tuple(
-            sorted(name for name in names if name not in expected and name not in composed)
-        )
+        return tuple(sorted(name for name in names if name not in exempt and name not in composed))
 
     return UnsetListedNames(
         missing(execution.tracked_env_names()), missing(execution.passthrough_env)

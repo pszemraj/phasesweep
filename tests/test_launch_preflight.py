@@ -251,6 +251,12 @@ def _unset_names(experiment: Experiment) -> UnsetListedNames:
             id="built-in-names-never-reported",
         ),
         pytest.param(
+            ExecutionContext(inherit_env=["PHASESWEEP_TRIAL_DIR", "CUDA_VISIBLE_DEVICES"]),
+            {},
+            UnsetListedNames((), ()),
+            id="names-set-for-each-trial",
+        ),
+        pytest.param(
             ExecutionContext(inherit_env=[_SECOND], passthrough_env=[_TOKEN]),
             {_TOKEN: "x", _SECOND: "y"},
             UnsetListedNames((), ()),
@@ -270,8 +276,8 @@ def test_unset_listed_names_reports_only_names_nothing_supplies(
     env: dict[str, str],
     expected: UnsetListedNames,
 ) -> None:
-    """A listed name that is unset and that neither ``env`` nor a built-in covers is reported under its key."""
-    for name in (_TOKEN, _SECOND, "TZ", "TMPDIR"):
+    """A listed name that is unset and that neither ``env``, a built-in nor the launch itself covers is reported under its key."""
+    for name in (_TOKEN, _SECOND, "TZ", "TMPDIR", "CUDA_VISIBLE_DEVICES"):
         monkeypatch.delenv(name, raising=False)
 
     assert _unset_names(make_experiment(execution=execution, env=env)) == expected
