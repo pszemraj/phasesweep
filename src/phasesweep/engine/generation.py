@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -28,7 +29,6 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.state import PhaseCounts, Winner
-from phasesweep.errors import as_sentence
 from phasesweep.formats import PUBLICATION_POINTER_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_create_text
 from phasesweep.runtime.shutdown import absorb_shutdown_signals, signal_name
@@ -37,8 +37,6 @@ if TYPE_CHECKING:
     from phasesweep.engine.run import PublicationHook
 
 log = logging.getLogger(__name__)
-
-_TERMINAL_STATE_LOST = "failed to persist terminal failure state; preserving the original error"
 
 
 class InvocationGeneration:
@@ -74,9 +72,7 @@ class InvocationGeneration:
                 path_ops._experiment_dir(experiment), requested_id
             ).exists()
         ):
-            raise RunRequestError(
-                f"Generation id {requested_id!r} already exists; refusing to overwrite history."
-            )
+            raise RunRequestError(f"Generation id {requested_id!r} already exists.")
         self.experiment = experiment
         self.generation_id = uuid4().hex if requested_id is None else requested_id
         self.claimed = False
@@ -173,17 +169,16 @@ class InvocationGeneration:
             or path_ops._generation_record_path(self.experiment, self.generation_id).is_file()
         ):
             return
-        _log_on_failure(
-            lambda: _write_generation_state(
+        # The run reports its own error, which a failed write must not replace.
+        with suppress(BaseException):
+            _write_generation_state(
                 self.experiment,
                 generation_id=self.generation_id,
                 state="failed",
                 from_phase=self._from_phase,
                 publish_current=True,
                 error_class=error_class,
-            ),
-            _TERMINAL_STATE_LOST,
-        )
+            )
 
 
 def _publication_holds(experiment: Experiment, winners: Mapping[str, Winner]) -> str | None:
@@ -227,16 +222,19 @@ def _publication_holds(experiment: Experiment, winners: Mapping[str, Winner]) ->
 _TERMINAL_GENERATION_STATES = frozenset({"published", "publication_failed", "failed"})
 
 
-def _log_on_failure(action: Callable[[], None], message: str) -> None:
-    """Run best-effort bookkeeping, logging any failure, control-flow exceptions included.
+def _finish_recording(generation_id: str, action: Callable[[], None]) -> None:
+    """Run one bookkeeping step after a commit, logging any failure, control-flow exceptions included.
 
-    :param Callable[[], None] action: Zero-argument best-effort action.
-    :param str message: Message logged with the exception on failure.
+    :param str generation_id: The published generation.
+    :param Callable[[], None] action: The step.
     """
     try:
         action()
     except BaseException:
-        log.exception(message)
+        log.exception(
+            "Could not finish recording generation %s; its published result stands.",
+            generation_id,
+        )
 
 
 @dataclass(frozen=True)
@@ -253,7 +251,7 @@ def _recorded_generation(record_path: Path) -> _RecordedGeneration:
 
     :param Path record_path: Lifecycle record path.
     :return _RecordedGeneration: The state and error class; no state when the file is missing
-        (no problem) or holds no valid terminal state (``unreadable`` or ``malformed``).
+        (no problem) or holds no valid terminal state (``unreadable`` or ``damaged``).
     """
     try:
         payload: object = yaml.safe_load(record_path.read_text(encoding="utf-8"))
@@ -262,7 +260,7 @@ def _recorded_generation(record_path: Path) -> _RecordedGeneration:
     except OSError:
         return _RecordedGeneration(None, None, "unreadable")
     except (ValueError, yaml.YAMLError):
-        return _RecordedGeneration(None, None, "malformed")
+        return _RecordedGeneration(None, None, "damaged")
     if isinstance(payload, dict) and "error_class" in payload:
         state, error_class = payload.get("state"), payload["error_class"]
         if (
@@ -271,7 +269,7 @@ def _recorded_generation(record_path: Path) -> _RecordedGeneration:
             and (error_class is None or isinstance(error_class, str))
         ):
             return _RecordedGeneration(state, error_class)
-    return _RecordedGeneration(None, None, "malformed")
+    return _RecordedGeneration(None, None, "damaged")
 
 
 def _write_generation_state(
@@ -286,7 +284,7 @@ def _write_generation_state(
 ) -> None:
     """Write the current-generation pointer and/or a generation's write-once terminal record.
 
-    A second write of a terminal record is refused and logged.
+    A terminal record that exists is kept as it is.
 
     :param Experiment experiment: Experiment whose generation state is written.
     :param str generation_id: Generation being recorded.
@@ -305,14 +303,10 @@ def _write_generation_state(
         "phasesweep_version": __version__,
     }
     if write_record and state in _TERMINAL_GENERATION_STATES:
-        record_path = path_ops._generation_record_path(experiment, generation_id)
-        if not atomic_create_text(record_path, yaml.safe_dump(payload, sort_keys=False)):
-            log.warning(
-                "Refusing to rewrite terminal generation %s record (existing state %r, attempted %r)",
-                generation_id,
-                _recorded_generation(record_path).state,
-                state,
-            )
+        atomic_create_text(
+            path_ops._generation_record_path(experiment, generation_id),
+            yaml.safe_dump(payload, sort_keys=False),
+        )
     if publish_current:
         artifact_io._write_yaml_atomic(path_ops._generation_path(experiment), payload)
 
@@ -365,12 +359,9 @@ def _publish_generation(
             try:
                 publication = publication_ops._validate_generation(experiment, generation_id)
             except PublicationIntegrityError as exc:
-                # An access failure keeps its own restore step: no rerun publishes until the
-                # permission is back.
-                raise PublicationCommitError(
-                    f"{as_sentence(exc)} The last-success pointer was not advanced, so any previous "
-                    "publication still stands; rerunning the same command publishes again."
-                ) from exc
+                # An access failure keeps its own class: no rerun publishes until the permission
+                # is back.
+                raise PublicationCommitError(f"This run's result was not published: {exc}") from exc
             _record_superseded_publication(experiment, superseding_id=generation_id)
             if publication_hook is not None:
                 publication_hook.prepare(
@@ -390,27 +381,24 @@ def _publish_generation(
                 },
             )
         except BaseException as exc:
-            error_class = type(exc).__name__
-            _log_on_failure(
-                lambda: _write_generation_state(
+            # The run reports its own error, which a failed write must not replace.
+            with suppress(BaseException):
+                _write_generation_state(
                     experiment,
                     generation_id=generation_id,
                     state="publication_failed",
                     from_phase=from_phase,
                     publish_current=True,
-                    error_class=error_class,
-                ),
-                _TERMINAL_STATE_LOST,
-            )
+                    error_class=type(exc).__name__,
+                )
             raise
 
         if publication_hook is not None:
-            _log_on_failure(
-                lambda: publication_hook.committed(generation_id=generation_id),
-                "failed to record the detached-run publication receipt after the "
-                "last-success pointer committed; the prepared snapshot remains recoverable",
+            _finish_recording(
+                generation_id, lambda: publication_hook.committed(generation_id=generation_id)
             )
-        _log_on_failure(
+        _finish_recording(
+            generation_id,
             lambda: _write_generation_state(
                 experiment,
                 generation_id=generation_id,
@@ -418,10 +406,9 @@ def _publish_generation(
                 from_phase=from_phase,
                 publish_current=False,
             ),
-            "failed to write the immutable generation record after publication; "
-            "the published result is unaffected",
         )
-        _log_on_failure(
+        _finish_recording(
+            generation_id,
             lambda: _write_generation_state(
                 experiment,
                 generation_id=generation_id,
@@ -430,14 +417,11 @@ def _publish_generation(
                 publish_current=True,
                 write_record=False,
             ),
-            "failed to refresh the current-generation pointer "
-            "after publication; the published result is unaffected",
         )
 
     if absorbed.signum is not None:
         log.warning(
-            "Shutdown signal %s arrived while publishing generation %s; the publication "
-            "committed and the run stops at the next checkpoint.",
+            "Stopped by %s after publishing generation %s.",
             signal_name(absorbed.signum),
             generation_id,
         )

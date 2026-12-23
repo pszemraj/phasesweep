@@ -149,7 +149,7 @@ def test_recovery_refuses_duplicate_sequences_without_erasing_outcomes(holder: s
     before = [trial.user_attrs for trial in study.get_trials()]
     with pytest.raises(
         StudySchemaMismatchError,
-        match="study 'example::p', trials 1 and 2 both use completion sequence 2",
+        match="Study 'example::p' holds records this PhaseSweep cannot use",
     ):
         _record_stale_trial_outcome(
             study,

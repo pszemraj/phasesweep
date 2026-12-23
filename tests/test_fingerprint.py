@@ -656,7 +656,7 @@ def test_generation_id_reuse_is_rejected_without_overwriting_history(tmp_path: P
     ]
     before = {path: path.read_bytes() for path in protected}
 
-    with pytest.raises(RunRequestError, match="already exists; refusing to overwrite history"):
+    with pytest.raises(RunRequestError, match=f"Generation id '{generation_id}' already exists"):
         run_experiment(experiment, generation_id=generation_id)
 
     assert {path: path.read_bytes() for path in protected} == before

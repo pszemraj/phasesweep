@@ -300,9 +300,8 @@ def test_damaged_storage_recovery_unblocks_launches(
         for confirm in (False, True):
             blocked = recover_run_cli(state_dir, run_id, confirm=confirm)
             assert blocked.exit_code != 0
-            assert (
-                "could not be read" if damage == "permission-denied" else "holds a malformed record"
-            ) in blocked.output
+            problem = "cannot be read" if damage == "permission-denied" else "is damaged at line"
+            assert problem in " ".join(blocked.output.split())
             if damage == "permission-denied":
                 assert ledger.stat().st_mode & 0o777 == 0
             else:

@@ -213,7 +213,7 @@ def test_terminal_snapshot_freezes_unavailable_trial_data_flags(
     monkeypatch.setattr(optuna, "load_study", fail_redundant_read)
 
     if storage_kind == "corrupt-journal":
-        with pytest.raises(StudyStorageUnavailableError, match="holds a malformed record"):
+        with pytest.raises(StudyStorageUnavailableError, match="is damaged at line 1"):
             mcp_runner.capture_result_snapshot(experiment)
         assert not _experiment_dir(experiment).exists()
         return

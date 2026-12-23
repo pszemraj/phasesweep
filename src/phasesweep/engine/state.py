@@ -85,36 +85,25 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     :raises ValueError: The block is malformed or names another phase.
     :return WinnerSource: The source.
     """
-    if not isinstance(data, Mapping):
-        raise ValueError("no valid winner_source; refusing ambiguous provenance")
-    if data.get("kind") != "phase_trial":
-        raise ValueError("invalid winner_source kind")
-    fields = {"kind", "phase", "trial_number", "generation_id", "attempt_id"}
-    if set(data) != fields:
-        missing = sorted(fields - set(data))
-        unexpected = sorted(str(key) for key in set(data) - fields)
-        raise ValueError(
-            f"winner_source fields are not the current set (missing {missing}, "
-            f"unexpected {unexpected})"
-        )
-    phase = data.get("phase")
-    if not isinstance(phase, str) or not phase:
-        raise ValueError("invalid winner_source phase")
-    _validate_safe_name(phase)
-    if phase != expected_phase:
-        raise ValueError(f"winner_source names phase {phase!r}, expected {expected_phase!r}")
-    trial_number = data["trial_number"]
-    if type(trial_number) is not int:
-        raise ValueError("invalid winner_source trial_number")
-    generation_id = data["generation_id"]
-    attempt_id = data["attempt_id"]
-    if not isinstance(generation_id, str) or not generation_id:
-        raise ValueError("invalid winner_source generation_id")
-    if not isinstance(attempt_id, str) or not attempt_id:
-        raise ValueError("invalid winner_source attempt_id")
+    fields = data if isinstance(data, Mapping) else {}
+    trial_number, generation_id, attempt_id = (
+        fields.get(key) for key in ("trial_number", "generation_id", "attempt_id")
+    )
+    if (
+        set(fields) != {"kind", "phase", "trial_number", "generation_id", "attempt_id"}
+        or fields["kind"] != "phase_trial"
+        or fields["phase"] != expected_phase
+        or type(trial_number) is not int
+        or not isinstance(generation_id, str)
+        or not generation_id
+        or not isinstance(attempt_id, str)
+        or not attempt_id
+    ):
+        raise ValueError("winner_source is damaged")
+    _validate_safe_name(expected_phase)
     return WinnerSource(
         kind="phase_trial",
-        phase=phase,
+        phase=expected_phase,
         trial_number=trial_number,
         generation_id=generation_id,
         attempt_id=attempt_id,
@@ -347,18 +336,14 @@ class PhaseIdentityRecord(TypedDict):
     search_spaces: list[SearchSpaceEntry]
 
 
-def _malformed_record(study: Study, attr: str, detail: object) -> StudySchemaMismatchError:
-    """Build the refusal of a study's malformed durable record.
+def _malformed_record(study: Study, attr: str) -> StudySchemaMismatchError:
+    """Build the refusal of a study's damaged durable record.
 
     :param Study study: Study holding the record.
     :param str attr: Name of the attr holding the record.
-    :param object detail: The stored value, or a sentence saying what is wrong with it.
     :return StudySchemaMismatchError: The refusal.
     """
-    shown = detail if isinstance(detail, str) else repr(detail)
-    return StudySchemaMismatchError(
-        f"Study {study.study_name!r} has a malformed {attr!r} record: {shown}."
-    )
+    return StudySchemaMismatchError(f"Study {study.study_name!r} has a damaged {attr!r} record.")
 
 
 def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
@@ -373,27 +358,26 @@ def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
         return None
     try:
         record = versioned_object(value, record="the record", version=PHASE_IDENTITY_SCHEMA_VERSION)
-        if set(record) != PhaseIdentityRecord.__required_keys__:
-            raise ValueError("the record's fields differ from the current format")
         fingerprint, payload, entries = (
-            record["fingerprint"],
-            record["payload"],
-            record["search_spaces"],
+            record.get(key) for key in ("fingerprint", "payload", "search_spaces")
         )
-        if not isinstance(fingerprint, str) or not isinstance(entries, list) or not entries:
-            raise ValueError("fingerprint or search_spaces is malformed")
+        if (
+            set(record) != PhaseIdentityRecord.__required_keys__
+            or not isinstance(fingerprint, str)
+            or not isinstance(entries, list)
+            or not entries
+        ):
+            raise ValueError
         parsed: list[SearchSpaceEntry] = []
         for entry in entries:
             previous = parsed[-1]["first_position"] if parsed else None
             if not isinstance(entry, dict) or set(entry) != SearchSpaceEntry.__required_keys__:
-                raise ValueError(
-                    "a search-space entry needs exactly search_space, first_position and start"
-                )
+                raise ValueError
             position = entry["first_position"]
             if type(position) is not int or (
                 position != 0 if previous is None else position < previous
             ):
-                raise ValueError(f"first_position {position!r} does not follow {previous!r}")
+                raise ValueError
             start = entry["start"]
             parsed.append(
                 {
@@ -408,8 +392,8 @@ def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
             "payload": json_object(payload),
             "search_spaces": parsed,
         }
-    except (KeyError, ValueError) as exc:
-        raise _malformed_record(study, PHASE_IDENTITY_ATTR, str(exc)) from exc
+    except ValueError as exc:
+        raise _malformed_record(study, PHASE_IDENTITY_ATTR) from exc
 
 
 def constraint_attr(name: str) -> str:
@@ -439,14 +423,12 @@ def _validate_observed_block(value: object) -> dict[str, float]:
         or a value is not a finite number.
     :return dict[str, float]: The mapping with every value as a float.
     """
-    if not isinstance(value, Mapping):
-        raise ValueError("observed must be a mapping of observation name to value")
-    observed: dict[str, float] = {}
-    for name, number in value.items():
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"observed name {name!r} must be a nonempty string")
-        observed[name] = json_float(number, label=f"observed value for {name!r}", finite=True)
-    return observed
+    if not isinstance(value, Mapping) or not all(isinstance(name, str) and name for name in value):
+        raise ValueError("observed values are damaged")
+    return {
+        name: json_float(number, label=f"observed value for {name!r}", finite=True)
+        for name, number in value.items()
+    }
 
 
 @dataclass(frozen=True)
@@ -562,24 +544,22 @@ def _unique_trial_outcomes(
 ) -> dict[int, _ParsedTrialOutcome]:
     """Read valid outcomes and reject duplicate completion sequences.
 
-    :param str study_name: Study to name if its completion order is ambiguous.
+    :param str study_name: The study, for the refusal.
     :param Iterable[FrozenTrial] trials: Trials from that study.
     :raises StudySchemaMismatchError: Two outcomes share a completion sequence.
     :return dict[int, _ParsedTrialOutcome]: Parsed outcomes keyed by trial number.
     """
     outcomes: dict[int, _ParsedTrialOutcome] = {}
-    sequences: dict[int, int] = {}
+    sequences: set[int] = set()
     for trial in trials:
         parsed = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
         if parsed is None:
             continue
-        other = sequences.get(parsed.sequence)
-        if other is not None:
+        if parsed.sequence in sequences:
             raise StudySchemaMismatchError(
-                f"In study {study_name!r}, trials {other} and {trial.number} "
-                f"both use completion sequence {parsed.sequence}."
+                f"Study {study_name!r} holds records this PhaseSweep cannot use."
             )
-        sequences[parsed.sequence] = trial.number
+        sequences.add(parsed.sequence)
         outcomes[trial.number] = parsed
     return outcomes
 
@@ -892,9 +872,7 @@ def _required_trial_dir(trial: FrozenTrial | Trial, root: Path | None = None) ->
     """
     stored = trial.user_attrs.get(TRIAL_DIR_ATTR)
     if not isinstance(stored, str) or not stored or not Path(stored).is_absolute():
-        raise ValueError(
-            f"its {TRIAL_DIR_ATTR!r} user attribute is missing or invalid ({stored!r})"
-        )
+        raise ValueError("its trial directory record is damaged")
     recorded = Path(stored)
     return recorded if root is None else root / recorded.parent.name / recorded.name
 

@@ -676,7 +676,7 @@ def test_a_dry_run_prints_an_engine_warning_in_its_plan_and_nowhere_above_it(
     dry = ["run", str(config), "--from-phase", "b", "--dry-run"]
     assert invoke_cli_boundary(dry, monkeypatch) == 0
     lines = capsys.readouterr().out.splitlines()
-    warned = [i for i, line in enumerate(lines) if "different trainer environment" in line]
+    warned = [i for i, line in enumerate(lines) if "another trainer environment" in line]
     assert len(warned) == 1
     assert warned[0] > lines.index("  plan")
     assert lines[warned[0] - 1].startswith("    a  ")

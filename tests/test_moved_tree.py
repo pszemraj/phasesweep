@@ -1342,7 +1342,7 @@ def test_a_workdir_or_project_moved_out_of_their_layout_continues_from_the_same_
 def test_commands_left_at_a_moved_workdir_create_nothing_there_so_the_corrected_one_continues(
     tmp_path: Path,
 ) -> None:
-    """With an outside journal, a run, a ``--from-phase`` run, dry run, ``status`` and ``prune`` still naming the old ``workdir`` after ``./runs`` moved are refused with the missing tree and the step, writing nothing at the old place or in the journal, so the run with ``workdir`` corrected continues with every finished trial."""
+    """With an outside journal, a run, a ``--from-phase`` run, dry run, ``status`` and ``prune`` still naming the old ``workdir`` after ``./runs`` moved are refused with the missing tree and its journal, writing nothing at the old place or in the journal, so the run with ``workdir`` corrected continues with every finished trial."""
     journal = tmp_path / "ext" / "phases.journal"
     project = tmp_path / "proj"
     config = _project(project, tmp_path / "gate", storage=f"journal:///{journal}")
@@ -1367,8 +1367,7 @@ def test_commands_left_at_a_moved_workdir_create_nothing_there_so_the_corrected_
     for refused in (_refused(launched), *refusals):
         assert (
             f"Artifact tree {project / 'runs' / 't'} is missing, but its journal {journal} "
-            "holds 4 trials run in it. fix: Move the tree back, or set `workdir` to the "
-            "directory that holds it now"
+            "holds 4 trials run in it."
         ) in refused
     assert not (project / "runs").exists() and journal.read_bytes() == before
     config.write_text(

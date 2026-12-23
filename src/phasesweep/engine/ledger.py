@@ -50,7 +50,7 @@ from phasesweep.engine.optuna import (
     _study_phase,
     _trial_count_state,
     _TrialRef,
-    published_history_issue,
+    holds_published_history,
     taken_rows,
 )
 from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
@@ -65,7 +65,6 @@ from phasesweep.engine.state import (
     _unique_trial_outcomes,
 )
 from phasesweep.errors import (
-    FRESH_STUDY,
     OTHER_FORMAT_STEP,
     OperatorAction,
     PhaseSweepError,
@@ -214,6 +213,15 @@ class _JournalSnapshot(BaseJournalBackend):
         raise RuntimeError("A journal snapshot is read-only.")
 
 
+def _journal_changed(path: Path) -> str:
+    """Word a journal another process removed, replaced or shortened during a read.
+
+    :param Path path: Journal file.
+    :return str: The refusal's text.
+    """
+    return f"Journal {path} changed while it was read."
+
+
 def _read_journal(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
     """Read a journal as of one moment and decode its complete records.
 
@@ -233,11 +241,9 @@ def _read_journal(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
-        raise StudyStorageUnavailableError(
-            f"Journal storage {path} could not be read: {exc}."
-        ) from exc
+        raise StudyStorageUnavailableError(f"Journal {path} cannot be read: {exc}.") from exc
     if len(data) != size:
-        raise StudyStorageUnavailableError(f"Journal storage {path} shrank while it was read.")
+        raise StudyStorageUnavailableError(_journal_changed(path))
     lines = data.split(b"\n")
     records: list[JsonObject] = []
     end = 0
@@ -249,7 +255,7 @@ def _read_journal(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
             if final and isinstance(exc, json.JSONDecodeError):
                 break
             raise StudyStorageUnavailableError(
-                f"Journal storage {path} holds a malformed record that other records follow."
+                f"Journal {path} is damaged at line {index + 1}."
             ) from exc
         end += len(line) + 1
     return data, records, end
@@ -286,7 +292,8 @@ def _journal_snapshot(
         return JournalCapture(stamp, JournalStorage(_JournalSnapshot(journal[1])))
     except Exception as exc:
         raise StudyStorageUnavailableError(
-            f"Journal storage {path} could not be replayed."
+            f"Journal {path} is damaged: its records cannot be replayed "
+            f"({type(exc).__name__}: {exc})."
         ) from exc
 
 
@@ -316,8 +323,7 @@ def _truncate_incomplete_journal_record(lock: _JournalLock) -> int | None:
         os.fsync(handle.fileno())
     except OSError as exc:
         raise IncompleteJournalRecordError(
-            f"Journal storage {path} ends with an incomplete record that could not be "
-            f"repaired: {exc}"
+            f"Journal {path} ends with an incomplete record that could not be removed: {exc}."
         ) from exc
     return len(data) - end
 
@@ -362,18 +368,16 @@ class _JournalLock(BaseJournalFileLock):
                         self._handle = handle
                         if not self.held():
                             raise IncompleteJournalRecordError(
-                                f"Journal storage {self.path} was removed or replaced while "
-                                "its journal lock was being taken.",
-                                action=OperatorAction.RETRY,
+                                _journal_changed(self.path), action=OperatorAction.RETRY
                             )
                 if acquired:
                     return True
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     raise IncompleteJournalRecordError(
-                        f"Journal storage {self.path} ends with an incomplete record, and "
-                        f"its journal lock was still held after {self._timeout:g} seconds, "
-                        "so the record was not repaired. Retry when the writer finishes.",
+                        f"Journal {self.path} ends with an incomplete record, and another process "
+                        f"held its lock for {self._timeout:g} seconds, so the record was not "
+                        "repaired.",
                         action=OperatorAction.RETRY,
                     )
                 time.sleep(delay if remaining is None else min(delay, remaining))
@@ -385,8 +389,7 @@ class _JournalLock(BaseJournalFileLock):
                     unlock_file(handle)
             if isinstance(exc, OSError):
                 raise IncompleteJournalRecordError(
-                    f"Journal storage {self.path} could not be repaired or appended: "
-                    f"its journal lock could not be taken: {exc}."
+                    f"Journal {self.path} cannot be locked: {exc}."
                 ) from exc
             raise
 
@@ -424,10 +427,6 @@ def _repair_incomplete_journal_record(storage_url: str) -> None:
     journal = _read_journal(path)
     if journal is None or journal[2] == len(journal[0]):
         return
-    log.warning(
-        "Journal storage %s ends with an incomplete record; taking its journal lock to repair it.",
-        path,
-    )
     lock = _JournalLock(path, timeout=_JOURNAL_LOCK_WAIT_SECONDS)
     lock.acquire()
     try:
@@ -435,11 +434,7 @@ def _repair_incomplete_journal_record(storage_url: str) -> None:
     finally:
         lock.release()
     if dropped is not None:
-        log.warning(
-            "Repaired journal storage %s: removed an incomplete final record of %d bytes.",
-            path,
-            dropped,
-        )
+        log.warning("Journal %s: removed an incomplete last record of %d bytes.", path, dropped)
 
 
 def repair_incomplete_journal_record(ledger: ValidatedLedger) -> None:
@@ -472,7 +467,7 @@ def refuse_unsupported_schemas(studies: Iterable[tuple[str, object, bool]]) -> N
     if unsupported:
         detail = ", ".join(f"{name!r} {format_found(version)}" for name, version in unsupported)
         raise StudySchemaMismatchError(
-            f"The storage ledger holds unsupported PhaseSweep study state: {detail}; "
+            f"The ledger holds studies this PhaseSweep cannot read: {detail}; "
             f"{format_reads(STUDY_SCHEMA_VERSION)}.",
             remediation=OTHER_FORMAT_STEP,
         )
@@ -523,7 +518,7 @@ def _load_snapshot_study(
         trials = study.get_trials(deepcopy=False)
     except Exception as exc:
         raise StudyStorageUnavailableError(
-            f"Study {study_name!r} could not be read from its storage."
+            f"Study {study_name!r} could not be read: {type(exc).__name__}: {exc}"
         ) from exc
     refuse_unsupported_schemas(
         [(study.study_name, study.user_attrs.get(STUDY_SCHEMA_ATTR), bool(trials))]
@@ -545,7 +540,8 @@ def _study_names_by_phase(
         summaries = sorted(storage.get_all_studies(), key=lambda study: study._study_id)
     except Exception as exc:
         raise StudyStorageUnavailableError(
-            f"The studies of experiment {experiment_name!r} could not be listed from their storage."
+            f"The studies of experiment {experiment_name!r} could not be listed: "
+            f"{type(exc).__name__}: {exc}"
         ) from exc
     names: dict[str, list[str]] = {}
     for summary in summaries:
@@ -654,14 +650,10 @@ def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optun
     storage = _resolve_storage(storage_url)
     opened: list[optuna.Study] = []
     for snapshot in captured:
-        changed = (
-            f"Journal storage {path} changed while study {snapshot.study_name!r} was being "
-            "opened: {} no longer matches the snapshot read first."
-        )
         try:
             live = optuna.load_study(study_name=snapshot.study_name, storage=storage)
         except KeyError as exc:
-            raise StudyStorageUnavailableError(changed.format("the study")) from exc
+            raise StudyStorageUnavailableError(_journal_changed(path)) from exc
         current = {trial.number: trial for trial in live.get_trials(deepcopy=False)}
         for trial in snapshot.get_trials(deepcopy=False):
             replayed = current.get(trial.number)
@@ -674,7 +666,7 @@ def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optun
                     for key in (GENERATION_ID_ATTR, ATTEMPT_ID_ATTR)
                 )
             ):
-                raise StudyStorageUnavailableError(changed.format(f"trial {trial.number}"))
+                raise StudyStorageUnavailableError(_journal_changed(path))
         opened.append(live)
     return opened
 
@@ -722,23 +714,15 @@ def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
 
 
 def log_storage_read_failure(
-    ledger: ValidatedLedger, phase: Phase, exc: BaseException, *, logger: logging.Logger = log
+    phase: Phase, exc: BaseException, *, logger: logging.Logger = log
 ) -> None:
-    """Log a failed read of a phase's trial data, naming its direct cause when present.
+    """Log a failed read of a phase's trial data in the words a run refuses it with.
 
-    :param ValidatedLedger ledger: Handle whose storage could not be read.
     :param Phase phase: Phase whose trial data is unavailable.
     :param BaseException exc: The read failure.
     :param logging.Logger logger: Logger to write to, defaults to this module's.
     """
-    cause = exc.__cause__ or exc
-    logger.warning(
-        "could not read trial data from storage %s for phase %s: %s: %s",
-        ledger.storage_url,
-        phase.name,
-        type(cause).__name__,
-        cause,
-    )
+    logger.warning("the trials of phase %r cannot be read: %s", phase.name, exc)
 
 
 def phase_trial_stats(
@@ -800,7 +784,7 @@ def phase_trial_stats(
         True,
         generation_counts,
         running_attempts,
-        published_trial_available=published_history_issue(studies, published) is None,
+        published_trial_available=holds_published_history(studies, published),
         reruns=_interrupted_reruns(
             trials,
             producers=(
@@ -852,8 +836,7 @@ def read_every_phase_study(
     except Exception as exc:
         if failures is None:
             raise
-        # The stored scan failure carries the root cause a reader logs; the rewrap hides it.
-        failures.update(dict.fromkeys(phases, failure or exc))
+        failures.update(dict.fromkeys(phases, exc))
         snapshot = None
     result: dict[str, list[optuna.Study]] = {}
     for name in phases:
@@ -930,10 +913,6 @@ def _missing_tree_refusal(
         f"Artifact tree {root} is missing, but its journal {journal_file_path(storage)} holds "
         f"{plural(trials, 'trial')} run in it.",
         action=OperatorAction.RESTORE_TREE,
-        remediation=(
-            "Move the tree back, or set `workdir` to the directory that holds it now; if it was "
-            f"deleted, {FRESH_STUDY}."
-        ),
     )
 
 
@@ -1056,9 +1035,6 @@ def ensure_ledger_directory(journal: Path) -> None:
         raise PhaseSweepError(
             f"Storage ledger directory {directory} cannot be created: {exc}.",
             action=OperatorAction.FIX_CONFIG if unusable_path else OperatorAction.RESTORE_TREE,
-            remediation="Correct `storage`, or `workdir` for `storage: auto`."
-            if unusable_path
-            else None,
         ) from exc
 
 
@@ -1091,22 +1067,20 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
     experiment = ledger.experiment
     try:
         loaded = open_existing_studies(ledger)
+    except PhaseSweepError as exc:
+        raise StudyStorageUnavailableError.rewrap(exc, str(exc)) from exc
     except Exception as exc:
-        unavailable = StudyStorageUnavailableError.rewrap(
-            exc, "Could not inspect persistent study storage."
-        )
-        raise unavailable from exc
+        raise StudyStorageUnavailableError(
+            f"Journal {resolved_ledger_path(experiment)} cannot be read: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
     _check_published_phase_studies(experiment, loaded, from_phase=from_phase)
     roots = _study_roots(loaded, experiment, bound=ledger.recorded_root is not None)
     offered = _artifact_root_identity(experiment)
     recorded_root = _check_artifact_root_binding(experiment).recorded_root
     if recorded_root != ledger.recorded_root or offered != ledger.artifact_root:
-        moved = "" if offered == ledger.artifact_root else f" at {offered!r}"
         raise ArtifactRootConflictError(
-            f"Artifact root {ledger.artifact_root!r} changed while its ledger was being "
-            f"claimed: validation found its binding {_binding_word(ledger.recorded_root)}, but "
-            f"it is now {_binding_word(recorded_root)}{moved}. Another process modified this "
-            "tree without the experiment lock; stop it and retry.",
+            f"Artifact root {ledger.artifact_root!r} changed while its ledger was being read.",
             action=OperatorAction.INSPECT_LOGS,
         )
     if ledger.storage_url is not None:
@@ -1133,15 +1107,6 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         studies=MappingProxyType(loaded),
         memory_storage=optuna.storages.InMemoryStorage() if ledger.storage_url is None else None,
     )
-
-
-def _binding_word(recorded_root: str | None) -> str:
-    """Describe what a tree's binding records, for the refusal of a tree changed mid-claim.
-
-    :param str | None recorded_root: The root the binding records, or ``None`` when absent.
-    :return str: ``absent`` or ``recording '<root>'``.
-    """
-    return "absent" if recorded_root is None else f"recording {recorded_root!r}"
 
 
 def _study_roots(

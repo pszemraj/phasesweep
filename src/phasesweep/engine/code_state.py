@@ -288,15 +288,16 @@ def checked_code_state(value: object) -> CodeState:
     :raises ValueError: It is not a mapping of exactly commit, tree and diff in their forms.
     :return CodeState: The state.
     """
-    if not isinstance(value, dict) or set(value) != {"commit", "tree", "diff"}:
-        raise ValueError("it must hold exactly commit, tree and diff")
-    commit, tree, diff = value["commit"], value["tree"], value["diff"]
-    if not isinstance(commit, str) or _GIT_COMMIT_PATTERN.fullmatch(commit) is None:
-        raise ValueError("commit must be a full lowercase hex git commit id")
-    if not is_sha256_hex(tree):
-        raise ValueError("tree must be a lowercase hex SHA-256 digest")
-    if diff is not None and not is_sha256_hex(diff):
-        raise ValueError("diff must be null or a lowercase hex SHA-256 digest")
+    fields = value if isinstance(value, dict) else {}
+    commit, tree, diff = (fields.get(key) for key in ("commit", "tree", "diff"))
+    if (
+        set(fields) != {"commit", "tree", "diff"}
+        or not isinstance(commit, str)
+        or _GIT_COMMIT_PATTERN.fullmatch(commit) is None
+        or not is_sha256_hex(tree)
+        or not (diff is None or is_sha256_hex(diff))
+    ):
+        raise ValueError("code state is damaged")
     return {"commit": commit, "tree": tree, "diff": diff}
 
 

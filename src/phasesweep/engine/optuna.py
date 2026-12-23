@@ -116,7 +116,7 @@ def _trial_run_state(trial: optuna.trial.FrozenTrial) -> TrialStateName:
     for state in TRIAL_STATE_NAMES:
         if state == name:
             return state
-    raise ValueError(f"Trial {trial.number} has an unknown Optuna state {name!r}.")
+    raise ValueError(f"Trial {trial.number} has a damaged record.")
 
 
 def _trial_count_state(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> TrialStateName:
@@ -356,52 +356,27 @@ def _target_raise(
     return "grid" if phase.search_space else "fixed"
 
 
-def published_history_issue(
-    studies: Sequence[optuna.Study], expected: _TrialRef | None
-) -> str | None:
+def holds_published_history(studies: Sequence[optuna.Study], expected: _TrialRef | None) -> bool:
     """Check the published winner and completion counts in the study that selected it.
 
     :param Sequence[optuna.Study] studies: Captured studies of the published phase.
     :param _TrialRef | None expected: Published trial identity and count boundary.
-    :return str | None: How the selecting study falls short, or ``None`` if it retains the history.
+    :return bool: Whether that study holds the published trial and at least its trial counts.
     """
-    if expected is None:
-        return "is missing"
-    study = study_named(studies, expected.study_name)
-    if study is None:
-        return "is missing"
+    study = None if expected is None else study_named(studies, expected.study_name)
+    if expected is None or study is None:
+        return False
     trials = study.get_trials(deepcopy=False)
-    if not trials:
-        return "contains no trials"
-    if not any(
-        trial.state == optuna.trial.TrialState.COMPLETE
-        and trial.number == expected.trial_number
-        and trial.user_attrs.get(GENERATION_ID_ATTR) == expected.generation_id
-        and trial.user_attrs.get(ATTEMPT_ID_ATTR) == expected.attempt_id
-        for trial in trials
-    ):
-        return (
-            "does not contain the published trial identity "
-            f"(trial {expected.trial_number}, generation {expected.generation_id!r}, "
-            f"attempt {expected.attempt_id!r})"
-        )
-    finished = len(_finished_trials(trials))
-    measured = _measured_trial_count(trials)
-    if (expected.finished_trials is None or finished >= expected.finished_trials) and (
-        expected.measured_trials is None or measured >= expected.measured_trials
-    ):
-        return None
-    boundary = ", ".join(
-        f"{count} {label}"
-        for count, label in (
-            (expected.finished_trials, "finished"),
-            (expected.measured_trials, "measured"),
-        )
-        if count is not None
-    )
     return (
-        f"has only {finished} finished and {measured} measured trials, "
-        f"below the published completion boundary ({boundary})"
+        any(
+            trial.state == optuna.trial.TrialState.COMPLETE
+            and trial.number == expected.trial_number
+            and trial.user_attrs.get(GENERATION_ID_ATTR) == expected.generation_id
+            and trial.user_attrs.get(ATTEMPT_ID_ATTR) == expected.attempt_id
+            for trial in trials
+        )
+        and len(_finished_trials(trials)) >= (expected.finished_trials or 0)
+        and _measured_trial_count(trials) >= (expected.measured_trials or 0)
     )
 
 
@@ -422,10 +397,7 @@ def _draw_positions(trials: Iterable[optuna.trial.FrozenTrial]) -> dict[int, int
         elif type(source) is int and source in positions:
             positions[trial.number] = positions[source]
         else:
-            raise ValueError(
-                f"Trial {trial.number} names {source!r} under {RERUN_OF_ATTR!r}, "
-                "which is not an earlier trial of its study."
-            )
+            raise ValueError(f"Trial {trial.number} has a damaged record.")
     return positions
 
 

@@ -937,8 +937,8 @@ def test_a_skipped_winner_is_compared_through_its_trial_recorded_environment(
     monkeypatch.setenv("HF_HOME", "/data/other-hf")
     run_experiment(experiment, from_phase="b")
     assert sorted(r.getMessage() for r in caplog.records if "reused winner" in r.getMessage()) == [
-        f"[{phase}] reused winner ran under a different trainer environment: "
-        'HF_HOME "/data/hf-cache" -> "/data/other-hf" (execution.inherit_env=[\'HF_HOME\']).'
+        f"[{phase}] reused winner ran under another trainer environment: "
+        'HF_HOME "/data/hf-cache" -> "/data/other-hf".'
         for phase in ("a", "b")
     ]
 

@@ -30,11 +30,7 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
 )
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import (
-    PhaseSweepError,
-    short_digest,
-    with_fix,
-)
+from phasesweep.errors import PhaseSweepError, with_fix
 from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.files import atomic_text_writer
 from phasesweep.runtime.terminal import PhaseWarning
@@ -192,7 +188,7 @@ def _refresh_recovered_trials_csv(
         try:
             addressed, _ = study_addresses(experiment, studies)
         except Exception as exc:
-            log.warning("Could not address recovered studies for trials.csv: %s", exc)
+            log.warning("Could not refresh trials.csv: %s", exc)
         else:
             for phase in experiment.phases:
                 address = addressed.get(phase.name)
@@ -217,12 +213,7 @@ def _refresh_recovered_trials_csv(
                 repeats=study_repeat_axis(study, configured.get(phase_name)),
             )
         except Exception as exc:
-            log.warning(
-                PhaseWarning(
-                    phase_name,
-                    f"Could not refresh trials.csv for study {study.study_name!r}: {exc}",
-                )
-            )
+            log.warning(PhaseWarning(phase_name, f"Could not refresh trials.csv: {exc}"))
 
 
 def _save_winner(
@@ -288,11 +279,11 @@ def _warn_environment_drift(
     stored_digest: str,
     stored_environment: dict[str, str] | None,
 ) -> None:
-    """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes or the digests.
+    """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes.
 
     The recorded mapping is compared as the cohort check compares it, without the names the
-    current config passes through. Only the digests can be compared when no study holds the
-    winning trial any more, as for an in-memory study after its run.
+    current config passes through. No change can be named when no study holds the winning trial
+    any more, as for an in-memory study after its run.
 
     :param Experiment experiment: Parsed experiment supplying the current contract.
     :param str phase_name: Phase whose winner was reused, used in the warn-once key.
@@ -307,24 +298,14 @@ def _warn_environment_drift(
     )
     if current.cohort_digest(stored_digest, stored_environment) == current.digest:
         return
-    differences = (
-        capped_listing(
-            list(
-                _environment_entries(
-                    current.comparable(stored_environment), current.tracked
-                ).values()
-            )
-        )
+    changes = (
+        _environment_entries(current.comparable(stored_environment), current.tracked)
         if stored_environment is not None
-        else ""
+        else {}
     )
-    changed = differences or f"{short_digest(stored_digest)} -> {short_digest(current.digest)}"
+    named = f": {capped_listing(list(changes.values()))}" if changes else ""
     _warn_once(
         log,
         ("environment-drift", experiment.experiment, phase_name, stored_digest),
-        PhaseWarning(
-            phase_name,
-            f"reused winner ran under a different trainer environment: {changed} "
-            f"(execution.inherit_env={experiment.execution.inherit_env!r}).",
-        ),
+        PhaseWarning(phase_name, f"reused winner ran under another trainer environment{named}."),
     )

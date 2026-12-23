@@ -18,7 +18,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.fingerprints import anchor_trainer_directory
-from phasesweep.engine.optuna import published_history_issue
+from phasesweep.engine.optuna import holds_published_history
 from phasesweep.engine.paths import (
     ARTIFACT_ROOT_BINDING_FILENAME,
     _artifact_root_binding_path,
@@ -737,17 +737,11 @@ def _check_published_phase_studies(
         if (winner := validated.winners.get(phase_name)) is None:
             continue
         try:
-            missing = published_history_issue(
-                loaded.get(phase_name, ()), published_trial_ref(winner)
-            )
+            held = holds_published_history(loaded.get(phase_name, ()), published_trial_ref(winner))
         except Exception as exc:
-            raise StudyStorageUnavailableError.rewrap(
-                exc,
-                f"Could not inspect persistent study storage for published phase {phase_name!r}.",
-            ) from exc
-        if missing is None:
-            continue
-        raise PublishedStudyMissingError(
-            f"Published generation {validated.generation_id!r} records a selected trial for "
-            f"phase {phase_name!r}, but its persistent study {missing}."
-        )
+            raise StudyStorageUnavailableError.rewrap(exc, str(exc)) from exc
+        if not held:
+            raise PublishedStudyMissingError(
+                f"Phase {phase_name!r} was published from trial {winner.trial_number}, but its "
+                "study no longer holds all the trials it was selected from."
+            )

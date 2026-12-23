@@ -358,7 +358,7 @@ def _load_accepted_partial_decision(
     try:
         fields = versioned_object(raw, record="the record", version=PHASE_DECISION_SCHEMA_VERSION)
     except ValueError as exc:
-        raise _malformed_record(study, PHASE_DECISION_ATTR, str(exc)) from exc
+        raise _malformed_record(study, PHASE_DECISION_ATTR) from exc
     trial_target = fields.get("trial_target")
     outcome_sequence = fields.get("outcome_sequence")
     finished_trials = fields.get("finished_trials")
@@ -380,7 +380,7 @@ def _load_accepted_partial_decision(
         or timeout_scope not in ("phase", "run")
         or not (grid_cells is None or (type(grid_cells) is int and grid_cells > 0))
     ):
-        raise _malformed_record(study, PHASE_DECISION_ATTR, raw)
+        raise _malformed_record(study, PHASE_DECISION_ATTR)
     return _AcceptedPartialDecision(
         trial_target=trial_target,
         outcome_sequence=outcome_sequence,
@@ -446,7 +446,7 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
             recovery, record="the record", version=PHASE_RECOVERY_SCHEMA_VERSION
         )
     except ValueError as exc:
-        raise _malformed_record(study, PHASE_RECOVERY_ATTR, str(exc)) from exc
+        raise _malformed_record(study, PHASE_RECOVERY_ATTR) from exc
     start_after_sequence = fields.get("start_after_sequence")
     trial_target = fields.get("trial_target")
     if (
@@ -455,7 +455,7 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
         or type(trial_target) is not int
         or trial_target < 1
     ):
-        raise _malformed_record(study, PHASE_RECOVERY_ATTR, recovery)
+        raise _malformed_record(study, PHASE_RECOVERY_ATTR)
     return _RecoveryRecord(start_after_sequence, trial_target)
 
 
@@ -476,10 +476,7 @@ def _recorded_outcome_events(
     outcomes = _unique_trial_outcomes(study.study_name, trials)
     for trial in trials:
         if trial.state.is_finished() and trial.number not in outcomes:
-            raw = trial.user_attrs.get(TRIAL_OUTCOME_ATTR)
-            raise _malformed_record(
-                study, TRIAL_OUTCOME_ATTR, f"terminal trial {trial.number} holds {raw!r}"
-            )
+            raise _malformed_record(study, TRIAL_OUTCOME_ATTR)
     by_number = {trial.number: trial for trial in trials}
     events = sorted(
         ((parsed, by_number[number]) for number, parsed in outcomes.items()),
@@ -487,12 +484,7 @@ def _recorded_outcome_events(
     )
     max_sequence = events[-1][0].sequence if events else 0
     if recovery_boundary > max_sequence:
-        raise _malformed_record(
-            study,
-            PHASE_RECOVERY_ATTR,
-            f"it starts after sequence {recovery_boundary}, past the last recorded "
-            f"sequence {max_sequence}",
-        )
+        raise _malformed_record(study, PHASE_RECOVERY_ATTR)
     return events, recovery_boundary
 
 
@@ -622,7 +614,7 @@ def _accepted_trial_target(study: optuna.Study) -> int:
     finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     stored = study.user_attrs.get(TRIAL_TARGET_ATTR)
     if stored is not None and (type(stored) is not int or stored < 1):
-        raise _malformed_record(study, TRIAL_TARGET_ATTR, stored)
+        raise _malformed_record(study, TRIAL_TARGET_ATTR)
     recovery = _load_recovery_record(study)
     return max(stored or 0, finished, 0 if recovery is None else recovery.trial_target)
 

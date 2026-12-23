@@ -261,7 +261,7 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     if damage == "missing":
         assert f"Journal {journal.resolve()} is missing;" in str(refused.value)
     if damage == "rolled-back":
-        assert "below the published completion boundary" in str(refused.value)
+        assert "no longer holds all the trials it was selected from" in str(refused.value)
     assert _generation_path(experiment).read_bytes() == generation
     assert _last_successful_generation_path(experiment).read_bytes() == pointer
 

@@ -1254,7 +1254,7 @@ def _read_status(
         except StudySchemaMismatchError:
             raise
         except Exception as exc:
-            log_storage_read_failure(ledger, phase, exc)
+            log_storage_read_failure(phase, exc)
         notice = pending.get(phase.name)
         study = addressed.get(phase.name) if stats.available else None
         phases.append(
@@ -1854,7 +1854,7 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     refusals = _phase_refusals(judge, studies, pending)
     for phase in experiment.phases:
         if unreadable is not None:
-            log_storage_read_failure(ledger, phase, unreadable, logger=log)
+            log_storage_read_failure(phase, unreadable, logger=log)
             tables.append(_trial_table(experiment, phase, None, None, available=False))
             continue
         study = studies.get(phase.name)

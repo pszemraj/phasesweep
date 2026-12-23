@@ -370,7 +370,7 @@ def test_unpublished_snapshot_damage_uses_the_artifact_error_route(
     elif damage == "missing-digest":
         assert "sha256" in message
     elif damage == "path":
-        assert "does not anchor" in message
+        assert "reproducibility.json does not match config.snapshot.yaml" in message
 
 
 def test_show_winners_reads_unpublished_phase_results(
@@ -459,7 +459,7 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
         study.set_user_attr(attribute, {**study.user_attrs[attribute], "timeout_scope": []})
     else:
         study.set_user_attr(attribute, {"malformed": True})
-    diagnostic = f"Study '{study.study_name}' has a malformed '{attribute}' record"
+    diagnostic = f"Study '{study.study_name}' has a damaged '{attribute}' record"
     expected = experiment_status(changed)
     ledger = Path(str(expected["ledger_path"]))
     original = ledger.read_bytes()
