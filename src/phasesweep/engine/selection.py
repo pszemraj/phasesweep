@@ -62,6 +62,7 @@ from phasesweep.engine.repeats import (
     noise_band,
     observed_means,
     ranked_group,
+    repeat_axis,
     standing_repeat_attempts,
     study_repeat_axis,
 )
@@ -87,6 +88,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
+    _failed_draws,
     _failure_advice,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
@@ -149,8 +151,16 @@ def _no_feasible_remedy(
         if any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
             return f"{evidence} {unreadable_objective_step(persistent=False)}"
         return f"{evidence} Fix the failure, or the metric bounds or constraints, then rerun."
-    if any(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in trials):
-        return f"{evidence} {REJUDGE_BOUNDS_STEP}"
+    infeasible = [t for t in trials if _trial_count_state(t, experiment) == "INFEASIBLE"]
+    if infeasible:
+        step = None
+        if phase is not None:
+            # A failed draw may still pass the bounds, unless a member outside them rules out its group.
+            groups = group_labels_for(trials, repeat_axis(phase.repeats, phase.sampler.type))
+            ruled_out = {groups.get(trial.number) for trial in infeasible} - {None}
+            if any(groups.get(t.number) not in ruled_out for t in _failed_draws(trials)):
+                step = _raised_target_step(phase, trials)
+        return f"{evidence} {REJUDGE_BOUNDS_STEP}{'' if step is None else f' Otherwise, {step}'}"
     advice = (
         _failure_advice(trials, None, "raise the phase's n_trials and rerun.")
         if phase is None

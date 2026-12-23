@@ -245,3 +245,20 @@ def test_incomplete_repeats_remedy_uses_judged_feasibility(
     assert remedy is not None
     assert required in remedy
     assert excluded not in remedy
+
+
+def test_a_crashed_group_beside_an_infeasible_one_is_offered_its_retry(tmp_path: Path) -> None:
+    """The bounds rule out one configuration; the other lacks only the member that crashed."""
+    experiment = _with_bounds(make_experiment(persistent=tmp_path, n_trials=6), max=0.1)
+    study = _make_study()
+    _add_group(study, 1, [0.5, 0.6, 0.7])
+    _add_group(study, 2, [0.05, 0.06])
+    add_synthetic_trial(study, params={"x": 2, "seed": 2})
+
+    with pytest.raises(NoFeasibleTrialError) as refused:
+        select_winner(study, _repeats(experiment), phase_name="p")
+
+    remedy = refused.value.remediation
+    assert remedy is not None
+    assert "re-judges" in remedy
+    assert "Otherwise, raise phases[p].n_trials" in remedy

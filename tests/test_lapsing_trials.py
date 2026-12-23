@@ -14,6 +14,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import sampler_warnings
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     PhaseAbortRefusedError,
     PhaseTrialsFailedError,
     TrialTargetRefusedError,
@@ -550,6 +551,24 @@ def test_a_value_added_after_an_accepted_timeout_trains(tmp_path: Path) -> None:
     assert run_experiment(grid(1, 2, 3))["p"].params == {"x": 3}
 
     assert _launched(launches)[before] == "3 0 0"
+
+
+def test_a_crash_beside_results_outside_a_bound_is_offered_its_retry(tmp_path: Path) -> None:
+    """The value without a result may be the one that passes, so loosening the bound is not the only step named."""
+    trainer, _ = _trainer(tmp_path, "3 0 0")
+    experiment = _experiment(tmp_path, trainer, "grid", 3)
+    metric = experiment.metric.model_copy(update={"max": 0.5})
+    bounded = experiment.model_copy(update={"metric": metric})
+
+    with pytest.raises(NoFeasibleTrialError) as refused:
+        run_experiment(bounded)
+
+    step = operator_step(refused.value)
+    assert step.endswith(
+        "Otherwise, raise phases[p].n_trials from 3 to 4 and rerun to retry its 1 failed cell."
+    )
+    raised = bounded.phases[0].model_copy(update={"n_trials": 4})
+    assert run_experiment(bounded.model_copy(update={"phases": [raised]}))["p"].params == {"x": 3}
 
 
 @pytest.mark.parametrize("n_trials", [5, 6])
