@@ -139,7 +139,7 @@ def plan_adoption(
     phase: Phase,
     inherited: Mapping[str, JsonValue],
     study: optuna.Study | None,
-    others: Sequence[optuna.Study],
+    studies: Sequence[optuna.Study],
     *,
     study_name: str,
     lending: Lending | None = None,
@@ -154,7 +154,7 @@ def plan_adoption(
     :param Phase phase: The phase.
     :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study | None study: The addressed study as captured, or ``None`` if absent.
-    :param Sequence[optuna.Study] others: The phase's studies.
+    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
     :param str study_name: The addressed study's name.
     :param Lending | None lending: An inherited parent's winner the phase's draws can take,
         defaults to None.
@@ -162,7 +162,7 @@ def plan_adoption(
     :return AdoptionPlan | None: The projection, or ``None`` when no compatible study exists
         and nothing is lent.
     """
-    others = [other for other in others if other.study_name != study_name]
+    others = reusable_studies(experiment, phase, inherited, study, studies)
     if not others and lending is None:
         return None
     record = None if study is None else _recorded_identity(study)
@@ -411,8 +411,7 @@ def pending_reread(
     addressed = study_named(studies, address.name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
         return None
-    reusable = reusable_studies(experiment, phase, address.inherited, studies)
-    projected = addressed_adoption(experiment, phase, address, reusable)
+    projected = addressed_adoption(experiment, phase, address, studies)
     if projected is None:
         return None
     validate_adopted_environment(experiment, phase, projected.plan)

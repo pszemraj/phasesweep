@@ -1280,12 +1280,12 @@ def _run_phase(
     siblings = [
         other for other in ledger.studies.get(phase.name, ()) if other.study_name != study_name
     ]
-    others = reusable_studies(experiment, phase, inherited, siblings)
     study = open_phase_study(ledger, phase, study_name)
     _validate_study_direction(study, experiment.metric.goal)
     _validate_study_schema(study)
     if study.user_attrs.get(STUDY_SCHEMA_ATTR) is None:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
+    others = reusable_studies(experiment, phase, inherited, study, siblings)
     # A stopped first read can leave a stamped identity without rows.
     chosen = None
     if not study.get_trials(deepcopy=False):
@@ -1310,7 +1310,9 @@ def _run_phase(
     plan = None
     if lending is not None or others:
         # Rows taken or kept before a refused target would count against the one the user restores.
-        plan = _validate_recorded_adoption_target(experiment, phase, study, others, lending)
+        plan = _validate_recorded_adoption_target(
+            experiment, phase, inherited, study, others, lending
+        )
     takes = take_winner(experiment, phase, study, others, lending)
     adopt_kept_attempts(
         experiment,

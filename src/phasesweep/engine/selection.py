@@ -343,16 +343,19 @@ def retries_ended(study: optuna.Study, experiment: Experiment, phase: Phase) -> 
     )
 
 
-def effective_target(study: optuna.Study, experiment: Experiment, phase: Phase) -> int:
+def effective_target(study: optuna.Study | None, experiment: Experiment, phase: Phase) -> int:
     """Return the finished trials that complete a phase, once the failure limit ended its retries too.
 
     A report reads it for a damaged study as well, whose failure streak then ends nothing.
 
-    :param optuna.Study study: The phase's study, live or an in-memory copy.
+    :param optuna.Study | None study: The phase's study, live or an in-memory copy, or ``None``
+        before it has one.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
     :return int: The finished count once the retries ended, else :func:`_trial_target`.
     """
+    if study is None:
+        return _trial_target(phase, ())
     trials = study.get_trials(deepcopy=False)
     with contextlib.suppress(StudySchemaMismatchError):
         if retries_ended(study, experiment, phase):

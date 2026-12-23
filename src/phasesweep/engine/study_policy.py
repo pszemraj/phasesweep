@@ -36,7 +36,6 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
-    _recorded_inheritance,
     _render_value,
     _verify_recorded_identity,
     capped_listing,
@@ -111,7 +110,7 @@ from phasesweep.formats import (
     PHASE_DECISION_SCHEMA_VERSION,
     PHASE_RECOVERY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, json_map, versioned_object
+from phasesweep.runtime.json import JsonObject, JsonValue, json_map, versioned_object
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import and_list, plural, shell_word
 
@@ -277,13 +276,23 @@ def _standing_abort(
         )
     if _awaits_cleanup_recovery(study, abort):
         return abort, False
+    # A raised n_trials whose remainder lapsed leaves no slot, so the abort still stands.
+    return abort, finished < target and _abort_retired(phase, study, abort)
+
+
+def _abort_retired(phase: Phase, study: optuna.Study, abort: Mapping[str, object]) -> bool:
+    """Say whether the current ``n_trials``, limit or grid lets a phase work past an abort.
+
+    :param Phase phase: The phase.
+    :param optuna.Study study: The study whose trials tripped the abort.
+    :param Mapping[str, object] abort: The abort.
+    :return bool: Whether one is above what the abort stopped at.
+    """
     streak = _tripped_streak(abort)
-    retires = _target_raised(phase, abort) or (
+    return _target_raised(phase, abort) or (
         streak is not None
         and (phase.max_consecutive_failures > streak or _grew_once_tried(phase, study))
     )
-    # A raised n_trials whose remainder lapsed leaves no slot, so the abort still stands.
-    return abort, finished < target and retires
 
 
 def _grew_once_tried(phase: Phase, study: optuna.Study) -> bool:
@@ -715,6 +724,7 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
 def _validate_recorded_adoption_target(
     experiment: Experiment,
     phase: Phase,
+    inherited: Mapping[str, JsonValue],
     study: optuna.Study,
     siblings: Sequence[optuna.Study],
     lending: Lending | None = None,
@@ -723,6 +733,7 @@ def _validate_recorded_adoption_target(
 
     :param Experiment experiment: Current experiment config.
     :param Phase phase: Phase whose requested target is checked.
+    :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study study: The addressed study, after recovery or its projection.
     :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
     :param Lending | None lending: An inherited parent's winner the phase is about to take,
@@ -733,11 +744,10 @@ def _validate_recorded_adoption_target(
     """
     from phasesweep.engine.adoption_plan import plan_adoption
 
-    record = _recorded_identity(study)
     plan = plan_adoption(
         experiment,
         phase,
-        {} if record is None else _recorded_inheritance(record),
+        inherited,
         study,
         siblings,
         study_name=study.study_name,
@@ -1911,7 +1921,6 @@ def _reached_study_refusals(
     :param dict[str, AdoptionPlan] | None preview_plans: If given, receives plans by study name.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
-    from phasesweep.engine.reread import reusable_studies
     from phasesweep.engine.selection import trials_left
 
     siblings = checked if siblings is None else siblings
@@ -1931,10 +1940,7 @@ def _reached_study_refusals(
     for phase, study in reached:
         try:
             plan = _validate_recorded_adoption_target(
-                experiment,
-                phase,
-                study,
-                reusable_studies(experiment, phase, {}, siblings[phase.name]),
+                experiment, phase, {}, study, siblings[phase.name]
             )
             judged = study if plan is None else plan.failed
             needs_new_trials = trials_left(judged, experiment, phase) > 0 and (

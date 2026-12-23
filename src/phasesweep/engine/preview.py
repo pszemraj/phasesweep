@@ -19,7 +19,6 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
     conditional_retries,
-    retry_target_ceiling,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
 from phasesweep.engine.artifact_roots import (
@@ -60,8 +59,8 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.reread import (
     changed_environment_note,
+    continued_studies,
     next_slot,
-    reusable_studies,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -81,6 +80,7 @@ from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
+    _retries_failures,
     _validate_study_direction,
     same_cohort,
     validate_adopted_environment,
@@ -293,16 +293,18 @@ def _addressed_study(
         if not siblings:
             return None, None, None
         groups = "; ".join(f"{parent!r} ({', '.join(keys)})" for parent, keys in stand_ins.items())
-        changed = changed_environment_note(experiment, phase, None, siblings)
-        kept = (
-            "Its finished trials are kept if those values stay the same"
-            if changed is None
-            else f"{changed[:1].upper()}{changed[1:]}"
-        )
+        continued = continued_studies(experiment, phase, siblings)
+        changed = changed_environment_note(experiment, phase, None, continued)
+        if changed is not None:
+            kept = f". {changed[:1].upper()}{changed[1:]}"
+        else:
+            kept = (
+                ". Its finished trials are kept if those values stay the same" if continued else ""
+            )
         log.warning(
             PhaseWarning(
                 phase.name,
-                f"study and launch count depend on the inherited values selected by {groups}. {kept}",
+                f"study and launch count depend on the inherited values selected by {groups}{kept}",
             )
         )
         return None
@@ -330,9 +332,8 @@ def _addressed_study(
             if phase.inherits and (study is None or next_slot(study, experiment, phase) is not None)
             else None
         )
-        reusable = reusable_studies(experiment, phase, inherited, siblings)
         plan = plan_adoption(
-            experiment, phase, inherited, study, reusable, study_name=name, lending=lending
+            experiment, phase, inherited, study, siblings, study_name=name, lending=lending
         )
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if not trials and not adopts:
@@ -426,11 +427,7 @@ def _preview_phase(
     trials = () if study is None else study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     reruns = 0
-    target = (
-        _trial_target(phase, trials)
-        if study is None
-        else effective_target(study, experiment, phase)
-    )
+    target = effective_target(study, experiment, phase)
     remaining = max(0, target - finished)
     resume: _PhaseResume | None = None
     phase_fingerprint = _phase_fingerprint(experiment, phase, inherited_winners)
@@ -469,7 +466,7 @@ def _preview_phase(
                 f"accepted a partial result at {finished} of {phase.n_trials} trials: "
                 "would replay it"
             )
-            return _replayed_phase_preview(phase, inherited_winners, resumed)
+            return PhasePreview(winner=resumed, launches=0, reruns=0, replays=True)
         resume = resumed
     out.study = study_name
     if recorded is None:
@@ -498,7 +495,7 @@ def _preview_phase(
             winner = _replay_met_target(
                 experiment, phase, inherited_winners, study, resume, verify_evidence=False
             )
-        return _replayed_phase_preview(phase, inherited_winners, winner)
+        return PhasePreview(winner=winner, launches=0, reruns=0, replays=True)
     taken, lender = _stand_in_takes(
         experiment,
         phase,
@@ -508,7 +505,7 @@ def _preview_phase(
         out,
     )
     if remaining > taken:
-        if recorded is None or phase.inherits:
+        if study is None or phase.inherits:
             _launch_preflight(experiment, phase.name, study, later=())
         check_gpus(experiment, phase, out)
         warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
@@ -730,8 +727,7 @@ def _preview_adoption(
             low, high_or_unknown = 0, plan.launches[1]
         elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
             low = plan.launches[0]
-            retries = retry_target_ceiling(phase, finished=0, measured=0, retried=0) is not None
-            high_or_unknown = None if retries else low
+            high_or_unknown = None if _retries_failures(phase) else low
     for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
         if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
             continue
@@ -998,23 +994,6 @@ def _inherited_placeholder_keys(
             }
         )
     }
-
-
-def _replayed_phase_preview(
-    phase: Phase, inherited_winners: dict[str, Winner], winner: Winner
-) -> PhasePreview:
-    """Preview a replayed phase, carrying inherited stand-in values forward.
-
-    :param Phase phase: Replayed phase.
-    :param dict[str, Winner] inherited_winners: Parent winners, including any stand-ins.
-    :param Winner winner: Replayed or placeholder winner with composed overrides.
-    :return PhasePreview: Conditional replay and the values it passes on.
-    """
-    carried = _inherited_placeholder_keys(phase, inherited_winners)
-    stand_ins = winner.placeholder_keys.union(*carried.values()) & winner.effective_overrides.keys()
-    return PhasePreview(
-        winner=replace(winner, placeholder_keys=stand_ins), launches=0, reruns=0, replays=True
-    )
 
 
 def _placeholder_winner(

@@ -19,7 +19,11 @@ from phasesweep.engine.errors import (
     TrialTargetRefusedError,
 )
 from phasesweep.engine.evidence import _selection_evidence
-from phasesweep.engine.fingerprints import StudyAddress, _verify_recorded_identity
+from phasesweep.engine.fingerprints import (
+    StudyAddress,
+    _recorded_inheritance,
+    _verify_recorded_identity,
+)
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import _trial_target, study_named
 from phasesweep.engine.selection import (
@@ -28,7 +32,7 @@ from phasesweep.engine.selection import (
     accepted_partial,
     rank_study,
 )
-from phasesweep.engine.state import _finished_trials
+from phasesweep.engine.state import _finished_trials, _recorded_identity
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _validate_recorded_adoption_target,
@@ -85,7 +89,9 @@ def _study_diagnostics(
         projected = study_named(recovery.studies, study.study_name)
         assert projected is not None
         recorded, study = study, projected
-        _validate_recorded_adoption_target(experiment, phase, study, recovery.studies)
+        record = _recorded_identity(study)
+        inherited = {} if record is None else _recorded_inheritance(record)
+        _validate_recorded_adoption_target(experiment, phase, inherited, study, recovery.studies)
         policy = _load_phase_policy_state(study, experiment)
         if accepted_partial(study, experiment, phase) is None:
             refusal = _phase_refusal(experiment, phase, study, policy)

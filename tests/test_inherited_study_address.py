@@ -24,6 +24,7 @@ from phasesweep.engine.prune import PruneReadingChangedError, plan_prune
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.reread import _as_trained
 from phasesweep.engine.state import Winner
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -241,7 +242,7 @@ def _chain(
 
 
 def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
-    """Write a trainer that reports ``x + y + z`` and logs each call's phase.
+    """Write a trainer that reports ``x + y + z``, logs each call's phase, and fails in ``last`` while a file ``broken`` lies beside it.
 
     :param Path tmp_path: Directory holding the trainer and its call log.
     :return tuple[Path, Path]: The trainer and its call log.
@@ -259,6 +260,8 @@ def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
         args = ap.parse_args()
         with Path({str(calls)!r}).open("a") as log:
             log.write(f"{{os.environ['PHASESWEEP_PHASE']}}\\n")
+        if os.environ["PHASESWEEP_PHASE"] == "last" and Path({str(tmp_path / "broken")!r}).exists():
+            raise SystemExit(3)
         print(f"x={{args.x + args.y + args.z}}")
         """,
     )
@@ -374,6 +377,8 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
         run_experiment(edited.model_copy(update={"phases": edited.phases[:2]}))
     before = len(_calls(calls))
     assert "last" not in inspect_status(edited, validate_ledger(edited)).refusals
+    if inserted:
+        plan_prune(edited)
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         run_experiment(edited, dry_run=True)
     assert 'DATA_TAG "a" -> "b"' in caplog.text
@@ -413,6 +418,68 @@ def test_trials_left_alone_under_another_environment_do_not_make_the_new_study_l
     run_experiment(grown)
 
     assert _calls(calls)[before:] == ["last"] * 2
+
+
+@pytest.mark.integration
+def test_a_studys_own_trials_say_which_others_it_adopts_from_whatever_the_shell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The dry run and the run count the same kept trials, so values added to a study that another one trained in its environment launch nothing."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, ys: tuple[int, ...]) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=ys, sampler="grid")
+        return spec.model_copy(update={"execution": ExecutionContext(inherit_env=["DATA_TAG"])})
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    run_experiment(chain(False, (0, 1, 2)))
+    run_experiment(chain(True, (0,)))
+    before = _calls(calls)
+    monkeypatch.setenv("DATA_TAG", "b")
+    grown = chain(True, (0, 1, 2))
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(grown, dry_run=True)
+    assert any("target met (3 of 3" in line for line in plan_lines(caplog))
+
+    run_experiment(grown)
+
+    assert _calls(calls) == before
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("sampler", "edit"), [("grid", "target"), ("random", "target"), ("grid", "values")]
+)
+def test_an_abort_retired_in_the_edit_that_inserts_a_phase_does_not_come_back(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str, edit: str
+) -> None:
+    """The kept failures ran toward the earlier ``n_trials`` and grid, so the new study trains what raising or growing them buys, as the old one would."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, n_trials: int, ys: tuple[int, ...]) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=ys, sampler=sampler)
+        last = spec.phases[-1].model_copy(
+            update={"n_trials": n_trials, "max_consecutive_failures": 3}
+        )
+        return spec.model_copy(update={"phases": [*spec.phases[:-1], last]})
+
+    spare = 9 if edit == "values" else 3
+    (tmp_path / "broken").touch()
+    with pytest.raises(PhaseSweepError, match="3 consecutive failed/infeasible trials"):
+        run_experiment(chain(False, spare, (1, 2, 3)))
+    (tmp_path / "broken").unlink()
+    before = len(_calls(calls))
+    edited = chain(True, 9, (1, 2, 3) if edit == "target" else (1, 2, 3, 4))
+    run_experiment(edited.model_copy(update={"phases": edited.phases[:2]}))
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(edited, dry_run=True)
+    (verdict, *_) = [line for line in plan_lines(caplog) if line.startswith("last  ")]
+    assert "would launch" in verdict
+
+    winner = run_experiment(edited)["last"]
+
+    assert winner.metric == 3 + min(edited.phases[-1].search_space["y"].choices)
+    assert set(_calls(calls)[before:]) == {"middle", "last"}
 
 
 @pytest.mark.integration
@@ -473,6 +540,41 @@ def test_the_note_on_a_changed_variable_offers_only_trials_the_run_can_reuse(
 
     assert f"starts a new study, since i{fact}" in caplog.text
     assert "to reuse them" not in caplog.text
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("changed", ["env", "trainer_config"])
+def test_no_trial_is_said_to_be_kept_when_the_config_changed_what_it_trains(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, changed: str
+) -> None:
+    """Whatever a phase inserted before it selects, a changed ``env`` or ``trainer_config`` value trains the old first phase again, and no shell variable changes that."""
+    trainer, _ = _sum_trainer(tmp_path)
+    tagged = {"env": {"DATA_TAG": "a"}}
+    before = _chain(tmp_path, trainer, middle=False, sampler="grid", ys=(1, 2))
+    run_experiment(before.model_copy(update=tagged))
+    first, middle, last = _chain(tmp_path, trainer, middle=True, sampler="grid", ys=(1, 2)).phases
+    phases = [
+        middle.model_copy(update={"inherits": []}),
+        first.model_copy(update={"inherits": ["middle"]}),
+        last.model_copy(update={"inherits": ["first"]}),
+    ]
+    inserted = before.model_copy(update={**tagged, "phases": phases})
+    edits = {"env": {"DATA_TAG": "b"}, "trainer_config": {"x": 5, "y": 8, "z": 0}}
+
+    def said(experiment: Experiment) -> str:
+        """Return the dry run's line on the study of the phase that was first.
+
+        :param Experiment experiment: The experiment to preview.
+        :return str: The line.
+        """
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="phasesweep"):
+            run_experiment(experiment, dry_run=True)
+        (line, *_) = [w for w in plan_lines(caplog) if w.startswith("first  warning: ")]
+        return line
+
+    assert said(inserted).endswith("Its finished trials are kept if those values stay the same")
+    assert said(inserted.model_copy(update={changed: edits[changed]})).endswith("'middle' (z)")
 
 
 @pytest.mark.parametrize(

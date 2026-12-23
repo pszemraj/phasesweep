@@ -240,6 +240,13 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     assert phase["trial_data_available"] is (damage != "corrupt")
     if damage == "rolled-back":
         assert phase["trials"] == {"COMPLETE": 1}
+    if damage == "corrupt":
+        # What a grid still retries is unknown without its trials, so the configured count stands.
+        choices = CategoricalParam(type="categorical", choices=[1, 2])
+        spare = _edited(
+            experiment, n_trials=20, sampler=Sampler(type="grid"), search_space={"x": choices}
+        )
+        assert read_status(spare)["phases"][0]["n_trials"] == 20
     assert tree_snapshot(tmp_path) == before
     generation = _generation_path(experiment).read_bytes()
     pointer = _last_successful_generation_path(experiment).read_bytes()

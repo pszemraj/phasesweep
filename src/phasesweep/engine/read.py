@@ -63,7 +63,6 @@ from phasesweep.engine.optuna import (
     _PhaseTrialStats,
     _trial_count_state,
     _trial_run_state,
-    _trial_target,
     study_named,
     taken_rows,
     winning_trial,
@@ -1274,9 +1273,7 @@ def _read_status(
                 # Unread trials leave the target at n_trials; a phase with no study yet
                 # completes where a fresh one does.
                 target=(
-                    _trial_target(phase, ())
-                    if study is None
-                    else effective_target(study, experiment, phase)
+                    effective_target(study, experiment, phase)
                     if stats.available
                     else phase.n_trials
                 ),
@@ -1736,13 +1733,7 @@ def _trial_table(
         columns=columns,
         rows=tuple(rows),
         finished=len(_finished_trials(trials)),
-        target=(
-            phase.n_trials
-            if not available
-            else _trial_target(phase, trials)
-            if study is None
-            else effective_target(study, experiment, phase)
-        ),
+        target=(effective_target(study, experiment, phase) if available else phase.n_trials),
         uncounted=tuple(
             (state, states_counted[state])
             for state in TRIAL_STATE_NAMES

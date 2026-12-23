@@ -101,6 +101,8 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
+    _abort_retired,
+    _accepted_trial_target,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _environment_difference,
@@ -363,67 +365,68 @@ def _compatible_studies(
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param optuna.Study study: Study with a recorded identity.
-    :param Sequence[optuna.Study] others: The phase's studies, oldest first.
-    :return list[optuna.Study]: Compatible studies whose trials can join this study's
-        (:func:`reusable_studies`), oldest first.
+    :param Sequence[optuna.Study] others: The phase's :func:`reusable_studies`, oldest first.
+    :return list[optuna.Study]: Compatible studies, oldest first.
     """
     record = _recorded_identity(study)
     if record is None:
         return []
     inherited = _recorded_inheritance(record)
-    alike = [
+    return [
         other
         for other in others
         if other.study_name != study.study_name
         and _trained_alike(experiment, phase, inherited, other)
     ]
-    own = study.get_trials(deepcopy=False)
-    return reusable_studies(experiment, phase, inherited, alike, own) if own else alike
 
 
 def reusable_studies(
     experiment: Experiment,
     phase: Phase,
     inherited: Mapping[str, object],
+    study: optuna.Study | None,
     studies: Sequence[optuna.Study],
-    joined: Sequence[optuna.trial.FrozenTrial] = (),
 ) -> list[optuna.Study]:
-    """Leave out the studies under other inherited values whose trials ran under another trainer environment.
+    """Return a phase's other studies, without those under other inherited values whose trials ran under another trainer environment.
 
     Such a study only saves training, so a changed variable trains its configurations again
     instead of stopping the sweep, as when a parent's winner cannot be lent. A study under the
     same inherited values is the phase's own work, and a launch that does not match it is
     refused (:func:`_validate_environment_cohort`).
 
+    The trials theirs would join decide the environment, whatever this invocation composes: the
+    addressed study's own, else those of the studies under the same inherited values. Without any
+    it is this invocation's.
+
     :param Experiment experiment: Current experiment config.
     :param Phase phase: The phase.
     :param Mapping[str, object] inherited: The parent layer the phase inherits now.
+    :param optuna.Study | None study: The study the phase addresses, or ``None`` if absent.
     :param Sequence[optuna.Study] studies: The phase's studies, oldest first.
-    :param Sequence[optuna.trial.FrozenTrial] joined: The trials theirs would join, whose
-        environment decides whatever this invocation composes. Defaults to those of the studies
-        under the same inherited values, and without any to the environment of this invocation.
-    :return list[optuna.Study]: The studies a launch from here can continue or adopt from.
+    :return list[optuna.Study]: The other studies a launch from here can continue or adopt from.
     """
     values = _inherited_values(phase, inherited)
+    others = [other for other in studies if study is None or other.study_name != study.study_name]
+    joined = [] if study is None else study.get_trials(deepcopy=False)
     joined = joined or [
         trial
-        for study in studies
-        if (record := _recorded_identity(study)) is not None
+        for other in others
+        if (record := _recorded_identity(other)) is not None
         and _same_value(_recorded_inheritance(record), values)
-        for trial in study.get_trials(deepcopy=False)
+        for trial in other.get_trials(deepcopy=False)
         if _trainer_seconds(trial) is not None
     ]
     identity: EnvironmentIdentity | None = None
     reusable = []
-    for study in studies:
-        record = _recorded_identity(study)
+    for other in others:
+        record = _recorded_identity(other)
         if record is not None and not _same_value(_recorded_inheritance(record), values):
             identity = identity or _environment_identity(
                 experiment, phase.name, require_wandb_online=False
             )
             try:
                 _validate_environment_cohort(
-                    study,
+                    other,
                     phase,
                     identity,
                     joined,
@@ -432,8 +435,26 @@ def reusable_studies(
                 )
             except (StudyFingerprintMismatchError, StudySchemaMismatchError):
                 continue
-        reusable.append(study)
+        reusable.append(other)
     return reusable
+
+
+def continued_studies(
+    experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study]
+) -> list[optuna.Study]:
+    """Return the studies whose trials the phase keeps if each inherits the values it did before.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase, whose inherited values an earlier phase has yet to select.
+    :param Sequence[optuna.Study] studies: The phase's studies, oldest first.
+    :return list[optuna.Study]: Those the rest of the config still trains alike, oldest first.
+    """
+    return [
+        study
+        for study in studies
+        if (record := _recorded_identity(study)) is not None
+        and _trained_alike(experiment, phase, _recorded_inheritance(record), study)
+    ]
 
 
 def changed_environment_note(
@@ -449,7 +470,7 @@ def changed_environment_note(
     :param Experiment experiment: Current config.
     :param Phase phase: The phase, whose addressed study holds no trials yet.
     :param Mapping[str, JsonValue] | None inherited: The parent layer it inherits now, or
-        ``None`` while an earlier phase has yet to select it.
+        ``None`` for studies already known to train alike (:func:`continued_studies`).
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
     :param bool with_step: Whether to name the run that reuses them, defaults to ``True``.
     :return str | None: What follows ``since``, or ``None`` when no variable stands in the way.
@@ -1084,6 +1105,12 @@ def walk(
             consecutive_failures=state.consecutive_failures,
             abort_recorded=state.abort is not None,
         )
+        if abort is not None and not match.rereads:
+            # The outcome is the source study's, so what continues that study past it does here.
+            source_study = match.owner.study
+            stopped = {**abort, "trial_target": _accepted_trial_target(source_study)}
+            if _abort_retired(phase, source_study, stopped):
+                abort = None
         if asked is not None:
             _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
