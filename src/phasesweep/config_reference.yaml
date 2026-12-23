@@ -6,8 +6,8 @@
 # No environment variable sets a key. Those PhaseSweep reads: ../../docs/runtime.md#environment-variables
 # The file is one UTF-8 YAML mapping. An unknown or duplicate key, or a value that breaks a constraint stated here, fails config load with an error naming it.
 # Paths: a relative workdir, journal path or execution.cwd resolves against the config file's directory, after symlinks. A leading ~ expands from HOME.
-# Local extractor and gate paths are relative, nonempty and free of NUL and .. segments. stdout.log and stderr.log are the captured streams of the attempt read.
-# Other paths start in the trial directory. Links out are allowed for presence and file or directory size checks, but fail a value or digest read.
+# Local extractor and gate paths are relative to the trial directory, nonempty and free of NUL and .. segments. Links out fail only value and digest reads.
+# stdout.log and stderr.log are instead the captured streams of the attempt read, kept in <phase>/attempts/<attempt-id>/.
 # JSON evidence is parsed strictly: duplicate names or NaN and Infinity tokens invalidate the file. A JSON key is a dotted path of nonempty object keys.
 # YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats.
 # Numeric keys accept numeric strings, reject booleans and must be finite. Bounds are inclusive, and a lower bound may not exceed its upper bound.
