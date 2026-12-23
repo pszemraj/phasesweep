@@ -1,14 +1,11 @@
 # phasesweep template: eight log-spaced learning rates, one trial each, for a noisy objective, with a metric bound and observe
 # Details on any key: phasesweep explain <key>, e.g. phasesweep explain 'phases[].sampler'
 #
-# Compare eight log-spaced learning rates with one trial each. Use phasesweep status CONFIG --trials
-# or trials.csv to see whether nearby rates support the measured winner. Reading a trend assumes
-# a smooth response and similar noise across neighbors. For help deciding when to repeat a rate, see
-# ../../../docs/config.md#noisy-objectives-and-small-budgets
+# When to repeat a rate: ../../../docs/config.md#noisy-objectives-and-small-budgets
 #
-# It runs as written on the packaged toy trainer, which adds seed noise when its config carries a
-# seed, so trainer_config pins seed 1. For your own trainer, replace trial_command, the
-# trainer_config keys, the metric extractor, the observe entry and the bound.
+# It runs as written on the packaged toy trainer, which adds seed noise when its config carries a seed.
+# For your own trainer, replace the command, the metric and every trainer key, the searched ones included.
+# The bound and the observe entry belong to the demo.
 experiment: phasesweep_noisy
 storage: auto
 provenance:
@@ -16,8 +13,7 @@ provenance:
 # Relative paths here resolve against this file's directory, not the shell's.
 workdir: ./runs
 execution:
-  # Pins the trainer's cwd to this file's directory: a run from another directory resumes
-  # the same study. Unset, the cwd follows the invocation directory and is fingerprinted.
+  # Pins the trainer's cwd to this file's directory.
   cwd: .
   # none: the trainer sees only a minimal environment. See phasesweep explain execution.inherit_env.
   inherit_env: none
@@ -25,8 +21,7 @@ execution:
 trial_command: "phasesweep-fake-train --config {config_path}"
 
 trainer_config:
-  # One fixed seed for every trial. Each learning rate still draws its own noise from the toy
-  # trainer, so the scatter around the trend is visible.
+  # One fixed seed for every trial; each learning rate still draws its own noise.
   seed: 1
   model:
     n_layers: 8
@@ -62,10 +57,7 @@ phases:
   - name: learning_rate
     gpu_policy: none
     comment: "Eight learning rates evenly spaced on a log scale, one trial each; read the trend across them."
-    # Eight values and eight trials: a grid runs every value once. Grid has no log scale, so
-    # the log spacing is in the list (each value is about 1.39 times the one before it). For a
-    # range instead, a seeded random phase over a float with log: true draws values evenly across
-    # orders of magnitude. More values give a clearer trend, at one trial each.
+    # A grid runs each listed value once, so the list carries the log spacing.
     n_trials: 8
     sampler: { type: grid }
     search_space:

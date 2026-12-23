@@ -1,7 +1,6 @@
 # phasesweep template: native MLflow metrics on the packaged CPU trainer; requires a tracking server and an existing experiment
 # Details on any key: phasesweep explain <key>, e.g. phasesweep explain 'phases[].sampler'
-# Run pip install "phasesweep[mlflow]" in the controller and trainer environments.
-# Start a tracking server and create phasesweep-native there before running.
+# Install "phasesweep[mlflow]" for phasesweep and for the trainer.
 # Setup: ../../../docs/mlflow.md#run-the-cpu-example-locally
 experiment: native_mlflow
 storage: auto
@@ -10,14 +9,10 @@ provenance:
   trainer: phasesweep-deterministic-mlflow-v1
 execution:
   cwd: .
-# Replace the command, trainer_config and metric key for your own trainer.
-# Remove or replace the demo cost constraint and mlflow_required gates below.
-# Managed MLflow: the first mlflow.start_run() or mlflow.log_* resumes MLFLOW_RUN_ID; log everything into that one run.
-# To close and reopen it, save mlflow.active_run().info.run_id and resume by that ID; MLflow consumes the environment ID.
-# Do not call mlflow.set_experiment() with another name. phasesweep explain mlflow.run_mode gives the contract.
+# For your own trainer, replace the command, the metric and every trainer key, the searched ones included.
+# The cost constraint and the mlflow_required gates belong to the demo.
+# Which run the trainer logs into: phasesweep explain mlflow.run_mode
 trial_command: "phasesweep-mlflow-train --config {config_path}"
-# For a trainer that saves checkpoints, put its output setting under {trial_dir}, e.g. run_dir: "{trial_dir}/trainer".
-# Each trial keeps its checkpoints there. Pointing every trial at a fixed directory lets later trials overwrite the winner.
 trainer_config:
   model: {depth: 1}
   optimizer: {rate: 0}

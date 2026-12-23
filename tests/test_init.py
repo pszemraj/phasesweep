@@ -398,9 +398,9 @@ def test_init_points_to_template_prerequisites_and_adaptation(tmp_path: Path) ->
     assert result.output.index("template header") < result.output.index("phasesweep validate")
     assert "Before running:" not in result.output
     config = (tmp_path / "mlflow.yaml").read_text(encoding="utf-8")
-    assert "Remove or replace the demo cost constraint and mlflow_required gates" in config
-    assert "first mlflow.start_run() or mlflow.log_* resumes MLFLOW_RUN_ID" in config
-    assert "mlflow.active_run().info.run_id" in config
+    assert "# For your own trainer, replace the command, the metric and every trainer key" in config
+    assert "The cost constraint and the mlflow_required gates belong to the demo." in config
+    assert "phasesweep explain mlflow.run_mode" in config
 
 
 def test_init_help_identifies_mlflow_prerequisites() -> None:
