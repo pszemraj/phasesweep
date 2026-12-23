@@ -26,6 +26,7 @@ from phasesweep.engine.optuna import (
     study_named,
     taken_from,
 )
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.reread import (
     Slot,
@@ -253,6 +254,7 @@ def take_winner(
             study,
             lending.identity,
             [*kept, *lending.members],
+            root=_experiment_dir(experiment),
             launching=not any(map(_trainer_finished, (*trials, *kept))),
         )
     except (StudyFingerprintMismatchError, StudySchemaMismatchError):

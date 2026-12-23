@@ -58,6 +58,7 @@ from phasesweep.engine.optuna import (
     _trial_target,
     study_named,
 )
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
@@ -78,7 +79,9 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _rerun_source,
     _stopped_before_launch,
+    _trainer_never_started,
     _trainer_seconds,
+    _trial_interrupted,
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
@@ -730,7 +733,9 @@ def validate_adopted_environment(experiment: Experiment, phase: Phase, plan: Ado
     """
     if plan.taken or plan.whole_run.total:
         identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
-        _validate_environment_cohort(plan.complete, identity, plan.later, launching=False)
+        _validate_environment_cohort(
+            plan.complete, identity, plan.later, root=_experiment_dir(experiment), launching=False
+        )
 
 
 def _allocated_generations(study: optuna.Study) -> list[str]:
@@ -1267,7 +1272,7 @@ def _environment_difference(
     """Show what differs between this invocation's environment and another cohort's trial.
 
     Compares the tracked mapping against the last of ``trials`` that recorded one, leaving out
-    the names the current config passes through and, for a trial without a result, the names it
+    the names the current config passes through and, for a trainer that failed, the names it
     did not record (:func:`_validate_environment_cohort`).
 
     :param EnvironmentIdentity current: Environment this invocation composes.
@@ -1281,7 +1286,7 @@ def _environment_difference(
             continue
         recorded = current.comparable(mapping)
         composed = current.tracked
-        if not _trainer_finished(trial):
+        if _trainer_failed(trial):
             composed = {name: value for name, value in composed.items() if name in recorded}
         changes = _environment_entries(recorded, composed)
         if changes:
@@ -1448,24 +1453,41 @@ def _trainer_finished(trial: optuna.trial.FrozenTrial) -> bool:
     return trial.state == optuna.trial.TrialState.COMPLETE or _trainer_seconds(trial) is not None
 
 
+def _trainer_failed(trial: optuna.trial.FrozenTrial) -> bool:
+    """Say whether a trial's trainer failed by itself, as one does on a variable it misses.
+
+    :param optuna.trial.FrozenTrial trial: The trial.
+    :return bool: Whether it ended without a result and nothing stopped it.
+    """
+    return (
+        trial.state == optuna.trial.TrialState.FAIL
+        and not _trainer_finished(trial)
+        and not _trial_interrupted(trial)
+        and not _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX)
+    )
+
+
 def _validate_environment_cohort(
     study: optuna.Study,
     current: EnvironmentIdentity,
     later: Sequence[optuna.trial.FrozenTrial] = (),
     *,
+    root: Path,
     launching: bool = True,
 ) -> None:
     """Refuse to allocate into a different or unknown environment cohort.
 
     Each trial is compared as the current config would compare it, without the names it passes
     through. A trial whose trainer finished has a result a reading ranks, or can rank once
-    corrected, and holds the study to its exact environment. One that failed or was interrupted
-    holds a launch only to the values it recorded, since its retry continues its checkpoint: a
-    name listed since, as when the trainer missed a variable, is no change.
+    corrected, and holds the study to its exact environment. One that was stopped, or failed,
+    holds a launch, since its retry continues its checkpoint: a stopped trainer to the exact
+    environment it was training under, a failed one only to the values it recorded, because a
+    variable it missed may be why it failed. A trial whose trainer never started holds nothing.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
+    :param Path root: The artifact root where the tree is now, which holds the attempt records.
     :param bool launching: Whether trials are about to launch under ``current``, defaults to True.
         Otherwise the trials only have to share one cohort, whichever it is.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
@@ -1478,7 +1500,11 @@ def _validate_environment_cohort(
         if _trainer_finished(trial)
         or (
             launching
-            and not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
+            and not _trainer_never_started(trial, root)
+            and not (
+                _trainer_failed(trial)
+                and current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
+            )
         )
     ]
     if not trials:
@@ -1520,8 +1546,10 @@ def _validate_environment_cohort(
                         f"change results, {_RERUN_PHASE}, or {FRESH_STUDY}."
                     ),
                 )
-        # A result holds the study to more names, so its differences are the ones to print.
-        change = _environment_difference(current, sorted(elsewhere, key=_trainer_finished))
+        # A failed trainer holds the study to fewer names, so another trial's differences print.
+        change = _environment_difference(
+            current, sorted(elsewhere, key=_trainer_failed, reverse=True)
+        )
         cohorts = (
             ""
             if change.named
@@ -1799,7 +1827,7 @@ def _launch_preflight(
     """
     identity = _environment_identity(experiment, phase_name)
     if study is not None:
-        _validate_environment_cohort(study, identity, later)
+        _validate_environment_cohort(study, identity, later, root=_experiment_dir(experiment))
     _require_launch_target(experiment, current=identity, recorded=recorded)
     return identity
 

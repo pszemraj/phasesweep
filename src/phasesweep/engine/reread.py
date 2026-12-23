@@ -1594,7 +1594,9 @@ def adopt_kept_attempts(
                 flush(continues())
             else:
                 if launched_under is not None:
-                    _validate_environment_cohort(study, launched_under, (step.row,))
+                    _validate_environment_cohort(
+                        study, launched_under, (step.row,), root=_experiment_dir(experiment)
+                    )
                 held.append(step)
         # The kept attempts ran out, so any slot left launches.
         flush(continues() and next_slot(mirror, experiment, phase) is not None)

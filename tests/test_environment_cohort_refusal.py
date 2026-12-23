@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
 import threading
 import time
 from pathlib import Path
@@ -44,6 +45,7 @@ from phasesweep.engine.trial import (
     _environment_identity,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.terminal import shell_word, wrap
 from tests.conftest import (
     addressed_phase_study,
@@ -92,7 +94,7 @@ def _identity(experiment: Experiment) -> EnvironmentIdentity:
 def _refused(study: optuna.Study, current: EnvironmentIdentity) -> StudyFingerprintMismatchError:
     """Return the refusal for ``current`` against ``study``."""
     with pytest.raises(StudyFingerprintMismatchError) as caught:
-        _validate_environment_cohort(study, current)
+        _validate_environment_cohort(study, current, root=Path())
     assert type(caught.value) is StudyFingerprintMismatchError
     assert caught.value.action is OperatorAction.FIX_CONFIG
     assert str(caught.value).startswith(
@@ -328,7 +330,7 @@ def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
     if "WANDB_API_KEY" in execution.passthrough_env:
         assert before.values["WANDB_API_KEY"] == "first-secret"
         assert after.values["WANDB_API_KEY"] == "rotated-secret"
-    _validate_environment_cohort(study, after)
+    _validate_environment_cohort(study, after, root=Path())
 
 
 @pytest.mark.integration
@@ -727,6 +729,58 @@ def test_a_failed_trials_checkpoint_continues_only_under_the_values_it_trained_w
     first, retry = phase_trials(listed(2), "p")
     assert (winner.trial_number, winner.metric) == (1, 2 * 0.5)
     assert first.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "stopped_by", ["timeout", pytest.param("ctrl-c", marks=pytest.mark.signals_own_pid)]
+)
+def test_a_trainer_stopped_while_training_continues_only_in_its_exact_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_by: str
+) -> None:
+    """A trainer that runs without the listed ``DATASET`` is stopped by its timeout or by Ctrl-C, and the shell then sets the variable. Continuing its checkpoint would mix two datasets in one result, so the retry is refused; without the variable again it continues in place."""
+    started = tmp_path / "started"
+    # A timed-out trial spends one of ``n_trials``; an interrupted one does not.
+    limit, target = (3.0, 2) if stopped_by == "timeout" else (60.0, 1)
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        checkpoint = out.parent / "checkpoint.json"
+        trained = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
+        checkpoint.write_text(json.dumps([*trained, os.environ.get("DATASET", "default")]))
+        if launch == 1:
+            {announce_start(started)}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": 1 + len(trained)}}))
+        """,
+    )
+
+    def experiment(n_trials: int) -> Experiment:
+        return _one_cell(tmp_path, trainer, n_trials, timeout_seconds_per_trial=limit)
+
+    def press_ctrl_c() -> None:
+        """Signal this process once the trainer runs."""
+        deadline = time.monotonic() + 30
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.delenv("DATASET", raising=False)
+    if stopped_by == "ctrl-c":
+        threading.Thread(target=press_ctrl_c, daemon=True).start()
+    with pytest.raises((PhaseSweepError, PhaseSweepShutdown)):
+        run_experiment(experiment(1))
+    monkeypatch.setenv("DATASET", "b")
+
+    with pytest.raises(StudyFingerprintMismatchError, match='added DATASET="b"'):
+        run_experiment(experiment(target))
+
+    assert count_launches(launches) == 1
+    monkeypatch.delenv("DATASET")
+    run_experiment(experiment(target))
+    first, retry = phase_trials(experiment(target), "p")
+    assert (retry.value, retry.user_attrs[TRIAL_DIR_ATTR]) == (2, first.user_attrs[TRIAL_DIR_ATTR])
 
 
 def test_an_accepted_partial_result_replays_every_time_under_another_environment(
