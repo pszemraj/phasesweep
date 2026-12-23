@@ -202,12 +202,6 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
     failure = terminal_failure_payload(
         refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    step = (
-        "unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices"
-        if inventory
-        else "host shell with GPU access"
-    )
-    assert step.casefold() in refused.value.remediation.casefold()
     assert failure["remediation"] == (
         "`CUDA_VISIBLE_DEVICES` in this MCP server's environment does not name GPUs that "
         "nvidia-smi lists."

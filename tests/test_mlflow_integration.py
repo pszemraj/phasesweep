@@ -426,9 +426,6 @@ def test_failed_trainer_http_summary_delivery_and_sync(local_server, tmp_path, m
     assert read_status(experiment)["phases"] == status["phases"]
 
 
-_OBJECTIVE_HINT = "run finished without the objective metric"
-
-
 def _managed_loss_experiment(
     tmp_path: Path, uri: str, experiment_id: str, trainer: Path, *, n_trials: int
 ) -> Experiment:
@@ -653,13 +650,13 @@ def test_managed_failed_trial_overrides_the_trainer_run_status(
     assert "phasesweep.objective" not in remote.data.metrics
     assert read_status(experiment)["phases"][0]["trials"]["FAIL"] == 1
     if trainer_outcome in {"no_objective", "ended_then_logged"}:
-        assert caplog.text.count(_OBJECTIVE_HINT) == 1
-        assert "run PhaseSweep supplies (MLFLOW_RUN_ID)" in caplog.text
         assert "loss" not in remote.data.metrics
     else:
         assert remote.data.metrics["loss"] == 0.01
     reason = phase_trials(experiment, "p")[0].user_attrs[FAILURE_REASON_ATTR]
     assert isinstance(reason, str) and len(reason.splitlines()) == 1
+    if trainer_outcome in {"no_objective", "ended_then_logged"}:
+        assert reason.endswith("finished without metric 'loss'; available metric keys: ['other'].")
     with (_experiment_dir(experiment) / "p" / "trials.csv").open() as handle:
         (row,) = csv.DictReader(handle)
     assert row[f"user_attr:{FAILURE_REASON_ATTR}"] == reason
@@ -1434,8 +1431,8 @@ def test_a_copy_holding_mlflow_records_is_refused_while_its_original_stands(loca
             "runs, which a write here would retag."
         )
         assert refusal.remediation == (
-            "Continue that sweep from its own project, or set a new `experiment` name to start "
-            "a fresh study; for this copy to replace it, move that tree away first."
+            "Continue that sweep from its own project, or set a new `experiment` name; for this "
+            "copy to replace it, move that tree away first."
         )
     assert read_status(copied)["phases"][0]["trials"]["COMPLETE"] == 2
 

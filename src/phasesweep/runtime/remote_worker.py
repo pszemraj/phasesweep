@@ -35,8 +35,6 @@ _TELEMETRY_OPT_OUTS = ("DO_NOT_TRACK", "MLFLOW_DISABLE_TELEMETRY")
 # How the interrupt line names each backend's running worker, which is no trial.
 _BACKEND_NAMES = {"mlflow": "MLflow", "wandb": "W&B"}
 
-WORKER_CACHE_STEP = "Make that directory writable or point `XDG_CACHE_HOME` at a writable directory, then run again."
-
 
 class WorkerPreparationError(PhaseSweepError):
     """Preparing the worker's cache files failed before the request could be sent."""

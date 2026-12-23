@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
 
 from phasesweep.errors import (
-    FRESH_STUDY,
     STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,
     PhaseSweepError,
@@ -296,14 +295,6 @@ class TrackingTargetUnavailableError(PhaseSweepError):
     """A tracker gave no answer that new work or finished training needs, or is not where the tree's runs are."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
-
-
-TRACKER_UNREADABLE_STEP = (
-    "Run the same config again once the tracker serves the evidence. Finished training is kept. "
-    "If access failed, check credentials and SDK installation. If the tracker's records are gone "
-    "for good, run without the reading change that needs them, or, for training whose only "
-    f"result was there, {FRESH_STUDY}."
-)
 
 
 def tracker_unreadable(message: str) -> TrackingTargetUnavailableError:

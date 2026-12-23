@@ -447,7 +447,7 @@ def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_fa
         error, run_id="r0", stage="preflight", cleanup_confirmed=False
     )
     assert failure["code"] == "cleanup_uncertain"
-    assert "outside any sandbox" in failure["remediation"]
+    assert "in a host shell" in failure["remediation"]
 
 
 def test_foreign_guardian_blocks_absence_without_a_trainer_group(

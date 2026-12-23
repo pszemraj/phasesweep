@@ -51,7 +51,7 @@ from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.failures import _FAILURE_CODES, FailureCode, terminal_failure_payload
 from phasesweep.mcp.recovery import RunRecoveryError
 from phasesweep.runtime.files import PlatformCapabilityError
-from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking.session import SOURCE_FILE, tracking_root
 from tests.conftest import cli_refusal_text, make_experiment
@@ -60,17 +60,17 @@ from tests.conftest import cli_refusal_text, make_experiment
 _LOG_SAYS_WHY = "`logs/r0.log` under the catalog's `state_dir` says why."
 
 
-def test_worker_cache_refusal_keeps_the_shared_step_without_exposing_the_path() -> None:
-    """The runner names a local cache failure and its repair rather than an unavailable tracker."""
+def test_worker_cache_refusal_points_at_the_log_without_exposing_the_path() -> None:
+    """The runner names a local cache failure, not an unavailable tracker, and leaves the directory to the log."""
     error = WorkerPreparationError(Path("/private/cache"), PermissionError("denied"))
     failure = terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert failure["code"] == "launch_environment_invalid"
     assert failure["retryable"] is False
-    step = f"{WORKER_CACHE_STEP[0].lower()}{WORKER_CACHE_STEP[1:]}"
-    assert failure["remediation"].endswith(f"{_LOG_SAYS_WHY} Ask the user to {step}")
-    assert "/private/cache" not in str(failure)
+    assert failure["remediation"] == (
+        f"The tracker worker's cache directory cannot be prepared. {_LOG_SAYS_WHY}"
+    )
 
 
 @pytest.mark.contract

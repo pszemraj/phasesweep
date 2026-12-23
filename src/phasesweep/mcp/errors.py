@@ -43,14 +43,6 @@ LAUNCH_LOCK_BUSY = "another launch or recovery is in progress on this server"
 #: What a runner that finds the experiment lock held reports, with no experiment id at hand.
 EXPERIMENT_LOCK_HELD = "Another phasesweep process is using this experiment."
 
-#: The operator's step for a published result an agent cannot use, by ``publication_integrity``
-#: verdict, after "ask the operator to".
-PUBLICATION_STEPS = {
-    "failed": f"inspect it with `{command_line('status', 'CONFIG')}` and restore it",
-    "permission_denied": "read it as the publishing user or restore the server's read permission",
-}
-
-
 #: The user's command for a catalog that does not load, for an agent that never sees the
 #: catalog's path, which the command refuses to run without.
 CHECK_CATALOG_COMMAND = (

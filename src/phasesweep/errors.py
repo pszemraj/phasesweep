@@ -6,8 +6,6 @@ from collections.abc import Sequence
 from enum import StrEnum
 from typing import ClassVar, Self
 
-from phasesweep.runtime.terminal import command_line
-
 
 class OperatorAction(StrEnum):
     """The kind of step an expected failure asks the operator for.
@@ -68,28 +66,6 @@ class PhaseSweepError(RuntimeError):
         if remediation is None and isinstance(cause, PhaseSweepError):
             remediation = cause.remediation
         return cls(*args, action=action, remediation=remediation)
-
-
-def recover_run_command(run_id: str = "RUN_ID") -> str:
-    """Spell the ``phasesweep mcp recover-run`` command in backticks and what its placeholders mean.
-
-    The command names the catalog, so recovery finds the run's project and artifact tree where
-    its entry names them, moved or not. Without one, a first run killed before its claim leaves
-    nothing that tells its unmoved project from a new one at a renamed project's old path, and
-    is refused.
-
-    :param str run_id: Run to recover, defaults to the placeholder ``RUN_ID``.
-    :return str: The command, then a parenthesis naming ``CATALOG``, ``STATE_DIR`` and any
-        ``RUN_ID``.
-    """
-    command = command_line(
-        "mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id, "--catalog", "CATALOG"
-    )
-    run = ", RUN_ID the run's id" if run_id == "RUN_ID" else ""
-    return (
-        f"`{command}` (CATALOG is the MCP catalog whose entry names the run's project and "
-        f"`workdir` where they are now, STATE_DIR its `state_dir`{run})"
-    )
 
 
 FRESH_STUDY = "set a new `experiment` name"
@@ -244,9 +220,6 @@ class GpuConfigurationError(PhaseSweepError):
         super().__init__(*args, action=action, remediation=remediation)
         self.opt_in_cures = opt_in_cures
         self.nvidia_smi_blind = nvidia_smi_blind
-
-
-UNSET_CUDA_VISIBILITY_STEP = "unset `CUDA_VISIBLE_DEVICES` or set it to `nvidia-smi` indices"
 
 
 class AmbientCudaVisibilityError(GpuConfigurationError):

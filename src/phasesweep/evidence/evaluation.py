@@ -486,10 +486,6 @@ def _read_failure(ctx: TrialContext, relative: str, exc: BaseException) -> type[
     return NothingToScoreError if unparsed and relative in ctx.earlier_files else ExtractorError
 
 
-class MlflowObjectiveMissingError(ExtractorError):
-    """Raised when a finished managed MLflow run lacks the configured objective metric."""
-
-
 def _non_finite_text(constant: str) -> str:
     """Say what a file holding NaN or Infinity means, for a trial's failure reason.
 
@@ -1202,7 +1198,6 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
     :return tuple[MlflowCapture, str]: Shared frozen evidence and the objective's run ID.
     :raises DeadlineExceededError: The execution deadline stopped the capture.
     :raises EvidenceUnreadableError: MLflow gave no answer.
-    :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective.
     :raises NothingToScoreError: A retry in a reused directory left no objective to select.
     :raises ExtractorError: Binding or remote evidence cannot be accepted.
     """
@@ -1273,9 +1268,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
         # A retry with no usable objective gets a fresh directory on its next launch.
         if ctx.reused:
             raise NothingToScoreError(str(exc)) from exc
-        if identity["run_mode"] != "managed":
-            raise ExtractorError(str(exc)) from exc
-        raise MlflowObjectiveMissingError(str(exc)) from exc
+        raise ExtractorError(str(exc)) from exc
     except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included
         if isinstance(exc, (UnsafeProcessCleanupError, WorkerPreparationError)):
             raise

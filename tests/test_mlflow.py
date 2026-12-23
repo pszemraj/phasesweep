@@ -575,7 +575,7 @@ def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_e
 
     from phasesweep.evidence.baseline import EvidenceBaseline
     from phasesweep.evidence.evaluation import (
-        MlflowObjectiveMissingError,
+        ExtractorError,
         NothingToScoreError,
         _capture_mlflow,
     )
@@ -588,9 +588,10 @@ def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_e
         mlflow, "MlflowClient", lambda tracking_uri: SimpleNamespace(get_run=lambda _: run)
     )
     run_mlflow_worker_in_process(monkeypatch)
-    expected = NothingToScoreError if reused else MlflowObjectiveMissingError
+    expected = NothingToScoreError if reused else ExtractorError
     with pytest.raises(expected) as failure:
         _capture_mlflow(ctx, deadline=None)
+    assert type(failure.value) is expected
     assert str(failure.value) == (
         "MLflow run finished without metric 'eval/loss'; "
         "available metric keys: ['accuracy', 'cost']."

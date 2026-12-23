@@ -170,9 +170,6 @@ def _cleanup_text(run_id: str) -> str:
 #: A lock directory a launch cannot use, which a run's preflight failure and a launch refused
 #: before its spawn both report.
 LOCK_DIR_UNUSABLE = "This MCP server cannot write PhaseSweep's lock directory."
-#: An experiment lock file, beside the artifact tree or journal it guards, that a launch's probe
-#: cannot read.
-EXPERIMENT_LOCK_UNREADABLE = "This server cannot read the experiment's lock file."
 #: An artifact root or journal directory a launch could not create its locks in.
 EXPERIMENT_TREE_UNWRITABLE = (
     "This server cannot write under the experiment's `workdir` or beside its `storage` journal."
@@ -397,17 +394,6 @@ def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
     )
 
 
-def _worker_cache_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Point at the unusable cache directory, which the log names, and give its repair.
-
-    :param PhaseSweepError error: The failure, which carries the repair.
-    :param str run_id: Run whose log names the directory and the OS error.
-    :return str: The remediation.
-    """
-    unusable = "The tracker worker's cache directory cannot be prepared."
-    return _with_users_step(_with_log(unusable, run_id), error)
-
-
 def _stopped_phase_wording(error: PhaseSweepError, run_id: str) -> str:
     """Give the engine's own text for a phase that stopped, without an error that can name a path.
 
@@ -520,7 +506,11 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(WinnerIntegrityError, "winner_unusable", _winner_wording),
     _Route(TrialEvidenceMissingError, "trial_evidence_missing", _evidence_wording),
     _Route(TrackingTargetUnavailableError, "tracking_unavailable", _tracking_wording),
-    _Route(WorkerPreparationError, "launch_environment_invalid", _worker_cache_wording),
+    _Route(
+        WorkerPreparationError,
+        "launch_environment_invalid",
+        _logged("The tracker worker's cache directory cannot be prepared."),
+    ),
     _Route(TrialTargetRefusedError, "trial_target_refused", _forwarded),
     _Route(PhaseAbortRefusedError, "trial_target_refused", _stopped_phase_wording),
     _Route(LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),

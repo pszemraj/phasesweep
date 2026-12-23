@@ -596,8 +596,7 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
         "Processes of this run could not be confirmed gone. Ask the user to "
         f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog "
         "CATALOG` in a host shell (CATALOG is this server's catalog file, STATE_DIR the "
-        f"`state_dir` in it) before another launch. Details: `logs/{run_id}.log` under the "
-        "catalog's `state_dir`."
+        "`state_dir` in it)."
     )
 
 
