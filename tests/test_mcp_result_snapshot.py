@@ -265,7 +265,7 @@ def test_terminal_snapshot_uses_one_trial_capture_for_status_and_advice(
     assert phase["trials"] == {"COMPLETE": 1}
     (frozen,) = snapshot["winners"]
     assert frozen["metric"] == report.winners["p"].metric
-    assert frozen["edge_advisory_status"] == "not_at_edge"
+    assert frozen["edge_advisory_status"] == "no_warning"
 
 
 def _engine_winner(

@@ -558,7 +558,7 @@ class WinnerPhasePayload(_ToolPayload):
         )
     )
     edge_advisory_status: EdgeAdvisoryStatus = Field(
-        description="unavailable when the trials or the producing config cannot be read, not_at_edge when no parameter qualifies, available with an edge_advisory."
+        description="unavailable when the trials or the producing config cannot be read, no_warning when no parameter qualifies, available with an edge_advisory."
     )
     inherited_advisory: str | None = Field(
         description=(

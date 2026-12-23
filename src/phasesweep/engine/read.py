@@ -158,8 +158,8 @@ CostAdvisoryStatus: TypeAlias = Literal[
     "not_configured", "unavailable", "no_cheaper_configuration", "available"
 ]
 
-EdgeAdvisoryStatus: TypeAlias = Literal["unavailable", "not_at_edge", "available"]
-"""Whether the edge advisory could be checked, and whether it found a parameter at an edge."""
+EdgeAdvisoryStatus: TypeAlias = Literal["unavailable", "no_warning", "available"]
+"""Whether the edge advisory could be checked, and whether it warns about a parameter."""
 
 
 class EngineStatus(typing.TypedDict):
@@ -672,7 +672,7 @@ def phase_winner_view(
         and 0 <= selected <= len(finished)
     ):
         edge = _edge_advisory(phase, finished[:selected], winner.params)
-        edge_status = "not_at_edge" if edge is None else "available"
+        edge_status = "no_warning" if edge is None else "available"
     start = (
         _inherited_advisory(experiment, phase, winner, inherited)
         if config_matches and phase is not None
