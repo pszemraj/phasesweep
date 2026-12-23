@@ -94,8 +94,9 @@ from phasesweep.engine.resume import (
     _replay_met_target,
     _select_phase_winner,
     _winner_completion,
+    no_result_timeout,
 )
-from phasesweep.engine.selection import rank_study
+from phasesweep.engine.selection import has_partial_result
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
@@ -1178,8 +1179,8 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         )
     current_policy_state = _load_phase_policy_state(study, experiment)
     recorded_abort = current_policy_state.abort
-    # With nothing to select, no result was accepted, so a rerun continues the phase.
-    if accepted_partial_timeout and rank_study(study, experiment, phase).members:
+    has_partial = timed_out_incomplete and has_partial_result(study, experiment, phase)
+    if accepted_partial_timeout and has_partial:
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
         _record_accepted_partial_decision(
             study,
@@ -1191,6 +1192,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         )
     if recorded_abort is not None and timed_out_incomplete:
         _record_recovery_boundary(study, phase)
+    if accepted_partial_timeout and not has_partial:
+        # Nothing was recorded as accepted, so a rerun continues the phase.
+        raise no_result_timeout(experiment, phase, run.timeout_source)
     if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
         completed_after = sum(
             _trial_count_state(trial, experiment) == "COMPLETE" for trial in trials_after
@@ -1201,9 +1205,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             f"({completed_after} completed).",
             scope=run.timeout_source,
             experiment=experiment,
-            # The opt-in selects as select_winner ranks; with nothing ranked it ends in the
-            # no-feasible-trial timeout instead, so it is offered only when something ranks.
-            partial_selection=bool(rank_study(study, experiment, phase).members),
+            # With no result of the phase's own the opt-in ends in a timeout too, so it is
+            # offered only when it would accept one.
+            partial_selection=has_partial,
         )
     return _select_phase_winner(
         experiment,

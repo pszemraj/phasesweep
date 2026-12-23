@@ -267,12 +267,28 @@ def rank_study(
     return StudyRanking(trials, groups, scored, groups.members[winning.representative], winning)
 
 
+def has_partial_result(study: optuna.Study, experiment: Experiment, phase: Phase) -> bool:
+    """Say whether a phase cut short of its target has a result of its own to accept.
+
+    A result taken from a parent's winner is none: accepted alone, it would end the phase's search before any of its trials measured anything.
+
+    :param optuna.Study study: The phase's study, live or an in-memory copy.
+    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
+    :param Phase phase: The phase.
+    :return bool: Whether a trial the phase trained ranks, in a complete group under repeats.
+    """
+    taken = taken_rows(study)
+    return any(
+        trial.number not in taken for trial, _ in rank_study(study, experiment, phase).scored
+    )
+
+
 def accepted_partial(
     study: optuna.Study, experiment: Experiment, phase: Phase
 ) -> _AcceptedPartialDecision | None:
     """Return the accepted partial result that ends the phase short of its target, if one does.
 
-    It stands for its winner, so it ends nothing once a changed bound or gate leaves no trial that ranks: the phase then trains the rest of its target.
+    It stands for what the phase measured, so it ends nothing once a changed bound or gate leaves no result of its own (:func:`has_partial_result`): the phase then trains the rest of its target.
 
     :param optuna.Study study: The phase's study, live or an in-memory copy.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
@@ -282,7 +298,7 @@ def accepted_partial(
     decision = _load_accepted_partial_decision(study)
     if not _at_accepted_partial_target(decision, phase):
         return None
-    return decision if rank_study(study, experiment, phase).members else None
+    return decision if has_partial_result(study, experiment, phase) else None
 
 
 def select_winner(
@@ -675,7 +691,6 @@ def _inherited_advisory(
     whole_grid = phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase)
     grow = list(phase.search_space) if whole_grid else []
     name = experiment.metric.name
-    further = _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
     # A winner at the inherited values is the parent's configuration measured again, so the
     # parent's winner is no alternative to it. Values match by the canonical JSON that decides
     # whether a search space contains a baseline (`space_contains`), under which a boolean and
@@ -685,6 +700,36 @@ def _inherited_advisory(
         key in params and canonical_json_sha256(params[key]) == canonical_json_sha256(value)
         for key, value in baselines.items()
     )
+
+    def attempts(source: Winner) -> set[str | None]:
+        """Name the attempts a winner stands on.
+
+        :param Winner source: The phase's winner or its parent's.
+        :return set[str | None]: One attempt, or one per repeat member.
+        """
+        return set(_winning_trials(source.trial_number, source.attempt_id, source.repeats).values())
+
+    taken = winner.attempt_id is not None and attempts(winner) == attempts(measured)
+    outcome = None if winner.confound is None else winner.confound["checks"]["survivorship"]
+    ended = None if outcome is None else outcome["detail"]
+    if (
+        ended is not None
+        and (taken or same)
+        and ended["failed"]
+        and (ended["ranked"], ended["infeasible"]) == (1, 0)
+    ):
+        # The comparison says nothing about the new values when none of them measured anything.
+        opening = (
+            f"no new configuration was measured, {plural(ended['failed'], 'configuration')} failed"
+        )
+        further = (
+            "fix the failure, then raise n_trials and rerun"
+            if experiment.persistent
+            else f"fix the failure and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
+        )
+    else:
+        opening = "no trial beat the configuration it inherited"
+        further = _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
     keep = f"or use `{parent}`'s measured winner"
     if experiment.phases_inheriting(phase.name):
         keep += (
@@ -696,23 +741,15 @@ def _inherited_advisory(
         *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
     ]
 
-    def attempts(source: Winner) -> set[str | None]:
-        """Name the attempts a winner stands on.
-
-        :param Winner source: The phase's winner or its parent's.
-        :return set[str | None]: One attempt, or one per repeat member.
-        """
-        return set(_winning_trials(source.trial_number, source.attempt_id, source.repeats).values())
-
-    if winner.attempt_id is not None and attempts(winner) == attempts(measured):
+    if taken:
         return Advisory(
-            f"no trial beat the configuration it inherited: the winner, {name} "
+            f"{opening}: the winner, {name} "
             f"{objective_text(metric)}, is {parent} winner trial {measured.trial_number}, "
             + " ".join(["taken", *where, "instead of training it again"]),
             (further,) if same else (further, keep),
         )
     return Advisory(
-        f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}"
+        f"{opening}: winner {name} {objective_text(metric)}"
         f"{' is that configuration measured again' if same else ''}, "
         f"{parent} winner trial {measured.trial_number} measured "
         f"{objective_text(measured.metric)} {', '.join(where)}",

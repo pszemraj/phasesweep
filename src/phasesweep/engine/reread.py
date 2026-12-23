@@ -77,7 +77,7 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.selection import accepted_partial, rank_study
+from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
     _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
@@ -1480,10 +1480,9 @@ def _partial_replay(
             )
             if isinstance(step, Adopt)
         ]
-        if (
-            required <= {item.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for item in placed}
-            and rank_study(probe, experiment, phase).members
-        ):
+        if required <= {
+            item.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for item in placed
+        } and has_partial_result(probe, experiment, phase):
             return replay._replace(attempts=placed)
     return None
 
@@ -1493,17 +1492,17 @@ def carry_partial_decision(
 ) -> bool:
     """Accept the replayed timeout boundary with this study's durable counts.
 
-    Nothing is accepted without a trial that ranks, as when a deadline ends a live phase, so the run trains the rest of the target.
+    Nothing is accepted without a result of the phase's own (:func:`phasesweep.engine.selection.has_partial_result`), as when a deadline ends a live phase, so the run trains the rest of the target.
 
     :param optuna.Study study: The study holding the whole accepted cohort.
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param _PartialReplay replay: The decision whose timeout scope carries.
-    :return bool: Whether the combined cohort is partial and ranks, so its boundary was written.
+    :return bool: Whether the combined cohort is partial and has such a result, so its boundary was written.
     """
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    if finished == replay.decision.trial_target or not rank_study(study, experiment, phase).members:
+    if finished == replay.decision.trial_target or not has_partial_result(study, experiment, phase):
         return False
     _record_accepted_partial_decision(
         study,
@@ -1650,7 +1649,7 @@ def adopt_kept_attempts(
 
             :return bool: Whether no replayed boundary will be accepted.
             """
-            return replay is None or not rank_study(mirror, experiment, phase).members
+            return replay is None or not has_partial_result(mirror, experiment, phase)
 
         steps = (
             walk(experiment, phase, mirror, pool, read_after_flush, draws=draws)

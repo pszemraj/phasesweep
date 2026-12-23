@@ -341,7 +341,7 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
     experiment = parent_child_experiment(tmp_path, trainer, parent=limits, parent_only=True)
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=0, started=tmp_path / "started")
 
-    with pytest.raises(PhaseTimeoutError, match="before any trial completed"):
+    with pytest.raises(PhaseTimeoutError, match="before any trial it trained completed"):
         run_experiment(experiment)
     assert killed_while_training(cut)
 

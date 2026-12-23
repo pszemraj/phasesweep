@@ -484,6 +484,22 @@ def _winner_completion(
     }
 
 
+def no_result_timeout(experiment: Experiment, phase: Phase, scope: str | None) -> PhaseTimeoutError:
+    """Word the timeout of a phase its deadline cut before any trial it trained could win.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: The phase.
+    :param str | None scope: The deadline that cut the phase short.
+    :return PhaseTimeoutError: The timeout to raise.
+    """
+    return phase_timeout(
+        f"Phase {phase.name!r} hit its {scope} deadline before any trial it trained completed "
+        "inside the metric bounds and constraints; no winner can be selected.",
+        scope=scope,
+        experiment=experiment,
+    )
+
+
 def _select_phase_winner(
     experiment: Experiment,
     phase: Phase,
@@ -524,12 +540,7 @@ def _select_phase_winner(
     except NoFeasibleTrialError as exc:
         if deadline_scope is None:
             raise
-        raise phase_timeout(
-            f"Phase {phase.name!r} hit its {deadline_scope} deadline before any trial completed "
-            "inside the metric bounds and constraints; no winner can be selected.",
-            scope=deadline_scope,
-            experiment=experiment,
-        ) from exc
+        raise no_result_timeout(experiment, phase, deadline_scope) from exc
     winner.effective_overrides = winner_overrides(
         phase,
         _inherited_override_payload(phase, inherited_winners),

@@ -1350,8 +1350,8 @@ def test_a_changed_reading_rereads_the_taken_row_without_retraining(
 
 
 def test_an_accepted_partial_result_carries_its_take_without_the_parent(tmp_path: Path) -> None:
-    """A phase deadline accepts a grid child that holds only a take of the grid's last position. A new gate the parent lacks keeps the parent from lending again, so the re-read carries the recorded take alone, at the same position, and replays the accepted result without a launch."""
-    trainer, launches = _trainer(tmp_path, hold_y=2)
+    """A phase deadline accepts a grid child that holds one trained trial and a take of the grid's last position. A new gate the parent lacks keeps the parent from lending again, so the re-read carries the recorded take, at the same position, and replays the accepted result without a launch."""
+    trainer, launches = _trainer(tmp_path, hold_y=3)
     child: JsonObject = {
         "n_trials": 4,
         "timeout_seconds_per_phase": 3.0,
@@ -1371,6 +1371,58 @@ def test_an_accepted_partial_result_carries_its_take_without_the_parent(tmp_path
     for study in (before, after):
         (taken,) = _taken(study)
         assert _draw_positions(study.get_trials(deepcopy=False))[taken.number] == 3
+
+
+@pytest.mark.parametrize("accepts", [True, False], ids=["opted-in", "default"])
+def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(
+    tmp_path: Path, accepts: bool
+) -> None:
+    """A phase deadline cuts the first trial of a child that holds only its take. With or without the opt-in the run stops as a timeout that offers no partial result, and a rerun with more time trains the rest of the grid."""
+    trainer, launches = _trainer(tmp_path, hold_y=2)
+    child: JsonObject = {
+        "n_trials": 4,
+        "timeout_seconds_per_phase": 3.0,
+        "allow_incomplete_on_timeout": accepts,
+        "sampler": {"type": "grid", "seed": 0},
+        "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
+    }
+
+    with pytest.raises(PhaseTimeoutError) as stopped:
+        run_experiment(_experiment(tmp_path, trainer, child=child))
+
+    assert not stopped.value.partial_selection
+    assert count_launches(launches) == 4
+    more_time = _experiment(tmp_path, trainer, child={**child, "timeout_seconds_per_phase": 600.0})
+    winners = run_experiment(more_time)
+    assert count_launches(launches) == 4 + 3
+    completion = winners["c"].completion
+    assert (completion["finished_trials"], completion["incomplete"]) == (4, False)
+
+
+def test_a_child_whose_own_trials_all_failed_says_so_and_retries_them(tmp_path: Path) -> None:
+    """The one new value crashes, so the child keeps its parent's result and the sweep goes on. The advisory says that nothing new was measured and how to retry; after the fix, the raised target trains that value alone."""
+    trainer, launches = _trainer(tmp_path, fail_y=1)
+    child: JsonObject = {
+        "n_trials": 2,
+        "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
+    }
+    experiment = _experiment(tmp_path, trainer, child=child)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+
+    winners = run_experiment(experiment)
+
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    fact = (
+        "no new configuration was measured, 1 configuration failed: the winner, loss 0.25, is p "
+        f"winner trial {winners['p'].trial_number}, taken at y=0 instead of training it again"
+    )
+    assert winners["c"].advisory_facts == (fact,)
+    shown = " ".join(invoke_cli(["show-winners", str(config)]).output.split())
+    assert f"{fact}; fix the failure, then raise n_trials and rerun" in shown
+    assert count_launches(launches) == 4
+    _trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, trainer, child={**child, "n_trials": 3}))
+    assert count_launches(launches) == 4 + 1
 
 
 def test_an_in_memory_chain_takes_from_the_parent_it_ran(tmp_path: Path) -> None:
