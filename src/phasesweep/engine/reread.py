@@ -20,7 +20,12 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import grid_cardinality, phase_draws, sampler_search_space
+from phasesweep.config.search import (
+    draws_whole_groups,
+    grid_cardinality,
+    phase_draws,
+    sampler_search_space,
+)
 from phasesweep.engine.attempts import (
     GateMeasurement,
     _pending_evidence_refusal,
@@ -106,6 +111,7 @@ from phasesweep.engine.study_policy import (
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _environment_difference,
+    _failed_draws,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
     _record_accepted_partial_decision,
@@ -1019,6 +1025,16 @@ def walk(
             return
         candidates = pool if replay is None else pool[:1]
         positions = _draw_positions(trials)
+        if slot.rerun is None and draws_whole_groups(phase):
+            # Retries run before a new group, and one left out would leave its slot to that group.
+            for failed in _failed_draws(trials):
+                at = positions[failed.number]
+                if any(
+                    kept.terminal and kept.fills_draw(phase, failed.params, at)
+                    for kept in candidates
+                ):
+                    slot = Slot(failed)
+                    break
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
             at = positions[slot.rerun.number]

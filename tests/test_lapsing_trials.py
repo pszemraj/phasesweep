@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+from optuna.trial import TrialState
 
 import phasesweep.engine.phase as phase_ops
 from phasesweep import run_experiment
@@ -745,3 +746,29 @@ def test_the_failure_limit_still_aborts_a_phase_without_a_winner_or_with_values_
         run_experiment(experiment)
 
     assert len(_launched(launches)) == (5 if failing else len(set(_launched(launches))))
+
+
+def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(tmp_path: Path) -> None:
+    """A kept retry left out would leave its slot to a new group, which trains beside results the sweep already has."""
+    trainer, launches = _trainer(tmp_path, "1 0 2", "2 0 2", "3 0 2")
+    shape = {
+        "sampler": {"type": "random", "seed": 0},
+        "repeats": {"key": "seed", "values": [1, 2]},
+        "search_space": {"x": {"type": "int", "low": 1, "high": 3}},
+    }
+
+    def tune(n_trials: int, goal: str = "minimize") -> Experiment:
+        return _experiment(tmp_path, trainer, "grid", n_trials, goal=goal, **shape)
+
+    run_experiment(tune(5))
+    run_experiment(tune(6))
+    measured = addressed_phase_study(tune(6)).get_trials(states=[TrialState.COMPLETE])
+    before = _launched(launches)
+    assert (len(before), len(measured)) == (6, 4)
+
+    winner = run_experiment(tune(6, "maximize"))["p"]
+
+    assert _launched(launches) == before
+    kept = addressed_phase_study(tune(6, "maximize")).get_trials(states=[TrialState.COMPLETE])
+    assert sorted(trial.value for trial in kept) == sorted(trial.value for trial in measured)
+    assert winner.metric == max(trial.value for trial in kept)
