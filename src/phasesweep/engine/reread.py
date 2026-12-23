@@ -1169,7 +1169,7 @@ def walk(
         continued = False
         if abort is not None and not match.rereads:
             # The outcome is the source study's, so it stops this one only while it stops that one.
-            origin = match.owner.study
+            origin = match.owner.study if match.recorded is None else match.recorded[0]
             standing, retired = _standing_abort(
                 phase, origin, _load_phase_policy_state(origin, experiment)
             )
@@ -1588,10 +1588,7 @@ def _partial_replay(
     """
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    if (
-        finished >= _trial_target(phase, trials)
-        or _load_phase_policy_state(study, experiment).abort is not None
-    ):
+    if finished >= _trial_target(phase, trials):
         return None
     own = accepted_partial(study, experiment, phase)
     if own is not None:
@@ -1780,8 +1777,10 @@ def adopt_kept_attempts(
         if launched_under is None and others and retired
         else None
     )
-    if pool and abort is not None and replay is None:
-        # The recovery boundary comes before the first row past a retired abort.
+    # The recovery boundary comes before the first row past a retired abort.
+    if abort is not None and replay is not None:
+        _record_recovery_boundary(study, phase)
+    elif pool and abort is not None:
         probe = mirror_study(experiment, phase, study, study_name=study.study_name)
         first = next(
             walk(

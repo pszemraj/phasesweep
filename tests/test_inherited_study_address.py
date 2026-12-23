@@ -626,6 +626,35 @@ def test_a_kept_retry_that_measured_goes_before_the_crash_it_replaced(
 
 
 @pytest.mark.integration
+def test_an_accepted_timeout_past_a_retired_abort_is_replayed_where_the_phase_returns(
+    tmp_path: Path,
+) -> None:
+    """The first study aborted before the raise, the second was cut short and accepted, so going back trains nothing and the dry run says so."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, n_trials: int) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=(1, 2, 3, 4), sampler="grid")
+        limits = {"timeout_seconds_per_phase": 1.5, "allow_incomplete_on_timeout": True}
+        return _last(spec, n_trials=n_trials, max_consecutive_failures=2, **limits)
+
+    (tmp_path / "broken").touch()
+    with pytest.raises(PhaseSweepError, match="2 consecutive failed/infeasible trials"):
+        run_experiment(chain(False, 4))
+    (tmp_path / "broken").unlink()
+    tried = [trial.params["y"] for trial in _newest_last_study(chain(False, 4)).trials]
+    (tmp_path / "slow").write_text(str(max(tried)))
+    accepted = run_experiment(chain(True, 6))["last"]
+    assert accepted.completion["incomplete"]
+    before = _calls(calls)
+
+    run_experiment(chain(False, 6), dry_run=True)
+    returned = run_experiment(chain(False, 6))["last"]
+
+    assert (returned.metric, returned.completion["incomplete"]) == (accepted.metric, True)
+    assert _calls(calls) == before
+
+
+@pytest.mark.integration
 def test_the_dry_run_counts_kept_failures_from_the_raise_that_retired_an_abort(
     tmp_path: Path,
 ) -> None:
