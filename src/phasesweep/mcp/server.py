@@ -138,8 +138,8 @@ RunWroteGeneration = Annotated[
     bool | None,
     Field(
         description=(
-            "False when the run trained nothing, so any winners are an earlier run's; null when "
-            "unknown."
+            "False when the run wrote no generation, so any winners are an earlier run's; null "
+            "when unknown."
         )
     ),
 ]

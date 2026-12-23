@@ -85,7 +85,9 @@ class RunningAttemptSnapshot(_SnapshotModel):
 class RereadPendingSnapshot(_SnapshotModel):
     """Finished trials the next run can reuse under the current reading settings."""
 
-    statement: str = Field(description="What changed and when the next run can reuse the trials.")
+    statement: str = Field(
+        description="What changed and how many finished trials the next run can reuse."
+    )
     finished_trials: NonNegativeInt = Field(
         description="Finished trials whose outcomes can be carried or whose evidence can be read again.",
     )
