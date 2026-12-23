@@ -29,7 +29,6 @@ from phasesweep.engine.optuna import (
     study_named,
     taken_from,
 )
-from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.reread import (
     Slot,
@@ -257,10 +256,7 @@ def take_winner(
     pool = kept_attempts(experiment, phase, study, others)[0]
     try:
         _validate_environment_cohort(
-            study,
-            lending.identity,
-            [candidate.owner.trial for candidate in pool],
-            root=_experiment_dir(experiment),
+            study, lending.identity, [candidate.owner.trial for candidate in pool]
         )
     except (StudyFingerprintMismatchError, StudySchemaMismatchError):
         return []

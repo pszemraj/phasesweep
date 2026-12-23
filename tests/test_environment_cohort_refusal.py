@@ -23,10 +23,9 @@ import pytest
 import yaml
 
 import phasesweep.engine.phase as phase_ops
-import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import (
@@ -52,7 +51,6 @@ from tests.conftest import (
     cli_refusal_text,
     count_launches,
     cut_trial_at_phase_deadline,
-    invoke_cli_boundary,
     json_key_metric,
     killed_while_training,
     make_experiment,
@@ -60,7 +58,6 @@ from tests.conftest import (
     run_log_text,
     study_with_stamped_environment,
     write_constant_trainer,
-    write_experiment_config,
     write_launching_trainer,
     write_trainer,
 )
@@ -95,7 +92,7 @@ def _identity(experiment: Experiment) -> EnvironmentIdentity:
 def _refused(study: optuna.Study, current: EnvironmentIdentity) -> StudyFingerprintMismatchError:
     """Return the refusal for ``current`` against ``study``."""
     with pytest.raises(StudyFingerprintMismatchError) as caught:
-        _validate_environment_cohort(study, current, root=Path())
+        _validate_environment_cohort(study, current)
     assert type(caught.value) is StudyFingerprintMismatchError
     assert caught.value.action is OperatorAction.FIX_CONFIG
     assert str(caught.value).startswith(
@@ -224,27 +221,27 @@ def test_remediation_prefix_restores_values_and_unsets_added_names(
     assert changed.remediation is not None
     assert changed.remediation.startswith(
         "Run with the recorded `TZ` to continue this study (prefix the command with "
-        "`env TZ=Europe/Berlin`), give the phase a new `name`"
+        "`env TZ=Europe/Berlin`), move `TZ` to execution.passthrough_env if its value does not "
+        "change results, give the phase a new `name`"
     )
     assert "PATH: only recorded: /opt/first/bin." in str(path)
     assert path.remediation is not None
     assert path.remediation.startswith(
         "Run with the recorded `PATH` to continue this study (prefix the command with "
-        f"`env PATH={_AMBIENT['PATH']}`), give the phase a new `name`"
-    )
-    hand_over = (
-        "move `PS_COHORT_ADDED` to execution.passthrough_env if its value does not change "
-        "results, give the phase a new `name`"
+        f"`env PATH={_AMBIENT['PATH']}`), move `PATH` to execution.passthrough_env"
     )
     assert added.remediation is not None
     assert added.remediation.startswith(
         "Run without `PS_COHORT_ADDED` to continue this study (prefix the command with "
-        f"`env -u PS_COHORT_ADDED`), {hand_over}"
+        "`env -u PS_COHORT_ADDED`), move `PS_COHORT_ADDED` to execution.passthrough_env if its "
+        "value does not change results, give the phase a new `name`"
     )
     assert mixed.remediation is not None
     assert mixed.remediation.startswith(
         "Run with the recorded `TZ` and without `PS_COHORT_ADDED` to continue this study "
-        f"(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`), {hand_over}"
+        "(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`), move `TZ`, "
+        "`PS_COHORT_ADDED` to execution.passthrough_env if their values do not change results, "
+        "give the phase a new `name`"
     )
 
 
@@ -263,8 +260,10 @@ def test_a_listing_change_is_undone_in_the_config(monkeypatch: pytest.MonkeyPatc
     assert refused.remediation == (
         "List `HF_HOME` in execution.inherit_env again, stop listing `TZ` in "
         "execution.inherit_env and run with the recorded `HF_HOME` to continue this study "
-        "(prefix the command with `env HF_HOME=/data/hf-cache`), give the phase a new `name` to "
-        "run only it again from scratch, or set a new `experiment` name to start a fresh study."
+        "(prefix the command with `env HF_HOME=/data/hf-cache`), move `HF_HOME` to "
+        "execution.passthrough_env if its value does not change results, give the phase a new "
+        "`name` to run only it again from scratch, or set a new `experiment` name to start a "
+        "fresh study."
     )
 
 
@@ -329,7 +328,7 @@ def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
     if "WANDB_API_KEY" in execution.passthrough_env:
         assert before.values["WANDB_API_KEY"] == "first-secret"
         assert after.values["WANDB_API_KEY"] == "rotated-secret"
-    _validate_environment_cohort(study, after, root=Path())
+    _validate_environment_cohort(study, after)
 
 
 @pytest.mark.integration
@@ -607,45 +606,6 @@ def test_listing_the_missed_variable_continues_past_a_trial_an_abort_kept_from_l
     assert winners["p"].metric == 0.5
 
 
-def test_listing_the_missed_variable_continues_past_a_retry_an_abort_left_queued(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Every trial fails on an unlisted variable, and raising the target as the abort says fails again, which leaves one retry queued and never launched. That retry trained nothing, so listing the variable still continues the study and measures every cell."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py", "import os\nprint('x=' + os.environ['MY_DATA_SCALE'])\n"
-    )
-
-    def experiment(n_trials: int, *listed: str) -> Experiment:
-        phase = Phase(
-            name="p",
-            n_trials=n_trials,
-            gpu_policy="none",
-            max_consecutive_failures=3,
-            sampler=Sampler(type="grid"),
-            search_space={"width": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])},
-        )
-        return make_experiment(
-            persistent=tmp_path,
-            trainer=trainer,
-            phases=[phase],
-            execution=ExecutionContext(inherit_env=list(listed)),
-        )
-
-    monkeypatch.setenv("PATH", _REAL_PATH)
-    monkeypatch.setenv("MY_DATA_SCALE", "0.5")
-    for n_trials in (4, 7):
-        with pytest.raises(PhaseSweepError, match="aborted"):
-            run_experiment(experiment(n_trials))
-    rows = phase_trials(experiment(7), "p")
-    assert "WAITING" in {row.state.name for row in rows}
-
-    run_experiment(experiment(10, "MY_DATA_SCALE"))
-    measured = [
-        row.params["width"] for row in phase_trials(experiment(10), "p") if row.value == 0.5
-    ]
-    assert sorted(measured) == [1, 2, 3, 4]
-
-
 def _one_cell(
     tmp_path: Path, trainer: Path, n_trials: int, key: str = "loss", **phase: object
 ) -> Experiment:
@@ -724,14 +684,10 @@ def test_a_finished_trainer_whose_result_was_refused_holds_the_study_to_its_envi
     assert (winners["p"].trial_number, winners["p"].metric) == (0, 1)
 
 
-@pytest.mark.parametrize("dataset", ["a", "b"], ids=["same-value", "changed-value"])
-def test_a_retry_continues_a_failed_trials_checkpoint_only_under_its_environment(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    dataset: str,
+def test_a_failed_trials_checkpoint_continues_only_under_the_values_it_trained_with(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The first trial trains on ``DATASET=a``, saves a checkpoint and exits 1. Its retry resumes that checkpoint under the same value; under another it opens a directory of its own, says why, and trains on the new value alone."""
+    """A trial trains on ``DATASET=a``, saves a checkpoint and dies on a variable the config does not list. From a shell with another ``DATASET`` the retry is refused before it launches and names both ways to continue. Under ``a``, with the missed variable now listed, it resumes the checkpoint."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -739,109 +695,38 @@ def test_a_retry_continues_a_failed_trials_checkpoint_only_under_its_environment
         from pathlib import Path
         out = Path(sys.argv[sys.argv.index("--out") + 1])
         checkpoint = out.parent / "checkpoint.json"
-        resumed = checkpoint.exists()
-        trained = [*(json.loads(checkpoint.read_text()) if resumed else []), os.environ["DATASET"]]
+        trained = [*(json.loads(checkpoint.read_text()) if checkpoint.exists() else []), os.environ["DATASET"]]
         checkpoint.write_text(json.dumps(trained))
-        if not resumed and trained == ["a"]:
-            sys.exit(1)
-        out.write_text(json.dumps({"loss": len(trained)}))
+        out.write_text(json.dumps({"loss": len(trained) * float(os.environ["LATE_SCALE"])}))
         """,
     )
-    monkeypatch.setenv("PATH", _REAL_PATH)
-    monkeypatch.setenv("COLUMNS", "500")
-    monkeypatch.setenv("DATASET", "a")
-    with pytest.raises(PhaseSweepError):
-        run_experiment(_one_cell(tmp_path, trainer, 1))
-    monkeypatch.setenv("DATASET", dataset)
-    config = write_experiment_config(tmp_path / "exp.yaml", _one_cell(tmp_path, trainer, 2))
-    capsys.readouterr()
 
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
-
-    shown = capsys.readouterr().err
-    first, retry = phase_trials(_one_cell(tmp_path, trainer, 2), "p")
-    continued = first.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
-    assert (continued, retry.value) == ((True, 2) if dataset == "a" else (False, 1))
-    assert ("trained under a different trainer environment" in shown) == (dataset == "b")
-
-
-def test_a_retry_back_in_the_first_environment_continues_past_one_from_the_wrong_shell(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A trial saves a checkpoint under ``DATASET=a`` and exits 1, and its retry is started with ``b`` by mistake and exits 1 too. A prune in between keeps both directories, so the next retry, under ``a`` again, continues the first trial's checkpoint, and its result verifies on a later run."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import json, os, sys
-        from pathlib import Path
-        out = Path(sys.argv[sys.argv.index("--out") + 1])
-        checkpoint = out.parent / "checkpoint.json"
-        if not checkpoint.exists():
-            checkpoint.write_text(json.dumps([os.environ["DATASET"]]))
-            sys.exit(1)
-        trained = [*json.loads(checkpoint.read_text()), os.environ["DATASET"]]
-        out.write_text(json.dumps({"loss": trained.count("a") + 10 * trained.count("b")}))
-        """,
-    )
-    monkeypatch.setenv("PATH", _REAL_PATH)
-    for n_trials, dataset in enumerate(("a", "b"), start=1):
-        monkeypatch.setenv("DATASET", dataset)
-        with pytest.raises(PhaseSweepError):
-            run_experiment(_one_cell(tmp_path, trainer, n_trials))
-    monkeypatch.setenv("DATASET", "a")
-    prune_ops.prune_trial_directories(
-        _one_cell(tmp_path, trainer, 2), planned=lambda plan: None, deleted=lambda path, size: None
-    )
-
-    for _ in range(2):
-        winner = run_experiment(_one_cell(tmp_path, trainer, 3))["p"]
-        assert (winner.trial_number, winner.metric) == (2, 2)
-
-    first, wrong, last = (
-        row.user_attrs[TRIAL_DIR_ATTR] for row in phase_trials(_one_cell(tmp_path, trainer, 3), "p")
-    )
-    assert last == first != wrong
-    assert Path(wrong).is_dir()
-
-
-def test_a_retry_follows_the_shared_directory_back_to_its_opener(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Moving a display setting to pass-through and then dropping it preserves all three attempts' progress in one directory."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import json, sys
-        from pathlib import Path
-        out = Path(sys.argv[sys.argv.index("--out") + 1])
-        checkpoint = out.parent / "step"
-        step = int(checkpoint.read_text()) + 1 if checkpoint.exists() else 1
-        checkpoint.write_text(str(step))
-        if step < 3:
-            sys.exit(1)
-        out.write_text(json.dumps({"loss": step}))
-        """,
-    )
-    monkeypatch.setenv("PATH", _REAL_PATH)
-    monkeypatch.setenv("TQDM_DISABLE", "1")
-    for n_trials, context in enumerate(
-        (
-            ExecutionContext(inherit_env=["TQDM_DISABLE"]),
-            ExecutionContext(passthrough_env=["TQDM_DISABLE"]),
-        ),
-        start=1,
-    ):
-        experiment = _one_cell(tmp_path, trainer, n_trials).model_copy(
-            update={"execution": context}
+    def listed(n_trials: int) -> Experiment:
+        return _one_cell(tmp_path, trainer, n_trials).model_copy(
+            update={"execution": ExecutionContext(inherit_env=["DATASET", "LATE_SCALE"])}
         )
-        with pytest.raises(PhaseSweepError, match="No completed trials"):
-            run_experiment(experiment)
 
-    final = _one_cell(tmp_path, trainer, 3).model_copy(update={"execution": ExecutionContext()})
-    winner = run_experiment(final)["p"]
-    assert (winner.trial_number, winner.metric) == (2, 3)
-    assert run_experiment(final)["p"].attempt_id == winner.attempt_id
-    assert len({row.user_attrs[TRIAL_DIR_ATTR] for row in phase_trials(final, "p")}) == 1
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("LATE_SCALE", "0.5")
+    monkeypatch.setenv("DATASET", "a")
+    with pytest.raises(PhaseSweepError, match="No completed trials"):
+        run_experiment(_one_cell(tmp_path, trainer, 1))
+    monkeypatch.setenv("DATASET", "b")
+
+    with pytest.raises(StudyFingerprintMismatchError, match='DATASET "a" -> "b"') as refused:
+        run_experiment(listed(2))
+
+    assert "LATE_SCALE" not in str(refused.value)
+    assert refused.value.remediation is not None
+    assert refused.value.remediation.startswith(
+        "Run with the recorded `DATASET` to continue this study (prefix the command with "
+        "`env DATASET=a`), move `DATASET` to execution.passthrough_env if its value does not"
+    )
+    monkeypatch.setenv("DATASET", "a")
+    winner = run_experiment(listed(2))["p"]
+    first, retry = phase_trials(listed(2), "p")
+    assert (winner.trial_number, winner.metric) == (1, 2 * 0.5)
+    assert first.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
 
 
 def test_an_accepted_partial_result_replays_every_time_under_another_environment(

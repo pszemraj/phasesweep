@@ -131,50 +131,6 @@ def test_a_take_never_mixes_two_environments_across_a_reading_change(
     assert count_launches(launches) == 2
 
 
-def test_a_changed_reading_under_another_environment_leaves_the_take_behind(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A child took its parent's winner and aborted on its own cells. Under a new metric and another value of a tracked variable, the child keeps its failures and trains the parent's cell itself, so the parent's measurement is never ranked beside a trial of the other value."""
-    trainer, launches = write_launching_trainer(
-        tmp_path,
-        """
-        parent = os.environ["TAKE_PROBE"] == "parent"
-        if parent and args.y:
-            raise SystemExit(1)
-        loss = args.y + (5 if parent else 0)
-        out.write_text(json.dumps({"loss": loss, "loss2": 2 * loss}))
-        """,
-    )
-
-    def experiment(key: str, limit: int) -> Experiment:
-        return parent_child_experiment(
-            tmp_path,
-            trainer,
-            parent={**_ONE_CELL, "n_trials": 1},
-            child={
-                "n_trials": 3,
-                "max_consecutive_failures": limit,
-                "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2]}},
-            },
-            key=key,
-            execution=ExecutionContext(inherit_env=["TAKE_PROBE"]),
-        )
-
-    monkeypatch.setenv("TAKE_PROBE", "parent")
-    with pytest.raises(PhaseSweepError, match="aborted"):
-        run_experiment(experiment("loss", 2))
-    assert count_launches(launches) == 3
-    monkeypatch.setenv("TAKE_PROBE", "child")
-
-    winners = run_experiment(experiment("loss2", 9))
-
-    assert (winners["p"].metric, winners["c"].metric) == (10, 0)
-    assert winners["c"].attempt_id != winners["p"].attempt_id
-    ranked = [row for row in _newest_rows(experiment("loss2", 9), "c") if row.value is not None]
-    assert [row.value for row in ranked] == [0]
-    assert count_launches(launches) == 3 + 1
-
-
 def test_an_accepted_partial_child_replays_beside_the_take_of_a_new_parent_winner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

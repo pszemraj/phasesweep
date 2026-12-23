@@ -9,7 +9,7 @@ directories are judged. Every rule here that says a directory is still needed is
 read from the ledger rather than from the current config's schedule, which an edit after the
 prune can change: an interrupted draw no finished row measured
 (:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
-(:func:`phasesweep.engine.state._unreplaced_attempts`), the directories a launch can continue (:func:`phasesweep.engine.trial_dirs.resumable_directories`), and
+(:func:`phasesweep.engine.state._unreplaced_attempts`), the directory a launch continues (:func:`phasesweep.engine.trial_dirs._rerun_directory_sources`), and
 the trial selection picks (:func:`phasesweep.engine.selection.rank_study`).
 
 A confirmed prune holds the experiment lock, copies the files a reading reads into the scoring
@@ -96,6 +96,7 @@ from phasesweep.engine.state import (
     _finished_trials,
     _recorded_identity,
     _recorded_trial_dir,
+    _required_trial_dir,
     _unreplaced_attempts,
 )
 from phasesweep.engine.study_policy import (
@@ -106,10 +107,10 @@ from phasesweep.engine.study_policy import (
 from phasesweep.engine.trial_dirs import (
     DirectoryLaunch,
     ProducingAttempt,
+    _rerun_directory_sources,
     directory_launches,
     next_launch_after,
     producing_attempts,
-    resumable_directories,
     started_launches,
 )
 from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseSweepError
@@ -366,8 +367,8 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
         (:func:`phasesweep.engine.study_policy._scheduled_reruns`), so its rerun uses that directory.
     :param bool unreplaced: Whether no rerun names it. Such a failure is continued in place by a
         raised target's or a sibling reading's retry, or read there again by a corrected reading
-        setting. Only a cell's latest failure is retried, and the directory its retry continues can
-        be an earlier attempt's (:func:`phasesweep.engine.trial_dirs.resumable_directories`).
+        setting; a replaced one never is, since only a cell's latest failure is retried and its
+        retry continues in the same directory.
     :return str | None: The reason its directory is kept, or ``None`` when the row is finished.
     """
     state = _trial_run_state(trial)
@@ -538,8 +539,8 @@ def _read_rows(
                 continue
             found.keep(names.get(trial.number), reason)
             try:
-                for resumable in resumable_directories(numbered, trial, attempts=found.attempts):
-                    found.keep(_trial_dir_reference(resumable), reason)
+                for source in _rerun_directory_sources(numbered, trial, attempts=found.attempts):
+                    found.keep(_trial_dir_reference(_required_trial_dir(source)), reason)
             except PhaseSweepError as exc:
                 found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
                 return found

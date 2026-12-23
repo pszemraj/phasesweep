@@ -413,6 +413,14 @@ class EnvironmentIdentity:
         """
         return {name: value for name, value in recorded.items() if name not in self.passed_through}
 
+    def extends(self, recorded: Mapping[str, str]) -> bool:
+        """Say whether this environment keeps every value a recorded one has, and at most adds names.
+
+        :param Mapping[str, str] recorded: The mapping a trial recorded.
+        :return bool: Whether training started under ``recorded`` can continue under this one.
+        """
+        return self.comparable(recorded).items() <= self.tracked.items()
+
     def comparable_digest(self, recorded: Mapping[str, str]) -> str:
         """Hash a recorded mapping as this config compares it, to set beside :attr:`digest`.
 

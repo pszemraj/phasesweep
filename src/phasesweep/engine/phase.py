@@ -141,7 +141,6 @@ from phasesweep.engine.study_policy import (
     _validate_recorded_adoption_target,
     _validate_study_direction,
     _validate_study_schema,
-    attempts_elsewhere,
     warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts, log_takes, take_winner
@@ -679,9 +678,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             attempt_id=attempt_id,
             recovered=frozenset(_cleanup_recovered_trial_numbers(run.study)),
             attempts=attempts,
-            elsewhere=(
-                attempts_elsewhere(run.study, run.environment_identity) if attempts else frozenset()
-            ),
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()
@@ -1427,7 +1423,6 @@ def _run_phase(
                         phase,
                         study,
                         recorded_reruns,
-                        identity=environment_identity,
                         explain=explain_reruns,
                     )
                     settled_before = _settled_trial_count(study)

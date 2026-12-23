@@ -58,11 +58,9 @@ from phasesweep.engine.optuna import (
     _trial_target,
     study_named,
 )
-from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     METRIC_EXTRACTOR_LABEL,
     PHASE_DECISION_ATTR,
@@ -80,9 +78,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _rerun_source,
     _stopped_before_launch,
-    _trainer_never_started,
     _trainer_seconds,
-    _trial_interrupted,
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
@@ -734,9 +730,7 @@ def validate_adopted_environment(experiment: Experiment, phase: Phase, plan: Ado
     """
     if plan.taken or plan.whole_run.total:
         identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
-        _validate_environment_cohort(
-            plan.complete, identity, plan.later, root=_experiment_dir(experiment), launching=False
-        )
+        _validate_environment_cohort(plan.complete, identity, plan.later, launching=False)
 
 
 def _allocated_generations(study: optuna.Study) -> list[str]:
@@ -1272,11 +1266,12 @@ def _environment_difference(
 ) -> _EnvironmentChange:
     """Show what differs between this invocation's environment and another cohort's trial.
 
-    Compares the tracked mapping against the latest of ``trials`` that recorded one, leaving out
-    the names the current config passes through.
+    Compares the tracked mapping against the last of ``trials`` that recorded one, leaving out
+    the names the current config passes through and, for a trial without a result, the names it
+    did not record (:func:`_validate_environment_cohort`).
 
     :param EnvironmentIdentity current: Environment this invocation composes.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Trials from other cohorts, oldest first.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Trials from other cohorts.
     :return _EnvironmentChange: The differences and the steps' names; no name without a
         recorded mapping.
     """
@@ -1285,7 +1280,10 @@ def _environment_difference(
         if mapping is None:
             continue
         recorded = current.comparable(mapping)
-        changes = _environment_entries(recorded, current.tracked)
+        composed = current.tracked
+        if not _trainer_finished(trial):
+            composed = {name: value for name, value in composed.items() if name in recorded}
+        changes = _environment_entries(recorded, composed)
         if changes:
             credentials = tuple(name for name in changes if looks_like_credential(name))
             plain = [name for name in changes if name not in credentials]
@@ -1372,13 +1370,14 @@ def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
         if change.named
         else "Run in the environment that created this study to continue it"
     )
-    # A variable the trials ran without, as when inherit_env newly lists it, may be one the
-    # trainer now needs; pass-through hands it over without comparing it.
+    # The trainer may need the value it has now, as when inherit_env newly lists a name or an
+    # environment was repaired; pass-through hands it over without comparing it.
+    names = [*change.restore, *change.unset]
     hand_over = (
-        f"move {_listed_names(change.unset)} to execution.passthrough_env if "
-        f"{'its value does' if len(change.unset) == 1 else 'their values do'} not change "
+        f"move {_listed_names(names)} to execution.passthrough_env if "
+        f"{'its value does' if len(names) == 1 else 'their values do'} not change "
         "results, "
-        if change.unset
+        if names
         else ""
     )
     return f"{way_back}, {hand_over}{_RERUN_PHASE}, or {FRESH_STUDY}."
@@ -1440,24 +1439,13 @@ def same_cohort(
     return _trial_cohort(current, trial, mappings) == current.digest
 
 
-def attempts_elsewhere(study: optuna.Study, current: EnvironmentIdentity) -> frozenset[str]:
-    """Name a study's failed attempts that trained under another environment than this run launches with.
+def _trainer_finished(trial: optuna.trial.FrozenTrial) -> bool:
+    """Say whether a trial has a result: one a reading ranks, or can rank once corrected.
 
-    A retry skips them when choosing a checkpoint. An eligible attempt can still share its
-    directory with one of them if the set of tracked names changed.
-
-    :param optuna.Study study: The study about to launch retries.
-    :param EnvironmentIdentity current: Semantic environment this invocation composes.
-    :return frozenset[str]: The attempt IDs.
+    :param optuna.trial.FrozenTrial trial: The trial.
+    :return bool: Whether its trainer finished.
     """
-    trials = study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.FAIL,))
-    mappings = _environment_mappings(trials)
-    return frozenset(
-        attempt_id
-        for trial in trials
-        if isinstance(attempt_id := trial.user_attrs.get(ATTEMPT_ID_ATTR), str)
-        and _trial_cohort(current, trial, mappings) != current.digest
-    )
+    return trial.state == optuna.trial.TrialState.COMPLETE or _trainer_seconds(trial) is not None
 
 
 def _validate_environment_cohort(
@@ -1465,23 +1453,19 @@ def _validate_environment_cohort(
     current: EnvironmentIdentity,
     later: Sequence[optuna.trial.FrozenTrial] = (),
     *,
-    root: Path,
     launching: bool = True,
 ) -> None:
     """Refuse to allocate into a different or unknown environment cohort.
 
-    Each trial is compared as the current config would compare it: names the config passes
-    through are left out of the recorded mapping. A trial whose trainer failed holds nothing any
-    reading can score, so it is not judged: listing the variable its trainer missed continues
-    the study, and its retry starts in a directory of its own (:func:`attempts_elsewhere`). One
-    whose trainer finished and whose evidence was refused is judged, since a corrected reading
-    ranks it. A queued rerun and a trial stopped before its trainer started have trained nothing
-    under any environment.
+    Each trial is compared as the current config would compare it, without the names it passes
+    through. A trial whose trainer finished has a result a reading ranks, or can rank once
+    corrected, and holds the study to its exact environment. One that failed or was interrupted
+    holds a launch only to the values it recorded, since its retry continues its checkpoint: a
+    name listed since, as when the trainer missed a variable, is no change.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
-    :param Path root: The artifact root where the tree is now, which holds the attempt records.
     :param bool launching: Whether trials are about to launch under ``current``, defaults to True.
         Otherwise the trials only have to share one cohort, whichever it is.
     :raises StudySchemaMismatchError: A populated study has a trial with no environment identity.
@@ -1491,11 +1475,10 @@ def _validate_environment_cohort(
     trials = [
         trial
         for trial in (*study.get_trials(deepcopy=False), *later)
-        if trial.state != optuna.trial.TrialState.WAITING
-        and (
-            trial.state != optuna.trial.TrialState.FAIL
-            or (_trial_interrupted(trial) and not _trainer_never_started(trial, root))
-            or _trainer_seconds(trial) is not None
+        if _trainer_finished(trial)
+        or (
+            launching
+            and not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
         )
     ]
     if not trials:
@@ -1537,7 +1520,8 @@ def _validate_environment_cohort(
                         f"change results, {_RERUN_PHASE}, or {FRESH_STUDY}."
                     ),
                 )
-        change = _environment_difference(current, elsewhere)
+        # A result holds the study to more names, so its differences are the ones to print.
+        change = _environment_difference(current, sorted(elsewhere, key=_trainer_finished))
         cohorts = (
             ""
             if change.named
@@ -1815,7 +1799,7 @@ def _launch_preflight(
     """
     identity = _environment_identity(experiment, phase_name)
     if study is not None:
-        _validate_environment_cohort(study, identity, later, root=_experiment_dir(experiment))
+        _validate_environment_cohort(study, identity, later)
     _require_launch_target(experiment, current=identity, recorded=recorded)
     return identity
 

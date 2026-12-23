@@ -461,7 +461,7 @@ mlflow: object | null = null
 
 # ---------- Execution environment ----------
 # Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
-# New trials must match the study's tracked environment. Trainer failures pin no inherited value. MLflow checks the store and experiment separately.
+# New trials must match the study's tracked environment. Failed trials pin only their recorded values. MLflow checks the store and experiment separately.
 # Before launching, run and its dry run warn about listed names missing from the composed trainer environment, except the base variables listed below.
 # See: ../../docs/config.md#trainer-contract
 

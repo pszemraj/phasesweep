@@ -25,7 +25,6 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
-from phasesweep.engine.trial import _environment_identity
 from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
@@ -451,8 +450,7 @@ def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
     caplog.set_level(logging.INFO)
 
     phase = experiment.phases[0]
-    identity = _environment_identity(experiment, phase.name)
-    progress._log_reruns(experiment, phase, study, [1], identity=identity)
+    progress._log_reruns(experiment, phase, study, [1])
 
     (line,) = (r.getMessage() for r in caplog.records if "RERUN of trial 0" in r.getMessage())
     assert specific in line
