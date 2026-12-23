@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 690" role="img" aria-labelledby="t d">
   <title id="t">What a rerun does with finished trials after a config edit</title>
-  <desc id="d">Changed limits, labels, bounds or metric goal keep every trial and train nothing. A higher n_trials, more grid numbers or a wider range train only the new trials. A changed metric key or file, constraint or gate reads the saved results again and trains nothing. A changed trainer command, trainer setting or tracked environment value stops the run until the value is put back or the experiment gets a new name. A parent phase with a new winner makes the child train with the new values and keeps the old trials.</desc>
+  <desc id="d">Changed limits, labels, bounds or metric goal keep every trial and train nothing. A higher n_trials, more grid numbers or a wider range train only the new trials. A changed metric key or file, constraint or gate reads the saved results again and trains nothing. A changed trainer command, trainer setting or tracked environment value stops the run until the value is put back or the phase gets a new name. A parent phase with a new winner makes the child train with the new values and keeps the old trials.</desc>
   <style>
     svg { --bg: #fdfbf6; --card: #ffffff; --line: #d8d2c4; --ink: #22262b; --soft: #636a72; --run: #b9500a; --keep: #0d7168; --tint: #d5ece8; --stop: #b3261e; }
     @media (prefers-color-scheme: dark) { svg { --bg: #121315; --card: #1c1e21; --line: #3b3f45; --ink: #efe9dd; --soft: #a8a297; --run: #f59a4a; --keep: #58c4b6; --tint: #1b3d39; --stop: #ff8a7d; } }
@@ -61,8 +61,8 @@
   <text x="32" y="511" class="soft">a tracked environment variable</text>
   <use href="#held" x="372" y="458"/><use href="#held" x="424" y="458"/><use href="#held" x="476" y="458"/>
   <text x="656" y="466" class="big stop">Stops and shows old → new</text>
-  <text x="656" y="490">Undo the edit to continue, or use</text>
-  <text x="656" y="511">a new experiment name.</text>
+  <text x="656" y="490">Undo the edit to continue, or</text>
+  <text x="656" y="511">rename the phase to retrain it.</text>
 
   <path d="M32 538 H928" class="rule"/>
   <text x="32" y="576" class="big">Nothing, but a parent</text>
