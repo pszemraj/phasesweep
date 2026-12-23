@@ -202,7 +202,7 @@ def _log_reruns(
     identity: EnvironmentIdentity,
     explain: bool = True,
 ) -> None:
-    """Report each rerun, optionally explain its source's cause, and warn about W&B keys that cover only it.
+    """Report each rerun, optionally explain its source's cause, and warn about W&B keys that can cover only it.
 
     A trial queued for a source stopped before launch reruns nothing, so it gets no line unless
     an earlier link of its draw launched. A rerun queued past the remaining target waits for a
@@ -262,9 +262,10 @@ def _log_reruns(
     )
     if continuing:
         covers = (
-            f"trial {continuing[0]} covers only its rerun, not the earlier attempt."
+            f"trial {continuing[0]} covers only its rerun if define_metric computes it; "
+            "`merge_attempts: true` adds the earlier attempt."
             if len(continuing) == 1
-            else f"trials {', '.join(map(str, continuing))} covers only their reruns, not the "
-            "earlier attempts."
+            else f"trials {', '.join(map(str, continuing))} covers only their reruns if "
+            "define_metric computes it; `merge_attempts: true` adds the earlier attempts."
         )
         log.warning(PhaseWarning(phase.name, f"W&B {', '.join(unmerged)} of {covers}"))

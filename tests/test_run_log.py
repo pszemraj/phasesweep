@@ -491,4 +491,9 @@ def test_only_a_retry_in_the_trials_directory_warns_about_the_runs_it_continues(
 
     progress._log_reruns(experiment, phase, study, [1], identity=identity)
 
-    assert ("trial 1 covers only its rerun" in caplog.text) is same_environment
+    warning = (
+        "W&B eval/loss.min of trial 1 covers only its rerun if define_metric computes it; "
+        "`merge_attempts: true` adds the earlier attempt."
+    )
+    assert (warning in caplog.text) is same_environment
+    assert ("covers only" in caplog.text) is same_environment
