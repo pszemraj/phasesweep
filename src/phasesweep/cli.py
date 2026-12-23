@@ -762,15 +762,14 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     click.echo("\n".join(lines))
 
 
-def _render_phase_comment(comment: str | None, *, prefix: str) -> None:
-    """Render a phase comment one line at a time with ``prefix``.
+def _render_phase_comment(comment: str | None) -> None:
+    """Render a phase comment as YAML comment lines.
 
     :param str | None comment: Optional phase comment to render.
-    :param str prefix: Prefix to place before each rendered comment line.
     """
     if comment:
         for line in comment.strip().splitlines():
-            click.echo(f"{prefix}{line}")
+            click.echo(f"# {line}")
 
 
 @cli.command(
@@ -991,7 +990,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 and winner.config_matches_current is False
             ):
                 click.echo("# This phase's result does not match the current config.")
-            _render_phase_comment(phase.comment, prefix="# ")
+            _render_phase_comment(phase.comment)
             for warning in winner.checkpoint_warnings:
                 click.echo(f"# WARNING: {warning}")
             if winner.repeats is not None:
@@ -1038,7 +1037,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
             click.echo(yaml.dump(payload, Dumper=_WinnerDumper, sort_keys=False).rstrip())
         else:
             click.echo(f"=== {name} === (no winner yet)")
-            _render_phase_comment(phase.comment, prefix="# ")
+            _render_phase_comment(phase.comment)
 
 
 class _WinnerDumper(yaml.SafeDumper):

@@ -11,7 +11,6 @@ from collections.abc import Collection, Sequence
 from typing import Literal, TypeAlias
 
 from phasesweep.mcp.runs import UnreadableRecord
-from phasesweep.runtime.reaper import in_initial_pid_namespace
 from phasesweep.runtime.terminal import command_line
 
 _MAX_LISTED_UNREADABLE_RECORDS = 5
@@ -85,48 +84,6 @@ def run_log_reference(run_id: str) -> str:
     :return str: A noun phrase locating the log under the catalog's ``state_dir``.
     """
     return f"`logs/{run_id}.log` under the catalog's `state_dir`"
-
-
-def live_runner_step(pid: int | None, pgid: int | None, run_id: str) -> str:
-    """Return the host step for a runner that cancellation or recovery found still alive.
-
-    Recorded numbers mean the same in a host shell only in the host's initial PID namespace,
-    so elsewhere the step names the run to find the runner by.
-
-    :param int | None pid: The runner's recorded PID, if any.
-    :param int | None pgid: The runner's recorded process group, if any.
-    :param str run_id: The run, to find the runner by when no number is named.
-    :return str: One sentence naming the runner and what to clear on the host.
-    """
-    if pid is not None and pgid is not None and in_initial_pid_namespace():
-        who = f"runner PID {pid} (process group {pgid})"
-    else:
-        who = (
-            f"the runner (the `runner.py --run-id {run_id}` line of `pgrep -af {run_id}` "
-            "from a host shell)"
-        )
-    return (
-        f"If {who} is still running on the host, clear what blocks SIGKILL; a process in "
-        "uninterruptible I/O ignores it."
-    )
-
-
-def foreign_runner_step(run_id: str) -> str:
-    """Refuse, in recover-run, to signal a live runner started in another PID namespace, naming the way to stop it.
-
-    Its recorded PID is numbered in that namespace, so nothing here may signal it. The runner
-    may be in a sandbox while recovery runs on the host, or on the host while recovery runs in
-    a sandbox, so the sentence names both.
-
-    :param str run_id: Run whose runner holds its lease in another PID namespace.
-    :return str: One sentence.
-    """
-    return (
-        f"Run {run_id!r} was started in a different sandbox or on the host, so its runner cannot "
-        "be signalled from here; to stop it, the operator can find the PID of "
-        f"`runner.py --run-id {run_id}` in `ps -A -o pid=,args=` and run `kill -TERM PID` from a "
-        "host shell."
-    )
 
 
 class CatalogError(Exception):

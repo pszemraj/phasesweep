@@ -114,8 +114,6 @@ BUSY_PROBE_ERRORS: tuple[type[Exception], ...] = (
     UnsafeLockPathError,
     PlatformCapabilityError,
 )
-#: How a catalog check reports a lock probe that could not run, the lock directory's refusal after it.
-BUSY_PROBE_FAILED = "a launch would be refused: %s"
 
 
 def experiment_is_busy(experiment: Experiment, *, root_only: bool = False) -> bool:

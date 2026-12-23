@@ -275,23 +275,6 @@ def phase_draws(phase: Phase) -> bool:
     return bool(phase.search_space) or phase.repeats is not None
 
 
-def phase_capability(phase: Phase, *, persistent: bool) -> str:
-    """Describe a phase's resume and reproduction contract.
-
-    :param Phase phase: Phase whose sampler is described.
-    :param bool persistent: Whether the experiment's trials outlive the run.
-    :return str: ``resumable, reproducible``, or the part of it the phase and storage give.
-    """
-    resume = "resumable" if persistent else "not resumable: in-memory storage"
-    sampler = phase.sampler
-    reproducible = (sampler.type == "grid" or sampler.seed is not None) and not (
-        sampler.type in ("tpe", "cmaes") and phase.n_jobs > 1
-    )
-    if not phase_draws(phase) or not reproducible:
-        return resume
-    return f"{resume}, reproducible" if persistent else f"reproducible, {resume}"
-
-
 def sampler_warnings(phase: Phase) -> list[str]:
     """List advisory sampler and trial-budget warnings; none blocks a run.
 

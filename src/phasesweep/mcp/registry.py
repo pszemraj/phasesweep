@@ -266,15 +266,14 @@ def _catalog_path_errors(label: str) -> Iterator[None]:
         raise CatalogError(f"cannot access paths for {label}: {exc}") from exc
 
 
-def _resolve_catalog_relative_path(base: Path, path: Path, *, label: str) -> Path:
-    """Resolve an operator path relative to the catalog file when not absolute.
+def _resolve_state_dir(base: Path, path: Path) -> Path:
+    """Resolve the catalog's ``state_dir`` relative to the catalog file when not absolute.
 
     :param Path base: Directory containing the catalog file.
-    :param Path path: Operator-authored path from the catalog.
-    :param str label: Field and, for entry paths, the owning entry id.
+    :param Path path: Operator-authored ``state_dir`` path.
     :return Path: Absolute, resolved filesystem path.
     """
-    with _catalog_path_errors(f"{label} ({path})"):
+    with _catalog_path_errors(f"state_dir ({path})"):
         return (base / path.expanduser()).resolve()
 
 
@@ -287,7 +286,7 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
     :return Path: Absolute initialized state directory.
     :raises CatalogError: If the run store cannot create or secure its directories.
     """
-    resolved = _resolve_catalog_relative_path(base, path, label="state_dir")
+    resolved = _resolve_state_dir(base, path)
     try:
         store = RunStore(resolved)
         for directory in (resolved, resolved / "runs", resolved / "logs"):
@@ -645,7 +644,7 @@ class Registry:
         require_supported_mcp_host()
         catalog, base, catalog_sha256 = _parse_catalog(catalog_path)
         if bound_state_dir is not None:
-            state_dir = _resolve_catalog_relative_path(base, catalog.state_dir, label="state_dir")
+            state_dir = _resolve_state_dir(base, catalog.state_dir)
             if state_dir != bound_state_dir:
                 raise StateDirChangedError(
                     f"catalog {catalog_path} now sets state_dir to {state_dir}, but this server "
