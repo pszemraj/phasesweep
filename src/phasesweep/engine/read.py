@@ -1012,8 +1012,11 @@ def study_addresses(
         (:func:`replay_addresses`).
     """
     selection = _read_generation_selection(experiment)
-    latest = _latest_parent_overrides(experiment, selection.publication, selection.latest_id)
-    return replay_addresses(experiment, studies, latest)
+    publication = selection.publication
+    names = [phase.name for phase in experiment.phases]
+    winners = _capture_winners(experiment, publication, selection.latest_id, names)
+    overrides = _latest_parent_overrides(experiment, publication, winners)
+    return replay_addresses(experiment, studies, overrides)
 
 
 def _addressed_phase_studies(
@@ -1160,9 +1163,7 @@ def _read_status(
         if same_generation
         else _capture_winners(experiment, publication, selection.latest_id, configured_names)
     )
-    overrides = _latest_parent_overrides(
-        experiment, publication, selection.latest_id, winners=latest_records
-    )
+    overrides = _latest_parent_overrides(experiment, publication, latest_records)
     published_winners = published.winners if experiment.persistent and published is not None else {}
     failures: dict[str, Exception] = {}
     every = (
@@ -1271,26 +1272,17 @@ def _unsettled_trial_count(phase_studies: Iterable[Sequence[optuna.Study]]) -> i
 
 
 def _latest_parent_overrides(
-    experiment: Experiment,
-    publication: PublicationPointer,
-    latest_id: str | None,
-    *,
-    winners: Mapping[str, Winner] | None = None,
+    experiment: Experiment, publication: PublicationPointer, winners: Mapping[str, Winner]
 ) -> dict[str, JsonObject]:
     """Read each phase's latest winner's overrides, falling back to the published winner's.
 
     :param Experiment experiment: Experiment whose phases are addressed.
     :param PublicationPointer publication: The read's publication resolution.
-    :param str | None latest_id: The latest generation id.
-    :param Mapping[str, Winner] | None winners: A capture of the latest generation, or None to capture it here.
+    :param Mapping[str, Winner] winners: The latest generation's captured winners.
     :return dict[str, JsonObject]: Effective overrides by phase for the winners present.
     """
     validated = publication.validated
     overrides: dict[str, JsonObject] = {}
-    if winners is None:
-        winners = _capture_winners(
-            experiment, publication, latest_id, (phase.name for phase in experiment.phases)
-        )
     for phase in experiment.phases:
         winner = winners.get(phase.name)
         if winner is None and validated is not None:
@@ -1767,9 +1759,7 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
         if represented_generation_id == selection.latest_id
         else _capture_winners(experiment, publication, represented_generation_id, names)
     )
-    overrides = _latest_parent_overrides(
-        experiment, publication, selection.latest_id, winners=latest_records
-    )
+    overrides = _latest_parent_overrides(experiment, publication, latest_records)
     studies: Mapping[str, optuna.Study] = {}
     pending: Mapping[str, PhaseRefusal] = {}
     judge = experiment

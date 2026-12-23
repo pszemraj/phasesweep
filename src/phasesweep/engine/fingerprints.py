@@ -1028,21 +1028,16 @@ def new_study_note(
     if not populated:
         return None
     from phasesweep.engine.publication import _resolve_publication_pointer
-    from phasesweep.engine.read import _latest_parent_overrides
 
     current = _inherited_values(phase, inherited)
-    recorded = (
-        _latest_parent_overrides(experiment, _resolve_publication_pointer(experiment), None).get(
-            phase.name
-        )
-        if len(populated) == 1
+    publication = _resolve_publication_pointer(experiment).validated
+    winner = (
+        publication.winners.get(phase.name)
+        if publication is not None and len(populated) == 1
         else None
     )
-    published = (
-        {}
-        if recorded is None
-        else json_object({key: recorded[key] for key in current if key in recorded})
-    )
+    recorded = {} if winner is None else winner.effective_overrides
+    published = json_object({key: recorded[key] for key in current if key in recorded})
     changes = _changed_payload_keys(published, current)
     if published or not changes:
         change = format_changed_keys(changes) or "different values"
