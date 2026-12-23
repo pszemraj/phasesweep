@@ -63,8 +63,9 @@ _NOISE_REMEDY = (
 )
 # The spread remedies name finalists only and price a repeat as the new value it displaces.
 _REPEAT_SPREAD_REMEDY = (
-    "Two runs of one configuration near the winner differed by at least the winner's lead, so the "
-    "order of the leading configurations is within noise; this assumes similar noise among them. "
+    "Two runs of the winner's or the runner-up's configuration differed by at least the winner's "
+    "lead, so the order of the leading configurations is within noise; this assumes similar noise "
+    "among them. "
     "Read the choice from the trend across neighboring values; if it is flat, any of them will "
     "do. If the choice decides something expensive, run just those finalists in a new phase with "
     "repeats; each of its trials could have tried a new value near them instead."
@@ -651,7 +652,7 @@ def test_lead_beyond_the_spread_of_repeated_runs_records_it_without_flagging() -
 def test_a_diverged_configuration_never_sets_the_noise_of_the_leaders(
     winner_ran_twice: bool,
 ) -> None:
-    """Two runs of a configuration near divergence score 3.1 and 9.8. The winner's lead of 0.05 is judged by its own two runs, or by those of the repeated configuration that scored closest to it, which agree within 0.003."""
+    """Two runs of a configuration near divergence score 3.1 and 9.8. The winner's lead of 0.05 is judged by its own two runs, or by the runner-up's, which agree within 0.003."""
     trials = _trials(
         (_COMPLETE, 0.500, 2),
         (_COMPLETE, 0.503, 2) if winner_ran_twice else (_COMPLETE, 0.550, 3),
@@ -666,6 +667,24 @@ def test_a_diverged_configuration_never_sets_the_noise_of_the_leaders(
     assert tie["detail"]["repeated_configurations"] == 2
     assert tie["detail"]["widest_repeat"] == ([0, 1] if winner_ran_twice else [1, 2])
     assert tie["detail"]["widest_difference"] == pytest.approx(0.003)
+
+
+def test_repeats_of_a_configuration_far_from_the_leaders_flag_nothing() -> None:
+    """Only a poor configuration ran twice, 4.1 apart. The winner leads the runner-up by 0.25, and nothing measured the noise of either, so the record counts the repeat and makes no claim about the lead."""
+    trials = _trials(
+        (_COMPLETE, 19.2, 10),
+        (_COMPLETE, 2.07, 3),
+        (_COMPLETE, 2.32, 2),
+        (_COMPLETE, 15.1, 10),
+    )
+    block = _assess(trials, trials)
+
+    tie = block["checks"]["tie"]
+    assert tie["verdict"] == "ok"
+    assert tie["detail"]["repeated_configurations"] == 1
+    names = ("widest_repeat", "widest_difference", "runner_up", "lead")
+    assert [tie["detail"][name] for name in names] == [None] * 4
+    assert _validate_confound_block(block, winner_trial=1) == block
 
 
 def test_lead_compares_against_the_closest_other_configuration_when_maximizing() -> None:

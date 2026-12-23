@@ -92,9 +92,9 @@ class TieDetail(TypedDict):
     The three noise fields are ``None`` when no band was judged: single trials, or median ranking.
     ``repeated_configurations`` counts the configurations more than one ranked trial measured
     in a phase without repeats, and is ``None`` in a repeats phase. The four fields after it
-    are ``None`` unless that count is positive: the two trials of one configuration whose
-    values differ most, that difference, the best trial of the best configuration other than
-    the winner's, and the winner's lead over it.
+    are ``None`` unless the winner's configuration or the runner-up's is one of them: the two
+    trials of that configuration whose values differ most, that difference, the best trial of
+    the best configuration other than the winner's, and the winner's lead over it.
     """
 
     tied_trials: list[int]
@@ -109,9 +109,8 @@ class TieDetail(TypedDict):
 
 
 class _RepeatSpread(NamedTuple):
-    """How far apart runs of the repeated configuration nearest the winner scored, beside the winner's lead."""
+    """How far apart runs of the winner's or the runner-up's configuration scored, beside the winner's lead."""
 
-    configurations: int
     pair: list[int]
     difference: float
     runner_up: int
@@ -388,9 +387,9 @@ def _tie(
     """Check whether another configuration ties the winner exactly or, by group mean, within noise.
 
     A group ranked by median has no noise band, so without an exact tie its check is ``n/a``.
-    Without repeats, a configuration that more than one ranked trial measured shows how far
-    runs of one configuration differ, and a winner's lead no larger than the widest such
-    difference also flags the check.
+    Without repeats, a second run of the winner's configuration or of the runner-up's shows how
+    far runs of one configuration differ there, and a winner's lead no larger than that also
+    flags the check.
 
     :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number.
     :param optuna.trial.FrozenTrial winner: The selected trial, or the winning group's last member.
@@ -407,11 +406,11 @@ def _tie(
         return _not_checked(_ONE_RANKED)
     tied = sorted(n for n, (other, score) in units.items() if other != params and score == value)
     if groups is None:
-        spread = _repeat_spread(ranked, winner)
+        repeated, spread = _repeat_spread(ranked, winner)
         within = spread is not None and spread.lead <= spread.difference
         return {
             "verdict": "heterogeneous" if tied or within else "ok",
-            "detail": _tie_detail(tied, repeats=False, spread=spread),
+            "detail": _tie_detail(tied, repeated=repeated, spread=spread),
         }
     band = noise_band(groups)
     if band is None:
@@ -419,30 +418,30 @@ def _tie(
             return _not_checked(
                 "reduce: median has no noise band, and no group matched the winner's median exactly"
             )
-        return {"verdict": "heterogeneous", "detail": _tie_detail(tied, repeats=True)}
+        return {"verdict": "heterogeneous", "detail": _tie_detail(tied)}
     best = next(group for group in groups if group.representative == winner.number)
     noisy = sorted(each["trial_number"] for each in tie_group_comparisons(best, groups))
     return {
         "verdict": "heterogeneous" if noisy else "ok",
-        "detail": _tie_detail(tied, repeats=True, within_noise=noisy, band=band),
+        "detail": _tie_detail(tied, within_noise=noisy, band=band),
     }
 
 
 def _tie_detail(
     tied: list[int],
     *,
-    repeats: bool,
     within_noise: list[int] | None = None,
     band: NoiseBand | None = None,
+    repeated: int | None = None,
     spread: _RepeatSpread | None = None,
 ) -> TieDetail:
     """Assemble tie evidence, leaving null the fields that do not apply to the phase.
 
     :param list[int] tied: Units that matched the winner's value exactly with other params.
-    :param bool repeats: Whether the phase ranks repeat groups, which leaves the repeated-run
-        fields null.
     :param list[int] | None within_noise: Groups within the noise band, defaults to None.
     :param NoiseBand | None band: The pooled noise band, defaults to None.
+    :param int | None repeated: Configurations measured more than once, defaults to None for a
+        repeats phase.
     :param _RepeatSpread | None spread: The widest repeated-run difference and the winner's
         lead, defaults to None.
     :return TieDetail: The evidence.
@@ -452,9 +451,7 @@ def _tie_detail(
         "within_noise": within_noise,
         "pooled_sd": None if band is None else band.pooled_sd,
         "df": None if band is None else band.df,
-        "repeated_configurations": (
-            None if repeats else 0 if spread is None else spread.configurations
-        ),
+        "repeated_configurations": repeated,
         "widest_repeat": None if spread is None else spread.pair,
         "widest_difference": None if spread is None else spread.difference,
         "runner_up": None if spread is None else spread.runner_up,
@@ -464,12 +461,12 @@ def _tie_detail(
 
 def _repeat_spread(
     ranked: Sequence[optuna.trial.FrozenTrial], winner: optuna.trial.FrozenTrial
-) -> _RepeatSpread | None:
-    """Find how far apart runs of one configuration scored near the winner, and the winner's lead.
+) -> tuple[int, _RepeatSpread | None]:
+    """Count the configurations measured more than once, and compare the winner's lead with how far apart runs of one of the two leading configurations scored.
 
-    The noise that could reorder the leaders is the noise at their scores, and a configuration
-    near divergence scatters far more. So the spread is that of the winner's own configuration
-    when it ran more than once, else of the repeated configuration that scored closest to it.
+    The noise that could reorder the two leaders is the noise at their scores, and any other
+    configuration can scatter far more, as one near divergence does. So the spread is that of
+    the winner's own configuration when it ran more than once, else of the runner-up's.
     Each configuration scores by its best run. The winner is the best ranked run, so every
     other run lies on one side of it and the best other configuration is the run closest to
     it, whichever direction the metric has.
@@ -477,8 +474,9 @@ def _repeat_spread(
     :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials of a phase without repeats.
     :param optuna.trial.FrozenTrial winner: The selected trial, one of ``ranked``.
     :raises ValueError: A ranked trial has no value.
-    :return _RepeatSpread | None: The spread and the lead, or ``None`` when no configuration
-        was measured twice or the winner's is the only one.
+    :return tuple[int, _RepeatSpread | None]: The count, then the spread and the lead, or
+        ``None`` when neither leader was measured twice or the winner's configuration is the
+        only one.
     """
     configurations: dict[str, list[tuple[float, int]]] = {}
     for trial in ranked:
@@ -487,22 +485,22 @@ def _repeat_spread(
         )
     own = configuration_key(winner.params)
     best = _ranked_score(winner)
-    repeated = [
-        (configuration != own, min((abs(score - best), number) for score, number in runs), runs)
-        for configuration, runs in configurations.items()
-        if len(runs) > 1
-    ]
+    repeated = sum(len(runs) > 1 for runs in configurations.values())
     others = [
-        (abs(score - best), number)
+        (abs(score - best), number, configuration)
         for configuration, runs in configurations.items()
         if configuration != own
         for score, number in runs
     ]
-    if not repeated or not others:
-        return None
-    (low, first), *_, (high, last) = sorted(min(repeated)[2])
-    lead, runner_up = min(others)
-    return _RepeatSpread(len(repeated), sorted((first, last)), high - low, runner_up, lead)
+    if not others:
+        return repeated, None
+    lead, runner_up, second = min(others)
+    leaders = (configurations[own], configurations[second])
+    measured = next((sorted(runs) for runs in leaders if len(runs) > 1), None)
+    if measured is None:
+        return repeated, None
+    (low, first), *_, (high, last) = measured
+    return repeated, _RepeatSpread(sorted((first, last)), high - low, runner_up, lead)
 
 
 def _ranked_score(trial: optuna.trial.FrozenTrial) -> float:
@@ -772,18 +770,18 @@ def _validate_repeat_spread(
 
     :param Mapping[str, object] detail: Parsed tie evidence.
     :param int | None configurations: The validated ``repeated_configurations``.
-    :raises ValueError: The fields are set without a positive count or null beside one, the
+    :raises ValueError: The fields are set without a positive count or only some are set, the
         pair is not two ascending distinct trial numbers, or a number is not finite and
         non-negative.
     :return _RepeatSpread | None: The fields, or ``None`` when they are null.
     """
     names = ("widest_repeat", "widest_difference", "runner_up", "lead")
-    if not configurations:
-        if any(detail[name] is not None for name in names):
-            raise ValueError(
-                "confound tie repeated-run fields are set without a repeated configuration"
-            )
+    if all(detail[name] is None for name in names):
         return None
+    if not configurations:
+        raise ValueError(
+            "confound tie repeated-run fields are set without a repeated configuration"
+        )
     pair = _trial_numbers(detail["widest_repeat"], label="tie widest_repeat")
     difference = number_or_none(detail["widest_difference"], nonnegative=True)
     lead = number_or_none(detail["lead"], nonnegative=True)
@@ -792,7 +790,7 @@ def _validate_repeat_spread(
         raise ValueError("confound tie repeated-run fields are malformed")
     if type(runner_up) is not int or runner_up < 0:
         raise ValueError("confound tie runner_up is not a trial number")
-    return _RepeatSpread(configurations, pair, float(difference), runner_up, float(lead))
+    return _RepeatSpread(pair, float(difference), runner_up, float(lead))
 
 
 def _validate_code_revision_detail(detail: object) -> CodeRevisionDetail:
@@ -1117,9 +1115,9 @@ def _tie_remedy(detail: TieDetail) -> str | None:
             "compare more distinct values around them."
         )
     return (
-        "Two runs of one configuration near the winner differed by at least the winner's lead, so "
-        "the order of the leading configurations is within noise; this assumes similar noise "
-        "among them. Read the choice from the trend across neighboring values; if it is flat, "
+        "Two runs of the winner's or the runner-up's configuration differed by at least the "
+        "winner's lead, so the order of the leading configurations is within noise; this assumes "
+        "similar noise among them. Read the choice from the trend across neighboring values; if it is flat, "
         "any of them will do. If the choice decides something expensive, run just those "
         "finalists in a new phase with repeats; each of its trials could have tried a new value "
         "near them instead."
