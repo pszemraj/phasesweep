@@ -703,8 +703,7 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
     if undrawn:
         # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
         running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
-        held = len(_finished_trials(trials)) + running + _pending_rerun_count(study, None)
-        minimum = max(floor, held + undrawn)
+        minimum = max(floor, _trials_before_undrawn(trials, phase) + running + undrawn)
     if phase.n_trials < floor:
         raise TrialTargetRefusedError(
             f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}.",
@@ -880,8 +879,8 @@ def _rerun_slots(
 
     As in :func:`phasesweep.engine.reread.next_slot`, queued reruns launch first in trial-number
     order, then the reruns :func:`_scheduled_reruns` owes, and each spends one trial of the
-    target. A rerun past the remaining target stays queued or owed until a raised target
-    reaches it.
+    target. A grid's held retries come last, in what its undrawn cells leave. A rerun past the
+    remaining target stays queued or owed until a raised target reaches it.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :param Phase | None phase: Phase whose remaining target bounds the slots and may retry a
@@ -896,7 +895,25 @@ def _rerun_slots(
     slots = [*queued, *_scheduled_reruns(trials, phase, after_undrawn=True)]
     if phase is None:
         return slots
-    return slots[: max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))]
+    left = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
+    held = _held_retries(trials, phase)
+    first = [row for row in slots if row.number not in held][:left]
+    spare = max(0, left - len(first) - _undrawn_cells(phase, trials))
+    return [*first, *[row for row in slots if row.number in held][:spare]]
+
+
+def _trials_before_undrawn(trials: Sequence[optuna.trial.FrozenTrial], phase: Phase) -> int:
+    """Count the trials of a grid's target that are spent or owed before its undrawn cells.
+
+    A retry of a cell already tried waits for those cells (:func:`_held_retries`), so it claims none.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
+    :param Phase phase: The grid phase.
+    :return int: The finished trials and the reruns that launch before a new cell.
+    """
+    held = _held_retries(trials, phase)
+    owed = sum(row.number not in held for row in _rerun_slots(trials, None))
+    return len(_finished_trials(trials)) + owed
 
 
 def _pending_rerun_count(

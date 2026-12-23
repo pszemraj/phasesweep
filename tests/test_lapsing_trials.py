@@ -547,6 +547,43 @@ def test_a_value_added_later_trains_before_the_retries_an_earlier_run_left(
     assert _launched(launches)[before : before + 1 + stopped] == ["8 0 0"] * (1 + stopped)
 
 
+@pytest.mark.parametrize("taken", [False, True], ids=["trained", "taken-from-the-parent"])
+def test_an_added_value_needs_no_trials_for_the_retries_an_earlier_run_left(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, taken: bool
+) -> None:
+    """Leftover retries wait for the added value, so the target needs one more trial than were spent, not one more for each retry."""
+    trainer, launches = _trainer(tmp_path, "3 1 0", "3 2 0", always=True)
+    parent = _experiment(tmp_path, trainer, "grid", 3, fixed_overrides={"y": 0})
+    added = 0 if taken else 5
+
+    def chain(n_trials: int, *choices: int) -> Experiment:
+        child = Phase.model_validate(
+            {
+                "name": "q",
+                "gpu_policy": "none",
+                "inherits": ["p"],
+                "sampler": {"type": "grid"},
+                "n_trials": n_trials,
+                "max_consecutive_failures": 3,
+                "search_space": {"y": {"type": "categorical", "choices": list(choices)}},
+            }
+        )
+        return parent.model_copy(update={"phases": [*parent.phases, child]})
+
+    run_experiment(chain(30, 1, 2, 4))
+    before = _launched(launches)
+    spent = sum(launch.startswith("3 ") for launch in before) - 1
+    grown = chain(spent + 1, 1, 2, 4, added)
+    caplog.set_level(logging.INFO)
+    run_experiment(grown, dry_run=True)
+    assert "rerun" not in plan_total(caplog)
+
+    winner = run_experiment(grown)["q"]
+
+    assert _launched(launches)[len(before) :] == ([] if taken else ["3 5 0"])
+    assert winner.params == {"y": 0 if taken else 4}
+
+
 def test_a_value_added_after_an_accepted_timeout_trains(tmp_path: Path) -> None:
     """The timed-out result was accepted for the grid it had, so the same config replays it and a larger grid continues."""
     trainer, launches = _trainer(tmp_path, "1 0 0", always=True, seconds=1.0)

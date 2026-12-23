@@ -50,10 +50,10 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _record_recovery_boundary,
-    _rerun_slots,
     _retire_partial_decision,
     _standing_abort,
     _trainer_finished,
+    _trials_before_undrawn,
     _validate_environment_cohort,
 )
 from phasesweep.engine.trial import EnvironmentIdentity
@@ -217,8 +217,8 @@ def _draws_left(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
     :return int: The new draws.
     """
-    owed = len(_finished_trials(trials)) + len(_rerun_slots(trials, None))
-    return min(max(0, _trial_target(phase, trials) - owed), _undrawn_cells(phase, trials))
+    left = max(0, _trial_target(phase, trials) - _trials_before_undrawn(trials, phase))
+    return min(left, _undrawn_cells(phase, trials))
 
 
 def take_winner(
