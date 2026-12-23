@@ -140,15 +140,15 @@ class ProcessResult:
 class _LaunchDeadlineExpired(Exception):
     """The launch deadline expired before the trainer payload was delivered."""
 
-    def __init__(self, *, cleanup_confirmed: bool = True, pid: int = -1) -> None:
-        """Record the cleanup already done for the aborted supervisor.
+    def __init__(self, pid: int) -> None:
+        """Name the process the launch reports, whose group the launch aborts.
 
-        :param bool cleanup_confirmed: Whether the aborted supervisor's group is confirmed gone.
-        :param int pid: PID of the aborted supervisor, or ``-1`` when unknown.
+        :param int pid: PID of the trainer's supervisor, or of its guardian before that is known.
         """
         super().__init__()
-        self.cleanup_confirmed = cleanup_confirmed
         self.pid = pid
+        #: Whether the aborted group is confirmed gone.
+        self.cleanup_confirmed = False
 
 
 def _write_process_identity(path: Path, identity: StaleProcessIdentity) -> None:
@@ -372,7 +372,7 @@ def _write_all(
             not fd_ready(fd, timeout=deadline - time.monotonic(), write=True)
             or time.monotonic() >= deadline
         ):
-            raise _LaunchDeadlineExpired(pid=pid)
+            raise _LaunchDeadlineExpired(pid)
         try:
             written = os.write(fd, view)
         except BlockingIOError:
@@ -445,7 +445,7 @@ def _spawn_blocked_supervisor(
             else None
         )
         if ready_tag is None and deadline is not None and time.monotonic() >= deadline:
-            raise _LaunchDeadlineExpired(pid=proc.pid)
+            raise _LaunchDeadlineExpired(proc.pid)
         if ready_tag != _supervisor._READY_TAG:
             raise RuntimeError(_SUPERVISOR_SILENT)
         # The status pipe can carry an exit tag before readiness, but the readiness tag
@@ -584,7 +584,7 @@ def run_supervised(
             _write_process_identity(identity_path, identity)
             if deadline is not None and time.monotonic() >= deadline:
                 # No payload was delivered; abort the blocked supervisor before execution.
-                raise _LaunchDeadlineExpired(pid=pgid)
+                raise _LaunchDeadlineExpired(pgid)
             # Deliver the trainer payload only after _write_process_identity commits.
             _write_all(
                 ack_write,
@@ -601,20 +601,18 @@ def run_supervised(
             os.close(status_read)
             status_read = None
         cleanup_confirmed = exc.cleanup_confirmed
-        pid = exc.pid
         return_code = -9
         if proc is not None:
             # Raised at the pre-payload recheck or while the payload is written:
             # the supervisor is still blocked on its ack pipe; kill and reap it here.
             cleanup_confirmed = _kill_group(proc, pgid)
-            pid = pgid if pgid is not None else proc.pid
             return_code = _guardian_return_code(proc)
         if cleanup_confirmed:
             _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by="not_started")
         return ProcessResult(
             return_code=return_code,
             timed_out=True,
-            pid=pid,
+            pid=exc.pid,
             duration_seconds=time.monotonic() - started,
             failure_reason=f"{timeout_reason} before the trainer started",
             cleanup_confirmed=cleanup_confirmed,
