@@ -400,6 +400,25 @@ def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
     )
 
 
+#: Where the reason each trial failed is, which can quote a path. A run that launches no trial logs
+#: none of them, and one that launches the rest of a phase logs only its own.
+_TRIALS_SAY_WHY = "`phasesweep status CONFIG --trials` shows each trial's value or failure."
+
+
+def _failed_trials_wording(error: PhaseSweepError, _run_id: str) -> str:
+    """Give the engine's own text for a phase without a winner, and where its failures are.
+
+    :param PhaseSweepError error: The refusal; a phase that launched no trial has the failure its
+        recorded trials gave as its cause.
+    :param str _run_id: Unused; see :data:`_TRIALS_SAY_WHY`.
+    :return str: The remediation.
+    """
+    failed = isinstance(error, PhaseTrialsFailedError) or isinstance(
+        error.__cause__, PhaseTrialsFailedError
+    )
+    return f"{error} {_TRIALS_SAY_WHY}" if failed else str(error)
+
+
 def _stopped_phase_wording(error: PhaseSweepError, run_id: str) -> str:
     """Give the engine's own text for a phase that stopped, without an error that can name a path.
 
@@ -408,7 +427,7 @@ def _stopped_phase_wording(error: PhaseSweepError, run_id: str) -> str:
     :return str: The remediation.
     """
     path_free = error.path_free if isinstance(error, PhaseAbortRefusedError) else None
-    return str(error) if path_free is None else _with_log(path_free, run_id)
+    return f"{error} {_TRIALS_SAY_WHY}" if path_free is None else _with_log(path_free, run_id)
 
 
 def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
@@ -522,9 +541,11 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),
     _Route(AmbientCudaVisibilityError, "launch_environment_invalid", _environment_wording),
     _Route(GpuConfigurationError, "launch_environment_invalid", _environment_wording),
-    _Route(PhaseTrialsFailedError, "trials_failed", _forwarded),
+    _Route(PhaseTrialsFailedError, "trials_failed", _failed_trials_wording),
     _Route(PhaseTrialsInfeasibleError, "trials_infeasible", _forwarded),
-    _Route(ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _forwarded),
+    _Route(
+        ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _failed_trials_wording
+    ),
     _Route(PhaseSweepError, "run_stopped", _stopped_run_wording),
 )
 

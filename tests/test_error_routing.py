@@ -12,7 +12,8 @@ import pytest
 
 import phasesweep
 from phasesweep import run_experiment
-from phasesweep.config.models import ExecutionContext
+from phasesweep.config.models import ExecutionContext, Phase
+from phasesweep.config.search import Sampler
 from phasesweep.engine.attempts import (
     _preflight_active_attempts,
     _PreflightCleanupReport,
@@ -306,7 +307,7 @@ def test_every_failure_code_is_worded_without_the_message_of_an_error_that_can_n
         )
         assert failure["code"] == code, error_type.__name__
         if error_type in _FORWARDED:
-            assert failure["remediation"] == leak
+            assert str(failure["remediation"]).startswith(leak)
             continue
         assert str(tmp_path) not in str(failure) and "secret_lr" not in str(failure), error_type
         texts.setdefault(code, set()).add(failure["remediation"])
@@ -367,6 +368,44 @@ def test_a_phase_that_stopped_on_an_error_points_at_the_log_instead_of_quoting_i
     assert failure["remediation"] == (
         f"Phase 'p' stopped: trial 1 stopped on an error. {_LOG_SAYS_WHY}"
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("ended", ["all-trials", "streak"])
+def test_a_phase_whose_trials_failed_says_where_their_reasons_are(
+    tmp_path: Path, ended: str
+) -> None:
+    """The run whose trials failed and the next one, which launches none and so logs no reason, both name the command that shows them; no payload carries a trainer's own text."""
+    experiment = make_experiment(
+        persistent=tmp_path,
+        phases=[
+            Phase(
+                name="p",
+                n_trials=2,
+                max_consecutive_failures=1 if ended == "streak" else 5,
+                sampler=Sampler(type="random", seed=0),
+                gpu_policy="none",
+            )
+        ],
+        trial_command="exit 3",
+        execution=ExecutionContext(cwd=str(tmp_path)),
+    )
+    codes: list[object] = []
+    for _run in range(2):
+        with pytest.raises(PhaseSweepError) as raised:
+            run_experiment(experiment)
+        failure = terminal_failure_payload(
+            raised.value, run_id="r0", stage="execution", cleanup_confirmed=True
+        )
+        assert failure["remediation"] == (
+            f"{raised.value} `phasesweep status CONFIG --trials` shows each trial's value or "
+            "failure."
+        )
+        codes.append(failure["code"])
+    assert codes == [
+        "trials_failed",
+        "trial_target_refused" if ended == "streak" else "replay_without_feasible_trial",
+    ]
 
 
 def _other_format_evidence() -> TrialEvidenceMissingError:
