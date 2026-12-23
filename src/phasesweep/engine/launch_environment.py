@@ -52,11 +52,18 @@ from phasesweep.engine.trial import (
     unset_listed_sentence,
 )
 from phasesweep.engine.trial_dirs import ProducingAttempt
-from phasesweep.errors import NEW_PHASE_STEP, OperatorAction, restore_or_new_phase
+from phasesweep.errors import OperatorAction
 from phasesweep.runtime.json import json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
 log = logging.getLogger(__name__)
+
+#: The step for trials that ran under another environment, or under more than one: a variable the
+#: config passes through is not compared, so listing it continues the study without retraining.
+_CHANGED_ENVIRONMENT_STEP = (
+    "List each changed variable in `execution.passthrough_env` if its value cannot change "
+    "results, otherwise give the phase a new `name`."
+)
 
 
 def _environment_entries(old: Mapping[str, str], new: Mapping[str, str]) -> dict[str, str]:
@@ -390,8 +397,8 @@ def _validate_environment_cohort(
             if not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
         ]
     if len(recorded) > 1 or (launching and elsewhere):
-        # A name tracked for only some trials cannot be restored by listing or unlisting it.
-        # Either choice would still disagree with one of the recorded environments.
+        # No environment fits trials that disagree among themselves, so this names only where they
+        # differ.
         if len(recorded) > 1 and mappings:
             first, *others = (current.comparable(values) for values in mappings.values())
             mixed = sorted(
@@ -403,7 +410,7 @@ def _validate_environment_cohort(
                     f"The recorded trials of phase {phase.name!r} ran under more than one "
                     f"trainer environment; they differ in {names}.",
                     action=OperatorAction.FIX_CONFIG,
-                    remediation=NEW_PHASE_STEP,
+                    remediation=_CHANGED_ENVIRONMENT_STEP,
                 )
         # A launch records a trial's environment beside its digest, so a digest that differs has
         # a mapping that says where.
@@ -413,7 +420,7 @@ def _validate_environment_cohort(
             f"The recorded trials of phase {phase.name!r} ran under another trainer environment. "
             f"{change}",
             action=OperatorAction.FIX_CONFIG,
-            remediation=restore_or_new_phase("that environment"),
+            remediation=_CHANGED_ENVIRONMENT_STEP,
         )
 
 

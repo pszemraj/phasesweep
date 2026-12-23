@@ -252,7 +252,7 @@ def test_grown_grid_reuses_a_later_donor_between_parallel_launches(
 def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling: bool
 ) -> None:
-    """An unchanged TZ logged by only some trials needs pass-through to continue the grid."""
+    """A TZ recorded by only some trials refuses the grid with the step that continues it: listing TZ as passed through."""
     monkeypatch.setenv("TZ", "UTC")
     trainer, launches = _trainer(tmp_path)
     pinned = ExecutionContext(inherit_env=["TZ"])
@@ -269,7 +269,10 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
     for dry in (True, False):
         with pytest.raises(StudyFingerprintMismatchError, match="they differ in `TZ`") as refusal:
             run_experiment(target.model_copy(update={"execution": pinned}), dry_run=dry)
-        assert refusal.value.remediation == "Train the phase again under a new `name`."
+        assert refusal.value.remediation == (
+            "List each changed variable in `execution.passthrough_env` if its value cannot change "
+            "results, otherwise give the phase a new `name`."
+        )
         assert _launches(launches) == 2
 
     fixed = target.model_copy(update={"execution": passed})

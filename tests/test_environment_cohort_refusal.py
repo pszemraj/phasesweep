@@ -77,7 +77,8 @@ _AMBIENT = {
 #: The shell's own ``PATH``, which a case that launches a real trainer needs to find ``python``.
 _REAL_PATH = os.environ.get("PATH", "")
 _FIX = (
-    "Restore that environment to continue this study, or train the phase again under a new `name`."
+    "List each changed variable in `execution.passthrough_env` if its value cannot change "
+    "results, otherwise give the phase a new `name`."
 )
 
 
