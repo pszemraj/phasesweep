@@ -125,7 +125,7 @@ gates:
     tags: [dataset_revision]
 ```
 
-Set at least one nonempty namespace. PhaseSweep polls an unfinished run every `poll_seconds` and names its last state on timeout. The budget includes worker startup and reserves the final `min(5, timeout_seconds / 2)` seconds to report the result. A finished first attempt missing required evidence fails immediately and names the missing and available keys. The first managed attempt in a phase missing the objective also logs a hint to use the supplied run. Accepted evidence preserves the selected value, step, timestamp, run identity, and required metadata locally.
+Set at least one nonempty namespace. PhaseSweep polls an unfinished run every `poll_seconds` and names its last state on timeout. The budget includes worker startup and reserves the final `min(5, timeout_seconds / 2)` seconds to report the result. A finished first attempt missing required evidence fails immediately and names the missing and available keys. Accepted evidence preserves the selected value, step, timestamp, run identity, and required metadata locally.
 
 A checkpoint retry's first step for each metric replaces earlier history at and above that step. With sparse evaluations, the kept prefix can extend beyond the checkpoint. A gate reads the merged metric history, and an omitted param or tag can come from the newest earlier run that logged it. A constraint can also use an earlier metric the retry omits.
 
@@ -153,7 +153,7 @@ A bound attempt gets an immediate upload after its terminal outcome and confirme
 
 An unanswered search or upload stops the batch pass. Individual attempt uploads have their own operation timeout and can still run. Uncertain worker cleanup blocks new launches. Interruptions and failed uploads keep records pending without changing accepted scores or winners, so MLflow can show a run as `RUNNING` until delivery succeeds.
 
-The console summarizes delivery and names `phasesweep sync-tracking` while results are pending. CLI `status` counts `tracking_delivery` across generations and [MCP status](mcp.md#reading-status-responses) scopes it to one run. The count includes saved uploads, unconfirmed creations, and missing summary bindings or records. If publication preceded a crash, the next pass can rebuild missing records even after later publications. A rebuilt generation with no terminal record ends its runs `KILLED`.
+When a run ends with results pending, the console counts them and names `phasesweep sync-tracking`. CLI `status` counts `tracking_delivery` across generations and [MCP status](mcp.md#reading-status-responses) scopes it to one run. The count includes saved uploads, unconfirmed creations, and missing summary bindings or records. If publication preceded a crash, the next pass can rebuild missing records even after later publications. A rebuilt generation with no terminal record ends its runs `KILLED`.
 
 ```bash
 phasesweep sync-tracking mlflow.yaml
