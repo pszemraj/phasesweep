@@ -21,10 +21,11 @@ from phasesweep import run_experiment
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import _claim_study_artifact_root
+from phasesweep.engine.errors import COPY_SHARES_TEXT
 from phasesweep.engine.fingerprints import _execution_identity
 from phasesweep.engine.ledger import claim_ledger, open_existing_studies, validate_ledger
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
-from phasesweep.errors import FRESH_STUDY, NEW_STUDY_STEP
+from phasesweep.errors import FRESH_STUDY
 from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore, handle_in_tree
@@ -49,6 +50,7 @@ from tests.recovery_helpers import PhasesweepRuns, recover_run_cli
 #: Raises the depth phase's budget by one trial over the config's two.
 _TOP_UP = ("--set", "phases[depth].n_trials=3")
 
+_CONTINUES_THERE = "While that tree stands, the sweep continues only there."
 _RESTORE = f"Restore the recorded value(s) to continue this study, or {FRESH_STUDY}."
 
 
@@ -205,11 +207,16 @@ def _copy_refusal(copy: Path, original: Path, shared: str) -> str:
     :param Path copy: The copy's project directory.
     :param Path original: The original's project directory.
     :param str shared: What the copy shares with it, as the refusal names it.
-    :return str: The refusal and its step, as :func:`_refused` collapses them.
+    :return str: The refusal, as :func:`_refused` collapses it.
     """
+    goes_on = (
+        "This copy can run once that sweep ends."
+        if shared == "running trainers"
+        else _CONTINUES_THERE
+    )
     return (
         f"Artifact root '{copy / 'runs' / 't'}' is a copy of '{original / 'runs' / 't'}', "
-        f"which still stands, and shares its {shared}. fix: {NEW_STUDY_STEP}"
+        f"which still stands, and shares its {shared}. {goes_on}"
     )
 
 
@@ -334,7 +341,7 @@ def test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy(
     else:
         assert (
             f"ran in artifact root '{new / 'runs' / 't'}', "
-            f"but this config uses '{copy / 'runs' / 't'}'. fix: {NEW_STUDY_STEP}"
+            f"but this config uses '{copy / 'runs' / 't'}'. {_CONTINUES_THERE}"
         ) in refused
     assert _bound_root(copy) == str(old / "runs" / "t")
 
@@ -513,7 +520,7 @@ def test_a_project_renamed_aside_keeps_its_journal_when_a_new_one_takes_its_old_
         assert _bound_root(archived) == str(archived / "runs" / "t")
     else:
         refused = _refused(resumed)
-        assert f"fix: {NEW_STUDY_STEP}" in refused
+        assert _copy_refusal(archived, old, "journal") in refused
         assert "COMPLETE" not in refused and "storage: journal://" not in refused
 
 
@@ -598,7 +605,7 @@ def test_a_copy_of_a_running_sweep_with_its_journal_outside_its_tree_is_sent_bac
     kept = _ok(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
 
     refusal = _copy_refusal(copy, original, "journal")
-    assert f"# {refusal.replace(' fix: ', ' # fix: ')}" in status
+    assert f"# {refusal}" in status
     assert "No run is active" not in status and "phasesweep run" not in status
     for result in during:
         assert result.returncode == 1, result.args
@@ -827,7 +834,7 @@ def test_a_copy_is_refused_while_a_trainer_of_its_killed_original_runs(
     resumed = _ok(_phasesweep(original, "run", "experiment.yaml"))
 
     refusal = _copy_refusal(copy, original, "running trainers")
-    assert f"# {refusal.replace(' fix: ', ' # fix: ')}" in status
+    assert f"# {refusal}" in status
     assert "No run is active" not in status
     assert f"a launch would be refused: {refusal}" in validated
     assert "allow_concurrent_sweeps" not in validated
@@ -891,7 +898,7 @@ def test_a_launch_through_a_copys_catalog_gets_the_copy_refusal_while_its_origin
 
     assert str(refused.value) == (
         "This experiment's artifact tree is a copy of another project's, which still stands, and "
-        f"shares its {shared}. Ask the user to set a new `experiment` name."
+        f"shares its {COPY_SHARES_TEXT['trainers' if shared == 'running trainers' else 'journal']}"
     )
     assert launched == ([], set())
 

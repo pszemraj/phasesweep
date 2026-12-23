@@ -312,7 +312,7 @@ A copy with its own experiment lock, an internal journal and no MLflow records c
 | --- | --- |
 | A sweep or one of its trainers is still running there | Wait before writing to the copy. With a separate lock and an internal journal or in-memory storage, a temporary refusal exits 75. |
 | A hard-linked backup shares the experiment lock | Continue in the original or make a copy of the idle project without hard links. |
-| The journal is outside the tree, even if copied alongside it | Continue in the original or use a fresh experiment name. Stopping the original does not remove this refusal (exit 1). |
+| The journal is outside the tree, even if copied alongside it | Continue in the original. A fresh experiment name starts a separate sweep, which trains every trial again. Stopping the original does not remove this refusal (exit 1). |
 | The copy holds MLflow records that identify the original's runs | Continue in the original, or move the original tree away before promoting the backup. Otherwise delivery could change the original runs. |
 
 The check precedes the sweep guard and any wait on a shared journal lock. It applies to `run`, confirmed `prune`, `sync-tracking`, MCP launch and [MCP recovery](mcp.md#run-state-and-recovery), even if the config no longer lists the original phases. `validate`, `run --dry-run` and `status` report the conflict. An external journal also blocks a prune preview. `status` and `show-winners` can still read the copy's results.

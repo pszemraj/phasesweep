@@ -1,5 +1,6 @@
 """Operator remediation for mixed refusals and uncertain attempt cleanup, and the agent's failure codes."""
 
+import contextlib
 import importlib
 import os
 import pkgutil
@@ -39,6 +40,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _validate_objective_provenance
 from phasesweep.engine.guards import _raise_collected_errors
+from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.engine.prune import PruneRefusedError
 from phasesweep.errors import (
@@ -178,17 +180,19 @@ def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) ->
         ("lock", "experiment lock"),
         ("journal", "journal"),
         ("mlflow_runs", "MLflow runs"),
+        ("trainers", "running trainers"),
     ],
-    ids=["hard-linked-lock", "journal", "mlflow-records"],
+    ids=["hard-linked-lock", "journal", "mlflow-records", "running-sweep"],
 )
 def test_a_refused_copy_names_what_it_shares_with_the_standing_project(
     tmp_path: Path, shares: str, named: str
 ) -> None:
-    """A copy of a standing project is refused for as long as that project stands, and the agent is told it is a copy and what both would write, with no path and no claim that a key changed."""
+    """A copy of a standing project is refused, and the agent is told what both would write and where the sweep continues, or that the same launch works once the original's sweep ends, with no path and no new `experiment` name, which would train every finished trial again."""
     storage = (
         f"journal:///{tmp_path / 'shared' / 'study.journal'}" if shares == "journal" else "auto"
     )
-    run_experiment(make_experiment(workdir=tmp_path / "proj", storage=storage, n_trials=1))
+    original = make_experiment(workdir=tmp_path / "proj", storage=storage, n_trials=1)
+    run_experiment(original)
     copy_function = os.link if shares == "lock" else shutil.copy2
     shutil.copytree(tmp_path / "proj", tmp_path / "copy", copy_function=copy_function)
     copy = make_experiment(workdir=tmp_path / "copy", storage=storage, n_trials=1)
@@ -196,17 +200,27 @@ def test_a_refused_copy_names_what_it_shares_with_the_standing_project(
         # The record a tree's first MLflow run follows; the copy carries the original's.
         tracking_root(copy).mkdir(parents=True)
         (tracking_root(copy) / SOURCE_FILE).write_text("{}", encoding="utf-8")
-    with pytest.raises(ArtifactRootConflictError) as refused:
+    running = _experiment_lock(original) if shares == "trainers" else contextlib.nullcontext()
+    with running, pytest.raises(ArtifactRootConflictError) as refused:
         run_experiment(copy)
 
     failure = terminal_failure_payload(
         refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    assert refused.value.copy_shares == shares
-    assert (failure["code"], failure["retryable"]) == ("artifact_root_conflict", False)
+    goes_on = (
+        "This copy can run once that sweep ends."
+        if shares == "trainers"
+        else "While that tree stands, the sweep continues only there."
+    )
+    shared = f"which still stands, and shares its {named}. {goes_on}"
+    assert (refused.value.copy_shares, refused.value.remediation) == (shares, None)
+    assert str(refused.value).endswith(shared)
+    assert (failure["code"], failure["retryable"]) == (
+        "artifact_root_conflict",
+        shares == "trainers",
+    )
     assert failure["remediation"] == (
-        "This experiment's artifact tree is a copy of another project's, which still stands, and "
-        f"shares its {named}. Ask the user to set a new `experiment` name."
+        f"This experiment's artifact tree is a copy of another project's, {shared}"
     )
 
 

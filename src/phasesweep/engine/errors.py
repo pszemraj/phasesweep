@@ -65,6 +65,18 @@ class StudySchemaMismatchError(PhaseSweepError):
 #: original's MLflow runs its tracking records name, or the same experiment lock.
 CopyShares: TypeAlias = Literal["trainers", "journal", "mlflow_runs", "lock"]
 
+#: Ends the refusal of a tree or study that a standing tree elsewhere owns.
+CONTINUES_THERE = "While that tree stands, the sweep continues only there."
+
+#: How a refused copy's text ends, after "shares its": what it shares and where or when the
+#: sweep goes on. A new `experiment` name is no step, since it trains every finished trial again.
+COPY_SHARES_TEXT: dict[CopyShares, str] = {
+    "trainers": "running trainers. This copy can run once that sweep ends.",
+    "journal": f"journal. {CONTINUES_THERE}",
+    "mlflow_runs": f"MLflow runs. {CONTINUES_THERE}",
+    "lock": f"experiment lock. {CONTINUES_THERE}",
+}
+
 
 class ArtifactRootConflictError(PhaseSweepError):
     """A study or artifact tree names a different owner or format."""

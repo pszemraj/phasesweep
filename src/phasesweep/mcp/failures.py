@@ -10,10 +10,10 @@ from typing import Literal, NamedTuple, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from phasesweep.engine.errors import (
+    COPY_SHARES_TEXT,
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
     ConcurrentSweepError,
-    CopyShares,
     ExperimentLockBusyError,
     IncompleteJournalRecordError,
     LaunchEnvironmentError,
@@ -238,15 +238,6 @@ def _with_users_step(fact: str, error: PhaseSweepError) -> str:
     return f"{fact} Ask the user to {step[0].lower()}{step[1:]}"
 
 
-#: What a copy of a standing tree shares with its original, as the refusal names it.
-_SHARED_WITH_ORIGINAL: dict[CopyShares, str] = {
-    "trainers": "running trainers",
-    "journal": "journal",
-    "mlflow_runs": "MLflow runs",
-    "lock": "experiment lock",
-}
-
-
 def copy_wording(error: ArtifactRootConflictError) -> str | None:
     """Tell the agent, with no path, that the entry's tree is a copy of a standing project.
 
@@ -258,10 +249,9 @@ def copy_wording(error: ArtifactRootConflictError) -> str | None:
     """
     if error.copy_shares is None:
         return None
-    return _with_users_step(
+    return (
         "This experiment's artifact tree is a copy of another project's, which still stands, and "
-        f"shares its {_SHARED_WITH_ORIGINAL[error.copy_shares]}.",
-        error,
+        f"shares its {COPY_SHARES_TEXT[error.copy_shares]}"
     )
 
 

@@ -13,6 +13,8 @@ import optuna
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
+    CONTINUES_THERE,
+    COPY_SHARES_TEXT,
     ArtifactRootConflictError,
     CopyShares,
     PublishedStudyMissingError,
@@ -30,7 +32,6 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.publication import published_trial_ref, usable_publication
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.errors import (
-    NEW_STUDY_STEP,
     OTHER_FORMAT_STEP,
     OperatorAction,
     restore_or_new_study,
@@ -53,14 +54,6 @@ from phasesweep.runtime.json import (
 
 log = logging.getLogger(__name__)
 
-#: What a refused copy shares with its original, as its refusal names it.
-_SHARED_WITH_ORIGINAL: dict[CopyShares, str] = {
-    "lock": "experiment lock",
-    "trainers": "running trainers",
-    "journal": "journal",
-    "mlflow_runs": "MLflow runs",
-}
-
 
 def _copy_conflict(
     offered: str,
@@ -75,13 +68,12 @@ def _copy_conflict(
     :param str original: The root it was copied from.
     :param CopyShares shares: What a write from the copy would reach.
     :param OperatorAction action: The refusal's action, defaults to a config change.
-    :return ArtifactRootConflictError: The refusal. A new experiment touches neither tree.
+    :return ArtifactRootConflictError: The refusal, which says where or when the sweep goes on.
     """
     return ArtifactRootConflictError(
         f"Artifact root {offered!r} is a copy of {original!r}, which still stands, and shares "
-        f"its {_SHARED_WITH_ORIGINAL[shares]}.",
+        f"its {COPY_SHARES_TEXT[shares]}",
         action=action,
-        remediation=NEW_STUDY_STEP,
         copy_shares=shares,
     )
 
@@ -638,7 +630,7 @@ def _check_study_artifact_root(
     trees claim one ledger. A bound tree is then a copy whose original moved away and
     recorded its new root, or a project sharing an explicit journal with another that
     recorded this study first; restoring this config would still run the trainer from here,
-    so only another experiment name goes on from here. An unbound one is a config whose
+    so its finished trials go on only from the recorded root. An unbound one is a config whose
     ``workdir`` changed, since the study was found by its ``experiment``.
 
     :param optuna.Study study: Phase study whose recorded root is checked.
@@ -664,9 +656,9 @@ def _check_study_artifact_root(
         return "moved"
     raise ArtifactRootConflictError(
         f"Study {study.study_name!r} ran in artifact root {recorded!r}, but this config uses "
-        f"{offered!r}.",
+        f"{offered!r}.{f' {CONTINUES_THERE}' if bound else ''}",
         action=OperatorAction.FIX_CONFIG,
-        remediation=NEW_STUDY_STEP if bound else restore_or_new_study("the `workdir`"),
+        remediation=None if bound else restore_or_new_study("the `workdir`"),
         copy_shares="journal" if bound else None,
     )
 
