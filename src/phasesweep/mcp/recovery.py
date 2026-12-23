@@ -356,7 +356,7 @@ def recover_run(
             if tally is not None:
                 from phasesweep.tracking.publication import report_delivery
 
-                report_delivery(config, run_id, tally, recovering=True)
+                report_delivery(config)
     except RunRecoveryError:
         raise
     except (PhaseSweepError, OSError) as exc:

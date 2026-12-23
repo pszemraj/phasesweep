@@ -98,7 +98,6 @@ def test_unsent_mirror_keeps_the_result_and_pending_delivery_for_a_later_sync(
     counts = publication.delivery_counts(experiment)
     assert counts.pending > 0
     assert str(failure) in caplog.text
-    assert session.NO_ANSWER_STEP not in caplog.text
     with pytest.raises(WorkerPreparationError) as caught:
         publication.sync_tracking(experiment)
     assert caught.value is failure
@@ -756,7 +755,7 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     older_attempt = read_record(older_binding)["attempt_id"]
     broken = session.delivery_record_path(experiment, "older", f"attempt-{older_attempt}")
     write_record(broken, {**read_record(broken), "state": "garbage"})
-    with pytest.raises(ValueError, match=f"{broken} has a malformed 'state'"):
+    with pytest.raises(ValueError, match=f"{broken} is damaged"):
         publication._read_delivery(broken)
     (newer_binding,) = session.attempt_tracking_records(experiment, BINDING_FILE, "newer")
     name = f"attempt-{read_record(newer_binding)['attempt_id']}"
@@ -783,11 +782,8 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     pending.write_text("{}", encoding="utf-8")
     counts = publication.delivery_counts(reopened, "newer")
     assert (counts.pending, counts.delivered) == (1, 3)
-    with pytest.raises(
-        TrackingSyncRefusedError, match="Could not reconcile local MLflow creation record"
-    ) as refused:
+    with pytest.raises(TrackingSyncRefusedError, match=f"{pending} is damaged"):
         publication.sync_tracking(reopened, "newer")
-    assert str(pending) in str(refused.value)
     assert pending.read_text(encoding="utf-8") == "{}"
 
 
@@ -921,9 +917,7 @@ def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
     ledger = validate_ledger(experiment)
     uploads.clear()
     if caller == "own-run":
-        tally = DeliveryTally()
-        publication.deliver_ended_generations(experiment, ledger, generation, tally)
-        assert tally.delivered == 0
+        publication.deliver_ended_generations(experiment, ledger, generation, DeliveryTally())
         assert not record.exists()
         assert uploads == []
         return
@@ -941,11 +935,10 @@ def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
         assert uploads == []
     else:
         if caller == "recover-run":
-            tally = DeliveryTally()
             publication.deliver_ended_generations(
-                experiment, ledger, generation, tally, recovering=True
+                experiment, ledger, generation, DeliveryTally(), recovering=True
             )
-            assert tally.delivered == 1
+            assert generation_finish_statuses(uploads) == [(generation, "KILLED")]
             assert publication.delivery_counts(experiment).pending == 0
         else:
             # A finished attempt's accepted outcome was delivered before the kill.

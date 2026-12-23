@@ -57,7 +57,7 @@ from tests.tracking_helpers import (
     signal_when_uploads_start,
 )
 
-_PENDING_STEP = f"results are saved locally. Send them with {SYNC_TRACKING_STEP}."
+_PENDING_STEP = f"{SYNC_TRACKING_STEP} retries them."
 
 
 @pytest.mark.integration
@@ -99,13 +99,7 @@ def test_pending_mlflow_uploads_get_final_closeout_without_failing_publication(
     final = records[-1]
     assert final.levelno == logging.WARNING
     message = final.getMessage()
-    refused = (
-        " MLflow refused 6 records; each cause is in its warning above."
-        if isinstance(failure, OperationRejectedError)
-        and not isinstance(failure, OperationUnavailableError)
-        else ""
-    )
-    assert message == f"MLflow: 6 records pending; {_PENDING_STEP}{refused}"
+    assert message == f"MLflow: 6 results pending; {_PENDING_STEP}"
     assert message in (_experiment_dir(experiment) / "run.log").read_text()
 
 
@@ -224,18 +218,15 @@ def test_the_next_run_delivers_an_interrupted_runs_pending_records(
     assert (reports[0].generation_id, sent[2][1]) == sent[2]
     report = [r.getMessage() for r in caplog.records if r.name == REPORT_LOGGER]
     sending = [line for line in report if line.startswith("MLflow: sending")]
-    assert sending[0] == "MLflow: sending 2 records left pending by earlier runs."
-    assert len(sending) == 2 and re.fullmatch(r"MLflow: sending \d+ records?\.", sending[1])
-    assert report.index(sending[1]) < report.index(
-        "MLflow: delivered 2 records left pending by earlier runs."
-    )
+    assert sending[0] == "MLflow: sending 2 results."
+    assert len(sending) == 2 and re.fullmatch(r"MLflow: sending \d+ results?\.", sending[1])
     # Report blocks, so the console wraps them to the terminal.
     blocks = [
         r.msg
         for r in caplog.records
         if r.name == REPORT_LOGGER and r.getMessage().startswith("MLflow: ")
     ]
-    assert len(blocks) == 3 and all(isinstance(block, ReportBlock) for block in blocks)
+    assert len(blocks) == 2 and all(isinstance(block, ReportBlock) for block in blocks)
     assert publication.delivery_counts(experiment).pending == 0
     sweep.uploads.clear()
     caplog.clear()
@@ -318,9 +309,9 @@ def test_a_ctrl_c_while_trials_upload_stops_delivery_without_blaming_mlflow(
     assert (len(requests), uploads) == (n_jobs, [])
     counts = publication.delivery_counts(experiment)
     assert (counts.pending, counts.delivered) == (n_jobs + 1, 0)
-    for blame in ("did not answer", "is not ready", "launch refused", "is pending ("):
+    for blame in ("did not answer", "cannot be used", "launch refused", "a result is pending"):
         assert blame not in caplog.text
-    assert f"MLflow: {n_jobs + 1} records pending; {_PENDING_STEP}" in caplog.text
+    assert f"MLflow: {n_jobs + 1} results pending; {_PENDING_STEP}" in caplog.text
 
 
 @pytest.mark.integration
@@ -358,9 +349,9 @@ def test_a_malformed_earlier_record_costs_a_warning_naming_it_and_the_run_trains
     warnings = [
         r.getMessage()
         for r in caplog.records
-        if r.levelno == logging.WARNING and "were not all sent" in r.getMessage()
+        if r.levelno == logging.WARNING and r.getMessage() == f"MLflow: {attempt} is damaged."
     ]
-    assert len(warnings) == 2 and all(str(attempt) in warning for warning in warnings)
+    assert len(warnings) == 2
     assert sweep.generation not in {
         request["binding"]["generation_id"] for request in sweep.uploads
     }
@@ -398,7 +389,7 @@ def test_a_run_refused_before_its_target_check_never_waits_on_the_tracker(
     assert requests == []
     assert read_record(sweep.summary)["state"] == "pending"
     assert "MLflow: sending" not in caplog.text
-    assert f"MLflow: 2 records pending (2 from earlier runs); {_PENDING_STEP}" in caplog.text
+    assert f"MLflow: 2 results pending; {_PENDING_STEP}" in caplog.text
     run_experiment(experiment)
     assert sweep.summaries() == ["KILLED"]
 
@@ -426,10 +417,7 @@ def test_a_different_target_sends_nothing_and_the_original_config_delivers(
 
     assert "MLflow at 'http://moved:5000' does not hold run " in str(refused.value)
     assert f"recorded at {experiment.mlflow.tracking_uri!r}" in str(refused.value)
-    assert refused.value.remediation is not None
-    assert refused.value.remediation.startswith(
-        f"Set `mlflow.tracking_uri` back to {experiment.mlflow.tracking_uri!r}"
-    )
+    assert refused.value.remediation == "see --new-store in `phasesweep sync-tracking --help`."
     assert sweep.uploads == []
     assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 2}
     assert sweep.summaries() == ["KILLED"]
@@ -458,9 +446,9 @@ def test_sync_tracking_names_what_keeps_its_records_pending(
 
     def failing(request: dict[str, object], **kwargs: object) -> JsonObject:
         if failure == "no-answer":
-            raise TimeoutError("MLflow operation exceeded its deadline.")
+            raise TimeoutError("MLflow did not answer in time.")
         if request["action"] == "publish" and request["name"] == stem:
-            raise OperationRejectedError("MLflow run is deleted; restore it, or its experiment.")
+            raise OperationRejectedError("MLflow run r is deleted.")
         return respond(request, **kwargs)
 
     monkeypatch.setattr(session, "request_operation", failing)
@@ -477,21 +465,19 @@ def test_sync_tracking_names_what_keeps_its_records_pending(
     error = capsys.readouterr().err
     if failure == "no-answer":
         assert error.endswith(
-            "phasesweep: MLflow results are still pending: MLflow tracking target "
-            f"experiment_name={experiment.mlflow.experiment_name!r} at "
-            f"{experiment.mlflow.tracking_uri!r} did not answer within timeout_seconds.\n"
+            "phasesweep: MLflow results are still pending: MLflow at "
+            f"{experiment.mlflow.tracking_uri!r} did not answer within timeout_seconds "
+            f"({experiment.mlflow.timeout_seconds:g} s).\n"
         )
         assert sweep.summaries() == []
     else:
         assert error.endswith(
             "phasesweep: MLflow results are still pending; the warnings above give each cause.\n"
         )
-        assert (
-            f"MLflow: attempt record {stem} of generation {sweep.generation} is pending (MLflow "
-            "run is deleted; restore it, or its experiment)." in caplog.text
-        )
-        [warning] = [line for line in error.splitlines() if "MLflow: attempt record" in line]
-        assert re.fullmatch(r"\d\d:\d\d:\d\d  warning: MLflow: attempt record\b.*", warning)
+        text = "MLflow: a result is pending: MLflow run r is deleted."
+        assert text in caplog.text
+        [warning] = [line for line in error.splitlines() if "a result is pending" in line]
+        assert re.fullmatch(rf"\d\d:\d\d:\d\d  warning: {re.escape(text)}", warning)
         assert sweep.summaries() == ["KILLED"]
 
 
@@ -535,7 +521,7 @@ def test_a_ctrl_c_during_sync_tracking_says_what_stays_pending_and_exits_130(
     )
     counts = publication.delivery_counts(sweep.experiment)
     assert (counts.pending, counts.delivered) == (2, 0)
-    for blame in ("did not answer", "is not ready", "is pending ("):
+    for blame in ("did not answer", "cannot be used", "a result is pending"):
         assert blame not in error
 
 

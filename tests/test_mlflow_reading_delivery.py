@@ -293,14 +293,12 @@ def test_sync_checks_the_target_before_binding_a_summary(
             assert tally.unanswered is not None and "MLflow did not answer" in tally.unanswered
         else:
             match = (
-                "experiment is missing or deleted"
+                "cannot be used: .* This sweep's runs are in MLflow experiment 1"
                 if failure == "missing-selector"
-                else "resolves to experiment 2"
+                else "names MLflow experiment 2, but this sweep's runs are in MLflow experiment 1"
             )
-            with pytest.raises(TrackingTargetUnavailableError, match=match) as refused:
+            with pytest.raises(TrackingTargetUnavailableError, match=match):
                 publication.sync_tracking(other, generation, tally=tally)
-            assert refused.value.remediation is not None
-            assert "mlflow.experiment_id: '1'" in refused.value.remediation
 
     assert actions == ["resolve"]
     assert uploads == []

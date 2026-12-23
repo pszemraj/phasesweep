@@ -505,7 +505,7 @@ def _deliver_run_closeout(
 
     generation_id = generation.generation_id
     if error is not None and not cleanup.cleanup_confirmed:
-        report_delivery(experiment, generation_id, tally)
+        report_delivery(experiment)
         return
     try:
         deliver_closeout(

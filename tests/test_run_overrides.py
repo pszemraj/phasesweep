@@ -144,9 +144,7 @@ def test_sync_tracking_refuses_a_config_without_mlflow_before_looking_for_its_st
     assert invoke_cli_boundary(["sync-tracking", str(path)], monkeypatch) == 1
 
     message = capsys.readouterr().err
-    assert message.startswith(
-        "phasesweep: sync-tracking needs an `mlflow` block, and this config has none.\n"
-    )
+    assert message.startswith("phasesweep: This config has no `mlflow` block.\n")
     assert "No study directory" not in message
 
 
