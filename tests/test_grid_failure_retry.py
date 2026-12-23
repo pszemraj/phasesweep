@@ -443,9 +443,8 @@ def test_seeded_random_preview_distinguishes_extra_member_retries(
     caplog.set_level(logging.INFO)
     run_experiment(experiment, dry_run=True)
     assert "p  would launch 3 trials" in plan_lines(caplog)
-    retry = "up to 1 additional rerun if trials fail"
-    assert f"p  budget allows {retry}" in plan_lines(caplog)
-    assert plan_total(caplog) == f"would launch 3 trials across 1 phase. The budget allows {retry}"
+    assert "p  budget allows up to 1 additional rerun if trials fail" in plan_lines(caplog)
+    assert plan_total(caplog) == "would launch 3 trials across 1 phase"
     assert not calls.exists()
 
     caplog.clear()
@@ -454,10 +453,8 @@ def test_seeded_random_preview_distinguishes_extra_member_retries(
     run_experiment(experiment, dry_run=True)
 
     effective = 3 + failures
-    assert (
-        f"p  target met ({effective} of {effective} trials recorded): would replay its existing result"
-    ) in plan_lines(caplog)
-    assert plan_total(caplog) == "would launch 0 trials across 0 phases (1 other phase replays)"
+    assert f"p  nothing to run, {effective} trials already finished" in plan_lines(caplog)
+    assert plan_total(caplog) == "would launch 0 trials"
     assert len(phase_trials(experiment)) == effective
     assert len(calls.read_text().splitlines()) == effective
     assert winner.repeats is not None
@@ -484,7 +481,7 @@ def test_fixed_seeded_random_preview_bounds_retries_by_the_failure_limit(
     assert "p  would launch 2 trials" in plan_lines(caplog)
     retry = "up to 2 additional reruns if trials fail"
     assert f"p  budget allows {retry}" in plan_lines(caplog)
-    assert plan_total(caplog) == f"would launch 2 trials across 1 phase. The budget allows {retry}"
+    assert plan_total(caplog) == "would launch 2 trials across 1 phase"
 
 
 @pytest.mark.integration

@@ -92,11 +92,15 @@ _LEDGER_REFUSED = (
     "the ledger could not be inspected, and a real run refuses a ledger it cannot read: "
 )
 
-_PLACEHOLDERS = "until 'a' publishes a winner: a_x"
+_PLACEHOLDERS = "until 'a' selects a_x"
 
 _RUNNING_WARNING = (
-    "{name}  warning: the phase has 1 RUNNING attempt; the preview projects recovery before "
-    "planning its trials"
+    "{name}  warning: 1 trial is recorded RUNNING; the next run stops its trainer if still running."
+)
+
+_UNREAD = (
+    "Phase 'g' has a finished trial whose result no run has read yet, so the dry run cannot "
+    "count its trials."
 )
 
 
@@ -243,7 +247,7 @@ def test_finished_phase_previews_a_replay_and_hands_its_child_the_real_winner(
     )
 
     assert _preview(appended, tmp_path, caplog) == [
-        "a  target met (3 of 3 trials recorded): would replay its existing result",
+        "a  nothing to run, 3 trials already finished",
         f"a  study: {study_name(appended, 'a')}",
         "b  would launch 2 trials",
         f"b  study: {addressed}",
@@ -318,7 +322,7 @@ def test_accepted_partial_replay_proves_the_winners_evidence_but_the_preview_lea
     assert source.stat().st_size == len(original)
 
     assert _preview(accepting, tmp_path, caplog)[-1] == (
-        "a  accepted a partial result at 2 of 4 trials: would replay it"
+        "a  nothing to run, accepted a partial result at 2 of 4 trials"
     )
     with pytest.raises(TrialEvidenceMissingError, match="has sha256 .*, but the trial recorded"):
         run_experiment(accepting)
@@ -513,12 +517,11 @@ def test_a_top_up_of_a_changed_phase_is_refused_as_a_changed_study_first(
         tmp_path,
         StudyFingerprintMismatchError,
         rf"Study 't::{changed}(::[0-9a-f]{{16}})?' was created with a different config\. Changed: "
-        rf"phase\.search_space\.{changed}_x\.high: 10 -> 5\. search_space '{changed}_x' dropped "
-        r"high 10; added values alone keep the study and run only the new ones\.$",
+        rf"phase\.search_space\.{changed}_x\.high: 10 -> 5\.$",
     )
     assert isinstance(refusal, StudyFingerprintMismatchError)
     assert refusal.remediation is not None
-    assert refusal.remediation.startswith(f"Put back {changed}_x high 10, or give ")
+    assert refusal.remediation.endswith("or give the phase a new `name`.")
 
 
 @pytest.mark.integration
@@ -538,7 +541,8 @@ def test_repeats_over_a_shared_key_are_refused_as_a_change_of_that_phase_alone(
         r"was created with a different config\. Changed: phase\.repeats: null -> \{[^;]*\}\.$",
     )
 
-    assert "give `b` a new `name`" in str(refusal.remediation)
+    assert "Study 't::b" in str(refusal)
+    assert "give the phase a new `name`" in str(refusal.remediation)
 
 
 @pytest.mark.integration
@@ -563,8 +567,7 @@ def test_a_top_up_under_another_environment_is_refused_for_the_environment_first
         experiment(3),
         tmp_path,
         StudyFingerprintMismatchError,
-        rf"Study '{study_name(experiment(3), 'a')}' ran its trials under a different trainer "
-        r"environment",
+        r"The recorded trials of phase 'a' ran under another trainer environment\. ",
     )
 
 
@@ -702,29 +705,21 @@ def _add_pending_evidence(experiment: Experiment, phase: str) -> None:
     )
 
 
-def test_dry_run_names_the_run_that_recovers_pending_evidence(tmp_path: Path) -> None:
-    """A dry run cannot count a grid whose finished trainer awaits its reading, so it names the run that settles it."""
+def test_dry_run_refuses_to_count_over_a_result_no_run_has_read(tmp_path: Path) -> None:
+    """A dry run cannot count a grid whose finished trainer awaits its reading, and MCP names the recovery that settles it."""
     experiment = _two_cell_grid(tmp_path, 2)
     _record(experiment, "g", _STATE.FAIL, target=2)
     _add_pending_evidence(experiment, "g")
 
-    with pytest.raises(
-        PhaseSweepError, match="completed trainer evidence awaiting recovery"
-    ) as caught:
+    with pytest.raises(PhaseSweepError) as caught:
         run_experiment(_two_cell_grid(tmp_path, 3), dry_run=True)
 
     error = caught.value
     assert error.action is OperatorAction.RUN_RECOVER_RUN
-    advice = error.remediation
-    assert advice == (
-        "Run `phasesweep run` with the same config, without --dry-run, to recover the pending "
-        "trial of `g`."
-    )
-    assert cli_refusal_text(error).count(advice) == 1
+    assert cli_refusal_text(error) == _UNREAD
     failure = mcp_failures.terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    assert advice not in failure["remediation"]
     assert "mcp recover-run" in failure["remediation"]
 
 
@@ -738,7 +733,5 @@ def test_dry_run_during_a_live_read_asks_to_retry_instead_of_starting_a_run(
 
     with _experiment_lock(experiment), pytest.raises(PhaseSweepError) as pending:
         run_experiment(experiment, dry_run=True)
-    assert "the active operation has not read yet" in str(pending.value)
+    assert cli_refusal_text(pending.value) == _UNREAD
     assert pending.value.action is OperatorAction.RETRY
-    assert pending.value.remediation is not None
-    assert "phasesweep status --trials" in pending.value.remediation

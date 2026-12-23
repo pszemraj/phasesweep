@@ -145,7 +145,7 @@ def test_sync_tracking_refuses_a_config_without_mlflow_before_looking_for_its_st
 
     message = capsys.readouterr().err
     assert message.startswith("phasesweep: This config has no `mlflow` block.\n")
-    assert "No study directory" not in message
+    assert "No run has started" not in message
 
 
 @pytest.mark.parametrize("empty_directory", [False, True])
@@ -167,10 +167,8 @@ def test_study_reads_name_the_missing_directory(
         (tmp_path / "absent" / "t").mkdir(parents=True)
     assert invoke_cli_boundary([command, str(path)], monkeypatch) == 1
     message = capsys.readouterr().err
-    assert "phasesweep: No study directory at" in message
-    assert "fix:" in message
-    assert str(tmp_path / "absent" / "t") in message
-    with pytest.raises(StudyStorageUnavailableError, match="No study directory at"):
+    assert message == f"phasesweep: No run has started at {tmp_path / 'absent' / 't'}.\n"
+    with pytest.raises(StudyStorageUnavailableError, match="No run has started at"):
         experiment_status(load_experiment(path))
 
 

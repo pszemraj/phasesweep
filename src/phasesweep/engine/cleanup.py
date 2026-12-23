@@ -33,30 +33,28 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     _unique_trial_outcomes,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.errors import (
+    OperatorAction,
+    PhaseSweepError,
+    ProcessCleanupUncertainError,
+    as_sentence,
+)
 
 _RUNNING = optuna.trial.TrialState.RUNNING
 
 
-def unread_result_refusal(phase_name: str, *, command: str, unable: str) -> PhaseSweepError:
-    """Refuse a read-only plan while the active operation has yet to read a finished trainer's result.
-
-    The operation in progress records it, so the step is to rerun the same command, not to
-    start the run that would recover it.
+def unread_result_refusal(phase_name: str, unable: str, *, active: bool) -> PhaseSweepError:
+    """Refuse a read-only plan over a finished trainer whose result no run has read yet.
 
     :param str phase_name: Phase holding the trial.
-    :param str command: The refused command as the step names it, such as ``the dry run``.
     :param str unable: What the command cannot do without that result.
-    :return PhaseSweepError: The refusal, whose action retries the command unchanged.
+    :param bool active: Whether another operation holds the experiment's lock. It reads the
+        result itself, so the same command then works unchanged.
+    :return PhaseSweepError: The refusal.
     """
     return PhaseSweepError(
-        f"Phase {phase_name!r} has a trial whose training finished and whose result the active "
-        f"operation has not read yet, so {command} {unable}.",
-        action=OperatorAction.RETRY,
-        remediation=(
-            f"Run {command} again once the active run has recorded that trial's result, which "
-            "`phasesweep status --trials` with the same config shows."
-        ),
+        f"Phase {phase_name!r} has a finished trial whose result no run has read yet, so {unable}.",
+        action=OperatorAction.RETRY if active else OperatorAction.RUN_RECOVER_RUN,
     )
 
 
@@ -145,7 +143,7 @@ def _recover_study_trials(
         uncertain = {trial.number for trial in _cleanup_uncertain_trials(study, trials)}
     except Exception as exc:
         raise ProcessCleanupUncertainError(
-            f"Could not inspect study {study.study_name!r} for stale trials.",
+            f"Trials of phase {phase_name!r} could not be read: {as_sentence(exc)}",
             action=OperatorAction.RESTORE_LEDGER,
         ) from exc
     for trial in trials:

@@ -29,37 +29,21 @@ from phasesweep.runtime.json import JsonObject
 #: the phase it inherits sampled, so it takes no ``inherits`` and sets the other values itself.
 #: ``{phase}`` is the phase being grown.
 STANDALONE_PHASE = "with no `inherits` and `{phase}`'s other values set in `fixed_overrides`"
-#: The step after choices that cannot grow in place.
-CHOICES_ROUTE = (
-    f"Restore the choices and add a phase over only the added choices, {STANDALONE_PHASE}"
-)
-#: The step after a range that changed under CMA-ES.
-CMAES_ROUTE = (
-    f"Restore the range and add a seeded random or TPE phase over the wider range, "
-    f"{STANDALONE_PHASE}"
-)
 
 
 @dataclass(frozen=True)
 class _GrowthVerdict:
     """What a change to one search-space key does to the values its trials could have drawn."""
 
+    #: Whether the study can continue under the new key.
+    grows: bool
     #: The added values or the widened range, as the operator reads them.
     gained: tuple[str, ...] = ()
-    #: The recorded values or range ends the new space no longer holds.
-    dropped: tuple[str, ...] = ()
-    #: Why the key cannot change in place although nothing was dropped.
-    refusal: str | None = None
-    #: The step that retrains nothing for :attr:`refusal`, or None when renaming is the way.
-    route: str | None = None
+    #: Why the key cannot change in place, when its two values do not show it.
+    reason: str | None = None
 
-    @property
-    def grows(self) -> bool:
-        """Say whether the study can continue under the new key.
 
-        :return bool: ``True`` when nothing was dropped and nothing else refuses the change.
-        """
-        return not self.dropped and self.refusal is None
+_REFUSED = _GrowthVerdict(grows=False)
 
 
 def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
@@ -69,18 +53,19 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     :param SearchParam new: The configured axis.
     :return _GrowthVerdict: The verdict.
     """
-    old_values = [_json_text(value) for value in grid_search_space({"axis": old})["axis"]]
-    new_values = [_json_text(value) for value in grid_search_space({"axis": new})["axis"]]
-    dropped = tuple(value for value in old_values if value not in new_values)
-    if dropped:
-        return _GrowthVerdict(dropped=dropped)
     if "categorical" in (_grid_axis_kind(old), _grid_axis_kind(new)):
         return _GrowthVerdict(
-            refusal="holds choices that are not all ints or all floats, which Optuna fixes for "
+            grows=False,
+            reason="holds choices that are not all ints or all floats, which Optuna fixes for "
             "the life of a study",
-            route=CHOICES_ROUTE,
         )
-    return _GrowthVerdict(gained=tuple(value for value in new_values if value not in old_values))
+    old_values = [_json_text(value) for value in grid_search_space({"axis": old})["axis"]]
+    new_values = [_json_text(value) for value in grid_search_space({"axis": new})["axis"]]
+    if not set(old_values) <= set(new_values):
+        return _REFUSED
+    return _GrowthVerdict(
+        grows=True, gained=tuple(value for value in new_values if value not in old_values)
+    )
 
 
 def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
@@ -91,38 +76,28 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     :return _GrowthVerdict: The verdict.
     """
     if isinstance(old, CategoricalParam) and isinstance(new, CategoricalParam):
-        new_choices = [_json_text(choice) for choice in new.choices]
-        removed = tuple(text for c in old.choices if (text := _json_text(c)) not in new_choices)
-        if removed:
-            return _GrowthVerdict(dropped=removed)
         return _GrowthVerdict(
-            refusal="holds choices, which Optuna fixes for the life of a study", route=CHOICES_ROUTE
+            grows=False, reason="holds choices, which Optuna fixes for the life of a study"
         )
     if not isinstance(old, IntParam | FloatParam) or not isinstance(new, IntParam | FloatParam):
-        return _GrowthVerdict(refusal=f"changes from {old.type} to {new.type}")
-    if old.type != new.type or old.log != new.log:
-        return _GrowthVerdict(refusal="changes its type or log scale")
-    dropped: list[str] = []
-    if new.low > old.low:
-        dropped.append(f"low {_json_text(old.low)}")
-    if new.high < old.high:
-        dropped.append(f"high {_json_text(old.high)}")
-    if new.step is not None:
-        aligned = lattice_steps(old.low, new.low, new.step) is not None
-        if old.low == old.high:
-            if not dropped and not aligned:
-                dropped.append(_json_text(old.low))
-        elif old.step is None:
-            dropped.append("its continuous values")
-        elif not aligned or lattice_steps(old.step, 0, new.step) is None:
-            dropped.append(f"step {_json_text(old.step)} lattice")
-    if dropped:
-        return _GrowthVerdict(dropped=tuple(dropped))
+        return _REFUSED
+    if old.type != new.type or old.log != new.log or new.low > old.low or new.high < old.high:
+        return _REFUSED
+    # A stepped range must still hold every value the recorded one could draw.
+    if new.step is not None and (
+        lattice_steps(old.low, new.low, new.step) is None
+        or (
+            old.low != old.high
+            and (old.step is None or lattice_steps(old.step, 0, new.step) is None)
+        )
+    ):
+        return _REFUSED
     step = "" if old.step == new.step else f" step {_json_text(old.step)} -> {_json_text(new.step)}"
     return _GrowthVerdict(
+        grows=True,
         gained=(
             f"{_json_text(old.low)}..{_json_text(old.high)} -> {_json_text(new.low)}..{_json_text(new.high)}{step}",
-        )
+        ),
     )
 
 
@@ -135,15 +110,15 @@ def _search_space_growth(
     :param JsonObject current: The key's parameter as configured now.
     :param Sampler sampler: The phase's sampler, the same in both configs.
     :raises pydantic.ValidationError: Either side is not a valid search parameter.
-    :return _GrowthVerdict: What the change gains or drops, or why it cannot happen in place.
+    :return _GrowthVerdict: What the change gains, or that it cannot happen in place.
     """
     old = _SEARCH_PARAM.validate_python(recorded)
     new = _SEARCH_PARAM.validate_python(current)
     if sampler.type == "cmaes":
         return _GrowthVerdict(
-            refusal="changed under CMA-ES, which would sample it at random for the rest of the "
+            grows=False,
+            reason="changed under CMA-ES, which would sample it at random for the rest of the "
             "study",
-            route=CMAES_ROUTE,
         )
     if sampler.type == "grid":
         return _grid_growth(old, new)

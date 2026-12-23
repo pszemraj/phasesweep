@@ -373,11 +373,8 @@ def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog, fixed_pa
     assert [(name, placeholders) for name, placeholders, _ in commands] == [
         ("a", None),
         ("b", None),
-        (
-            "c",
-            "until 'a' publishes a winner: depth; until 'b' publishes a winner: width",
-        ),
-        ("d", "until 'c' publishes a winner: lr, width"),
+        ("c", "until 'a' selects depth and 'b' selects width"),
+        ("d", "until 'c' selects lr, width"),
     ]
     assert "--opt=adam" in commands[2][2]
     assert "--depth=12" in commands[3][2]
@@ -413,7 +410,7 @@ def test_show_winners_renders_historical_annotations_on_config_drift(
 
     write_config("original hypothesis", "x")
     assert invoke_cli_boundary(["show-winners", str(config_path)], monkeypatch) == 1
-    assert "No study directory at" in capsys.readouterr().err
+    assert "No run has started at" in capsys.readouterr().err
 
     run_experiment(load_experiment(config_path))
     output = invoke_cli(["show-winners", str(config_path)]).output
@@ -532,7 +529,7 @@ def test_status_from_another_directory_judges_drift_where_the_trainer_ran(
     assert [phase["winner_config_matches_current"] for phase in phases] == [True]
     output = invoke_cli(["show-winners", str(config_path)]).output
     assert "does not match the current config" not in output
-    with pytest.raises(StudyFingerprintMismatchError, match="Changed: execution.cwd"):
+    with pytest.raises(StudyFingerprintMismatchError, match="Changed: trainer directory: "):
         run_experiment(load_experiment(config_path), dry_run=True)
 
 

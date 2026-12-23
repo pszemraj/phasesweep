@@ -168,8 +168,8 @@ def test_returning_grid_reuses_finished_draws_without_launch_resources(
     caplog.set_level(logging.INFO)
 
     run_experiment(target, dry_run=True)
-    assert "would re-read 2 kept trials from other reading studies" in caplog.text
-    assert "target met (3 of 3 trials recorded): would select from the re-read" in caplog.text
+    assert "would re-read 2 finished trials" in caplog.text
+    assert "nothing to run, 3 trials already finished" in caplog.text
     run_experiment(target)
     rows = addressed_phase_study(target).trials
 
@@ -267,7 +267,7 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
     )
     target = _config(tmp_path, trainer, grown)
     for dry in (True, False):
-        with pytest.raises(StudyFingerprintMismatchError, match="environments for `TZ`") as refusal:
+        with pytest.raises(StudyFingerprintMismatchError, match="they differ in `TZ`") as refusal:
             run_experiment(target.model_copy(update={"execution": pinned}), dry_run=dry)
         assert refusal.value.remediation == "Give the phase a new `name`."
         assert _launches(launches) == 2
@@ -364,7 +364,7 @@ def test_fill_preview_counts_donors_outside_its_source(
 
     run_experiment(target, dry_run=True)
 
-    assert "target met (3 of 3 trials recorded): would select from the re-read" in caplog.text
+    assert "nothing to run, 3 trials already finished" in caplog.text
     sparse = _config(
         tmp_path, trainer, grown.model_copy(update={"n_trials": 4}), "loss", "maximize"
     )
@@ -403,7 +403,7 @@ def test_preview_finds_the_directory_of_a_trial_carried_under_a_new_number(
 
     run_experiment(target, dry_run=True)
 
-    assert "target met (3 of 3 trials recorded): would select from the re-read" in caplog.text
+    assert "nothing to run, 3 trials already finished" in caplog.text
     assert "recorded evidence is damaged" not in caplog.text
     assert "is refused" not in caplog.text
     winner = run_experiment(target)["p"]
@@ -680,7 +680,7 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
         assert trainer.with_name("count").read_text() == "6"
         own = addressed_phase_study(returning).trials
         run_experiment(returning, dry_run=True)
-        assert "target met (4 of 4 trials recorded)" in caplog.text
+        assert "nothing to run, 4 trials already finished" in caplog.text
         assert "would launch 0 trials" in caplog.text
         assert not run_experiment(returning)["p"].completion["incomplete"]
         assert trainer.with_name("count").read_text() == "6"
@@ -886,7 +886,7 @@ def test_a_new_reading_takes_kept_retries_of_two_failing_cells_in_their_rotation
     caplog.set_level(logging.INFO)
 
     for target, forecast, launched in (
-        (5, "may need to launch up to 1 trial depending on the re-read results", 5),
+        (5, "would launch 0 to 1 trial, depending on the re-read results", 5),
         (6, "would launch 1 trial, 1 of them a rerun", 6),
     ):
         config = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": target}), "acc")
@@ -964,8 +964,8 @@ def test_a_finished_sibling_retry_replays_without_the_trainer(
     before = tree_snapshot(tmp_path)
     caplog.set_level(logging.INFO)
     run_experiment(restored, dry_run=True)
-    assert "would re-read 1 kept trial from other reading studies" in caplog.text
-    assert "target met (2 of 2 trials recorded)" in caplog.text
+    assert "would re-read 1 finished trial" in caplog.text
+    assert "nothing to run, 2 trials already finished" in caplog.text
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     needs_launch = config("loss", raised.model_copy(update={"n_trials": 3}))
     with pytest.raises(LaunchEnvironmentError, match="which is not an executable file"):

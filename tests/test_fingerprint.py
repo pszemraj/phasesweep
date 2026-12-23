@@ -44,9 +44,9 @@ from phasesweep.engine.state import (
     Winner,
 )
 from phasesweep.errors import (
-    FRESH_STUDY,
     OperatorAction,
     ProcessCleanupUncertainError,
+    restore_or_new_study,
 )
 from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
@@ -201,7 +201,7 @@ def test_changed_semantic_inherited_value_rejects_topup_before_allocation(
     run_experiment(experiment)
 
     monkeypatch.setenv("PHASESWEEP_DATASET_REV", "revision-b")
-    with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
+    with pytest.raises(StudyFingerprintMismatchError, match="under another trainer environment"):
         run_experiment(_with_trial_target(experiment, 2))
 
     study = addressed_phase_study(experiment)
@@ -282,9 +282,7 @@ def test_populated_study_without_environment_identity_fails_closed(
     assert experiment.storage is not None
     _drop_trial_user_attr_records(experiment.storage, TRAINER_ENV_DIGEST_ATTR)
 
-    with pytest.raises(
-        StudySchemaMismatchError, match="without a semantic trainer-environment identity"
-    ):
+    with pytest.raises(StudySchemaMismatchError, match="holds records this PhaseSweep cannot use"):
         run_experiment(_with_trial_target(experiment, 2))
 
     study = addressed_phase_study(experiment)
@@ -467,15 +465,12 @@ def test_second_workdir_is_rejected_and_leaves_the_bound_root_untouched(tmp_path
         run_experiment(moved)
 
     assert type(excinfo.value) is ArtifactRootConflictError
-    message = str(excinfo.value)
-    assert "publishes into artifact root" in message
-    assert str(bound_root) in message
-    assert str(_experiment_dir(moved)) in message
+    assert (
+        f"ran in artifact root {str(bound_root)!r}, but this config uses "
+        f"{str(_experiment_dir(moved))!r}."
+    ) in str(excinfo.value)
     assert excinfo.value.action is OperatorAction.FIX_CONFIG
-    assert excinfo.value.remediation == (
-        "Restore the `workdir` and `experiment` that give the recorded artifact root, or "
-        f"{FRESH_STUDY}."
-    )
+    assert excinfo.value.remediation == restore_or_new_study("the `workdir`")
     assert tree_snapshot(bound_root) == before
     for phase in bound.phases:
         assert phase_study(bound, phase.name).user_attrs[ARTIFACT_ROOT_ATTR] == str(bound_root)
@@ -505,7 +500,7 @@ def test_retargeted_experiment_symlink_is_rejected_before_claim(
     experiment_link.unlink()
     experiment_link.symlink_to(retargeted_root, target_is_directory=True)
     retargeted = owner.model_copy(update={"workdir": str(workdir)})
-    with pytest.raises(ArtifactRootConflictError, match="publishes into artifact root"):
+    with pytest.raises(ArtifactRootConflictError, match="ran in artifact root"):
         run_experiment(retargeted)
 
     # The refused run's lock is all it leaves in the root the link now names.
@@ -525,7 +520,7 @@ def test_populated_unbound_study_requires_fresh_state(tmp_path: Path) -> None:
         run_experiment(experiment)
 
     message = str(excinfo.value)
-    assert "records no artifact root" in message
+    assert "holds records this PhaseSweep cannot use" in message
     assert excinfo.value.action is OperatorAction.FRESH_NAMESPACE
     assert (
         ARTIFACT_ROOT_ATTR
@@ -695,10 +690,7 @@ def test_from_phase_rejects_stale_parent_winner(
     with pytest.raises(ResumeSelectionChangedError, match="different config") as excinfo:
         run_experiment(exp_v2, from_phase="lr")
     assert excinfo.value.action is OperatorAction.FIX_CONFIG
-    assert excinfo.value.remediation.startswith(
-        "Restore the config that produced its winner, or run "
-    )
-    assert "Re-run phase" not in str(excinfo.value)
+    assert excinfo.value.remediation == "Run with `--from-phase arch`."
 
 
 @pytest.mark.integration
@@ -742,7 +734,7 @@ def test_from_phase_names_the_run_that_keeps_a_winner_after_an_env_name_moves_to
     with pytest.raises(StudyFingerprintMismatchError, match="different config") as refused:
         run_experiment(moved, from_phase="lr")
 
-    assert refused.value.remediation.startswith("Run with `--from-phase arch`")
+    assert refused.value.remediation == "Run with `--from-phase arch`."
     rerun = run_experiment(moved, from_phase="arch")
     assert rerun["arch"].attempt_id == published["arch"].attempt_id
 

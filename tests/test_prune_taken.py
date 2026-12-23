@@ -67,9 +67,7 @@ def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(
     plan = _plan(grown)
 
     taken = str(before["p"].trial_dir)
-    reason = plan[taken]
-    assert reason is not None
-    assert reason.startswith("for phase c: winner of study t::c::")
+    assert plan[taken] == "for phase c: winner under other settings"
     assert plan[str(after["p"].trial_dir)] == "current winner"
     deleted = {reference for reference, kept in plan.items() if kept is None}
     trained_by_child = {reference for reference in plan if reference.startswith("c/")}
@@ -77,7 +75,7 @@ def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(
     assert deleted == {_parent_reference(grown, 1.0), *trained_by_child}
 
     shown = invoke_cli(["prune", str(config), "--confirm"]).output
-    assert "for phase c: winner of study t::c::" in shown
+    assert "for phase c: winner under other settings" in shown
     winners = run_experiment(grown)
 
     assert count_launches(launches) == 5

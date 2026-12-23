@@ -100,7 +100,7 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
     assert type(caught.value) is StudyFingerprintMismatchError
     assert caught.value.action is OperatorAction.FIX_CONFIG
     assert str(caught.value).startswith(
-        f"Study {study.study_name!r} ran its trials under a different trainer environment"
+        "The recorded trials of phase 'p' ran under another trainer environment. "
     )
     assert caught.value.remediation == _FIX
     return str(caught.value)
@@ -152,7 +152,7 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
             {},
             {"HF_HOME": "/data/hf-cache"},
             ["HF_HOME"],
-            'Compared with trial 0: added HF_HOME="/data/hf-cache".',
+            'Compared with trial 0: HF_HOME not recorded -> "/data/hf-cache".',
             id="added-inherited-name",
         ),
         pytest.param(
@@ -166,8 +166,8 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
             {"XDG_CACHE_HOME": "/data/cache"},
             {"XDG_CACHE_HOME": None, "HF_HOME": "/data/hf-cache", "TZ": "Asia/Tokyo"},
             ["HF_HOME", "XDG_CACHE_HOME", "TZ"],
-            'Compared with trial 0: TZ "Europe/Berlin" -> "Asia/Tokyo"; added HF_HOME="/data/hf-cache"; '
-            'removed XDG_CACHE_HOME (was "/data/cache").',
+            'Compared with trial 0: TZ "Europe/Berlin" -> "Asia/Tokyo"; HF_HOME not recorded -> '
+            '"/data/hf-cache"; removed XDG_CACHE_HOME (was "/data/cache").',
             id="changed-added-removed",
         ),
     ],
@@ -195,7 +195,7 @@ def test_environment_mutation_names_each_difference(
 def test_a_listing_change_names_the_dropped_and_the_new_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """In an unchanged shell, a name the config stopped listing reads as removed and one it newly lists as added."""
+    """In an unchanged shell, a name the config stopped listing reads as removed and one it newly lists as not recorded."""
     monkeypatch.setenv("HF_HOME", "/data/hf-cache")
     study = study_with_stamped_environment(
         _identity(make_experiment(execution=ExecutionContext(inherit_env=["HF_HOME"])))
@@ -203,8 +203,9 @@ def test_a_listing_change_names_the_dropped_and_the_new_name(
 
     relisted = _identity(make_experiment(execution=ExecutionContext(inherit_env=["TZ"])))
 
-    assert 'added TZ="Europe/Berlin"; removed HF_HOME (was "/data/hf-cache").' in _refusal(
-        study, relisted
+    assert (
+        'TZ not recorded -> "Europe/Berlin"; removed HF_HOME (was "/data/hf-cache").'
+        in _refusal(study, relisted)
     )
 
 
@@ -386,7 +387,7 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
     with pytest.raises(
-        StudyFingerprintMismatchError, match="different trainer environment"
+        StudyFingerprintMismatchError, match="under another trainer environment"
     ) as caught:
         run_experiment(_with_targets(experiment, 3))
 
@@ -414,7 +415,7 @@ def test_a_rotated_listed_credential_is_named_without_either_value(
     monkeypatch.setenv("PS_SERVICE_TOKEN", "second-made-up-secret")
 
     with pytest.raises(
-        StudyFingerprintMismatchError, match="different trainer environment"
+        StudyFingerprintMismatchError, match="under another trainer environment"
     ) as caught:
         run_experiment(_with_targets(experiment, 3))
 
@@ -592,7 +593,7 @@ def test_kept_trials_behind_a_retry_refuse_a_launch_under_another_environment(
     assert count_launches(launches) == 4
     monkeypatch.setenv("DATASET", "b")
 
-    with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
+    with pytest.raises(StudyFingerprintMismatchError, match="under another trainer environment"):
         run_experiment(experiment(5, "loss2"), dry_run=dry_run)
 
     assert count_launches(launches) == 4
@@ -725,7 +726,7 @@ def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
     assert first.user_attrs[TRIAL_DIR_ATTR] != retry.user_attrs[TRIAL_DIR_ATTR]
     assert (
         "reruns trial 0 in a new directory: trial 0 trained there under another trainer "
-        'environment (added LATE_SCALE="0.5").'
+        'environment (LATE_SCALE not recorded -> "0.5").'
     ) in caplog.text
 
 
@@ -774,7 +775,7 @@ def test_a_trainer_stopped_while_training_continues_only_in_its_exact_environmen
         run_experiment(experiment(1))
     monkeypatch.setenv("DATASET", "b")
 
-    with pytest.raises(StudyFingerprintMismatchError, match='added DATASET="b"'):
+    with pytest.raises(StudyFingerprintMismatchError, match='DATASET not recorded -> "b"'):
         run_experiment(experiment(target))
 
     assert count_launches(launches) == 1
@@ -831,7 +832,7 @@ out.write_text(json.dumps({{"loss": 1, "history": history}}))
         run_experiment(first, dry_run=True)
     monkeypatch.setenv("DATASET", "b")
 
-    with pytest.raises(StudyFingerprintMismatchError, match='added DATASET="b"'):
+    with pytest.raises(StudyFingerprintMismatchError, match='DATASET not recorded -> "b"'):
         run_experiment(_one_cell(tmp_path, trainer, 2), dry_run=dry_run)
 
     assert count_launches(launches) == 1
@@ -1047,16 +1048,9 @@ def test_missing_program_refusal_points_to_the_source_of_path(
     with pytest.raises(LaunchEnvironmentError) as caught:
         run_experiment(experiment)
 
-    if path_source == "config":
-        assert "'ps-probe-train' is not on the trainer's PATH" in str(caught.value)
-        assert (
-            caught.value.remediation == "Put 'ps-probe-train' on the PATH the config's `env` sets."
-        )
-        return
-
-    assert "'ps-probe-train' is not on the trainer's PATH, but is on the `PATH`" in str(
-        caught.value
-    )
-    assert caught.value.remediation == (
-        "Restore that PATH, or put 'ps-probe-train' on the PATH PhaseSweep is launched with."
+    message = str(caught.value)
+    assert "'ps-probe-train' is not on the trainer's PATH" in message
+    # Only a PATH from the shell can differ from the one the recorded trials ran under.
+    assert ("but is on the `PATH` this experiment's trials ran under" in message) is (
+        path_source != "config"
     )

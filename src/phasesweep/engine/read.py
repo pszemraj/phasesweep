@@ -605,12 +605,8 @@ def require_study(experiment: Experiment, *, reads_ledger: bool = True) -> None:
     if not started:
         refuse_missing_tree(experiment)
         raise StudyStorageUnavailableError(
-            f"No study directory at {_experiment_dir(experiment)} contains a started study.",
+            f"No run has started at {_experiment_dir(experiment)}.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=(
-                "Use the same config and --set overrides as the run that created the study. "
-                "If no run has started, run `phasesweep run CONFIG` first."
-            ),
         )
 
 

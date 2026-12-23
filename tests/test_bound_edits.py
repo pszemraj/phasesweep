@@ -209,9 +209,7 @@ def test_from_phase_requires_reselection_when_bounds_change(
             ResumeSelectionChangedError, match="Skipped phase 'p' was selected under different"
         ) as refused:
             run_experiment(current, from_phase="q", dry_run=dry_run)
-        assert refused.value.remediation == (
-            "Run with `--from-phase p` to reselect from the phase's recorded trials."
-        )
+        assert refused.value.remediation == "Run with `--from-phase p`."
     assert _launches(tmp_path) == 4
     assert set(generations.iterdir()) == before
 
@@ -273,9 +271,7 @@ def test_a_changed_reducer_reselects_the_recorded_groups_without_retraining(
     assert str(refused.value) == (
         "Skipped phase 'p' was selected under repeats.reduce 'mean', not the configured 'median'."
     )
-    assert refused.value.remediation == (
-        "Run with `--from-phase p` to reselect from the phase's recorded trials."
-    )
+    assert refused.value.remediation == "Run with `--from-phase p`."
 
     winner = run_experiment(median)["p"]
     assert (winner.params, winner.metric) == ({"arm": "a"}, 1.0)

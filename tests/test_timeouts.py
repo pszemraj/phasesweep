@@ -214,7 +214,7 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
 
     current = experiment(allow_incomplete_on_timeout=False)
     with pytest.raises(
-        WinnerIntegrityError, match="records an incomplete result for skipped phase"
+        WinnerIntegrityError, match="Skipped phase 'p' has an incomplete result"
     ) as refused:
         _load_winner(
             current,
@@ -223,10 +223,7 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
             publication=usable_publication(current),
             studies=None,
         )
-    assert refused.value.remediation == (
-        "Run from `p` (`--from-phase p`) to run it again in full, or set "
-        "allow_incomplete_on_timeout: true to use the incomplete result."
-    )
+    assert refused.value.remediation == "Run with `--from-phase p`."
 
 
 @pytest.mark.integration
@@ -388,7 +385,7 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     config = write_experiment_config(tmp_path / "exp.yaml", experiment(changed=True))
     preview = invoke_cli(["run", str(config), "--dry-run"])
     assert preview.exit_code == 0, preview.output
-    assert ("launch 1 trial" if change == "bound" else "may need to launch") in preview.output
+    assert ("launch 1 trial" if change == "bound" else "would launch 0 to ") in preview.output
 
     winner = run_experiment(experiment(changed=True))["p"]
 
@@ -441,8 +438,7 @@ def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ran
 
     assert preview.exit_code == 0, preview.output
     shown = " ".join(preview.output.split())
-    assert "aborts if enough re-reads in a row fail" in shown
-    assert "may need to launch up to 2 trials depending on the re-read results" in shown
+    assert "would launch 0 to 2 trials, depending on the re-read results" in shown
     winner = run_experiment(experiment(changed=True))["p"]
     assert (winner.metric, winner.completion["incomplete"]) == (1, False)
     assert count_launches(launches) == 7 + 2
@@ -451,7 +447,7 @@ def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ran
 def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A new gate fails the one measured trial, which reaches the failure limit, and the trial the deadline cut comes after it. The preview warns of the abort, and the run stops at the limit, launches nothing and leaves a study that a raised limit continues."""
+    """A new gate fails the one measured trial, which reaches the failure limit, and the trial the deadline cut comes after it. The run stops at the limit, launches nothing and leaves a study that a raised limit continues."""
     started = tmp_path / "started"
     trainer, launches = write_launching_trainer(
         tmp_path,
@@ -480,8 +476,8 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     assert killed_while_training(cut)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment(1, gate))
     preview = invoke_cli(["run", str(config), "--dry-run"])
-    assert "aborts if enough re-reads in a row fail" in preview.output
-    assert "may need to launch" not in preview.output
+    assert "p  nothing to run, accepted a partial result at 1 of 2 trials" in preview.output
+    assert "would launch 0 trials" in preview.output
     for dry_run in (False, True, False):
         with pytest.raises(PhaseAbortRefusedError, match="max_consecutive_failures=1"):
             run_experiment(experiment(1, gate), dry_run=dry_run)

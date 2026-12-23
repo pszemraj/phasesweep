@@ -200,7 +200,7 @@ def test_an_artifact_root_holding_only_its_lock_reads_as_never_run(
     assert all(path.is_file() for path in _run_lock_paths(experiment))
     assert not experiment_is_busy(experiment)
     assert reads() == never_run
-    assert never_run[0] == 1 and "contains a started study" in never_run[1]
+    assert never_run[0] == 1 and "No run has started at" in never_run[1]
 
 
 def test_run_refused_for_a_held_experiment_lock_exits_75(

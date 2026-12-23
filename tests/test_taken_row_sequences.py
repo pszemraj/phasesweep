@@ -160,7 +160,7 @@ def test_a_refused_environment_adds_no_take_to_the_childs_study(
     before = [row.user_attrs[ATTEMPT_ID_ATTR] for row in phase_trials(experiment(1), "c")]
 
     monkeypatch.setenv("TAKE_PROBE", "parent")
-    with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
+    with pytest.raises(StudyFingerprintMismatchError, match="under another trainer environment"):
         run_experiment(experiment(1, 0))
 
     after = [row.user_attrs[ATTEMPT_ID_ATTR] for row in phase_trials(experiment(1, 0), "c")]
@@ -275,7 +275,7 @@ def test_a_metric_goal_change_previews_a_taken_row_as_the_run_reads_it(tmp_path:
     preview = invoke_cli(["run", str(config), "--dry-run"])
 
     assert preview.exit_code == 0
-    assert "would launch 0 trials across 0 phases" in preview.output
+    assert "would launch 0 trials and take 1 from a parent's winner" in preview.output
     assert run_experiment(changed)["c"].params == {"y": 1}
     assert count_launches(launches) == 2
 

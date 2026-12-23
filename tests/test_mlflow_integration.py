@@ -1399,6 +1399,7 @@ def _runs_as_recorded(client, experiment_id: str) -> dict[str, tuple[object, ...
 def test_a_copy_holding_mlflow_records_is_refused_while_its_original_stands(local_server, tmp_path):
     """A project copied with an MLflow tree whose journal is inside it refuses `run` and `sync-tracking` while the original stands, leaving every MLflow run and the original's tree as they were and reading its own trials; with the original moved away it continues as the moved sweep."""
     from phasesweep.engine.errors import ArtifactRootConflictError
+    from phasesweep.errors import NEW_STUDY_STEP
 
     uri, client, experiment_id, _process = local_server
     target = {"tracking_uri": uri, "experiment_name": None, "experiment_id": experiment_id}
@@ -1427,13 +1428,9 @@ def test_a_copy_holding_mlflow_records_is_refused_while_its_original_stands(loca
     for refusal in (refused.value, synced.value):
         assert str(refusal) == (
             f"Artifact root '{tmp_path / 'copy' / 'work' / copied.experiment}' is a copy of "
-            f"'{original_root}', which still stands, and its MLflow records name that tree's "
-            "runs, which a write here would retag."
+            f"'{original_root}', which still stands, and shares its MLflow runs."
         )
-        assert refusal.remediation == (
-            "Continue that sweep from its own project, or set a new `experiment` name; for this "
-            "copy to replace it, move that tree away first."
-        )
+        assert refusal.remediation == NEW_STUDY_STEP
     assert read_status(copied)["phases"][0]["trials"]["COMPLETE"] == 2
 
     (tmp_path / "proj").rename(tmp_path / "archived")

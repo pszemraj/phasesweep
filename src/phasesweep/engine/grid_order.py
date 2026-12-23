@@ -148,18 +148,16 @@ def grid_cell_order(
         ``first_position`` lies past the order before it.
     :return list[GridCell]: Cells by draw position, each in :func:`grid_axis_names` order.
     """
+    damaged = f"The recorded search space of phase {phase_name!r} is damaged."
     if not search_spaces:
-        raise ValueError(f"Phase {phase_name!r} has no recorded search space.")
+        raise ValueError(damaged)
     names = grid_axis_names(list(search_spaces[0]["search_space"]), repeats)
     repeat_index = None if repeats is None else names.index(repeats.key)
     order: list[GridCell] = []
     for layer, entry in enumerate(search_spaces):
         first = entry["first_position"]
         if first > len(order):
-            raise ValueError(
-                f"Phase {phase_name!r} search space {layer} takes effect at draw position "
-                f"{first}, past the {len(order)} cells before it."
-            )
+            raise ValueError(damaged)
         kept = order[:first]
         cells = _grid_cells(entry["search_space"], repeats, phase_name)
         shuffle_seed = (seed or 0) if layer == 0 else _derived_seed(seed, layer)

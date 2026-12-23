@@ -589,7 +589,7 @@ def test_recovery_refuses_a_study_bound_to_another_artifact_root(
     assert ledger_file.read_bytes() == before
     assert isinstance(excinfo.value.__cause__, ArtifactRootConflictError)
     assert str(excinfo.value) == str(excinfo.value.__cause__)
-    assert f"publishes into artifact root {str(_experiment_dir(owner))!r}" in str(excinfo.value)
+    assert f"ran in artifact root {str(_experiment_dir(owner))!r}" in str(excinfo.value)
 
 
 def _fabricate_registered_journal_attempt(

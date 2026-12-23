@@ -100,7 +100,7 @@ def test_fresh_tree_refuses_a_missing_program_before_creating_anything(
 
     assert type(caught.value) is LaunchEnvironmentError
     assert caught.value.action is OperatorAction.FIX_CONFIG
-    assert caught.value.remediation == f"Put {_MISSING!r} on the PATH PhaseSweep is launched with."
+    assert caught.value.remediation is None
     assert not _artifact_root_binding_path(experiment).exists()
     assert not (tmp_path / "studies.journal").exists()
 
@@ -108,7 +108,7 @@ def test_fresh_tree_refuses_a_missing_program_before_creating_anything(
 def test_fresh_tree_refuses_a_missing_trainer_directory_before_creating_anything(
     tmp_path: Path,
 ) -> None:
-    """A launch whose trainer directory is missing is refused with the fix, before it binds the tree."""
+    """A launch whose trainer directory is missing is refused with its path, before it binds the tree."""
     experiment = make_experiment(
         persistent=tmp_path, execution=ExecutionContext(cwd=str(tmp_path / "gone"))
     )
@@ -117,9 +117,7 @@ def test_fresh_tree_refuses_a_missing_trainer_directory_before_creating_anything
         run_experiment(experiment)
 
     assert caught.value.action is OperatorAction.FIX_CONFIG
-    assert caught.value.remediation == (
-        f"Create {(tmp_path / 'gone').resolve()}, or set execution.cwd to an existing directory."
-    )
+    assert str((tmp_path / "gone").resolve()) in str(caught.value)
     assert not _artifact_root_binding_path(experiment).exists()
 
 
@@ -185,8 +183,7 @@ def test_resume_reports_an_experiment_wide_refusal_once_with_its_fix(tmp_path: P
         assert type(error) is LaunchEnvironmentError
         assert str(error).count("is not on the trainer's PATH") == 1
         assert error.action is OperatorAction.FIX_CONFIG
-        assert error.remediation == "Put 'trainer' on the PATH the config's `env` sets."
-        assert cli_refusal_text(error).endswith(f"\nfix: {error.remediation}")
+        assert cli_refusal_text(error) == str(error)
     assert len(phase_trials(experiment, "a")) == len(phase_trials(experiment, "b")) == 1
 
 

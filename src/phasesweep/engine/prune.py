@@ -112,7 +112,7 @@ from phasesweep.engine.trial_dirs import (
     producing_attempts,
     started_launches,
 )
-from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import (
     EvidenceBaseline,
     ReadPath,
@@ -132,15 +132,6 @@ class PruneRefusedError(PhaseSweepError):
     """The experiment's records do not say which trial directories a later run needs."""
 
     default_action = OperatorAction.RESTORE_TREE
-
-
-class PruneReadingChangedError(PruneRefusedError):
-    """Only the next run of the config says which finished trials it reads, and how.
-
-    The config reads them differently from the reading that scored them, or a parent winner that
-    run selects first chooses the study a phase reads. Its step is to run the config first, so the
-    CLI follows it with the exact run command.
-    """
 
 
 class MeasuredLaunch(NamedTuple):
@@ -223,10 +214,7 @@ def _refuse_unlisted(error: OSError) -> None:
     """
     if isinstance(error, FileNotFoundError):
         return
-    raise PruneRefusedError(
-        f"Cannot list {error.filename}: {error.strerror}.",
-        remediation="Restore access to that directory, then rerun prune.",
-    ) from error
+    raise PruneRefusedError(f"Cannot list {error.filename}: {error.strerror}.") from error
 
 
 def _tree_size(path: Path, links: set[Path] | None = None, *, trial_root: bool = False) -> int:
@@ -307,17 +295,7 @@ def _recorded_winner_directories(
                 except PublicationIntegrityError as exc:
                     if anchor is not None:
                         raise
-                    # Re-reads of the trials this generation ran load its config snapshot and
-                    # reproducibility record; only its publication records name winners.
-                    raise PruneRefusedError(
-                        str(exc),
-                        remediation=(
-                            "Restore it, or move summary.yaml, generation.yaml and phases/ out of "
-                            f"{generations / generation}, keeping config.snapshot.yaml and "
-                            "reproducibility.json, and rerun prune; trial directories only its "
-                            "winners named become deletable."
-                        ),
-                    ) from exc
+                    raise PruneRefusedError(str(exc)) from exc
                 try:
                     config = load_experiment_bytes(
                         published.config_snapshot, config_dir=root.parent.parent
@@ -325,11 +303,7 @@ def _recorded_winner_directories(
                 except ValidationError as exc:
                     raise PruneRefusedError(
                         f"Generation {generation!r} config snapshot does not load as this "
-                        f"phasesweep's config:\n{describe_validation_error(exc, hints=False)}",
-                        remediation=(
-                            "Run prune with the phasesweep version recorded in "
-                            f"{_generation_record_path(experiment, generation)}."
-                        ),
+                        f"phasesweep's config:\n{describe_validation_error(exc, hints=False)}"
                     ) from exc
                 configs.append(config)
             elif entry_exists(_generation_reproducibility_path(root, generation)):
@@ -337,8 +311,7 @@ def _recorded_winner_directories(
                 configs.append(_load_generation_experiment(root, generation))
     except OSError as exc:
         raise PruneRefusedError(
-            f"Cannot list historical winner records under {generations}: {exc}",
-            remediation="Restore access to the generation and phase directories, then rerun prune.",
+            f"Cannot list historical winner records under {generations}: {exc}"
         ) from exc
     named: dict[str, str] = {}
     for generation, _, path in paths:
@@ -347,11 +320,7 @@ def _recorded_winner_directories(
         except ValueError as exc:
             raise PruneRefusedError(
                 f"Winner record {path} cannot be read, so prune cannot tell which trial "
-                f"directory it names ({exc}).",
-                remediation=(
-                    "Restore it, or move it out of the experiment directory and rerun prune; "
-                    "trial directories only it named become deletable."
-                ),
+                f"directory it names ({exc})."
             ) from exc
         for reference in directories:
             named.setdefault(reference, generation)
@@ -374,18 +343,10 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
     if state == "COMPLETE":
         return None
     if state == "INTERRUPTED":
-        return (
-            "INTERRUPTED: its draw is unmeasured, and its rerun uses this directory"
-            if unmeasured
-            else None
-        )
+        return "INTERRUPTED: its rerun continues here" if unmeasured else None
     if state == "FAIL":
         return "FAIL: a retry or a corrected reading continues there" if unreplaced else None
-    if state == "RUNNING":
-        return "RUNNING: its run, or the next run's recovery, settles it there"
-    if state == "WAITING":
-        return "WAITING: a queued rerun continues it"
-    return f"{state}: not finished"
+    return "RUNNING" if state == "RUNNING" else "WAITING: a queued rerun continues it"
 
 
 @dataclass
@@ -403,8 +364,8 @@ class _PhaseRows:
     kept: dict[str, str] = field(default_factory=dict)
     #: The rows that name each directory, by reference.
     rows: dict[str, list[optuna.trial.FrozenTrial]] = field(default_factory=dict)
-    #: Why no directory of the phase can be judged, if a row's directory record is unusable.
-    unresolved: str | None = None
+    #: Whether a row's directory record cannot be read, so no directory of the phase can be judged.
+    unresolved: bool = False
 
     def record(self, trial: optuna.trial.FrozenTrial) -> str | None:
         """Index a trial under its original directory, which may belong to a parent.
@@ -509,8 +470,8 @@ def _read_rows(
         for trial in trials:
             try:
                 reference = found.record(trial)
-            except ValueError as exc:
-                found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
+            except ValueError:
+                found.unresolved = True
                 return found
             if reference is not None:
                 names[trial.number] = reference
@@ -518,14 +479,13 @@ def _read_rows(
                     found.keep(reference, "an interrupted reading has no saved bounds")
         for config in rank_with:
             ranking = rank_study(settled, config, config.phase(phase.name))
-            if key == current:
-                # Studies under other inherited values share the current reading.
-                current_study = study.study_name == addressed
-                label = "current winner" if current_study else f"winner of study {study.study_name}"
-            elif config is experiment:
+            if study.study_name == addressed:
+                label = "current winner"
+            elif key != current and config is experiment:
                 label = "winner under the current config"
             else:
-                label = "winner of another reading"
+                # Another reading, or the current one under other inherited values.
+                label = "winner under other settings"
             found.keep_selection(ranking, names, label)
         unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
         unreplaced = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
@@ -537,8 +497,8 @@ def _read_rows(
             try:
                 for source in _rerun_directory_sources(numbered, trial, attempts=found.attempts):
                     found.keep(_trial_dir_reference(_required_trial_dir(source)), reason)
-            except PhaseSweepError as exc:
-                found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
+            except PhaseSweepError:
+                found.unresolved = True
                 return found
     return found
 
@@ -628,8 +588,8 @@ def _phase_plan(
             kept = kept_for[reference]
         elif reference in winners:
             kept = f"winner in generation {winners[reference]}"
-        elif found.unresolved is not None:
-            kept = f"a trial's directory record is unusable ({found.unresolved})"
+        elif found.unresolved:
+            kept = "unreadable directory record"
         elif not named:
             kept = "no trial in the ledger names it"
         elif not S_ISDIR(mode):
@@ -679,8 +639,7 @@ def _phase_plan(
             # would be another directory's entries.
             raise PruneRefusedError(
                 f"{pruning} is not a directory, and prune moves each trial directory into a "
-                "directory of that name before removing it.",
-                remediation=f"Move {pruning} away, then rerun prune.",
+                "directory of that name before removing it."
             )
         staged: list[tuple[Path, int]] = []
         for path in sorted(pruning.iterdir()):
@@ -691,10 +650,7 @@ def _phase_plan(
                 or not S_ISDIR(path.lstat().st_mode)
                 or entry_exists(phase_dir / path.name)
             ):
-                raise PruneRefusedError(
-                    f"Prune found an unrecognized staging entry at {path}.",
-                    remediation=f"Move {path} away, then rerun prune.",
-                )
+                raise PruneRefusedError(f"Prune found an unrecognized staging entry at {path}.")
             staged.append((path, _tree_size(path)))
         leftovers = tuple(staged)
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
@@ -714,9 +670,8 @@ def _recovered_studies(
         prune's ledger capture.
     :param bool active: Whether another operation holds the experiment's lock, which then reads
         any finished trainer's result itself.
-    :raises PruneReadingChangedError: A trainer finished and no run has read its result, so
-        only that run knows the score that may win.
-    :raises PhaseSweepError: The same, while the active operation has yet to read it.
+    :raises PhaseSweepError: A trainer finished and no run has read its result, so only that run
+        knows the score that may win.
     :raises ProcessCleanupUncertainError: A stale trial's lifecycle record is unreadable.
     :return dict[str, Sequence[optuna.Study]]: Every phase's studies, the configured phases'
         with their stale rows settled.
@@ -724,15 +679,9 @@ def _recovered_studies(
     recovered = dict(studies)
     for phase in experiment.phases:
         projection = project_stale_trials(experiment, phase.name, studies[phase.name])
-        if projection.evidence_pending and active:
-            raise unread_result_refusal(
-                phase.name, command="prune", unable="cannot tell which trial the next run selects"
-            )
         if projection.evidence_pending:
-            raise PruneReadingChangedError(
-                f"Phase {phase.name!r} has a trial whose training finished and whose result no "
-                "run has read yet, so prune cannot tell which trial the next run selects.",
-                remediation="Run this config first, then prune.",
+            raise unread_result_refusal(
+                phase.name, "prune cannot tell which trial the next run selects", active=active
             )
         recovered[phase.name] = projection.studies
     return recovered
@@ -751,7 +700,7 @@ def _refuse_unplaced_trials(
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
         run's recovery leaves it (:func:`_recovered_studies`).
-    :raises PruneReadingChangedError: A phase would re-read finished trials or carry their scores,
+    :raises PruneRefusedError: A phase would re-read finished trials or carry their scores,
         before or after a launch, or its study depends on a parent winner the next run selects
         first while another study of the phase holds finished trials.
     :return dict[str, StudyAddress]: The study the next run reads, by phase.
@@ -787,25 +736,23 @@ def _refuse_unplaced_trials(
                 for study in phase_studies
             )
             if elsewhere or reused:
-                raise PruneReadingChangedError(
-                    f"The next run selects {'a winner' if len(parents) == 1 else 'winners'} for "
-                    f"{' and '.join(repr(parent) for parent in parents)} first, and that decides "
-                    f"which study of phase {phase.name!r} it reads, so prune cannot tell which "
-                    "trial directories that phase needs.",
-                    remediation="Run this config first, then prune.",
+                raise PruneRefusedError(
+                    f"Phase {phase.name!r} depends on the "
+                    f"{'winner' if len(parents) == 1 else 'winners'} the next run selects for "
+                    f"{' and '.join(map(repr, parents))}, so prune cannot tell which of its "
+                    "trials that run selects."
                 )
         if projected is None or not reused:
             continue
         trials = plural(reused, "finished trial")
         changes = format_changed_keys(projected.changes)
-        raise PruneReadingChangedError(
+        raise PruneRefusedError(
             f"The reading settings of phase {phase.name!r} changed since {trials} "
             f"{'was' if reused == 1 else 'were'} scored ({changes}), so prune cannot tell which "
             "trial the next run selects."
             if changes
             else f"The next run can move {trials} of phase {phase.name!r} to a new study, so prune "
-            "cannot tell which trial it selects.",
-            remediation="Run this config first, then prune.",
+            "cannot tell which trial it selects."
         )
     return addresses
 
@@ -815,16 +762,13 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
 
     :param Experiment experiment: Current config.
     :param bool active: Whether another operation holds the experiment's lock, as a preview
-        probes it, defaults to False. That run may be the one a refusal would ask for, so every
-        refusal that waits on a run then says to prune again after it.
+        probes it, defaults to False. That run may settle what a refusal waits on, so the refusal
+        then asks for the same command again.
     :raises PruneRefusedError: The experiment keeps no ledger, the historical winner scan cannot
         complete, a phase's ``.pruning`` is not a directory, a kept link depends on a stopped
-        prune's leftover, a deletion holds the study journal, or with ``active`` the next run
-        must re-read or carry finished trials or select a parent winner first.
-    :raises PruneReadingChangedError: Without ``active``, the next run of this config re-reads
-        finished trials or carries their scores, or reads a finished trainer's result first.
-    :raises PhaseSweepError: With ``active``, the active operation has yet to read a finished
-        trainer's result.
+        prune's leftover, a deletion holds the study journal, or the next run re-reads finished
+        trials, carries their scores or selects a parent winner first.
+    :raises PhaseSweepError: No run has read a finished trainer's result yet.
     :raises ArtifactRootConflictError: The tree is a copy sharing what it writes or signals with
         its standing original, or a copied tree's study publishes into another tree, as a
         confirmed prune refuses them.
@@ -834,13 +778,9 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     """
     if not experiment.persistent:
         raise PruneRefusedError(
-            f"storage: null keeps no ledger ({STORAGE_NULL_KEEPS_NOTHING}), so prune cannot tell "
-            "which trial directories a later run needs.",
+            "storage: null records no trials, so prune cannot tell which directories a later run "
+            "needs.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=(
-                "Delete by hand the directories of trials that did not win; a `--from-phase` "
-                "run reads each published winner's."
-            ),
         )
     ledger = validate_ledger(experiment)
     # A confirmed prune first records a moved tree (:func:`record_moves`), refusing a copy that
@@ -869,16 +809,11 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     recovered = _recovered_studies(experiment, studies, active=active)
     try:
         addresses = _refuse_unplaced_trials(judge, recovered)
-    except (PruneReadingChangedError, StudyFingerprintMismatchError) as exc:
+    except (PruneRefusedError, StudyFingerprintMismatchError) as exc:
         if not active:
             raise
-        # A run of this config started now is refused while one holds the lock, and the one in
-        # progress may be the run that re-reads or selects first.
-        raise PruneRefusedError(
-            str(exc),
-            action=OperatorAction.RETRY,
-            remediation="Run prune again once the active run ends.",
-        ) from exc
+        # The run in progress may be the one that re-reads or selects first.
+        raise PruneRefusedError(str(exc), action=OperatorAction.RETRY) from exc
     for phase_name, readings in studies.items():
         for study in readings:
             paths = trial_read_paths(recorded_gates(recorded_reading(study)))
@@ -926,10 +861,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     removed = {entry.path.resolve() for entry in plan.deletions}
     removed.update(path.resolve() for phase in plan.phases for path, _ in phase.leftovers)
     if journal is not None and any(path in removed for path in (journal, *journal.parents)):
-        raise PruneRefusedError(
-            f"Prune would remove the study journal {journal}.",
-            remediation="Keep the journal outside directories that prune removes.",
-        )
+        raise PruneRefusedError(f"Prune would remove the study journal {journal}.")
     return plan
 
 
@@ -1026,8 +958,7 @@ def _keep_linked_directories(
             if location in leftovers:
                 raise PruneRefusedError(
                     f"A kept link at {origin} depends on {location}, which a stopped prune moved "
-                    f"into {PRUNING_DIR}/ to remove.",
-                    remediation=f"Move the linked file out of {location} and update the link.",
+                    f"into {PRUNING_DIR}/ to remove."
                 )
             if location in deletions:
                 linked = deletions.pop(location)

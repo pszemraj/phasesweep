@@ -190,12 +190,12 @@ def test_grown_parent_keeps_trials_and_checks_the_winner_before_child_work(
     # A dependent with recorded studies has no launch count until its inherited values are known.
     for phase in (child, grandchild):
         awaits = any(
-            f"{phase.name}  warning: study and launch count depend on the inherited values" in line
+            line.startswith(f"{phase.name}  launch count unresolved until ")
             for line in plan_lines(caplog)
         )
         assert awaits is not child_fixes_x
     assert (
-        "would launch 1 trial across 1 phase (2 other phases replay)"
+        "would launch 1 trial across 1 phase"
         if child_fixes_x
         else "would launch 1 trial across 1 phase. Launch counts are unresolved for 2 phases"
     ) == plan_total(caplog)

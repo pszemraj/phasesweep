@@ -75,7 +75,7 @@ READ_PATHS = (*PURE_READ_PATHS, RECOVERY_READ_PATH)
 
 #: Operator-facing phrase that identifies a study-owned-elsewhere refusal on a
 #: text-only surface.
-_STUDY_OWNED_ELSEWHERE_PHRASE = "publishes into artifact root"
+_STUDY_OWNED_ELSEWHERE_PHRASE = "ran in artifact root"
 
 #: The verdict a ``ledger-only`` cell owes on the paths that act for a launch: recovery,
 #: which reaps through the studies it opens, and the dry run, which refuses what a launch
@@ -93,7 +93,7 @@ def _classify_message(message: str) -> str:
     """
     if _STUDY_OWNED_ELSEWHERE_PHRASE in message:
         return "study-owned-elsewhere"
-    if "No study directory at" in message:
+    if "No run has started at" in message:
         return "study-absent"
     return f"unclassified: {message}"
 

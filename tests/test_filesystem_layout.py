@@ -87,7 +87,7 @@ def test_a_refused_artifact_root_of_the_users_own_files_gets_no_ignore_files(
     source.parent.mkdir(parents=True)
     source.write_text("print('mine')\n")
 
-    with pytest.raises(ArtifactRootConflictError, match="unmarked PhaseSweep state entry 'p'"):
+    with pytest.raises(ArtifactRootConflictError, match="holds 'p' but no "):
         run_experiment(exp)
     assert not (_experiment_dir(exp) / ".gitignore").exists()
     assert not (_experiment_dir(exp) / ".ignore").exists()
@@ -98,7 +98,7 @@ def test_inspection_does_not_create_workdir(tmp_path: Path) -> None:
     """Dry runs and refused inspection leave missing artifact directories absent."""
     exp = make_experiment(workdir=str(tmp_path / "runs"))
     run_experiment(exp, dry_run=True)
-    with pytest.raises(StudyStorageUnavailableError, match="contains a started study"):
+    with pytest.raises(StudyStorageUnavailableError, match="No run has started at "):
         experiment_status(exp)
     assert not Path(exp.workdir).exists()
 

@@ -170,9 +170,7 @@ def test_a_high_target_measures_each_draw_once_and_retries_only_a_failure(
     finished = len(cells) + 1
     caplog.clear()
     run_experiment(experiment, dry_run=True)
-    assert (
-        f"p  target met ({finished} of {finished} trials recorded): would replay its existing result"
-    ) in plan_lines(caplog)
+    assert f"p  nothing to run, {finished} trials already finished" in plan_lines(caplog)
     assert run_experiment(experiment)["p"].metric == winner.metric
     assert len(_launched(launches)) == finished
 
@@ -193,8 +191,9 @@ def test_a_repeated_failure_stops_at_the_failure_limit_under_a_high_target(
     caplog.set_level(logging.INFO)
 
     run_experiment(experiment, dry_run=True)
-    allowed = f". The budget allows up to {retries} additional reruns if trials fail"
-    assert plan_total(caplog) == f"would launch 1 trial across 1 phase{allowed if retries else ''}"
+    assert plan_total(caplog) == "would launch 1 trial across 1 phase"
+    allowed = f"p  budget allows up to {retries} additional reruns if trials fail"
+    assert (allowed in plan_lines(caplog)) == (retries > 0)
     with pytest.raises(PhaseTrialsFailedError):
         run_experiment(experiment)
 
@@ -290,10 +289,8 @@ def test_a_dry_run_counts_launches_between_kept_trials_apart_from_possible_retri
     caplog.set_level(logging.INFO)
 
     run_experiment(experiment, dry_run=True)
-    assert plan_total(caplog) == (
-        "would launch 2 trials across 1 phase. "
-        "The budget allows up to 5 additional reruns if trials fail"
-    )
+    assert plan_total(caplog) == "would launch 2 trials across 1 phase"
+    assert "p  budget allows up to 5 additional reruns if trials fail" in plan_lines(caplog)
     run_experiment(experiment)
 
     assert sorted(_launched(launches)) == ["1 0 0", "2 0 0", "3 0 0", "4 0 0"]
@@ -866,7 +863,9 @@ def test_the_launch_count_leaves_out_every_retry_the_run_reads_later(
     before = len(_launched(launches))
     caplog.set_level(logging.INFO)
     run_experiment(gated, dry_run=True)
-    assert "q  would launch at least 1 trial to fill the target" in plan_lines(caplog)
+    assert (
+        "q  would launch 1 to 6 trials, depending on the re-read results and any trial failures"
+    ) in plan_lines(caplog)
     caplog.clear()
 
     run_experiment(gated)

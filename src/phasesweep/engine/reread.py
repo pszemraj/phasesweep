@@ -176,7 +176,7 @@ def _require_reread_time(
 ) -> None:
     """Refuse to start another read or accept incomplete evidence after the deadline.
 
-    :param Experiment experiment: Current configuration for recovery instructions.
+    :param Experiment experiment: Current configuration, which holds the budgets.
     :param Phase phase: Phase re-reading evidence.
     :param Deadline | None deadline: The deadline the re-read stops at.
     :param bool exhausted: Whether a read already stopped at the deadline, defaults to False.
@@ -471,36 +471,17 @@ def reusable_studies(
     return Reusable(reusable, environment)
 
 
-def continued_studies(
-    experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study]
-) -> list[optuna.Study]:
-    """Return the studies whose trials the phase keeps if each inherits the values it did before.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase, whose inherited values an earlier phase has yet to select.
-    :param Sequence[optuna.Study] studies: The phase's studies, oldest first.
-    :return list[optuna.Study]: Those the rest of the config still trains alike, oldest first.
-    """
-    return [
-        study
-        for study in studies
-        if (record := _recorded_identity(study)) is not None
-        and _trained_alike(experiment, phase, _recorded_inheritance(record), study)
-    ]
-
-
 def changed_environment_note(
     experiment: Experiment,
     phase: Phase,
-    inherited: Mapping[str, JsonValue] | None,
+    inherited: Mapping[str, JsonValue],
     others: Sequence[optuna.Study],
 ) -> str | None:
     """Say that a changed tracked variable keeps a phase from reusing its finished trials.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase, whose addressed study holds no trials yet.
-    :param Mapping[str, JsonValue] | None inherited: The parent layer it inherits now, or
-        ``None`` for studies already known to train alike (:func:`continued_studies`).
+    :param Mapping[str, JsonValue] inherited: The parent layer it inherits now.
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
     :return str | None: What follows ``since``, or ``None`` when no variable stands in the way.
     """
@@ -513,9 +494,7 @@ def changed_environment_note(
             and taken_from(trial) is None
             and _draw_params_in_domain(trial.params, domain)
         ]
-        if not reusable or not (
-            inherited is None or _trained_alike(experiment, phase, inherited, study)
-        ):
+        if not reusable or not _trained_alike(experiment, phase, inherited, study):
             continue
         change = _environment_difference(
             _environment_identity(experiment, phase.name, require_wandb_online=False), reusable
@@ -1512,13 +1491,13 @@ class Adoption:
         return f"reading settings changed ({changes}): " if changes else ""
 
     def describe(self, *, planned: bool) -> str:
-        """Name the adopted rows by kind, which a dry run and a run both report.
+        """Name the finished trials the phase reuses, which a dry run and a run both report.
 
         :param bool planned: Whether the rows are a dry run's plan rather than rows a run wrote.
-        :return str: The rows, joined into one clause.
+        :return str: One clause; empty when only failed and interrupted trials were adopted,
+            which the phase may train again.
         """
         parts = []
-        keep = "keep" if planned else "kept"
         if self.rereads:
             notes = [] if planned else [f"{self.changed} changed outcome"]
             could = "cannot" if planned else "could not"
@@ -1532,15 +1511,12 @@ class Adoption:
                     )
                     notes.append(f"{count} {could} {verb} {', '.join(names)}: {whose} {tail}")
             parts.append(
-                f"re-read {plural(self.rereads, 'kept trial')} from other reading studies"
+                f"re-read {plural(self.rereads, 'finished trial')}"
                 + (f" ({'; '.join(notes)})" if notes else "")
             )
         if self.carried:
+            keep = "keep" if planned else "kept"
             parts.append(f"{keep} {plural(self.carried, 'finished trial')} as recorded")
-        if self.failures:
-            parts.append(f"{keep} {plural(self.failures, 'trainer failure')} as recorded")
-        if self.interrupted:
-            parts.append(f"{keep} {plural(self.interrupted, 'interrupted trial')} as recorded")
         return ", ".join(parts)
 
 
@@ -1899,12 +1875,12 @@ def adopt_kept_attempts(
         flush(continues() and next_slot(mirror, experiment, phase) is not None)
     if replay is not None:
         carry_partial_decision(study, experiment, phase, replay)
-    if adoption.total:
+    if rows := adoption.describe(planned=False):
         report.info(
-            "%s  %s%s; no kept trial was retrained.",
+            "%s  %s%s",
             phase.name,
             adoption.changed_reading(reading_settings(experiment, phase)),
-            adoption.describe(planned=False),
+            rows,
         )
     return adoption
 

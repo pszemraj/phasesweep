@@ -127,7 +127,7 @@ def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(
     fixed = _experiment(tmp_path, trainer, _metric("loss"))
     caplog.set_level(logging.INFO)
     run_experiment(fixed, dry_run=True)
-    assert "would select from the re-read evidence" in caplog.text
+    assert "p  nothing to run, 3 trials already finished" in plan_lines(caplog)
     assert "refused" not in caplog.text
     winners = run_experiment(fixed)
 
@@ -187,8 +187,8 @@ def test_a_dry_run_allows_the_one_trial_a_corrected_key_would_measure(
 
     run_experiment(corrected, dry_run=True)
 
-    assert "would select from the re-read evidence" in caplog.text
-    assert "c  would launch 3 trials" in caplog.text
+    assert "p  nothing to run, 1 trial already finished" in plan_lines(caplog)
+    assert "c  would launch 3 trials" in plan_lines(caplog)
     assert run_experiment(corrected)["p"].metric == 1.0
     assert _launches(launches) == 1 + 3
 
@@ -284,12 +284,8 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     caplog.set_level(logging.INFO)
     before = tree_snapshot(tmp_path)
     run_experiment(corrected, dry_run=True)
-    assert (
-        "warning: aborts if enough re-reads in a row fail (max_consecutive_failures=5)"
-        in caplog.text
-    )
     assert "is refused" not in caplog.text
-    assert "p  launch count unresolved" in plan_lines(caplog)
+    assert ("p  would launch 0 to 3 trials, depending on the re-read results") in plan_lines(caplog)
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     assert _launches(launches) == 5
 
@@ -703,17 +699,9 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     before = tree_snapshot(tmp_path)
     caplog.set_level(logging.INFO)
     run_experiment(changed, dry_run=True)
-    assert any(
-        line.startswith(
-            "c  warning: study and launch count depend on the inherited values selected by 'p' (x)"
-        )
-        for line in plan_lines(caplog)
-    )
-    assert not any(line.startswith("c  would launch") for line in plan_lines(caplog))
-    assert example_commands(caplog)[-1][1] == "until 'p' publishes a winner: x"
-    assert plan_total(caplog) == (
-        "no launches for phases with known counts. Launch counts are unresolved for 1 phase"
-    )
+    assert "c  launch count unresolved until 'p' selects x" in plan_lines(caplog)
+    assert example_commands(caplog)[-1][1] == "until 'p' selects x"
+    assert plan_total(caplog) == "Launch counts are unresolved for 1 phase"
 
     caplog.clear()
     # A child with no studies will need its full budget under every parent winner.
@@ -801,12 +789,10 @@ def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
     lines = plan_lines(caplog)
     assert (
         'p  reading settings changed (metric.extractor.key: "loss" -> "acc"): '
-        "would re-read 3 kept trials from other reading studies; no kept trial would retrain"
+        "would re-read 3 finished trials"
     ) in lines
-    assert (
-        "p  target met (3 of 3 trials recorded): would select from the re-read evidence"
-    ) in lines
-    assert plan_total(caplog) == "would launch 0 trials across 0 phases"
+    assert "p  nothing to run, 3 trials already finished" in lines
+    assert plan_total(caplog) == "would launch 0 trials"
     assert not any("warning:" in line for line in lines)
 
 
@@ -849,18 +835,14 @@ def test_a_dry_run_counts_the_member_retry_a_failing_re_read_would_owe(
     run_experiment(changed, dry_run=True)
 
     assert _launches(launches) == 2
-    lines = plan_lines(caplog)
-    assert "p  launch count unresolved" in lines
-    assert "p  warning: may need to launch up to 1 trial depending on the re-read results" in lines
+    assert "p  would launch 0 to 1 trial, depending on the re-read results" in plan_lines(caplog)
 
     caplog.clear()
     top_up = changed.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 5})]})
     run_experiment(top_up, dry_run=True)
     lines = plan_lines(caplog)
-    assert "p  would launch at least 2 trials to fill the target" in lines
     assert (
-        "p  warning: may need to launch up to 3 trials depending on the re-read results "
-        "and any trial failures"
+        "p  would launch 2 to 3 trials, depending on the re-read results and any trial failures"
     ) in lines
     assert not any("additional rerun" in line for line in lines)
     assert _launches(launches) == 2
@@ -1015,9 +997,7 @@ def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
     with patch.object(preview_ops, "plan_adoption", wraps=adoption_plan_ops.plan_adoption) as plan:
         run_experiment(changed, dry_run=True)
     plan.assert_not_called()
-    assert (
-        "accepted a partial result at 3 of 4 trials: would select from the recorded evidence"
-    ) in caplog.text
+    assert "p  nothing to run, accepted a partial result at 3 of 4 trials" in plan_lines(caplog)
     winner = run_experiment(changed)["p"]
     assert winner.completion["incomplete"] and winner.completion["measured_trials"] == 2
     assert _launches(launches) == 3

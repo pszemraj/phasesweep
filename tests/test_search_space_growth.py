@@ -27,11 +27,7 @@ from phasesweep.config.search import (
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialTargetRefusedError
 from phasesweep.engine.fingerprints import _verify_fingerprint
-from phasesweep.engine.growth import (
-    CHOICES_ROUTE,
-    CMAES_ROUTE,
-    _search_space_growth,
-)
+from phasesweep.engine.growth import _search_space_growth
 from phasesweep.engine.optuna import _build_sampler, _draw_positions, _suggest_all
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -55,7 +51,7 @@ from tests.recovery_helpers import RerunHarness
 
 _ORIGINAL = [1e-4, 3e-4, 1e-3, 3e-3]
 _GROWN = [1e-5, *_ORIGINAL, 1e-2, 3e-2]
-_RENAME = "give `p` a new `name`, which runs it again from scratch"
+_RESTORE = "Restore the recorded value(s) to continue this study, or give the phase a new `name`."
 
 
 def _trainer(
@@ -305,25 +301,33 @@ def test_full_grid_growth_reserves_new_cells_after_spent_retries(
     assert sorted(_calls(calls)[already_finished:]) == sorted(set(_GROWN) - set(_ORIGINAL))
 
 
-@pytest.mark.parametrize("one_choice", [False, True], ids=["several-choices", "one-choice"])
-def test_int_to_float_choice_is_a_removal(one_choice: bool) -> None:
+@pytest.mark.parametrize(
+    ("original", "replacement", "change"),
+    [
+        (
+            [4, 8, 12],
+            [4, 8.0, 12],
+            "[4,8,12] -> [4,8.0,12]. search_space 'lr' holds choices that are not all ints or all "
+            "floats, which Optuna fixes for the life of a study",
+        ),
+        ([4, 8], [4.0, 8.0, 12.0], "[4,8] -> [4.0,8.0,12.0]"),
+    ],
+    ids=["one-choice", "several-choices"],
+)
+def test_int_to_float_choice_is_a_removal(
+    original: list[float], replacement: list[float], change: str
+) -> None:
     """Respelling ints as floats drops the ints, whose JSON text differs."""
-    original, replacement = ([4, 8, 12], [4, 8.0, 12]) if one_choice else ([4, 8], [4.0, 8.0, 12.0])
     error = fingerprint_refusal(
         _stamped(_phase(original)), make_experiment(phases=[_phase(replacement)])
     )
-    if one_choice:
-        assert "[4,8,12] -> [4,8.0,12]" in str(error)
-        assert "fingerprint" not in str(error)
-        assert error.remediation == f"Put back lr 8, or {_RENAME}."
-    else:
-        assert "search_space 'lr' dropped 4, 8;" in str(error)
-        assert error.remediation == f"Put back lr 4, 8, or {_RENAME}."
+    assert str(error).endswith(f"Changed: phase.search_space.lr.choices: {change}.")
+    assert error.remediation == _RESTORE
 
 
 @pytest.mark.integration
 def test_dropping_a_value_refuses_and_names_it(tmp_path: Path) -> None:
-    """A removal beside an addition refuses before any trial launches, names the dropped value, and leaves the record as it was."""
+    """A removal beside an addition refuses before any trial launches, shows both lists, and leaves the record as it was."""
     trainer, calls = _trainer(tmp_path)
     original = _experiment(tmp_path, trainer, _phase(_ORIGINAL))
     run_experiment(original)
@@ -334,10 +338,10 @@ def test_dropping_a_value_refuses_and_names_it(tmp_path: Path) -> None:
         run_experiment(_experiment(tmp_path, trainer, _phase(swapped)))
 
     assert str(caught.value).endswith(
-        "search_space 'lr' dropped 0.0003; added values alone keep the study and run only the "
-        "new ones."
+        "Changed: phase.search_space.lr.choices: [0.0001,0.0003,0.001,0.003] -> "
+        "[0.0001,0.001,0.003,0.01]."
     )
-    assert caught.value.remediation == f"Put back lr 0.0003, or {_RENAME}."
+    assert caught.value.remediation == _RESTORE
     assert len(_calls(calls)) == len(_ORIGINAL)
     assert _recorded_identity(phase_study(original)) == recorded
 
@@ -504,44 +508,46 @@ def _choices(*values: object) -> SearchParam:
 @pytest.mark.contract
 @pytest.mark.parametrize(
     ("old", "new", "sampler", "expected"),
+    # What the change gives: growth, a refusal its two values explain, or the reason it adds.
     [
         (_int(0, 4), _int(0, 8), _GRID, "grows"),
         (_int(0, 8, 2), _int(0, 8), _GRID, "grows"),
-        (_int(0, 8), _int(0, 8, 2), _GRID, "dropped"),
+        (_int(0, 8), _int(0, 8, 2), _GRID, None),
         (_float(0.1, 0.4, step=0.1), _float(0.0, 0.4, step=0.05), _GRID, "grows"),
         (_choices(1e-4, 1e-3), _choices(1e-4, 1e-3, 1e-2), _GRID, "grows"),
         (_choices(4, 8), _int(0, 12, 4), _GRID, "grows"),
-        (_choices(1, 2), _choices(1.0, 2.0, 3.0), _GRID, "dropped"),
-        (_choices("a", "b"), _choices("a", "b", "c"), _GRID, CHOICES_ROUTE),
-        (_choices(True, False), _choices(True, False, None), _GRID, CHOICES_ROUTE),
-        (_choices(1, 2), _choices(1, 2, 2.5), _GRID, CHOICES_ROUTE),
+        (_choices(1, 2), _choices(1.0, 2.0, 3.0), _GRID, None),
+        (_choices("a", "b"), _choices("a", "b", "c"), _GRID, "not all ints or all floats"),
+        (_choices("a", "b"), _choices("a", "c"), _GRID, "not all ints or all floats"),
+        (_choices(True, False), _choices(True, False, None), _GRID, "not all ints or all floats"),
+        (_choices(1, 2), _choices(1, 2, 2.5), _GRID, "not all ints or all floats"),
         (_float(1e-4, 1e-3, log=True), _float(1e-5, 1e-2, log=True), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.2), _float(0.0, 2.0, step=0.1), _RANDOM, "grows"),
-        (_float(0.0, 1.0, step=0.2), _float(0.0, 1.2, step=0.3), _RANDOM, "dropped"),
-        (_float(0.0, 1.0), _float(0.0, 1.0, step=0.5), _RANDOM, "dropped"),
+        (_float(0.0, 1.0, step=0.2), _float(0.0, 1.2, step=0.3), _RANDOM, None),
+        (_float(0.0, 1.0), _float(0.0, 1.0, step=0.5), _RANDOM, None),
         (_float(0.2, 0.2, step=0.05), _float(0.1, 0.3, step=0.1), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.5), _float(-1.0, 1.0), _RANDOM, "grows"),
-        (_float(0.1, 1.0), _float(0.2, 1.0), _RANDOM, "dropped"),
-        (_int(0, 10), _int(1, 10), _RANDOM, "dropped"),
-        (_int(0, 10, 2), _int(1, 11, 2), _RANDOM, "dropped"),
+        (_float(0.1, 1.0), _float(0.2, 1.0), _RANDOM, None),
+        (_int(0, 10), _int(1, 10), _RANDOM, None),
+        (_int(0, 10, 2), _int(1, 11, 2), _RANDOM, None),
         (_int(2, 2), _int(0, 4, 2), _RANDOM, "grows"),
-        (_int(2, 2), _int(1, 5, 2), _RANDOM, "dropped"),
-        (_float(0.1, 1.0, log=True), _float(0.1, 2.0), _RANDOM, "refused"),
-        (_int(0, 10), _float(0.0, 10.0), _RANDOM, "refused"),
-        (_choices(1, 2), _choices(1, 2, 3), Sampler(type="tpe", seed=0), CHOICES_ROUTE),
-        (_float(0.0, 1.0), _float(0.0, 2.0), Sampler(type="cmaes", seed=0), CMAES_ROUTE),
+        (_int(2, 2), _int(1, 5, 2), _RANDOM, None),
+        (_float(0.1, 1.0, log=True), _float(0.1, 2.0), _RANDOM, None),
+        (_int(0, 10), _float(0.0, 10.0), _RANDOM, None),
+        (_choices(1, 2), _choices(1, 2, 3), Sampler(type="tpe", seed=0), "holds choices, which"),
+        (_float(0.0, 1.0), _float(0.0, 2.0), Sampler(type="cmaes", seed=0), "under CMA-ES"),
     ],
 )
 def test_range_superset_rules(
-    old: SearchParam, new: SearchParam, sampler: Sampler, expected: str
+    old: SearchParam, new: SearchParam, sampler: Sampler, expected: str | None
 ) -> None:
-    """Each kind of change is growth, a removal, or a refusal with its own route, as the growth table says."""
+    """A change grows a key only when every recorded value stays, and a rule the two values do not show is named."""
     verdict = _search_space_growth(dump_json(old), dump_json(new), sampler=sampler)
     if expected == "grows":
         assert verdict.grows and verdict.gained
-    elif expected == "dropped":
-        assert verdict.dropped and not verdict.grows
-    elif expected == "refused":
-        assert verdict.refusal is not None and verdict.route is None and not verdict.dropped
+        return
+    assert not verdict.grows and not verdict.gained
+    if expected is None:
+        assert verdict.reason is None
     else:
-        assert verdict.refusal is not None and verdict.route == expected and not verdict.dropped
+        assert verdict.reason is not None and expected in verdict.reason

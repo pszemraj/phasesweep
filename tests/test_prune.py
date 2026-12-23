@@ -183,14 +183,15 @@ def test_report_only_changes_nothing_and_says_what_a_deletion_costs(
     assert f"p: delete {len(losers)} of 4 trial directories" in out
     assert re.search(r"keep +trial_\d{5} .* current winner", out)
     assert invoke_cli_boundary(["prune", str(config), "--set", "storage=null"], monkeypatch) == 1
-    refusal = capsys.readouterr().err
-    assert "storage: null keeps no ledger" in refusal
-    assert "reads each published winner's" in refusal
+    assert capsys.readouterr().err.splitlines()[-1] == (
+        "phasesweep: storage: null records no trials, so prune cannot tell which directories a "
+        "later run needs."
+    )
 
 
 @pytest.mark.parametrize(
     ("ledger", "refusal"),
-    [({}, "lies outside the copy"), ({"storage": "auto"}, "trainer it started, is running")],
+    [({}, "shares its journal"), ({"storage": "auto"}, "shares its running trainers")],
     ids=["sharing-the-originals-journal", "of-a-running-sweep"],
 )
 def test_report_refuses_a_copy_of_a_standing_tree_as_confirm_does(
@@ -375,7 +376,7 @@ def test_only_the_study_the_next_run_reads_names_the_current_winner(tmp_path: Pa
 
     kept = {entry.path.name: entry.kept for entry in plan.entries}
     assert kept[_directory(real[winner]).name] == "current winner"
-    assert kept[_directory(loser).name] == "winner of study t::p::earlier"
+    assert kept[_directory(loser).name] == "winner under other settings"
 
 
 def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
@@ -452,11 +453,8 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     assert scored[_directory(retried).name] == retried.number + 1
     assert kept[_directory(real[winner]).name] == "current winner"
     assert kept[_directory(recorded_winner).name] == "winner in generation older"
-    assert kept[_directory(running).name] is not None
-    assert kept[_directory(running).name].startswith("RUNNING")
-    assert kept[_directory(owed).name] == (
-        "INTERRUPTED: its draw is unmeasured, and its rerun uses this directory"
-    )
+    assert kept[_directory(running).name] == "RUNNING"
+    assert kept[_directory(owed).name] == "INTERRUPTED: its rerun continues here"
     assert kept[_directory(queued_source).name] == "WAITING: a queued rerun continues it"
     assert kept[_directory(failed).name] == "FAIL: a retry or a corrected reading continues there"
     assert kept[_directory(sibling_failed).name] == (
@@ -535,7 +533,7 @@ def test_an_accepted_partial_result_keeps_its_cut_trial_for_a_run_without_the_op
     plan = _prune(experiment)
 
     (entry,) = [entry for entry in plan.phases[0].entries if entry.path == _directory(cut)]
-    assert entry.kept == "INTERRUPTED: its draw is unmeasured, and its rerun uses this directory"
+    assert entry.kept == "INTERRUPTED: its rerun continues here"
     release.touch()
     strict = experiment.model_copy(
         update={
@@ -656,10 +654,12 @@ def test_prune_reads_a_historical_winners_trial_dir_by_the_publication_rule(
         prune_ops.plan_prune(experiment)
 
 
-def test_an_altered_earlier_publication_names_the_way_out_that_works(tmp_path: Path) -> None:
-    """An earlier generation whose winner record was altered refuses with a way out that works
-    when it cannot be restored: moving its publication records away, keeping its config
-    snapshot, lets a confirmed prune delete the losers that generation ran."""
+def test_an_altered_earlier_publication_refuses_until_its_records_move_away(
+    tmp_path: Path,
+) -> None:
+    """An earlier generation whose winner record was altered refuses the prune. Moving its
+    publication records away, keeping its config snapshot, lets a confirmed prune delete the
+    losers that generation ran."""
     run_experiment(_experiment(tmp_path))
     pointer = prune_ops._read_pointer_target(_experiment(tmp_path))
     assert pointer is not None
@@ -670,14 +670,9 @@ def test_an_altered_earlier_publication_names_the_way_out_that_works(tmp_path: P
 
     with pytest.raises(
         prune_ops.PruneRefusedError, match="phases/p/winner.yaml changed after it was published"
-    ) as refused:
+    ):
         _prune(experiment)
 
-    assert refused.value.remediation is not None
-    assert (
-        f"move summary.yaml, generation.yaml and phases/ out of {earlier}"
-        in refused.value.remediation
-    )
     moved = tmp_path / "moved"
     moved.mkdir()
     for name in ("summary.yaml", "generation.yaml", "phases"):
@@ -752,8 +747,8 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
     caplog.set_level(logging.INFO)
     run_experiment(gated, dry_run=True)
     notice = (
-        "would re-read 4 kept trials from other reading studies (3 cannot pass artifact_size "
-        "ckpt.bin: their trial directories are gone); no kept trial would retrain"
+        "would re-read 4 finished trials (3 cannot pass artifact_size ckpt.bin: their trial "
+        "directories are gone)"
     )
     assert any(line.endswith(notice) for line in plan_lines(caplog))
     run_experiment(gated)
@@ -848,8 +843,7 @@ def test_pruned_trial_file_gates_use_the_retained_bytes(
     )
     caplog.set_level(logging.INFO)
     run_experiment(rekeyed, dry_run=True)
-    notice = "would re-read 2 kept trials from other reading studies; no kept trial would retrain"
-    assert any(line.endswith(notice) for line in plan_lines(caplog))
+    assert any(line.endswith("would re-read 2 finished trials") for line in plan_lines(caplog))
 
     assert run_experiment(rekeyed)["p"].trial_number == winner.number
     (failed,) = [row for row in _rows(rekeyed) if row.state == optuna.trial.TrialState.FAIL]
@@ -885,15 +879,10 @@ def test_pruned_trials_reread_gates_on_captured_streams(
     )
     caplog.set_level(logging.INFO)
     run_experiment(gated, dry_run=True)
-    reread = "re-read 2 kept trials from other reading studies"
-    assert any(
-        line.endswith(f"would {reread}; no kept trial would retrain") for line in plan_lines(caplog)
-    )
+    reread = "re-read 2 finished trials"
+    assert any(line.endswith(f"would {reread}") for line in plan_lines(caplog))
     run_experiment(gated)
-    assert any(
-        line.endswith(f"{reread} (0 changed outcome); no kept trial was retrained.")
-        for line in caplog.messages
-    )
+    assert any(line.endswith(f"{reread} (0 changed outcome)") for line in caplog.messages)
     assert [trial.value for trial in _rows(gated)] == [trial.value for trial in _rows(experiment)]
     assert not _directory(loser).exists()
     assert "logs and the files the metrics were read from are kept." in report
@@ -1179,8 +1168,8 @@ def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(
     caplog.set_level(logging.INFO)
     run_experiment(moved, dry_run=True)
     notice = (
-        f"would re-read 3 kept trials from other reading studies (2 cannot read {name}: "
-        "their trial directories are gone and prune kept no copy); no kept trial would retrain"
+        f"would re-read 3 finished trials (2 cannot read {name}: their trial directories are gone "
+        "and prune kept no copy)"
     )
     assert any(line.endswith(notice) for line in plan_lines(caplog))
 
@@ -1245,8 +1234,8 @@ def test_a_dry_run_counts_pruned_trials_whose_envelope_constraint_file_was_not_k
     caplog.set_level(logging.INFO)
     run_experiment(constrained, dry_run=True)
     notice = (
-        "would re-read 3 kept trials from other reading studies (2 cannot read constraint.json: "
-        "their trial directories are gone and prune kept no copy); no kept trial would retrain"
+        "would re-read 3 finished trials (2 cannot read constraint.json: their trial directories "
+        "are gone and prune kept no copy)"
     )
     assert any(line.endswith(notice) for line in plan_lines(caplog))
 
@@ -1294,15 +1283,15 @@ def test_prune_refuses_a_changed_reading_until_a_run_rereads_its_trials(
     with monkeypatch.context() as started:
         started.chdir(elsewhere)
         for attempt in (prune_ops.plan_prune, _prune):
-            with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+            with pytest.raises(prune_ops.PruneRefusedError) as refused:
                 attempt(edited)
             assert str(refused.value) == refusal
+            assert refused.value.action is not OperatorAction.RETRY
     # The run in progress may be the one that re-reads them, so the preview waits for it.
     with _experiment_lock(edited), pytest.raises(prune_ops.PruneRefusedError) as waiting:
         prune_ops.plan_prune(edited, active=True)
     assert str(waiting.value) == refusal
     assert waiting.value.action is OperatorAction.RETRY
-    assert waiting.value.remediation == "Run prune again once the active run ends."
     assert all(directory.is_dir() for directory in directories.values())
 
     assert run_experiment(edited)["p"].metric == -3
@@ -1351,7 +1340,7 @@ def test_prune_refuses_a_changed_reading_beside_a_changed_tmpdir(tmp_path: Path)
     run_experiment(_experiment(tmp_path, env={"TMPDIR": str(tmp_path)}, **grid))
     edited = _experiment(tmp_path, key="aux.double", env={"TMPDIR": str(tmp_path / "runs")}, **grid)
 
-    with pytest.raises(prune_ops.PruneReadingChangedError, match="3 finished trials were scored"):
+    with pytest.raises(prune_ops.PruneRefusedError, match="3 finished trials were scored"):
         prune_ops.plan_prune(edited)
 
 
@@ -1370,7 +1359,7 @@ def test_prune_names_the_extractor_of_the_trials_that_need_rereading(tmp_path: P
         update={"metric": edited.metric.model_copy(update={"goal": "maximize"})}
     )
 
-    with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+    with pytest.raises(prune_ops.PruneRefusedError) as refused:
         prune_ops.plan_prune(edited)
     assert '2 finished trials were scored (metric.extractor.key: "loss" -> "aux.double")' in str(
         refused.value
@@ -1385,8 +1374,8 @@ def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
 
     The parent has another trial to launch, which may win. The child holds finished trials under an
     earlier winner of the parent, or a new gate has its trials read again. Prune and its preview
-    refuse either way, naming the parent and deleting nothing, and after the run they name, prune
-    keeps that run's winner.
+    refuse either way, naming the parent and deleting nothing, and after a run, prune keeps that
+    run's winner.
     """
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -1437,13 +1426,12 @@ def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
     assert directories
 
     for attempt in (prune_ops.plan_prune, _prune):
-        with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+        with pytest.raises(prune_ops.PruneRefusedError) as refused:
             attempt(grown)
         assert str(refused.value) == (
-            "The next run selects a winner for 'parent' first, and that decides which study of "
-            "phase 'child' it reads, so prune cannot tell which trial directories that phase needs."
+            "Phase 'child' depends on the winner the next run selects for 'parent', so prune "
+            "cannot tell which of its trials that run selects."
         )
-        assert refused.value.remediation == "Run this config first, then prune."
     assert sorted(_experiment_dir(grown).glob("*/trial_*")) == directories
 
     assert run_experiment(grown)["child"].metric == 4
@@ -1538,9 +1526,8 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
     The runner is killed while trial 0 trains and after trials 1 and 2 complete; trial 0 and
     trial 3 finish afterwards. A corrected goal and a new checkpoint gate make the next run
     re-read every trial and select trial 1. Prune and its preview refuse, as the dry run does,
-    naming the phase and deleting nothing, and after the run they name prune keeps its winner.
-    While another operation holds the lock, the preview says that operation has yet to read the
-    result and exits 75 to be run again, instead of naming a run that would be refused.
+    naming the phase and deleting nothing, and after that run prune keeps its winner. While
+    another operation holds the lock, the preview exits 75 to be run again.
     """
     release, later = tmp_path / "release", tmp_path / "later"
     write_trainer(
@@ -1596,30 +1583,19 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
     directories = sorted(_experiment_dir(corrected).glob("p/trial_*"))
     assert len(directories) == 4
 
-    with pytest.raises(PhaseSweepError, match="completed trainer evidence awaiting recovery"):
+    unread = "Phase 'p' has a finished trial whose result no run has read yet, so"
+    unknown = f"{unread} prune cannot tell which trial the next run selects."
+    with pytest.raises(PhaseSweepError) as uncounted:
         run_experiment(corrected, dry_run=True)
+    assert str(uncounted.value) == f"{unread} the dry run cannot count its trials."
     for attempt in (prune_ops.plan_prune, _prune):
-        with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+        with pytest.raises(PhaseSweepError) as refused:
             attempt(corrected)
-        assert str(refused.value) == (
-            "Phase 'p' has a trial whose training finished and whose result no run has read "
-            "yet, so prune cannot tell which trial the next run selects."
-        )
-        assert refused.value.remediation == "Run this config first, then prune."
+        assert str(refused.value) == unknown
     config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
     with _experiment_lock(corrected) if busy else contextlib.nullcontext():
         assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == (75 if busy else 1)
-    reported = capsys.readouterr().err.splitlines()
-    if busy:
-        assert reported[-2:] == [
-            "phasesweep: Phase 'p' has a trial whose training finished and whose result the "
-            "active operation has not read yet, so prune cannot tell which trial the next run "
-            "selects.",
-            "fix: Run prune again once the active run has recorded that trial's result, which "
-            "`phasesweep status --trials` with the same config shows.",
-        ]
-    else:
-        assert f"phasesweep: {refused.value}" in reported
+    assert capsys.readouterr().err.splitlines()[-1] == f"phasesweep: {unknown}"
     assert sorted(_experiment_dir(corrected).glob("p/trial_*")) == directories
 
     assert run_experiment(corrected)["p"].trial_number == 1
@@ -1662,19 +1638,17 @@ def test_prune_refuses_while_the_next_run_rereads_a_trial_after_a_launch(
         "the next run selects."
     )
     for attempt in (prune_ops.plan_prune, _prune):
-        with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+        with pytest.raises(prune_ops.PruneRefusedError) as refused:
             attempt(grown)
         assert str(refused.value) == refusal
-        assert refused.value.remediation == "Run this config first, then prune."
     with _experiment_lock(grown), pytest.raises(prune_ops.PruneRefusedError) as waiting:
         prune_ops.plan_prune(grown, active=True)
     assert str(waiting.value) == refusal
-    assert waiting.value.remediation == "Run prune again once the active run ends."
+    assert waiting.value.action is OperatorAction.RETRY
     assert all(directory.is_dir() for directory in directories.values())
     caplog.set_level(logging.INFO)
     run_experiment(grown, dry_run=True)
-    notice = "would re-read 1 kept trial from other reading studies; no kept trial would retrain"
-    assert any(line.endswith(notice) for line in plan_lines(caplog))
+    assert any(line.endswith("would re-read 1 finished trial") for line in plan_lines(caplog))
 
     assert run_experiment(grown)["p"].metric == 1
     assert directories[1] not in {entry.path for entry in _prune(grown).deletions}
@@ -1690,7 +1664,7 @@ def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(
     The first run maximizes by mistake. Corrected with a target of two, the grid keeps ``x=3`` and
     ``x=2`` and drops ``x=1``. With ``x=3`` carried by a one-trial run and a fourth value added,
     the next run launches ``x=4`` before it carries ``x=2``. Prune and its preview refuse, deleting
-    nothing, and after the run they name, prune keeps ``x=2``, which wins.
+    nothing, and after that run prune keeps ``x=2``, which wins.
     """
     grid = {"sampler": Sampler(type="grid", seed=8), "allow_partial_grid": True}
     three = {"x": IntParam(type="int", low=1, high=3)}
@@ -1708,7 +1682,7 @@ def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(
 
     trials = "1 finished trial was" if after_launch else "2 finished trials were"
     for attempt in (prune_ops.plan_prune, _prune):
-        with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
+        with pytest.raises(prune_ops.PruneRefusedError) as refused:
             attempt(corrected)
         assert str(refused.value) == (
             f"The reading settings of phase 'p' changed since {trials} scored (metric.goal: "

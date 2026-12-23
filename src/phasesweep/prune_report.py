@@ -161,12 +161,11 @@ def prune_command(
 
     :param Experiment experiment: The config as the command resolved it.
     :param str config: The config path as typed.
-    :param bool | None busy: Whether another operation holds the experiment's lock, which the
-        report states and a refusal that waits on a run depends on.
+    :param bool | None busy: Whether a run holds the experiment's lock, for the report and for
+        the exit status of a refusal that waits on a run.
     :param bool confirm: Delete the directories instead of only reporting them.
     :raises ExperimentLockBusyError: With ``confirm``, another operation holds the lock.
-    :raises PhaseSweepError: The next run of this config decides which trials it reads, or the
-        run that holds the lock does.
+    :raises PhaseSweepError: The records do not say which directories a later run needs.
     """
     width, color = prose_width(sys.stdout), use_color(sys.stdout)
 

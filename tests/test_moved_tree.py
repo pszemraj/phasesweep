@@ -24,6 +24,7 @@ from phasesweep.engine.artifact_roots import _claim_study_artifact_root
 from phasesweep.engine.fingerprints import _execution_identity
 from phasesweep.engine.ledger import claim_ledger, open_existing_studies, validate_ledger
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
+from phasesweep.errors import FRESH_STUDY, NEW_STUDY_STEP
 from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore, handle_in_tree
@@ -47,6 +48,8 @@ from tests.recovery_helpers import PhasesweepRuns, recover_run_cli
 
 #: Raises the depth phase's budget by one trial over the config's two.
 _TOP_UP = ("--set", "phases[depth].n_trials=3")
+
+_RESTORE = f"Restore the recorded value(s) to continue this study, or {FRESH_STUDY}."
 
 
 def _config_text(
@@ -193,23 +196,20 @@ def _notice(old: Path, new: Path) -> str:
     :param Path new: Project directory after it.
     :return str: The notice.
     """
-    return (
-        f"Artifact tree moved from {old / 'runs' / 't'} to {new / 'runs' / 't'}; "
-        "its records now name the new place."
-    )
+    return f"The artifact tree's records now name {new / 'runs' / 't'}, not {old / 'runs' / 't'}."
 
 
-def _shares_journal(copy: Path, original: Path) -> str:
-    """Spell the refusal of a copy whose journal lies outside it while its original stands.
+def _copy_refusal(copy: Path, original: Path, shared: str) -> str:
+    """Spell the refusal of a copy while its original stands.
 
     :param Path copy: The copy's project directory.
     :param Path original: The original's project directory.
+    :param str shared: What the copy shares with it, as the refusal names it.
     :return str: The refusal and its step, as :func:`_refused` collapses them.
     """
     return (
         f"Artifact root '{copy / 'runs' / 't'}' is a copy of '{original / 'runs' / 't'}', "
-        "which still stands, and its journal lies outside the copy, so the studies in it are "
-        "that tree's. fix: Continue that sweep from its own project, or set a new `experiment` name"
+        f"which still stands, and shares its {shared}. fix: {NEW_STUDY_STEP}"
     )
 
 
@@ -255,7 +255,7 @@ def test_a_moved_project_tops_up_and_says_so_once(tmp_path: Path) -> None:
     assert "1 trial to run" in first and "2 already finished" in first
     assert _bound_root(new) == str(new / "runs" / "t")
     again = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
-    assert "Artifact tree moved" not in again and "nothing to run" in again
+    assert "artifact tree's records now name" not in again and "nothing to run" in again
 
 
 @pytest.mark.integration
@@ -297,9 +297,12 @@ def test_reads_after_a_move_write_nothing_and_a_confirmed_prune_records_it(
     winners = _ok(_phasesweep(new, "show-winners", "experiment.yaml"))
     report = _ok(_phasesweep(new, "prune", "experiment.yaml"))
 
-    assert "2 of 2 trials" in status and "Artifact tree moved" not in status
+    assert "2 of 2 trials" in status and "artifact tree's records now name" not in status
     assert f"# trial_dir: {new / 'runs' / 't' / 'depth'}/trial_0000" in winners
-    assert "delete 1 of 2 trial directories" in report and "Artifact tree moved" not in report
+    assert (
+        "delete 1 of 2 trial directories" in report
+        and "artifact tree's records now name" not in report
+    )
     assert _bound_root(new) == recorded
     pruned = _ok(_phasesweep(new, "prune", "experiment.yaml", "--confirm"))
     assert pruned.count(_notice(old, new)) == 1
@@ -327,12 +330,11 @@ def test_an_external_ledger_follows_its_moved_tree_and_refuses_a_copy(
     assert moved.count(_notice(old, new)) == 1 and "1 trial to run" in moved
     # A case-insensitive filesystem still finds the renamed original at the copy's recorded root.
     if (old / "runs" / "t").exists():
-        assert _shares_journal(copy, old) in refused
+        assert _copy_refusal(copy, old, "journal") in refused
     else:
         assert (
-            f"publishes into artifact root '{new / 'runs' / 't'}', "
-            f"but this config offers '{copy / 'runs' / 't'}'. "
-            "fix: Continue that sweep from its own project"
+            f"ran in artifact root '{new / 'runs' / 't'}', "
+            f"but this config uses '{copy / 'runs' / 't'}'. fix: {NEW_STUDY_STEP}"
         ) in refused
     assert _bound_root(copy) == str(old / "runs" / "t")
 
@@ -366,7 +368,7 @@ def test_a_copied_tree_with_its_own_journal_continues_as_a_fork(tmp_path: Path) 
     kept = _ok(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
 
     assert "1 trial to run" in forked and "1 trial to run" in kept
-    assert "Artifact tree moved" not in kept
+    assert "artifact tree's records now name" not in kept
     assert _bound_root(fork) == str(fork / "runs" / "t")
     assert _bound_root(original) == str(original / "runs" / "t")
 
@@ -386,7 +388,7 @@ def test_a_copy_sharing_the_originals_lock_needs_an_independent_copy(tmp_path: P
         result = _phasesweep(backup, "run", "experiment.yaml", *_TOP_UP, *flags)
         output = _refused(result)
         assert result.returncode == 1, output
-        assert "same experiment lock" in output and "without hard links" in output
+        assert _copy_refusal(backup, original, "experiment lock") in output
 
     independent = tmp_path / "independent"
     shutil.copytree(backup, independent)
@@ -428,7 +430,7 @@ def test_a_renamed_project_with_its_journal_beside_the_tree_continues(
     assert "depth skipped: using its validated earlier winner" in resumed
     assert "1 trial to run" in resumed
     for output in (status, winners, report, resumed):
-        assert "Artifact tree moved" not in output
+        assert "artifact tree's records now name" not in output
 
 
 @pytest.mark.integration
@@ -483,9 +485,9 @@ def test_a_copied_project_with_its_journal_beside_the_tree_reads_and_refuses_eve
     assert "depth: 2 of 2 trials" in status
     assert f"# trial_dir: {copy / 'runs' / 't' / 'depth'}/trial_0000" in winners
     for refused in refusals:
-        assert _shares_journal(copy, original) in refused
+        assert _copy_refusal(copy, original, "journal") in refused
     assert _bound_root(copy) == str(original / "runs" / "t")
-    assert "1 trial to run" in kept and "Artifact tree moved" not in kept
+    assert "1 trial to run" in kept and "artifact tree's records now name" not in kept
 
 
 @pytest.mark.integration
@@ -511,7 +513,7 @@ def test_a_project_renamed_aside_keeps_its_journal_when_a_new_one_takes_its_old_
         assert _bound_root(archived) == str(archived / "runs" / "t")
     else:
         refused = _refused(resumed)
-        assert "Continue that sweep from its own project" in refused
+        assert f"fix: {NEW_STUDY_STEP}" in refused
         assert "COMPLETE" not in refused and "storage: journal://" not in refused
 
 
@@ -551,8 +553,7 @@ def test_a_tree_moved_next_to_another_projects_journal_is_refused_without_retrai
         for refused in refusals:
             assert (
                 f"Artifact root '{new / 'runs' / 't'}' was moved away from its storage ledger "
-                f"{journal}. fix: Set `storage: journal:///{journal}` to continue its sweep, or "
-                "set a new `experiment` name"
+                f"{journal}. fix: Set `storage: journal:///{journal}`."
             ) in refused
         resumed = _ok(_phasesweep(new, "run", "t.yaml", "--set", f"storage=journal:///{journal}"))
         assert resumed.count(_notice(old, new)) == 1
@@ -596,18 +597,13 @@ def test_a_copy_of_a_running_sweep_with_its_journal_outside_its_tree_is_sent_bac
     after = _refused(_phasesweep(copy, "run", "experiment.yaml"))
     kept = _ok(_phasesweep(original, "run", "experiment.yaml", *_TOP_UP))
 
-    refusal = (
-        f"A sweep, or a trainer it started, is running in artifact root "
-        f"'{original / 'runs' / 't'}', which this tree was copied from, so this copy's records "
-        "may name that sweep's running trainers. fix: Continue that sweep from its own project, "
-        "or set a new `experiment` name"
-    )
+    refusal = _copy_refusal(copy, original, "journal")
     assert f"# {refusal.replace(' fix: ', ' # fix: ')}" in status
     assert "No run is active" not in status and "phasesweep run" not in status
     for result in during:
         assert result.returncode == 1, result.args
         assert refusal in " ".join((result.stdout + result.stderr).split())
-    assert _shares_journal(copy, original) in after
+    assert refusal in after
     assert "1 trial to run" in kept
 
 
@@ -644,7 +640,7 @@ def test_a_copy_sharing_its_originals_journal_is_refused_whatever_phases_it_name
     resumed = _ok(_phasesweep(original, "run", "experiment.yaml"))
 
     for refused in refusals:
-        assert _shares_journal(copy, original) in refused
+        assert _copy_refusal(copy, original, "journal") in refused
     assert unchanged
     assert _bound_root(copy) == str(original / "runs" / "t")
     if journal_holds == "interrupted-phase":
@@ -682,7 +678,7 @@ def test_a_project_moved_away_from_the_journal_beside_it_is_refused_until_storag
     for refused in refusals:
         assert (
             f"Artifact root '{new / 'runs' / 't'}' was moved away from its storage ledger "
-            f"{journal}. fix: Set `storage: journal:///{journal}` to continue its sweep"
+            f"{journal}. fix: Set `storage: journal:///{journal}`."
         ) in refused
     assert not (tmp_path / "b" / "shared" / "phases.journal").exists()
     assert resumed.count(_notice(old, new)) == 1
@@ -735,12 +731,7 @@ def test_a_copy_of_a_tree_whose_sweep_is_running_is_refused_until_that_sweep_sto
     assert live.wait(timeout=60) == 0, runs.log.read_text()
     forked = _ok(_phasesweep(copy, "run", "experiment.yaml"))
 
-    refusal = (
-        f"A sweep, or a trainer it started, is running in artifact root "
-        f"'{original / 'runs' / 't'}', which this tree was copied from, so this copy's records "
-        "may name that sweep's running trainers. fix: Rerun here once that sweep and its "
-        "trainers have stopped, or set a new `experiment` name"
-    )
+    refusal = _copy_refusal(copy, original, "running trainers")
     assert refusal in claimed and refusal in pruned
     assert tree / "artifact_root_binding.json" in records and unchanged == records
     assert "INTERRUPTED" not in runs.log.read_text()
@@ -835,12 +826,7 @@ def test_a_copy_is_refused_while_a_trainer_of_its_killed_original_runs(
     forked = _ok(_phasesweep(copy, "run", "experiment.yaml"))
     resumed = _ok(_phasesweep(original, "run", "experiment.yaml"))
 
-    refusal = (
-        f"A sweep, or a trainer it started, is running in artifact root "
-        f"'{original / 'runs' / 't'}', which this tree was copied from, so this copy's records "
-        "may name that sweep's running trainers. fix: Rerun here once that sweep and its "
-        "trainers have stopped, or set a new `experiment` name"
-    )
+    refusal = _copy_refusal(copy, original, "running trainers")
     assert f"# {refusal.replace(' fix: ', ' # fix: ')}" in status
     assert "No run is active" not in status
     assert f"a launch would be refused: {refusal}" in validated
@@ -946,8 +932,7 @@ def test_an_unset_cwd_follows_the_moved_project_but_not_another_directory(
     _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
     refused = _refused(_phasesweep(tmp_path, "run", str(new / "experiment.yaml"), *_TOP_UP))
 
-    assert 'Changed: execution.cwd: "." -> "' in refused
-    assert f"run from {new}, or set execution.cwd to it, or set a new `experiment` name" in refused
+    assert f"{_trainer_change(new, tmp_path)} fix: {_RESTORE}" in refused
 
 
 @pytest.mark.integration
@@ -1131,7 +1116,17 @@ def _trainer_notice(old: Path, new: Path) -> str:
     :param Path new: Trainer directory after it.
     :return str: The notice.
     """
-    return f"Trainer directory moved from {old} to {new}; the study now records the new place."
+    return f"The study's records now name the trainer directory {new}, not {old}."
+
+
+def _trainer_change(recorded: Path, current: Path) -> str:
+    """Spell the entry of a refused change of trainer directory, alone in its list.
+
+    :param Path recorded: Trainer directory the study recorded.
+    :param Path current: Trainer directory of the refused config.
+    :return str: The entry.
+    """
+    return f"Changed: trainer directory: {recorded} -> {current}."
 
 
 @pytest.mark.integration
@@ -1151,12 +1146,14 @@ def test_a_project_moved_away_from_its_outside_workdir_continues_and_says_so_onc
     recorded = journal.read_bytes()
     status = _ok(_phasesweep(new, "status", "experiment.yaml"))
     assert journal.read_bytes() == recorded
-    assert "Trainer directory moved" not in status and "different config" not in status
+    assert (
+        "records now name the trainer directory" not in status and "different config" not in status
+    )
     first = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
     assert first.count(_trainer_notice(old, new)) == 1
     assert "1 trial to run" in first and "2 already finished" in first
     again = _ok(_phasesweep(new, "run", "experiment.yaml", *_TOP_UP))
-    assert "Trainer directory moved" not in again and "nothing to run" in again
+    assert "records now name the trainer directory" not in again and "nothing to run" in again
 
 
 @pytest.mark.integration
@@ -1188,14 +1185,16 @@ def test_a_renamed_project_beside_its_workdir_continues(
     assert "depth skipped: using its validated earlier winner" in resumed
     assert "1 trial to run" in resumed
     for output in (status, winners, report, resumed):
-        assert "Trainer directory moved" not in output and "execution.cwd" not in output
+        assert (
+            "records now name the trainer directory" not in output and "execution.cwd" not in output
+        )
 
 
 @pytest.mark.integration
 def test_a_workdir_moved_to_another_parent_is_refused_from_another_trainer_directory(
     tmp_path: Path,
 ) -> None:
-    """A sweep whose `workdir` was its project's sibling, moved under another parent and continued from another project while the first still stands, is refused for its changed `execution.cwd` on every run instead of reported as a moved trainer directory."""
+    """A sweep whose `workdir` was its project's sibling, moved under another parent and continued from another project while the first still stands, is refused for its changed trainer directory on every run instead of reported as a moved one."""
     home = tmp_path / "home"
     config = _project(home / "proj", tmp_path / "gate", workdir="../runs")
     _ok(_phasesweep(home / "proj", "run", str(config)))
@@ -1207,9 +1206,9 @@ def test_a_workdir_moved_to_another_parent_is_refused_from_another_trainer_direc
     again = _refused(_phasesweep(home / "proj2", "run", str(other), *_TOP_UP))
 
     for refused in (first, again):
-        assert "Changed: execution.cwd: " in refused
-        assert f"fix: Restore execution.cwd to {home / 'proj'}, or set a new" in refused
-        assert "Trainer directory moved" not in refused and "COMPLETE" not in refused
+        change = _trainer_change(home / "proj", home / "proj2")
+        assert f"{change} fix: {_RESTORE}" in refused
+        assert "records now name the trainer" not in refused and "COMPLETE" not in refused
 
 
 def _runs_moved_alone(tmp_path: Path) -> tuple[Path, Path]:
@@ -1229,7 +1228,7 @@ def _runs_moved_alone(tmp_path: Path) -> tuple[Path, Path]:
 
 @pytest.mark.integration
 def test_a_workdir_moved_alone_is_refused_from_another_checkout_beside_it(tmp_path: Path) -> None:
-    """A ``../runs`` workdir moved alone under another parent is refused from another checkout beside it while the first checkout stands, with the step naming that checkout's real path."""
+    """A ``../runs`` workdir moved alone under another parent is refused from another checkout beside it while the first checkout stands, with that checkout's real path."""
     project, other = _runs_moved_alone(tmp_path)
     _project(
         other / "projectB", tmp_path / "gate", execution="inherit_env: none", workdir="../runs"
@@ -1237,8 +1236,7 @@ def test_a_workdir_moved_alone_is_refused_from_another_checkout_beside_it(tmp_pa
 
     refused = _refused(_phasesweep(other / "projectB", "run", "experiment.yaml", *_TOP_UP))
 
-    assert "Changed: execution.cwd: " in refused and "COMPLETE" not in refused
-    assert f"run from {project}," in refused
+    assert _trainer_change(project, other / "projectB") in refused and "COMPLETE" not in refused
 
 
 @pytest.mark.integration
@@ -1258,7 +1256,8 @@ def test_a_refused_trainer_directory_stays_refused_after_a_retry_and_a_confirmed
     after = _refused(_phasesweep(other / "projectB", *command))
 
     for refused in (first, again, after):
-        assert f"run from {project}," in refused and "COMPLETE" not in refused
+        assert _trainer_change(project, other / "projectB") in refused
+        assert "COMPLETE" not in refused
 
 
 @pytest.mark.integration
@@ -1270,7 +1269,7 @@ def test_a_refused_trainer_directory_stays_refused_after_a_retry_and_a_confirmed
 def test_a_command_from_another_checkout_leaves_the_one_that_ran_the_sweep_able_to_continue(
     tmp_path: Path, execution: str, command: str
 ) -> None:
-    """After a ``./runs`` workdir moved alone, a refused ``run`` or a confirmed ``prune`` from another checkout records no trainer directory for the studies, so the checkout that ran the sweep still continues, and the refusal's step names that checkout and the other place the name could mean."""
+    """After a ``./runs`` workdir moved alone, a refused ``run`` or a confirmed ``prune`` from another checkout records no trainer directory for the studies, so the checkout that ran the sweep still continues, and the refusal names that checkout."""
     project = tmp_path / "x" / "proj"
     config = _project(project, tmp_path / "gate", execution=execution)
     _ok(_phasesweep(project, "run", str(config)))
@@ -1283,9 +1282,7 @@ def test_a_command_from_another_checkout_leaves_the_one_that_ran_the_sweep_able_
 
     if command == "run":
         refused = _refused(_phasesweep(other.parent, "run", str(other), *_TOP_UP))
-        assert "Changed: execution.cwd: " in refused and "COMPLETE" not in refused
-        assert f"{project}, or set" in refused
-        assert f"that directory is {elsewhere} instead." in refused
+        assert _trainer_change(project, other.parent) in refused and "COMPLETE" not in refused
     else:
         _phasesweep(other.parent, "prune", str(other), "--confirm")
     resumed = _ok(_phasesweep(project, "run", str(config), *_TOP_UP))
@@ -1316,8 +1313,8 @@ def test_a_workdir_or_project_moved_out_of_their_layout_continues_from_the_same_
         old.rename(elsewhere / "runs")
         config.write_text(_config_text(workdir=str(elsewhere / "runs")), encoding="utf-8")
         resumed = _ok(_phasesweep(project, "run", str(config), *_TOP_UP))
-        assert resumed.count(f"Artifact tree moved from {old / 't'} to") == 1
-        assert "Trainer directory moved" not in resumed
+        assert resumed.count(f"now name {elsewhere / 'runs' / 't'}, not {old / 't'}.") == 1
+        assert "records now name the trainer" not in resumed
 
     assert "1 trial to run" in resumed and "2 already finished" in resumed
 
@@ -1360,7 +1357,7 @@ def test_commands_left_at_a_moved_workdir_create_nothing_there_so_the_corrected_
         encoding="utf-8",
     )
     resumed = _ok(_phasesweep(project, "run", "experiment.yaml", *_TOP_UP))
-    assert resumed.count(f"Artifact tree moved from {project / 'runs' / 't'} to") == 1
+    assert resumed.count(_notice(project, tmp_path / "drive")) == 1
     assert "1 trial to run" in resumed and "2 already finished" in resumed
 
 
@@ -1387,7 +1384,7 @@ def test_a_runs_directory_moved_out_continues_after_its_move_reached_only_some_r
                 _claim_study_artifact_root(study, ledger.experiment, trainer=project)
     else:
         pruned = _ok(_phasesweep(tmp_path, "prune", str(config), "--confirm"))
-        assert pruned.count("Artifact tree moved") == 1
+        assert pruned.count("artifact tree's records now name") == 1
     binding = json.loads(
         (drive / "runs" / "t" / "artifact_root_binding.json").read_text(encoding="utf-8")
     )
@@ -1400,8 +1397,8 @@ def test_a_runs_directory_moved_out_continues_after_its_move_reached_only_some_r
 
     assert "depth: 2 of 2 trials" in status and "execution.cwd" not in status
     assert "1 trial to run" in resumed and "2 already finished" in resumed
-    assert resumed.count("Artifact tree moved") == (1 if reached == "studies" else 0)
-    assert "Trainer directory moved" not in resumed
+    assert resumed.count("artifact tree's records now name") == (1 if reached == "studies" else 0)
+    assert "records now name the trainer directory" not in resumed
     assert _study_roots(config) == {new}
 
 
@@ -1478,7 +1475,7 @@ def test_an_in_memory_winner_can_be_carried_after_its_workdir_moves(tmp_path: Pa
     moved = (project / "runs").rename(disk / "runs")
     relocated = (*resume, "--set", "workdir=../disk/runs")
     changed = _refused(_phasesweep(project, *relocated, "--set", "metric.goal=maximize"))
-    assert "without --from-phase to start every phase again" in changed
+    assert "fix: Run with `--from-phase depth`." in changed
     for command in ((*relocated, "--dry-run"), relocated):
         result = _ok(_phasesweep(project, *command))
         assert "depth skipped: using its validated earlier winner" in result
@@ -1522,10 +1519,10 @@ def _reads_agree_with_the_next_run(project: Path) -> None:
     status = _ok(_phasesweep(project, "status", "experiment.yaml"))
     assert "winner_config_matches_current: true" in status
     flipped = ("--set", "metric.goal=maximize")
-    assert "no kept trial would retrain" in _ok(_phasesweep(project, *dry, *flipped))
+    assert "finished trials as recorded" in _ok(_phasesweep(project, *dry, *flipped))
     reselect = _refused(_phasesweep(project, *from_lr, *flipped))
     assert "'depth' was selected under different reading settings" in reselect
-    assert "fix: Run with `--from-phase depth` to re-read" in reselect
+    assert "fix: Run with `--from-phase depth`." in reselect
     assert journal.read_bytes() == recorded
 
 
@@ -1553,16 +1550,16 @@ def test_a_workdir_continued_on_another_parent_and_moved_back_reads_as_the_next_
     elsewhere.mkdir()
     if execution == "inherit_env: none":
         refused = _refused(_phasesweep(elsewhere, "run", str(config), "--dry-run"))
-        assert f"run from {project}, or set" in refused
+        assert _trainer_change(project, elsewhere) in refused
     else:
         moved = ("run", "experiment.yaml", "--dry-run", "--set")
         refused = _refused(_phasesweep(project, *moved, f"execution.cwd={elsewhere}"))
-        assert f"fix: Restore execution.cwd to {project}, or set" in refused
+        assert _trainer_change(project, elsewhere) in refused
         _ok(_phasesweep(project, *moved, f"execution.cwd={project}"))
     resumed = _ok(_phasesweep(project, "run", "experiment.yaml", "--from-phase", "lr", *_LR_TO_4))
 
     assert "depth skipped: using its validated earlier winner" in resumed
-    assert "1 trial to run" in resumed and "Trainer directory moved" not in resumed
+    assert "1 trial to run" in resumed and "records now name the trainer directory" not in resumed
 
 
 @pytest.mark.integration
@@ -1609,8 +1606,7 @@ def test_status_uses_the_trainer_directory_a_confirmed_prune_recorded(
             _phasesweep(new, "status", moved_config, *options, "--set", "execution.cwd=null")
         )
         for output in (explicit, implicit):
-            assert "Changed: execution.cwd:" not in output
-            assert "Restore execution.cwd" not in output
+            assert "Changed:" not in output and "trainer directory:" not in output
     assert journal.read_bytes() == recorded
 
 
@@ -1631,7 +1627,10 @@ def test_a_confirmed_prune_leaves_an_unset_cwd_move_to_the_next_run(tmp_path: Pa
     moved_config = str(new / config.name)
 
     pruned = _ok(_phasesweep(tmp_path, "prune", moved_config, "--confirm"))
-    assert "delete 1 of 2 trial directories" in pruned and "Trainer directory moved" not in pruned
+    assert (
+        "delete 1 of 2 trial directories" in pruned
+        and "records now name the trainer directory" not in pruned
+    )
     first = _ok(_phasesweep(new, "run", moved_config, *_TOP_UP))
     assert first.count(_trainer_notice(old, new)) == 1 and "1 trial to run" in first
 
@@ -1655,7 +1654,7 @@ def test_an_experiment_built_in_python_follows_its_moved_trainer_directory(
     assert caplog.text.count(_trainer_notice(old, new)) == 1
     caplog.clear()
     run_experiment(Experiment.model_validate(moved))
-    assert "Trainer directory moved" not in caplog.text
+    assert "records now name the trainer directory" not in caplog.text
 
 
 @pytest.mark.integration
@@ -1677,7 +1676,7 @@ def test_a_dry_run_before_a_moved_trainer_directory_is_recorded_adopts_its_trial
 
     run_experiment(flipped, dry_run=True)
 
-    assert plan_total(caplog) == "would launch 0 trials across 0 phases"
+    assert plan_total(caplog) == "would launch 0 trials"
 
 
 @pytest.mark.integration
@@ -1695,15 +1694,14 @@ def test_a_trainer_started_beside_its_still_present_directory_is_refused_with_th
         _phasesweep(project, "run", str(config), "--set", f"execution.cwd={elsewhere}")
     )
 
-    assert "Changed: execution.cwd:" in refused and 'elsewhere".' in refused
-    assert f"fix: Restore execution.cwd to {project}, or set a new `experiment` name" in refused
+    assert f"{_trainer_change(project, elsewhere)} fix: {_RESTORE}" in refused
 
 
 @pytest.mark.integration
-def test_a_project_moved_away_from_its_workdir_is_told_to_move_the_workdir_along(
+def test_a_project_moved_away_from_its_workdir_continues_once_the_workdir_follows(
     tmp_path: Path,
 ) -> None:
-    """A project moved away while its ``./runs`` stayed is refused like a trainer started elsewhere, since the directory holding the ``workdir`` still stands, and following the step's last sentence continues the study."""
+    """A project moved away while its ``./runs`` stayed is refused like a trainer started elsewhere, since the directory holding the ``workdir`` still stands. Moving the ``workdir`` along continues the study."""
     project = tmp_path / "proj"
     first = _project(project, tmp_path / "gate", execution="inherit_env: none")
     _ok(_phasesweep(project, "run", str(first)))
@@ -1714,11 +1712,7 @@ def test_a_project_moved_away_from_its_workdir_is_told_to_move_the_workdir_along
 
     refused = _refused(_phasesweep(moved, "run", str(config), *_TOP_UP))
 
-    assert (
-        f"run from {project}, or set execution.cwd to it, or set a new `experiment` name. If the "
-        "project moved away from its `workdir`, move the `workdir` "
-        "along with it instead." in refused
-    )
+    assert f"{_trainer_change(project, moved)} fix: {_RESTORE}" in refused
 
     (project / "runs").rename(moved / "runs")
     config.write_text(_config_text(execution="inherit_env: none"), encoding="utf-8")
@@ -1746,8 +1740,8 @@ def test_status_with_an_unavailable_current_trainer_directory_names_the_recorded
                 project, "status", str(config), *options, "--set", f"execution.cwd={missing}"
             )
         )
-        assert "Changed: execution.cwd:" in output
-        assert f"fix: Restore execution.cwd to {project}," in output
+        assert _trainer_change(project, missing) in output
+        assert "fix: Restore the recorded value(s)" in output
         assert journal.read_bytes() == recorded
         assert not missing.exists()
 

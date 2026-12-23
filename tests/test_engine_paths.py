@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -46,9 +47,6 @@ def test_a_reference_round_trips_and_resolves_to_the_trial_directory(tmp_path: P
     ],
 )
 def test_a_value_that_is_not_two_safe_components_is_refused(value: object) -> None:
-    """Anything but a safe phase name and a trial directory name is refused with the format."""
-    with pytest.raises(
-        ValueError,
-        match=r"^invalid winner trial_dir .*: expected <phase>/<trial directory name>$",
-    ):
+    """Anything but a safe phase name and a trial directory name is refused with the value."""
+    with pytest.raises(ValueError, match=rf"^invalid winner trial_dir {re.escape(repr(value))}$"):
         _parse_trial_dir_reference(value, label="winner trial_dir")

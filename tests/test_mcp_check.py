@@ -303,7 +303,7 @@ def test_mcp_check_cli_exit_codes_and_table(tmp_path: Path, actions: tuple[str, 
 def test_catalog_reports_a_definite_trainer_directory_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, error: int, refused: bool
 ) -> None:
-    """A denied cwd has a permissions fix, while inconclusive inspections are deferred."""
+    """A denied cwd is refused with its path, while inconclusive inspections are deferred."""
     denied = tmp_path / "denied" / "trainer"
     blocked = mcp_experiment_config_text(tmp_path, name="blocked")
     if field == "execution.cwd":
@@ -323,7 +323,6 @@ def test_catalog_reports_a_definite_trainer_directory_refusal(
     if refused:
         assert "Cannot access the trainer directory" in (blocked_entry.error or "")
         assert str(denied) in (blocked_entry.error or "")
-        assert "Restore access" in (blocked_entry.suggestion or "")
     assert healthy_entry.ok
     registry = Registry.load(catalog)
     assert registry.get("healthy").id == "healthy"

@@ -257,7 +257,7 @@ def test_a_dry_run_over_recorded_trials_reports_each_phase_and_its_total(
         "  example commands",
         "    a",
         f"      {commands['a']}",
-        "    b  (placeholders until 'a' publishes a winner: a_x)",
+        "    b  (placeholders until 'a' selects a_x)",
         f"      {commands['b']}",
     ]
     assert lines[-1] == "  total  would launch 3 trials across 2 phases"

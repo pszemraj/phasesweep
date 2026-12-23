@@ -51,9 +51,9 @@ def most_launches(caplog: pytest.LogCaptureFixture, phase: str) -> int | None:
     :return int | None: The bound, or ``None`` when the plan leaves the count open without one.
     """
     lines = [line for line in plan_lines(caplog) if line.startswith(f"{phase}  ")]
-    if found := re.search(r"may need to launch up to (\d+) trial", "\n".join(lines)):
+    if found := re.search(r"would launch \d+ to (\d+) trial", lines[0]):
         return int(found[1])
-    if "unresolved" in lines[0] or "at least" in lines[0]:
+    if "unresolved" in lines[0]:
         return None
     certain = re.search(r"would launch (\d+) trial", lines[0])
     retries = re.search(r"budget allows up to (\d+) additional rerun", "\n".join(lines))

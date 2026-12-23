@@ -109,13 +109,15 @@ def test_from_phase_names_the_skipped_phase_to_reread(tmp_path: Path, changed_se
             run_experiment(changed, from_phase="child", dry_run=dry_run)
         message = cli_refusal_text(refused.value)
         if training_changed:
-            assert "Skipped phase 'parent' was selected under a different config." in message
-            assert "Run with `--from-phase parent`, which reuses" in message
-        else:
-            assert (
-                "Skipped phase 'parent' was selected under different reading settings." in message
+            assert message == (
+                "Skipped phase 'parent' was selected under a different config.\n"
+                "fix: Run with `--from-phase parent`."
             )
-            assert "Run with `--from-phase parent` to re-read the phase's kept trials." in message
+        else:
+            assert message == (
+                "Skipped phase 'parent' was selected under different reading settings.\n"
+                "fix: Run with `--from-phase parent`."
+            )
 
     if training_changed:
         with pytest.raises(StudyFingerprintMismatchError, match="fixed_overrides.width"):
@@ -127,7 +129,7 @@ def test_from_phase_names_the_skipped_phase_to_reread(tmp_path: Path, changed_se
         }
 
 
-def test_cli_from_phase_into_a_workdir_without_results_names_the_fix(
+def test_cli_from_phase_into_a_workdir_without_results_names_the_phase_to_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The CLI prints the refusal in its `phasesweep:` format with a fix line, and creates no directory."""
@@ -157,8 +159,8 @@ def test_cli_from_phase_into_a_workdir_without_results_names_the_fix(
 
     assert status == 1
     error = after_banner(capsys.readouterr().err)
-    assert error.startswith("phasesweep: Winner file missing for phase 'parent'")
-    assert "operational error" not in error
-    assert "no generation has been published" in error
-    assert error.rstrip().endswith("fix: Run without --from-phase so the earlier phases run first.")
+    assert error.splitlines() == [
+        "phasesweep: Skipped phase 'parent' has no published winner.",
+        "fix: Run with `--from-phase parent`.",
+    ]
     assert not (tmp_path / "alt").exists()

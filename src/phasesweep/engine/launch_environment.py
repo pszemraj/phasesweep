@@ -52,18 +52,11 @@ from phasesweep.engine.trial import (
     unset_listed_sentence,
 )
 from phasesweep.engine.trial_dirs import ProducingAttempt
-from phasesweep.errors import (
-    OperatorAction,
-    short_digest,
-)
+from phasesweep.errors import OperatorAction
 from phasesweep.runtime.json import json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
 log = logging.getLogger(__name__)
-
-_NO_RECORDED_ENVIRONMENT = (
-    "No trial from the other cohort recorded its environment, so the difference cannot be named."
-)
 
 
 def _environment_entries(old: Mapping[str, str], new: Mapping[str, str]) -> dict[str, str]:
@@ -89,9 +82,9 @@ def _environment_entries(old: Mapping[str, str], new: Mapping[str, str]) -> dict
             changes[name] = f"{name} {_render_value(before)} -> {_render_value(after)}"
     for name in sorted(new.keys() - old.keys()):
         changes[name] = (
-            f"added {name}"
+            f"{name} was not recorded"
             if looks_like_credential(name)
-            else f"added {name}={_render_value(new[name])}"
+            else f"{name} not recorded -> {_render_value(new[name])}"
         )
     for name in sorted(old.keys() - new.keys()):
         changes[name] = (
@@ -379,22 +372,17 @@ def _validate_environment_cohort(
         study.get_trials(deepcopy=False), phase, root, later, launching=launching
     )
     mappings = _environment_mappings(exact)
-    missing: list[int] = []
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
     for trial in exact:
         environment = _trial_cohort(current, trial, mappings)
         if environment is None:
-            missing.append(trial.number)
-            continue
+            raise StudySchemaMismatchError(
+                f"Study {study.study_name!r} holds records this PhaseSweep cannot use."
+            )
         recorded.add(environment)
         if environment != current.digest:
             elsewhere.append(trial)
-    if missing:
-        raise StudySchemaMismatchError(
-            f"Study {study.study_name!r} contains populated trial(s) without a "
-            f"semantic trainer-environment identity: {missing}.",
-        )
     if not elsewhere:
         elsewhere = [
             trial
@@ -412,21 +400,18 @@ def _validate_environment_cohort(
             if mixed:
                 names = ", ".join(f"`{name}`" for name in mixed)
                 raise StudyFingerprintMismatchError(
-                    f"Study {study.study_name!r} has trials with different recorded trainer "
-                    f"environments for {names}.",
+                    f"The recorded trials of phase {phase.name!r} ran under more than one "
+                    f"trainer environment; they differ in {names}.",
                     action=OperatorAction.FIX_CONFIG,
                     remediation="Give the phase a new `name`.",
                 )
+        # A launch records a trial's environment beside its digest, so a digest that differs has
+        # a mapping that says where.
         change = _environment_difference(current, elsewhere)
-        cohorts = (
-            ""
-            if change
-            else f" ({', '.join(sorted(short_digest(digest) for digest in recorded))}; this run "
-            f"composes {short_digest(current.digest)})"
-        )
+        assert change is not None
         raise StudyFingerprintMismatchError(
-            f"Study {study.study_name!r} ran its trials under a different trainer "
-            f"environment{cohorts}. {change or _NO_RECORDED_ENVIRONMENT}",
+            f"The recorded trials of phase {phase.name!r} ran under another trainer environment. "
+            f"{change}",
             action=OperatorAction.FIX_CONFIG,
             remediation="Restore that environment to continue this study, or give the phase a new "
             "`name`.",
@@ -537,19 +522,10 @@ def _require_launch_target(
         trainer_cwd = experiment.execution.resolved_cwd()
         missing = _missing_trainer_cwd(experiment)
         if missing is not None:
-            raise LaunchEnvironmentError(
-                missing,
-                remediation=(
-                    f"Create {trainer_cwd}, or set execution.cwd to an existing directory."
-                ),
-            )
+            raise LaunchEnvironmentError(missing)
         cwd = trainer_cwd or Path.cwd()
     except PermissionError as exc:
-        where = exc.filename or "the trainer directory"
-        raise LaunchEnvironmentError(
-            f"Cannot access the trainer directory: {exc}.",
-            remediation=f"Restore access to {where}.",
-        ) from exc
+        raise LaunchEnvironmentError(f"Cannot access the trainer directory: {exc}.") from exc
     except OSError:
         return
     refusal = _trial_program_refusal(
@@ -560,8 +536,7 @@ def _require_launch_target(
         recorded_path=_recorded_path(recorded),
     )
     if refusal is not None:
-        message, remediation = refusal
-        raise LaunchEnvironmentError(message, remediation=remediation)
+        raise LaunchEnvironmentError(refusal)
 
 
 def _is_executable_file(path: Path) -> bool | None:
@@ -612,7 +587,7 @@ def _trial_program_refusal(
     cwd: Path,
     path_from_config: bool = False,
     recorded_path: str | None = None,
-) -> tuple[str, str] | None:
+) -> str | None:
     """Judge whether the shell that runs a trial command can find its program.
 
     Commands with substitution, assignments or other control flow are left to the shell. When
@@ -625,7 +600,7 @@ def _trial_program_refusal(
     :param Path cwd: Directory the trainer starts in, which relative paths resolve against.
     :param bool path_from_config: Whether the config's ``env`` sets ``PATH``.
     :param str | None recorded_path: ``PATH`` earlier trials recorded (:func:`_recorded_path`).
-    :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when found or unjudgeable.
+    :return str | None: The diagnosis, or ``None`` when found or unjudgeable.
     """
     text = command
     if "#" not in text:
@@ -645,24 +620,13 @@ def _trial_program_refusal(
         where = (
             f"is {program!r}" if str(resolved) == program else f"{program!r} resolves to {resolved}"
         )
-        return (
-            f"The trial command's program {where}, which is not an executable file.",
-            f"Correct {program!r} in trial_command, or make {resolved} an executable file.",
-        )
+        return f"The trial command's program {where}, which is not an executable file."
     if path is None or _on_path(program, path, cwd):
         return None
-    source = (
-        "the PATH the config's `env` sets"
-        if path_from_config
-        else "the PATH PhaseSweep is launched with"
-    )
     missing = f"The trial command's program {program!r} is not on the trainer's PATH"
     if not path_from_config and recorded_path is not None and _on_path(program, recorded_path, cwd):
-        return (
-            f"{missing}, but is on the `PATH` this experiment's trials ran under.",
-            f"Restore that PATH, or put {program!r} on {source}.",
-        )
-    return f"{missing}.", f"Put {program!r} on {source}."
+        return f"{missing}, but is on the `PATH` this experiment's trials ran under."
+    return f"{missing}."
 
 
 def _launch_preflight(

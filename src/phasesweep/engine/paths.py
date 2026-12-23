@@ -108,9 +108,7 @@ def _parse_trial_dir_reference(value: object, *, label: str) -> str:
         _validate_safe_name(phase)
         _parse_trial_dir_name(name)
     except ValueError as exc:
-        raise ValueError(
-            f"invalid {label} {value!r}: expected <phase>/<trial directory name>"
-        ) from exc
+        raise ValueError(f"invalid {label} {value!r}") from exc
     return f"{phase}/{name}"
 
 

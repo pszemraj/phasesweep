@@ -98,8 +98,7 @@ _STARTER_DRY_RUN_AT_80 = [
     "    depth",
     "      phasesweep-fake-train --config "
     "TMP/runs/phasesweep_starter/depth/trial_dryrun/trainer_config.yaml",
-    "    learning_rate (placeholders until 'depth' publishes a winner:",
-    "      model.n_layers)",
+    "    learning_rate  (placeholders until 'depth' selects model.n_layers)",
     "      phasesweep-fake-train --config "
     "TMP/runs/phasesweep_starter/learning_rate/trial_dryrun/trainer_config.yaml",
     "",
