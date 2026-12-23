@@ -72,6 +72,9 @@ FRESH_STUDY = "set a new `experiment` name"
 
 NEW_STUDY_STEP = f"{FRESH_STUDY[0].upper()}{FRESH_STUDY[1:]}."
 
+#: The step when a phase's recorded trials can no longer be used: a new name trains it again.
+NEW_PHASE_STEP = "Give the phase a new `name`."
+
 
 def restore_or_new_study(recorded: str) -> str:
     """Offer restoring what changed, or starting a fresh study.

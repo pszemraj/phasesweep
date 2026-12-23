@@ -367,15 +367,15 @@ def _evidence_wording(error: PhaseSweepError, run_id: str) -> str:
 
     :param PhaseSweepError error: The refusal; ``FRESH_NAMESPACE`` marks a record that intact
         files cannot clear.
-    :param str run_id: Run whose log names the trial.
+    :param str run_id: Run whose log names the trial and its phase.
     :return str: The remediation.
     """
-    return _with_log(
+    fact = (
         "A recorded trial was measured with another metric extractor."
         if error.action is OperatorAction.FRESH_NAMESPACE
-        else "A recorded trial's files are missing or changed.",
-        run_id,
+        else "A recorded trial's files are missing or changed."
     )
+    return _with_users_step(_with_log(fact, run_id), error)
 
 
 def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:

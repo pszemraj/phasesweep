@@ -52,7 +52,7 @@ from phasesweep.engine.trial import (
     unset_listed_sentence,
 )
 from phasesweep.engine.trial_dirs import ProducingAttempt
-from phasesweep.errors import OperatorAction
+from phasesweep.errors import NEW_PHASE_STEP, OperatorAction
 from phasesweep.runtime.json import json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
@@ -403,7 +403,7 @@ def _validate_environment_cohort(
                     f"The recorded trials of phase {phase.name!r} ran under more than one "
                     f"trainer environment; they differ in {names}.",
                     action=OperatorAction.FIX_CONFIG,
-                    remediation="Give the phase a new `name`.",
+                    remediation=NEW_PHASE_STEP,
                 )
         # A launch records a trial's environment beside its digest, so a digest that differs has
         # a mapping that says where.

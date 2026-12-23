@@ -37,6 +37,7 @@ from phasesweep.engine.state import (
     _required_trial_dir,
     _trial_attempt_dir,
 )
+from phasesweep.errors import NEW_PHASE_STEP
 from phasesweep.evidence.models import (
     JsonExtractor,
     JsonScalarBoundGate,
@@ -44,6 +45,7 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
+from phasesweep.mcp.failures import terminal_failure_payload
 from tests.conftest import (
     addressed_phase_study,
     make_experiment,
@@ -141,6 +143,10 @@ def test_json_primary_external_trainer_inherits_replays_and_verifies_source(tmp_
         source.unlink()
     with pytest.raises(TrialEvidenceMissingError):
         run_experiment(experiment, from_phase="next")
+    shutil.rmtree(source.parent)
+    with pytest.raises(TrialEvidenceMissingError, match="its directory .* no longer") as refused:
+        run_experiment(experiment, from_phase="next")
+    assert refused.value.remediation == NEW_PHASE_STEP
 
 
 def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
@@ -507,7 +513,7 @@ def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(tmp_path: Path, p
 
 
 def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> None:
-    """The trial selection picks must keep its directory, and the refusal names that path."""
+    """The trial selection picks must keep its directory: the refusal names that path and the step that trains the phase again, which MCP gives without the path."""
     experiment = _evidence_experiment(tmp_path, n_trials=2)
     run_experiment(experiment)
     pruned = _losing_trial_dir(experiment, 0)
@@ -516,10 +522,19 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     expected = f"Phase 'p' would select trial 0, whose directory {pruned} no longer exists."
 
     for dry_run in (True, False):
-        with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)):
+        with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)) as refused:
             run_experiment(experiment, dry_run=dry_run)
+        assert refused.value.remediation == NEW_PHASE_STEP
     refusal = inspect_status(experiment, validate_ledger(experiment)).refusals["p"]
-    assert expected in str(refusal)
+    assert isinstance(refusal, TrialEvidenceMissingError)
+    assert (str(refusal), refusal.remediation) == (expected, NEW_PHASE_STEP)
+    remediation = terminal_failure_payload(
+        refusal, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )["remediation"]
+    assert remediation == (
+        "A recorded trial's files are missing or changed. `logs/r0.log` under the catalog's "
+        "`state_dir` says why. Ask the user to give the phase a new `name`."
+    )
     (table,) = read_trial_tables(experiment).phases
     assert expected in str(table.refusal)
     assert len(phase_trials(experiment)) == 2

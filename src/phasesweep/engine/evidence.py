@@ -37,7 +37,13 @@ from phasesweep.engine.trial_dirs import (
     _unavailable_trial_directory,
     producing_attempts,
 )
-from phasesweep.errors import OTHER_FORMAT_STEP, OperatorAction, as_sentence, short_digest
+from phasesweep.errors import (
+    NEW_PHASE_STEP,
+    OTHER_FORMAT_STEP,
+    OperatorAction,
+    as_sentence,
+    short_digest,
+)
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline, trial_read_paths
 from phasesweep.evidence.evaluation import (
     EARLIER_FILE_SUFFIX,
@@ -931,7 +937,8 @@ def _selection_evidence(
         if gone is not None:
             raise TrialEvidenceMissingError(
                 f"Phase {phase.name!r} would select trial {member.number}, whose directory "
-                f"{gone} no longer exists."
+                f"{gone} no longer exists.",
+                remediation=NEW_PHASE_STEP,
             )
 
 
@@ -979,8 +986,14 @@ def _verify_winner_evidence(
     for member in evidence_members(winner):
         subject = f"Phase {phase_name!r} trial {member.trial_number}"
         _validate_objective_provenance(member.objective_provenance, subject=subject)
+        trial_dir = _experiment_dir(experiment) / member.trial_dir
+        if not trial_dir.is_dir():
+            raise TrialEvidenceMissingError(
+                f"{subject}: its directory {trial_dir} no longer exists.",
+                remediation=NEW_PHASE_STEP,
+            )
         _verify_trial_evidence_dir(
-            _experiment_dir(experiment) / member.trial_dir,
+            trial_dir,
             subject=subject,
             generation_id=member.generation_id,
             attempt_id=member.attempt_id,
