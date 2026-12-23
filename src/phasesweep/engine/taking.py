@@ -252,6 +252,7 @@ def take_winner(
     try:
         _validate_environment_cohort(
             study,
+            phase,
             lending.identity,
             [*kept, *lending.members],
             root=_experiment_dir(experiment),

@@ -94,7 +94,7 @@ def _identity(experiment: Experiment) -> EnvironmentIdentity:
 def _refused(study: optuna.Study, current: EnvironmentIdentity) -> StudyFingerprintMismatchError:
     """Return the refusal for ``current`` against ``study``."""
     with pytest.raises(StudyFingerprintMismatchError) as caught:
-        _validate_environment_cohort(study, current, root=Path())
+        _validate_environment_cohort(study, make_experiment().phases[0], current, root=Path())
     assert type(caught.value) is StudyFingerprintMismatchError
     assert caught.value.action is OperatorAction.FIX_CONFIG
     assert str(caught.value).startswith(
@@ -329,7 +329,7 @@ def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
     if "WANDB_API_KEY" in execution.passthrough_env:
         assert before.values["WANDB_API_KEY"] == "first-secret"
         assert after.values["WANDB_API_KEY"] == "rotated-secret"
-    _validate_environment_cohort(study, after, root=Path())
+    _validate_environment_cohort(study, make_experiment().phases[0], after, root=Path())
 
 
 @pytest.mark.integration
@@ -688,6 +688,41 @@ def test_a_finished_trainer_whose_result_was_refused_holds_the_study_to_its_envi
     monkeypatch.setenv("DATASET", "a")
     winners = run_experiment(_one_cell(tmp_path, trainer, 1, key="loss2"))
     assert (winners["p"].trial_number, winners["p"].metric) == (0, 1)
+
+
+@pytest.mark.parametrize("retried", [False, True], ids=["random", "grid"])
+def test_a_corrected_value_continues_a_phase_that_never_retries_its_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retried: bool
+) -> None:
+    """Every trial fails under a wrong ``DATASET``. A seeded random phase only draws new trials after that, each in its own directory, so it goes on under the corrected value. A grid would continue the failed trials' checkpoints and refuses."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        if os.environ["DATASET"] == "wrong":
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": 1}))
+        """,
+    )
+    drawn: dict[str, object] = {
+        "sampler": {"type": "random", "seed": 0},
+        "search_space": {"x": {"type": "float", "low": 0, "high": 1}},
+    }
+
+    def experiment(n_trials: int) -> Experiment:
+        return _one_cell(tmp_path, trainer, n_trials, **({} if retried else drawn))
+
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("DATASET", "wrong")
+    with pytest.raises(PhaseSweepError, match="No completed trials"):
+        run_experiment(experiment(1))
+    monkeypatch.setenv("DATASET", "right")
+
+    if retried:
+        with pytest.raises(StudyFingerprintMismatchError, match="DATASET"):
+            run_experiment(experiment(2))
+        assert count_launches(launches) == 1
+    else:
+        assert run_experiment(experiment(2))["p"].trial_number == 1
 
 
 def test_a_failed_trial_whose_retry_ran_holds_no_later_launch(

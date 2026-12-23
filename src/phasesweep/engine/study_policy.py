@@ -735,7 +735,12 @@ def validate_adopted_environment(experiment: Experiment, phase: Phase, plan: Ado
     if plan.taken or plan.whole_run.total:
         identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
         _validate_environment_cohort(
-            plan.complete, identity, plan.later, root=_experiment_dir(experiment), launching=False
+            plan.complete,
+            phase,
+            identity,
+            plan.later,
+            root=_experiment_dir(experiment),
+            launching=False,
         )
 
 
@@ -784,6 +789,15 @@ def _undrawn_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> 
     if cells is None:
         return 0
     return max(0, cells - len(set(_draw_positions(trials).values())))
+
+
+def _retries_failures(phase: Phase) -> bool:
+    """Say whether a raised target can rerun a failed trial of a phase in its directory.
+
+    :param Phase phase: The phase.
+    :return bool: ``True`` for a fixed configuration, a grid and seeded random with ``repeats``.
+    """
+    return not phase_draws(phase) or phase.sampler.type == "grid" or draws_whole_groups(phase)
 
 
 def _scheduled_reruns(
@@ -1475,6 +1489,7 @@ def _trainer_failed(trial: optuna.trial.FrozenTrial) -> bool:
 
 def _validate_environment_cohort(
     study: optuna.Study,
+    phase: Phase,
     current: EnvironmentIdentity,
     later: Sequence[optuna.trial.FrozenTrial] = (),
     *,
@@ -1489,9 +1504,10 @@ def _validate_environment_cohort(
     holds a launch, since its retry continues its checkpoint: a stopped trainer to the exact
     environment it was training under, a failed one only to the values it recorded, because a
     variable it missed may be why it failed. A trial whose trainer never started, or whose retry
-    launched, holds nothing.
+    launched, holds nothing, nor does a failed one no retry can continue.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
+    :param Phase phase: The phase, whose sampler says whether failures are retried.
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
     :param Path root: The artifact root where the tree is now, which holds the attempt records.
@@ -1509,7 +1525,8 @@ def _validate_environment_cohort(
         retried = {trial.user_attrs.get(RERUN_OF_ATTR) for trial in launched}
         for trial in (*(trial for trial in launched if trial.number not in retried), *later):
             if _trainer_failed(trial):
-                failed.append(trial)
+                if _retries_failures(phase):
+                    failed.append(trial)
             elif not _trainer_finished(trial) and not _trainer_never_started(trial, root):
                 exact.append(trial)
     mappings = _environment_mappings(exact)
@@ -1829,7 +1846,10 @@ def _launch_preflight(
     """
     identity = _environment_identity(experiment, phase_name)
     if study is not None:
-        _validate_environment_cohort(study, identity, later, root=_experiment_dir(experiment))
+        phase = experiment.phase(phase_name)
+        _validate_environment_cohort(
+            study, phase, identity, later, root=_experiment_dir(experiment)
+        )
     _require_launch_target(experiment, current=identity, recorded=recorded)
     return identity
 
