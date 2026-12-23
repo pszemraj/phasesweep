@@ -809,6 +809,14 @@ def _preview_adoption(
         study = (plan.complete, plan.failed)[kept]
         upper = plan.launches[kept] + plan.conditional_reruns[kept]
         conditional = plan.conditional_reruns[kept] > 0
+        if plan.partial and phase.repeats is not None:
+            # An accepted partial result ends once nothing ranks. One failed member in each repeat
+            # group does that without the streak that aborts when every re-read fails.
+            rejected = plan.failed.get_trials(deepcopy=False)
+            target = _trial_target(phase, rejected)
+            rest = max(0, target - len(_finished_trials(rejected)))
+            retries = conditional_member_retries(phase, target, rest)
+            upper, conditional = rest + retries, retries > 0
         if kept:
             low, high_or_unknown = 0, plan.launches[1]
         elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):

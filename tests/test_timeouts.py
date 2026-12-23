@@ -399,6 +399,56 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     assert count_launches(launches) == 3
 
 
+@pytest.mark.parametrize("change", ["gate", "bound"])
+def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ranks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A partial result was accepted with six of eight trials measured. A new gate then fails one member of each repeat group, or a new metric key scores it out of bounds. Neither reaches the failure limit, and nothing is left to win, so the run trains the other two trials and the dry run says it may."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch == 7:
+            {announce_start(started)}
+            time.sleep(60)
+        loss = 5 if launch < 7 and "--seed=1" in _ else 1
+        out.write_text(json.dumps({{"loss": loss, "loss2": loss}}))
+        """,
+    )
+
+    def experiment(*, changed: bool) -> Experiment:
+        parent: JsonObject = {
+            "n_trials": 8,
+            "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}},
+            "repeats": {"key": "seed", "values": [1, 2]},
+            "timeout_seconds_per_phase": 90.0 if changed else 60.0,
+            "allow_incomplete_on_timeout": True,
+        }
+        if changed and change == "gate":
+            parent["gates"] = [
+                {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
+            ]
+        key = "loss2" if changed and change == "bound" else "loss"
+        built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True, key=key)
+        ceiling = 3 if key == "loss2" else None
+        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": ceiling})})
+
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=6, started=started)
+    assert run_experiment(experiment(changed=False))["p"].completion["incomplete"] is True
+    assert killed_while_training(cut)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment(changed=True))
+
+    preview = invoke_cli(["run", str(config), "--dry-run"])
+
+    assert preview.exit_code == 0, preview.output
+    shown = " ".join(preview.output.split())
+    assert "aborts if every re-read fails" in shown
+    assert "may need to launch up to 2 trials depending on the re-read results" in shown
+    winner = run_experiment(experiment(changed=True))["p"]
+    assert (winner.metric, winner.completion["incomplete"]) == (1, False)
+    assert count_launches(launches) == 7 + 2
+
+
 def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
