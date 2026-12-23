@@ -7,13 +7,14 @@ from pathlib import Path
 
 import optuna
 import pytest
+from optuna.trial import TrialState
 
 from phasesweep import run_experiment
 from phasesweep.config.composition import effective_inherited
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.adoption_plan import PendingRereadNotice
-from phasesweep.engine.errors import StudyFingerprintMismatchError
+from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _phase_fingerprint,
@@ -23,7 +24,7 @@ from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.prune import PruneReadingChangedError, plan_prune
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.reread import _as_trained
-from phasesweep.engine.state import Winner
+from phasesweep.engine.state import TRAINER_ENV_ATTR, Winner
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject
@@ -242,7 +243,10 @@ def _chain(
 
 
 def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
-    """Write a trainer that reports ``x + y + z``, logs each call's phase, and fails in ``last`` while a file ``broken`` lies beside it.
+    """Write a trainer that reports ``x + y + z`` and logs each call's phase.
+
+    In ``last`` it fails while a file ``broken`` beside it is empty or lists its ``y``, and hangs
+    while a file ``slow`` lists it.
 
     :param Path tmp_path: Directory holding the trainer and its call log.
     :return tuple[Path, Path]: The trainer and its call log.
@@ -251,7 +255,7 @@ def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import argparse, os
+        import argparse, os, time
         from pathlib import Path
         ap = argparse.ArgumentParser()
         ap.add_argument("--out")
@@ -260,7 +264,14 @@ def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
         args = ap.parse_args()
         with Path({str(calls)!r}).open("a") as log:
             log.write(f"{{os.environ['PHASESWEEP_PHASE']}}\\n")
-        if os.environ["PHASESWEEP_PHASE"] == "last" and Path({str(tmp_path / "broken")!r}).exists():
+        listed = {{
+            name: (Path({str(tmp_path)!r}) / name).read_text().split()
+            for name in ("broken", "slow")
+            if os.environ["PHASESWEEP_PHASE"] == "last" and (Path({str(tmp_path)!r}) / name).exists()
+        }}
+        if str(args.y) in listed.get("slow", []):
+            time.sleep(60)
+        if "broken" in listed and (not listed["broken"] or str(args.y) in listed["broken"]):
             raise SystemExit(3)
         print(f"x={{args.x + args.y + args.z}}")
         """,
@@ -480,6 +491,64 @@ def test_an_abort_retired_in_the_edit_that_inserts_a_phase_does_not_come_back(
 
     assert winner.metric == 3 + min(edited.phases[-1].search_space["y"].choices)
     assert set(_calls(calls)[before:]) == {"middle", "last"}
+
+
+def _last(experiment: Experiment, **fields: object) -> Experiment:
+    """Return the experiment with fields of its last phase replaced."""
+    last = experiment.phases[-1].model_copy(update=fields)
+    return experiment.model_copy(update={"phases": [*experiment.phases[:-1], last]})
+
+
+def _newest_last_study(experiment: Experiment) -> optuna.Study:
+    """Load the study of ``last`` that started latest."""
+    storage = _resolve_storage(experiment.resolved_storage)
+    studies = [
+        optuna.load_study(study_name=name, storage=storage)
+        for name in optuna.get_all_study_names(storage)
+        if "::last::" in name
+    ]
+    return max(studies, key=lambda study: study.trials[0].datetime_start.timestamp())
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("earlier", ["measured", "failed"])
+@pytest.mark.parametrize("slow", ["1 2 3", "2"], ids=["first-trial", "later-trial"])
+def test_an_interrupted_study_still_leaves_another_environments_trials_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: str, slow: str
+) -> None:
+    """The run that starts the new study and the one that continues it judge the old trials alike, failures and all, and a shell with the old value is refused instead of mixing them in."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, **fields: object) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=(1, 2, 3), sampler="grid")
+        tracked = spec.model_copy(update={"execution": ExecutionContext(inherit_env=["DATA_TAG"])})
+        return _last(tracked, n_trials=6, **fields)
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    if earlier == "failed":
+        (tmp_path / "broken").touch()
+        with pytest.raises(PhaseSweepError):
+            run_experiment(chain(False))
+        (tmp_path / "broken").unlink()
+    else:
+        run_experiment(chain(False))
+    monkeypatch.setenv("DATA_TAG", "b")
+    (tmp_path / "slow").write_text(slow)
+    with pytest.raises(PhaseTimeoutError):
+        run_experiment(chain(True, timeout_seconds_per_phase=1.5))
+    (tmp_path / "slow").unlink()
+    monkeypatch.setenv("DATA_TAG", "a")
+    with pytest.raises(StudyFingerprintMismatchError, match='DATA_TAG "b" -> "a"'):
+        run_experiment(chain(True))
+    monkeypatch.setenv("DATA_TAG", "b")
+    before = len(_calls(calls))
+
+    winner = run_experiment(chain(True))["last"]
+
+    finished = _newest_last_study(chain(True)).get_trials(states=[TrialState.COMPLETE])
+    assert {trial.user_attrs[TRAINER_ENV_ATTR]["DATA_TAG"] for trial in finished} == {"b"}
+    assert (winner.metric, len(finished)) == (4, 3)
+    assert 1 <= len(_calls(calls)) - before <= 3
 
 
 @pytest.mark.integration

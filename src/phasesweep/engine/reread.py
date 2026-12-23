@@ -15,6 +15,7 @@ import logging
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import NamedTuple
 
 import optuna
@@ -93,6 +94,7 @@ from phasesweep.engine.state import (
     FINISHED_TRIAL_STATES,
     OVERRIDES_ATTR,
     RERUN_OF_ATTR,
+    TRAINER_ENV_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     PhaseIdentityRecord,
@@ -100,6 +102,7 @@ from phasesweep.engine.state import (
     _parsed_trial_outcome,
     _ParsedTrialOutcome,
     _recorded_identity,
+    _trainer_never_started,
     _trainer_seconds,
     _trial_interrupted,
     _trial_outcome_payload,
@@ -122,6 +125,8 @@ from phasesweep.engine.study_policy import (
     _retire_partial_decision,
     _scheduled_reruns,
     _standing_abort,
+    _trainer_failed,
+    _trainer_finished,
     _validate_environment_cohort,
 )
 from phasesweep.engine.trial import (
@@ -146,6 +151,7 @@ from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
     canonical_json_sha256,
+    json_map,
     json_object,
 )
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
@@ -400,9 +406,10 @@ def reusable_studies(
     same inherited values is the phase's own work, and a launch that does not match it is
     refused (:func:`_validate_environment_cohort`).
 
-    The trials theirs would join decide the environment, whatever this invocation composes: the
-    addressed study's own, else those of the studies under the same inherited values. Without any
-    it is this invocation's.
+    The trials theirs would join decide the environment (:func:`_joined_environment`), whatever
+    this invocation composes: the addressed study's own, else those of the studies under the same
+    inherited values. Each other study is held to it as to a launch, its stopped and failed trials
+    included, so one that is left out now stays out when a run is interrupted and repeated.
 
     :param Experiment experiment: Current experiment config.
     :param Phase phase: The phase.
@@ -413,36 +420,62 @@ def reusable_studies(
     """
     values = _inherited_values(phase, inherited)
     others = [other for other in studies if study is None or other.study_name != study.study_name]
-    joined = [] if study is None else study.get_trials(deepcopy=False)
-    joined = joined or [
-        trial
+    elsewhere = {
+        other.study_name
         for other in others
         if (record := _recorded_identity(other)) is not None
-        and _same_value(_recorded_inheritance(record), values)
-        for trial in other.get_trials(deepcopy=False)
-        if _trainer_seconds(trial) is not None
-    ]
-    identity: EnvironmentIdentity | None = None
+        and not _same_value(_recorded_inheritance(record), values)
+    }
+    if not elsewhere:
+        return others
+    beside = [other for other in others if other.study_name not in elsewhere]
+    root = _experiment_dir(experiment)
+    environment = _joined_environment(experiment, phase, study, beside, root)
     reusable = []
     for other in others:
-        record = _recorded_identity(other)
-        if record is not None and not _same_value(_recorded_inheritance(record), values):
-            identity = identity or _environment_identity(
-                experiment, phase.name, require_wandb_online=False
-            )
+        if other.study_name in elsewhere:
             try:
-                _validate_environment_cohort(
-                    other,
-                    phase,
-                    identity,
-                    joined,
-                    root=_experiment_dir(experiment),
-                    launching=not joined,
-                )
+                _validate_environment_cohort(other, phase, environment, root=root)
             except (StudyFingerprintMismatchError, StudySchemaMismatchError):
                 continue
         reusable.append(other)
     return reusable
+
+
+def _joined_environment(
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study | None,
+    beside: Sequence[optuna.Study],
+    root: Path,
+) -> EnvironmentIdentity:
+    """Return the trainer environment a phase's own trials ran under, else the one this invocation composes.
+
+    A trainer that failed by itself decides nothing, since a corrected variable continues its
+    study.
+
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: The phase.
+    :param optuna.Study | None study: The study the phase addresses, or ``None`` if absent.
+    :param Sequence[optuna.Study] beside: Its studies under the same inherited values.
+    :param Path root: The artifact root, which holds the attempt records.
+    :return EnvironmentIdentity: The environment, as the current config compares it.
+    """
+    current = _environment_identity(experiment, phase.name, require_wandb_online=False)
+    own = [] if study is None else study.get_trials(deepcopy=False)
+    held = [t for t in own if not _trainer_failed(t) and not _trainer_never_started(t, root)]
+    held.sort(key=lambda trial: not _trainer_finished(trial))
+    held = held or [
+        t for other in beside for t in other.get_trials(deepcopy=False) if _trainer_finished(t)
+    ]
+    recorded = json_map(held[0].user_attrs.get(TRAINER_ENV_ATTR), str) if held else None
+    if recorded is None:
+        return current
+    return replace(
+        current,
+        digest=current.comparable_digest(recorded),
+        tracked=current.comparable(recorded),
+    )
 
 
 def continued_studies(
