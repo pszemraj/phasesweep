@@ -22,7 +22,6 @@ from phasesweep.engine.prune import (
     plan_prune,
     prune_trial_directories,
 )
-from phasesweep.errors import operator_step
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -214,9 +213,7 @@ def prune_command(
         plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
     except PruneReadingChangedError as exc:
         # The engine knows the step but not the command line that names this config.
-        raise PruneReadingChangedError(
-            str(exc), remediation=f"{operator_step(exc)}\n{rerun}"
-        ) from exc
+        raise PruneReadingChangedError(str(exc), remediation=f"{exc.remediation}\n{rerun}") from exc
     count = len(plan.deletions) + sum(len(phase.leftovers) for phase in plan.phases)
     if count:
         text = (

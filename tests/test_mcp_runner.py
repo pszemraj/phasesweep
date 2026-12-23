@@ -41,8 +41,6 @@ from phasesweep.engine.state import (
     Winner,
 )
 from phasesweep.errors import (
-    OPERATOR_STEPS,
-    OperatorAction,
     ProcessCleanupUncertainError,
 )
 from phasesweep.mcp import runner as mcp_runner
@@ -242,7 +240,7 @@ def test_damaged_storage_recovery_unblocks_launches(
             timeout=30,
         )
         assert refused_run.returncode != 0
-        assert "fix: Restore or repair the storage ledger; for an MCP run" in refused_run.stderr
+        assert "fix:" not in refused_run.stderr
 
         run_id = "damaged-storage"
         digest = hashlib.sha256(config_path.read_bytes()).hexdigest()
@@ -306,7 +304,6 @@ def test_damaged_storage_recovery_unblocks_launches(
             assert (
                 "could not be read" if damage == "permission-denied" else "holds a malformed record"
             ) in blocked.output
-            assert f"fix: {OPERATOR_STEPS[OperatorAction.RESTORE_LEDGER]}." in blocked.output
             assert "then run the same recover-run command again" in blocked.output
             if damage == "permission-denied":
                 assert ledger.stat().st_mode & 0o777 == 0

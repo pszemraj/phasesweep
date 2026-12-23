@@ -26,7 +26,7 @@ class OperatorAction(StrEnum):
 
 
 class PhaseSweepError(RuntimeError):
-    """Expected operational failure, reported without a traceback, with its operator step."""
+    """Expected operational failure, reported without a traceback, with its step if it has one."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
 
@@ -40,7 +40,8 @@ class PhaseSweepError(RuntimeError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step that is right wherever this is raised,
+            defaults to none.
         """
         super().__init__(*args)
         self.action: OperatorAction = action if action is not None else type(self).default_action
@@ -257,7 +258,7 @@ def format_mismatch(version: int, current: int) -> str:
     return f"{format_found(version)}; {format_reads(current)}"
 
 
-# Generic step clauses; the CLI and MCP boundaries frame them.
+# Step clauses by action, which the MCP boundary frames: it never forwards an error's own step.
 OPERATOR_STEPS: dict[OperatorAction, str] = {
     OperatorAction.FRESH_NAMESPACE: FRESH_STUDY,
     OperatorAction.RESTORE_LEDGER: "restore or repair the storage ledger and access to it",
@@ -272,15 +273,6 @@ OPERATOR_STEPS: dict[OperatorAction, str] = {
     OperatorAction.RETRY: "retry once the reported blocker clears",
     OperatorAction.INSPECT_LOGS: "inspect the PhaseSweep run log and the logs its error points to",
 }
-
-
-def operator_step(error: PhaseSweepError) -> str:
-    """Give an error's concrete step, or its action's generic step.
-
-    :param PhaseSweepError error: The failure.
-    :return str: The step.
-    """
-    return error.remediation or f"{OPERATOR_STEPS[error.action]}."
 
 
 def with_fix(message: object, step: str | None) -> str:
@@ -329,7 +321,7 @@ class GpuConfigurationError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param bool opt_in_cures: ``allow_no_gpu_isolation: true`` admits the phase; the pool
             consults it only when nothing configures a device, defaults to False.
         :param bool nvidia_smi_blind: nvidia-smi listed no GPUs the check needs, as in a sandbox

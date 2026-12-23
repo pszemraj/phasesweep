@@ -668,10 +668,10 @@ def test_status_keeps_running_trials_visible_when_lock_probe_fails(
 
 
 @pytest.mark.integration
-def test_status_reports_a_refused_parents_fix_for_its_child(
+def test_status_reports_a_refused_parent_and_says_what_its_childs_counts_use(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Both status forms point a dependent child to the parent's actual refusal."""
+    """Both status forms print the parent's refusal once and say that the child's counts use the winner a run selects again."""
     parent = Phase(
         name="parent",
         n_trials=2,
@@ -692,5 +692,8 @@ def test_status_reports_a_refused_parents_fix_for_its_child(
     for flags in ([], ["--trials"]):
         assert invoke_cli_boundary(["status", str(config), *flags], monkeypatch) == 0
         output = " ".join(capsys.readouterr().out.replace("# ", " ").split())
-        assert output.count("Set phases[parent].n_trials to at least 2.") == 2
-        assert "Phase 'child' shows counts using the last recorded values from 'parent'." in output
+        assert output.count("Set phases[parent].n_trials to at least 2.") == 1
+        assert (
+            "Phase 'child': counts use the last recorded winner of 'parent', which the next run "
+            "selects again." in output
+        )

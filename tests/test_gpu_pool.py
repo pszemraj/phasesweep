@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from phasesweep.errors import GpuConfigurationError, operator_step
+from phasesweep.errors import GpuConfigurationError
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime import gpu
 from phasesweep.runtime.files import open_lock_file
@@ -66,7 +66,7 @@ def test_gpu_pool_fails_on_missing_gpus_parallel(monkeypatch):
     # Explicit gpu_ids are checked against the same empty inventory, so the one way out is
     # the opt-in.
     assert str(refused.value) == "n_jobs=4 but no GPUs detected."
-    assert operator_step(refused.value) == (
+    assert refused.value.remediation == (
         "Set allow_no_gpu_isolation: true for a CPU-only parallel sweep."
     )
 
@@ -206,7 +206,7 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
         if inventory
         else "host shell with GPU access"
     )
-    assert step.casefold() in operator_step(refused.value).casefold()
+    assert step.casefold() in refused.value.remediation.casefold()
     assert step in failure["remediation"]
     assert "allow_no_gpu_isolation" not in failure["remediation"]
     assert repr(ambient) not in failure["remediation"]

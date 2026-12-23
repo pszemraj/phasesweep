@@ -46,7 +46,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _record_reruns
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.mcp import failures as mcp_failures
@@ -715,7 +715,7 @@ def test_dry_run_names_the_run_that_recovers_pending_evidence(tmp_path: Path) ->
 
     error = caught.value
     assert error.action is OperatorAction.RUN_RECOVER_RUN
-    advice = operator_step(error)
+    advice = error.remediation
     assert advice == (
         "Run `phasesweep run` with the same config, without --dry-run, to recover the pending "
         "trial of `g`."

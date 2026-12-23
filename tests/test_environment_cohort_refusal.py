@@ -385,7 +385,9 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
     experiment = _two_phase_study(tmp_path, monkeypatch, ExecutionContext(inherit_env=["TZ"]))
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
-    with pytest.raises(StudyFingerprintMismatchError, match="multiple unsafe studies") as caught:
+    with pytest.raises(
+        StudyFingerprintMismatchError, match="different trainer environment"
+    ) as caught:
         run_experiment(_with_targets(experiment, 3))
 
     refusal = caught.value
@@ -411,7 +413,9 @@ def test_a_rotated_listed_credential_is_named_without_either_value(
     )
     monkeypatch.setenv("PS_SERVICE_TOKEN", "second-made-up-secret")
 
-    with pytest.raises(StudyFingerprintMismatchError, match="multiple unsafe studies") as caught:
+    with pytest.raises(
+        StudyFingerprintMismatchError, match="different trainer environment"
+    ) as caught:
         run_experiment(_with_targets(experiment, 3))
 
     text = cli_refusal_text(caught.value)

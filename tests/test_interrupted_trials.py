@@ -66,7 +66,7 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
     _trial_interrupted,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import read_attempt_lifecycle
 from phasesweep.runtime.reaper import read_boot_id
@@ -791,7 +791,7 @@ def test_unsent_tracker_read_keeps_finished_training(
         with pytest.raises(WorkerPreparationError, match="request was not sent") as refused:
             run_experiment(experiment)
     assert str(worker_cache) in str(refused.value)
-    assert operator_step(refused.value) == WORKER_CACHE_STEP
+    assert refused.value.remediation == WORKER_CACHE_STEP
     assert "failed to reconcile all existing studies" not in caplog.text
     [pending] = phase_trials(experiment, phase)
     _assert_evidence_pending(experiment, pending)

@@ -25,7 +25,7 @@ from phasesweep.engine.prune import PruneReadingChangedError, plan_prune
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.reread import _as_trained
 from phasesweep.engine.state import TRAINER_ENV_ATTR, Winner
-from phasesweep.errors import PhaseSweepError, operator_step
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -300,7 +300,10 @@ def test_a_phase_inserted_or_removed_at_the_base_value_retrains_nothing_after_it
     assert _calls(calls)[trained:] == ["middle"]
 
     notice = inspect_status(long, validate_ledger(long)).refusals["last"]
-    assert str(notice) == "Phase 'last' has not run since the phases before it changed."
+    assert str(notice) == (
+        "Phase 'last' has not run since the phases before it changed; the next run reuses up to "
+        f"{notice.finished_trials} finished trials."
+    )
     with pytest.raises(
         PruneReadingChangedError, match="can move . finished trials? of phase 'last'"
     ):
@@ -747,7 +750,7 @@ def test_the_dry_run_counts_kept_failures_from_the_raise_that_retired_an_abort(
     for dry_run in (True, False):
         with pytest.raises(PhaseSweepError) as refused:
             run_experiment(chain(False, 13), dry_run=dry_run)
-        assert "raise phases[last].n_trials from 13 to 16" in operator_step(refused.value)
+        assert "raise phases[last].n_trials from 13 to 16" in refused.value.remediation
     assert _calls(calls) == before
 
 

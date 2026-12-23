@@ -14,7 +14,7 @@ from pathlib import Path
 import click
 
 from phasesweep.config.models import Experiment
-from phasesweep.engine.adoption_plan import PendingNotice, PendingRereadNotice
+from phasesweep.engine.adoption_plan import PendingNotice
 from phasesweep.engine.errors import PublicationAccessError
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -22,7 +22,7 @@ from phasesweep.engine.paths import (
     _trials_csv_path,
 )
 from phasesweep.engine.run import TerminalReport
-from phasesweep.errors import PhaseSweepError, operator_step, uncounted_records, with_fix
+from phasesweep.errors import PhaseSweepError, uncounted_records, with_fix
 from phasesweep.run_report import summary
 from phasesweep.runtime.terminal import (
     command_line,
@@ -56,30 +56,25 @@ def refusal_lines(
     *,
     label: str = "",
     indent: str = "",
-    rerun: str | None = None,
 ) -> list[str]:
     """Draw a refusal, its ``fix:`` step and the commands the step sets off, which stay whole.
 
-    :param PhaseSweepError | PendingNotice refusal: The refusal, or a status notice that carries
-        its own step.
+    :param PhaseSweepError | PendingNotice refusal: The refusal, or a status notice, which has no
+        step.
     :param int | None width: Columns to wrap the prose to, or None for one line per sentence.
     :param str label: Text before the diagnosis, such as ``phasesweep:``, defaults to none.
     :param str indent: Prefix of every line, defaults to none.
-    :param str | None rerun: The run command a pending re-read asks for, defaults to None.
     :return list[str]: The lines.
     """
-    fix = operator_step(refusal) if isinstance(refusal, PhaseSweepError) else refusal.remediation
-    step, *commands = fix.split("\n")
-    if isinstance(refusal, PendingRereadNotice) and rerun is not None:
-        commands.append(rerun)
+    fix = refusal.remediation if isinstance(refusal, PhaseSweepError) else None
+    step, *commands = (fix or "").split("\n")
     if width is None:
         prose = with_fix(f"{label}{' ' if label else ''}{refusal}", step).splitlines()
     else:
         room = width - len(indent)
-        prose = [
-            *fit_lines(str(refusal), room, label=label),
-            *fit_lines(step, room, label="fix:"),
-        ]
+        prose = fit_lines(str(refusal), room, label=label)
+        if step:
+            prose = [*prose, *fit_lines(step, room, label="fix:")]
     return [indent + line for line in (*prose, *commands)]
 
 

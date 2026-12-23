@@ -89,28 +89,24 @@ def test_worker_cache_refusal_keeps_the_shared_step_without_exposing_the_path() 
 
 
 @pytest.mark.contract
-def test_mixed_refusals_keep_each_operator_step_once() -> None:
-    """The CLI and MCP keep ordered remedies and fall back to the error's action."""
-    errors = [
-        TrialTargetRefusedError("phase a", remediation="Raise the target."),
-        StudyStorageUnavailableError("phase b"),
-        TrialTargetRefusedError("phase c", remediation="Raise the target."),
-    ]
+def test_collected_refusals_print_one_per_line_and_a_step_only_when_all_share_it() -> None:
+    """Collected refusals print each distinct text once. A step that is right for one of them only is left out, and MCP points at the log."""
+    raised = TrialTargetRefusedError("phase a", remediation="Raise the target.")
+    same = TrialTargetRefusedError("phase c", remediation="Raise the target.")
+    with pytest.raises(TrialTargetRefusedError) as shared:
+        _raise_collected_errors([raised, same])
+    assert cli_refusal_text(shared.value).endswith("phase a\nphase c\nfix: Raise the target.")
+
     with pytest.raises(PhaseSweepError) as refused:
-        _raise_collected_errors(errors)
+        _raise_collected_errors([raised, StudyStorageUnavailableError("phase b"), raised])
 
     error = refused.value
     assert error.action is OperatorAction.INSPECT_LOGS
-    step = error.remediation
-    assert step is not None
-    assert step.count("Raise the target.") == 1
-    assert step.index("Raise the target.") < step.index("storage ledger")
-    assert step not in str(error)
-    assert cli_refusal_text(error).endswith(f"\nfix: {step}")
+    assert str(error) == "phase a\nphase b"
+    assert error.remediation is None
     failure = terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    assert step not in failure["remediation"]
     assert failure["code"] == "run_stopped"
     assert failure["remediation"].startswith("Ask the operator to read `logs/r0.log`")
 

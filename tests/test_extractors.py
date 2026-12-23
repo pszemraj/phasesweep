@@ -43,7 +43,6 @@ def test_tracker_cache_failure_keeps_its_directory_and_repair_step(
     reader: str,
 ) -> None:
     """Summary reads preserve the unsent failure; advisory reads warn without losing the score."""
-    from phasesweep.errors import operator_step
     from phasesweep.evidence.evaluation import _capture_mlflow, locate_objective_position
     from phasesweep.runtime import remote_worker
     from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
@@ -78,7 +77,7 @@ def test_tracker_cache_failure_keeps_its_directory_and_repair_step(
             else:
                 run_extractor(ctx, source)
         message = str(caught.value)
-        assert operator_step(caught.value) == WORKER_CACHE_STEP
+        assert caught.value.remediation == WORKER_CACHE_STEP
     backend = reader.split("-", 1)[0]
     assert str(remote_worker.worker_cache_directory(backend)) in message
     assert "[Errno 28] No space left on device" in message

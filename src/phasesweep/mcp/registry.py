@@ -33,7 +33,7 @@ from phasesweep.engine.locking import (
     unwritable_launch_directory,
 )
 from phasesweep.engine.paths import _artifact_root_identity
-from phasesweep.errors import PhaseSweepError, operator_step
+from phasesweep.errors import PhaseSweepError
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,
     CatalogAliasError,
@@ -576,7 +576,7 @@ def _load_catalog_entries(
                         _require_launch_target(registered.experiment)
                     except LaunchEnvironmentError as exc:
                         raise CatalogError(
-                            f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
+                            f"{entry.id!r}: {exc}", suggestion=exc.remediation
                         ) from exc
                     # The same probe a dry run reports, since a launch would refuse on it.
                     try:
@@ -585,7 +585,7 @@ def _load_catalog_entries(
                         raise CatalogError(
                             f"{entry.id!r}: {BUSY_PROBE_FAILED % exc}",
                             suggestion=(
-                                operator_step(exc) if isinstance(exc, PhaseSweepError) else None
+                                exc.remediation if isinstance(exc, PhaseSweepError) else None
                             ),
                         ) from exc
                     try:
@@ -594,7 +594,7 @@ def _load_catalog_entries(
                         raise CatalogError(f"{entry.id!r}: {exc}") from exc
                     if unwritable is not None:
                         raise CatalogError(
-                            f"{entry.id!r}: {unwritable}", suggestion=operator_step(unwritable)
+                            f"{entry.id!r}: {unwritable}", suggestion=unwritable.remediation
                         )
                 # Last, so a refused entry leaves its namespaces to a later valid one.
                 _claim_catalog_entry_identity(registered, namespace_owners, storage_owners)

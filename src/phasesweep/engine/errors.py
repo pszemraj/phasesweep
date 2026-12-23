@@ -38,7 +38,7 @@ class ResumeSelectionChangedError(StudyFingerprintMismatchError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param tuple[str, ...] changed: Each selection input the config changed since the
             selection, as a clause after "selected under" that names no path or environment
             value, such as ``different metric or constraint bounds``.
@@ -83,7 +83,7 @@ class ArtifactRootConflictError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param CopyShares | None copy_shares: For a copy of a tree that still stands, what a
             write from it would reach; ``None`` for any other conflict.
         """
@@ -149,7 +149,7 @@ class TrialEvidenceMissingError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param bool other_format: Another PhaseSweep record format wrote the evidence, so only a
             fresh experiment and ledger clear it, defaults to False.
         """
@@ -182,7 +182,7 @@ class NoFeasibleTrialError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param str | None phase: The phase left without a winner, if known.
         :param str | None abort_policy: The recorded policy of the abort that stopped the phase,
             such as ``"unsafe_process_cleanup"``; ``None`` when none stopped it.
@@ -238,7 +238,7 @@ class PhaseAbortRefusedError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param str | None phase: The refused phase, if known.
         :param str | None abort_policy: The recorded abort's policy, such as
             ``"unsafe_process_cleanup"``, if known.
@@ -306,7 +306,7 @@ class ConcurrentSweepError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param tuple[str, ...] experiments: Experiment of each running sweep, as its marker
             names it.
         """
@@ -352,7 +352,7 @@ class PhaseTimeoutError(PhaseSweepError, TimeoutError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param TimeoutBudgetKey | None budget_key: The config key of the budget that ran out.
         :param bool partial_selection: The phase's ``allow_incomplete_on_timeout`` would turn
             this timeout into a selection from its finished trials, defaults to False.
@@ -403,7 +403,7 @@ class TrialTargetRefusedError(PhaseSweepError):
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
-        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None remediation: The one next step, defaults to none.
         :param str | None phase: The refused phase, if known.
         :param int | None n_trials_at_least: The lowest ``n_trials`` the study accepts, if known.
         """

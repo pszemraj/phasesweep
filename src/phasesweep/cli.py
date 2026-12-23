@@ -42,7 +42,7 @@ from phasesweep.config.run_overrides import (
     apply_set,
     created_key_notes,
 )
-from phasesweep.engine.adoption_plan import PendingRereadNotice
+from phasesweep.engine.adoption_plan import PendingNotice
 from phasesweep.engine.code_state import (
     CodeState,
     code_states_note,
@@ -75,7 +75,6 @@ from phasesweep.engine.read import (
 )
 from phasesweep.engine.run import TerminalReport, log_plan_warnings, run_experiment
 from phasesweep.engine.status_refusals import (
-    PendingParentNotice,
     PhaseRefusal,
     unpublished_winner_step,
 )
@@ -1221,14 +1220,13 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         running = inspection.unsettled_trials
 
     def kept(refusal: PhaseRefusal | None) -> PhaseRefusal | None:
-        """Drop a notice that only asks for a run while a run is active or would be refused.
+        """Drop a notice about the next run while a run is active or would be refused.
 
         :param PhaseRefusal | None refusal: A phase's refusal or notice.
         :return PhaseRefusal | None: The refusal, or None when the active run settles it or no
             run here can.
         """
-        asks_for_run = isinstance(refusal, (PendingParentNotice, PendingRereadNotice))
-        return None if (active or copied) and asks_for_run else refusal
+        return None if (active or copied) and isinstance(refusal, PendingNotice) else refusal
 
     width = terminal_width(sys.stdout)
     if copied is not None:
@@ -1249,7 +1247,6 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
                 csv_root=None if config.persistent else _experiment_dir(config),
                 width=width,
                 color=use_color(sys.stdout),
-                rerun_command=run_command,
             )
         )
         raise_for_unusable_publication(
@@ -1272,7 +1269,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     )
     refusals = [refusal for refusal in map(kept, inspection.refusals.values()) if refusal]
     for refusal in refusals:
-        click.echo("\n".join(refusal_lines(refusal, None, indent="# ", rerun=run_command)))
+        click.echo("\n".join(refusal_lines(refusal, None, indent="# ")))
     for phase_name, pruned in inspection.pruned.items():
         click.echo(f"# {phase_name}: {pruned_trials_note(pruned)}")
     for phase_name, study in inspection.studies.items():

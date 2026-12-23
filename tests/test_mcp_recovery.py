@@ -295,7 +295,7 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
     assert "launch outcome is unresolved" in held.output
     assert "stays reserved" in held.output
     assert "look for its runner on the host" in held.output
-    assert "fix: retry once the reported blocker clears." in held.output
+    assert "fix:" not in held.output
     assert "start a new run" not in held.output
     assert not store.cleanup_recovery_path(run_id).exists()
     assert not store.status_path(run_id).exists()
@@ -1215,7 +1215,6 @@ def test_operator_recovery_refuses_unverifiable_run(
     assert result.exit_code != 0
     assert expected_message in result.output
     if not terminal_without_evidence:
-        assert "restore the files and permissions identified in the error" in result.output
         assert "experiment tree" not in result.output
     assert not store.cleanup_recovery_path(run_id).exists()
     assert store.observe(handle).state == "running"

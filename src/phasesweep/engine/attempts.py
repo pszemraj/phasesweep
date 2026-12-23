@@ -58,11 +58,9 @@ from phasesweep.engine.state import (
     _unique_trial_outcomes,
 )
 from phasesweep.errors import (
-    FRESH_STUDY,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
-    operator_step,
 )
 from phasesweep.formats import ATTEMPT_REGISTRY_SCHEMA_VERSION, TRACKING_RECEIPT_SCHEMA_VERSION
 from phasesweep.runtime.files import private_atomic_write_text, storage_locator
@@ -1674,22 +1672,15 @@ def _fail_stale_running_trial(
                 f"Trial {trial.number} in study {study.study_name!r} has a recorded measurement but no producing attempt to verify."
             )
         producing = _load_generation_experiment(_experiment_dir(experiment), record.generation_id)
-        try:
-            _EvidenceVerification(producing, producing.phase(record.phase_name)).verify_trial(
-                trial,
-                record.trial_dir,
-                record.generation_id,
-                record.attempt_id,
-                outcome.metric,
-                subject=f"Phase {record.phase_name!r} trial {trial.number}",
-                verify_digest=True,
-            )
-        except TrialEvidenceMissingError as exc:
-            if exc.action is not OperatorAction.RESTORE_TREE:
-                raise
-            raise TrialEvidenceMissingError.rewrap(
-                exc, str(exc), remediation=f"{operator_step(exc).rstrip('.')}, or {FRESH_STUDY}."
-            ) from exc
+        _EvidenceVerification(producing, producing.phase(record.phase_name)).verify_trial(
+            trial,
+            record.trial_dir,
+            record.generation_id,
+            record.attempt_id,
+            outcome.metric,
+            subject=f"Phase {record.phase_name!r} trial {trial.number}",
+            verify_digest=True,
+        )
         _tell_recovered_trial(
             study,
             trial,

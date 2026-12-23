@@ -72,7 +72,6 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
-    operator_step,
 )
 from phasesweep.evidence.models import (
     Gate,
@@ -963,7 +962,7 @@ def test_sdk_worker_cache_failure_prevents_launch(
     finally:
         cache_home.chmod(0o700)
     assert f"cannot prepare worker cache directory {worker_cache}" in str(caught.value)
-    assert operator_step(caught.value) == remote_worker.WORKER_CACHE_STEP
+    assert caught.value.remediation == remote_worker.WORKER_CACHE_STEP
     assert not list(worker_cache.glob("operation-*"))
 
 

@@ -211,8 +211,9 @@ def test_mixed_preflight_errors_keep_cleanup_uncertainty_actionable(
         lambda _study, **_kwargs: (_ for _ in ()).throw(RuntimeError("schema read failed")),
     )
 
-    with pytest.raises(ProcessCleanupUncertainError, match="multiple unsafe studies") as exc_info:
+    with pytest.raises(ProcessCleanupUncertainError, match="cleanup uncertain") as exc_info:
         _preflight_existing_studies(_claimed_over(experiment, studies))
+    assert str(exc_info.value) == "cleanup uncertain\nschema read failed"
     # The unexpected error names no remedy, so the aggregate borrows none from the refusal.
     assert exc_info.value.action is OperatorAction.INSPECT_LOGS
 
@@ -565,8 +566,7 @@ def test_reaper_keeps_uncertain_cleanup_actionable(
     text = cli_refusal_text(excinfo.value)
     assert "pid=99999 pgid=99998" in text
     assert "List the group's members with `pgrep -a -g 99998`, then retry recovery" in text
-    assert text.index("`pgrep") < text.index("fix:")
-    assert "recover-run" in text
+    assert "fix:" not in text
     assert report.uncertain_attempt_ids == {"uncertain-attempt"}
     assert stale.study.trials[stale.number].state == optuna.trial.TrialState.RUNNING
     assert CLEANUP_RECOVERED_TRIALS_ATTR not in stale.study.user_attrs

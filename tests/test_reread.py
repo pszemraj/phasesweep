@@ -730,10 +730,7 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     assert _launches(launches) == 5
     # Status agrees with the dry run: the child's re-read holds only if the parent keeps x.
     child = inspect_status(changed, validate_ledger(changed)).refusals["c"]
-    assert child.remediation == (
-        "Run the same configuration. If 'p' keeps its winner, this phase reuses 2 finished trials "
-        "without retraining them. Different inherited values select a different study."
-    )
+    assert str(child).endswith("; the next run reuses up to 2 finished trials.")
 
     winners = run_experiment(changed)
 

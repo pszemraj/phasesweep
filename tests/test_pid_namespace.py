@@ -36,7 +36,6 @@ from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
-    operator_step,
 )
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.mcp.errors import ExperimentBusyError, RunNamespaceMismatchError
@@ -349,7 +348,7 @@ def test_cleanup_stale_trial_process_refuses_foreign_namespace_without_signallin
     assert "cannot be cleaned from here" in message
     assert "kill -9" not in message
     assert len(message) < 280 and "so run this from there" not in message
-    assert operator_step(caught.value).startswith(
+    assert caught.value.remediation.startswith(
         "Run the same command from a host shell outside any sandbox"
     )
 
@@ -386,7 +385,7 @@ def test_a_foreign_namespace_met_after_another_failure_keeps_the_outside_sandbox
     with pytest.raises(ForeignPidNamespaceError) as raised:
         run_experiment(make_experiment(persistent=tmp_path), terminal_callback=reports.append)
 
-    assert operator_step(raised.value) == FOREIGN_NAMESPACE_STEP
+    assert raised.value.remediation == FOREIGN_NAMESPACE_STEP
     (report,) = reports
     assert report.primary_error is not None
     for failure in (
@@ -419,7 +418,7 @@ def test_foreign_namespace_refusals_collected_together_keep_the_outside_sandbox_
         guard_ops._raise_collected_errors(collected)
 
     assert raised.value.action is OperatorAction.FIX_CONFIG
-    assert operator_step(raised.value) == FOREIGN_NAMESPACE_STEP
+    assert raised.value.remediation == FOREIGN_NAMESPACE_STEP
     failure = terminal_failure_payload(
         raised.value, run_id="r0", stage="preflight", cleanup_confirmed=False
     )
@@ -441,10 +440,10 @@ def test_foreign_namespace_refusals_collected_together_keep_the_outside_sandbox_
     ],
     ids=["fingerprint-fix-config", "storage", "cleanup"],
 )
-def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_steps(
+def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_facts(
     other: PhaseSweepError,
 ) -> None:
-    """A foreign-namespace refusal collected beside another kind stays one, routed to the log that lists both: the CLI keeps each step and the MCP failure points at the log, then the host shell, never at a config change."""
+    """A foreign-namespace refusal collected beside another kind stays one, routed to the log that lists both: the CLI prints each fact and no step, since none is right for both, and the MCP failure points at the log, then the host shell, never at a config change."""
     foreign = ForeignPidNamespaceError(
         "attempt a recorded elsewhere", remediation=FOREIGN_NAMESPACE_STEP
     )
@@ -455,10 +454,9 @@ def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_st
     error = raised.value
     assert error.__cause__ is foreign
     assert error.action is OperatorAction.INSPECT_LOGS
-    printed = cli_refusal_text(error).lower()
-    for step in (FOREIGN_NAMESPACE_STEP, operator_step(other)):
-        assert step.lower() in operator_step(error).lower()
-        assert step.lower() in printed
+    assert error.remediation is None
+    printed = cli_refusal_text(error)
+    assert printed.endswith(f"{other}\n{foreign}")
     timeout = PhaseTimeoutError("deadline", budget_key="timeout_seconds_per_phase")
     for failure in (
         terminal_failure_payload(error, run_id="r0", stage="preflight", cleanup_confirmed=False),

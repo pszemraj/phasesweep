@@ -42,7 +42,7 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
     _trial_interrupted,
 )
-from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError, operator_step
+from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError
 from phasesweep.formats import (
     MLFLOW_RECORD_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
@@ -157,7 +157,7 @@ def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
         with pytest.raises(WorkerPreparationError, match="request was not sent") as refused:
             run_experiment(experiment)
     assert str(worker_cache) in str(refused.value)
-    assert operator_step(refused.value) == WORKER_CACHE_STEP
+    assert refused.value.remediation == WORKER_CACHE_STEP
     [interrupted] = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert _trial_interrupted(interrupted)
     attempt_id = interrupted.user_attrs[ATTEMPT_ID_ATTR]

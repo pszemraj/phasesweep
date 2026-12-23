@@ -30,10 +30,7 @@ from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.run import run_experiment
 from phasesweep.errors import (
     FRESH_STUDY,
-    OPERATOR_STEPS,
-    OperatorAction,
     PhaseSweepError,
-    operator_step,
 )
 from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.registry import check_catalog
@@ -333,10 +330,10 @@ def test_lock_dir_rejects_missing_or_non_directory_override(
 
 
 @requires_nonroot
-def test_an_unwritable_override_is_refused_with_the_step_to_use_another_directory(
+def test_an_unwritable_override_is_refused_without_offering_another_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An override this user cannot write gets the default step, which also works for a directory the user does not own or a read-only mount, where a mode change does not."""
+    """An override this user cannot write is named with the reason. No step offers another directory: sweeps under a second one do not see each other."""
     override = tmp_path / "locks"
     override.mkdir(mode=0o500)
     monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(override))
@@ -348,7 +345,7 @@ def test_an_unwritable_override_is_refused_with_the_step_to_use_another_director
     assert f"Lock directory {override} (PHASESWEEP_LOCK_DIR) is not writable by this user." == str(
         caught.value
     )
-    assert operator_step(caught.value) == f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}."
+    assert caught.value.remediation is None
 
 
 @pytest.mark.parametrize("override", [False, True], ids=["default", "override"])
@@ -379,7 +376,7 @@ def test_lock_dir_names_a_dangling_component_in_previews_and_creation(
             runtime_files.lock_dir(create=create)
         messages.append(str(caught.value))
         assert detail in str(caught.value)
-        assert "mkdir" not in operator_step(caught.value)
+        assert caught.value.remediation is None
         assert "File exists" not in str(caught.value)
     assert messages[0] == messages[1]
 
@@ -423,7 +420,7 @@ def test_a_state_path_beneath_a_dangling_symlink_names_the_link_and_its_target(
     assert str(override.value) == (
         f"Lock directory {dangling} (PHASESWEEP_LOCK_DIR) cannot be used: {detail}."
     )
-    assert operator_step(override.value) == f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}."
+    assert override.value.remediation is None
 
     monkeypatch.delenv("PHASESWEEP_LOCK_DIR", raising=False)
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(dangling)))
@@ -484,10 +481,10 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_default_lock_direct
                 result = invoke_cli(argv)
                 assert result.exit_code == 0, result.output
                 assert problem in " ".join(result.output.split())
-                assert "fix: point PHASESWEEP_LOCK_DIR at" in " ".join(result.output.split())
+                assert "fix:" not in result.output
             (entry,) = check_catalog(catalog).entries
             assert problem in (entry.error or "")
-            assert "point PHASESWEEP_LOCK_DIR at" in (entry.suggestion or "")
+            assert entry.suggestion is None
             assert experiment_is_busy(make_experiment(persistent=tmp_path)) is False
         finally:
             unwritable.chmod(0o700)
@@ -495,7 +492,7 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_default_lock_direct
 
 @requires_nonroot
 def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_path: Path) -> None:
-    """A workdir a launch cannot create its artifact root under, as on a read-only mount, is reported by every preflight with the launch's own step."""
+    """A workdir a launch cannot create its artifact root under, as on a read-only mount, is reported by every preflight in the launch's own words."""
     tree = tmp_path / "tree"
     tree.mkdir()
     config = write_experiment_config(tmp_path / "exp.yaml", make_experiment(persistent=tree))
@@ -511,7 +508,7 @@ def test_validate_dry_run_and_mcp_check_report_an_unwritable_artifact_root(tmp_p
             text = " ".join(result.output.split())
             assert "a launch would be refused: Artifact root" in text
             assert problem in text
-            assert f"fix: {OPERATOR_STEPS[OperatorAction.RESTORE_TREE]}" in text
+            assert "fix:" not in text
         (entry,) = check_catalog(catalog).entries
         assert problem in (entry.error or "")
     finally:

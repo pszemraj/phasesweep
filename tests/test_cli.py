@@ -751,33 +751,17 @@ def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
     assert not (tmp_path / "studies.journal").exists()
 
 
-@pytest.mark.parametrize(
-    ("action", "remedy"),
-    [
-        (OperatorAction.FRESH_NAMESPACE, "set a new `experiment` name to start"),
-        (OperatorAction.RESTORE_LEDGER, "restore or repair the storage ledger"),
-        (OperatorAction.RESTORE_TREE, "restore the files and permissions identified in the error"),
-        (
-            OperatorAction.PROVISION_LOCK_DIR,
-            "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory this user "
-            "can write, a symlink to one included, and use that one path in every shell, MCP "
-            "server, and sandbox on the host, or run on the host",
-        ),
-        (OperatorAction.RUN_RECOVER_RUN, "again with the same config for a CLI run"),
-        (OperatorAction.FIX_CONFIG, "correct the experiment configuration"),
-        (OperatorAction.RETRY, "retry once the reported blocker clears"),
-        (OperatorAction.INSPECT_LOGS, "inspect the PhaseSweep run log"),
-    ],
-)
-def test_cli_boundary_renders_action_once(
+@pytest.mark.parametrize("step", [None, "Give the phase a new `name`."], ids=["none", "step"])
+@pytest.mark.parametrize("action", [OperatorAction.RETRY, OperatorAction.FIX_CONFIG])
+def test_cli_boundary_prints_a_step_only_for_an_error_that_has_one(
     action: OperatorAction,
-    remedy: str,
+    step: str | None,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Action advice is printed once without becoming part of translated diagnostics."""
+    """A translated failure keeps its own step, printed once under the diagnosis; one without a step prints the diagnosis alone. Only a blocked command exits 75."""
     diagnostic = "required state is unavailable"
-    original = PhaseSweepError(diagnostic, action=action)
+    original = PhaseSweepError(diagnostic, action=action, remediation=step)
     translated = PhaseSweepError.rewrap(original, str(original))
     translated = PhaseSweepError.rewrap(translated, str(translated))
     assert translated.args == (diagnostic,)
@@ -790,17 +774,8 @@ def test_cli_boundary_renders_action_once(
     assert invoke_cli_boundary([], monkeypatch) == (75 if action is OperatorAction.RETRY else 1)
     captured = capsys.readouterr()
     assert captured.out == ""
-    diagnostic_line, fix_line = captured.err.splitlines()
-    assert diagnostic_line == f"phasesweep: {diagnostic}"
-    assert fix_line.startswith("fix: ")
-    assert fix_line.count(remedy) == 1
-    if action is OperatorAction.RUN_RECOVER_RUN:
-        assert (
-            "for an MCP run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id RUN_ID "
-            "--catalog CATALOG` (CATALOG is the MCP catalog whose entry names the run's project "
-            "and `workdir` where they are now, STATE_DIR its `state_dir`, RUN_ID the run's id)"
-            in fix_line
-        )
+    expected = [f"phasesweep: {diagnostic}", *([] if step is None else [f"fix: {step}"])]
+    assert captured.err.splitlines() == expected
 
 
 @pytest.mark.parametrize(

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
-from phasesweep.errors import UnsafeProcessCleanupError, operator_step, with_fix
+from phasesweep.errors import UnsafeProcessCleanupError, with_fix
 from phasesweep.evidence.baseline import (
     EVIDENCE_BASELINE_FILE,
     DirectoryStamp,
@@ -1220,7 +1220,7 @@ def locate_objective_position(
                 ctx.phase,
                 with_fix(
                     f"objective position not recorded: {exc}",
-                    operator_step(exc) if isinstance(exc, WorkerPreparationError) else None,
+                    exc.remediation if isinstance(exc, WorkerPreparationError) else None,
                 ),
                 trial=ctx.trial_id,
             )

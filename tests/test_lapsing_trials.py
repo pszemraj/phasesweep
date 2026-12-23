@@ -23,7 +23,7 @@ from phasesweep.engine.errors import (
     TrialTargetRefusedError,
 )
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, _finished_trials
-from phasesweep.errors import PhaseSweepError, operator_step
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
@@ -620,7 +620,7 @@ def test_a_crash_beside_results_outside_a_bound_is_offered_its_retry(tmp_path: P
     with pytest.raises(NoFeasibleTrialError) as refused:
         run_experiment(bounded)
 
-    step = operator_step(refused.value)
+    step = refused.value.remediation
     assert step.endswith(
         "Otherwise, raise phases[p].n_trials from 3 to 4 and rerun to retry its 1 failed cell."
     )
@@ -660,7 +660,7 @@ def test_bounds_tightened_past_every_result_are_named_before_the_limit(tmp_path:
     with pytest.raises(PhaseAbortRefusedError) as refused:
         run_experiment(experiment.model_copy(update={"metric": metric}))
 
-    assert operator_step(refused.value).startswith("Every result is outside the metric bounds")
+    assert refused.value.remediation.startswith("Every result is outside the metric bounds")
     assert _launched(launches) == before
 
 

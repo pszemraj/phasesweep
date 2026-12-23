@@ -184,7 +184,6 @@ def test_resume_reports_an_experiment_wide_refusal_once_with_its_fix(tmp_path: P
         error = caught.value
         assert type(error) is LaunchEnvironmentError
         assert str(error).count("is not on the trainer's PATH") == 1
-        assert "multiple unsafe studies" not in str(error)
         assert error.action is OperatorAction.FIX_CONFIG
         assert error.remediation == "Put 'trainer' on the PATH the config's `env` sets."
         assert cli_refusal_text(error).endswith(f"\nfix: {error.remediation}")

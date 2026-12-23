@@ -35,7 +35,6 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
-    operator_step,
 )
 
 
@@ -212,9 +211,7 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     # An experiment-wide refusal comes once per study; one copy says it all, with its fix line.
     if all(type(error) is type(first) and str(error) == str(first) for error in errors):
         raise first
-    message = "Experiment recovery preflight found multiple unsafe studies: " + "; ".join(
-        str(error) for error in errors
-    )
+    message = "\n".join(dict.fromkeys(str(error) for error in errors))
     # No single error speaks for an aggregate, whatever its types: it
     # routes to a remediation only when every collected error names the
     # same one, and otherwise to reading the refusals it lists. An error that
@@ -224,13 +221,9 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
         for error in errors
     }
     shared = remediations.pop() if len(remediations) == 1 else OperatorAction.INSPECT_LOGS
-    # Each distinct step once, in order of first appearance; a refusal with no remediation of its
-    # own contributes its action's step. With no remediation anywhere, the action speaks alone.
-    routed = [error for error in errors if isinstance(error, PhaseSweepError)]
-    remediation = None
-    if any(error.remediation for error in routed):
-        steps = (operator_step(error) for error in routed)
-        remediation = " ".join(dict.fromkeys(step[:1].upper() + step[1:] for step in steps))
+    # A step is right for the aggregate only when every refusal gives it.
+    steps = {error.remediation if isinstance(error, PhaseSweepError) else None for error in errors}
+    remediation = steps.pop() if len(steps) == 1 else None
     # Another namespace's processes can be proven gone only from a shell outside it, whatever
     # else was collected, so one such refusal keeps the aggregate's class and its outside-sandbox
     # step. Its FIX_CONFIG means the shell recovery runs from, while another refusal's means the

@@ -47,7 +47,6 @@ from phasesweep.errors import (
     FRESH_STUDY,
     OperatorAction,
     ProcessCleanupUncertainError,
-    operator_step,
 )
 from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
@@ -696,7 +695,7 @@ def test_from_phase_rejects_stale_parent_winner(
     with pytest.raises(ResumeSelectionChangedError, match="different config") as excinfo:
         run_experiment(exp_v2, from_phase="lr")
     assert excinfo.value.action is OperatorAction.FIX_CONFIG
-    assert operator_step(excinfo.value).startswith(
+    assert excinfo.value.remediation.startswith(
         "Restore the config that produced its winner, or run "
     )
     assert "Re-run phase" not in str(excinfo.value)
@@ -743,7 +742,7 @@ def test_from_phase_names_the_run_that_keeps_a_winner_after_an_env_name_moves_to
     with pytest.raises(StudyFingerprintMismatchError, match="different config") as refused:
         run_experiment(moved, from_phase="lr")
 
-    assert operator_step(refused.value).startswith("Run with `--from-phase arch`")
+    assert refused.value.remediation.startswith("Run with `--from-phase arch`")
     rerun = run_experiment(moved, from_phase="arch")
     assert rerun["arch"].attempt_id == published["arch"].attempt_id
 
@@ -781,8 +780,8 @@ def test_from_phase_preflight_consumes_run_deadline(
     from phasesweep.errors import PhaseSweepError
 
     assert isinstance(refused.value, PhaseSweepError)
-    assert "Raise timeout_seconds_per_run" in operator_step(refused.value)
-    assert "completed trials are kept" in operator_step(refused.value)
+    assert "Raise timeout_seconds_per_run" in refused.value.remediation
+    assert "completed trials are kept" in refused.value.remediation
 
 
 @pytest.mark.integration

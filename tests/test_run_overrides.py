@@ -324,7 +324,7 @@ def test_unpublished_snapshot_damage_uses_the_artifact_error_route(
     command: str,
     damage: str,
 ) -> None:
-    """Damaged producing snapshots or their digest anchors yield one restore-tree refusal."""
+    """Damaged producing snapshots or their digest anchors yield one refusal that names the file."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
     generation_id = published_generation_id(materialized.experiment)
     assert generation_id is not None
@@ -362,8 +362,7 @@ def test_unpublished_snapshot_damage_uses_the_artifact_error_route(
     message = capsys.readouterr().err
     assert "Cannot read configuration snapshot for generation" in message
     assert generation_id in message and str(snapshot) in message
-    assert message.count("fix:") == 1
-    assert "restore the files and permissions identified in the error" in message
+    assert "fix:" not in message
     assert "Traceback" not in message
     if damage == "digest":
         assert "snapshot hash mismatch" in message

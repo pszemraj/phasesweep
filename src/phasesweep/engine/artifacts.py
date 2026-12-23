@@ -32,7 +32,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import (
     PhaseSweepError,
-    operator_step,
     short_digest,
     with_fix,
 )
@@ -97,7 +96,7 @@ def _file_log_handler(path: Path) -> Iterator[None]:
         error_info = (
             (type(exc), exc, exc.__traceback__) if logger.isEnabledFor(logging.DEBUG) else None
         )
-        text = with_fix(exc, operator_step(exc))
+        text = with_fix(exc, exc.remediation)
         handler.handle(
             logger.makeRecord(logger.name, logging.ERROR, __file__, 0, "%s", (text,), error_info)
         )

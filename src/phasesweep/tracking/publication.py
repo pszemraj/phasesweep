@@ -19,8 +19,8 @@ from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
-    operator_step,
     uncounted_records,
+    with_fix,
 )
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, json_object, json_path
@@ -623,7 +623,7 @@ def publish_trial(
     try:
         _send(experiment, paths, environment, worker_generation=None, tally=DeliveryTally())
     except WorkerPreparationError as exc:
-        log.warning("%s %s", exc, operator_step(exc))
+        log.warning("%s", with_fix(exc, exc.remediation))
 
 
 def _unrecorded_attempts(
@@ -1522,7 +1522,7 @@ def deliver_ended_generations(
         raise
     except PhaseSweepError as exc:
         tally.sending = False
-        log.warning("%s %s", exc, operator_step(exc))
+        log.warning("%s", with_fix(exc, exc.remediation))
     except (OSError, ValueError) as exc:
         tally.sending = False
         log.warning(
@@ -1532,7 +1532,7 @@ def deliver_ended_generations(
         )
     finally:
         for error in errors:
-            log.warning("%s %s", error, operator_step(error))
+            log.warning("%s", with_fix(error, error.remediation))
 
 
 def deliver_closeout(

@@ -9,7 +9,7 @@ from typing import TypeAlias
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.adoption_plan import PendingNotice, PendingRereadNotice, pending_reread
+from phasesweep.engine.adoption_plan import PendingNotice, pending_reread
 from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
@@ -40,10 +40,9 @@ from phasesweep.engine.study_policy import (
 from phasesweep.errors import (
     PERSISTENT_STUDY_KEEPS_TRIALS,
     START_AGAIN_STEP,
-    PhaseSweepError,
     ProcessCleanupUncertainError,
-    operator_step,
 )
+from phasesweep.runtime.terminal import and_list
 
 
 @dataclass(frozen=True)
@@ -54,17 +53,11 @@ class UnpublishedWinnerStep:
     fix: str
 
 
-@dataclass(frozen=True)
-class PendingParentNotice(PendingNotice):
-    """The displayed child's rows depend on a parent whose winner may change."""
-
-
 PhaseRefusal: TypeAlias = (
     PhaseAbortRefusedError
     | StudySchemaMismatchError
     | StudyFingerprintMismatchError
-    | PendingRereadNotice
-    | PendingParentNotice
+    | PendingNotice
     | ProcessCleanupUncertainError
     | TrialEvidenceMissingError
     | TrialTargetRefusedError
@@ -142,12 +135,10 @@ def _pending_study_notices(
         if address is None:
             continue
         if parents:
-            names = ", ".join(repr(parent) for parent in parents)
-            pending[phase.name] = PendingParentNotice(
-                f"Phase {phase.name!r} shows counts using the last recorded values from {names}. "
-                "Its study depends on the values selected by the next run.",
-                remediation="Run the current configuration to select the parent winners.",
-                parents=parents,
+            pending[phase.name] = PendingNotice(
+                f"Phase {phase.name!r}: counts use the last recorded winner of "
+                f"{and_list([repr(parent) for parent in parents])}, which the next run selects "
+                "again."
             )
         try:
             studies = every.get(phase.name, [])
@@ -195,32 +186,7 @@ def _phase_refusals(
             pruned[phase.name] = gone
         if refusal is not None:
             refusals[phase.name] = refusal
-    return _point_children_at_refused_parents(experiment, refusals), pruned
-
-
-def _point_children_at_refused_parents(
-    experiment: Experiment, refusals: dict[str, PhaseRefusal]
-) -> dict[str, PhaseRefusal]:
-    """Give a child waiting on a refused parent the parent's fix, not a run that would be refused.
-
-    :param Experiment experiment: Current config.
-    :param dict[str, PhaseRefusal] refusals: Refusals and notices by phase name.
-    :return dict[str, PhaseRefusal]: The same, with child notices carrying the parent's step.
-    """
-    blockers: dict[str, PhaseSweepError] = {}
-    resolved = dict(refusals)
-    for phase in experiment.phases:
-        current = resolved.get(phase.name)
-        if isinstance(current, PendingNotice):
-            blocker = next((blockers[name] for name in current.parents if name in blockers), None)
-            if blocker is not None:
-                blockers[phase.name] = blocker
-                resolved[phase.name] = PendingParentNotice(
-                    str(current), remediation=operator_step(blocker), parents=current.parents
-                )
-        elif current is not None:
-            blockers[phase.name] = current
-    return resolved
+    return refusals, pruned
 
 
 def unpublished_winner_step(

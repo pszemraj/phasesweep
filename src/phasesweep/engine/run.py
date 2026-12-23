@@ -34,7 +34,6 @@ from phasesweep.config.models import (
 from phasesweep.config.search import sampler_warnings, search_space_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
-    IncompleteJournalRecordError,
     PhaseTimeoutError,
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
@@ -68,8 +67,6 @@ from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
-    operator_step,
-    recover_run_command,
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.plan_report import DryRunOutlook, PhaseOutlook, PlanReport
@@ -299,17 +296,8 @@ def run_experiment(
                 ledger_ops.validate_ledger(experiment), from_phase=from_phase
             )
         except StudyStorageUnavailableError as exc:
-            unknown = f"Could not check artifact ownership: {exc}"
-            for_mcp = f"for an MCP run, then run {recover_run_command()}"
-            if isinstance(exc, IncompleteJournalRecordError):
-                raise ProcessCleanupUncertainError.rewrap(
-                    exc, unknown, remediation=f"{operator_step(exc).rstrip('.')}; {for_mcp}."
-                ) from exc
-            raise ProcessCleanupUncertainError(
-                unknown,
-                action=OperatorAction.RESTORE_LEDGER,
-                remediation=f"Restore or repair the storage ledger; {for_mcp}.",
-            ) from exc
+            # An earlier run's processes are recorded in the ledger, so none can be shown to be gone.
+            raise ProcessCleanupUncertainError.rewrap(exc, str(exc)) from exc
         if not environments_preflighted:
             resume_ops._preflight_missing_reached_phase_environments(
                 experiment, claimed.studies, from_phase=from_phase

@@ -12,7 +12,7 @@ from click.testing import CliRunner
 from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import GpuPolicy
-from phasesweep.errors import GpuConfigurationError, operator_step
+from phasesweep.errors import GpuConfigurationError
 from phasesweep.runtime.gpu import GpuLeaseTimeoutError, GpuPool
 from tests.conftest import invoke_cli, make_experiment
 from tests.experiments import phase_payload, write_experiment
@@ -61,7 +61,7 @@ def test_macos_refuses_explicit_cuda_device_lists() -> None:
     """macOS device leases always come from discovery, never CUDA indices."""
     with pytest.raises(GpuConfigurationError, match="unavailable on macOS") as refused:
         GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
-    assert operator_step(refused.value) == "Remove gpu_ids from the phase."
+    assert refused.value.remediation == "Remove gpu_ids from the phase."
 
 
 def test_intel_mac_has_no_gpu_pool(monkeypatch: pytest.MonkeyPatch) -> None:

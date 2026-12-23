@@ -33,7 +33,6 @@ from phasesweep.errors import (
     FRESH_STUDY,
     OperatorAction,
     PhaseSweepError,
-    operator_step,
     with_fix,
 )
 from phasesweep.runtime.files import (
@@ -356,11 +355,11 @@ def preview_busy(experiment: Experiment, *, counts: bool) -> bool | None:
             return True
         refusal = refusal or copied or concurrent_sweep_refusal(experiment)
     except BUSY_PROBE_ERRORS as exc:
-        step = operator_step(exc) if isinstance(exc, PhaseSweepError) else None
+        step = exc.remediation if isinstance(exc, PhaseSweepError) else None
         log.warning("%s", with_fix(BUSY_PROBE_FAILED % exc, step))
         return None
     if refusal is not None:
-        log.warning("%s", with_fix(f"a launch would be refused: {refusal}", operator_step(refusal)))
+        log.warning("%s", with_fix(f"a launch would be refused: {refusal}", refusal.remediation))
     return False
 
 

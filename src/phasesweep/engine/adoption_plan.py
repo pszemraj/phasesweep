@@ -428,15 +428,12 @@ def _project(
 
 @dataclass(frozen=True)
 class PendingNotice:
-    """A status notice that a run settles: its diagnosis, its ``fix:`` step, and what it waits on."""
+    """What a phase's counts stand for until the next run settles them."""
 
     message: str
-    remediation: str
-    #: Parents whose next winner the phase waits for.
-    parents: tuple[str, ...]
 
     def __str__(self) -> str:
-        """Return the diagnosis, as a refusal's text reads.
+        """Return the notice's text.
 
         :return str: :attr:`message`.
         """
@@ -447,17 +444,14 @@ class PendingNotice:
 class PendingRereadNotice(PendingNotice):
     """A phase not started under the current reading settings, which a run re-reads, not retrains."""
 
-    #: The value-free sentence the status payload carries (:func:`_pending_notice`).
+    #: :attr:`message` with the changed keys but not their values, for the status payload.
     statement: str
     #: Finished trials the next run re-reads or keeps as recorded, retraining none.
     finished_trials: int
 
 
 def _pending_notice(
-    rereads: int,
-    changes: Sequence[tuple[str, object, object]],
-    phase: str,
-    unsettled: Sequence[str],
+    rereads: int, changes: Sequence[tuple[str, object, object]], phase: str
 ) -> PendingRereadNotice:
     """Build both texts of a :class:`PendingRereadNotice` from one description of the re-read.
 
@@ -465,39 +459,18 @@ def _pending_notice(
     :param Sequence[tuple[str, object, object]] changes: Each changed reading setting, with its
         recorded and current value.
     :param str phase: The phase's name.
-    :param Sequence[str] unsettled: Parents whose winner the next run selects again first.
     :return PendingRereadNotice: The notice, with its :attr:`PendingRereadNotice.statement`.
     """
-    trials = plural(rereads, "finished trial")
-    if changes:
-        opening = f"Phase {phase!r} has not started under the current reading settings"
-        settings = f" ({', '.join(dict.fromkeys(path for path, _, _ in changes))} changed)"
-        detail = f" ({format_changed_keys(changes)})"
-    else:
-        opening = f"Phase {phase!r} has not run since the phases before it changed"
-        settings = detail = ""
-    if unsettled:
-        names = " and ".join(repr(name) for name in unsettled)
-        keeps = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
-        remediation = (
-            f"Run the same configuration. If {names} {keeps}, this phase reuses {trials} "
-            "without retraining them. Different inherited values select a different study."
-        )
-        statement = (
-            f"{opening}{settings}; the next run reuses {trials} "
-            f"if {names} {keeps}. Different inherited values select a different study."
-        )
-    else:
-        remediation = (
-            f"Run the same configuration to reuse {trials} without retraining those trials."
-        )
-        statement = f"{opening}{settings}; the next run reuses {trials} without retraining them."
+    reuses = f"the next run reuses up to {plural(rereads, 'finished trial')}."
+    if not changes:
+        text = f"Phase {phase!r} has not run since the phases before it changed; {reuses}"
+        return PendingRereadNotice(message=text, statement=text, finished_trials=rereads)
+    opening = f"Phase {phase!r} has not started under the current reading settings"
+    keys = ", ".join(dict.fromkeys(path for path, _, _ in changes))
     return PendingRereadNotice(
-        message=f"{opening}{detail}.",
-        remediation=remediation,
-        statement=statement,
+        message=f"{opening} ({format_changed_keys(changes)}); {reuses}",
+        statement=f"{opening} ({keys} changed); {reuses}",
         finished_trials=rereads,
-        parents=tuple(unsettled),
     )
 
 
@@ -545,7 +518,7 @@ def pending_reread(
             )
         except TrialEvidenceMissingError as exc:
             return exc
-    return _pending_notice(finished, tuple(projected.changes), phase.name, unsettled)
+    return _pending_notice(finished, tuple(projected.changes), phase.name)
 
 
 class AddressedAdoption(NamedTuple):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from phasesweep.errors import GpuConfigurationError, OperatorAction, operator_step
+from phasesweep.errors import GpuConfigurationError, OperatorAction
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.runner import _terminal_error
 from phasesweep.runtime.files import UnsafeLockPathError
@@ -47,7 +47,7 @@ def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
     with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs") as failure:
         GpuPool.for_phase(make_experiment().phases[0])
 
-    step = operator_step(failure.value)
+    step = failure.value.remediation
     assert step.startswith("Fix nvidia-smi.")
     assert "sandboxed shell" in step
     assert "host shell with GPU access" in step

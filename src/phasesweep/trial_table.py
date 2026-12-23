@@ -386,7 +386,6 @@ def _phase_lines(
     csv_root: Path | None,
     width: int,
     color: bool,
-    rerun_command: str | None,
 ) -> list[str]:
     """Render one phase: its heading, its refusal and other notes, its trials and repeat groups.
 
@@ -397,7 +396,6 @@ def _phase_lines(
     :param Path | None csv_root: Artifact directory of an experiment that keeps no ledger.
     :param int width: Terminal width the prose wraps to.
     :param bool color: Whether to style the winner rows.
-    :param str | None rerun_command: Shell-quoted run command for a phase waiting to re-read.
     :return list[str]: The phase's lines, without a leading blank line.
     """
     notes: list[str] = []
@@ -427,7 +425,7 @@ def _phase_lines(
         subsequent_indent=INDENT,
     )
     if table.refusal is not None:
-        lines.extend(refusal_lines(table.refusal, width, indent=INDENT, rerun=rerun_command))
+        lines.extend(refusal_lines(table.refusal, width, indent=INDENT))
     for position, gains in table.growth:
         lines.extend(
             wrap(
@@ -458,7 +456,6 @@ def render_trial_tables(
     csv_root: Path | None,
     width: int,
     color: bool,
-    rerun_command: str | None = None,
 ) -> str:
     """Render every phase's trial table under a header that names where the winner marks come from.
 
@@ -470,7 +467,6 @@ def render_trial_tables(
         ledger holds them.
     :param int width: Terminal width that prose wraps to; tables keep their natural width.
     :param bool color: Whether to style the winner rows, from ``use_color`` on the output stream.
-    :param str | None rerun_command: Shell-quoted run command for a phase waiting to re-read.
     :return str: The experiment name, the generation line, then each phase's heading and table.
     """
     sources = set(tables.winner_generations.values())
@@ -499,7 +495,6 @@ def render_trial_tables(
                 csv_root=csv_root,
                 width=width,
                 color=color,
-                rerun_command=rerun_command,
             )
         )
     return "\n".join(lines)
