@@ -348,12 +348,11 @@ def test_damaged_storage_recovery_unblocks_launches(
     # With cleanup settled, the agent's new run is the only step left.
     assert recovered_failure == {
         **status["failure"],
-        "remediation": recovered_failure["remediation"],
-        "actor": "agent",
+        "remediation": (
+            f"The run ended without completing, and its processes are gone; {NEW_RUN_RESUMES}."
+        ),
         "retryable": True,
     }
-    assert "settled this run's process cleanup" in recovered_failure["remediation"]
-    assert "before another launch" not in recovered_failure["remediation"]
     assert store.status_path(run_id).read_bytes() == terminal_before
     assert (
         _generation_path(experiment).read_bytes() if _generation_path(experiment).exists() else None
@@ -399,7 +398,6 @@ def test_external_engine_lock_is_retryable_and_freezes_pre_generation_snapshot(
     assert status["failure"]["code"] == "experiment_busy"
     assert status["failure"]["stage"] == "preflight"
     assert status["failure"]["retryable"] is True
-    assert status["failure"]["actor"] == "agent"
     assert status["failure"]["remediation"] == (
         "Another phasesweep process is using this experiment."
     )
@@ -478,7 +476,6 @@ def test_preflight_failure_is_actionable_through_run_reads(tmp_path: Path) -> No
     for payload in (latest["run"], status["run"], awaited["run"]):
         assert payload["failure"]["code"] == "fingerprint_mismatch"
         assert payload["failure"]["retryable"] is False
-        assert payload["failure"]["actor"] == "operator"
     assert status["result_source"] == "frozen_run_snapshot"
     assert status["summary_present"] is False
     assert status["phases"][0]["attempts_this_run"] == 0
@@ -594,10 +591,9 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     status = json.loads(status_path.read_text())
     assert status["cleanup_confirmed"] is False
     assert status["uncertain_attempt_ids"] == [attempt_id]
-    # The refusal names the ledger as the first repair, so the agent hears the same.
     assert status["failure"]["code"] == "cleanup_uncertain"
     assert status["failure"]["remediation"] == (
-        "Ask the operator to restore or repair the storage ledger and access to it, then "
+        "Processes of this run could not be confirmed gone. Ask the user to "
         f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog "
         "CATALOG` in a host shell (CATALOG is this server's catalog file, STATE_DIR the "
         f"`state_dir` in it) before another launch. Details: `logs/{run_id}.log` under the "
@@ -832,7 +828,6 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
             "code": "publication_not_committed",
             "stage": "execution",
             "retryable": True,
-            "actor": "agent",
             "remediation": f"This run's result was not published; {NEW_RUN_RESUMES}.",
         }
 
@@ -919,8 +914,8 @@ def test_runner_cancelled_before_first_trial_still_records_cancelled(tmp_path: P
     assert status["error_class"] == "cancelled"
     assert status["cleanup_confirmed"] is True
     # The signal is named, never who sent it: a logout or a kill sends SIGTERM too.
-    assert status["failure"]["remediation"].startswith(
-        "The run was stopped by SIGTERM (cancel_run, a logout, a host shutdown or a kill)"
+    assert status["failure"]["remediation"] == (
+        f"The run was stopped by SIGTERM; {NEW_RUN_RESUMES}."
     )
 
 

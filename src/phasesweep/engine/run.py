@@ -67,6 +67,7 @@ from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
+    as_sentence,
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.plan_report import DryRunOutlook, PhaseOutlook, PlanReport
@@ -108,7 +109,6 @@ class TerminalReport:
     recovered_attempt_ids: frozenset[str]
     uncertain_attempt_ids: frozenset[str]
     recovered_attempt_generations: Mapping[str, str] = field(default_factory=dict)
-    cleanup_error: BaseException | None = None
     failure_stage: str | None = None
     winners: Mapping[str, Winner] | None = None
     replayed_generation_id: str | None = None
@@ -165,10 +165,9 @@ def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
         one = len(unset) == 1
         keys = and_list(unset)
         yield (
-            f"Phase {phase.name!r}: search_space {keys} {'has' if one else 'have'} no value "
-            "in trainer_config or an inherited phase, so a grid cell at the trainer's "
-            f"{'default' if one else 'defaults'} trains again what its parent measured; set "
-            f"{keys} in trainer_config before the first trial."
+            f"phases[{phase.name}]: {keys} {'has' if one else 'have'} no value in trainer_config, "
+            f"so a grid cell at the trainer's {'default' if one else 'defaults'} trains again what "
+            "its parent measured."
         )
 
 
@@ -387,7 +386,7 @@ def run_experiment(
                     terminal_error = cleanup_exc
                 except Exception as cleanup_exc:
                     reconciliation.mark_uncertain_if_unconfirmed(cleanup_exc)
-                    log.exception("failed to reconcile all existing studies after run termination")
+                    log.exception("trials this run left could not be recorded: %s", cleanup_exc)
                 cleanup.recovered_attempt_ids.update(reconciliation.recovered_attempt_ids)
                 cleanup.recovered_attempt_generations.update(
                     reconciliation.recovered_attempt_generations
@@ -416,12 +415,10 @@ def run_experiment(
                 if isinstance(cleanup.error, ProcessCleanupUncertainError):
                     # The subclass says where cleanup can be proven, such as outside a sandbox.
                     raise type(cleanup.error).rewrap(
-                        cleanup.error,
-                        "The run failed and subsequent process cleanup could not be confirmed. "
-                        f"{cleanup.error}",
+                        cleanup.error, f"{as_sentence(primary_error)} {cleanup.error}"
                     ) from primary_error
                 raise ProcessCleanupUncertainError(
-                    "The run failed and subsequent process cleanup could not be confirmed.",
+                    f"{as_sentence(primary_error)} Its processes could not be confirmed gone.",
                     action=OperatorAction.RUN_RECOVER_RUN,
                 ) from primary_error
             if control_error is not None:
@@ -450,7 +447,6 @@ def run_experiment(
                             recovered_attempt_generations=MappingProxyType(
                                 dict(cleanup.recovered_attempt_generations)
                             ),
-                            cleanup_error=cleanup.error,
                             failure_stage=(
                                 None
                                 if terminal_error is None
@@ -501,7 +497,6 @@ def _deliver_run_closeout(
     :raises PhaseSweepShutdown: A shutdown cut short delivery after a successful run.
     """
     from phasesweep.tracking.publication import deliver_closeout, report_delivery
-    from phasesweep.tracking.session import SYNC_TRACKING_STEP
 
     generation_id = generation.generation_id
     if error is not None and not cleanup.cleanup_confirmed:
@@ -518,15 +513,7 @@ def _deliver_run_closeout(
         )
     except ProcessCleanupUncertainError as exc:
         cleanup.mark_uncertain(exc)
-        if error is not None:
-            log.exception("MLflow failure delivery cleanup could not be confirmed")
-        else:
-            log.exception(
-                "An MLflow tracking worker of generation %s's run may still be running. Run %s "
-                "to retry its cleanup and delivery.",
-                generation_id,
-                SYNC_TRACKING_STEP,
-            )
+        log.exception("An MLflow tracking worker of this run may still be running.")
     except (PhaseSweepShutdown, KeyboardInterrupt) as exc:
         if error is None:
             if isinstance(exc, PhaseSweepShutdown):
@@ -534,19 +521,10 @@ def _deliver_run_closeout(
                 exc.published_result_committed = True
             raise
         cleanup.mark_uncertain_if_unconfirmed(exc)
-        log.info("MLflow failure delivery stopped by a shutdown")
     except BaseException as exc:
-        if error is not None:
-            log.exception("MLflow failure delivery did not complete; preserving the original error")
-        elif isinstance(exc, Exception):
-            log.exception(
-                "MLflow delivery records of generation %s's run were not all saved. Run %s to "
-                "rebuild them.",
-                generation_id,
-                SYNC_TRACKING_STEP,
-            )
-        else:
+        if error is None and not isinstance(exc, Exception):
             raise
+        log.exception("MLflow: the results were not all saved: %s", exc)
 
 
 def _phase_counts(
@@ -644,12 +622,9 @@ def _run_experiment_inner(
     recorded: RecordedStudies | None = None
     previews: list[PhasePreview] = []
     outlooks: list[PhaseOutlook] = []
-    preview_context = ""
 
     if dry_run:
         busy = locking_ops.preview_busy(experiment, counts=True)
-        if busy is not False:
-            preview_context = "as a hypothetical restart, "
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
         preloaded_winners = resume_ops._preflight_skipped_winners(
             experiment,
@@ -725,8 +700,7 @@ def _run_experiment_inner(
         dry_warnings: list[str] = []
         if hold is not None:
             place_held_warnings(hold, outlooks, dry_warnings)
-        total = f"{preview_context}{_dry_run_total_line(previews)}"
-        outlook = DryRunOutlook(outlooks, dry_warnings, total)
+        outlook = DryRunOutlook(outlooks, dry_warnings, _dry_run_total_line(previews))
         report.info(PlanReport(experiment, "run --dry-run", outlook))
         return winners
 

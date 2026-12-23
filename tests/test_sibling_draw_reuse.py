@@ -344,7 +344,12 @@ def test_fill_preview_counts_donors_outside_its_source(
             patch.object(
                 reread_ops,
                 "read_finished_attempt",
-                side_effect=phase_timeout("re-read stopped", scope="run", experiment=target),
+                side_effect=phase_timeout(
+                    "while re-reading finished trials",
+                    scope="run",
+                    experiment=target,
+                    phase=target.phases[0],
+                ),
             ),
             pytest.raises(PhaseTimeoutError),
         ):
@@ -447,12 +452,11 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
                 deadline_exhausted=True,
             ),
         ) as read,
-        pytest.raises(PhaseTimeoutError, match=scope + " deadline") as exc,
+        pytest.raises(PhaseTimeoutError, match=f"reached timeout_seconds_per_{scope}=60 "),
     ):
         run_experiment(target)
 
     assert read.call_count == 1
-    assert f"timeout_seconds_per_{scope}" in str(exc.value.remediation)
     assert len(addressed_phase_study(target).trials) == 2
     assert _launches(launches) == 3
     winner = run_experiment(target)["p"]
@@ -514,7 +518,6 @@ def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
     assert "p  would launch 2 trials" in caplog.text
     winner = run_experiment(target)["p"]
 
-    assert "model can be overwritten" not in caplog.text
     rows = addressed_phase_study(target).trials
     assert launches.read_text().splitlines() == ["3.0 0", "1.0 0", "2.0 0", "2.0 1", "4.0 0"]
     assert winner.attempt_id == donor.user_attrs[ATTEMPT_ID_ATTR]
@@ -945,7 +948,7 @@ def test_a_finished_sibling_retry_replays_without_the_trainer(
     interrupted = config("loss", raised.model_copy(update={"timeout_seconds_per_phase": 600.0}))
     pause.touch()
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    with pytest.raises(PhaseTimeoutError, match="timed out via phase guard"):
+    with pytest.raises(PhaseTimeoutError, match="reached timeout_seconds_per_phase=600"):
         run_experiment(interrupted)
     assert killed_while_training(cut)
     sibling = config("acc", raised)
@@ -1013,7 +1016,7 @@ def test_returning_to_an_initialized_study_adopts_a_finished_sibling_rerun(
     run_experiment(original)
     pause.touch()
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    with pytest.raises(PhaseTimeoutError, match="timed out via phase guard"):
+    with pytest.raises(PhaseTimeoutError, match="reached timeout_seconds_per_phase=600"):
         run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[timed]))
     assert killed_while_training(cut)
     recorded = addressed_phase_study(original)
@@ -1023,7 +1026,7 @@ def test_returning_to_an_initialized_study_adopts_a_finished_sibling_rerun(
         pause.touch()
         started.unlink()
         cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=trial_id, started=started)
-        with pytest.raises(PhaseTimeoutError, match="timed out via phase guard"):
+        with pytest.raises(PhaseTimeoutError, match="reached timeout_seconds_per_phase=600"):
             run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[timed]))
         assert killed_while_training(cut)
     sibling = _experiment(tmp_path, trainer, _metric("acc"), phases=[raised])

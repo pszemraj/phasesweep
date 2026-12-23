@@ -378,7 +378,6 @@ def _validate_objective_provenance(provenance: Mapping[str, object], *, subject:
             action=OperatorAction.FRESH_NAMESPACE,
             # The evidence is a trial attribute, so it stays in an explicit ledger.
             remediation=OTHER_FORMAT_STEP,
-            other_format=True,
         ) from exc
     except ValueError as exc:
         raise _damaged_evidence(subject) from exc

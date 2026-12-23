@@ -21,7 +21,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.resume import _load_winner
-from phasesweep.engine.state import PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
+from phasesweep.engine.state import FAILURE_REASON_ATTR, PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import ObjectiveExtractor, compile_wandb_query
@@ -31,7 +31,6 @@ from tests.conftest import (
     ClockFactory,
     addressed_phase_study,
     announce_start,
-    cli_refusal_text,
     count_launches,
     cut_trial_at_phase_deadline,
     invoke_cli,
@@ -144,13 +143,12 @@ def test_wallclock_timeout_refuses_incomplete_winner(tmp_path: Path, guard: str)
         **{f"timeout_seconds_per_{guard}": 0.2},
     )
 
-    with pytest.raises(
-        TimeoutError,
-        match=r"timed out via phase guard after 0/\d+ finished trials"
-        if guard == "phase"
-        else "run guard",
-    ):
+    with pytest.raises(TimeoutError) as stopped:
         run_experiment(exp)
+    assert str(stopped.value) == (
+        f"Phase 'p' reached timeout_seconds_per_{guard}=0.2 after 0 of 3 trials. "
+        "storage: null keeps no completed trials between runs."
+    )
 
 
 @pytest.mark.integration
@@ -167,10 +165,7 @@ def test_phase_timeout_preempts_active_trial(tmp_path: Path) -> None:
     )
 
     started = time.monotonic()
-    with pytest.raises(
-        TimeoutError,
-        match=r"timed out via phase guard after \d+/\d+ finished trials",
-    ):
+    with pytest.raises(TimeoutError, match=r"reached timeout_seconds_per_phase=0\.05 after 0 of 3"):
         run_experiment(exp)
     elapsed = time.monotonic() - started
 
@@ -319,7 +314,7 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     if not allow_incomplete_on_timeout:
-        with pytest.raises(TimeoutError, match=r"after 1/2 finished trials \(1 completed\)\."):
+        with pytest.raises(TimeoutError, match=r"after 1 of 2 trials\."):
             run_experiment(exp)
         assert killed_while_training(cut)
         return
@@ -341,8 +336,12 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
     experiment = parent_child_experiment(tmp_path, trainer, parent=limits, parent_only=True)
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=0, started=tmp_path / "started")
 
-    with pytest.raises(PhaseTimeoutError, match="before any trial it trained completed"):
+    with pytest.raises(PhaseTimeoutError) as stopped:
         run_experiment(experiment)
+    assert str(stopped.value) == (
+        "Phase 'p' reached timeout_seconds_per_phase=8 before any trial it trained finished inside "
+        "the metric bounds and constraints. A rerun continues it with a fresh budget."
+    )
     assert killed_while_training(cut)
 
     completion = run_experiment(experiment)["p"].completion
@@ -492,36 +491,6 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     assert count_launches(launches) == 3
 
 
-@pytest.mark.parametrize("feasible", [True, False], ids=["feasible", "outside-bound"])
-@pytest.mark.integration
-def test_a_phase_timeout_marks_a_partial_selection_only_when_a_finished_trial_could_win(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feasible: bool
-) -> None:
-    """The timeout offers ``allow_incomplete_on_timeout`` only when a finished trial would win under it; a lone infeasible one would end in the no-feasible-trial timeout instead."""
-    started = tmp_path / "started"
-    trainer = write_trial_zero_trainer(
-        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
-    )
-    exp = make_experiment(
-        experiment="phase_timeout_partial_selection",
-        workdir=tmp_path / "runs",
-        trainer=trainer,
-        n_trials=2,
-        timeout_seconds_per_phase=8.0,
-        sampler=Sampler(type="random", seed=0),
-    )
-    if not feasible:
-        # Trial 0 logs x=1.0, outside this bound.
-        exp = exp.model_copy(update={"metric": exp.metric.model_copy(update={"max": 0.5})})
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-
-    with pytest.raises(PhaseTimeoutError, match=r"after 1/2 finished trials") as refused:
-        run_experiment(exp)
-
-    assert killed_while_training(cut)
-    assert refused.value.partial_selection is feasible
-
-
 @pytest.mark.parametrize("clock_elapses", [True, False])
 @pytest.mark.integration
 def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
@@ -589,7 +558,7 @@ def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
     monkeypatch.setattr(phase_mod, "launch_trial", launch_and_burn_the_budget)
 
     if not clock_elapses:
-        with pytest.raises(NoFeasibleTrialError, match="1 consecutive failed/infeasible trials"):
+        with pytest.raises(NoFeasibleTrialError, match="1 trial failed or was outside the bounds"):
             run_experiment(exp)
         return
 
@@ -829,7 +798,7 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
 
     read_under = _evidence_read_outlasts_the_deadline(monkeypatch, manual_clock)
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(3.0)])
-    with pytest.raises(TimeoutError, match="while reading the evidence of trial 0, which finished"):
+    with pytest.raises(TimeoutError, match="while reading the result of trial 0, which finished"):
         run_experiment(short)
     assert len(read_under) == 1 and read_under[0] is not None
     assert len(calls.read_text().splitlines()) == 1
@@ -842,10 +811,8 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
 
 
 @pytest.mark.integration
-def test_a_per_trial_timeout_abort_advises_the_raised_timeout_that_continues_the_study(
-    tmp_path: Path,
-) -> None:
-    """The supervisor's recorded timeout leads the abort advice, and following it continues the study with its trials kept."""
+def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(tmp_path: Path) -> None:
+    """Each trial records the timeout that ended it, and a raised timeout with the named target continues the study with its trials kept."""
     release = tmp_path / "release"
     trainer = write_trainer(
         tmp_path,
@@ -874,14 +841,10 @@ def test_a_per_trial_timeout_abort_advises_the_raised_timeout_that_continues_the
         )
 
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(2, 0.5)])
-    with pytest.raises(NoFeasibleTrialError) as aborted:
+    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials is at least 3\.$"):
         run_experiment(short)
-    message = cli_refusal_text(aborted.value)
-    assert (
-        "Raise phases[p].timeout_seconds_per_trial for the timed-out trials and fix any other "
-        "failure, then raise phases[p].n_trials"
-    ) in message
-    assert "new `name`" not in message
+    reasons = {trial.user_attrs[FAILURE_REASON_ATTR] for trial in phase_trials(short)}
+    assert reasons == {"timeout after 0.5s"}
 
     # The trainer now fits the raised timeout.
     release.touch()

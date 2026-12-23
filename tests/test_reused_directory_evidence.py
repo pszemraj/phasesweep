@@ -297,7 +297,7 @@ def test_a_passed_json_gate_stands_when_another_gate_forced_a_retry(tmp_path: Pa
     winner = run_experiment(reading(copied, 5, kept))["p"]
     assert (winner.params, winner.metric) == ({"x": 0}, 0)
     # The saved pass for a boolean cannot satisfy an integer comparison.
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+    with pytest.raises(NoFeasibleTrialError, match="has no winner"):
         run_experiment(reading(copied, 5, [_COMMON.model_copy(update={"value": 1})]))
     with pytest.raises(TrialEvidenceMissingError, match="would select trial .* no longer exists"):
         run_experiment(reading(pruned, 5, kept))

@@ -350,7 +350,7 @@ def test_a_shutdown_after_a_recorded_success_changes_nothing(
     warnings = _training_warnings(caplog)
     assert [warning for warning in warnings if "cannot be recovered" in warning] == []
     assert any("is lost" in warning for warning in warnings) is not persistent
-    assert not any("result is retained" in warning for warning in warnings)
+    assert not any("its result is kept" in warning for warning in warnings)
 
 
 @pytest.mark.integration
@@ -397,7 +397,7 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
         run_experiment(experiment)
 
     settled = inspect_status(experiment, validate_ledger(experiment))
-    assert "previously aborted" in str(settled.refusals["p"])
+    assert "stopped in an earlier run" in str(settled.refusals["p"])
     (trial,) = phase_trials(experiment)
     assert _outcome(trial) == (
         "FAIL",

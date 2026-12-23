@@ -270,9 +270,8 @@ def test_inspection_names_a_grid_that_trains_its_parents_result_again_and_no_val
     warnings = _inspected_warnings(tmp_path, phases=phases)
 
     assert warnings == [
-        "Phase 'b': search_space lr has no value in trainer_config or an inherited phase, so a "
-        "grid cell at the trainer's default trains again what its parent measured; set lr in "
-        "trainer_config before the first trial."
+        "phases[b]: lr has no value in trainer_config, so a grid cell at the trainer's default "
+        "trains again what its parent measured."
     ]
     assert_no_sensitive(warnings, ["0.0625", "0.4375", str(tmp_path)])
 
@@ -285,7 +284,7 @@ def test_inspection_without_anything_to_relay_returns_no_warnings(tmp_path: Path
 def test_inspection_names_a_listed_variable_the_server_does_not_have_and_no_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An unset pass-through name is reported in the MCP wording, which points at the client's server entry."""
+    """An unset pass-through name is reported in the MCP wording, which names the environment the server runs trials with."""
     monkeypatch.delenv(_UNSET, raising=False)
 
     warnings = _inspected_warnings(
@@ -294,8 +293,7 @@ def test_inspection_names_a_listed_variable_the_server_does_not_have_and_no_valu
 
     assert warnings == [
         f"execution.passthrough_env lists `{_UNSET}`, which is not set in the environment the MCP "
-        "server runs trials with, so the trainer starts without it; set it in the client's "
-        "server entry, or remove the name if the trainer does not need it."
+        "server runs trials with, so the trainer starts without it."
     ]
     assert_no_sensitive(warnings, ["SECRET_ENV", str(tmp_path)])
 
@@ -319,15 +317,14 @@ def test_inspection_skips_a_listed_variable_the_server_has_or_the_config_supplie
 def test_inspection_reports_a_listed_pythonpath_even_when_the_server_has_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The runner never receives ``PYTHONPATH``, so listing it is reported with advice that works, and without its value."""
+    """The runner never receives ``PYTHONPATH``, so listing it is reported, without its value."""
     monkeypatch.setenv("PYTHONPATH", "/SECRET_SOURCE_TREE")
 
     warnings = _inspected_warnings(tmp_path, execution=ExecutionContext(inherit_env=["PYTHONPATH"]))
 
     assert warnings == [
         "execution.inherit_env lists `PYTHONPATH`, which the MCP server's runner never "
-        "receives, so the trainer starts without it; set it in the config's env, or remove the "
-        "name if the trainer does not need it."
+        "receives, so the trainer starts without it."
     ]
     assert_no_sensitive(warnings, ["/SECRET_SOURCE_TREE"])
 

@@ -94,7 +94,7 @@ def test_loosening_a_bound_publishes_from_the_recorded_trials_and_clears_the_str
 ) -> None:
     """Three trials outside metric.max trip the streak abort; a loosened bound re-judges them, clears the abort and publishes a winner with no launch, and tightening it again restores the abort."""
     tight = _experiment(tmp_path, max=0.0001)
-    with pytest.raises(PhaseTrialsInfeasibleError, match="aborted"):
+    with pytest.raises(PhaseTrialsInfeasibleError, match="stopped after 3 of 3 trials"):
         run_experiment(tight)
     assert _launches(tmp_path) == 3
 
@@ -107,9 +107,13 @@ def test_loosening_a_bound_publishes_from_the_recorded_trials_and_clears_the_str
     assert [row["state"] for row in table.rows] == ["COMPLETE"] * 3
     assert "reason" not in table.columns
 
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
+    with pytest.raises(PhaseAbortRefusedError) as refused:
         run_experiment(tight)
-    assert "re-judges the recorded trials" in str(refused.value.remediation)
+    assert str(refused.value) == (
+        "Phase 'p' stopped in an earlier run after 3 of 3 trials: 3 consecutive trials failed or "
+        "were outside the bounds (max_consecutive_failures=3). All of them were outside the "
+        "bounds; a corrected bound judges them again without retraining."
+    )
     assert _launches(tmp_path) == 3
     (table,) = read_trial_tables(tight).phases
     assert [row["state"] for row in table.rows] == ["INFEASIBLE"] * 3

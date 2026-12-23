@@ -1010,7 +1010,7 @@ def _finish_result_recovery(
                 "publication_not_committed",
                 "execution",
                 f"This run's result was not published; {NEW_RUN_RESUMES}.",
-                agent_retries=True,
+                retryable=True,
             )
             terminal_status.pop("result_publication_state", None)
             terminal_status.pop("result_publication_generation_id", None)

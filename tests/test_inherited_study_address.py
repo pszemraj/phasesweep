@@ -422,7 +422,7 @@ def test_a_refused_shell_leaves_the_study_as_the_shell_it_names_can_finish_it(
     run_experiment(chain(False, (0,), 1))
     monkeypatch.setenv("DATA_TAG", "b")
     (tmp_path / "broken").write_text("1")
-    with pytest.raises(PhaseSweepError, match="No completed trials"):
+    with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(chain(True, (1,), 1))
     (tmp_path / "broken").unlink()
     grown = chain(True, (0, 1), 3)
@@ -516,7 +516,7 @@ def test_an_abort_retired_in_the_edit_that_inserts_a_phase_does_not_come_back(
 
     spare = 9 if edit == "values" else 3
     (tmp_path / "broken").touch()
-    with pytest.raises(PhaseSweepError, match="3 consecutive failed/infeasible trials"):
+    with pytest.raises(PhaseSweepError, match="3 consecutive trials failed"):
         run_experiment(chain(False, spare, (1, 2, 3)))
     (tmp_path / "broken").unlink()
     before = len(_calls(calls))
@@ -604,7 +604,7 @@ def test_failures_adopted_between_launches_leave_the_whole_limit_to_the_retries(
         return _last(spec, n_trials=n_trials, gates=list(gates), max_consecutive_failures=3)
 
     (tmp_path / "broken").touch()
-    with pytest.raises(PhaseSweepError, match="3 consecutive failed/infeasible trials"):
+    with pytest.raises(PhaseSweepError, match="3 consecutive trials failed"):
         run_experiment(tune(4))
     (tmp_path / "broken").write_text(broken)
 
@@ -625,7 +625,7 @@ def test_failures_their_study_went_on_past_do_not_stop_the_one_that_adopts_them(
         return _last(spec, n_trials=n_trials, max_consecutive_failures=3, **fields)
 
     (tmp_path / "broken").touch()
-    with pytest.raises(PhaseSweepError, match="3 consecutive failed/infeasible trials"):
+    with pytest.raises(PhaseSweepError, match="3 consecutive trials failed"):
         run_experiment(chain(False, 3))
     third = _newest_last_study(chain(False, 3)).trials[2]
     (tmp_path / "slow").write_text(str(third.params["y"]))
@@ -684,7 +684,7 @@ def test_a_fixed_phases_retry_that_measured_goes_before_the_crash_it_replaced(
         return _last(spec, n_trials=n_trials, gates=list(gates), **fixed)
 
     (tmp_path / "broken").touch()
-    with pytest.raises(PhaseSweepError, match="No completed trials in phase"):
+    with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(chain(False, 1))
     (tmp_path / "broken").unlink()
     assert run_experiment(chain(False, 2))["last"].metric == 4
@@ -714,7 +714,7 @@ def test_an_accepted_timeout_past_a_retired_abort_is_replayed_where_the_phase_re
         return _last(spec, n_trials=n_trials, max_consecutive_failures=2, **limits)
 
     (tmp_path / "broken").touch()
-    with pytest.raises(PhaseSweepError, match="2 consecutive failed/infeasible trials"):
+    with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
         run_experiment(chain(False, 4, seconds=60))
     (tmp_path / "broken").unlink()
     tried = [trial.params["y"] for trial in _newest_last_study(chain(False, 4)).trials]
@@ -734,7 +734,7 @@ def test_an_accepted_timeout_past_a_retired_abort_is_replayed_where_the_phase_re
 def test_the_dry_run_counts_kept_failures_from_the_raise_that_retired_an_abort(
     tmp_path: Path,
 ) -> None:
-    """Both refuse a study whose other failures reach the limit again, and the dry run promises no launch."""
+    """Both refuse a study whose other failures reach the limit again with one target, which is the lowest that launches a trial."""
     trainer, calls = _sum_trainer(tmp_path)
 
     def chain(middle: bool, n_trials: int) -> Experiment:
@@ -743,15 +743,18 @@ def test_the_dry_run_counts_kept_failures_from_the_raise_that_retired_an_abort(
 
     (tmp_path / "broken").touch()
     for middle, n_trials in ((False, 10), (True, 13)):
-        with pytest.raises(PhaseSweepError, match="3 consecutive failed/infeasible trials"):
+        with pytest.raises(PhaseSweepError, match="3 consecutive trials failed"):
             run_experiment(chain(middle, n_trials))
     before = _calls(calls)
 
+    named = r"phases\[last\]\.n_trials is at least 14\.$"
     for dry_run in (True, False):
-        with pytest.raises(PhaseSweepError) as refused:
+        with pytest.raises(PhaseSweepError, match=named):
             run_experiment(chain(False, 13), dry_run=dry_run)
-        assert "raise phases[last].n_trials from 13 to 16" in refused.value.remediation
     assert _calls(calls) == before
+    with pytest.raises(PhaseSweepError, match="has no winner|stopped after"):
+        run_experiment(chain(False, 14))
+    assert len(_calls(calls)) > len(before)
 
 
 @pytest.mark.integration

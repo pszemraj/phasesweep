@@ -363,7 +363,7 @@ def test_a_foreign_namespace_met_after_another_failure_keeps_the_outside_sandbox
 
     def time_out(*_args: object, generation: InvocationGeneration, **_kwargs: object) -> None:
         generation.claim()
-        raise PhaseTimeoutError("deadline", budget_key="timeout_seconds_per_phase")
+        raise PhaseTimeoutError("deadline")
 
     monkeypatch.setattr(guard_ops, "_preflight_existing_studies", reconcile)
     monkeypatch.setattr(run_module, "_run_experiment_inner", time_out)
@@ -381,7 +381,6 @@ def test_a_foreign_namespace_met_after_another_failure_keeps_the_outside_sandbox
             run_id="r0",
             stage=report.failure_stage,
             cleanup_confirmed=report.cleanup_confirmed,
-            cleanup_error=report.cleanup_error,
         ),
         terminal_failure_payload(
             raised.value, run_id="r0", stage="execution", cleanup_confirmed=False
@@ -430,7 +429,7 @@ def test_foreign_namespace_refusals_collected_together_keep_the_outside_sandbox_
 def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_facts(
     other: PhaseSweepError,
 ) -> None:
-    """A foreign-namespace refusal collected beside another kind stays one, routed to the log that lists both: the CLI prints each fact and no step, since none is right for both, and the MCP failure points at the log, then the host shell, never at a config change."""
+    """A foreign-namespace refusal collected beside another kind stays one: the CLI prints each fact and no step, since none is right for both, and the MCP failure points at the host shell, never at a config change."""
     foreign = ForeignPidNamespaceError(
         "attempt a recorded elsewhere", remediation=FOREIGN_NAMESPACE_STEP
     )
@@ -444,17 +443,11 @@ def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_fa
     assert error.remediation is None
     printed = cli_refusal_text(error)
     assert printed.endswith(f"{other}\n{foreign}")
-    timeout = PhaseTimeoutError("deadline", budget_key="timeout_seconds_per_phase")
-    for failure in (
-        terminal_failure_payload(error, run_id="r0", stage="preflight", cleanup_confirmed=False),
-        terminal_failure_payload(
-            timeout, run_id="r0", stage="execution", cleanup_confirmed=False, cleanup_error=error
-        ),
-    ):
-        text = failure["remediation"]
-        assert failure["code"] == "cleanup_uncertain"
-        assert text.index("`logs/r0.log`") < text.index("in a host shell"), text
-        assert "experiment configuration" not in text, text
+    failure = terminal_failure_payload(
+        error, run_id="r0", stage="preflight", cleanup_confirmed=False
+    )
+    assert failure["code"] == "cleanup_uncertain"
+    assert "outside any sandbox" in failure["remediation"]
 
 
 def test_foreign_guardian_blocks_absence_without_a_trainer_group(
@@ -745,7 +738,7 @@ def test_a_runner_that_let_go_of_its_lease_needs_recovery_at_once(
             assert (run["state"], run["recovery_required"]) == ("running", True)
             failure = json_object(run["failure"])
             assert failure["code"] == "cleanup_uncertain"
-            assert "exited without writing a final status" in str(failure["remediation"])
+            assert "The runner ended without recording how" in str(failure["remediation"])
             assert "phasesweep mcp recover-run" in str(failure["remediation"])
             assert "in a host shell" in str(failure["remediation"])
         assert results["awaited"] == "recovery_required"

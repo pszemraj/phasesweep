@@ -103,7 +103,6 @@ from phasesweep.engine.repeats import (
     tie_group_comparisons,
 )
 from phasesweep.engine.selection import (
-    Advisory,
     _cost_advisory,
     _edge_advisory,
     _inherited_advisory,
@@ -616,13 +615,13 @@ def require_study(experiment: Experiment, *, reads_ledger: bool = True) -> None:
 
 
 def cost_advisory_status(
-    experiment: Experiment, phase_name: str, advisory: Advisory | None, *, available: bool
+    experiment: Experiment, phase_name: str, advisory: str | None, *, available: bool
 ) -> CostAdvisoryStatus:
     """Distinguish a disabled cost comparison from its checked and unavailable outcomes.
 
     :param Experiment experiment: Display config carrying the optional cost key.
     :param str phase_name: Phase whose cost comparison is described.
-    :param Advisory | None advisory: A cheaper configuration, if one was found.
+    :param str | None advisory: A cheaper configuration, if one was found.
     :param bool available: Whether the winner matches the config and its groups are readable.
     :return CostAdvisoryStatus: Whether cost advice was configured, available, or found.
     """
@@ -703,18 +702,10 @@ def phase_winner_view(
         and type(selected) is int
         and 0 <= selected <= len(finished)
     ):
-        edge = _edge_advisory(
-            phase, finished[:selected], winner.params, persistent=experiment.persistent
-        )
+        edge = _edge_advisory(phase, finished[:selected], winner.params)
         edge_status = "not_at_edge" if edge is None else "available"
     start = (
-        _inherited_advisory(
-            experiment,
-            phase,
-            winner,
-            inherited or {},
-            short=winner.completion.get("incomplete") is True,
-        )
+        _inherited_advisory(experiment, phase, winner, inherited or {})
         if config_matches and phase is not None
         else None
     )
@@ -744,14 +735,14 @@ def phase_winner_view(
             }
         ),
         repeats_detail=winner.repeats,
-        cost_advisory=None if cost is None else cost.text,
+        cost_advisory=cost,
         cost_advisory_status=cost_advisory_status(
             experiment, phase_name, cost, available=config_matches and tie_groups is not None
         ),
         tie_groups=tie_groups,
-        edge_advisory=None if edge is None else edge.text,
+        edge_advisory=edge,
         edge_advisory_status=edge_status,
-        inherited_advisory=None if start is None else start.text,
+        inherited_advisory=start,
         checkpoint_warnings=reused_checkpoint_warnings(producers, standing, root),
         reruns=_interrupted_reruns(trials or (), standing, producers=producers, root=root),
     )

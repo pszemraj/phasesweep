@@ -20,7 +20,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.ledger import ValidatedLedger
-from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME, _experiment_lock
+from phasesweep.engine.locking import EXPERIMENT_LOCK_FILENAME
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_config_snapshot_path,
@@ -236,7 +236,7 @@ def test_published_winner_survives_a_failed_later_generation(
         with pytest.raises(StudyFingerprintMismatchError, match="different config"):
             run_experiment(changed)
     else:
-        with pytest.raises(NoFeasibleTrialError, match="aborted"):
+        with pytest.raises(NoFeasibleTrialError, match="stopped after"):
             run_experiment(changed)
     path = tmp_path / "sweep.yaml"
     write_experiment_config(path, changed)
@@ -396,11 +396,6 @@ def test_show_winners_reads_unpublished_phase_results(
     assert "ranked_trials:" not in unpublished.output
 
     status = invoke_cli(["status", str(config_path)])
-    assert (
-        "# Winner retained but not published.\n"
-        "# fix: Rerun the same config to resume and publish; completed trials are kept.\n"
-    ) in status.output
-    assert status.output.count("Winner retained but not published") == 1
     assert yaml.safe_load(status.output)["phases"][0]["winner_is_published"] is False
 
     validations: list[str] = []
@@ -415,16 +410,11 @@ def test_show_winners_reads_unpublished_phase_results(
     invoke_cli(["status", str(config_path)])
     assert validations == [experiment.experiment]
 
-    with _experiment_lock(experiment):
-        live = invoke_cli(["status", str(config_path)])
-        assert "Winner retained but not published" not in live.output
-
     # A directory where the lock file belongs makes the probe fail without creating anything.
     unreadable_lock = _experiment_dir(experiment) / EXPERIMENT_LOCK_FILENAME
     unreadable_lock.unlink(missing_ok=True)
     unreadable_lock.mkdir()
     unavailable = invoke_cli(["status", str(config_path)])
-    assert "Winner retained but not published" not in unavailable.output
     assert yaml.safe_load(unavailable.output) == yaml.safe_load(status.output)
 
 
@@ -448,7 +438,7 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
             ]
         }
     )
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
+    with pytest.raises(NoFeasibleTrialError, match="stopped after"):
         run_experiment(changed)
     config = write_experiment_config(tmp_path / "config.yaml", changed)
     study = phase_study(experiment)
@@ -464,7 +454,7 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
 
     shown = invoke_cli(["status", str(config)])
     assert diagnostic in shown.stdout
-    assert "# Phase 'next' previously aborted at its accepted n_trials=1" in shown.stdout
+    assert "# Phase 'next' stopped in an earlier run after 1 of 1 trials" in shown.stdout
     assert yaml.safe_load(shown.stdout) == expected
     assert expected["publication_integrity"] == "ok"
 
@@ -472,7 +462,7 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     assert "p: 1 of 1 trial, objective" in tables.stdout
     assert diagnostic in " ".join(tables.stdout.split())
     assert "next: 1 of 1 trial, objective" in tables.stdout
-    assert "Phase 'next' previously aborted at its accepted n_trials=1" in tables.stdout
+    assert "Phase 'next' stopped in an earlier run after 1 of 1 trials" in tables.stdout
     assert ledger.read_bytes() == original
 
 

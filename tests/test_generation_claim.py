@@ -345,7 +345,7 @@ def test_an_aborted_run_keeps_its_generation_and_the_refused_reruns_add_none(
     assert isinstance(experiment, Experiment)
 
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) != 0
-    assert "aborted" in capsys.readouterr().err
+    assert "stopped after" in capsys.readouterr().err
     before = _tree(experiment)
     [aborted] = before[0]
     record = yaml.safe_load(_generation_record_path(experiment, aborted).read_text())
@@ -353,7 +353,7 @@ def test_an_aborted_run_keeps_its_generation_and_the_refused_reruns_add_none(
     assert read_status(experiment)["current_generation_id"] == aborted
 
     for refused_by, argv in (
-        ("previously aborted", []),
+        ("stopped in an earlier run", []),
         ("different config", ["--set", "provenance.revision=rev-2"]),
     ):
         assert invoke_cli_boundary(["run", str(config), *argv], monkeypatch) != 0

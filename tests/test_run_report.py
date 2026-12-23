@@ -382,8 +382,7 @@ def _nonnumeric_capture_warning(tmp_path: Path) -> None:
         (
             _finished_training_warning,
             3,
-            "finished training; its result is retained. The next run extracts it without "
-            "retraining.",
+            "finished training; its result is kept and the next run reads it.",
         ),
         (
             _nonnumeric_capture_warning,

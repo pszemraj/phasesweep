@@ -124,12 +124,12 @@ def test_a_dry_run_refuses_a_standing_abort_beside_a_take_to_come(tmp_path: Path
 
     run_experiment(experiment("loss", parent_only=True))
     trainer.write_text(broken)
-    with pytest.raises(PhaseSweepError, match="reached max_consecutive_failures"):
+    with pytest.raises(PhaseSweepError, match="max_consecutive_failures="):
         run_experiment(experiment("loss"))
     before = count_launches(launches)
 
     for dry_run in (True, False):
-        with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+        with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
             run_experiment(experiment("loss2"), dry_run=dry_run)
     assert count_launches(launches) == before
 
@@ -297,9 +297,8 @@ def test_a_refused_target_leaves_no_take_behind(tmp_path: Path) -> None:
         run_experiment(experiment(1, 2, n_trials))
     before = phase_trials(experiment(1, 2, 3), "c")
     assert [row.state.name for row in before].count("FAIL") == 2
-    with pytest.raises(TrialTargetRefusedError, match="too few trials") as refused:
+    with pytest.raises(TrialTargetRefusedError, match=r"too few trials .* it needs at least 5\.$"):
         run_experiment(experiment(0, 3, 4))
-    assert refused.value.n_trials_at_least == 5
 
     assert phase_trials(experiment(1, 2, 3), "c") == before
     winners = run_experiment(experiment(0, 3, 5))
@@ -331,7 +330,7 @@ def test_a_child_says_when_its_parent_retrained_in_the_directory_it_took(
     assert (
         Path(str(parent.user_attrs[TRIAL_DIR_ATTR])).name == str(first["p"].trial_dir).split("/")[1]
     )
-    assert "was reused by a later attempt" in shown.partition("  c  ")[2]
+    assert "was used again by a later attempt" in shown.partition("  c  ")[2]
 
     winners = run_experiment(experiment(_MODEL, key="loss2"))
 

@@ -71,10 +71,7 @@ from phasesweep.engine.read import (
     require_study,
 )
 from phasesweep.engine.run import TerminalReport, log_plan_warnings, run_experiment
-from phasesweep.engine.status_refusals import (
-    PhaseRefusal,
-    unpublished_winner_step,
-)
+from phasesweep.engine.status_refusals import PhaseRefusal
 from phasesweep.errors import (
     STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,
@@ -1160,31 +1157,12 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         )
         return
     payload = inspection.payload
-    phases_payload = payload.get("phases")
-    phase_payloads = (
-        [phase for phase in phases_payload if isinstance(phase, dict)]
-        if isinstance(phases_payload, list)
-        else []
-    )
-    retained = any(
-        phase.get("winner") is not None and phase.get("winner_is_published") is False
-        for phase in phase_payloads
-    )
-    refusals = [refusal for refusal in map(kept, inspection.refusals.values()) if refusal]
-    for refusal in refusals:
-        click.echo("\n".join(refusal_lines(refusal, None, indent="# ")))
+    for refusal in map(kept, inspection.refusals.values()):
+        if refusal is not None:
+            click.echo("\n".join(refusal_lines(refusal, None, indent="# ")))
     for phase_name, study in inspection.studies.items():
         if len(states := study_code_states(study.get_trials(deepcopy=False))) > 1:
             click.echo(f"# {phase_name}: {code_states_note(states, config)}")
-    trial_data_available = not config.persistent or all(
-        phase.get("trial_data_available") is True for phase in phase_payloads
-    )
-    if retained and active is False and copied is None and not refusals and trial_data_available:
-        step = unpublished_winner_step(config, inspection.studies)
-        click.echo(
-            f"# Winner retained but not published{'.' if step.cause is None else f'; {step.cause}'}"
-        )
-        click.echo(f"# fix: {step.fix}")
     # The counts and generation print before a publication error, to show what to inspect.
     click.echo(yaml.dump(payload, Dumper=_WinnerDumper, sort_keys=False).rstrip())
     raise_for_unusable_publication(

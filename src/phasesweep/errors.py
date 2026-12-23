@@ -92,42 +92,9 @@ def recover_run_command(run_id: str = "RUN_ID") -> str:
     )
 
 
-RERUN_CLEANUP_RECOVERY = (
-    "run `phasesweep run` again with the same config for a CLI run, or for an MCP run "
-    f"{recover_run_command()}"
-)
-
-FRESH_STUDY = "set a new `experiment` name to start a fresh study"
+FRESH_STUDY = "set a new `experiment` name"
 
 NEW_STUDY_STEP = f"{FRESH_STUDY[0].upper()}{FRESH_STUDY[1:]}."
-
-REJUDGE_BOUNDS_STEP = (
-    "A corrected metric.min, metric.max or constraint bound re-judges the recorded trials on "
-    "the next run without retraining them."
-)
-
-
-def grown_grid_step(n_trials: str) -> str:
-    """Name how a grid whose every cell was measured tries other configurations.
-
-    Validation refuses a grown grid below a target that covers its new cells, and that target
-    is also above any target the phase aborted at, so added values alone never run.
-
-    :param str n_trials: The ``n_trials`` key as the reader sees it, such as ``phases[p].n_trials``.
-    :return str: A lower-case step ending without punctuation.
-    """
-    return f"add values to the search space and raise {n_trials} to cover the new cells"
-
-
-def new_configuration_step(name: str) -> str:
-    """Name how a measured fixed configuration tries another.
-
-    Changed overrides under the phase's own name are refused as a fingerprint mismatch.
-
-    :param str name: The phase's ``name`` key as the reader sees it.
-    :return str: A lower-case step ending without punctuation.
-    """
-    return f"give the phase a new {name} to try a different configuration"
 
 
 def restore_or_new_study(recorded: str) -> str:
@@ -140,14 +107,6 @@ def restore_or_new_study(recorded: str) -> str:
 
 
 STORAGE_NULL_KEEPS_NOTHING = "storage: null keeps no completed trials between runs"
-
-START_AGAIN_STEP = f"Rerun the same config to start the run again; {STORAGE_NULL_KEEPS_NOTHING}."
-
-ABORT_START_AGAIN_STEP = (
-    f"Fix the failure, then {START_AGAIN_STEP[0].lower()}{START_AGAIN_STEP[1:]}"
-)
-
-PERSISTENT_STUDY_KEEPS_TRIALS = "completed trials are kept"
 
 
 def phase_names(names: Sequence[str]) -> str:
@@ -166,34 +125,6 @@ def rename_step(name: str) -> str:
     :return str: A clause, such as ``give `a` a new `name`, which runs it again from scratch``.
     """
     return f"give `{name}` a new `name`, which runs it again from scratch"
-
-
-def timeout_step(phase_name: str) -> str:
-    """Say how to give a phase whose trials timed out a longer per-trial timeout.
-
-    :param str phase_name: Phase whose trials timed out.
-    :return str: The clause a step leads with.
-    """
-    return f"Raise phases[{phase_name}].timeout_seconds_per_trial for the timed-out trials"
-
-
-def unreadable_objective_step(*, persistent: bool) -> str:
-    """Say what to fix when a trainer ran but its objective could not be read.
-
-    :param bool persistent: Whether the study is recorded, so corrected ``metric`` settings
-        re-read its finished trials.
-    :return str: One sentence.
-    """
-    if not persistent:
-        return (
-            "A trainer ran but its objective could not be read: fix the trainer's output or the "
-            "`metric` settings, then rerun."
-        )
-    return (
-        "A trainer ran but its objective could not be read; if the `metric` settings are wrong, "
-        "correct them and rerun: the finished trials are re-read from their kept evidence, "
-        "not retrained."
-    )
 
 
 # A ledger the config names holds every experiment's studies, so a new `experiment` name alone
@@ -218,7 +149,7 @@ def uncounted_records(cause: object) -> str:
     :param object cause: The failure that stopped the count.
     :return str: A clause without a final period.
     """
-    return f"pending records could not be counted ({str(cause).rstrip('.')})"
+    return f"pending results could not be counted ({str(cause).rstrip('.')})"
 
 
 def short_digest(digest: str) -> str:
@@ -256,23 +187,6 @@ def format_mismatch(version: int, current: int) -> str:
     :return str: Such as ``uses format 14; this PhaseSweep reads format 15``.
     """
     return f"{format_found(version)}; {format_reads(current)}"
-
-
-# Step clauses by action, which the MCP boundary frames: it never forwards an error's own step.
-OPERATOR_STEPS: dict[OperatorAction, str] = {
-    OperatorAction.FRESH_NAMESPACE: FRESH_STUDY,
-    OperatorAction.RESTORE_LEDGER: "restore or repair the storage ledger and access to it",
-    OperatorAction.RESTORE_TREE: "restore the files and permissions identified in the error",
-    OperatorAction.PROVISION_LOCK_DIR: (
-        "point PHASESWEEP_LOCK_DIR at the absolute path of an existing directory this user can "
-        "write, a symlink to one included, and use that one path in every shell, MCP server, and "
-        "sandbox on the host, or run on the host"
-    ),
-    OperatorAction.RUN_RECOVER_RUN: RERUN_CLEANUP_RECOVERY,
-    OperatorAction.FIX_CONFIG: "correct the experiment configuration or the environment it runs in",
-    OperatorAction.RETRY: "retry once the reported blocker clears",
-    OperatorAction.INSPECT_LOGS: "inspect the PhaseSweep run log and the logs its error points to",
-}
 
 
 def with_fix(message: object, step: str | None) -> str:

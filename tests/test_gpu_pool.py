@@ -207,9 +207,13 @@ def test_ambient_cuda_visibility_refuses_unresolved_mask_on_gpu_host(
         if inventory
         else "host shell with GPU access"
     )
-    assert step in failure["remediation"]
-    assert "allow_no_gpu_isolation" not in failure["remediation"]
-    assert repr(ambient) not in failure["remediation"]
+    assert step.casefold() in refused.value.remediation.casefold()
+    assert failure["remediation"] == (
+        "`CUDA_VISIBLE_DEVICES` in this MCP server's environment does not name GPUs that "
+        "nvidia-smi lists."
+        if inventory
+        else "nvidia-smi lists no GPU for this MCP server."
+    )
 
 
 @pytest.mark.parametrize(

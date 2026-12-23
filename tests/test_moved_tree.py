@@ -858,35 +858,16 @@ def test_a_copy_is_refused_while_a_trainer_of_its_killed_original_runs(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("controller", "storage", "refusal"),
+    ("controller", "storage", "shared"),
     [
-        (
-            "running",
-            "auto",
-            "A sweep, or a trainer it started, is running in the tree this experiment's artifact "
-            "tree was copied from. Launch again once they stop, or ask the operator to set a new "
-            "`experiment` name to start a fresh study.",
-        ),
-        (
-            "running",
-            "journal:///../shared/phases.journal",
-            "This experiment's artifact tree is a copy of a project that still stands, and its "
-            "studies are in that project's journal. Continue that sweep through the catalog entry "
-            "of that project, or ask the operator to set a new `experiment` name to start a fresh "
-            "study, then launch again.",
-        ),
-        (
-            "killed",
-            "auto",
-            "A sweep, or a trainer it started, is running in the tree this experiment's artifact "
-            "tree was copied from. Launch again once they stop, or ask the operator to set a new "
-            "`experiment` name to start a fresh study.",
-        ),
+        ("running", "auto", "running trainers"),
+        ("running", "journal:///../shared/phases.journal", "journal"),
+        ("killed", "auto", "running trainers"),
     ],
     ids=["cli-sweep", "cli-sweep-shared-journal", "orphaned-trainer"],
 )
 def test_a_launch_through_a_copys_catalog_gets_the_copy_refusal_while_its_original_runs(
-    tmp_path: Path, runs: PhasesweepRuns, controller: str, storage: str, refusal: str
+    tmp_path: Path, runs: PhasesweepRuns, controller: str, storage: str, shared: str
 ) -> None:
     """While a CLI sweep, or only a trainer its killed controller started, runs in the original, a launch through the copy's catalog is refused as a copy before the lock probe and the sweep guard, with no path, and starts no runner."""
     gate = tmp_path / "gate"
@@ -922,7 +903,10 @@ def test_a_launch_through_a_copys_catalog_gets_the_copy_refusal_while_its_origin
             assert time.monotonic() < deadline
             time.sleep(0.05)
 
-    assert str(refused.value) == refusal
+    assert str(refused.value) == (
+        "This experiment's artifact tree is a copy of another project's, which still stands, and "
+        f"shares its {shared}. Ask the user to set a new `experiment` name."
+    )
     assert launched == ([], set())
 
 
@@ -1731,8 +1715,8 @@ def test_a_project_moved_away_from_its_workdir_is_told_to_move_the_workdir_along
     refused = _refused(_phasesweep(moved, "run", str(config), *_TOP_UP))
 
     assert (
-        f"run from {project}, or set execution.cwd to it, or set a new `experiment` name to "
-        "start a fresh study. If the project moved away from its `workdir`, move the `workdir` "
+        f"run from {project}, or set execution.cwd to it, or set a new `experiment` name. If the "
+        "project moved away from its `workdir`, move the `workdir` "
         "along with it instead." in refused
     )
 

@@ -453,30 +453,29 @@ _PUBLICATION_FAILURES = {
             "code": "publication_corrupt",
             "stage": "preflight",
             "retryable": False,
-            "actor": "operator",
         },
-        "inspect it with `phasesweep status CONFIG` and restore it",
+        "The experiment's published result is damaged, so no launch can start; "
+        "`phasesweep status CONFIG` names the file.",
     ),
     "permission_denied": (
         {
             "code": "publication_unreadable",
             "stage": "preflight",
             "retryable": False,
-            "actor": "operator",
         },
-        "read it as the publishing user or restore the server's read permission",
+        "This server cannot read the experiment's published result, so no launch can start.",
     ),
 }
 
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
 @pytest.mark.parametrize("integrity", ["failed", "permission_denied"])
-def test_unusable_publication_carries_the_operators_step(
+def test_unusable_publication_is_the_failure_of_a_run_that_has_none(
     published_run: PublishedRunTerminal,
     integrity: str,
     read_tool: str,
 ) -> None:
-    """A run with no failure of its own over an unusable publication reports that publication's step, with winners withheld."""
+    """A run with no failure of its own over an unusable publication reports that publication, with winners withheld."""
     app, _registry, store, handle, complete = published_run
     snapshot = json.loads(json.dumps(complete["result_snapshot"]))
     snapshot["status"]["publication_integrity"] = integrity
@@ -491,9 +490,8 @@ def test_unusable_publication_carries_the_operators_step(
     else:
         assert payload["run"]["state"] == "succeeded"
         failure = payload["run"]["failure"]
-    fields, step = _PUBLICATION_FAILURES[integrity]
-    assert {key: value for key, value in failure.items() if key != "remediation"} == fields
-    assert step in failure["remediation"]
+    fields, fact = _PUBLICATION_FAILURES[integrity]
+    assert failure == {**fields, "remediation": fact}
     assert app.latest_run("srv")["run"]["failure"] is None
 
 
@@ -1316,7 +1314,7 @@ def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path)
 def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    """A published CLI sweep whose explicit journal lies on a drive that is not mounted, behind a link or not, is refused by every experiment-ID read of its trials without paths rather than read as holding no trials, while ``get_latest_run`` reports its state from the pointer and ``cancel_run`` refuses it as a sweep the server did not start; its launch is refused before spawning or creating anything there, asking for a mount or a restore rather than write access; a live MCP run's read and its terminal snapshot refuse it too, rather than freeze no trials."""
+    """A published CLI sweep whose explicit journal lies on a drive that is not mounted, behind a link or not, is refused by every experiment-ID read of its trials without paths rather than read as holding no trials, while ``get_latest_run`` reports its state from the pointer and ``cancel_run`` refuses it as a sweep the server did not start; its launch is refused before spawning or creating anything there, as a journal that is missing rather than one it cannot write; a live MCP run's read and its terminal snapshot refuse it too, rather than freeze no trials."""
     volume = tmp_path / "volume"
     volume.mkdir()
     if path == "link":
@@ -1348,9 +1346,7 @@ def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
         app.cancel("srv")
     launched = call_mcp_tool(app, "launch_run", {"experiment_id": "srv"})
     assert launched.isError
-    assert "`storage` journal cannot be reached" in str(launched.content)
-    assert "mount or restore it, then launch again" in str(launched.content)
-    assert "write access" not in str(launched.content)
+    assert "`storage` journal is missing or behind a dangling link" in str(launched.content)
     assert str(tmp_path) not in str(launched.content)
     assert not spawned
     unreachable = "Cannot use storage ledger" if path == "link" else "Journal .* is missing"
@@ -1495,22 +1491,27 @@ def test_committed_cli_sweep_survives_a_stale_running_pointer(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize(
-    ("error_class", "run_state", "code", "step"),
+    ("error_class", "run_state", "code", "how"),
     [
-        ("PhaseSweepShutdown", "cancelled", "cancelled", "phasesweep run"),
-        ("PhaseTrialsFailedError", "failed", "run_stopped", "phasesweep status CONFIG"),
-        (None, "failed", "run_stopped", "phasesweep status CONFIG"),
+        ("PhaseSweepShutdown", "cancelled", "cancelled", "was stopped by a signal"),
+        ("PhaseTrialsFailedError", "failed", "run_stopped", "stopped on an error"),
+        (
+            None,
+            "failed",
+            "run_stopped",
+            "ended without recording an outcome, as when its process is killed",
+        ),
     ],
     ids=["signal", "error", "killed"],
 )
-def test_a_stopped_cli_sweep_names_the_operators_rerun(
+def test_a_stopped_cli_sweep_says_how_it_ended(
     tmp_path: Path,
     error_class: str | None,
     run_state: str,
     code: str,
-    step: str,
+    how: str,
 ) -> None:
-    """A signal reads cancelled, any other stop or a kill reads failed, and each names the rerun."""
+    """A signal reads cancelled, and any other stop or a kill reads failed."""
     app, experiment = _cli_sweep(tmp_path)
     generation = InvocationGeneration(
         experiment, requested_id=None, from_phase=None, config_file=None
@@ -1522,10 +1523,8 @@ def test_a_stopped_cli_sweep_names_the_operators_rerun(
     run = GetRunStatusResult.model_validate(app.status(run_id="srv")).run
 
     assert run.state == run_state and run.failure is not None
-    assert (run.failure.code, run.failure.actor, run.failure.retryable) == (code, "operator", False)
-    assert step in run.failure.remediation
-    assert "same `phasesweep run` command" in run.failure.remediation
-    assert "lock directory" not in run.failure.remediation
+    assert (run.failure.code, run.failure.retryable) == (code, False)
+    assert run.failure.remediation == f"The sweep {how}; its finished trials are kept."
 
 
 def test_a_cli_sweep_with_overrides_reports_its_own_results_as_historical(tmp_path: Path) -> None:

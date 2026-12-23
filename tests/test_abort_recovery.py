@@ -33,7 +33,6 @@ from phasesweep.engine.trial import _environment_identity
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime.gpu import GpuPool
 from tests.conftest import (
-    cli_refusal_text,
     make_experiment,
     phase_study,
     study_name,
@@ -113,7 +112,7 @@ def test_parallel_outcome_write_with_lost_acknowledgment(
     state = _load_phase_policy_state(replay, experiment)
     assert state.abort is not None
     assert state.abort["completion_sequence"] == 1
-    assert state.abort_streak == (first.number,)
+    assert state.streak == (first.number,)
     attrs = replay.trials[peer.number].user_attrs
     if readback_available:
         assert attrs[TRIAL_OUTCOME_ATTR] == trial_outcome(2, "success", metric=0.5)
@@ -154,7 +153,7 @@ def test_aborted_phase_is_not_published_by_identical_noop_retry(tmp_path: Path) 
         sampler={"type": "random", "seed": 7},
     )
 
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
+    with pytest.raises(NoFeasibleTrialError, match="stopped after 3 of 4 trials"):
         run_experiment(exp)
 
     study = optuna.load_study(
@@ -167,7 +166,7 @@ def test_aborted_phase_is_not_published_by_identical_noop_retry(tmp_path: Path) 
 
     # Identical retry: one trial is untried, and only a raise retires the durable abort, so the
     # phase stays failed.
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+    with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run after 3 of 4"):
         run_experiment(exp)
     assert not _last_successful_generation_path(exp).exists()
 
@@ -192,7 +191,7 @@ def test_topup_after_abort_runs_new_work_and_clears_durable_abort(
             sampler={"type": "random", "seed": 7},
         )
 
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
+    with pytest.raises(NoFeasibleTrialError, match="stopped after 2 of 3 trials"):
         run_experiment(_exp(3))
 
     flag.touch()
@@ -263,7 +262,7 @@ def _with_limit(experiment: Experiment, limit: int) -> Experiment:
 
 @pytest.mark.integration
 def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_path: Path) -> None:
-    """A limit above the recorded streak recovers the abort and runs the trials the target left, though the fix line offers the raised target."""
+    """A limit above the recorded streak recovers the abort and runs the trials the target left. The text names the limit it met and the target that launches trials again."""
     flag = tmp_path / "resume_enabled"
     initial = make_experiment(
         persistent=tmp_path,
@@ -276,15 +275,16 @@ def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_pat
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(initial)
     assert [trial.state.name for trial in phase_study(initial).trials] == ["FAIL", "FAIL"]
-    message = cli_refusal_text(aborted.value)
-    assert "phases[p].n_trials above 4" in message
-    assert "max_consecutive_failures above" not in message
+    assert str(aborted.value) == (
+        "Phase 'p' stopped after 2 of 4 trials: 2 consecutive trials failed or were outside the "
+        "bounds (max_consecutive_failures=2). It runs again once phases[p].n_trials is at least 5."
+    )
 
     # A limit that is not above the recorded streak leaves the abort in place, preview and run.
     flag.touch()
     for limit in (1, 2):
         for dry_run in (True, False):
-            with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+            with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
                 run_experiment(_with_limit(initial, limit), dry_run=dry_run)
     assert len(phase_study(initial).trials) == 2
 
@@ -319,8 +319,8 @@ def test_a_target_below_a_standing_abort_names_the_abort(tmp_path: Path) -> None
     )
     with pytest.raises(TrialTargetRefusedError) as refused:
         run_experiment(lowered)
-    assert str(refused.value) == "Phase 'p' aborted at n_trials=4; the config requests n_trials=3."
-    assert refused.value.remediation == "Set phases[p].n_trials to at least 4."
+    assert str(refused.value) == "Phase 'p' stopped at n_trials=4; the config requests n_trials=3."
+    assert refused.value.remediation is None
     assert len(phase_study(aborted).trials) == 2
 
 
@@ -376,16 +376,13 @@ def test_raised_failure_limit_does_not_retire_a_fatal_abort(
     # The limit now exceeds the one failure counted, with two trials left to run, and still
     # retires nothing: the preview and the run both refuse, and nothing launched.
     roomy = _with_limit(initial, 5)
-    refusals = []
     for dry_run in (True, False):
-        with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
+        with pytest.raises(PhaseAbortRefusedError) as refused:
             run_experiment(roomy, dry_run=dry_run)
-        refusals.append(cli_refusal_text(refused.value))
-    for message in refusals:
-        assert "simulated objective defect" in message
-        assert "phases[p].n_trials above 3" in message
-        assert "max_consecutive_failures above" not in message
-        assert "failure count" not in message
+        assert str(refused.value) == (
+            "Phase 'p' stopped in an earlier run after 1 of 3 trials: RuntimeError: simulated "
+            "objective defect. It runs again once phases[p].n_trials is at least 4."
+        )
     assert not calls.exists()
     assert len(phase_study(initial).trials) == 1
 
@@ -396,10 +393,10 @@ def test_raised_failure_limit_does_not_retire_a_fatal_abort(
 
 
 @pytest.mark.integration
-def test_a_fatal_abort_with_members_left_names_the_raise_and_the_trials_it_runs(
+def test_a_fatal_abort_with_members_left_names_the_target_above_the_one_it_stopped_at(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Seeded random with repeats aborted fatally with members left: the advice names the smallest raised target and the trials the completion rule gives it, not those the current target leaves, that raise runs exactly those, and the agent hears of the logged error, not a streak, and of the same raised target."""
+    """Seeded random with repeats stopped by an error with members left: the refusal names the smallest target above the one it stopped at, that target runs the trials the completion rule gives it, and the agent reads the same text with the log in place of the error."""
     initial, calls = _abort_fatally(
         tmp_path, monkeypatch, n_trials=5, repeats=Repeats(key="seed", values=[1, 2, 3])
     )
@@ -409,20 +406,18 @@ def test_a_fatal_abort_with_members_left_names_the_raise_and_the_trials_it_runs(
     left, runs = (_trial_target(phase, trials) - 1 for phase in (initial.phases[0], raised_phase))
     assert (left, runs) == (3, 5)
 
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
+    with pytest.raises(PhaseAbortRefusedError) as refused:
         run_experiment(initial)
-    assert str(refused.value.remediation).endswith(
-        f"raise phases[p].n_trials from 5 to 6 and rerun to run {runs} more trials."
+    stopped = "Phase 'p' stopped in an earlier run after 1 of 5 trials:"
+    step = "It runs again once phases[p].n_trials is at least 6."
+    assert str(refused.value) == f"{stopped} RuntimeError: simulated objective defect. {step}"
+    failure = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    agent = str(
-        terminal_failure_payload(
-            refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
-        )["remediation"]
+    assert failure["remediation"] == (
+        f"{stopped} trial 0 stopped on an error. {step} "
+        "`logs/r0.log` under the catalog's `state_dir` says why."
     )
-    assert agent.startswith("A fatal error recorded in phase `p`"), agent
-    assert "streak" not in agent and "`logs/r0.log`" in agent
-    assert refused.value.raised_n_trials == 6
-    assert "raise `phases[p].n_trials` to 6" in agent, agent
     assert not calls.exists()
 
     run_experiment(initial.model_copy(update={"phases": [raised_phase]}))

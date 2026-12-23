@@ -270,7 +270,7 @@ def test_aborted_phase_is_refused_at_its_target_and_previews_a_raised_one(
 
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(attempt(4))
-    _refusals_match(attempt(4), tmp_path, PhaseAbortRefusedError, "aborted")
+    _refusals_match(attempt(4), tmp_path, PhaseAbortRefusedError, "stopped in an earlier run")
     assert len(calls.read_text().splitlines()) == 2
 
     raised = attempt(6)
@@ -720,7 +720,6 @@ def test_dry_run_names_the_run_that_recovers_pending_evidence(tmp_path: Path) ->
         "Run `phasesweep run` with the same config, without --dry-run, to recover the pending "
         "trial of `g`."
     )
-    assert "correct the experiment configuration" not in cli_refusal_text(error)
     assert cli_refusal_text(error).count(advice) == 1
     failure = mcp_failures.terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True

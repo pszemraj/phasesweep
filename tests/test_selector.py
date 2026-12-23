@@ -216,23 +216,19 @@ def test_seeded_random_duplicate_configs_rank_as_separate_slots() -> None:
         "verdict": "n/a",
         "reason": "only one configuration was ranked",
     }
-    with pytest.raises(NoFeasibleTrialError, match="1 group was incomplete"):
+    with pytest.raises(
+        NoFeasibleTrialError, match="no repeat group is complete; each needs all 3 trials"
+    ):
         select_winner(study, _repeats(_make_exp()), phase_name="p")
 
 
-@pytest.mark.parametrize(
-    ("feasible", "required", "excluded"),
-    [
-        pytest.param(True, "raise phases[p].n_trials above 3", "re-judges", id="crashed-member"),
-        pytest.param(False, "re-judges", "raise phases[p].n_trials", id="infeasible-members"),
-    ],
-)
-def test_incomplete_repeats_remedy_uses_judged_feasibility(
-    tmp_path: Path, feasible: bool, required: str, excluded: str
+@pytest.mark.parametrize("bounded", [False, True], ids=["inside", "outside"])
+def test_a_group_short_of_its_crashed_member_names_the_target_that_retries_it(
+    tmp_path: Path, bounded: bool
 ) -> None:
-    """Successful repeat members do not turn a crashed group into an infeasible one."""
+    """A crashed member leaves the phase a trial to retry, whether its group's results are inside the bounds or not."""
     experiment = make_experiment(persistent=tmp_path, n_trials=3)
-    if not feasible:
+    if bounded:
         experiment = _with_bounds(experiment, max=0.1)
     study = _make_study()
     _add_group(study, 1, [0.5, 0.6])
@@ -241,10 +237,10 @@ def test_incomplete_repeats_remedy_uses_judged_feasibility(
     with pytest.raises(NoFeasibleTrialError) as refused:
         select_winner(study, _repeats(experiment), phase_name="p")
 
-    remedy = refused.value.remediation
-    assert remedy is not None
-    assert required in remedy
-    assert excluded not in remedy
+    assert str(refused.value) == (
+        "Phase 'p' has no winner: no repeat group is complete; each needs all 3 trials inside the "
+        "bounds. It runs again once phases[p].n_trials is at least 4."
+    )
 
 
 def test_a_crashed_group_beside_an_infeasible_one_is_offered_its_retry(tmp_path: Path) -> None:
@@ -255,10 +251,5 @@ def test_a_crashed_group_beside_an_infeasible_one_is_offered_its_retry(tmp_path:
     _add_group(study, 2, [0.05, 0.06])
     add_synthetic_trial(study, params={"x": 2, "seed": 2})
 
-    with pytest.raises(NoFeasibleTrialError) as refused:
+    with pytest.raises(NoFeasibleTrialError, match=r"n_trials is at least 7\.$"):
         select_winner(study, _repeats(experiment), phase_name="p")
-
-    remedy = refused.value.remediation
-    assert remedy is not None
-    assert "re-judges" in remedy
-    assert "Otherwise, raise phases[p].n_trials" in remedy

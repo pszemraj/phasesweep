@@ -459,11 +459,7 @@ def test_a_taken_cell_that_wins_the_child_publishes_and_carries(tmp_path: Path) 
     assert winners["c"].attempt_id == winners["p"].attempt_id
     assert winners["c"].trial_dir == winners["p"].trial_dir
     assert str(winners["c"].trial_dir).startswith("p/")
-    # The child's winner is the parent's own row, so it is not compared with itself.
-    advisory = (
-        "no trial beat the configuration it inherited: the winner, loss 0.25, is p winner "
-        f"trial {winners['p'].trial_number}, taken at y=0 instead of training it again"
-    )
+    advisory = f"no trial beat the inherited y=0 (loss 0.25, p trial {winners['p'].trial_number})"
     assert winners["c"].advisory_facts == (advisory,)
     shown = invoke_cli(["show-winners", str(config)]).output
     assert advisory in shown.replace("\n  ", " ")
@@ -530,11 +526,9 @@ def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
     assert sorted(row.params["seed"] for row in taken) == [1, 2]
     assert all(row.params["y"] == 0 for row in taken)
     assert count_launches(launches) == 6 + 4 - 2
-    # The child's winning group is the taken one, so its advisory says so.
     assert winners["c"].advisory_facts == (
-        "no trial beat the configuration it inherited: the winner, "
-        f"loss {winners['p'].metric:g}, is p winner trial {winners['p'].trial_number}, "
-        "taken at y=0 instead of training it again",
+        f"no trial beat the inherited y=0 (loss {winners['p'].metric:g}, "
+        f"p trial {winners['p'].trial_number})",
     )
 
 
@@ -1004,7 +998,9 @@ def _improving_trainer(tmp_path: Path) -> Path:
     )
 
 
-def test_a_group_taken_across_two_parent_winners_reports_both_scores(tmp_path: Path) -> None:
+def test_a_group_taken_across_two_parent_winners_is_compared_with_the_new_one(
+    tmp_path: Path,
+) -> None:
     """A stop between takes and a better parent group leave the child with one member of each."""
     trainer = _improving_trainer(tmp_path)
 
@@ -1032,12 +1028,10 @@ def test_a_group_taken_across_two_parent_winners_reports_both_scores(tmp_path: P
     parent, child = winners["p"], winners["c"]
     assert len(_lender_attempts(parent) & _lender_attempts(child)) == 1
     assert child.metric == 0.625
-    expected = (
-        "winner loss 0.625 is that configuration measured again, p winner trial 3 measured 0.291667"
-    )
-    assert expected in child.advisory_facts[0]
+    expected = "no trial beat the inherited y=0 (loss 0.291667, p trial 3)"
+    assert child.advisory_facts == (expected,)
     _, views = read_result(resumed)
-    assert expected in (views[-1].inherited_advisory or "")
+    assert views[-1].inherited_advisory == expected
 
 
 def test_a_child_reports_what_happened_to_the_attempt_it_took(tmp_path: Path) -> None:
@@ -1059,7 +1053,7 @@ def test_a_child_reports_what_happened_to_the_attempt_it_took(tmp_path: Path) ->
 def test_a_take_from_an_earlier_winner_is_compared_with_the_parents_new_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A repeated draw of the parent's configuration scores better and becomes its winner. The child inherits the same values, so it keeps the earlier winner it took and says what the new one measured instead of calling its own row that trial."""
+    """A repeated draw of the parent's configuration scores better and becomes its winner. The child inherits the same values, so it keeps the earlier winner it took and says that the new one beats it."""
     _wide_terminal(tmp_path, monkeypatch)
     trainer, _ = write_counting_trainer(tmp_path)
 
@@ -1075,10 +1069,7 @@ def test_a_take_from_an_earlier_winner_is_compared_with_the_parents_new_one(
     config = write_experiment_config(tmp_path / "exp.yaml", experiment(2))
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
 
-    assert (
-        "no trial beat the configuration it inherited: winner loss 1 is that configuration "
-        "measured again, p winner trial 1 measured 0.333333 at y=0" in capsys.readouterr().err
-    )
+    assert "no trial beat the inherited y=0 (loss 0.333333, p trial 1)" in capsys.readouterr().err
 
 
 def test_an_interrupted_child_launch_reruns_alone_beside_the_take(tmp_path: Path) -> None:
@@ -1447,7 +1438,7 @@ def test_a_child_takes_only_the_repeat_that_crashed_whatever_the_repeat_order(
 def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(
     tmp_path: Path, accepts: bool
 ) -> None:
-    """A phase deadline cuts the first trial of a child that holds only its take. With or without the opt-in the run stops as a timeout that offers no partial result, and a rerun with more time trains the rest of the grid."""
+    """A phase deadline cuts the first trial of a child that holds only its take. With or without the opt-in the run stops as a timeout, and a rerun with more time trains the rest of the grid."""
     trainer, launches = _trainer(tmp_path, hold_y=2)
     child: JsonObject = {
         "n_trials": 4,
@@ -1457,10 +1448,9 @@ def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(
         "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
     }
 
-    with pytest.raises(PhaseTimeoutError) as stopped:
+    with pytest.raises(PhaseTimeoutError, match="continues it with a fresh budget"):
         run_experiment(_experiment(tmp_path, trainer, child=child))
 
-    assert not stopped.value.partial_selection
     assert count_launches(launches) == 4
     more_time = _experiment(tmp_path, trainer, child={**child, "timeout_seconds_per_phase": 600.0})
     winners = run_experiment(more_time)
@@ -1470,26 +1460,24 @@ def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(
 
 
 def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> None:
-    """The one new value crashes, so nothing shows whether the trainer still works and the taken result does not stand for the phase: the run stops there, as does the same command again. ``status`` and the MCP failure both name the failure, and neither says to launch the same config again. After the fix, the raised target trains that value alone."""
+    """The one new value crashes, so nothing shows whether the trainer still works and the taken result does not stand for the phase: the run stops there, as does the same command again. The CLI and the MCP failure say the same, with the target that trains that value alone after the fix."""
     trainer, launches = _trainer(tmp_path, fail_y=1)
     child: JsonObject = {
         "n_trials": 2,
         "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
     }
     for _ in range(2):
-        with pytest.raises(PhaseSweepError, match="Every trial this phase trained failed") as stop:
+        with pytest.raises(PhaseSweepError) as stop:
             run_experiment(_experiment(tmp_path, trainer, child=child))
+        assert str(stop.value) == (
+            "Phase 'c' has no winner: every trial it trained failed. "
+            "It runs again once phases[c].n_trials is at least 3."
+        )
         payload = terminal_failure_payload(
             stop.value, run_id="run-1", stage="run", cleanup_confirmed=True
         )
-        assert "fix the trainer" in str(payload["remediation"])
+        assert payload["remediation"] == str(stop.value)
     assert count_launches(launches) == 4
-    config = write_experiment_config(
-        tmp_path / "exp.yaml", _experiment(tmp_path, trainer, child=child)
-    )
-    shown = " ".join(invoke_cli(["status", str(config)]).output.split())
-    assert "Phase 'c' has no feasible winner." in shown
-    assert "raise phases[c].n_trials from 2 to 3" in shown
     _trainer(tmp_path)
 
     winners = run_experiment(_experiment(tmp_path, trainer, child={**child, "n_trials": 3}))
@@ -1499,7 +1487,7 @@ def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> 
 
 
 def test_a_child_whose_own_results_were_all_refused_keeps_its_parents(tmp_path: Path) -> None:
-    """The one new value trains to the end but leaves no metric, so the trainer works and the parent's result stands. The advisory says that nothing new was measured and how to retry."""
+    """The one new value trains to the end but leaves no metric, so the trainer works and the parent's result stands. The advisory says that nothing new was measured."""
     trainer, _launches = _trainer(tmp_path, fail_y=1)
     trainer.write_text(trainer.read_text().replace("sys.exit(1)", "sys.exit(0)"))
     child: JsonObject = {
@@ -1512,13 +1500,10 @@ def test_a_child_whose_own_results_were_all_refused_keeps_its_parents(tmp_path: 
     winners = run_experiment(experiment)
 
     assert winners["c"].attempt_id == winners["p"].attempt_id
-    fact = (
-        "no new configuration was measured, 1 configuration failed: the winner, loss 0.25, is p "
-        f"winner trial {winners['p'].trial_number}, taken at y=0 instead of training it again"
-    )
+    fact = "no new configuration was measured, 1 configuration failed"
     assert winners["c"].advisory_facts == (fact,)
-    shown = " ".join(invoke_cli(["show-winners", str(config)]).output.split())
-    assert f"{fact}; fix the failure, then raise n_trials and rerun" in shown
+    shown = yaml.safe_load(invoke_cli(["show-winners", str(config)]).output.split("=== c ===")[1])
+    assert shown["inherited_advisory"] == fact
 
 
 def test_an_in_memory_chain_takes_from_the_parent_it_ran(tmp_path: Path) -> None:

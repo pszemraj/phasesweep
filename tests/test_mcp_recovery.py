@@ -340,7 +340,7 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
 
     before = app.status(run_id=run_id)
     assert before["run"]["failure"]["code"] == "cleanup_uncertain"
-    assert "runner exited without writing a final status" in before["run"]["failure"]["remediation"]
+    assert "The runner ended without recording how" in before["run"]["failure"]["remediation"]
     assert "phasesweep mcp recover-run" in before["run"]["failure"]["remediation"]
 
     with pytest.raises(ExperimentBusyError, match="has a run that needs recovery"):
@@ -372,17 +372,10 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     unavailable = app.status(run_id=run_id)
     assert unavailable["result_source"] == "terminal_snapshot_unavailable"
     assert unavailable["run"]["failure"]["code"] == "result_snapshot_unavailable"
-    assert (
-        "runner exited without writing a final status"
-        in unavailable["run"]["failure"]["remediation"]
+    assert unavailable["run"]["failure"]["remediation"] == (
+        f"Run {run_id} ended before it recorded its results; its finished trials are kept, and a "
+        "new run of this experiment continues from them."
     )
-    assert "settled its process cleanup" in unavailable["run"]["failure"]["remediation"]
-    assert (
-        "Until then the operator can read them with `phasesweep status CONFIG --trials`."
-        in unavailable["run"]["failure"]["remediation"]
-    )
-    # Recovery left the agent's own next run as the only step.
-    assert unavailable["run"]["failure"]["actor"] == "agent"
     assert unavailable["run"]["failure"]["retryable"] is True
     assert unavailable["phases"][0]["trial_data_available"] is False
 
@@ -662,12 +655,9 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
         "code": "result_snapshot_unavailable",
         "stage": "cleanup",
         "retryable": True,
-        "actor": "agent",
         "remediation": (
-            "The runner ended with an earlier host boot, so no recover-run step is needed. "
-            "The run ended before it published a result snapshot; the trials it finished are "
-            "kept, and a new run of this experiment resumes from them. Until then the operator "
-            "can read them with `phasesweep status CONFIG --trials`."
+            f"Run {run_id} ended before it recorded its results; its finished trials are kept, "
+            "and a new run of this experiment continues from them."
         ),
     }
     for payload in (status, awaited):
@@ -693,10 +683,10 @@ def test_a_settled_cleanup_failure_leaves_the_next_run_to_the_agent(tmp_path: Pa
     write_unsafe_cleanup_status(
         store,
         run_id,
-        failure=cleanup_uncertain_payload([], run_id=run_id),
+        failure=cleanup_uncertain_payload(run_id),
         result_snapshot_state="failed",
     )
-    assert app.status(run_id=run_id)["run"]["failure"]["actor"] == "operator"
+    assert app.status(run_id=run_id)["run"]["failure"]["retryable"] is False
     # The record a confirmed recover-run leaves.
     private_atomic_write_text(
         store.cleanup_recovery_path(run_id),
@@ -713,11 +703,11 @@ def test_a_settled_cleanup_failure_leaves_the_next_run_to_the_agent(tmp_path: Pa
 
     failure = app.status(run_id=run_id)["run"]["failure"]
     assert failure["code"] == "result_snapshot_unavailable"
-    assert (failure["actor"], failure["retryable"]) == ("agent", True)
+    assert failure["retryable"] is True
     settled = failure["cause"]
     assert settled["code"] == "cleanup_uncertain"
-    assert "Operator recovery settled this run's process cleanup" in settled["remediation"]
-    assert (settled["actor"], settled["retryable"]) == ("agent", True)
+    assert "its processes are gone" in settled["remediation"]
+    assert settled["retryable"] is True
 
 
 def test_operator_recovery_refuses_engine_lock_contention_before_signalling(

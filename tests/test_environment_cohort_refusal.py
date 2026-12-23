@@ -457,7 +457,7 @@ def test_listing_the_variable_every_trial_missed_continues_the_study(
         caplog.clear()
         with pytest.raises(PhaseSweepError):
             run_experiment(experiment(n_trials, "DATASET", *listed))
-    assert "execution.inherit_env lists MY_DATA_SCALE, which is not set" in caplog.text
+    assert "execution.inherit_env lists `MY_DATA_SCALE`, which is not set" in caplog.text
 
     monkeypatch.setenv("MY_DATA_SCALE", "0.5")
     winners = run_experiment(experiment(4, "DATASET", "MY_DATA_SCALE"))
@@ -526,7 +526,7 @@ def test_listing_the_missed_variable_continues_past_a_trial_an_abort_kept_from_l
 
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("MY_DATA_SCALE", "0.5")
-    with monkeypatch.context() as ordered, pytest.raises(PhaseSweepError, match="aborted"):
+    with monkeypatch.context() as ordered, pytest.raises(PhaseSweepError, match="stopped after"):
         ordered.setattr(phase_ops, "_objective", objective_after)
         ordered.setattr(phase_ops, "prepare_trainer_input", prepare_after)
         run_experiment(experiment(2))
@@ -605,7 +605,7 @@ def test_a_finished_trainer_whose_result_was_refused_holds_the_study_to_its_envi
     trainer = write_constant_trainer(tmp_path, key="loss2", value=1)
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("DATASET", "a")
-    with pytest.raises(PhaseSweepError, match="No completed trials"):
+    with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(_one_cell(tmp_path, trainer, 1))
     monkeypatch.setenv("DATASET", "b")
 
@@ -640,7 +640,7 @@ def test_a_corrected_value_continues_a_phase_that_never_retries_its_failures(
 
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("DATASET", "wrong")
-    with pytest.raises(PhaseSweepError, match="No completed trials"):
+    with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(experiment(1))
     monkeypatch.setenv("DATASET", "right")
 
@@ -675,7 +675,7 @@ def test_a_failed_trial_whose_retry_ran_holds_no_later_launch(
 
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("DATASET", "a")
-    with pytest.raises(PhaseSweepError, match="No completed trials"):
+    with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(experiment(1, [1], ExecutionContext(inherit_env=["DATASET"])))
     fail.unlink()
     run_experiment(experiment(2, [1], ExecutionContext(passthrough_env=["DATASET"])))
@@ -710,7 +710,7 @@ def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("LATE_SCALE", "0.5")
     monkeypatch.setenv("DATASET", "a")
-    with pytest.raises(PhaseSweepError, match="No completed trials"):
+    with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(_one_cell(tmp_path, trainer, 1))
     monkeypatch.setenv("DATASET", "b")
 
@@ -724,9 +724,9 @@ def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
     assert (winner.trial_number, winner.metric) == (1, 0.5)
     assert first.user_attrs[TRIAL_DIR_ATTR] != retry.user_attrs[TRIAL_DIR_ATTR]
     assert (
-        "reruns trial 0 from step 0" in caplog.text
-        and 'under another trainer environment (added LATE_SCALE="0.5")' in caplog.text
-    )
+        "reruns trial 0 in a new directory: trial 0 trained there under another trainer "
+        'environment (added LATE_SCALE="0.5").'
+    ) in caplog.text
 
 
 @pytest.mark.integration
@@ -827,7 +827,7 @@ out.write_text(json.dumps({{"loss": 1, "history": history}}))
         assert time.monotonic() < deadline, "the trainer's exit was never recorded"
         time.sleep(0.05)
     assert ending["return_code"] in (-signal.SIGKILL, 128 + signal.SIGKILL)
-    with pytest.raises(NoFeasibleTrialError, match="already meet n_trials=1"):
+    with pytest.raises(NoFeasibleTrialError, match="its only trial failed"):
         run_experiment(first, dry_run=True)
     monkeypatch.setenv("DATASET", "b")
 
@@ -855,7 +855,7 @@ out.write_text(json.dumps({{"loss": 1, "history": history}}))
     )
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.delenv("DATASET", raising=False)
-    with pytest.raises(PhaseSweepError, match="No completed trials"):
+    with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(_one_cell(tmp_path, trainer, 1))
     monkeypatch.setenv("DATASET", "b")
 

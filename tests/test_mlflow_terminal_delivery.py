@@ -625,7 +625,6 @@ def test_mirror_failure_after_publication_keeps_the_result(tmp_path, monkeypatch
     assert set(report.winners) == {"depth", "rate"}
     # Only a worker that may still be running is cleanup evidence.
     assert report.cleanup_confirmed is (failure != "worker")
-    assert report.cleanup_error is (error if failure == "worker" else None)
     assert read_status(experiment)["published_generation_id"] == generation
     assert _recorded_generation(_generation_record_path(experiment, generation)).state == (
         "published"

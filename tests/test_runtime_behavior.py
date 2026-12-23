@@ -91,7 +91,6 @@ from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from phasesweep.runtime.remote_worker import WorkerPreparationError, run_worker
 from tests.conftest import (
     bounded_metric,
-    cli_refusal_text,
     make_experiment,
     make_trial_context,
     patch_rejected_trial_user_attr,
@@ -366,7 +365,8 @@ def test_parallel_abort_stamps_environment_before_stopping_a_queued_trial(tmp_pa
     previous = study.trials
     assert [_trial_run_state(trial) for trial in previous] == ["FAIL", "INTERRUPTED"]
     stopped = _parsed_trial_outcome(previous[1].user_attrs[TRIAL_OUTCOME_ATTR])
-    assert stopped is not None and "before this trial's trainer launched" in stopped.cause
+    assert stopped is not None
+    assert stopped.cause == "the phase stopped before this trial launched"
     for trial in previous:
         assert trial.user_attrs[TRAINER_ENV_DIGEST_ATTR]
         assert TRAINER_ENV_ATTR in trial.user_attrs
@@ -539,8 +539,12 @@ def test_persistent_outcome_write_failure_leaves_trial_running_until_recovery(
         TRIAL_OUTCOME_ATTR,
         "injected outcome write failure",
     )
-    with pytest.raises(StudyStorageUnavailableError, match="The trial stays RUNNING"):
+    with pytest.raises(StudyStorageUnavailableError) as unrecorded:
         run_experiment(exp)
+    assert str(unrecorded.value) == (
+        "Trial 0 of phase 'p' could not be recorded: injected outcome write failure. "
+        "The next run recovers it."
+    )
 
     trials = phase_trials(exp)
     assert [trial.state for trial in trials] == [optuna.trial.TrialState.RUNNING]
@@ -621,7 +625,7 @@ def test_tpe_feasibility_is_retained_in_stale_trial_recovery(
     )
     with monkeypatch.context() as interrupted:
         patch_rejected_trial_user_attr(interrupted, TRIAL_OUTCOME_ATTR, "outcome write stopped")
-        with pytest.raises(StudyStorageUnavailableError, match="The trial stays RUNNING"):
+        with pytest.raises(StudyStorageUnavailableError, match="The next run recovers it"):
             run_experiment(experiment)
 
     (stale,) = phase_trials(experiment)
@@ -641,22 +645,23 @@ def test_tpe_feasibility_is_retained_in_stale_trial_recovery(
         assert tuple(settled.system_attrs[_CONSTRAINTS_KEY]) == feasibility
 
 
-def _assert_settled_cleanup_abort(error: PhaseAbortRefusedError, target: int) -> None:
-    """Assert the CLI and the MCP word a confirmed cleanup abort alike: no streak, no recovery, a raised target.
+def _assert_cleanup_abort(error: PhaseAbortRefusedError, target: int, *, awaiting: bool) -> None:
+    """Assert the CLI and the MCP word a phase stopped for an unconfirmed cleanup alike.
 
-    :param PhaseAbortRefusedError error: The refusal of the phase whose cleanup is now confirmed.
-    :param int target: The target the phase aborted at.
+    :param PhaseAbortRefusedError error: The refusal of the phase.
+    :param int target: The target the phase stopped at.
+    :param bool awaiting: Whether the cleanup is still unconfirmed, so no target launches a trial.
     """
-    cli = cli_refusal_text(error)
-    mcp = terminal_failure_payload(error, run_id="r0", stage="preflight", cleanup_confirmed=True)
-    assert "aborted for unconfirmed trial cleanup, which is now confirmed" in cli
-    assert f"phases[p].n_trials above {target}" in cli
-    assert "for unconfirmed trial cleanup" in mcp["remediation"]
-    assert "that cleanup is now settled" in mcp["remediation"]
-    assert "`phases[p].n_trials` above the target it aborted at" in mcp["remediation"]
-    for text in (cli, mcp["remediation"]):
-        for wrong in ("recover-run", "streak", "max_consecutive_failures"):
-            assert wrong not in text, text
+    step = f" It runs again once phases[p].n_trials is at least {target + 1}."
+    assert str(error) == (
+        f"Phase 'p' stopped in an earlier run after 2 of {target} trials: a process group of "
+        f"trial 1 could not be confirmed gone.{'' if awaiting else step}"
+    )
+    assert error.remediation is None
+    failure = terminal_failure_payload(
+        error, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert failure["remediation"] == str(error)
 
 
 @pytest.mark.parametrize("cleanup_attr_persists", [True, False])
@@ -728,7 +733,7 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
         "phasesweep.engine.attempts.cleanup_stale_trial_process",
         lambda _identity, **_kwargs: cleanup_safe["value"],
     )
-    with pytest.raises(ProcessCleanupUncertainError, match="cleanup could not be confirmed"):
+    with pytest.raises(ProcessCleanupUncertainError, match="could not be confirmed gone"):
         run_experiment(_exp(2))
 
     study = optuna.load_study(
@@ -737,7 +742,7 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     record = _load_phase_policy_state(study, _exp(2)).abort
     assert record is not None
     assert record["policy"] == "unsafe_process_cleanup"
-    assert "cleanup could not be confirmed" in record["cause"]
+    assert record["cause"] == "a process group of trial 1 could not be confirmed gone"
     unsafe_trial = next(
         trial
         for trial in study.get_trials(deepcopy=False)
@@ -753,35 +758,20 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
         # launch without a cleanup verdict and only the recorded abort remains.
         assert list(_attempts_dir(_exp(2)).glob("*.json")) == []
         assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [unsafe_trial.number]
-        with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as settled:
+        with pytest.raises(PhaseAbortRefusedError) as settled:
             run_experiment(_exp(2))
-        _assert_settled_cleanup_abort(settled.value, 2)
+        _assert_cleanup_abort(settled.value, 2, awaiting=False)
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(_exp(3))
         return
     assert list(_attempts_dir(_exp(2)).glob("*.json"))
 
-    # A preview cannot confirm cleanup, so it names the recovery that retires the abort.
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as previewed:
-        run_experiment(_exp(2), dry_run=True)
-    message = cli_refusal_text(previewed.value)
-    assert "cleanup could not be confirmed" in message
-    assert "First confirm the cleanup:" in message
-    assert "phasesweep run" in message and "phasesweep mcp recover-run" in message
-    assert "Then raise phases[p].n_trials above 2" in message
-    awaiting = terminal_failure_payload(
-        previewed.value, run_id="r0", stage="preflight", cleanup_confirmed=True
-    )["remediation"]
-    assert awaiting.index("`recover-run`") < awaiting.index("`phases[p].n_trials`")
-    assert "streak" not in awaiting and "max_consecutive_failures" not in awaiting
-    # A preview of the larger target refuses the same way, as the live run below does,
-    # and asks only for the cleanup that target still waits on.
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as raised:
-        run_experiment(_exp(3), dry_run=True)
-    message = cli_refusal_text(raised.value)
-    assert "First confirm the cleanup:" in message
-    assert "phasesweep mcp recover-run" in message
-    assert "Then n_trials=3 retires the abort." in message
+    # A preview cannot confirm cleanup, so it names no target, at this one and at a larger one,
+    # which the live run below refuses too.
+    for target in (2, 3):
+        with pytest.raises(PhaseAbortRefusedError) as previewed:
+            run_experiment(_exp(target), dry_run=True)
+        _assert_cleanup_abort(previewed.value, 2, awaiting=True)
 
     # A larger target is not cleanup authority and launches no new trial.
     before = len(study.trials)
@@ -799,9 +789,9 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     cleanup_safe["value"] = True
     monkeypatch.setattr("phasesweep.engine.trial.run_supervised", real_run_supervised)
     # Once the preflight has confirmed cleanup, only the target is left to raise.
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as confirmed:
+    with pytest.raises(PhaseAbortRefusedError) as confirmed:
         run_experiment(_exp(2))
-    _assert_settled_cleanup_abort(confirmed.value, 2)
+    _assert_cleanup_abort(confirmed.value, 2, awaiting=False)
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(_exp(3))
 
@@ -851,7 +841,7 @@ def test_parallel_failure_threshold_uses_completion_order(tmp_path: Path) -> Non
         sampler={"type": "random", "seed": 7},
     )
 
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
+    with pytest.raises(NoFeasibleTrialError, match="stopped after"):
         run_experiment(exp)
 
     study = optuna.load_study(
@@ -873,7 +863,7 @@ def test_parallel_failure_threshold_uses_completion_order(tmp_path: Path) -> Non
     assert replayed.consecutive_failures == 0
     assert replayed.abort == record
 
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+    with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
         run_experiment(exp)
     assert not _last_successful_generation_path(exp).exists()
 
@@ -918,7 +908,7 @@ def test_metric_outside_bounds_is_complete_and_infeasible(tmp_path: Path) -> Non
         n_trials=6,
         max_consecutive_failures=2,
     )
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
+    with pytest.raises(NoFeasibleTrialError, match="All of them were outside the bounds"):
         run_experiment(always_out)
 
 

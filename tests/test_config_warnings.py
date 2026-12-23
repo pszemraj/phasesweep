@@ -383,9 +383,8 @@ def test_a_grid_child_that_cannot_recognize_its_parents_cell_warns(
     (warning,) = _cell_warnings(tmp_path, phases=phases)
 
     assert warning == (
-        "Phase 'b': search_space lr has no value in trainer_config or an inherited phase, "
-        f"so a grid cell at the trainer's default {_CELL_WARNING}; set lr in trainer_config "
-        "before the first trial."
+        "phases[b]: lr has no value in trainer_config, so a grid cell at the trainer's default "
+        f"{_CELL_WARNING}."
     )
 
 
@@ -406,9 +405,8 @@ def test_a_child_with_several_unset_keys_names_them_all(tmp_path: Path) -> None:
     (warning,) = _cell_warnings(tmp_path, phases=phases)
 
     assert warning == (
-        "Phase 'b': search_space lr, wd and bs have no value in trainer_config or an inherited "
-        f"phase, so a grid cell at the trainer's defaults {_CELL_WARNING}; set lr, wd and bs in "
-        "trainer_config before the first trial."
+        "phases[b]: lr, wd and bs have no value in trainer_config, so a grid cell at the "
+        f"trainer's defaults {_CELL_WARNING}."
     )
 
 

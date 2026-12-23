@@ -40,7 +40,7 @@ def _markers() -> list[Path]:
 def test_a_second_sweep_is_refused_by_default_and_names_the_running_experiment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A run beside another sweep refuses before any trial, exits 75 and gives both ways out."""
+    """A run beside another sweep refuses before any trial, exits 75 and names that sweep and the setting that refuses."""
     trainer = write_constant_trainer(tmp_path)
     running = make_experiment(experiment="running", workdir=str(tmp_path / "a"))
     second = make_experiment(persistent=tmp_path / "b", trainer=trainer, n_trials=1)
@@ -52,15 +52,11 @@ def test_a_second_sweep_is_refused_by_default_and_names_the_running_experiment(
         assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 75
 
     assert str(refused.value) == (
-        "Another sweep is running on this machine (experiment 'running'); two sweeps compete "
-        "for the same GPUs and memory."
+        "Another sweep is running on this machine (experiment 'running'), and this config's "
+        "allow_concurrent_sweeps is false."
     )
-    assert refused.value.remediation == (
-        "Wait for it to finish, or set `allow_concurrent_sweeps: true` in this config."
-    )
-    err = " ".join(capsys.readouterr().err.split())
-    assert "Another sweep is running on this machine (experiment 'running')" in err
-    assert "fix: Wait for it to finish, or set `allow_concurrent_sweeps: true`" in err
+    assert refused.value.remediation is None
+    assert str(refused.value) in " ".join(capsys.readouterr().err.split())
     assert not (tmp_path / "b" / "studies.journal").exists()
     assert _markers() == []
 
@@ -104,7 +100,7 @@ def test_reads_and_previews_are_never_refused_and_previews_name_the_refusal(
             assert result.exit_code == 0, result.output
             text = " ".join(result.output.split())
             assert "a launch would be refused: Another sweep is running on this machine" in text
-            assert "fix: Wait for it to finish" in text
+            assert "this config's allow_concurrent_sweeps is false" in text
         opted_in = write_experiment_config(
             tmp_path / "opted.yaml", finished.model_copy(update={"allow_concurrent_sweeps": True})
         )

@@ -155,12 +155,13 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
         capsys.readouterr().err,
         run_log_text(experiment),
     ):
-        assert "RuntimeError: injected trial write fault" in diagnostic
+        recorded = "Trial 0 of phase 'p' could not be recorded: injected trial write fault."
         if persistent:
-            assert "the next run recovers it" in diagnostic
+            assert f"{recorded} The next run recovers it." in " ".join(diagnostic.split())
         else:
-            assert "The trial result was lost" in diagnostic
-            # Only the trial's start line may claim it is running.
+            assert f"{recorded} Its result is lost." in " ".join(diagnostic.split())
+            # The trial's start line names RUNNING, and the reconciliation that settles it names
+            # the state it left; nothing else may claim it is still running.
             assert all(
                 "RUNNING" not in line
                 for line in diagnostic.splitlines()
@@ -324,8 +325,7 @@ def test_failed_trials_carry_their_stderr_cause_and_the_hint_only_for_the_enviro
     hints = [line for line in log_path.read_text().splitlines() if "execution.inherit_env" in line]
     first_import_failure = min(number for number, x in x_by_trial.items() if x in {2, 3})
     assert len(hints) == 1
-    assert f"[p/trial_{first_import_failure}] the trainer exited with code 1. From the" in hints[0]
-    assert "No module named 'm" in hints[0]
+    assert f"[p/trial_{first_import_failure}] the trainer received only " in hints[0]
 
 
 @pytest.mark.integration
@@ -399,8 +399,10 @@ def test_cli_verbose_deepens_run_log_and_leaves_the_console_alone(
 
 
 @pytest.mark.parametrize("n_jobs", [1, 2])
-def test_run_log_reports_abort_after_its_triggering_trial(tmp_path: Path, n_jobs: int) -> None:
-    """The abort stays in its triggering outcome, and the log says that the phase stopped after that trial's progress line."""
+def test_the_error_that_ends_a_phase_gives_the_cause_its_triggering_trial_recorded(
+    tmp_path: Path, n_jobs: int
+) -> None:
+    """One trial's outcome holds the record that stopped the phase, and the error quotes its cause."""
     experiment = make_experiment(
         persistent=tmp_path,
         trial_command="false {overrides}",
@@ -410,22 +412,13 @@ def test_run_log_reports_abort_after_its_triggering_trial(tmp_path: Path, n_jobs
         search_space={"x": IntParam(type="int", low=0, high=2)},
     )
 
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
+    with pytest.raises(NoFeasibleTrialError) as stopped:
         run_experiment(experiment)
 
-    study = phase_study(experiment)
-    triggering = next(
-        trial for trial in study.trials if "abort" in trial.user_attrs[TRIAL_OUTCOME_ATTR]
-    )
-    abort = triggering.user_attrs[TRIAL_OUTCOME_ATTR]["abort"]
-    lines = run_log_text(experiment).splitlines()
-    abort_lines = [index for index, line in enumerate(lines) if "phase=p STOPPED:" in line]
-    trial_index = next(
-        index for index, line in enumerate(lines) if f" p  trial {triggering.number}  " in line
-    )
-    assert len(abort_lines) == 1
-    assert trial_index < abort_lines[0]
-    assert abort["cause"] in lines[abort_lines[0]]
+    outcomes = [trial.user_attrs[TRIAL_OUTCOME_ATTR] for trial in phase_study(experiment).trials]
+    (abort,) = [outcome["abort"] for outcome in outcomes if "abort" in outcome]
+    assert abort["cause"] == "1 trial failed or was outside the bounds (max_consecutive_failures=1)"
+    assert f"trials: {abort['cause']}. " in str(stopped.value)
 
 
 def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
@@ -498,4 +491,4 @@ def test_only_a_retry_in_the_trials_directory_warns_about_the_runs_it_continues(
 
     progress._log_reruns(experiment, phase, study, [1], identity=identity)
 
-    assert ("in an earlier attempt's directory" in caplog.text) is same_environment
+    assert ("trial 1 covers only its rerun" in caplog.text) is same_environment

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import TypeAlias
 
 import optuna
@@ -25,33 +24,15 @@ from phasesweep.engine.fingerprints import (
     _verify_recorded_identity,
 )
 from phasesweep.engine.ledger import phase_studies_for
-from phasesweep.engine.optuna import _trial_target, study_named
-from phasesweep.engine.selection import (
-    _no_feasible_remedy,
-    _phase_refusal,
-    accepted_partial,
-    rank_study,
-)
-from phasesweep.engine.state import _finished_trials, _recorded_identity
+from phasesweep.engine.optuna import study_named
+from phasesweep.engine.selection import _phase_refusal, accepted_partial
+from phasesweep.engine.state import _recorded_identity
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _validate_recorded_adoption_target,
 )
-from phasesweep.errors import (
-    PERSISTENT_STUDY_KEEPS_TRIALS,
-    START_AGAIN_STEP,
-    ProcessCleanupUncertainError,
-)
+from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.runtime.terminal import and_list
-
-
-@dataclass(frozen=True)
-class UnpublishedWinnerStep:
-    """How a retained winner gets published: the recorded cause when one blocks it, then the fix."""
-
-    cause: str | None
-    fix: str
-
 
 PhaseRefusal: TypeAlias = (
     PhaseAbortRefusedError
@@ -184,31 +165,3 @@ def _phase_refusals(
         if refusal is not None:
             refusals[phase.name] = refusal
     return refusals
-
-
-def unpublished_winner_step(
-    experiment: Experiment, studies: Mapping[str, optuna.Study]
-) -> UnpublishedWinnerStep:
-    """Give one publication remedy from a phase without a feasible winner, for an idle experiment.
-
-    :param Experiment experiment: Current config.
-    :param Mapping[str, optuna.Study] studies: Addressed studies by phase name.
-    :return UnpublishedWinnerStep: The recorded cause and remedy, or the rerun instruction.
-    """
-    if not experiment.persistent:
-        return UnpublishedWinnerStep(None, START_AGAIN_STEP)
-    for phase in experiment.phases:
-        study = studies.get(phase.name)
-        if study is None:
-            continue
-        trials = study.get_trials(deepcopy=False)
-        if len(_finished_trials(trials)) < _trial_target(phase, trials):
-            continue
-        if not rank_study(study, experiment, phase).members:
-            return UnpublishedWinnerStep(
-                f"Phase {phase.name!r} has no feasible winner.",
-                _no_feasible_remedy(experiment, trials, phase),
-            )
-    return UnpublishedWinnerStep(
-        None, f"Rerun the same config to resume and publish; {PERSISTENT_STUDY_KEEPS_TRIALS}."
-    )

@@ -1,11 +1,12 @@
 """Raised persistent grid and seeded random repeat targets retry failed draws without repeating completed ones.
 
-Recovery messages name the target that retries every failed cell, and a winner chosen while
-some cell failed, says so through its survivorship check.
+A phase that stopped or has no winner names the lowest target that launches trials again, and a
+winner chosen while some cell failed says so through its survivorship check.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import signal
 from pathlib import Path
@@ -27,7 +28,6 @@ from phasesweep.config.search import (
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
-    PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
     ReplayWithoutFeasibleTrialError,
 )
@@ -35,12 +35,7 @@ from phasesweep.engine.optuna import _trial_run_state, _trial_target
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
-from phasesweep.errors import (
-    REJUDGE_BOUNDS_STEP,
-    PhaseSweepError,
-    grown_grid_step,
-    new_configuration_step,
-)
+from phasesweep.errors import PhaseSweepError
 from phasesweep.mcp.failures import terminal_failure_payload
 from tests.conftest import (
     bounded_metric,
@@ -91,7 +86,10 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
     if repeats:
         with pytest.raises(NoFeasibleTrialError) as refused:
             run_experiment(original)
-        assert "raise phases[p].n_trials from 2 to 3" in str(refused.value.remediation)
+        assert str(refused.value) == (
+            "Phase 'p' has no winner: no repeat group is complete; each needs all 2 trials inside "
+            "the bounds. It runs again once phases[p].n_trials is at least 3."
+        )
     else:
         assert run_experiment(original)["p"].metric == 1.0
     assert len(calls.read_text().splitlines()) == 2
@@ -109,87 +107,80 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "open_slot", [None, "undrawn", "failed"], ids=["measured", "undrawn", "failed"]
+    ("shape", "script", "limit", "configured", "named"),
+    [
+        pytest.param({}, "FF", 9, 2, 3, id="failed-grid"),
+        pytest.param({"high": 3}, "FF", 2, 3, 4, id="failed-grid-streak"),
+        pytest.param({}, "FI", 9, 2, 3, id="grid-one-cell-failed"),
+        pytest.param({}, "IF", 2, 2, 3, id="mixed-streak"),
+        pytest.param({"high": 3, "allow_partial_grid": True}, "II", 9, 2, 3, id="cell-never-drawn"),
+        pytest.param({"space": False}, "F", 9, 1, 2, id="fixed-configuration"),
+        pytest.param({"sampler": "tpe"}, "II", 9, 2, 3, id="tpe"),
+        pytest.param({"sampler": "tpe"}, "FF", 2, 5, 6, id="tpe-streak"),
+        pytest.param({"sampler": "random", "repeats": 3}, "F", 1, 6, 7, id="failed-member"),
+        # Nothing is left to retry, so 7 and 8 fill no new group of three and launch nothing.
+        pytest.param({"sampler": "random", "repeats": 3}, "IIIIII", 9, 6, 9, id="next-group"),
+    ],
 )
-def test_replayed_infeasible_grid_advises_only_available_work(
+def test_the_target_a_phase_without_a_winner_names_is_the_lowest_that_launches(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    open_slot: str | None,
+    shape: dict[str, object],
+    script: str,
+    limit: int,
+    configured: int,
+    named: int,
 ) -> None:
-    """A fully measured grid can only rejudge bounds or change its space, while a grid with work left can use a higher target."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=int(open_slot == "failed"), value=2.0)
-    cells = 3 if open_slot == "undrawn" else 2
-    base = _grid(tmp_path, trainer, cells, cells=cells, metric=bounded_metric(max=1.0))
-    phase = base.phases[0].model_copy(
-        update={
-            "n_trials": 2,
-            "allow_partial_grid": open_slot == "undrawn",
-            "max_consecutive_failures": 4,
-        }
-    )
-    original = base.model_copy(update={"phases": [phase]})
-    initial_error = PhaseTrialsFailedError if open_slot == "failed" else PhaseTrialsInfeasibleError
-    with pytest.raises(initial_error, match="No completed trials in phase"):
-        run_experiment(original)
+    """The live text, the refusal of the next run and MCP all name one ``n_trials``: a run at it launches trials, and a run at any lower target launches none and names it again."""
+    trainer, calls = _scripted_trainer(tmp_path, script)
 
-    with pytest.raises(ReplayWithoutFeasibleTrialError, match="launched no trial") as replay:
-        run_experiment(original)
-    assert len(calls.read_text().splitlines()) == 2
-    payload = terminal_failure_payload(
-        replay.value, run_id="replay", stage="preflight", cleanup_confirmed=True
-    )
-    assert payload["code"] == "replay_without_feasible_trial"
-    mcp_remedy = str(payload["remediation"])
+    def run_at(target: int) -> None:
+        run_experiment(_shaped(tmp_path, trainer, target, limit=limit, **shape))
 
-    raised = original.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 3})]})
-    if open_slot is not None:
-        assert "raise `phases[p].n_trials`" in mcp_remedy
-        with pytest.raises(NoFeasibleTrialError, match="No completed trials in phase"):
-            run_experiment(raised)
-        assert len(calls.read_text().splitlines()) == 3
-        last = phase_trials(raised)[-1]
-        assert last.user_attrs.get(RERUN_OF_ATTR) == (0 if open_slot == "failed" else None)
-        return
+    sentence = f" It runs again once phases[p].n_trials is at least {named}."
+    with pytest.raises(NoFeasibleTrialError) as live:
+        run_at(configured)
+    assert str(live.value).endswith(sentence), live.value
+    launched = len(calls.read_text().splitlines())
+    assert launched == len(script)
 
-    with pytest.raises(ReplayWithoutFeasibleTrialError, match="launched no trial"):
-        run_experiment(raised)
-    assert len(calls.read_text().splitlines()) == 2
-    config = write_experiment_config(tmp_path / "experiment.yaml", original)
-    capsys.readouterr()
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) != 0
-    cli_error = capsys.readouterr().err
-    assert "launched no trial" in cli_error
-    assert len(calls.read_text().splitlines()) == 2
+    for target in range(configured, named):
+        with pytest.raises((PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError)) as refused:
+            run_at(target)
+        assert len(calls.read_text().splitlines()) == launched, target
+        for error in (live.value, refused.value):
+            assert error.remediation is None
+            assert str(error).endswith(sentence), error
+            assert _mcp_remedy(error) == str(error)
 
-    # A raised target alone ran nothing above; it runs only the cells added values make.
-    assert "so more trials run" not in mcp_remedy
-    assert "add values to the search space and raise `phases[p].n_trials`" in mcp_remedy
-    assert grown_grid_step("phases[p].n_trials") in cli_error
-    for remedy in (cli_error, mcp_remedy):
-        assert "metric.max" in remedy
-        assert "search space" in remedy
-    runtime = (Path(__file__).parents[1] / "docs" / "runtime.md").read_text(encoding="utf-8")
-    assert grown_grid_step("`n_trials`") in runtime
+    with contextlib.suppress(NoFeasibleTrialError):
+        run_at(named)
+    assert len(calls.read_text().splitlines()) > launched
 
 
 @pytest.mark.integration
-def test_an_exhausted_grid_streak_names_the_target_that_covers_added_cells(tmp_path: Path) -> None:
-    """A streak that measured every cell out of bounds advises added values with the target that covers them, which the grown grid needs and the abort's retirement accepts, and that step runs the new cell."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=0, value=2.0)
-    metric = bounded_metric(max=1.0)
-    with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
-        run_experiment(_grid(tmp_path, trainer, 2, metric=metric))
-    remedy = str(aborted.value.remediation)
-    assert aborted.value.exhausted_target == "grid"
-    assert remedy.endswith(
-        f"Every cell was measured and none is feasible, so correct the bounds, or "
-        f"{grown_grid_step('phases[p].n_trials')}."
-    ), remedy
+@pytest.mark.parametrize("limit", [2, 9], ids=["streak", "target-met"])
+def test_a_fully_measured_grid_names_no_target_and_a_corrected_bound_settles_it(
+    tmp_path: Path, limit: int
+) -> None:
+    """No raised target runs a cell of a grid measured in full, so the text says what a corrected bound does, and that bound publishes without a launch. A cell added to the grid is still trained."""
+    trainer, calls = _scripted_trainer(tmp_path, "II")
+
+    def attempt(target: int, *, high: int = 2, metric_max: float = 1.0) -> Experiment:
+        return _shaped(tmp_path, trainer, target, limit=limit, high=high, metric_max=metric_max)
+
+    with pytest.raises(PhaseTrialsInfeasibleError) as live:
+        run_experiment(attempt(2))
+    for target in (2, 3, 9):
+        with pytest.raises((PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError)) as refused:
+            run_experiment(attempt(target))
+        for error in (live.value, refused.value):
+            assert str(error).endswith("corrected bound judges them again without retraining.")
+            assert "n_trials" not in str(error)
     assert len(calls.read_text().splitlines()) == 2
 
-    with pytest.raises(PhaseTrialsInfeasibleError, match="No completed trials in phase"):
-        run_experiment(_grid(tmp_path, trainer, 3, cells=3, metric=metric))
+    assert run_experiment(attempt(2, metric_max=1000.0))["p"].metric == 100.0
+    assert len(calls.read_text().splitlines()) == 2
+    assert run_experiment(attempt(3, high=3))["p"].metric == 0.5
     assert len(calls.read_text().splitlines()) == 3
 
 
@@ -264,11 +255,8 @@ def _seeded_random(
 def test_seeded_random_retries_a_failed_repeat_member_in_its_group(tmp_path: Path) -> None:
     """A seeded random target one above its whole group retries the failed member in its slot and draws nothing new."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=1)
-    with pytest.raises(NoFeasibleTrialError) as refused:
+    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials is at least 4\.$"):
         run_experiment(_seeded_random(tmp_path, trainer, 3))
-    assert "raise phases[p].n_trials from 3 to 4 and rerun to retry its 1 failed member." in str(
-        refused.value.remediation
-    )
 
     raised = _seeded_random(tmp_path, trainer, 4)
     winner = run_experiment(raised)["p"]
@@ -501,7 +489,7 @@ def test_fixed_seeded_random_preview_bounds_retries_by_the_failure_limit(
 
 @pytest.mark.integration
 def test_seeded_random_remainder_does_not_retire_an_abort_it_cannot_follow(tmp_path: Path) -> None:
-    """A raise below a whole group, with no failed member to retry, leaves an infeasible-streak abort standing with its own advice."""
+    """A raise below a whole group, with no failed member to retry, leaves an infeasible-streak abort standing with its own text."""
     trainer = write_trainer(tmp_path / "trainer.py", 'print("x=100.0")')
 
     def experiment(target: int) -> Experiment:
@@ -522,7 +510,7 @@ def test_seeded_random_remainder_does_not_retire_an_abort_it_cannot_follow(tmp_p
     with pytest.raises(PhaseAbortRefusedError) as refused:
         run_experiment(experiment(7))
 
-    _assert_rejudge_remedy(str(refused.value.remediation))
+    assert str(refused.value).endswith(_ALL_OUTSIDE)
 
 
 def _scripted_trainer(tmp_path: Path, script: str) -> tuple[Path, Path]:
@@ -547,25 +535,29 @@ def _scripted_trainer(tmp_path: Path, script: str) -> tuple[Path, Path]:
     return trainer, calls
 
 
-def _group_experiment(
+def _shaped(
     tmp_path: Path,
     trainer: Path,
     target: int,
     *,
     limit: int,
-    sampler: Literal["random", "grid"] = "random",
+    sampler: Literal["random", "grid", "tpe"] = "grid",
+    high: int = 2,
     space: bool = True,
+    repeats: int = 0,
+    allow_partial_grid: bool = False,
     metric_max: float = 1.0,
 ) -> Experiment:
-    """Build a persistent phase of three-member repeat groups over ``x``, or over one fixed configuration without ``space``."""
+    """Build a persistent phase over ``x`` from 1 to ``high``, or over one fixed configuration without ``space``, in groups of ``repeats`` members when given."""
     phase = Phase(
         name="p",
         n_trials=target,
         max_consecutive_failures=limit,
         sampler=Sampler(type=sampler, seed=0),
-        search_space={"x": IntParam(type="int", low=1, high=9)} if space else {},
+        search_space={"x": IntParam(type="int", low=1, high=high)} if space else {},
         fixed_overrides={} if space else {"x": 1},
-        repeats=Repeats(key="seed", values=[1, 2, 3]),
+        repeats=Repeats(key="seed", values=list(range(1, repeats + 1))) if repeats else None,
+        allow_partial_grid=allow_partial_grid,
     )
     return make_experiment(
         persistent=tmp_path, trainer=trainer, phases=[phase], metric=bounded_metric(max=metric_max)
@@ -579,124 +571,62 @@ def _mcp_remedy(error: PhaseSweepError) -> str:
 
 
 @pytest.mark.integration
-def test_seeded_random_with_nothing_left_advises_the_target_that_draws_the_next_group(
-    tmp_path: Path,
-) -> None:
-    """An infeasible streak that covers every group of the target advises raising n_trials to the next whole group, never "nothing is left", and that raise draws exactly one more group."""
-    trainer, calls = _scripted_trainer(tmp_path, "IIIIII")
-    step = "Otherwise, raise phases[p].n_trials from 6 to 9 and rerun to draw a new group of 3 members."
-    with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
-        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=6))
-    with pytest.raises(PhaseAbortRefusedError) as refused:
-        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=6))
-    for error in (aborted.value, refused.value):
-        remedy = str(error.remediation)
-        _assert_rejudge_remedy(remedy)
-        assert remedy.endswith(step)
-        assert error.exhausted_target is None
-        # The MCP names only the raise that retires the abort, at the CLI's value: the limit
-        # runs nothing here, and a raise short of the next group only adds lapsing headroom.
-        mcp = _mcp_remedy(error)
-        assert error.raised_n_trials == 9
-        assert "raise `phases[p].n_trials` to 9" in mcp, mcp
-        assert "max_consecutive_failures" not in mcp, mcp
-    assert len(calls.read_text().splitlines()) == 6
-
-    assert run_experiment(_group_experiment(tmp_path, trainer, 9, limit=6))["p"].metric == 0.5
-    assert len(calls.read_text().splitlines()) == 9
-
-
-@pytest.mark.integration
-def test_seeded_random_streak_with_trials_left_advises_the_failure_limit(tmp_path: Path) -> None:
-    """A streak that trips with trials still left under the target advises the failure limit, not a raised target, and that limit runs exactly those trials."""
+def test_raised_failure_limit_runs_the_members_a_streak_left_unrun(tmp_path: Path) -> None:
+    """A streak outside the bounds that trips with trials still left stops at that count, and a higher limit runs exactly those trials."""
     trainer, calls = _scripted_trainer(tmp_path, "III")
+
+    def attempt(limit: int) -> Experiment:
+        return _shaped(tmp_path, trainer, 6, limit=limit, sampler="random", high=9, repeats=3)
+
     with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
-        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=3))
-    remedy = str(aborted.value.remediation)
-    assert remedy.endswith(
-        "Otherwise, raise phases[p].max_consecutive_failures above 3 and rerun to run the 3 "
-        "trials still left."
+        run_experiment(attempt(3))
+    assert str(aborted.value) == (
+        "Phase 'p' stopped after 3 of 6 trials: 3 consecutive trials failed or were outside the "
+        f"bounds (max_consecutive_failures=3). {_ALL_OUTSIDE}"
     )
-    assert "n_trials from" not in remedy
-    mcp = _mcp_remedy(aborted.value)
-    assert "`phases[p].max_consecutive_failures`" in mcp
-    assert "n_trials" not in mcp, mcp
     assert len(calls.read_text().splitlines()) == 3
 
-    assert run_experiment(_group_experiment(tmp_path, trainer, 6, limit=4))["p"].metric == 0.5
+    assert run_experiment(attempt(4))["p"].metric == 0.5
     assert len(calls.read_text().splitlines()) == 6
-
-
-@pytest.mark.integration
-def test_seeded_random_retry_advice_counts_members_not_cells(tmp_path: Path) -> None:
-    """A failed first member's advice counts its retry and the rest of its draws as members, and the raise it names runs exactly those."""
-    trainer, calls = _scripted_trainer(tmp_path, "F")
-    step = (
-        "Fix the failure, then raise phases[p].n_trials from 6 to 7 and rerun to retry its 1 "
-        "failed member and run its 5 remaining members."
-    )
-    with pytest.raises(PhaseTrialsFailedError) as aborted:
-        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=1))
-    with pytest.raises(PhaseAbortRefusedError) as refused:
-        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=1))
-    for error in (aborted.value, refused.value):
-        assert str(error.remediation) == step
-    assert len(calls.read_text().splitlines()) == 1
-
-    assert run_experiment(_group_experiment(tmp_path, trainer, 7, limit=1))["p"].metric == 0.5
-    assert len(calls.read_text().splitlines()) == 7
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["random", "grid"])
-def test_measured_infeasible_repeat_audit_advises_its_fixed_configuration(
+def test_a_measured_repeat_group_of_one_configuration_names_no_target(
     tmp_path: Path, sampler: Literal["random", "grid"]
 ) -> None:
-    """A repeat group over an empty search space, measured in full and infeasible, names fixed_overrides and no search space, and no raised target runs anything; a corrected bound re-judges it without a launch."""
+    """A repeat group over an empty search space, measured in full outside the bounds, is never trained again: no raised target runs anything, and a corrected bound judges it without a launch."""
     trainer, calls = _scripted_trainer(tmp_path, "III")
-    fixed = (
-        "Its configuration was measured and is not feasible, so correct the bounds, or "
-        f"{new_configuration_step('name')}."
-    )
+
+    def attempt(target: int, *, metric_max: float = 1.0) -> Experiment:
+        return _shaped(
+            tmp_path,
+            trainer,
+            target,
+            limit=3,
+            sampler=sampler,
+            space=False,
+            repeats=3,
+            metric_max=metric_max,
+        )
+
     with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
-        run_experiment(
-            _group_experiment(tmp_path, trainer, 3, limit=3, sampler=sampler, space=False)
-        )
-    with pytest.raises(PhaseAbortRefusedError) as refused:
-        run_experiment(
-            _group_experiment(tmp_path, trainer, 3, limit=3, sampler=sampler, space=False)
-        )
-    for error in (aborted.value, refused.value):
-        remedy = str(error.remediation)
-        _assert_rejudge_remedy(remedy)
-        assert remedy.endswith(fixed)
-        assert "search space" not in remedy
-        assert error.exhausted_target == "fixed"
-        assert "raise" not in _mcp_remedy(error)
+        run_experiment(attempt(3))
+    assert str(aborted.value).endswith(_ALL_OUTSIDE)
+    for target in (3, 6):
+        with pytest.raises(PhaseAbortRefusedError) as refused:
+            run_experiment(attempt(target))
+        assert str(refused.value).endswith(_ALL_OUTSIDE)
     assert len(calls.read_text().splitlines()) == 3
 
-    with pytest.raises(PhaseSweepError):
-        run_experiment(
-            _group_experiment(tmp_path, trainer, 6, limit=3, sampler=sampler, space=False)
-        )
-    assert len(calls.read_text().splitlines()) == 3
-    rejudged = _group_experiment(
-        tmp_path, trainer, 3, limit=3, sampler=sampler, space=False, metric_max=1000.0
-    )
-    assert run_experiment(rejudged)["p"].metric == 100.0
+    assert run_experiment(attempt(3, metric_max=1000.0))["p"].metric == 100.0
     assert len(calls.read_text().splitlines()) == 3
 
 
-def _assert_advises_limit(message: str, above: int, left: int) -> None:
-    """Assert the message tells the operator to raise phase ``p``'s failure limit."""
-    assert f"phases[p].max_consecutive_failures above {above}" in message
-    assert f"run the {left} trials still left" in message
-
-
-def _assert_rejudge_remedy(message: str) -> None:
-    """Assert the message says a corrected bound re-judges the recorded trials, and never sends an infeasible streak to a fresh study."""
-    assert REJUDGE_BOUNDS_STEP in message
-    assert "new `experiment` name" not in message
+#: What closes the text of a phase stopped by a streak whose trials were all measured.
+_ALL_OUTSIDE = (
+    "All of them were outside the bounds; a corrected bound judges them again without retraining."
+)
 
 
 def _write_cell_trainer(tmp_path: Path) -> tuple[Path, Path]:
@@ -762,11 +692,11 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
 
     assert invoke_cli_boundary(["run", str(config(2))], monkeypatch) != 0
     aborted = capsys.readouterr().err
-    assert "2 consecutive failed/infeasible trials reached max_consecutive_failures=2" in aborted
-    _assert_advises_limit(aborted, 2, 2)
-    # The target retries nothing: both measured cells are closed.
-    assert "n_trials from" not in aborted
-    _assert_rejudge_remedy(aborted)
+    cause = (
+        "after 2 of 4 trials: 2 consecutive trials failed or were outside the bounds "
+        f"(max_consecutive_failures=2). {_ALL_OUTSIDE}"
+    )
+    assert f"Phase 'p' stopped {cause}" in aborted
     measured = ran()
     assert sorted(measured) == ["3", "4"]
 
@@ -775,8 +705,7 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
         for argv in (["run"], ["run", "--dry-run"]):
             assert invoke_cli_boundary([*argv, str(config(limit))], monkeypatch) != 0
             refused = capsys.readouterr().err
-            assert "previously aborted" in refused
-            _assert_advises_limit(refused, 2, 2)
+            assert f"Phase 'p' stopped in an earlier run {cause}" in refused
     assert ran() == measured
 
     # The dry run predicts the recovery: it launches the two unrun cells, and writes nothing.

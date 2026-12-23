@@ -223,9 +223,7 @@ def test_terminal_cleanup_failure_precedes_the_cancellation_marker(
         stage="execution",
         cleanup_confirmed=False,
     )
-    store.mark_cleanup_uncertain(
-        handle, failure=cleanup_uncertain_payload([], run_id=handle.run_id)
-    )
+    store.mark_cleanup_uncertain(handle, failure=cleanup_uncertain_payload(handle.run_id))
     write_unsafe_cleanup_status(store, handle.run_id, failure=specific)
     if unobservable:
         monkeypatch.setattr(store, "runner_view", lambda _handle: RunnerView("unobservable"))

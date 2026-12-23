@@ -389,7 +389,7 @@ def test_lock_dir_names_a_dangling_component_in_previews_and_creation(
     assert result.exit_code == 2
     assert detail in " ".join(result.output.split())
     app, _registry, store = make_mcp_app(catalog)
-    with pytest.raises(McpToolError, match="lock directory is missing or not writable"):
+    with pytest.raises(McpToolError, match="cannot write PhaseSweep's lock directory"):
         app.launch("exp")
     assert store.launch_inventory()[0] == []
     assert not (dangling.parent / "unmounted-volume").exists()

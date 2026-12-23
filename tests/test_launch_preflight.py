@@ -306,16 +306,14 @@ def test_unset_listed_names_skips_a_set_name_and_a_tracker_composed_name(
             UnsetListedNames((), ("HF_TOKEN",)),
             "launch",
             "execution.passthrough_env lists `HF_TOKEN`, which is not set where phasesweep is "
-            "launched, so the trainer starts without it; set it there, or remove the name if "
-            "the trainer does not need it.",
+            "launched, so the trainer starts without it.",
             id="one-passthrough-name",
         ),
         pytest.param(
             UnsetListedNames(("A", "B", "C"), ()),
             "launch",
             "execution.inherit_env lists `A`, `B` and `C`, which are not set where phasesweep "
-            "is launched, so the trainer starts without them; set them there, or remove the "
-            "names if the trainer does not need them.",
+            "is launched, so the trainer starts without them.",
             id="three-inherit-names",
         ),
         pytest.param(
@@ -323,8 +321,7 @@ def test_unset_listed_names_skips_a_set_name_and_a_tracker_composed_name(
             "mcp",
             "execution.inherit_env lists `A` and execution.passthrough_env lists `B`, which "
             "are not set in the environment the MCP server runs trials with, so the trainer "
-            "starts without them; set them in the client's server entry, or remove the names "
-            "if the trainer does not need them.",
+            "starts without them.",
             id="both-keys-under-mcp",
         ),
     ],
@@ -359,8 +356,7 @@ def _unset_token_experiment(tmp_path: Path) -> Experiment:
 
 _TOKEN_SENTENCE = (
     f"execution.passthrough_env lists `{_TOKEN}`, which is not set where phasesweep is "
-    "launched, so the trainer starts without it; set it there, or remove the name if the "
-    "trainer does not need it."
+    "launched, so the trainer starts without it."
 )
 
 

@@ -308,7 +308,7 @@ def test_phase_deadline_interrupts_a_trial_that_reruns_once_the_phase_continues(
     refused = harness.experiment("refused", phase)
     (harness.gate / "hold-1").touch()
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=reached)
-    with pytest.raises(TimeoutError, match=r"after 1/3 finished trials \(1 completed\)"):
+    with pytest.raises(TimeoutError, match="after 1 of 3 trials"):
         run_experiment(refused)
     assert killed_while_training(cut)
     harness.release()

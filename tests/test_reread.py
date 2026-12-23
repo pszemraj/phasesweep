@@ -120,7 +120,7 @@ def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(
     """Every trial failed at extraction under a typo; the corrected key completes them all unlaunched, and the dry run says so instead of a refusal over evidence no reading has recorded yet."""
     trainer, launches = _counting_trainer(tmp_path)
     typo = _experiment(tmp_path, trainer, _metric("los"))
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(typo)
     assert _launches(launches) == 3
 
@@ -241,7 +241,7 @@ def test_reread_keeps_a_repeat_measurement_before_an_unsuccessful_retry(tmp_path
     )
     retry = phase.model_copy(update={"n_trials": 3})
     for planned in (phase, retry):
-        with pytest.raises(NoFeasibleTrialError, match="No complete repeat group"):
+        with pytest.raises(NoFeasibleTrialError, match="has no winner"):
             run_experiment(_experiment(tmp_path, trainer, _metric("typo"), phases=[planned]))
     regex = Metric(
         extractor=LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>[0-9.]+)")
@@ -270,11 +270,11 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     """
     trainer, launches = _counting_trainer(tmp_path)
     typo = _experiment(tmp_path, trainer, _metric("los"))
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(typo)
     phase = _phases()[0]
     retry = phase.model_copy(update={"n_trials": 6})
-    with pytest.raises(NoFeasibleTrialError, match="5 consecutive failed/infeasible trials"):
+    with pytest.raises(NoFeasibleTrialError, match="5 consecutive trials failed"):
         run_experiment(_experiment(tmp_path, trainer, _metric("los"), phases=[retry]))
     source = addressed_phase_study(typo).get_trials()
     assert source[-1].state == optuna.trial.TrialState.WAITING
@@ -667,12 +667,11 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
     with monkeypatch.context() as patch:
         patch.setattr(read, "read_every_phase_study", retry_before_trial_capture)
         table = read_trial_tables(original).phases[0]
-    warning = f"Use a checkpoint saved for winning attempt {first.attempt_id}"
-    assert any(warning in message for message in table.checkpoint_warnings)
-    assert any(
-        "where a finished attempt's model can be overwritten" in message
-        for message in caplog.messages
+    warning = (
+        f"Trial 0's directory {Path(str(first.trial_dir)).name} was used again by a later "
+        "attempt, so its checkpoint may hold a later model."
     )
+    assert table.checkpoint_warnings == (warning,)
     caplog.clear()
     winner = run_experiment(original)["p"]
     assert winner.metric == 1 and winner.attempt_id == first.attempt_id
@@ -742,7 +741,7 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
 def test_status_announces_no_re_read_when_no_trainer_finished(tmp_path: Path) -> None:
     """Trials whose trainer failed give a changed reading nothing to reuse, so status names no pending re-read."""
     trainer = write_trainer(tmp_path / "trainer.py", "raise SystemExit(1)")
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
     changed = _experiment(tmp_path, trainer, _metric("acc"))
 
@@ -876,7 +875,7 @@ def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> N
     """A runner killed after one copied trial leaves a fill the next run completes in place."""
     trainer, launches = _counting_trainer(tmp_path)
     typo = _experiment(tmp_path, trainer, _metric("los"))
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(typo)
     fixed = _experiment(tmp_path, trainer, _metric("loss"))
     config = write_experiment_config(tmp_path / "fixed.yaml", fixed)
@@ -949,7 +948,7 @@ def test_reread_keeps_rows_committed_before_its_deadline(
     with monkeypatch.context() as during_read:
         clock = install_manual_clock(during_read, reread_ops, trial_ops, base="real", sleep="real")
         during_read.setattr(trial_ops, "evaluate_gates", gates)
-        with pytest.raises(PhaseTimeoutError, match=f"{scope} deadline while re-reading kept"):
+        with pytest.raises(PhaseTimeoutError, match=f"per_{scope}=60 while re-reading finished"):
             run_experiment(bounded)
         assert reads == [0, 1]
 
@@ -997,7 +996,7 @@ def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
     four = {"x": CategoricalParam(type="categorical", choices=[1, 2, 4, 5])}
     short = _phases()[0].model_copy(update={"search_space": four, "allow_partial_grid": True})
     original = _experiment(tmp_path, trainer, _metric("absent"), phases=[short])
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
+    with pytest.raises(NoFeasibleTrialError, match="all 3 trials failed"):
         run_experiment(original)
     source = addressed_phase_study(original)
     directory = Path(source.get_trials()[0].user_attrs[TRIAL_DIR_ATTR])
@@ -1084,15 +1083,15 @@ def test_dry_run_refuses_a_reread_that_leaves_no_result_either_way(
         sampler=Sampler(type="grid"),
         repeats=Repeats(key="seed", values=[1, 2]),
     )
-    with pytest.raises(NoFeasibleTrialError, match="No complete repeat group"):
+    with pytest.raises(NoFeasibleTrialError, match="has no winner"):
         run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[phase]))
     reread = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
     config = write_experiment_config(tmp_path / "reread.yaml", reread)
     before = tree_snapshot(tmp_path / "runs")
 
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
-    assert "No complete repeat group" in capsys.readouterr().err
+    assert "no repeat group is complete" in capsys.readouterr().err
     assert tree_snapshot(tmp_path / "runs") == before
-    with pytest.raises(NoFeasibleTrialError, match="No complete repeat group"):
+    with pytest.raises(NoFeasibleTrialError, match="no repeat group is complete"):
         run_experiment(reread)
     assert _launches(launches) == 2

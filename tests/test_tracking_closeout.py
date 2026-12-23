@@ -267,7 +267,9 @@ def test_the_pass_before_the_first_trial_never_outlasts_the_run_deadline(
     monkeypatch.setattr(worker, "request_operation", silent_once)
     started = time.monotonic()
 
-    with pytest.raises(PhaseTimeoutError, match="Run wallclock deadline reached before phase"):
+    with pytest.raises(
+        PhaseTimeoutError, match="timeout_seconds_per_run=3 before it launched a trial"
+    ):
         run_experiment(experiment)
 
     # The run's deadline, set as it started, rather than one 60 s after the upload began.

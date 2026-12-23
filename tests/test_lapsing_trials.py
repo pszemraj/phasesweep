@@ -455,10 +455,10 @@ def test_a_grid_that_grows_after_its_retries_ended_trains_the_new_value(tmp_path
     assert len(_launched(launches)) == before + len(trained)
 
 
-def test_a_child_whose_retries_ended_is_told_to_search_further_not_to_finish(
+def test_a_child_whose_retries_ended_says_that_nothing_beat_its_parent(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The phase is complete, so the advice for a winner that only repeats its parent's is the one for a finished search."""
+    """The phase is complete, so its winner is compared with the parent's as in a finished search."""
     trainer, _ = _trainer(tmp_path, "3 2 0", always=True)
     space = {"y": {"type": "categorical", "choices": [0, 1, 2]}}
     parent = _experiment(tmp_path, trainer, "grid", 3)
@@ -476,8 +476,7 @@ def test_a_child_whose_retries_ended_is_told_to_search_further_not_to_finish(
 
     assert run_experiment(experiment)["q"].params == {"y": 0}
 
-    assert "no trial beat the configuration it inherited" in caplog.text
-    assert "allow_incomplete_on_timeout" not in caplog.text
+    assert "no trial beat the inherited y at the trainer's default" in caplog.text
 
 
 def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
@@ -610,8 +609,10 @@ def test_a_value_added_after_an_accepted_timeout_trains(tmp_path: Path) -> None:
     assert _launched(launches)[before] == "3 0 0"
 
 
-def test_a_crash_beside_results_outside_a_bound_is_offered_its_retry(tmp_path: Path) -> None:
-    """The value without a result may be the one that passes, so loosening the bound is not the only step named."""
+def test_a_crash_beside_results_outside_a_bound_names_the_target_that_retries_it(
+    tmp_path: Path,
+) -> None:
+    """The value without a result may be the one that passes, so the refusal names the target that trains it again, not a corrected bound."""
     trainer, _ = _trainer(tmp_path, "3 0 0")
     experiment = _experiment(tmp_path, trainer, "grid", 3)
     metric = experiment.metric.model_copy(update={"max": 0.5})
@@ -620,10 +621,8 @@ def test_a_crash_beside_results_outside_a_bound_is_offered_its_retry(tmp_path: P
     with pytest.raises(NoFeasibleTrialError) as refused:
         run_experiment(bounded)
 
-    step = refused.value.remediation
-    assert step.endswith(
-        "Otherwise, raise phases[p].n_trials from 3 to 4 and rerun to retry its 1 failed cell."
-    )
+    assert "1 of 3 trials failed and 2 were outside the metric bounds" in str(refused.value)
+    assert str(refused.value).endswith("It runs again once phases[p].n_trials is at least 4.")
     raised = bounded.phases[0].model_copy(update={"n_trials": 4})
     assert run_experiment(bounded.model_copy(update={"phases": [raised]}))["p"].params == {"x": 3}
 
@@ -643,25 +642,32 @@ def test_a_grid_grown_past_its_retries_names_the_one_target_that_covers_it(
         )
 
     finished = len(_finished_trials(addressed_phase_study(grown(20)).trials))
-    with pytest.raises(TrialTargetRefusedError) as refused:
+    with pytest.raises(TrialTargetRefusedError, match=f"it needs at least {finished + 1}\\.$"):
         run_experiment(grown(n_trials))
-    assert refused.value.n_trials_at_least == finished + 1
     run_experiment(grown(finished + 1))
 
 
-def test_bounds_tightened_past_every_result_are_named_before_the_limit(tmp_path: Path) -> None:
-    """The recorded streak failed, but every value was tried, so another round of retries is not what the phase lacks."""
+def test_bounds_tightened_past_every_result_leave_the_failed_value_to_the_named_target(
+    tmp_path: Path,
+) -> None:
+    """The streak of a value that always fails stops the phase again once no other value can win, and the target the refusal names trains only that value."""
     trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
     experiment = _experiment(tmp_path, trainer, "grid", 20, max_consecutive_failures=3)
     run_experiment(experiment)
     before = _launched(launches)
     metric = experiment.metric.model_copy(update={"max": -1.0})
 
-    with pytest.raises(PhaseAbortRefusedError) as refused:
-        run_experiment(experiment.model_copy(update={"metric": metric}))
+    def bounded(n_trials: int) -> Experiment:
+        phase = experiment.phases[0].model_copy(update={"n_trials": n_trials})
+        return experiment.model_copy(update={"metric": metric, "phases": [phase]})
 
-    assert refused.value.remediation.startswith("Every result is outside the metric bounds")
+    with pytest.raises(PhaseAbortRefusedError, match=r"phases\[p\]\.n_trials is at least 21\.$"):
+        run_experiment(bounded(20))
     assert _launched(launches) == before
+
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(bounded(21))
+    assert set(_launched(launches)[len(before) :]) == {"1 0 0"}
 
 
 def test_a_changed_reading_keeps_what_a_second_round_of_retries_found(tmp_path: Path) -> None:
@@ -798,7 +804,7 @@ def test_the_failure_limit_still_aborts_a_phase_without_a_winner_or_with_values_
         tmp_path, trainer, "grid", 9, max_consecutive_failures=5 if failing else 1
     )
 
-    with pytest.raises(PhaseTrialsFailedError, match="aborted"):
+    with pytest.raises(PhaseTrialsFailedError, match="max_consecutive_failures="):
         run_experiment(experiment)
 
     assert len(_launched(launches)) == (5 if failing else len(set(_launched(launches))))

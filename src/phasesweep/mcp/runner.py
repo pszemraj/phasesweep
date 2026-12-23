@@ -52,19 +52,18 @@ log = logging.getLogger("phasesweep.mcp.runner")
 
 def _terminal_error(
     report: TerminalReport | None, fallback: BaseException
-) -> tuple[BaseException, str | None, BaseException | None]:
-    """Return the engine's primary error, its stage and its cleanup error, or the fallback's.
+) -> tuple[BaseException, str | None]:
+    """Return the engine's primary error and its stage, or the fallback's.
 
     A failure with no report came before the engine claimed a generation, so it is preflight.
 
     :param TerminalReport | None report: Engine terminal report, when one was delivered.
     :param BaseException fallback: Exception caught by the runner.
-    :return tuple[BaseException, str | None, BaseException | None]: Primary error, failure
-        stage and recorded cleanup error.
+    :return tuple[BaseException, str | None]: Primary error and failure stage.
     """
     if report is None:
-        return fallback, "preflight", None
-    return report.primary_error or fallback, report.failure_stage, report.cleanup_error
+        return fallback, "preflight"
+    return report.primary_error or fallback, report.failure_stage
 
 
 # Sub-second backoffs between the three attempts of a terminal status write.
@@ -383,7 +382,6 @@ def main(argv: list[str] | None = None) -> int:
                         run_id=args.run_id,
                         stage=report.failure_stage,
                         cleanup_confirmed=report.cleanup_confirmed,
-                        cleanup_error=report.cleanup_error,
                     )
                 if publication_hook.snapshot is not None:
                     result_snapshot = publication_hook.snapshot
@@ -436,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
         ):
             raise
 
-        primary, failure_stage, cleanup_error = _terminal_error(terminal_report, exc)
+        primary, failure_stage = _terminal_error(terminal_report, exc)
         if shutdown is not None:
             status["returncode"] = shutdown.code if isinstance(shutdown.code, int) else 1
             status["error_class"] = "cancelled"
@@ -448,7 +446,6 @@ def main(argv: list[str] | None = None) -> int:
             run_id=args.run_id,
             stage=failure_stage,
             cleanup_confirmed=cleanup_confirmed and not cleanup_uncertain,
-            cleanup_error=cleanup_error,
         )
         raise
     finally:

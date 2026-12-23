@@ -177,8 +177,8 @@ def test_a_refusal_prints_under_the_heading_with_its_fix() -> None:
     """A phase that would refuse a run says so, and its step, above its rows."""
     phase = _phase("search", n_trials=16, lr=CategoricalParam(type="categorical", choices=[0.001]))
     refusal = PhaseAbortRefusedError(
-        "Phase 'search' previously aborted.",
-        remediation="Raise phases[search].n_trials and rerun.",
+        "Phase 'search' stopped in an earlier run.",
+        remediation="Do the one step.",
     )
     rows = [_row(index, 0.5, {"lr": 0.001}) for index in range(2)]
     tables = _tables(
@@ -192,8 +192,8 @@ def test_a_refusal_prints_under_the_heading_with_its_fix() -> None:
 
     assert lines[3:6] == [
         "search: 2 of 16 trials, eval_loss (lower is better)",
-        "  Phase 'search' previously aborted.",
-        "  fix: Raise phases[search].n_trials and rerun.",
+        "  Phase 'search' stopped in an earlier run.",
+        "  fix: Do the one step.",
     ]
 
 

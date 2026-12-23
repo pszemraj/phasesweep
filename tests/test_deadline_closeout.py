@@ -45,7 +45,7 @@ def test_a_run_budget_spent_on_an_evidence_read_leaves_the_read_to_the_next_run(
         update={"timeout_seconds_per_run": _RUN_BUDGET_SECONDS}
     )
     started = time.monotonic()
-    with pytest.raises(TimeoutError, match="while reading the evidence of trial 0, which finished"):
+    with pytest.raises(TimeoutError, match="while reading the result of trial 0, which finished"):
         run_experiment(budgeted)
     elapsed = time.monotonic() - started
 

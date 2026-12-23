@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import typing
 from collections.abc import Mapping, Sequence
@@ -18,13 +19,10 @@ from phasesweep.config.models import (
 from phasesweep.config.search import (
     draws_whole_groups,
     grid_cardinality,
-    phase_draws,
     retries_failures,
 )
 from phasesweep.engine.attempts import _cleanup_uncertain_trials, _settle_waiting
 from phasesweep.engine.errors import (
-    ExhaustedTarget,
-    RetiringRaise,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     TrialTargetRefusedError,
@@ -38,31 +36,26 @@ from phasesweep.engine.grid_order import recorded_search_space
 from phasesweep.engine.launch_environment import _launch_preflight, _validate_environment_cohort
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
-    TargetRaise,
     _counted_outcome,
     _draw_positions,
     _held_retries,
     _measured_draw_positions,
-    _target_raise,
     _trial_count_state,
     _trial_run_state,
     _trial_target,
     _undrawn_cells,
-    _untried_draws,
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
     LEFT_NOTHING_TO_SCORE_ATTR,
-    METRIC_EXTRACTOR_LABEL,
     PHASE_DECISION_ATTR,
     PHASE_RECOVERY_ATTR,
     RERUN_OF_ATTR,
     STUDY_SCHEMA_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
-    _failure_reason_starts,
     _finished_trials,
     _malformed_record,
     _ParsedTrialOutcome,
@@ -75,16 +68,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.trial import (
     _environment_identity,
 )
-from phasesweep.errors import (
-    REJUDGE_BOUNDS_STEP,
-    RERUN_CLEANUP_RECOVERY,
-    OperatorAction,
-    grown_grid_step,
-    new_configuration_step,
-    restore_or_new_study,
-    timeout_step,
-    unreadable_objective_step,
-)
+from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING
 from phasesweep.formats import (
     ABORT_RECORD_SCHEMA_VERSION,
     ALLOCATION_CONTEXT_SCHEMA_VERSION,
@@ -92,7 +76,6 @@ from phasesweep.formats import (
     PHASE_RECOVERY_SCHEMA_VERSION,
 )
 from phasesweep.runtime.json import JsonObject, JsonValue, versioned_object
-from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import plural
 
 if typing.TYPE_CHECKING:
@@ -112,8 +95,8 @@ class _PhasePolicyState:
     consecutive_failures: int
     abort: JsonObject | None
     """The first standing abort recorded after the recovery boundary, if any."""
-    abort_streak: tuple[int, ...] = ()
-    """Trial numbers of the failure streak that ended at ``abort``, in completion order."""
+    streak: tuple[int, ...] = ()
+    """Trial numbers of the failure streak that ended at ``abort``, or of the current one without an abort, in completion order."""
 
 
 def _next_consecutive_failures(consecutive_failures: int, outcome: str) -> int:
@@ -162,7 +145,7 @@ def _abort_decision(
             policy=fatal_policy or "fatal_trial_exception",
             completion_sequence=sequence,
             trial_target=phase.n_trials,
-            cause=cause or f"trial {trial_number} hit a fatal objective error",
+            cause=cause or stopped_on_an_error(trial_number),
         )
     streak = _next_consecutive_failures(consecutive_failures, outcome)
     if streak < phase.max_consecutive_failures:
@@ -173,6 +156,15 @@ def _abort_decision(
         completion_sequence=sequence,
         trial_target=phase.n_trials,
     )
+
+
+def stopped_on_an_error(trial_number: int) -> str:
+    """Name the trial of a fatal abort without the error, whose text can name a host path.
+
+    :param int trial_number: The trial whose error stopped the phase.
+    :return str: A clause without a period.
+    """
+    return f"trial {trial_number} stopped on an error"
 
 
 def _abort_record(
@@ -187,7 +179,7 @@ def _abort_record(
     :param str policy: Policy that stopped the phase, such as ``"unsafe_process_cleanup"``.
     :param int completion_sequence: Completion sequence of the tripping outcome.
     :param int trial_target: Accepted ``n_trials`` target to attach.
-    :param str cause: Explanation the operator reads.
+    :param str cause: Why the phase stopped, as a clause.
     :return JsonObject: The abort record.
     """
     return {
@@ -214,14 +206,19 @@ def _failure_policy_abort_record(
     :param int trial_target: Accepted ``n_trials`` target to attach.
     :return JsonObject: The abort record.
     """
+    streak = (
+        "1 trial failed or was"
+        if consecutive_failures == 1
+        else f"{consecutive_failures} consecutive trials failed or were"
+    )
     return {
         **_abort_record(
             policy="max_consecutive_failures",
             completion_sequence=completion_sequence,
             trial_target=trial_target,
             cause=(
-                f"{consecutive_failures} consecutive failed/infeasible trials reached "
-                f"max_consecutive_failures={phase.max_consecutive_failures}."
+                f"{streak} outside the bounds "
+                f"(max_consecutive_failures={phase.max_consecutive_failures})"
             ),
         ),
         "threshold": phase.max_consecutive_failures,
@@ -539,7 +536,7 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
         max_sequence=max_sequence,
         consecutive_failures=consecutive_failures,
         abort=abort,
-        abort_streak=abort_streak,
+        streak=tuple(streak) if abort is None else abort_streak,
     )
 
 
@@ -592,12 +589,9 @@ def _validate_study_direction(
     )
     if study.directions == [expected]:
         return
-    stored = ", ".join(direction.name.lower() for direction in study.directions)
-    restorable = len(study.directions) == 1 and stored in ("minimize", "maximize")
+    # A study's name follows the goal, so a changed goal addresses another study.
     raise StudySchemaMismatchError(
-        f"Study {study.study_name!r} optimizes {stored or 'no direction'}, but the config "
-        f"requires {goal}.",
-        remediation=restore_or_new_study(f"`metric.goal: {stored}`") if restorable else None,
+        f"Study {study.study_name!r} holds records this PhaseSweep cannot use."
     )
 
 
@@ -643,7 +637,7 @@ def _trial_target_floor(
     recovery = _load_recovery_record(study)
     if recovery is not None:
         resumed = recovery.trial_target
-        floors.append((resumed, f"continued past an abort at n_trials={resumed}"))
+        floors.append((resumed, f"continued past a stop at n_trials={resumed}"))
     abort = _load_phase_policy_state(study, experiment).abort
     if (
         abort is not None
@@ -651,7 +645,7 @@ def _trial_target_floor(
         and not retries_ended(study, experiment, phase)
         and not _grew_once_tried(phase, study)
     ):
-        floors.append((stopped, f"aborted at n_trials={stopped}"))
+        floors.append((stopped, f"stopped at n_trials={stopped}"))
     # On a tie the finished count is the reason given: it is the one that cannot change.
     return max(floors, key=lambda floor: floor[0])
 
@@ -676,20 +670,15 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
         # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
         running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
         minimum = max(floor, _trials_before_undrawn(trials, phase) + running + undrawn)
-    if phase.n_trials < floor:
-        raise TrialTargetRefusedError(
-            f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}.",
-            remediation=f"Set phases[{name}].n_trials to at least {minimum}.",
-            phase=name,
-            n_trials_at_least=minimum,
-        )
-    if phase.n_trials < minimum:
+    # The larger of the two needs is named, so a target that meets the refusal launches.
+    if phase.n_trials < minimum and minimum > floor:
         raise TrialTargetRefusedError(
             f"Phase {name!r}: n_trials={phase.n_trials} leaves too few trials for "
-            f"the enlarged grid's {plural(undrawn, 'undrawn cell')}.",
-            remediation=f"Set phases[{name}].n_trials to at least {minimum}.",
-            phase=name,
-            n_trials_at_least=minimum,
+            f"the enlarged grid's {plural(undrawn, 'undrawn cell')}; it needs at least {minimum}."
+        )
+    if phase.n_trials < floor:
+        raise TrialTargetRefusedError(
+            f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}."
         )
 
 
@@ -953,21 +942,22 @@ def _tripped_streak(abort: Mapping[str, object]) -> int | None:
     return streak if type(streak) is int else None
 
 
-def _streak_trials_all_infeasible(study: optuna.Study, policy_state: _PhasePolicyState) -> bool:
-    """Say whether a streak abort tripped on trials that all ended outside the bounds.
+def _streak_outside_bounds(
+    experiment: Experiment, study: optuna.Study, abort: Mapping[str, object]
+) -> bool:
+    """Say whether a failure streak stopped a phase and measured every trial, so only outside the bounds.
 
-    Infeasible means a COMPLETE trial outside the metric bounds or constraints, not a FAIL.
-
+    :param Experiment experiment: Config whose bounds the streak is replayed under.
     :param optuna.Study study: The phase's study.
-    :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
-    :return bool: Whether its abort is a streak abort and none of the tripping trials failed.
+    :param Mapping[str, object] abort: The standing abort, recorded or replayed.
+    :return bool: Whether the abort is a streak's and none of its trials failed.
     """
-    if policy_state.abort is None or _tripped_streak(policy_state.abort) is None:
+    if _tripped_streak(abort) is None:
         return False
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
     return all(
         trials[number].state == optuna.trial.TrialState.COMPLETE
-        for number in policy_state.abort_streak
+        for number in _load_phase_policy_state(study, experiment).streak
     )
 
 
@@ -984,192 +974,94 @@ def _awaits_cleanup_recovery(study: optuna.Study, abort: Mapping[str, object]) -
     )
 
 
-def _recovery_action(study: optuna.Study, abort: Mapping[str, object]) -> OperatorAction:
-    """Name the operator step the recovery advice for ``abort`` leads with.
-
-    :param optuna.Study study: The phase's study.
-    :param Mapping[str, object] abort: The recorded abort.
-    :return OperatorAction: Cleanup recovery while one is awaited, else a config change.
-    """
-    if _awaits_cleanup_recovery(study, abort):
-        return OperatorAction.RUN_RECOVER_RUN
-    return OperatorAction.FIX_CONFIG
-
-
-class RaiseAnswer(NamedTuple):
-    """What raising a failed phase's targets buys: the facts its failure carries."""
-
-    #: The key whose raise retires the abort; ``None`` without one or when no raise buys a trial.
-    retiring_raise: RetiringRaise | None
-    #: The kind of target every draw of which was measured, so no raise buys a trial.
-    exhausted_target: ExhaustedTarget | None
-    #: The ``n_trials`` to raise to; ``None`` when any larger target runs trials or the raise
-    #: that does is the failure limit.
-    raised_n_trials: int | None
-
-
-def _raise_answer(
+def _relaunching_target(
     phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object] | None
-) -> RaiseAnswer:
-    """Say what a raise buys a failed phase: the one answer the advice and the MCP wording read.
+) -> int | None:
+    """Return the lowest raised ``n_trials`` at which a stopped or finished phase launches trials again.
 
-    A raised ``n_trials`` retires any abort once it buys a trial. While the current target still
-    leaves trials, a streak abort's own limit is the raise that runs exactly those, and any
-    other abort is retired by the smallest raised ``n_trials``.
+    A raise has to pass the target an abort stopped at (:func:`_target_raised`) and to leave a
+    trial under the completion rule. Under seeded random with ``repeats`` a raise too small for a
+    whole group lapses once no draw is left to retry; the next group's target always launches.
 
-    :param Phase phase: Phase that failed.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :param Mapping[str, object] | None abort: The recorded abort, or ``None`` when none stopped
-        the phase.
-    :return RaiseAnswer: The retiring key, the exhausted kind and the target to raise to.
+    :param Phase phase: The phase.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
+    :return int | None: The target, or ``None`` when every configuration was measured, so no
+        raise launches a trial.
     """
-    raised = _target_raise(phase, trials)
-    if isinstance(raised, TargetRaise):
-        return RaiseAnswer(None if abort is None else "n_trials", None, raised.to)
-    if raised is not None:
-        return RaiseAnswer(None, raised, None)
-    if abort is None:
-        return RaiseAnswer(None, None, None)
-    if _tripped_streak(abort) is not None:
-        return RaiseAnswer("max_consecutive_failures", None, None)
-    return RaiseAnswer("n_trials", None, phase.n_trials + 1)
+    stopped_at = 0 if abort is None else abort["trial_target"]
+    assert isinstance(stopped_at, int)  # an abort, recorded or replayed, names its target
+    finished = len(_finished_trials(trials))
 
+    def launches(target: int) -> bool:
+        """Say whether a raised target leaves a trial to launch.
 
-def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> str | None:
-    """Name the raised ``n_trials`` that retries a phase's failed work or draws its next group, or say none does.
+        :param int target: The raised ``n_trials``.
+        :return bool: Whether the phase is not complete at it.
+        """
+        raised = phase.model_copy(update={"n_trials": target})
+        return _trial_target(raised, trials) > finished
 
-    :param Phase phase: Phase whose configured ``n_trials`` the step raises.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :return str | None: The step, lower case and period-ended; ``None`` when no raise buys a
-        trial, because the current target still leaves some or every draw was measured.
-    """
-    raised = _target_raise(phase, trials)
-    if not isinstance(raised, TargetRaise):
+    lowest = max(phase.n_trials, stopped_at) + 1
+    if launches(lowest):
+        return lowest
+    if not (draws_whole_groups(phase) and phase.search_space):
         return None
-    name, target = phase.name, phase.n_trials
-    if raised.to is None:
-        return f"raise phases[{name}].n_trials above {target} and rerun."
-    raise_to = f"raise phases[{name}].n_trials from {target} to {raised.to} and rerun to"
-    if raised.group:
-        return f"{raise_to} draw a new group of {plural(raised.group, 'member')}."
-    if not phase_draws(phase):
-        return f"{raise_to} retry its failed attempt."
-    finished = len(_finished_trials(trials))
-    failed = len(_failed_draws(trials))
-    # Seeded random repeats retry fewer than count members per raise, or the raise draws a group.
-    retries = min(failed, raised.to - finished - _undrawn_cells(phase, trials))
-    remaining = raised.to - finished - retries
-    unit = "member" if draws_whole_groups(phase) else "cell"
-    actions = []
-    if retries:
-        of = f"{retries} of its {failed}" if retries < failed else f"its {failed}"
-        actions.append(f"retry {of} failed {unit}{'s' if failed != 1 else ''}")
-    if remaining:
-        actions.append(f"run its {plural(remaining, f'remaining {unit}')}")
-    return f"{raise_to} {' and '.join(actions)}."
+    return next(target for target in itertools.count(lowest + 1) if launches(target))
 
 
-def _failure_advice(
-    trials: Sequence[optuna.trial.FrozenTrial], phase_name: str | None, step: str | None
-) -> str:
-    """Say how to retry failed trials: correct an unreadable objective first, then fix and retry.
+def _corrected_bound(one: bool) -> str:
+    """Say what a corrected ``metric.min``, ``metric.max`` or constraint bound does with measured trials.
 
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :param str | None phase_name: Phase whose timeout a timed-out trial names, if known.
-    :param str | None step: The retry step, lower case and period-ended, or ``None`` when every
-        configuration was measured.
-    :return str: The advice.
+    :param bool one: Whether the text speaks of one trial.
+    :return str: The end of a sentence that starts with an article.
     """
-    fix = (
-        f"{timeout_step(phase_name)} and fix any other failure"
-        if phase_name is not None
-        and any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials)
-        else "Fix the failure"
-    )
-    then = (
-        f"{fix}, then {step}"
-        if step is not None
-        else f"{fix}; every configuration was measured, so no larger n_trials retries one."
-    )
-    if not any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
-        return then
-    return f"{unreadable_objective_step(persistent=True)} Otherwise, {then[0].lower()}{then[1:]}"
+    return f"corrected bound judges {'it' if one else 'them'} again without retraining."
 
 
-def _recovery_advice(
-    experiment: Experiment, phase: Phase, study: optuna.Study, abort: Mapping[str, object]
+def with_next_launch(
+    text: str,
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    abort: Mapping[str, object] | None,
 ) -> str:
-    """Say how to continue a phase whose study recorded ``abort``, or that nothing can.
+    """Close a text about a phase that stopped, or has no winner, with what launches it again.
 
-    :param Experiment experiment: Config whose bounds judge the recorded trials.
-    :param Phase phase: Phase that aborted.
-    :param optuna.Study study: The phase's study.
-    :param Mapping[str, object] abort: The recorded abort.
-    :return str: The advice.
+    The live stop, the refusal of a later run, the dry run, ``status`` and MCP all give this one
+    sentence, or none when the reader has to do nothing or the phase has no trial left to launch.
+
+    :param str text: The sentences that say what happened to the phase.
+    :param Experiment experiment: Config whose storage and bounds judge the recorded trials.
+    :param Phase phase: The phase.
+    :param optuna.Study study: Its study.
+    :param Mapping[str, object] | None abort: The standing abort, or ``None`` when the phase
+        reached its target.
+    :return str: The text and its closing sentence.
     """
-    trials = study.get_trials(deepcopy=False)
-    states = {_trial_count_state(trial, experiment) for trial in trials}
-    infeasible = _streak_trials_all_infeasible(study, _load_phase_policy_state(study, experiment))
-    if infeasible:
-        lead = (
-            "The tripping trials were outside the metric bounds or constraints. "
-            f"{REJUDGE_BOUNDS_STEP} "
-        )
-    elif not _untried_draws(phase, trials) and "INFEASIBLE" in states and "COMPLETE" not in states:
-        # Every draw was tried, so a result inside the bounds is all the phase still lacks.
-        infeasible = True
-        lead = f"Every result is outside the metric bounds or constraints. {REJUDGE_BOUNDS_STEP} "
-    elif any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
-        lead = f"{unreadable_objective_step(persistent=True)} "
-    else:
-        lead = ""
-    name, target = phase.name, phase.n_trials
-    if _awaits_cleanup_recovery(study, abort):
-        then = (
-            f"Then n_trials={target} retires the abort."
-            if _target_raised(phase, abort)
-            else f"Then raise phases[{name}].n_trials above {target}."
-        )
-        return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
-    answer = _raise_answer(phase, trials, abort)
-    raise_to = answer.raised_n_trials
-    step = _raised_target_step(phase, trials)
-    # The current target still leaves trials, so the raise only has to lift the abort over them.
-    finished = len(_finished_trials(trials))
-    if step is None and answer.retiring_raise == "max_consecutive_failures":
-        left = _trial_target(phase, trials) - finished
-        step = (
-            f"raise phases[{name}].max_consecutive_failures above {_tripped_streak(abort)} and "
-            f"rerun to run the {plural(left, 'trial')} still left."
-        )
-    elif step is None and raise_to is not None:
-        # A raised target runs what the completion rule gives it, not what the current target
-        # leaves: one more trial, or under seeded random repeats a whole group past a lapsed retry.
-        raised = phase.model_copy(update={"n_trials": raise_to})
-        runs = _trial_target(raised, trials) - finished
-        step = (
-            f"raise phases[{name}].n_trials from {target} to {raise_to} and rerun to run "
-            f"{plural(runs, 'more trial')}."
-        )
-    if step is not None and abort.get("policy") == "unsafe_process_cleanup":
-        return f"{lead}Phase {name} was aborted for unconfirmed trial cleanup, which is now confirmed; {step}"
-    if step is not None:
-        return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
-    # No raise retires the abort, so every draw was measured.
-    exhausted = answer.exhausted_target
-    if "COMPLETE" in states:
-        return f"{lead}Nothing is left to run or retry."
-    # Corrected bounds replay only a streak; a fatal abort stands under any bounds.
-    bounds = "correct the bounds, or " if _tripped_streak(abort) is not None else ""
-    if exhausted == "grid":
+    if not experiment.persistent:
+        return f"{text} {STORAGE_NULL_KEEPS_NOTHING}."
+    if abort is not None and _awaits_cleanup_recovery(study, abort):
+        return text
+    if abort is not None and _streak_outside_bounds(experiment, study, abort):
+        one = _tripped_streak(abort) == 1
         return (
-            f"{lead}Every cell was measured and none is feasible, so {bounds}"
-            f"{grown_grid_step(f'phases[{name}].n_trials')}."
+            f"{text} {'It was' if one else 'All of them were'} outside the bounds; "
+            f"a {_corrected_bound(one)}"
         )
-    return (
-        f"{lead}Its configuration was measured and is not feasible, so {bounds}"
-        f"{new_configuration_step('name')}."
-    )
+    trials = study.get_trials(deepcopy=False)
+    target = _relaunching_target(phase, trials, abort)
+    if target is not None:
+        return f"{text} It runs again once phases[{phase.name}].n_trials is at least {target}."
+    # Only a streak is judged again under other bounds: any other abort stands under them.
+    streak = abort is not None and _tripped_streak(abort) is not None
+    if (abort is not None and not streak) or any(
+        _trial_count_state(trial, experiment) == "COMPLETE" for trial in trials
+    ):
+        return text
+    if streak:
+        return f"{text} Every result was outside the bounds; a {_corrected_bound(False)}"
+    return f"{text} A {_corrected_bound(len(_finished_trials(trials)) == 1)}"
 
 
 def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:

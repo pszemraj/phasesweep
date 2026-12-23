@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import cache
 from pathlib import Path
 from stat import S_ISLNK
 from typing import NamedTuple
 
 from optuna import Study
-from optuna.trial import FrozenTrial, TrialState
+from optuna.trial import FrozenTrial
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _attempt_process_resolution
@@ -224,23 +224,6 @@ def started_launches(launches: Iterable[DirectoryLaunch]) -> list[DirectoryLaunc
     return sorted((item for item in launches if item.may_have_started), key=lambda i: i.order)
 
 
-def overwritable_results(
-    launches: Sequence[DirectoryLaunch], standing: Container[str], *, launching: bool
-) -> list[DirectoryLaunch]:
-    """Pick the finished results a study can still publish that a later launch in their directory can overwrite.
-
-    :param Sequence[DirectoryLaunch] launches: One directory's physical launch records.
-    :param Container[str] standing: IDs of attempts whose result a study can still publish.
-    :param bool launching: Whether a launch about to start follows every recorded one; when
-        False the ledger is read back and the last recorded launch overwrites nothing.
-    :return list[DirectoryLaunch]: Standing launches a later launch followed, in launch order.
-    """
-    started = started_launches(launches)
-    return [
-        item for item in (started if launching else started[:-1]) if item.attempt_id in standing
-    ]
-
-
 def reused_checkpoint_warnings(
     attempts: Mapping[str, ProducingAttempt],
     winning_trials: Mapping[int, str | None],
@@ -259,24 +242,26 @@ def reused_checkpoint_warnings(
         return ()
     warnings: dict[int, str] = {}
     for directory, launches in directory_launches(attempts, root).items():
-        for item in overwritable_results(launches, numbers, launching=False):
-            number = numbers[item.attempt_id]
+        for item in started_launches(launches)[:-1]:
+            number = numbers.get(item.attempt_id)
+            if number is None:
+                continue
             warnings[number] = (
-                f"Trial {number}'s checkpoint directory {directory} was reused by a later attempt. "
-                f"Use a checkpoint saved for winning attempt {item.attempt_id}. A shared filename may contain a later model."
+                f"Trial {number}'s directory {directory} was used again by a later attempt, so its "
+                "checkpoint may hold a later model."
             )
     return tuple(warnings[number] for number in sorted(warnings))
 
 
-def rerun_directory_reuse(
+def continuing_reruns(
     studies: Sequence[Study],
     trials: Mapping[int, FrozenTrial],
     reruns: Sequence[int],
     root: Path,
     *,
     continues: Callable[[FrozenTrial], bool],
-) -> tuple[list[tuple[int, str]], list[int]]:
-    """Find the reruns that launch where an earlier attempt trained, and those that can overwrite a finished model.
+) -> list[int]:
+    """Find the reruns that launch where an earlier attempt trained.
 
     :param Sequence[Study] studies: Every study of the phase that can share a directory.
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
@@ -284,38 +269,20 @@ def rerun_directory_reuse(
     :param Path root: The artifact root where the tree is now.
     :param Callable[[FrozenTrial], bool] continues: Whether the launch can continue what an earlier
         attempt trained; its directory stays unused otherwise.
-    :return tuple[list[tuple[int, str]], list[int]]: ``(rerun, directory name)`` for each rerun
-        whose directory holds a finished attempt's model, and the reruns that continue an
-        earlier attempt's directory.
+    :return list[int]: The reruns that continue an earlier attempt's directory.
     """
     attempts = producing_attempts(studies, root=root)
-    # A sibling reading study can complete an attempt that its launching study read as failed.
-    finished = {
-        attempt_id
-        for study in studies
-        for row in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
-        if isinstance(attempt_id := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
-    }
-    overwriting: list[tuple[int, str]] = []
     continuing: list[int] = []
     for number in reruns:
         try:
             sources = list(_rerun_directory_sources(trials, trials[number], attempts=attempts))
-            name = _own_directory_name(sources[-1]) if sources else None
         except PhaseSweepError:
             # Its launch refuses the unresolved directory.
             continue
         started = [source for source in sources if not _trainer_never_started(source, root)]
-        if not all(map(continues, started)):
-            continue
-        if started:
+        if started and all(map(continues, started)):
             continuing.append(number)
-        if name is None:
-            continue
-        launches = directory_launches(attempts, root, directory=Path(name)).get(name, ())
-        if overwritable_results(launches, finished, launching=True):
-            overwriting.append((number, name))
-    return overwriting, continuing
+    return continuing
 
 
 def directory_history(
@@ -382,9 +349,7 @@ def directory_history(
         None if first_later is None else first_later.baseline
     )
     if undated:
-        next_launch = (
-            f"the launch record of attempt {min(undated)!r} in its shared directory is unavailable"
-        )
+        next_launch = _damaged_launch_record(min(undated))
     return DirectoryHistory(
         tuple(
             (launch.generation, launch.attempt_id)
@@ -392,6 +357,15 @@ def directory_history(
         ),
         next_launch,
     )
+
+
+def _damaged_launch_record(attempt_id: str) -> str:
+    """Say why files that attempts shared cannot be attributed.
+
+    :param str attempt_id: The attempt whose launch the ledger or its record does not place.
+    :return str: A clause without a period.
+    """
+    return f"the launch record of attempt {attempt_id} is missing or damaged"
 
 
 def next_launch_after(
@@ -411,7 +385,7 @@ def next_launch_after(
     """
     producing = attempts.get(attempt_id)
     if producing is None:
-        return f"attempt {attempt_id!r} has no unambiguous producing row"
+        return _damaged_launch_record(attempt_id)
     try:
         history = directory_history(
             launches,
@@ -447,7 +421,8 @@ def _rerun_chain(
         if attempts is not None and isinstance(identity, str):
             if identity in seen:
                 raise ProcessCleanupUncertainError(
-                    f"Trial {current.number} repeats attempt {identity!r} in its rerun lineage.",
+                    f"Trial {current.number} has a damaged record: its reruns name attempt "
+                    f"{identity!r} twice.",
                     action=OperatorAction.RESTORE_LEDGER,
                 )
             seen.add(identity)
@@ -458,8 +433,8 @@ def _rerun_chain(
         source = trials.get(source_number) if type(source_number) is int else None
         if source_number is not None and (source is None or source.number >= current.number):
             raise ProcessCleanupUncertainError(
-                f"Trial {current.number} names {source_number!r} under {RERUN_OF_ATTR!r}, "
-                "which is not an earlier trial of its study.",
+                f"Trial {current.number} has a damaged record: its {RERUN_OF_ATTR} is "
+                f"{source_number!r}, which is not an earlier trial.",
                 action=OperatorAction.RESTORE_LEDGER,
             )
         yield current
@@ -516,8 +491,7 @@ def _unusable_directory_error(owner: FrozenTrial, exc: ValueError) -> ProcessCle
     :return ProcessCleanupUncertainError: Error routed to restoring the ledger.
     """
     return ProcessCleanupUncertainError(
-        f"Trial {owner.number} records an unusable {TRIAL_DIR_ATTR!r}, so its rerun "
-        f"cannot find the directory it continues in: {exc}.",
+        f"Trial {owner.number} has a damaged record: its {TRIAL_DIR_ATTR} cannot be used: {exc}.",
         action=OperatorAction.RESTORE_LEDGER,
     )
 
@@ -586,8 +560,7 @@ def _trial_dir_for_attempt(
         number = trial.user_attrs.get(RERUN_OF_ATTR)
         rerun_of = trials.get(number) if type(number) is int else None
         restart = (
-            f"trial {number}'s trainer exited 0 and left nothing to score in the directory "
-            "it continued"
+            "its trainer exited 0 there and wrote no result"
             if rerun_of is not None and rerun_of.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
             else None
         )
@@ -598,7 +571,7 @@ def _trial_dir_for_attempt(
     # Without this study's cleanup record, as for an attempt another study launched, the
     # lifecycle decides, so two live processes never write one directory.
     if source.number not in recovered:
-        lifecycle = None
+        source_dir = None
         if isinstance(source_attempt, str) and source_attempt:
             source_dir = _attempt_dir(phase_dir, source_attempt)
             try:
@@ -612,10 +585,9 @@ def _trial_dir_for_attempt(
             settled = False
         if not settled:
             raise ProcessCleanupUncertainError(
-                f"Trial {trial.number} reruns trial {source.number} in its directory, "
-                f"but attempt {source_attempt!r} of trial {source.number} may still be running "
-                f"(lifecycle {None if lifecycle is None else lifecycle.state!r}). Recover the run "
-                "first, so two processes never write one trial directory.",
+                f"Trial {source.number} of phase {phase_name!r}: its attempt record"
+                f"{'' if source_dir is None else f' {source_dir}'} does not say that its trainer "
+                "ended, so its directory cannot be used again.",
                 action=OperatorAction.INSPECT_LOGS,
             )
     opener = sources[-1]
@@ -664,7 +636,7 @@ def _unavailable_trial_directory(trial_dir: Path) -> str | None:
     try:
         is_link = S_ISLNK(trial_dir.lstat().st_mode)
     except FileNotFoundError:
-        return f"the previous trial directory {trial_dir} is missing"
+        return f"{trial_dir} is missing"
     except OSError as exc:
         raise PhaseSweepError(
             f"The previous trial directory {trial_dir} could not be inspected: {exc}.",

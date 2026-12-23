@@ -184,10 +184,10 @@ def _require_reread_time(
     """
     if deadline is not None and (exhausted or time.monotonic() >= deadline.at):
         raise phase_timeout(
-            f"Phase {phase.name!r} hit its {deadline.scope} deadline while re-reading kept "
-            "evidence. The study keeps the rows already re-read.",
+            "while re-reading finished trials",
             scope=deadline.scope,
             experiment=experiment,
+            phase=phase,
         )
 
 

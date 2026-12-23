@@ -20,7 +20,6 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
 )
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR
-from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import failures as mcp_failures
 from tests.conftest import (
@@ -126,10 +125,10 @@ def _bounded() -> Metric:
 
 
 @pytest.mark.parametrize("aborts", [True, False], ids=["abort", "replay"])
-def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(
+def test_measured_infeasible_fixed_configuration_names_no_target(
     tmp_path: Path, aborts: bool
 ) -> None:
-    """CLI and MCP advise re-judging a measured fixed configuration that can't run again."""
+    """A measured fixed configuration outside the bounds never runs again, so the CLI and MCP name no ``n_trials`` and say what a corrected bound does."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=0, value=5.0)
     experiment = _fixed(
         tmp_path, trainer, 1, max_consecutive_failures=1 if aborts else 5, metric=_bounded()
@@ -142,15 +141,18 @@ def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(
         run_experiment(experiment)
     for error in (infeasible.value, refused.value):
         message = cli_refusal_text(error)
-        if aborts:
-            assert "Its configuration was measured and is not feasible" in message
-            assert "phases[p]" not in message
-        assert REJUDGE_BOUNDS_STEP in message
+        assert message.endswith("corrected bound judges it again without retraining."), message
+        assert "phases[p]" not in message and "fix:" not in message
         failure = mcp_failures.terminal_failure_payload(
             error, run_id="run-fixed", stage="execution", cleanup_confirmed=True
         )
-        remediation = str(failure["remediation"])
-        assert "metric.max" in remediation
-        assert "give the phase a new `name` to try a different configuration" in remediation
-        assert "raise" not in remediation
+        assert failure["remediation"] == str(error)
+    assert _call_count(calls) == 1
+
+    with pytest.raises((PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError)):
+        run_experiment(
+            _fixed(
+                tmp_path, trainer, 3, max_consecutive_failures=1 if aborts else 5, metric=_bounded()
+            )
+        )
     assert _call_count(calls) == 1

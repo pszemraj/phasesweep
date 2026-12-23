@@ -62,12 +62,9 @@ def _warn_deferred_extraction(
     :param bool persistent: Whether the trial's study outlives this run.
     """
     if persistent:
-        message = (
-            "finished training; its result is retained. The next run extracts it without "
-            "retraining."
-        )
+        message = "finished training; its result is kept and the next run reads it."
     else:
-        message = "finished training, but its result was not extracted and is lost."
+        message = "finished training, but its result was not read and is lost."
     _warn_once(
         log,
         ("deferred-extraction", attempt_id),
@@ -205,7 +202,7 @@ def _log_reruns(
     identity: EnvironmentIdentity,
     explain: bool = True,
 ) -> None:
-    """Report each rerun, optionally explain its source's cause, and warn about directory reuse.
+    """Report each rerun, optionally explain its source's cause, and warn about W&B keys that cover only it.
 
     A trial queued for a source stopped before launch reruns nothing, so it gets no line unless
     an earlier link of its draw launched. A rerun queued past the remaining target waits for a
@@ -244,55 +241,30 @@ def _log_reruns(
     # The trial-directory rules import this module, so they load on first use.
     from phasesweep.engine.launch_environment import same_cohort
     from phasesweep.engine.ledger import phase_studies_for
-    from phasesweep.engine.paths import _phase_dir
-    from phasesweep.engine.trial_dirs import rerun_directory_reuse
+    from phasesweep.engine.trial_dirs import continuing_reruns
 
-    overwriting, continuing = rerun_directory_reuse(
+    query = compile_wandb_query(experiment, phase.gates)
+    if query is None:
+        return
+    # W&B computes a define_metric aggregate per run, so a resumed trainer's covers only the rows
+    # it logged; a key the trainer writes itself is right as read.
+    unmerged = [
+        key for key in query.numeric_keys if key not in query.merged_keys and is_extremum_key(key)
+    ]
+    if not unmerged:
+        return
+    continuing = continuing_reruns(
         phase_studies_for(study),
         trials,
         reruns,
         root,
         continues=lambda source: same_cohort(identity, study, source),
     )
-    if len(overwriting) == 1:
-        number, name = overwriting[0]
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                f"Reruns in {_phase_dir(experiment, phase.name) / name}, where a finished "
-                "attempt's model can be overwritten. "
-                'See docs/runtime.md ("Interrupted trials rerun").',
-                trial=number,
-            )
-        )
-    elif overwriting:
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                f"{len(overwriting)} reruns write where finished attempts' models can be "
-                'overwritten. See docs/runtime.md ("Interrupted trials rerun").',
-            )
-        )
-    query = compile_wandb_query(experiment, phase.gates)
-    if query is None:
-        return
-    unmerged = [
-        key for key in query.numeric_keys if key not in query.merged_keys and is_extremum_key(key)
-    ]
-    if unmerged and continuing:
-        # W&B computes a define_metric aggregate per run, so a resumed trainer's covers only
-        # the rows it logged; a key the trainer writes itself is right as read.
-        rerunning = (
-            f"Trial {continuing[0]} reruns"
+    if continuing:
+        covers = (
+            f"trial {continuing[0]} covers only its rerun, not the earlier attempt."
             if len(continuing) == 1
-            else f"{len(continuing)} trials rerun"
+            else f"trials {', '.join(map(str, continuing))} covers only their reruns, not the "
+            "earlier attempts."
         )
-        log.warning(
-            PhaseWarning(
-                phase.name,
-                f"{rerunning} in an earlier attempt's directory. W&B "
-                f"{', '.join(repr(key) for key in unmerged)} is read from the rerun's run "
-                "alone; set merge_attempts: true if W&B computes it and the trainer resumes from "
-                'a checkpoint. See docs/config.md ("W&B evidence").',
-            )
-        )
+        log.warning(PhaseWarning(phase.name, f"W&B {', '.join(unmerged)} of {covers}"))

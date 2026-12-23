@@ -203,7 +203,7 @@ def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
             expected, message = McpToolError, "cannot write under the experiment's `workdir`"
         else:
             monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(tmp_path / "missing-locks"))
-            expected, message = McpToolError, "lock directory is missing or not writable"
+            expected, message = McpToolError, "cannot write PhaseSweep's lock directory"
         with pytest.raises(expected, match=message) as refusal:
             app.launch("srv")
 
@@ -559,8 +559,11 @@ def test_launch_retains_recoverable_lease_when_failure_status_cannot_persist(
     assert store.is_pre_spawn_orphan(pending.run_id)
     latest = app.latest_run("srv")["run"]
     assert latest["recovery_required"] is True
-    assert "never recorded whether its runner started" in latest["failure"]["remediation"]
-    assert "mcp recover-run" in latest["failure"]["remediation"]
+    # The next launch removes this record, so the failure asks for nothing.
+    assert latest["failure"]["remediation"] == (
+        f"Run {pending.run_id} has no recorded runner: it is still starting, or its server "
+        "stopped before any trial ran."
+    )
 
     patch_popen_capture(monkeypatch)
     assert app.launch("srv")["state"] == "running"

@@ -289,10 +289,10 @@ def test_full_grid_growth_reserves_new_cells_after_spent_retries(
     grown = _experiment(tmp_path, trainer, _phase(_GROWN))
     for dry_run in (True, False):
         with pytest.raises(
-            TrialTargetRefusedError, match="enlarged grid's 3 undrawn cells"
-        ) as error:
+            TrialTargetRefusedError,
+            match=r"enlarged grid's 3 undrawn cells; it needs at least 8\.$",
+        ):
             run_experiment(grown, dry_run=dry_run)
-        assert error.value.remediation == "Set phases[p].n_trials to at least 8."
     assert len(_calls(calls)) == already_finished
 
     partial = grown.phases[0].model_copy(update={"allow_partial_grid": True})

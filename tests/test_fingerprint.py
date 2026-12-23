@@ -312,7 +312,7 @@ def test_a_target_below_the_finished_trials_is_refused_with_their_count(tmp_path
         str(refused.value)
         == "Phase 'p' already has 3 finished trials; the config requests n_trials=1."
     )
-    assert refused.value.remediation == "Set phases[p].n_trials to at least 3."
+    assert refused.value.remediation is None
 
     study = optuna.load_study(study_name=study_name(experiment), storage=_resolve_storage(storage))
     assert len(study.trials) == 3
@@ -775,13 +775,12 @@ def test_from_phase_preflight_consumes_run_deadline(
 
     monkeypatch.setattr(resume_ops, "_load_winner", delayed_load_winner)
 
-    with pytest.raises(TimeoutError, match="before phase 'lr' could start") as refused:
-        run_experiment(resumed, from_phase="lr")
-    from phasesweep.errors import PhaseSweepError
+    from phasesweep.engine.errors import PhaseTimeoutError
 
-    assert isinstance(refused.value, PhaseSweepError)
-    assert "Raise timeout_seconds_per_run" in refused.value.remediation
-    assert "completed trials are kept" in refused.value.remediation
+    with pytest.raises(
+        PhaseTimeoutError, match="'lr' reached timeout_seconds_per_run=1 before it started"
+    ):
+        run_experiment(resumed, from_phase="lr")
 
 
 @pytest.mark.integration

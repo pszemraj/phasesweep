@@ -612,7 +612,7 @@ def test_reread_commits_the_accepted_score_when_position_uses_the_remaining_budg
         }
     )
     monkeypatch.setattr(wandb, "run_worker", position_worker)
-    with pytest.raises(TimeoutError, match="phase deadline while re-reading kept evidence"):
+    with pytest.raises(TimeoutError, match="timeout_seconds_per_phase=5 while re-reading"):
         run_experiment(changed)
 
     (kept,) = addressed_phase_study(changed).trials

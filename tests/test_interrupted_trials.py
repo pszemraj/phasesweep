@@ -33,7 +33,6 @@ from phasesweep.engine.attempts import (
     _stale_trial_settlement,
 )
 from phasesweep.engine.errors import (
-    TRACKER_UNREADABLE_STEP,
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
     StudySchemaMismatchError,
@@ -300,8 +299,7 @@ def test_a_shutdown_waits_for_parallel_workers_to_record_their_own_trials(
         ]
     (table,) = read_trial_tables(exp).phases
     assert [row["reason"] for row in table.rows] == [_SIGINT_CAUSE, _SIGINT_CAUSE]
-    assert "the trainer exited with code" not in caplog.text
-    assert not any("FATAL OBJECTIVE ERROR" in record.getMessage() for record in caplog.records)
+    assert "the trainer received only" not in caplog.text
 
 
 @pytest.mark.integration
@@ -640,12 +638,12 @@ def test_unreadable_tracker_leaves_finished_training_pending_until_it_answers(
     tracker.switch("denied")
     with pytest.raises(TrackingTargetUnavailableError) as refused:
         run_experiment(experiment)
-    assert refused.value.remediation == TRACKER_UNREADABLE_STEP
+    assert str(refused.value).endswith("The next run reads it without retraining.")
     trials = phase_trials(experiment)
     assert len(trials) == n_jobs
     for trial in trials:
         _assert_evidence_pending(experiment, trial)
-        retained = f"[p/trial_{trial.number}] finished training; its result is retained."
+        retained = f"[p/trial_{trial.number}] finished training; its result is kept"
         assert caplog.text.count(retained) == 1
     # Each trial read the tracker once; reconciliation did not spend another read.
     assert tracker.lookups("denied") == n_jobs
@@ -791,7 +789,7 @@ def test_unsent_tracker_read_keeps_finished_training(
         with pytest.raises(WorkerPreparationError, match="nothing was sent") as refused:
             run_experiment(experiment)
     assert str(worker_cache) in str(refused.value)
-    assert "failed to reconcile all existing studies" not in caplog.text
+    assert "trials this run left could not be recorded" not in caplog.text
     [pending] = phase_trials(experiment, phase)
     _assert_evidence_pending(experiment, pending)
     worker_cache.unlink()
@@ -886,7 +884,7 @@ def test_recovered_evidence_failure_survives_a_journal_write_failure(
         assert TRIAL_OUTCOME_ATTR not in pending.user_attrs
 
     reads_before_retry = reads
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+    with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
         run_experiment(experiment)
     (failed,) = phase_trials(experiment)
     outcome = failed.user_attrs[TRIAL_OUTCOME_ATTR]
@@ -938,15 +936,16 @@ def test_a_recovered_verdict_trips_the_failure_limit_as_a_live_one_does(
         "policy": "max_consecutive_failures",
         "completion_sequence": 2,
         "trial_target": 3,
-        "cause": f"{limit} consecutive failed/infeasible trials reached "
-        f"max_consecutive_failures={limit}.",
+        "cause": "1 trial failed or was outside the bounds (max_consecutive_failures=1)"
+        if limit == 1
+        else "2 consecutive trials failed or were outside the bounds (max_consecutive_failures=2)",
         "threshold": limit,
         "consecutive_failures": limit,
     }
     assert TRIAL_OUTCOME_ABORT_KEY not in first.user_attrs[TRIAL_OUTCOME_ATTR]
     assert not _last_successful_generation_path(experiment).exists()
     # Either way the next run refuses the recorded abort and trains nothing.
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+    with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
         run_experiment(experiment)
     assert launches.read_text().splitlines() == ["launch"] * 2
 
@@ -1001,7 +1000,7 @@ def test_tracker_outage_preserves_a_parallel_peers_failure_limit_abort(
         },
     )
     monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", lambda **_: None)
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+    with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
         run_experiment(experiment)
 
     settled, failed = phase_trials(experiment)
@@ -1168,7 +1167,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
                 TrackingTargetUnavailableError, match="1 trial finished training"
             ) as refused:
                 run_experiment(experiment, terminal_callback=reports.append)
-            assert refused.value.remediation == TRACKER_UNREADABLE_STEP
+            assert refused.value.remediation is None
             (report,) = reports
             assert report.cleanup_confirmed
             assert report.failure_stage == "preflight"

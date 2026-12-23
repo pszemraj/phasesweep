@@ -397,7 +397,9 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
     outcome = _parsed_trial_outcome(in_place.user_attrs[TRIAL_OUTCOME_ATTR])
     assert outcome is not None and outcome.outcome == "interrupted"
     assert f"{first.user_attrs[TRIAL_DIR_ATTR]}/r.json" in str(outcome.cause)
-    assert "its rerun starts from step 0 in a fresh directory" in str(outcome.cause)
+    assert str(outcome.cause).endswith(
+        "the trainer exited 0 in a directory an earlier attempt used and wrote no result there"
+    )
     lines = [record.getMessage() for record in caplog.records if record.name == "phasesweep.report"]
     (interrupted_line,) = [
         line for line in lines if f"trial {in_place.number}  INTERRUPTED" in line
@@ -414,12 +416,12 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
         for r in caplog.records
         if isinstance(r.msg, PhaseWarning) and r.msg.text.startswith("reruns trial")
     ]
-    assert str(restart).startswith(
-        f"[p/trial_{fresh.number}] reruns trial {in_place.number} from step 0 with the same "
-        "parameters in "
+    assert str(restart) == (
+        f"[p/trial_{fresh.number}] reruns trial {in_place.number} in a new directory: its trainer "
+        "exited 0 there and wrote no result."
     )
     assert restart.render(100, color=False, phase_width=1)[0].startswith(
-        f"p  warning: trial {fresh.number}: reruns trial {in_place.number} from step 0"
+        f"p  warning: trial {fresh.number}: reruns trial {in_place.number} in a new directory"
     )
     assert fresh.user_attrs[RERUN_OF_ATTR] == in_place.number
     assert (
@@ -763,7 +765,7 @@ def test_a_rerun_refuses_a_directory_whose_source_cleanup_is_unconfirmed(tmp_pat
     write_trial_identity(source_attempt, attempt_id="a0", pid=reaped_pid(), starttime=1)
     trials = _trials(_interrupted(0, source_dir, "a0"), _waiting_rerun(0))
 
-    with pytest.raises(ProcessCleanupUncertainError, match="may still be running"):
+    with pytest.raises(ProcessCleanupUncertainError, match="does not say that its trainer"):
         _trial_dir_for_attempt(experiment, "p", trials, trials[1], attempt_id="a1")
 
     write_attempt_lifecycle(
