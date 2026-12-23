@@ -502,7 +502,7 @@ def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
     assert len(_launched(launches)) == 3 + 5
 
 
-def test_the_failure_limit_leaves_no_retry_queued_ahead_of_a_later_value(tmp_path: Path) -> None:
+def test_a_value_added_later_trains_before_the_retries_a_stopped_run_left(tmp_path: Path) -> None:
     """A queued trial launches before any draw, so leftover retries would reach the limit again before the new value trains."""
     failing = [f"{x} 0 0" for x in (4, 5, 6, 7)]
     trainer, launches = _trainer(tmp_path, *failing, always=True)
@@ -520,7 +520,6 @@ def test_the_failure_limit_leaves_no_retry_queued_ahead_of_a_later_value(tmp_pat
     )
     run_experiment(first)
     run_experiment(experiment)
-    assert not [t for t in addressed_phase_study(experiment).trials if not t.state.is_finished()]
     before = len(_launched(launches))
 
     assert run_experiment(grid(1, 2, 3, 4, 5, 6, 7, 8))["p"].params == {"x": 3}

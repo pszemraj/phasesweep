@@ -499,6 +499,19 @@ def _trial_requires_cleanup_recovery(trial: optuna.trial.FrozenTrial) -> bool:
     return trial.user_attrs.get(CLEANUP_CONFIRMED_ATTR) is False or unsafe_outcome
 
 
+def _settle_waiting(study: optuna.Study, number: int, cause: str) -> None:
+    """Settle a queued rerun as never started, so it cannot launch.
+
+    :param optuna.Study study: The study holding the WAITING rerun.
+    :param int number: Its trial number.
+    :param str cause: Why it does not launch.
+    """
+    trial = study.get_trials(deepcopy=False)[number]
+    study._storage.set_trial_state_values(trial._trial_id, optuna.trial.TrialState.RUNNING)
+    _record_stale_trial_outcome(study, trial, cause=cause)
+    study.tell(number, state=optuna.trial.TrialState.FAIL)
+
+
 def _record_stale_trial_outcome(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,

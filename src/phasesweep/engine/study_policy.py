@@ -25,7 +25,7 @@ from phasesweep.config.search import (
     grid_cardinality,
     phase_draws,
 )
-from phasesweep.engine.attempts import _cleanup_uncertain_trials
+from phasesweep.engine.attempts import _cleanup_uncertain_trials, _settle_waiting
 from phasesweep.engine.errors import (
     ExhaustedTarget,
     LaunchEnvironmentError,
@@ -47,6 +47,7 @@ from phasesweep.engine.optuna import (
     TargetRaise,
     _counted_outcome,
     _draw_positions,
+    _held_retries,
     _measured_draw_positions,
     _target_raise,
     _trial_count_state,
@@ -864,7 +865,8 @@ def _scheduled_reruns(
     if phase.sampler.type == "grid":
         retries = phase.n_trials > grid_cardinality(phase)
         if undrawn and not after_undrawn:
-            return sources
+            held = _held_retries(trials, phase)
+            return [trial for trial in sources if trial.number not in held]
     else:
         retries = _retries_failures(phase)
     if not retries:
@@ -1189,22 +1191,22 @@ def _recovery_advice(
     )
 
 
-def _record_reruns(study: optuna.Study, phase: Phase | None, failures_left: int) -> list[int]:
+def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     """Queue WAITING reruns for interrupted trials and the grid retries a raised target permits.
 
-    A queued trial launches before any draw, so a retry the failure limit leaves queued would run
-    before a value added to the grid later. No more are queued than can fail before the limit.
+    A queued trial launches before any draw, so a grid's retries still queued when it gained a
+    cell are settled as never started, and queued again after that cell.
 
     :param optuna.Study study: Study about to allocate work.
     :param Phase | None phase: Phase whose target above grid cardinality may retry failed cells.
-    :param int failures_left: Consecutive failures that would reach the limit.
     :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
     trials = study.get_trials(deepcopy=False)
+    for number in () if phase is None else sorted(_held_retries(trials, phase)):
+        if trials[number].state == optuna.trial.TrialState.WAITING:
+            _settle_waiting(study, number, "the grid gained a value to draw before this retry")
+    trials = study.get_trials(deepcopy=False)
     sources = _scheduled_reruns(trials, phase)
-    interrupted = sum(map(_trial_interrupted, sources))
-    waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
-    sources = sources[: max(interrupted, failures_left - waiting)]
     first = len(trials)
     for source in sources:
         study.add_trial(

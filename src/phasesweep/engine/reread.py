@@ -29,7 +29,7 @@ from phasesweep.config.search import (
 from phasesweep.engine.attempts import (
     GateMeasurement,
     _pending_evidence_refusal,
-    _record_stale_trial_outcome,
+    _settle_waiting,
     _trial_attempt,
     artifact_gate_verdicts,
     read_finished_attempt,
@@ -71,6 +71,7 @@ from phasesweep.engine.optuna import (
     _counted_outcome,
     _distribution,
     _draw_positions,
+    _held_retries,
     _measured_trial_count,
     _PositionGridSampler,
     _sampling_trial_for_reread,
@@ -119,7 +120,6 @@ from phasesweep.engine.study_policy import (
     _recorded_environment_step,
     _recorded_outcome_sequence,
     _retire_partial_decision,
-    _retries_failures,
     _scheduled_reruns,
     _standing_abort,
     _validate_environment_cohort,
@@ -713,13 +713,18 @@ def _replay_slot(
     return Slot(source)
 
 
+#: Why a queued rerun that a kept attempt fills never launches.
+_FILLED = "a kept attempt of the phase finished this rerun"
+
+
 def next_slot(
     study: optuna.Study, experiment: Experiment, phase: Phase, launching: Collection[int] = ()
 ) -> Slot | None:
     """Return the trial a run of the study allocates next: the one budget rule.
 
     A queued rerun runs first, then the reruns :func:`_scheduled_reruns` owes, then a new draw,
-    and every slot spends one trial of the target. A study an accepted partial result ends
+    and every slot spends one trial of the target. A grid's queued retries wait for its undrawn
+    cells (:func:`_held_retries`). A study an accepted partial result ends
     (:func:`phasesweep.engine.selection.accepted_partial`) allocates nothing.
 
     :param optuna.Study study: A live study or an in-memory copy of one.
@@ -737,7 +742,10 @@ def next_slot(
     ):
         return None
     by_number = {trial.number: trial for trial in trials}
+    held = _held_retries(trials, phase)
     for trial in trials:
+        if trial.number in held:
+            continue
         if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs:
             source = trial.user_attrs[RERUN_OF_ATTR]
             assert type(source) is int  # _draw_positions validated the link.
@@ -801,20 +809,6 @@ def mirror_study(
     if record is not None:
         _stamp_identity(mirror, record)
     return mirror
-
-
-def _settle_waiting(study: optuna.Study, number: int) -> None:
-    """Settle a queued rerun that a kept attempt fills, so it cannot launch again.
-
-    :param optuna.Study study: The study holding the WAITING rerun.
-    :param int number: Its trial number.
-    """
-    trial = study.get_trials(deepcopy=False)[number]
-    study._storage.set_trial_state_values(trial._trial_id, optuna.trial.TrialState.RUNNING)
-    _record_stale_trial_outcome(
-        study, trial, cause="a kept attempt of the phase finished this rerun"
-    )
-    study.tell(number, state=optuna.trial.TrialState.FAIL)
 
 
 def _finish_asked(
@@ -1086,7 +1080,7 @@ def walk(
             ):
                 return
             if slot.waiting is not None:
-                _settle_waiting(mirror, slot.waiting.number)
+                _settle_waiting(mirror, slot.waiting.number, _FILLED)
             value, attrs = _assumed_verdict(experiment, mirror, _COMPLETE)
             source = slot.waiting or slot.rerun
             if asked is not None:
@@ -1106,7 +1100,7 @@ def walk(
             continue
         content = read(match)
         if slot.waiting is not None:
-            _settle_waiting(mirror, slot.waiting.number)
+            _settle_waiting(mirror, slot.waiting.number, _FILLED)
         state = _load_phase_policy_state(mirror, experiment)
         measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
         assert measured is not None  # kept_attempts takes only attempts with an outcome.
@@ -1490,7 +1484,7 @@ def _write_adopted(
     """
     _retire_partial_decision(study)
     if step.waiting is not None:
-        _settle_waiting(study, step.waiting.number)
+        _settle_waiting(study, step.waiting.number, _FILLED)
     study.add_trial(_with_abort(step) if launch_follows else step.row)
 
 
@@ -1822,8 +1816,8 @@ def launch_batch(
     """Bound launches before the next slot a kept attempt could fill.
 
     Launches stop at that slot so adoption runs again; with none, the whole remaining target
-    launches. A phase that retries failures also stops after its queued reruns and undrawn cells,
-    since its next retries are queued only then (:func:`_record_reruns`).
+    launches. A grid with undrawn cells also stops after its queued reruns and those cells, since
+    failed-cell retries are queued only after the last cell is drawn.
 
     :param Experiment experiment: Current config.
     :param Phase phase: Phase whose target applies.
@@ -1833,9 +1827,9 @@ def launch_batch(
     """
     trials = study.get_trials(deepcopy=False)
     remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-    if _retries_failures(phase):
+    if undrawn := _undrawn_cells(phase, trials):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
-        remaining = min(remaining, waiting + _undrawn_cells(phase, trials))
+        remaining = min(remaining, waiting + undrawn)
     pool, draws = kept_attempts(experiment, phase, study, others)
     if not pool:
         return remaining

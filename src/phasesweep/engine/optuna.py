@@ -213,6 +213,28 @@ def _measured_draw_positions(trials: Sequence[optuna.trial.FrozenTrial]) -> set[
     }
 
 
+def _held_retries(trials: Sequence[optuna.trial.FrozenTrial], phase: Phase) -> set[int]:
+    """Return a grid's queued and interrupted retries while it has a cell no trial drew.
+
+    A grid tries every value before it retries one, so a retry left over from a stopped run
+    cannot reach the failure limit before a value added since was tried.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
+    :param Phase phase: The phase, whose grid may have grown.
+    :return set[int]: Their trial numbers, none once every cell is drawn.
+    """
+    if phase.sampler.type != "grid" or not _undrawn_cells(phase, trials):
+        return set()
+    positions = _draw_positions(trials)
+    tried = {positions[trial.number] for trial in _finished_trials(trials)}
+    return {
+        trial.number
+        for trial in trials
+        if positions[trial.number] in tried
+        and (trial.state == optuna.trial.TrialState.WAITING or _trial_interrupted(trial))
+    }
+
+
 def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     """Count the attempts beyond the first at their draw position that finished or will: retries spent.
 

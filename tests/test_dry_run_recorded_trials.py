@@ -353,7 +353,7 @@ def test_a_stale_queued_rerun_uses_its_siblings_finished_trial_without_a_program
     with pytest.raises(PhaseTimeoutError):
         run_experiment(original)
     study = phase_study(original, "a")
-    _record_reruns(study, phase, 5)
+    _record_reruns(study, phase)
     queued = study.get_trials(deepcopy=False)[-1]
     assert queued.state == _STATE.WAITING
     other = objective.model_copy(update={"key": "acc"})
