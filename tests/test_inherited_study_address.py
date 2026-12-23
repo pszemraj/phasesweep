@@ -29,7 +29,13 @@ from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
-from tests.conftest import make_experiment, write_trainer
+from tests.conftest import (
+    announce_start,
+    cut_trial_at_phase_deadline,
+    killed_while_training,
+    make_experiment,
+    write_trainer,
+)
 from tests.plan_helpers import plan_lines, plan_total
 from tests.recovery_helpers import fabricate_stale_trial
 
@@ -248,8 +254,8 @@ def _chain(
 def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
     """Write a trainer that reports ``x + y + z`` and logs each call's phase.
 
-    In ``last`` it fails while a file ``broken`` beside it is empty or lists its ``y``, and hangs
-    while a file ``slow`` lists it.
+    In ``last`` it fails while a file ``broken`` beside it is empty or lists its ``y``, and creates
+    ``started`` and hangs while a file ``slow`` lists it.
 
     :param Path tmp_path: Directory holding the trainer and its call log.
     :return tuple[Path, Path]: The trainer and its call log.
@@ -273,6 +279,7 @@ def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
             if os.environ["PHASESWEEP_PHASE"] == "last" and (Path({str(tmp_path)!r}) / name).exists()
         }}
         if str(args.y) in listed.get("slow", []):
+            {announce_start(tmp_path / "started")}
             time.sleep(60)
         if "broken" in listed and (not listed["broken"] or str(args.y) in listed["broken"]):
             raise SystemExit(3)
@@ -572,8 +579,10 @@ def test_an_interrupted_study_still_leaves_another_environments_trials_alone(
         run_experiment(chain(False))
     monkeypatch.setenv("DATA_TAG", "b")
     (tmp_path / "slow").write_text(slow)
+    cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
     with pytest.raises(PhaseTimeoutError):
-        run_experiment(chain(True, timeout_seconds_per_phase=1.5))
+        run_experiment(chain(True, timeout_seconds_per_phase=60.0))
+    assert killed_while_training(cut)
     (tmp_path / "slow").unlink()
     monkeypatch.setenv("DATA_TAG", "a")
     with pytest.raises(StudyFingerprintMismatchError, match='DATA_TAG "b" -> "a"'):
@@ -613,7 +622,7 @@ def test_failures_adopted_between_launches_leave_the_whole_limit_to_the_retries(
 
 @pytest.mark.integration
 def test_failures_their_study_went_on_past_do_not_stop_the_one_that_adopts_them(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first study was raised past its abort and then interrupted, so inserting a phase asks for no further raise."""
     trainer, calls = _sum_trainer(tmp_path)
@@ -627,8 +636,10 @@ def test_failures_their_study_went_on_past_do_not_stop_the_one_that_adopts_them(
         run_experiment(chain(False, 3))
     third = _newest_last_study(chain(False, 3)).trials[2]
     (tmp_path / "slow").write_text(str(third.params["y"]))
+    cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
     with pytest.raises(PhaseTimeoutError):
-        run_experiment(chain(False, 9, timeout_seconds_per_phase=1.5))
+        run_experiment(chain(False, 9, timeout_seconds_per_phase=60.0))
+    assert killed_while_training(cut)
     (tmp_path / "slow").unlink()
     (tmp_path / "broken").unlink()
     before = len(_calls(calls))
@@ -701,23 +712,25 @@ def test_a_fixed_phases_retry_that_measured_goes_before_the_crash_it_replaced(
 
 @pytest.mark.integration
 def test_an_accepted_timeout_past_a_retired_abort_is_replayed_where_the_phase_returns(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first study aborted before the raise, the second was cut short and accepted, so going back trains nothing and the dry run says so."""
     trainer, calls = _sum_trainer(tmp_path)
 
-    def chain(middle: bool, n_trials: int, seconds: float = 1.5) -> Experiment:
+    def chain(middle: bool, n_trials: int) -> Experiment:
         spec = _chain(tmp_path, trainer, middle=middle, ys=(1, 2, 3, 4), sampler="grid")
-        limits = {"timeout_seconds_per_phase": seconds, "allow_incomplete_on_timeout": True}
+        limits = {"timeout_seconds_per_phase": 60.0, "allow_incomplete_on_timeout": True}
         return _last(spec, n_trials=n_trials, max_consecutive_failures=2, **limits)
 
     (tmp_path / "broken").touch()
     with pytest.raises(PhaseSweepError, match="2 consecutive trials failed"):
-        run_experiment(chain(False, 4, seconds=60))
+        run_experiment(chain(False, 4))
     (tmp_path / "broken").unlink()
     tried = [trial.params["y"] for trial in _newest_last_study(chain(False, 4)).trials]
     (tmp_path / "slow").write_text(str(max(tried)))
+    cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
     accepted = run_experiment(chain(True, 6))["last"]
+    assert killed_while_training(cut)
     assert accepted.completion["incomplete"]
     before = _calls(calls)
 

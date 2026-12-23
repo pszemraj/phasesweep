@@ -55,12 +55,15 @@ from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     add_synthetic_trial,
     addressed_phase_study,
+    announce_start,
     bounded_metric,
     cli_refusal_text,
     count_launches,
+    cut_trial_at_phase_deadline,
     fresh_identity,
     invoke_cli_boundary,
     json_key_metric,
+    killed_while_training,
     make_experiment,
     new_phase_study,
     parent_child_experiment,
@@ -320,12 +323,12 @@ def test_accepted_partial_replay_proves_the_winners_evidence_but_the_preview_lea
 
 @pytest.mark.integration
 def test_a_stale_queued_rerun_uses_its_siblings_finished_trial_without_a_program(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A queued slot interrupted during adoption still costs zero launches to fill."""
     trainer = write_trainer(
         tmp_path / "trainer",
-        """
+        f"""
         import argparse
         import time
         from pathlib import Path
@@ -336,8 +339,9 @@ def test_a_stale_queued_rerun_uses_its_siblings_finished_trial_without_a_program
         checkpoint = args.out.with_name("checkpoint")
         if not checkpoint.exists():
             checkpoint.touch()
-            time.sleep(30)
-        args.out.write_text('{"loss": 1, "acc": 2}')
+            {announce_start(tmp_path / "started")}
+            time.sleep(60)
+        args.out.write_text('{{"loss": 1, "acc": 2}}')
         """,
     )
     phase = _phase("a", 1, fixed=True)
@@ -347,10 +351,12 @@ def test_a_stale_queued_rerun_uses_its_siblings_finished_trial_without_a_program
         persistent=tmp_path,
         trial_command=f"{shlex.quote(str(trainer))} --out {{trial_dir}}/r.json {{overrides}}",
         metric=metric,
-        phases=[phase.model_copy(update={"timeout_seconds_per_phase": 2.0})],
+        phases=[phase.model_copy(update={"timeout_seconds_per_phase": 60.0})],
     )
+    cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
     with pytest.raises(PhaseTimeoutError):
         run_experiment(original)
+    assert killed_while_training(cut)
     study = phase_study(original, "a")
     _record_reruns(study, phase)
     queued = study.get_trials(deepcopy=False)[-1]

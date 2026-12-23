@@ -68,16 +68,16 @@ _CELLS = {
 
 
 def _trainer(
-    tmp_path: Path, *failing: str, always: bool = False, seconds: float = 0
+    tmp_path: Path, *failing: str, always: bool = False, slow_after: int = 0
 ) -> tuple[Path, Path]:
     """Write a trainer that logs each launch's ``x y seed`` and writes ``loss``, lowest at x=3 and y=0.
 
-    A launch hangs while a file ``slow`` beside the trainer holds it.
+    A launch creates ``started`` beside the trainer and hangs while a file ``slow`` there holds it.
 
     :param Path tmp_path: Directory for the trainer and its launch log.
     :param str failing: Launches, as logged, that exit 1 as many times as they are given.
     :param bool always: Fail those launches every time instead, defaults to False.
-    :param float seconds: How long a launch trains before it fails, defaults to 0.
+    :param int slow_after: Launches of the slow one that do not hang, defaults to 0.
     :return tuple[Path, Path]: The trainer script and its launch log.
     """
     launches = tmp_path / "launches.txt"
@@ -98,10 +98,10 @@ def _trainer(
         with log.open("a") as handle:
             handle.write(launch + "\\n")
         slow = log.with_name("slow")
-        if slow.exists() and slow.read_text() == launch:
+        if slow.exists() and slow.read_text() == launch and seen.count(launch) >= {slow_after}:
+            {announce_start(tmp_path / "started")}
             time.sleep(60)
         if launch in {failing!r} and ({always!r} or seen.count(launch) < {failing!r}.count(launch)):
-            time.sleep({seconds!r})
             sys.exit(1)
         args.out.write_text(json.dumps({{"loss": (args.x - 3) ** 2 + args.y}}))
         """,
@@ -509,7 +509,7 @@ def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
     "stopped", [False, True], ids=["straight-on", "stopped-in-its-first-trial"]
 )
 def test_a_value_added_later_trains_before_the_retries_an_earlier_run_left(
-    tmp_path: Path, stopped: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool
 ) -> None:
     """Leftover retries would reach the limit again before the new value trains, also when a first try of it was cut short."""
     failing = [f"{x} 0 0" for x in (4, 5, 6, 7)]
@@ -533,9 +533,11 @@ def test_a_value_added_later_trains_before_the_retries_an_earlier_run_left(
     grown = grid(1, 2, 3, 4, 5, 6, 7, 8)
     if stopped:
         (tmp_path / "slow").write_text("8 0 0")
-        cut = grown.phases[0].model_copy(update={"timeout_seconds_per_phase": 1.0})
+        limited = grown.phases[0].model_copy(update={"timeout_seconds_per_phase": 60.0})
+        cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
         with pytest.raises(PhaseTimeoutError):
-            run_experiment(grown.model_copy(update={"phases": [cut]}))
+            run_experiment(grown.model_copy(update={"phases": [limited]}))
+        assert killed_while_training(cut)
         (tmp_path / "slow").unlink()
 
     assert run_experiment(grown)["p"].params == {"x": 3}
@@ -580,14 +582,18 @@ def test_an_added_value_needs_no_trials_for_the_retries_an_earlier_run_left(
     assert winner.params == {"y": 0 if taken else 4}
 
 
-def test_a_value_added_after_an_accepted_timeout_trains(tmp_path: Path) -> None:
+def test_a_value_added_after_an_accepted_timeout_trains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The timed-out result was accepted for the grid it had, so the same config replays it and a larger grid continues."""
-    trainer, launches = _trainer(tmp_path, "1 0 0", always=True, seconds=1.0)
+    trainer, launches = _trainer(tmp_path, "1 0 0", always=True, slow_after=1)
+    (tmp_path / "slow").write_text("1 0 0")
+    cut = cut_trial_at_phase_deadline(monkeypatch, started=tmp_path / "started")
 
     def grid(*choices: int) -> Experiment:
         space = {"x": {"type": "categorical", "choices": list(choices)}}
         spec = _experiment(tmp_path, trainer, "grid", 30, search_space=space)
-        limits = {"timeout_seconds_per_phase": 2.5, "allow_incomplete_on_timeout": True}
+        limits = {"timeout_seconds_per_phase": 60.0, "allow_incomplete_on_timeout": True}
         return spec.model_copy(
             update={
                 "phases": [
@@ -599,6 +605,8 @@ def test_a_value_added_after_an_accepted_timeout_trains(tmp_path: Path) -> None:
     for _ in range(2):
         winner = run_experiment(grid(1, 2))["p"]
         assert (winner.params, winner.completion["incomplete"]) == ({"x": 2}, True)
+        assert killed_while_training(cut)
+    (tmp_path / "slow").unlink()
     before = len(_launched(launches))
 
     assert run_experiment(grid(1, 2, 3))["p"].params == {"x": 3}

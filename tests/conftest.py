@@ -1686,9 +1686,9 @@ _CUT_POLL_MILLISECONDS = 20
 
 
 def cut_trial_at_phase_deadline(
-    monkeypatch: pytest.MonkeyPatch, *, trial_id: int, started: Path
+    monkeypatch: pytest.MonkeyPatch, *, started: Path, trial_id: int | None = None
 ) -> list[ProcessResult]:
-    """Let the phase deadline fall while trial ``trial_id`` trains, without waiting out the budget.
+    """Let the phase deadline fall while one trial trains, without waiting out the budget.
 
     While that one trial runs, the supervisor module's clock reads the real time until the
     trainer creates ``started`` (see :func:`announce_start`), then reads its phase deadline. The
@@ -1703,8 +1703,9 @@ def cut_trial_at_phase_deadline(
     find its run deadline, set on the real clock, already past.
 
     :param pytest.MonkeyPatch monkeypatch: Fixture that restores the phase module.
-    :param int trial_id: Optuna number of the trial the deadline cuts, once.
     :param Path started: File the cut trial's trainer creates once it runs; must not exist yet.
+    :param int | None trial_id: Optuna number of the trial the deadline cuts, once; defaults to the
+        first trial of a phase with a budget that creates ``started``.
     :return list[ProcessResult]: Filled with the cut trial's supervised result, for
         :func:`killed_while_training`.
     """
@@ -1716,9 +1717,9 @@ def cut_trial_at_phase_deadline(
     cut: list[ProcessResult] = []
 
     def launch(**kwargs: object) -> ExecutedTrial:
-        if kwargs["trial_id"] != trial_id or cut:
-            return real_launch_trial(**kwargs)
         deadline = kwargs["wallclock_deadline"]
+        if cut or (deadline is None if trial_id is None else kwargs["trial_id"] != trial_id):
+            return real_launch_trial(**kwargs)
         assert isinstance(deadline, float) and not started.exists()
         real_monotonic = time.monotonic
         jump: list[float] = []
@@ -1734,6 +1735,8 @@ def cut_trial_at_phase_deadline(
             )
             during_launch.setattr(process_mod, "_POLL_MAX_MILLISECONDS", _CUT_POLL_MILLISECONDS)
             executed = real_launch_trial(**kwargs)
+        if trial_id is None and not jump:
+            return executed
         cut.append(executed.process)
         clock.now = 10_000.0
         return executed
