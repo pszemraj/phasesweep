@@ -1030,16 +1030,12 @@ def walk(
     :return Iterator[Adopt | Launch]: The slots in allocation order.
     """
     adaptive = _adaptive(phase)
-    held = (
-        {
-            draws[attempt_id]
-            for row in mirror.get_trials(deepcopy=False)
-            if isinstance(attempt_id := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
-            and attempt_id in draws
-        }
-        if draws
-        else set()
-    )
+    held = {
+        draws[attempt_id]
+        for row in mirror.get_trials(deepcopy=False)
+        if isinstance(attempt_id := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
+        and attempt_id in draws
+    }
     positioned = phase.sampler.type == "random" and phase_draws(phase)
     by_result = phase.sampler.type == "grid" or not phase_draws(phase)
     cells = None
