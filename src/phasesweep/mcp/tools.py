@@ -51,7 +51,7 @@ from phasesweep.engine.read import (
     generation_config_matches,
     read_result,
 )
-from phasesweep.engine.resume import _preflight_skipped_winners, resume_start, selection_restart
+from phasesweep.engine.resume import _preflight_skipped_winners
 from phasesweep.engine.run import trainer_default_warnings
 from phasesweep.engine.trial import (
     UnsetListedNames,
@@ -59,8 +59,8 @@ from phasesweep.engine.trial import (
     _unset_listed_names,
     unset_listed_sentence,
 )
+from phasesweep.errors import OperatorAction
 from phasesweep.mcp.errors import (
-    CHECK_CATALOG_COMMAND,
     CatalogEntryInvalidError,
     CatalogError,
     CatalogReloadRefusal,
@@ -69,6 +69,7 @@ from phasesweep.mcp.errors import (
     ExperimentBusyError,
     InvalidPhaseError,
     LaunchInProgressError,
+    LockProbeUnavailableError,
     McpToolError,
     NeverRunError,
     OutsideSweepCancelRefusedError,
@@ -87,14 +88,10 @@ from phasesweep.mcp.errors import (
     SweepsRunningError,
     UnknownExperimentError,
     UnknownRunError,
-    foreign_runner_step,
-    live_runner_step,
+    UnservedRunCancelDeniedError,
     recover_run_step,
-    relaunch_step,
-    runner_stop_step,
 )
 from phasesweep.mcp.failures import (
-    EXPERIMENT_LOCK_UNREADABLE,
     EXPERIMENT_PATH_UNREACHABLE,
     EXPERIMENT_TREE_UNWRITABLE,
     LOCK_DIR_UNUSABLE,
@@ -103,7 +100,6 @@ from phasesweep.mcp.failures import (
     diagnose,
     failure_payload,
     response_failure,
-    stop_for_recovery,
 )
 from phasesweep.mcp.outside_sweeps import (
     newest_outside_sweep,
@@ -152,7 +148,6 @@ from phasesweep.runtime.files import ensure_private_dir, open_private_text
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_required
 from phasesweep.runtime.process import fd_ready
 from phasesweep.runtime.reaper import (
-    READABLE_PID_NAMESPACE_STEP,
     in_initial_pid_namespace,
     kill_stale_group,
     read_boot_id,
@@ -175,11 +170,7 @@ AWAIT_RECHECK_SECONDS = 5
 
 #: A launch result's warning when this process is outside the host's initial PID namespace: the
 #: runner joins this namespace and the kernel ends it with the namespace, which no record shows.
-SANDBOXED_LAUNCH_WARNING = (
-    "This server runs in a sandbox, outside the host's initial PID namespace, so the run ends "
-    "when the sandbox does. For a run that must outlive it, the operator launches from a host "
-    "shell or serves MCP on the host."
-)
+SANDBOXED_LAUNCH_WARNING = "This server runs in a sandbox, so the run ends when the sandbox does."
 
 #: The interpreter's pre-import code hooks, which the runner never inherits from the server. The
 #: user site stays as the server has it, so trainers see the same site as from a shell.
@@ -708,8 +699,8 @@ class PhaseSweepMCP:
         if handle is None:
             if self._runs.has_run_records(run_id):
                 raise McpToolError(
-                    f"MCP state has an unreadable or orphaned record for run {run_id!r}. "
-                    f"Ask the operator to run {CHECK_CATALOG_COMMAND} and resolve it."
+                    f"the record of run {run_id!r} in the MCP state directory is unreadable or "
+                    "orphaned."
                 )
             raise UnknownRunError(run_id)
         return handle
@@ -748,7 +739,7 @@ class PhaseSweepMCP:
         if snapshot is None:
             experiment = self._load_run_experiment(handle, located)
             if source == "current_shared_study":
-                require_reachable_journal(handle.run_id, experiment)
+                require_reachable_journal("run", handle.run_id, experiment)
                 try:
                     live_status, views = read_result(
                         experiment, generation_id=handle.run_id, comparison_experiment=comparison
@@ -760,7 +751,7 @@ class PhaseSweepMCP:
                     WinnerIntegrityError,
                 ) as exc:
                     log.info("persistent state read failed for run=%s: %s", handle.run_id, exc)
-                    raise RunPersistentStateUnavailableError(handle.run_id) from None
+                    raise RunPersistentStateUnavailableError("run", handle.run_id) from None
                 # A live read may span the runner's final snapshot write; a durable one wins.
                 observation = self._runs.observe(handle, view=view)
                 snapshot, source = self._result_source(observation)
@@ -954,7 +945,7 @@ class PhaseSweepMCP:
         return None, "current_shared_study" if live else "terminal_snapshot_unavailable"
 
     def _sweeps_running(
-        self, reg: RegisteredExperiment, live: Sequence[RunHandle], recovery_required: Sequence[str]
+        self, reg: RegisteredExperiment, live: Sequence[RunHandle]
     ) -> SweepsRunningError | None:
         """Refuse, before a spawn, a launch the sweep guard would refuse in the runner.
 
@@ -964,7 +955,6 @@ class PhaseSweepMCP:
 
         :param RegisteredExperiment reg: The experiment to launch; only its config's setting counts.
         :param Sequence[RunHandle] live: This state's runs observed running.
-        :param Sequence[str] recovery_required: Run ids among ``live`` that need recovery.
         :raises McpToolError: The lock directory cannot be read.
         :return SweepsRunningError | None: The refusal, naming this state's runs by run id and
             catalog id, or ``None`` when the launch may start.
@@ -984,8 +974,7 @@ class PhaseSweepMCP:
         if not blockers and not others:
             return None
         return SweepsRunningError(
-            [*blockers.items(), *((None, name) for name in dict.fromkeys(others))],
-            recovery_required=recovery_required,
+            [*blockers.items(), *((None, name) for name in dict.fromkeys(others))]
         )
 
     def launch(self, experiment_id: str, from_phase: str | None = None) -> JsonObject:
@@ -1006,15 +995,15 @@ class PhaseSweepMCP:
         :raises ExperimentBusyError: The experiment already has a live run, or another process
             holds its lock.
         :raises McpToolError: The entry's tree is a copy whose writes its standing original
-            would meet, a required directory is unusable, or the experiment's lock file is
-            unreadable, so the runner would fail its preflight.
+            would meet, or a required directory is unusable, so the runner would fail its
+            preflight.
+        :raises LockProbeUnavailableError: The experiment's lock file cannot be read.
         :raises SweepsRunningError: Another sweep runs on this machine, or another of this
             state's runs is live, and the experiment's config does not set
             ``allow_concurrent_sweeps``.
         :raises RunStateUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
         :raises RunnerExitedBeforeReceiptError: The runner exited before its launch receipt.
-        :raises McpToolError: This server's PID namespace is unreadable.
         :raises RuntimeError: The runner's process identity could not be read.
         :return JsonObject: The run id, experiment id, ``running`` state, and a warning when
             this process runs in a sandbox whose end ends the run.
@@ -1053,23 +1042,17 @@ class PhaseSweepMCP:
             if unreadable:
                 raise RunStateUnknownError(unreadable)
             live: list[RunHandle] = []
-            recovery_required_run_ids: list[str] = []
             for inventory_handle in handles:
                 observation = self._runs.observe(inventory_handle)
                 if observation.state != "running":
                     continue
+                if inventory_handle.experiment_id == experiment_id:
+                    raise ExperimentBusyError(
+                        experiment_id,
+                        inventory_handle.run_id,
+                        recovery_required=observation.recovery_required,
+                    )
                 live.append(inventory_handle)
-                if observation.recovery_required:
-                    recovery_required_run_ids.append(inventory_handle.run_id)
-            busy = next((h for h in live if h.experiment_id == experiment_id), None)
-            if busy is not None:
-                raise ExperimentBusyError(
-                    experiment_id,
-                    busy.run_id,
-                    recovery_required=busy.run_id in recovery_required_run_ids,
-                    in_original=not handle_in_tree(busy, reg.artifact_root)
-                    and holds_run_generation(busy, reg.artifact_root),
-                )
             # Read before the lock probe, so any generation claimed after this read belongs to
             # a sweep that took the lock after the probe and is newer than this run. A missing
             # or damaged pointer reads as no generation and never stops the launch.
@@ -1094,9 +1077,9 @@ class PhaseSweepMCP:
                 log.info("lock probe failed for experiment=%s: %s", experiment_id, exc)
                 # An OS error comes from the lock file itself, anything else from the lock
                 # directory the sweep marker and GPU leases need.
-                raise McpToolError(
-                    EXPERIMENT_LOCK_UNREADABLE if isinstance(exc, OSError) else LOCK_DIR_UNUSABLE
-                ) from None
+                if isinstance(exc, OSError):
+                    raise LockProbeUnavailableError(experiment_id) from None
+                raise McpToolError(LOCK_DIR_UNUSABLE) from None
             if lock_held:
                 raise ExperimentBusyError(experiment_id, None)
             # The runner's lock refuses both in this order (``unwritable_launch_directory``); a
@@ -1105,15 +1088,16 @@ class PhaseSweepMCP:
             if unreachable is not None:
                 log.info("launch refused for experiment=%s: %s", experiment_id, unreachable)
                 raise McpToolError(EXPERIMENT_PATH_UNREACHABLE)
+            unwritable: Exception | None
             try:
                 unwritable = unwritable_lock_directory(reg.experiment)
             except ConfigError as exc:
-                raise McpToolError(str(exc)) from None
+                unwritable = exc
             if unwritable is not None:
                 log.info("launch refused for experiment=%s: %s", experiment_id, unwritable)
                 raise McpToolError(EXPERIMENT_TREE_UNWRITABLE)
-            # The runner's own marker would refuse it at preflight; the operator alone opts in.
-            sweeps_running = self._sweeps_running(reg, live, recovery_required_run_ids)
+            # The runner's own marker would refuse it at preflight.
+            sweeps_running = self._sweeps_running(reg, live)
             if sweeps_running is not None:
                 raise sweeps_running
             config_bytes = self._current_config_bytes(reg, refusal)
@@ -1159,9 +1143,9 @@ class PhaseSweepMCP:
         :raises CatalogEntryInvalidError: The id names a catalog entry that failed to load.
         :raises UnknownRunError: The run has no records.
         :raises McpToolError: Records exist but no handle can be read.
-        :raises PermissionDeniedError: The run's catalog entry does not allow cancel now, or,
-            once the entry has left the catalog, names another experiment's output or fails
-            to load, did not at launch.
+        :raises PermissionDeniedError: The run's catalog entry does not allow cancel now.
+        :raises UnservedRunCancelDeniedError: The entry has left the catalog, names another
+            experiment's output or fails to load, and cancel was not allowed at launch.
         :raises RunOfAnotherProjectError: The run's catalog entry names a copy of the project
             the run launched in, which still stands.
         :raises RunLaunchUnsettledError: The launch has no process identity yet.
@@ -1198,7 +1182,7 @@ class PhaseSweepMCP:
             if handle_in_tree(handle, current.artifact_root):
                 allowed = current.allow_cancel
             elif holds_run_generation(handle, current.artifact_root):
-                raise RunOfAnotherProjectError(run_id, handle.experiment_id)
+                raise RunOfAnotherProjectError(run_id)
             else:
                 unserved, allowed = "gone", handle.allow_cancel
         except CatalogEntryInvalidError:
@@ -1209,13 +1193,9 @@ class PhaseSweepMCP:
         except UnknownExperimentError:
             unserved, allowed = "gone", handle.allow_cancel
         if not allowed:
-            raise PermissionDeniedError(
-                "cancel",
-                handle.experiment_id,
-                stop_step=self._runner_stop_step(handle),
-                # A failed entry's own declaration refused a run that launched with the grant.
-                unserved=None if handle.allow_cancel else unserved,
-            )
+            if unserved is not None and not handle.allow_cancel:
+                raise UnservedRunCancelDeniedError(run_id, unserved)
+            raise PermissionDeniedError("cancel", handle.experiment_id)
         view = self._runs.runner_view(handle)
         observation = self._runs.observe(handle, view=view)
         if observation.state == "running":
@@ -1286,11 +1266,9 @@ class PhaseSweepMCP:
                     if failure is None:
                         failure = cleanup_uncertain_payload([], run_id=handle.run_id)
                         if observation.runner_awaiting_terminal_status:
-                            live_step = live_runner_step(identity.pid, identity.pgid, handle.run_id)
                             failure["remediation"] = (
-                                "Cancellation could not stop the runner, so trial cleanup "
-                                "is unconfirmed. Stop monitoring and ask the operator: "
-                                f"{live_step} Then {recover_run_step(handle.run_id)}."
+                                "Cancellation could not stop the runner. Ask the user to "
+                                f"{recover_run_step(handle.run_id)}."
                             )
                     if observation.terminal_status is None:
                         self._runs.mark_cleanup_uncertain(handle, failure=failure)
@@ -1333,12 +1311,27 @@ class PhaseSweepMCP:
                 )
                 return ResumePublicationUnusableError(reg.id, from_phase, state)
             if isinstance(exc, ResumeWinnerMissingError):
-                step = relaunch_step(resume_start(reg.experiment, phase_name), "so it runs first")
-                return ResumeNotReadyError(reg.id, from_phase, phase_name, step=step)
+                return ResumeNotReadyError(
+                    reg.id, from_phase, phase_name, "has no published winner", restart=True
+                )
             if isinstance(exc, ResumeSelectionChangedError):
-                step = relaunch_step(*selection_restart(reg.experiment, phase_name))
-                reason = f"was selected under {exc.selected_under}"
-                return ResumeNotReadyError(reg.id, from_phase, phase_name, reason, step=step)
+                return ResumeNotReadyError(
+                    reg.id,
+                    from_phase,
+                    phase_name,
+                    f"was selected under {exc.selected_under}",
+                    # This check reads no ledger, so the run may refuse the phase's study too.
+                    restart="a different config" not in exc.changed,
+                )
+            if isinstance(exc, WinnerIntegrityError) and exc.action is OperatorAction.FIX_CONFIG:
+                # The one winner a config key refuses; every other is a damaged record.
+                return ResumeNotReadyError(
+                    reg.id,
+                    from_phase,
+                    phase_name,
+                    "has an incomplete result, and allow_incomplete_on_timeout is false",
+                    restart=True,
+                )
             if isinstance(
                 exc, (RuntimeError, KeyError, TypeError, ValueError, AttributeError, OSError)
             ):
@@ -1352,7 +1345,8 @@ class PhaseSweepMCP:
                     reg.id,
                     from_phase,
                     phase_name,
-                    reason="has no compatible winner for the current config",
+                    "has no winner this config can reuse",
+                    restart=False,
                 )
             return exc
 
@@ -1393,14 +1387,16 @@ class PhaseSweepMCP:
         pending: RunHandle,
         *,
         cleanup_confirmed: bool,
-        error_class: str,
+        error: BaseException,
     ) -> None:
         """Write a failed launch's terminal status, logging rather than raising on failure.
 
         :param RunHandle pending: The launch's pre-spawn handle.
         :param bool cleanup_confirmed: Whether any spawned runner group is confirmed gone.
-        :param str error_class: Class name of the launch failure.
+        :param BaseException error: The launch failure; a runner's early exit is recorded in the
+            words the refusal gives the agent.
         """
+        error_class = type(error).__name__
         try:
             # A runner that already wrote its own terminal status keeps it.
             write_status_file_if_absent(
@@ -1416,8 +1412,9 @@ class PhaseSweepMCP:
                     "failure": failure_payload(
                         "internal_error",
                         "preflight",
-                        "Ask the operator to inspect the PhaseSweep server diagnostics "
-                        "before retrying.",
+                        str(error)
+                        if isinstance(error, RunnerExitedBeforeReceiptError)
+                        else f"Run {pending.run_id} did not start ({error_class}); no trial ran.",
                     ),
                 },
             )
@@ -1503,7 +1500,6 @@ class PhaseSweepMCP:
         :param str | None from_phase: Phase to resume from.
         :param PreparedRun preparation: The launch's preparation and inherited lease.
         :raises OSError: The log or the runner cannot be opened.
-        :raises McpToolError: This process's PID namespace is unreadable.
         :raises RuntimeError: The spawned runner's identity or receipt cannot be read.
         :return RunHandle: The spawned run's handle, which the runner persisted before its
             receipt.
@@ -1519,13 +1515,7 @@ class PhaseSweepMCP:
         runner_acknowledged = False
         try:
             pid_namespace = read_pid_namespace()
-            if pid_namespace is None:
-                raise McpToolError(
-                    "launch refused: this server cannot read its own PID namespace, so it could "
-                    "not tell its runner from other processes later. Ask the operator to "
-                    f"restart the MCP server this way: {READABLE_PID_NAMESPACE_STEP} Do not "
-                    "retry until they do."
-                )
+            assert pid_namespace is not None, "every catalog load requires a readable namespace"
             ready_read, ready_write = os.pipe()
             ack_read, ack_write = os.pipe()
             cmd = [
@@ -1613,35 +1603,10 @@ class PhaseSweepMCP:
                     exc,
                     acknowledged=runner_acknowledged,
                 )
-            self._record_launch_failure(
-                pending, cleanup_confirmed=cleanup_confirmed, error_class=type(exc).__name__
-            )
+            self._record_launch_failure(pending, cleanup_confirmed=cleanup_confirmed, error=exc)
             raise
         finally:
             for fd in (ready_read, ready_write, ack_read, ack_write):
                 if fd >= 0:
                     with contextlib.suppress(OSError):
                         os.close(fd)
-
-    def _runner_stop_step(self, handle: RunHandle) -> str | None:
-        """Name the operator's way to stop a running run whose cancellation was refused.
-
-        A runner that has exited gets its recovery step, never a signal: its PID may now
-        lead another job's group.
-
-        :param RunHandle handle: The run.
-        :return str | None: The step, or ``None`` when the run is not running.
-        """
-        view = self._runs.runner_view(handle)
-        observation = self._runs.observe(handle, view=view)
-        if observation.state != "running":
-            return None
-        if not observation.runner_awaiting_terminal_status:
-            failure = response_failure(self._runs, handle, view=view, observation=observation)
-            if failure is not None:
-                return str(failure["remediation"])
-            return f"Its runner has exited. {stop_for_recovery(handle.run_id)}"
-        if view.visibility == "observable":
-            return runner_stop_step(handle.run_id, handle.pid)
-        # Only a runner holding its lease in another PID namespace still awaits its status.
-        return foreign_runner_step(handle.run_id)

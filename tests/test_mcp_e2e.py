@@ -220,8 +220,10 @@ def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:
         assert wait_for_mcp_running_trial(app, run_a, timeout=30) == "running"
         with pytest.raises(SweepsRunningError) as exc_info:
             app.launch("slowb")
-        assert f"run_id {run_a!r} ('slowa')" in str(exc_info.value)
-        assert "await_run" in str(exc_info.value)
+        assert str(exc_info.value) == (
+            f"Another sweep is running on this machine (experiment 'slowa', run_id {run_a!r}), and "
+            "this config's allow_concurrent_sweeps is false."
+        )
         # Once the first sweep ends, the other experiment launches.
         assert app.cancel(run_a)["state"] == "cancelled"
         result = app.launch("slowb")
@@ -236,7 +238,7 @@ def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:
 def test_launch_refused_while_launch_lock_held(tmp_path: Path) -> None:
     # Holding the launch lock stands in for a concurrent launch mid-decision.
     # The cap check and spawn are serialized under it, so a second launch is
-    # told to retry rather than racing past the cap.
+    # refused rather than racing past the cap.
     from phasesweep.runtime.files import try_lock_file, unlock_file
 
     trainer = copy_fake_train(tmp_path)
@@ -250,7 +252,7 @@ def test_launch_refused_while_launch_lock_held(tmp_path: Path) -> None:
     held = try_lock_file(store._launch_lock_path)
     assert held is not None
     try:
-        with pytest.raises(LaunchInProgressError, match="launch is in progress"):
+        with pytest.raises(LaunchInProgressError, match="launch or recovery is in progress"):
             app.launch("slow")
     finally:
         unlock_file(held)

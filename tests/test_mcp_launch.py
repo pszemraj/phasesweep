@@ -17,6 +17,7 @@ from typing import IO, Literal
 from unittest.mock import Mock
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
 import phasesweep.engine.publication as publication_ops
@@ -28,6 +29,7 @@ from phasesweep.engine.errors import ResumeSelectionChangedError
 from phasesweep.engine.locking import _experiment_lock, sweep_marker
 from phasesweep.engine.paths import (
     _artifact_root_identity,
+    _generation_winner_path,
     _last_successful_generation_path,
     _phase_dir,
 )
@@ -61,6 +63,7 @@ from tests.conftest import (
     write_constant_trainer,
     write_experiment_config,
 )
+from tests.ledger_fixtures import reseal_winner
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     PopenCapture,
@@ -171,7 +174,7 @@ def test_launch_permission_denied_before_spawn(
     config = write_srv_config(tmp_path)
     app, _registry, _store = make_mcp_app(write_srv_catalog(tmp_path, config, allow=allow))
 
-    with pytest.raises(PermissionDeniedError, match=f"action '{action}' is not permitted"):
+    with pytest.raises(PermissionDeniedError, match=f"does not permit {action} for experiment"):
         app.launch("srv", **kwargs)
 
 
@@ -182,9 +185,9 @@ def test_launch_permission_denied_before_spawn(
 def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str
 ) -> None:
-    """A lock another process holds, or a lock directory or artifact root the runner cannot write, refuses the launch.
+    """A lock another process holds, or a lock directory or artifact root the runner cannot write, refuses the launch without a path.
 
-    Both would otherwise be reported ``running`` and fail the runner at its preflight.
+    Each would otherwise be reported ``running`` and fail the runner at its preflight.
     """
     _config, app, registry, store = side_effect_app(tmp_path)
     monkeypatch.setattr(mcp_tools.subprocess, "Popen", _fail_popen)
@@ -192,7 +195,7 @@ def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
         if blocker == "held_lock":
             stack.enter_context(_experiment_lock(registry.get("srv").experiment))
             expected: type[McpToolError] = ExperimentBusyError
-            message = "Another process holds this experiment's lock.*get_latest_run"
+            message = r"^Another phasesweep process is using experiment 'srv'\.$"
         elif blocker == "unwritable_root":
             root = Path(_artifact_root_identity(registry.get("srv").experiment))
             root.mkdir(parents=True, mode=0o500)
@@ -211,7 +214,7 @@ def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
 def test_launch_refuses_beside_another_sweep_before_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Another sweep's marker refuses the launch before a spawn, path-free, with both ways out."""
+    """Another sweep's marker refuses the launch before a spawn, path-free, naming that sweep and the key."""
     _config, app, registry, store = side_effect_app(tmp_path)
     monkeypatch.setattr(mcp_tools.subprocess, "Popen", _fail_popen)
     other = registry.get("srv").experiment.model_copy(
@@ -221,11 +224,10 @@ def test_launch_refuses_beside_another_sweep_before_spawn(
     with sweep_marker(other, generation_id=None), pytest.raises(SweepsRunningError) as refusal:
         app.launch("srv")
 
-    message = str(refusal.value)
-    assert message.startswith("Another sweep is running on this machine: experiment 'other';")
-    assert "ask the operator to set `allow_concurrent_sweeps: true`" in message
-    assert "never edit the config yourself" in message
-    assert str(tmp_path) not in message
+    assert str(refusal.value) == (
+        "Another sweep is running on this machine (experiment 'other'), and this config's "
+        "allow_concurrent_sweeps is false."
+    )
     assert store.launch_inventory()[0] == []
 
 
@@ -248,16 +250,15 @@ def test_launch_result_warns_that_a_sandboxed_run_ends_with_the_sandbox(
     else:
         assert isinstance(warning, str)
         assert "the run ends when the sandbox does" in warning
-        assert "serves MCP on the host" in warning
 
 
 @pytest.mark.parametrize(
     ("damage", "message"),
     [
-        pytest.param("dangling", "no longer validates", id="failed"),
+        pytest.param("dangling", "the experiment's published result is damaged", id="failed"),
         pytest.param(
             "unreadable",
-            "cannot read the recorded publication",
+            "this server cannot read the experiment's published result",
             id="permission_denied",
             marks=requires_nonroot,
         ),
@@ -282,7 +283,7 @@ def test_resume_refuses_an_unusable_publication_instead_of_reporting_no_winner(
         if damage == "unreadable":
             pointer.chmod(0o600)
 
-    assert "no winner yet" not in str(excinfo.value)
+    assert "no published winner" not in str(excinfo.value)
     assert store.launch_inventory()[0] == []
 
 
@@ -327,7 +328,7 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
     validate = Mock(wraps=publication_ops._validate_generation)
     monkeypatch.setattr(publication_ops, "_validate_generation", validate)
 
-    with pytest.raises(ResumeNotReadyError, match="earlier phase 'q' has no compatible winner"):
+    with pytest.raises(ResumeNotReadyError, match="phase 'q' has no winner this config can reuse"):
         app.launch("srv", from_phase="r")
 
     validate.assert_called_once()
@@ -346,7 +347,7 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
 def test_resume_refusal_names_the_changed_selection_input(
     tmp_path: Path, change: str, cause: str
 ) -> None:
-    """A skipped winner refused over one changed selection input names that input, at the launch gate with the skipped phase's from_phase and in a runner's failure."""
+    """A skipped winner refused over one changed selection input names that input, at the launch gate and in a runner's failure. The gate names the skipped phase's from_phase unless the training config changed, since the run may then refuse that phase's study too."""
     trainer = write_constant_trainer(tmp_path)
 
     def experiment(reduce: Literal["mean", "median"], goal: str) -> Experiment:
@@ -380,9 +381,9 @@ def test_resume_refusal_names_the_changed_selection_input(
 
     with pytest.raises(ResumeNotReadyError) as gate:
         app.launch("srv", from_phase="q")
+    step = "" if change == "training" else " Call launch_run with from_phase='p'."
     assert str(gate.value) == (
-        f"cannot resume 'srv' from phase 'q': earlier phase 'p' was selected under {cause}. "
-        "Call launch_run with from_phase='p' to reselect from the phase's recorded trials."
+        f"cannot start 'srv' at phase 'q': phase 'p' was selected under {cause}.{step}"
     )
     assert store.launch_inventory()[0] == []
 
@@ -394,6 +395,46 @@ def test_resume_refusal_names_the_changed_selection_input(
     assert isinstance(remediation, str)
     assert remediation.startswith(f"A phase this launch skipped was selected under {cause}.")
     assert "bounds" not in remediation
+
+
+@pytest.mark.integration
+def test_resume_refusal_names_a_missing_or_incomplete_winner(tmp_path: Path) -> None:
+    """A skipped phase with nothing published, or whose winner is a partial result the config does not accept, is refused with that reason and the phase to start at."""
+    p = Phase(name="p", n_trials=1, sampler=Sampler(type="grid"), fixed_overrides={"lr": 1})
+    q = Phase(
+        name="q",
+        inherits=["p"],
+        n_trials=1,
+        sampler=Sampler(type="grid"),
+        fixed_overrides={"wd": 0.1},
+    )
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path), phases=[p, q])
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    app, _registry, store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+
+    def refusal() -> str:
+        with pytest.raises(ResumeNotReadyError) as gate:
+            app.launch("srv", from_phase="q")
+        return str(gate.value)
+
+    assert refusal() == (
+        "cannot start 'srv' at phase 'q': phase 'p' has no published winner. "
+        "Call launch_run with from_phase='p'."
+    )
+
+    generation_id = run_experiment(experiment)["p"].generation_id
+    assert generation_id is not None
+    winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
+    winner["completion"]["incomplete"] = True
+    reseal_winner(experiment, generation_id, winner)
+
+    assert refusal() == (
+        "cannot start 'srv' at phase 'q': phase 'p' has an incomplete result, and "
+        "allow_incomplete_on_timeout is false. Call launch_run with from_phase='p'."
+    )
+    assert store.launch_inventory()[0] == []
 
 
 @pytest.mark.parametrize(
@@ -446,30 +487,21 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
         app.launch("srv")
 
     message = str(refused.value)
-    assert "cannot tell which runs are live: the MCP state has 1 unreadable or orphaned" in message
-    assert f"Unreadable or orphaned: {listed}." in message
-    # A trial carries the run id in its arguments only when its command uses {trial_dir}, and
-    # the listing by environment prints PIDs alone, never the environment it matched.
-    assert (
-        "For each run id, ask the operator, on the server host as the server's user, to wait "
-        "for or stop every process that `pgrep -af <run-id>` (its runner) and "
-        "`ps axeww | awk '/[P]HASESWEEP_GENERATION_ID=<run-id>/ {print $1}'` (its trials) "
-        "list, then move `runs/<run-id>.json` and `logs/<run-id>.*` out of the state directory"
-    ) in message
-    assert ("move a listed `runs/` file as it is" in message) is (run_id is None)
-    assert "inspect and repair" not in message
+    assert message == (
+        f"cannot tell which runs are live: the run record {listed} in the MCP state directory is "
+        "unreadable or orphaned."
+    )
     assert "cmd" not in captured
     assert store.launch_inventory()[0] == []
 
     check_args = ["mcp", "check", "--catalog", str(tmp_path / "srv.catalog.yaml")]
     check = CliRunner().invoke(cli_main, check_args)
     assert check.exit_code == 2, check.output
-    assert f"Unreadable or orphaned: {listed}." in check.output
+    assert message in check.output
     if run_id is not None:
         for lookup in (app.status, app.cancel):
             with pytest.raises(McpToolError, match="unreadable or orphaned") as refused:
                 lookup(run_id)
-            assert "`phasesweep mcp check --catalog CATALOG`" in str(refused.value)
             assert str(state_dir) not in str(refused.value)
 
     moved = tmp_path / "moved"

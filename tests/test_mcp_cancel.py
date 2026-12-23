@@ -21,7 +21,6 @@ from phasesweep.mcp.tools import PhaseSweepMCP
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
-    earlier_boot_id,
     make_mcp_app,
     make_run_handle,
     side_effect_app,
@@ -55,7 +54,6 @@ def test_cancel_follows_the_catalog_edited_after_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, granted: bool, reassigned: bool
 ) -> None:
     """The entry whose output holds the run decides by its current allow.cancel, so a later grant permits the cancel and a later revocation refuses it. An id since pointed at another experiment's output decides nothing: the run keeps its launch-time permission."""
-    monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
     config = write_srv_config(tmp_path)
     at_launch = {"launch": True, "cancel": not granted, "from_phase": True}
     app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, config, allow=at_launch))
@@ -82,108 +80,12 @@ def test_cancel_follows_the_catalog_edited_after_launch(
     with pytest.raises(PermissionDeniedError) as denied:
         app.cancel(run_id)
     assert store.observe(handle).state == "running"
-    denial = (
-        "action 'cancel' was not permitted for experiment 'srv' when this run launched, and its "
-        "catalog entry has since been removed or pointed at another output location, so the "
-        "catalog cannot grant it now."
-        if reassigned
-        else "action 'cancel' is not permitted for experiment 'srv' by catalog policy; only the "
-        "operator can enable it (allow.cancel: true)."
-    )
     assert str(denied.value) == (
-        f"{denial} To stop this run, the operator can check "
-        f"that `ps -p {handle.pid} -o args=` shows `runner.py --run-id {run_id}`, then run "
-        f"`kill -TERM {handle.pid}` from a host shell. Do not retry."
+        "run 'srv-edited' was launched without permission to cancel, and its catalog entry is "
+        "gone or names another output."
+        if reassigned
+        else "the catalog does not permit cancel for experiment 'srv' (allow.cancel is false)."
     )
-
-
-@pytest.mark.parametrize(
-    "dead_runner",
-    [
-        "cleanup-marker",
-        "pending-snapshot",
-        "pending-snapshot-with-recorded-failure",
-        "pending-snapshot-from-earlier-boot",
-    ],
-)
-def test_cancel_refusal_for_a_dead_runner_names_recovery_not_a_signal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dead_runner: str
-) -> None:
-    """A run whose runner is gone has no group to signal, so the refusal gives its recover-run step, also while a pending result snapshot reads the run as running."""
-    # A host-namespace server would name the recorded group, which may now lead another job's.
-    monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
-    config = write_srv_config(tmp_path)
-    app, registry, store = make_mcp_app(
-        write_srv_catalog(
-            tmp_path, config, allow={"launch": True, "cancel": False, "from_phase": True}
-        )
-    )
-    run_id = "srv-denied-dead"
-    experiment_id = registry.get("srv").id
-    boot_id = earlier_boot_id() if dead_runner == "pending-snapshot-from-earlier-boot" else None
-    stage_dead_run(
-        store,
-        run_id,
-        config,
-        experiment_id,
-        cleanup_uncertain=dead_runner == "cleanup-marker",
-        boot_id=boot_id,
-    )
-    if dead_runner == "pending-snapshot-with-recorded-failure":
-        recorded = {
-            "code": "trials_failed",
-            "stage": "execution",
-            "retryable": False,
-            "actor": "agent",
-            "remediation": "Every trial failed; fix the trainer.",
-        }
-        write_run_status(
-            store, run_id, returncode=1, result_snapshot_state="pending", failure=recorded
-        )
-    elif dead_runner.startswith("pending-snapshot"):
-        write_run_status(store, run_id, returncode=0, result_snapshot_state="pending")
-
-    with pytest.raises(PermissionDeniedError, match="action 'cancel' is not permitted") as denied:
-        app.cancel(run_id)
-
-    message = str(denied.value)
-    assert "kill" not in message
-    assert (
-        f"phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog CATALOG"
-        in message
-    )
-    assert app.status(run_id=run_id)["run"]["recovery_required"] is True
-
-
-def test_cancel_refusal_gives_no_pid_number_from_a_container_namespace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A server in a nested PID namespace finds the runner by run id, since its numbers name other processes on the host."""
-    monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: False)
-    config = write_srv_config(tmp_path)
-    app, registry, store = make_mcp_app(
-        write_srv_catalog(
-            tmp_path,
-            config,
-            allow={"launch": True, "cancel": False, "from_phase": True},
-        )
-    )
-    reg = registry.get("srv")
-    handle = make_run_handle(
-        run_id="srv-denied-nested",
-        experiment_id=reg.id,
-        config_sha256=reg.config_sha256,
-        config_path=str(config),
-    )
-    store.create(handle)
-
-    with pytest.raises(PermissionDeniedError, match="action 'cancel' is not permitted") as denied:
-        app.cancel(handle.run_id)
-
-    message = str(denied.value)
-    assert f"find the PID of `runner.py --run-id {handle.run_id}`" in message
-    assert str(handle.pid) not in message
-    assert str(handle.pgid) not in message
 
 
 def test_cancel_decataloged_run_uses_launch_time_permission(
@@ -259,8 +161,7 @@ def test_cancel_of_an_entry_that_failed_to_load_follows_its_declared_permission(
     launched_with_cancel: bool,
     declared_cancels: tuple[bool, ...],
 ) -> None:
-    """A failed id keeps cancellation only while every catalog entry with that id declares it, including one that loaded before its duplicate failed, so a revocation holds and a grant stays usable. A run launched without the permission is refused whatever the failed entry declares, and the refusal names the catalog check, since that entry's allow.cancel takes effect once it loads."""
-    monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: True)
+    """A failed id keeps cancellation only while every catalog entry with that id declares it, including one that loaded before its duplicate failed, so a revocation holds and a grant stays usable. A run launched without the permission is refused whatever the failed entry declares, and the refusal says so, since that entry's allow.cancel takes effect once it loads."""
     config = write_srv_config(tmp_path, name="broken")
     snapshot = config.read_bytes()
     first_cancel, *duplicate_cancels = declared_cancels
@@ -299,18 +200,11 @@ def test_cancel_of_an_entry_that_failed_to_load_follows_its_declared_permission(
     with pytest.raises(PermissionDeniedError) as denied:
         app.cancel(run_id)
     assert store.observe(handle).state == "running"
-    denial = (
-        "action 'cancel' is not permitted for experiment 'broken' by catalog policy; only the "
-        "operator can enable it (allow.cancel: true)."
-        if launched_with_cancel
-        else "action 'cancel' was not permitted for experiment 'broken' when this run launched, "
-        "and its catalog entry fails to load, so allow.cancel cannot grant it until the operator "
-        f"runs {mcp_errors.CHECK_CATALOG_COMMAND} and fixes what it reports."
-    )
     assert str(denied.value) == (
-        f"{denial} To stop this run, the operator can check "
-        f"that `ps -p {handle.pid} -o args=` shows `runner.py --run-id {run_id}`, then run "
-        f"`kill -TERM {handle.pid}` from a host shell. Do not retry."
+        "the catalog does not permit cancel for experiment 'broken' (allow.cancel is false)."
+        if launched_with_cancel
+        else "run 'broken-running' was launched without permission to cancel, and its catalog "
+        "entry no longer loads."
     )
 
 

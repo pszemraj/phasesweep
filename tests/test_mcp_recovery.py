@@ -273,7 +273,7 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
     else:
         preparation = store.prepare_launch(pending, config.read_bytes())
-        with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
+        with pytest.raises(RunLaunchUnsettledError, match="has no recorded runner"):
             app.cancel(run_id)
         log_path.write_bytes(log_bytes)
         artifacts.extend(
@@ -302,7 +302,7 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
     observation = store.observe(pending)
     assert observation.state == "running"
     assert observation.recovery_required
-    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
+    with pytest.raises(ExperimentBusyError, match="has a run that needs recovery"):
         app.launch("srv")
     assert {path: path.read_bytes() for path in artifacts} == original
     if preparation is None:
@@ -342,7 +342,7 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     assert "runner exited without writing a final status" in before["run"]["failure"]["remediation"]
     assert "phasesweep mcp recover-run" in before["run"]["failure"]["remediation"]
 
-    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
+    with pytest.raises(ExperimentBusyError, match="has a run that needs recovery"):
         app.launch("srv")
 
     dry = recover_run_cli(registry.state_dir, run_id)
@@ -403,9 +403,8 @@ def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_cla
 
     (command,) = re.findall(r"`(phasesweep mcp recover-run [^`]*)`", remediation)
     assert (
-        f"`{command}` (CATALOG is the MCP catalog whose entry names the run's project and "
-        "`workdir` where they are now, STATE_DIR its `state_dir`) on the server host, outside "
-        "any sandbox, then repeat it with `--confirm`" in remediation
+        f"`{command}` in a host shell (CATALOG is this server's catalog file, STATE_DIR the "
+        "`state_dir` in it)" in remediation
     )
     placeholders = {"STATE_DIR": str(registry.state_dir), "CATALOG": str(registry.catalog_path)}
     argv = [placeholders.get(word, word) for word in shlex.split(command)]

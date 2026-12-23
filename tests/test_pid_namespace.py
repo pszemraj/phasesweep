@@ -401,7 +401,7 @@ def test_a_foreign_namespace_met_after_another_failure_keeps_the_outside_sandbox
         ),
     ):
         assert failure["code"] == "cleanup_uncertain"
-        assert "outside any sandbox" in failure["remediation"]
+        assert "in a host shell" in failure["remediation"]
         assert "experiment configuration" not in failure["remediation"]
 
 
@@ -423,7 +423,7 @@ def test_foreign_namespace_refusals_collected_together_keep_the_outside_sandbox_
         raised.value, run_id="r0", stage="preflight", cleanup_confirmed=False
     )
     assert failure["code"] == "cleanup_uncertain"
-    assert "outside any sandbox" in failure["remediation"]
+    assert "in a host shell" in failure["remediation"]
     assert "experiment configuration" not in failure["remediation"]
 
 
@@ -466,7 +466,7 @@ def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_fa
     ):
         text = failure["remediation"]
         assert failure["code"] == "cleanup_uncertain"
-        assert text.index("`logs/r0.log`") < text.index("outside any sandbox"), text
+        assert text.index("`logs/r0.log`") < text.index("in a host shell"), text
         assert "experiment configuration" not in text, text
 
 
@@ -723,11 +723,8 @@ def test_a_runner_holding_its_lease_in_another_namespace_reads_running_and_refus
     with pytest.raises(RunNamespaceMismatchError) as caught:
         app.cancel(handle.run_id)
     assert str(caught.value) == (
-        f"Run {handle.run_id!r} was started in a different sandbox or on the host, so its runner "
-        "cannot be signalled from here; to stop it, the operator can find the PID of `runner.py "
-        f"--run-id {handle.run_id}` in `ps -A -o pid=,args=` and run `kill -TERM PID` from a "
-        "host shell. Nothing was signalled; do not retry cancellation, and keep monitoring it "
-        "with await_run."
+        f"Run {handle.run_id!r} was started in another sandbox or on the host, so it cannot be "
+        "signalled from here. Nothing was signalled."
     )
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
     assert store.observe(handle).state == "running"
@@ -744,7 +741,7 @@ def test_a_runner_that_let_go_of_its_lease_needs_recovery_at_once(
 
     leases.close()
     for _lease_file in ("free", "missing"):
-        with pytest.raises(ExperimentBusyError, match="needs operator recovery"):
+        with pytest.raises(ExperimentBusyError, match="has a run that needs recovery"):
             app.launch("srv")
         before = tree_snapshot(registry.state_dir)
         assert store.runner_view(handle).visibility == "absent"
@@ -756,7 +753,7 @@ def test_a_runner_that_let_go_of_its_lease_needs_recovery_at_once(
             assert failure["code"] == "cleanup_uncertain"
             assert "exited without writing a final status" in str(failure["remediation"])
             assert "phasesweep mcp recover-run" in str(failure["remediation"])
-            assert "outside any sandbox" in str(failure["remediation"])
+            assert "in a host shell" in str(failure["remediation"])
         assert results["awaited"] == "recovery_required"
         assert results["result_source"] == "terminal_snapshot_unavailable"
         assert live_runs(store) == [handle]

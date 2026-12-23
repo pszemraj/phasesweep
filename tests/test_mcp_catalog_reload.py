@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 from pathlib import Path
 
 import pytest
@@ -65,7 +66,7 @@ def test_launch_refuses_a_config_edited_after_its_reread(
         return original_inventory()
 
     monkeypatch.setattr(store, "launch_inventory", edit_during_launch)
-    with pytest.raises(ConfigChangedError, match="changed on disk during this call; retry once"):
+    with pytest.raises(ConfigChangedError, match=r"changed on disk during this call\.$"):
         app.launch("srv")
     assert "cmd" not in captured
     assert original_inventory()[0] == []
@@ -96,13 +97,9 @@ def _break_catalog(tmp_path: Path, catalog: Path, config: Path, damage: str) -> 
 
 
 #: How the refusal of each catalog-wide edit begins: it names the entries that fail to load.
-_REFUSED = ", so launches and inspection of a changed config are refused"
 REFUSALS = {
-    "catalog_yaml": f"the catalog file does not validate{_REFUSED}",
-    "namespace_alias": (
-        "catalog entry 'alias' failed to load and two catalog entries share one experiment's "
-        f"output or study{_REFUSED}"
-    ),
+    "catalog_yaml": "the catalog does not load, so launches are refused.",
+    "namespace_alias": "the catalog does not load (entry 'alias'), so launches are refused.",
 }
 
 
@@ -146,7 +143,7 @@ def test_invalid_edit_keeps_reads_and_refuses_launch_until_fixed(
         "cancel": True,
         "from_phase": False,
     }
-    with pytest.raises(CatalogReloadRefusedError, match=REFUSALS[damage]) as excinfo:
+    with pytest.raises(CatalogReloadRefusedError, match=re.escape(REFUSALS[damage])) as excinfo:
         app.launch("srv")
     refused = call_mcp_tool(app, TOOL_LAUNCH_RUN, {"experiment_id": "srv"})
     assert refused.isError
@@ -330,7 +327,7 @@ def test_changed_state_dir_refuses_launch_and_keeps_the_original_store(tmp_path:
         + f"  - id: other\n    config: {write_srv_config(tmp_path, name='other')}\n"
     )
 
-    with pytest.raises(CatalogReloadRefusedError, match="restarts it") as excinfo:
+    with pytest.raises(CatalogReloadRefusedError, match="names a different state_dir") as excinfo:
         app.launch("srv")
 
     assert str(tmp_path) not in str(excinfo.value)
@@ -348,7 +345,7 @@ def test_granting_launch_takes_effect_on_the_next_call(
     """Flipping allow.launch to true needs no restart."""
     config = write_srv_config(tmp_path)
     app, _registry, store = make_mcp_app(write_srv_catalog(tmp_path, config))
-    with pytest.raises(PermissionDeniedError, match=r"\(allow\.launch: true\)"):
+    with pytest.raises(PermissionDeniedError, match=r"\(allow\.launch is false\)"):
         app.launch("srv")
 
     write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)

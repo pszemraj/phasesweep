@@ -434,7 +434,7 @@ def test_a_state_path_beneath_a_dangling_symlink_names_the_link_and_its_target(
 def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every preflight reports, in one wording, the lock directory a launch would refuse, and reads still probe it."""
+    """Every preflight reports the lock directory a launch would refuse, and reads still probe it."""
     override = tmp_path / "missing-locks"
     monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(override))
     problem = f"could not check whether the experiment is active: Lock directory {override}"
@@ -452,7 +452,7 @@ def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
         tmp_path, {"exp": mcp_experiment_config_text(tmp_path)}, allow={"launch": True}
     )
     (entry,) = check_catalog(catalog).entries
-    assert problem in (entry.error or "")
+    assert f"Lock directory {override}" in (entry.error or "")
     assert f"mkdir -p -m 700 {override}" in (entry.suggestion or "")
 
 
@@ -749,7 +749,7 @@ def test_file_blocking_launch_directory_is_a_config_error(
     key: str,
     nested: bool,
 ) -> None:
-    """Every launch surface identifies a file occupying a required directory path."""
+    """The commands and ``mcp check`` name a file occupying a required directory path, and ``launch_run`` refuses without the path."""
     file = tmp_path / "blocking file"
     directory = file / "nested" if nested else file
     workdir = directory if key == "workdir" else tmp_path / "runs"
@@ -777,7 +777,8 @@ def test_file_blocking_launch_directory_is_a_config_error(
     assert problem in (entry.error or "")
     with pytest.raises(McpToolError) as refusal:
         app.launch("exp")
-    assert str(refusal.value) == problem
+    assert "cannot write under the experiment's `workdir`" in str(refusal.value)
+    assert str(tmp_path) not in str(refusal.value)
     assert not spawned
     assert not (workdir / experiment.experiment).exists()
     assert file.read_text(encoding="utf-8") == "keep this file"

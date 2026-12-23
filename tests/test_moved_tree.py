@@ -1082,7 +1082,7 @@ def _copy_during_mcp_run(tmp_path: Path, gate: Path) -> tuple[PhaseSweepMCP, Run
 def test_a_copied_projects_catalog_neither_lists_nor_cancels_the_originals_live_run(
     tmp_path: Path, runs: PhasesweepRuns
 ) -> None:
-    """A copy taken during a live MCP run, served over the same state directory, reads its own tree as its latest, refuses to cancel the run, and refuses a launch naming the run as the original project's, so the original's runner and trainer finish it."""
+    """A copy taken during a live MCP run, served over the same state directory, reads its own tree as its latest, refuses to cancel the run, and refuses a launch naming the live run, so the original's runner and trainer finish it."""
     gate = tmp_path / "gate"
     app, _store, run_id, copy_catalog = _copy_during_mcp_run(tmp_path, gate)
     try:
@@ -1099,10 +1099,8 @@ def test_a_copied_projects_catalog_neither_lists_nor_cancels_the_originals_live_
         cancel_mcp_run_quietly(app, run_id)
 
     assert isinstance(latest, dict) and latest["run_id"] == "srv"
-    assert f"run {run_id!r} belongs to the project it was launched in" in str(refused.value)
-    assert f"(run_id {run_id!r}) in the project it was launched in; entry 'srv' names a copy" in (
-        str(busy.value)
-    )
+    assert f"run {run_id!r} belongs to another copy of this project" in str(refused.value)
+    assert str(busy.value) == f"experiment 'srv' already has a running sweep (run_id {run_id!r})."
     assert running == "running"
     assert ended == "succeeded"
 

@@ -294,8 +294,7 @@ def test_damaged_storage_recovery_unblocks_launches(
         # Its trials may outlive the runner's marker, so another experiment waits for recovery.
         with pytest.raises(SweepsRunningError) as beside_dead_runner:
             app.launch("other")
-        assert f"run_id {run_id!r} ('t')" in str(beside_dead_runner.value)
-        assert f"For a run that needs recovery ({run_id!r})" in str(beside_dead_runner.value)
+        assert f"(experiment 't', run_id {run_id!r})" in str(beside_dead_runner.value)
 
         state_dir = tmp_path / "state"
         for confirm in (False, True):
@@ -403,7 +402,9 @@ def test_external_engine_lock_is_retryable_and_freezes_pre_generation_snapshot(
     assert status["failure"]["stage"] == "preflight"
     assert status["failure"]["retryable"] is True
     assert status["failure"]["actor"] == "agent"
-    assert "MCP cannot cancel a CLI operation" in status["failure"]["remediation"]
+    assert status["failure"]["remediation"] == (
+        "Another phasesweep process is using this experiment."
+    )
     assert status["generation_unavailable_reason"] == "engine_generation_not_claimed"
     assert status["result_snapshot_state"] == "complete"
     snapshot = status["result_snapshot"]
@@ -600,10 +601,8 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert status["failure"]["remediation"] == (
         "Ask the operator to restore or repair the storage ledger and access to it, then "
         f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id} --catalog "
-        "CATALOG` (CATALOG is the MCP catalog whose entry names the run's project and `workdir` "
-        "where they are now, STATE_DIR its `state_dir`) on the server host, outside any sandbox, then "
-        "repeat it with "
-        f"`--confirm` before another launch. Details: `logs/{run_id}.log` under the "
+        "CATALOG` in a host shell (CATALOG is this server's catalog file, STATE_DIR the "
+        f"`state_dir` in it) before another launch. Details: `logs/{run_id}.log` under the "
         "catalog's `state_dir`."
     )
 

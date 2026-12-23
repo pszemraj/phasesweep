@@ -41,7 +41,7 @@ from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
 )
-from phasesweep.errors import FRESH_FORMAT_STUDY, PhaseSweepError
+from phasesweep.errors import PhaseSweepError
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
@@ -365,7 +365,7 @@ def test_run_tools_reject_config_snapshot_hash_mismatch(
         )
     )
 
-    with pytest.raises(RunSnapshotUnavailableError, match="saved config snapshot"):
+    with pytest.raises(RunSnapshotUnavailableError, match="its saved config is missing, damaged"):
         if method_name == "await_run":
             asyncio.run(app.await_run(run_id))
         else:
@@ -402,10 +402,9 @@ def test_mcp_run_reads_redact_downgraded_persistent_ledger(
     with pytest.raises(RunPersistentStateUnavailableError) as excinfo:
         getattr(app, read_method)(run_id)
 
-    message = str(excinfo.value)
-    assert run_id in message
-    assert "persistent study state" in message
-    assert str(tmp_path) not in message
+    assert str(excinfo.value) == (
+        f"run {run_id!r} cannot be read; `phasesweep status CONFIG` says why."
+    )
 
 
 @pytest.mark.parametrize("integrity", ["failed", "permission_denied"])
@@ -1309,8 +1308,7 @@ def test_experiment_id_reads_refuse_another_artifact_root_format(tmp_path: Path)
         response = call_mcp_tool(app, tool, {id_key: "srv"})
         assert response.isError, tool
         message = str(response.content)
-        assert f"uses format {version - 1}; this PhaseSweep reads format {version}" in message
-        assert FRESH_FORMAT_STUDY in message
+        assert "experiment 'srv' cannot be read; `phasesweep status CONFIG` says why." in message
         assert str(tmp_path) not in message
 
 
@@ -1343,8 +1341,8 @@ def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
         response = call_mcp_tool(app, tool, {"run_id": "srv"})
         assert response.isError, tool
         message = str(response.content)
-        assert "its persistent study state is unavailable" in message, tool
-        assert "Ask the operator to restore the ledger" in message, tool
+        refusal = "experiment 'srv' cannot be read; `phasesweep status CONFIG` says why."
+        assert refusal in message, tool
         assert str(tmp_path) not in message, tool
     with pytest.raises(OutsideSweepCancelRefusedError, match="nothing to cancel"):
         app.cancel("srv")
@@ -1755,21 +1753,16 @@ def test_an_experiment_that_never_ran_has_no_run_and_no_sweep_to_read(tmp_path: 
 def test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id(
     tmp_path: Path,
 ) -> None:
-    """The server cannot stop a sweep it did not start, and no catalog id can equal a minted run id.
-
-    Only a sweep that is running gets the operator's stop step.
-    """
+    """The server cannot stop a sweep it did not start, and no catalog id can equal a minted run id."""
     app, experiment = _cli_sweep(tmp_path)
 
-    with pytest.raises(OutsideSweepCancelRefusedError, match="nothing to cancel") as idle:
+    with pytest.raises(OutsideSweepCancelRefusedError, match="nothing to cancel"):
         app.cancel("srv")
-    assert "Ctrl-C" not in str(idle.value)
     with (
         _experiment_lock(experiment),
-        pytest.raises(OutsideSweepCancelRefusedError, match="did not start and cannot stop") as no,
+        pytest.raises(OutsideSweepCancelRefusedError, match="this server, which cannot stop it"),
     ):
         app.cancel("srv")
-    assert "Ctrl-C in the shell that runs it" in str(no.value)
     assert ends_like_minted_run_id(RunStore.new_run_id("srv"))
     lookalike = write_mcp_catalog(
         tmp_path, {f"srv-{'0' * 32}": tmp_path / "srv.yaml"}, filename="lookalike.yaml"

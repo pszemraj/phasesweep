@@ -155,7 +155,6 @@ def test_runner_cleanup_keeps_repairs_in_recovery_order() -> None:
     assert (
         step.index("storage ledger") < step.index("restore the files") < step.index("recover-run")
     )
-    assert "--confirm" in step
 
 
 def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) -> None:
@@ -307,7 +306,8 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
         text = failure["remediation"]
 
         assert failure["code"] == code, error_type.__name__
-        assert re.search(r"[Ll]aunch again|recover-run", text), error_type.__name__
+        # A busy experiment or machine clears when the other process ends, so its text has no step.
+        assert code == "experiment_busy" or re.search(r"[Ll]aunch again|recover-run", text), text
         assert not re.search(r"(^|[\s(`'\"])/", text), text
         assert not any(name in str(failure) for name in sampled), text
         remediations.setdefault(code, set()).add(text)
@@ -674,7 +674,7 @@ _INSTRUCTIONS = {"ask the operator": "operator", "launch again": "agent", "a new
 
 @pytest.mark.contract
 def test_every_failure_actor_is_who_its_remediation_first_addresses() -> None:
-    """``actor`` names who takes the remediation's first step, and only the agent's step can be ``retryable``.
+    """``actor`` names who takes the remediation's first step, and only the agent's step can be ``retryable``. A busy experiment's text has no step.
 
     An agent failure that is not retryable, a launch whose ``from_phase`` skipped a phase it
     cannot skip, names the changed call. Every code a run's error can carry is covered;
@@ -687,8 +687,9 @@ def test_every_failure_actor_is_who_its_remediation_first_addresses() -> None:
         )
         text = failure["remediation"]
         first = re.search("|".join(_INSTRUCTIONS), text, re.IGNORECASE)
-        assert first is not None, text
-        assert failure["actor"] == _INSTRUCTIONS[first[0].lower()], (repr(error), text)
+        if failure["code"] != "experiment_busy":
+            assert first is not None, text
+            assert failure["actor"] == _INSTRUCTIONS[first[0].lower()], (repr(error), text)
         if failure["retryable"]:
             assert failure["actor"] == "agent", text
         elif failure["actor"] == "agent":
