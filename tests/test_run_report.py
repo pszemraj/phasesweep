@@ -389,8 +389,7 @@ def _nonnumeric_capture_warning(tmp_path: Path) -> None:
             _nonnumeric_capture_warning,
             5,
             "Pattern 'loss=(?P<value>\\\\S+)' skipped nonnumeric 'value' captures in "
-            "{tmp}/stdout.log. First unparseable capture 'bad' on line 1. Adjust the capture to "
-            "exclude delimiters around the number.",
+            "{tmp}/stdout.log. First unparseable capture 'bad' on line 1.",
         ),
     ],
     ids=["finished-training", "nonnumeric-capture"],

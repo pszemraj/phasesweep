@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -258,7 +257,7 @@ def test_an_unsettled_closed_earlier_run_stays_pending_at_the_deadline(
     clock, _ = _serve(monkeypatch, runs)
     with pytest.raises(WandbPollTimeout) as caught:
         _poll("opener", required=(key,), merged_keys=(key,), objective_key=key)
-    assert "history index" in str(caught.value.last_error)
+    assert str(caught.value.last_error) == "W&B is still processing the run"
     assert not caught.value.reached and clock.now == 240
 
 
@@ -414,8 +413,8 @@ def test_an_earlier_run_that_closed_without_logging_is_skipped_for_the_one_befor
         with pytest.raises(WandbNothingToScoreError) as caught:
             _poll("opener", "second")
         assert caught.value.cause == (
-            "finished without logging any rows or user summary keys, and its trial's newest earlier run e/p/second is "
-            "'running', so it may lack its session's last row"
+            "finished without logging anything, and the trial's earlier run e/p/second is still "
+            "'running'"
         )
     assert clock.now == 240
 
@@ -443,7 +442,7 @@ def test_a_run_that_logged_rows_without_the_objective_is_not_scored_by_an_earlie
     with pytest.raises(WandbNothingToScoreError) as caught:
         _poll("opener")
     assert caught.value.cause == (
-        "finished with logged data but without 'x', so its trial's earlier runs do not score it"
+        "finished without 'x'; available summary keys: ['_step', 'eval/loss']"
     )
 
 
@@ -549,16 +548,14 @@ def test_an_ordinary_failure_of_the_position_read_records_no_position(
         locate_objective_position(ctx, extractor, provenance, 0.5)
 
 
-def test_an_unlocated_objective_position_warns_in_the_phase_column_and_keeps_the_measurement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_an_unlocated_objective_position_keeps_the_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The engine reports why a position was not recorded as a phase warning, and the trial still scores.
+    """A trial whose position read fails still scores in a real run.
 
     :param Path tmp_path: Scratch directory holding the sweep.
     :param pytest.MonkeyPatch monkeypatch: Fixture replacing the tracker reads.
-    :param pytest.LogCaptureFixture caplog: Fixture collecting the warning.
     """
-    from phasesweep.runtime.terminal import PhaseWarning
     from phasesweep.runtime.time import utc_now_iso
 
     experiment, _ = wandb_objective_experiment(tmp_path, n_trials=1)
@@ -572,13 +569,7 @@ def test_an_unlocated_objective_position_warns_in_the_phase_column_and_keeps_the
     monkeypatch.setattr("phasesweep.evidence.wandb.require_wandb_sdk", lambda: None)
     monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", poll)
     monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", locate)
-    caplog.set_level(logging.WARNING, logger="phasesweep")
     assert run_experiment(experiment)["p"].metric == 0.5
-    [warning] = [r.msg for r in caplog.records if "position not recorded" in r.getMessage()]
-    assert isinstance(warning, PhaseWarning)
-    assert warning.render(100, color=False) == [
-        "p  warning: trial 0: objective position not recorded: cache not writable"
-    ]
 
 
 def test_reread_commits_the_accepted_score_when_position_uses_the_remaining_budget(

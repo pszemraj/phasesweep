@@ -570,7 +570,7 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
         assert retry.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
         assert retry.state == optuna.trial.TrialState.COMPLETE
         assert first.state == optuna.trial.TrialState.FAIL
-        assert "changed after this attempt finished" in first.user_attrs[FAILURE_REASON_ATTR]
+        assert "may come from a later attempt" in first.user_attrs[FAILURE_REASON_ATTR]
 
     more = retried.model_copy(update={"n_trials": target + 1})
     for planned in (retried, more):
@@ -619,7 +619,7 @@ def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
     trials = addressed_phase_study(corrected).get_trials()
     assert len(trials) == len(addressed_phase_study(sibling).get_trials()) == 3
     assert trials[0].state == optuna.trial.TrialState.FAIL
-    assert "changed after this attempt finished" in trials[0].user_attrs[FAILURE_REASON_ATTR]
+    assert "may come from a later attempt" in trials[0].user_attrs[FAILURE_REASON_ATTR]
     assert _launches(launches) == 4
 
 
@@ -1039,7 +1039,7 @@ def test_goal_flip_carries_the_scores_from_the_changed_reader(tmp_path: Path) ->
     for dry_run in (True, False):
         with pytest.raises(TrialEvidenceMissingError, match="would select trial") as refused:
             run_experiment(maximize, dry_run=dry_run)
-        assert str(winner_dir) in str(refused.value.remediation)
+        assert f"whose directory {winner_dir} no longer exists" in str(refused.value)
 
     parked.rename(winner_dir)
     loser_dir = Path(trials[1].user_attrs[TRIAL_DIR_ATTR])

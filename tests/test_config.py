@@ -142,12 +142,13 @@ def test_wandb_readers_may_poll_differently_and_share_the_most_patient_capture()
 )
 def test_wandb_managed_conflicts_fail_during_config_validation(env: dict[str, str]) -> None:
     """Managed W&B variables are rejected even if they match the policy PhaseSweep sets."""
-    message = (
-        r"env\.WANDB_RESUME conflicts with the resume policy PhaseSweep sets: every attempt "
-        r"starts a new W&B run; remove it\."
-        if "WANDB_RESUME" in env
-        else "W&B|WANDB"
-    )
+    ((name, value),) = env.items()
+    message = {
+        "WANDB_RUN_ID": "PhaseSweep sets WANDB_RUN_ID itself; `env` cannot",
+        "WANDB_RESUME": "PhaseSweep sets WANDB_RESUME itself; `env` cannot",
+        "WANDB_MODE": f"WANDB_MODE is {value!r}, but W&B evidence needs online logging",
+        "WANDB_DISABLED": f"WANDB_DISABLED is {value!r}, but W&B evidence needs online logging",
+    }.get(name, rf"env\.{name} is {value!r}, but the config reads its W&B evidence from ")
     with pytest.raises(ValueError, match=message):
         make_experiment(
             env=env,

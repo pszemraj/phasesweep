@@ -498,8 +498,7 @@ def _preview_phase(
             phase_fingerprint=phase_fingerprint,
             verify_evidence=False,
         )
-        # As in a run, the phase's own check notes pruned trials; the preflight checked silently.
-        _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
+        _validate_selection_evidence(experiment, {phase.name: study})
         if isinstance(resumed, Winner):
             out.verdict = (
                 f"accepted a partial result at {finished} of {phase.n_trials} trials: "
@@ -785,7 +784,6 @@ def _preview_adoption(
             _validate_selection_evidence(
                 experiment,
                 {phase.name: plan.failed},
-                note_pruned=True,
                 siblings={phase.name: plan.siblings},
             )
         except TrialEvidenceMissingError as exc:
@@ -793,7 +791,7 @@ def _preview_adoption(
                 raise
             log.warning(PhaseWarning(phase.name, f"is refused if every re-read fails: {exc}"))
     elif source is not None and source.get_trials(deepcopy=False):
-        _validate_selection_evidence(experiment, {phase.name: source}, note_pruned=True)
+        _validate_selection_evidence(experiment, {phase.name: source})
     if plan.partial or high_or_unknown == 0:
         # A result made entirely of recorded measurements can itself lend to a later
         # phase. Give that phase the exact winner and the projection its rows live in.

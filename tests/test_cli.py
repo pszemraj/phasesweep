@@ -757,7 +757,7 @@ def test_cli_boundary_rejects_ambient_offline_wandb_before_generation(
 
     captured = capsys.readouterr()
     assert exit_code == 1
-    assert "W&B evidence requires online logging" in captured.err
+    assert f"{env_name} is {env_value!r}, but W&B evidence needs online logging." in captured.err
     assert "internal error" not in captured.err
     assert "Traceback" not in captured.err
     assert not (tmp_path / "runs").exists()

@@ -761,14 +761,14 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
         if trial.state == optuna.trial.TrialState.FAIL
     }
     assert set(failed) == {trial.number for trial in losers}
-    assert all("is missing: the trial directory is gone" in text for text in failed.values())
+    assert all("ckpt.bin is missing" in text for text in failed.values())
 
     loser = min(losers, key=lambda trial: float(trial.value or 0))
     bounded = experiment.model_copy(
         update={"metric": experiment.metric.model_copy(update={"min": float(loser.value or 0)})}
     )
     expected = (
-        f"would select trial {loser.number}, whose directory {str(_directory(loser))!r} is gone"
+        f"would select trial {loser.number}, whose directory {_directory(loser)} no longer exists"
     )
     with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)):
         run_experiment(bounded)
@@ -1009,7 +1009,7 @@ def test_prune_keeps_changed_files_measured_only_by_a_sibling(tmp_path: Path) ->
         }
     )
     with pytest.raises(
-        TrialEvidenceMissingError, match="would select trial .*whose directory .* is gone"
+        TrialEvidenceMissingError, match="would select trial .*whose directory .* no longer exists"
     ):
         run_experiment(corrected)
 
@@ -1145,8 +1145,8 @@ def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(
     """A metric moved to a file no earlier reading read fails a pruned trial for that reason.
 
     The dry run counts those trials before anything is read. The trainer did write the file,
-    so the reason names the missing directory and what prune keeps, and the winner, whose
-    directory stays, is still scored.
+    so the reason names the missing directory too, and the winner, whose directory stays, is
+    still scored.
     """
     write_trainer(
         tmp_path / "trainer.py",
@@ -1191,8 +1191,7 @@ def test_a_pruned_trial_names_the_prune_when_a_new_value_file_was_not_kept(
     }
     assert set(failed) == losers
     for reason in failed.values():
-        assert "the trial directory is gone" in reason
-        assert "the trainer must write" not in reason
+        assert reason.endswith(f"/{name}; the trial's directory no longer exists")
 
 
 def test_a_dry_run_counts_pruned_trials_whose_envelope_constraint_file_was_not_kept(
@@ -1975,7 +1974,7 @@ def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(
 
     leftover = _phase_dir(experiment, "p") / prune_ops.PRUNING_DIR / _directory(loser).name
     assert leftover.is_dir() and not _directory(loser).exists()
-    assert inspect_status(experiment, validate_ledger(experiment)).pruned == {"p": (loser.number,)}
+    assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}
     (phase,) = prune_ops.plan_prune(experiment).phases
     assert [path for path, _ in phase.leftovers] == [leftover]
     assert len(_rows(experiment)) == 4
@@ -1984,6 +1983,5 @@ def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(
 
     assert not leftover.parent.exists()
     assert _directory(loser) not in {entry.path for entry in plan.deletions}
-    assert inspect_status(experiment, validate_ledger(experiment)).pruned == {
-        "p": tuple(sorted(trial.number for trial in _losers(experiment)))
-    }
+    assert not any(_directory(trial).exists() for trial in _losers(experiment))
+    assert inspect_status(experiment, validate_ledger(experiment)).refusals == {}

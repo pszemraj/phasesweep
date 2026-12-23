@@ -304,7 +304,7 @@ def test_a_reread_refuses_a_file_a_retry_rewrote_in_its_launch_second(tmp_path: 
     assert run_experiment(corrected)["p"].metric == 2
     older, rerun = addressed_phase_study(corrected).get_trials()
     assert older.value is None
-    assert "changed after this attempt finished" in older.user_attrs[FAILURE_REASON_ATTR]
+    assert "may come from a later attempt" in older.user_attrs[FAILURE_REASON_ATTR]
     assert rerun.value == 2
 
 

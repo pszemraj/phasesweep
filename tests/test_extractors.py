@@ -37,12 +37,9 @@ from tests.conftest import make_experiment, make_trial_context
 
 @pytest.mark.parametrize("reader", ["mlflow-summary", "wandb-summary", "wandb-position"])
 def test_tracker_cache_failure_names_its_directory_and_cause(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    reader: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str
 ) -> None:
-    """Summary reads preserve the unsent failure; advisory reads warn without losing the score."""
+    """Summary reads preserve the unsent failure; a position read leaves the position unset and never raises."""
     from phasesweep.evidence.evaluation import _capture_mlflow, locate_objective_position
     from phasesweep.runtime import remote_worker
     from phasesweep.runtime.remote_worker import WorkerPreparationError
@@ -66,16 +63,14 @@ def test_tracker_cache_failure_names_its_directory_and_cause(
     monkeypatch.setattr(remote_worker, "private_atomic_write_text", full_disk)
     if reader == "wandb-position":
         locate_objective_position(ctx, source, provenance, 0.25, deadline=None)
-        message = caplog.text
         assert provenance["source"]["evaluation"]["progress"]["value"] is None
-        assert "objective position not recorded" in message
-    else:
-        with pytest.raises(WorkerPreparationError) as caught:
-            if reader == "mlflow-summary":
-                _capture_mlflow(ctx, deadline=None)
-            else:
-                run_extractor(ctx, source)
-        message = str(caught.value)
+        return
+    with pytest.raises(WorkerPreparationError) as caught:
+        if reader == "mlflow-summary":
+            _capture_mlflow(ctx, deadline=None)
+        else:
+            run_extractor(ctx, source)
+    message = str(caught.value)
     backend = reader.split("-", 1)[0]
     assert str(remote_worker.worker_cache_directory(backend)) in message
     assert "[Errno 28] No space left on device" in message
@@ -126,15 +121,19 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
     assert all(gate.passed for gate in evaluate_gates(ctx, gates))
     old, *new = evaluate_gates(replace(ctx, next_launch=later), gates)
     assert old.passed
-    assert all(not gate.passed and "another attempt reused" in gate.detail for gate in new), new
+    unproven = "`{}` may come from a later attempt in the same directory."
+    assert [gate.detail for gate in new] == [
+        *[unproven.format("checkpoints/new.pt")] * 3,
+        unproven.format("checkpoints"),
+    ]
+    assert not any(gate.passed for gate in new)
     # A path the later launch's reading settings did not read has no stamp to attribute it by.
     (trial_dir / "old.txt").write_bytes(b"checkpoint")
     (unrecorded,) = evaluate_gates(
         replace(ctx, next_launch=later), [RequiredFileGate(type="required_file", path="old.txt")]
     )
     assert not unrecorded.passed
-    assert "`old.txt` cannot be attributed" in unrecorded.detail
-    assert "reading settings that do not read it" in unrecorded.detail
+    assert unrecorded.detail == unproven.format("old.txt")
 
 
 @pytest.mark.parametrize("state", ["failed", "crashed", "killed", "preempted"])
@@ -603,9 +602,9 @@ def test_wandb_supervision_bounds_blocked_sdk_and_descendants(wandb_worker_sdk, 
 @pytest.mark.parametrize(
     "content,key,diagnostic",
     [
-        (None, "loss", "PHASESWEEP_TRIAL_DIR"),
+        (None, "loss", "JSON file not found: "),
         ('{"m": {"score": 1}}', "m.loss", "'m' has 'score'"),
-        ('{"loss": NaN}', "loss", "not a finite number"),
+        ('{"loss": NaN}', "loss", "holds NaN"),
         ('{"loss": "1.25"}', "loss", "'loss' is not a number (str)."),
         ('{"loss": true}', "loss", "'loss' is not a number (bool)."),
     ],
@@ -696,9 +695,9 @@ def envelope_evidence():
 @pytest.mark.parametrize(
     ("path", "value", "match"),
     [
-        (("attempt_id",), "prior-attempt", "does not match attempt"),
-        (("generation_id",), "prior-generation", "does not match generation"),
-        (("overrides_sha256",), "b" * 64, "resolved overrides"),
+        (("attempt_id",), "prior-attempt", "was not written by this attempt"),
+        (("generation_id",), "prior-generation", "was not written by this attempt"),
+        (("overrides_sha256",), "b" * 64, "was not written by this attempt"),
         (("status",), "failed", "status='complete'"),
         (("objective", "name"), "train_loss", "objective 'val_loss'"),
         (("evaluation", "policy"), "last_periodic", "policy 'final_checkpoint'"),
@@ -828,11 +827,11 @@ def test_log_regex_first_hashes_invalid_utf8_suffix_without_decoding_it(tmp_path
 
 
 @pytest.mark.integration
-def test_wandb_missing_run_worker_names_target_and_init_overrides(
+def test_wandb_missing_run_worker_names_the_run_and_its_project(
     wandb_worker_sdk,
     tmp_path: Path,
 ) -> None:
-    """A missing-run deadline crosses the supervised worker with concrete init advice."""
+    """A missing-run deadline crosses the supervised worker as one line naming the run."""
     wandb_worker_sdk("""
         class Api:
             def __init__(self, **kwargs): pass
@@ -851,7 +850,4 @@ def test_wandb_missing_run_worker_names_target_and_init_overrides(
     with pytest.raises(ExtractorError) as refused:
         run_extractor(context, source)
     message = str(refused.value)
-    assert f"No W&B run {context.attempt_id!r} was found in entity/project" in message
-    assert "The trainer should call wandb.init() without its own project, entity or id" in message
-    assert "Last observation: ValueError" not in message
-    assert len(message.splitlines()) == 1
+    assert message == f"No W&B run {context.attempt_id!r} in entity/project."

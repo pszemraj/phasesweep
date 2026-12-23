@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
-from phasesweep.errors import UnsafeProcessCleanupError, with_fix
+from phasesweep.errors import UnsafeProcessCleanupError
 from phasesweep.evidence.baseline import (
     EVIDENCE_BASELINE_FILE,
     DirectoryStamp,
@@ -86,6 +86,11 @@ if TYPE_CHECKING:
     )
 
 log = logging.getLogger(__name__)
+
+# Why an extractor or a gate that found its deadline passed gave no result.
+_READ_CUT_SHORT = (
+    "stopped at the phase or run deadline before its result was read; the trainer finished"
+)
 
 
 def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
@@ -158,11 +163,10 @@ def trial_file(
         if is_captured_stream(relative):
             raise TrialPathError(
                 f"Captured stream `{relative}` resolves to {resolved}, outside its attempt "
-                f"directory {owner}. Restore the attempt's captured stream."
+                f"directory {owner}."
             )
         raise TrialPathError(
-            f"`{relative}` in trial directory {owner} resolves to {resolved}, outside the "
-            "trial. Have the trainer write it under PHASESWEEP_TRIAL_DIR."
+            f"`{relative}` in trial directory {owner} is a link to {resolved}, outside the trial."
         )
     return path
 
@@ -229,11 +233,11 @@ def resolve_evidence_file(
         return held[digest], True
     if digest is not None or not held:
         return trial_file(trial_dir, attempt_dir, relative, check=check), False
-    if len(held) != 1:
-        raise TrialPathError(f"Several retained files claim {relative!r} in {attempt_dir}.")
     name, retained = next(iter(held.items()))
-    if file_sha256(retained) != name:
-        raise TrialPathError(f"Retained evidence at {retained} no longer has its original bytes.")
+    if len(held) != 1 or file_sha256(retained) != name:
+        raise TrialPathError(
+            f"The copy PhaseSweep kept of `{relative}` in {attempt_dir} is damaged."
+        )
     return retained, True
 
 
@@ -264,37 +268,26 @@ def _require_before_next_launch(
     """
     if later is None or is_captured_stream(relative):
         return
-    if isinstance(later, str):
-        raise StaleEvidenceError(f"`{target}` cannot be attributed to this attempt: {later}.")
-    if relative not in later.files:
-        raise StaleEvidenceError(
-            f"`{relative}` cannot be attributed to this attempt: the later attempt that reused "
-            "its directory launched with reading settings that do not read it, so nothing "
-            "records how this attempt left it."
+    # Without a stamp nothing records how this attempt left the path: the later launch's record is
+    # unusable, its settings did not read the path, or it could not inspect it.
+    recorded = None if isinstance(later, str) else later.files.get(relative)
+    same = False
+    if isinstance(recorded, FileStamp | DirectoryStamp):
+        trial_root = trial_dir.resolve()
+        resolved = target.resolve()
+        current = (
+            resolved.relative_to(trial_root).as_posix()
+            if resolved.is_relative_to(trial_root)
+            else resolved.as_posix()
         )
-    recorded = later.files[relative]
-    if recorded is None:
-        raise StaleEvidenceError(
-            f"`{relative}` cannot be attributed to this attempt: it could not be inspected when "
-            "a later attempt reused its directory."
+        same = recorded.path == current and (
+            recorded.unchanged(target.stat())
+            if isinstance(recorded, FileStamp)
+            else recorded.tree_sha256 == tree_sha256
         )
-    trial_root = trial_dir.resolve()
-    resolved = target.resolve()
-    current = (
-        resolved.relative_to(trial_root).as_posix()
-        if resolved.is_relative_to(trial_root)
-        else resolved.as_posix()
-    )
-    if isinstance(recorded, FileStamp):
-        same = recorded.path == current and recorded.unchanged(target.stat())
-    elif isinstance(recorded, DirectoryStamp):
-        same = recorded.path == current and recorded.tree_sha256 == tree_sha256
-    else:
-        same = False
     if not same:
         raise StaleEvidenceError(
-            f"`{target}` changed after this attempt finished and another attempt reused its "
-            "directory. The earlier value cannot be recovered from this path."
+            f"`{relative}` may come from a later attempt in the same directory."
         )
 
 
@@ -503,30 +496,24 @@ def _non_finite_text(constant: str) -> str:
     :param str constant: The refused token.
     :return str: A clause that follows the file's subject.
     """
-    return f"holds {constant}, which is not a finite number; a diverged run writes it"
+    return f"holds {constant}"
 
 
-def _missing_file_step(ctx: TrialContext, trainer_step: str) -> str:
-    """Choose what a missing-file diagnostic says would have made the file exist.
-
-    After a prune only the files an earlier reading read remain, as retained copies, so a
-    missing trial directory explains the missing file and the trainer does not.
+def _missing_file_text(ctx: TrialContext, noun: str, path: Path) -> str:
+    """Name a missing value file, and the trial's directory when that is gone too.
 
     :param TrialContext ctx: The attempt being read.
-    :param str trainer_step: What the trainer must do for the file to exist.
-    :return str: The trainer's step, or the prune rule when the trial directory is gone.
+    :param str noun: What the file is, such as ``Log file``.
+    :param Path path: Where it was looked for.
+    :return str: The sentence, without a final period.
     """
-    if ctx.trial_dir.is_dir():
-        return trainer_step
-    return (
-        "the trial directory is gone, and `phasesweep prune` keeps copies only of the files "
-        "an earlier reading read"
-    )
+    gone = "" if ctx.trial_dir.is_dir() else "; the trial's directory no longer exists"
+    return f"{noun} not found: {path}{gone}"
 
 
 @contextmanager
 def _trial_json_read_errors(
-    ctx: TrialContext, relative: str, target: Path, *, noun: str, trainer_step: str
+    ctx: TrialContext, relative: str, target: Path, *, noun: str
 ) -> Iterator[None]:
     """Translate file-read and JSON-decoding failures into extractor diagnostics.
 
@@ -534,8 +521,6 @@ def _trial_json_read_errors(
     :param str relative: Configured trial-relative path of the file.
     :param Path target: Trial-relative file being read.
     :param str noun: ``JSON`` or ``JSON envelope`` diagnostic label.
-    :param str trainer_step: What the trainer must do for the file to exist, a clause without
-        a final period, put in parentheses after a missing-file diagnostic.
     :raises ExtractorError: The file is missing, unreadable, malformed, or outside the
         attempt; a :class:`NothingToScoreError` when :func:`_read_failure` says so.
     :return Iterator[None]: Context covering the read and parse of the same bytes.
@@ -545,13 +530,9 @@ def _trial_json_read_errors(
     except (TrialPathError, StaleEvidenceError) as exc:
         raise ExtractorError(str(exc)) from exc
     except FileNotFoundError as exc:
-        missing = (
-            f"JSON file not found: {exc.args[0]}"
-            if noun == "JSON"
-            else f"{noun} not found: {target}"
-        )
-        step = _missing_file_step(ctx, trainer_step)
-        raise _read_failure(ctx, relative, exc)(f"{missing} ({step})") from exc
+        raise _read_failure(ctx, relative, exc)(
+            _missing_file_text(ctx, "JSON file" if noun == "JSON" else noun, target)
+        ) from exc
     except UnicodeError as exc:
         raise _read_failure(ctx, relative, exc)(
             f"{noun} at {target} is not valid UTF-8: {exc}"
@@ -650,16 +631,7 @@ def _extract_json(
     digest: JsonObject = {}
     target = trial_file(ctx.trial_dir, ctx.attempt_dir, cfg.path, check="none")
     try:
-        with _trial_json_read_errors(
-            ctx,
-            cfg.path,
-            target,
-            noun="JSON",
-            trainer_step=(
-                f"the trainer must write `{cfg.path}` under PHASESWEEP_TRIAL_DIR before it exits, "
-                f"with the numeric key `{cfg.key}`"
-            ),
-        ):
+        with _trial_json_read_errors(ctx, cfg.path, target, noun="JSON"):
             cur = load_json_value(ctx, cfg.path, cfg.key, digest=digest)
     except JsonKeyMissingError as exc:
         raise ExtractorError(
@@ -704,16 +676,7 @@ def _extract_json_envelope(
     """
     path = ctx.managed_envelope_path or cfg.path
     target = trial_file(ctx.trial_dir, ctx.attempt_dir, path, check="none")
-    with _trial_json_read_errors(
-        ctx,
-        path,
-        target,
-        noun="JSON envelope",
-        trainer_step=(
-            "the trainer must call `phasesweep.report_objective(...)` before it exits, from rank "
-            f"0 only; it writes `{path}` under PHASESWEEP_TRIAL_DIR"
-        ),
-    ):
+    with _trial_json_read_errors(ctx, path, target, noun="JSON envelope"):
         # The envelope names the attempt that wrote it, so a later launch's rewrite is refused
         # by its identity rather than by the directory's stamps.
         raw = _evidence_file(ctx, path, stale_check=False).read_bytes()
@@ -730,21 +693,15 @@ def _extract_json_envelope(
     if data.get("status") != "complete":
         raise ExtractorError(f"JSON envelope at {target} must report status='complete'.")
     # An earlier attempt of the trial that trained in its directory wrote the trial's result.
-    earlier = (data.get("generation_id"), data.get("attempt_id")) in ctx.earlier_attempts
-    if not earlier and data.get("generation_id") != ctx.generation_id:
-        raise ExtractorError(
-            f"JSON envelope at {target} does not match generation {ctx.generation_id!r}."
-        )
-    if not earlier and data.get("attempt_id") != ctx.attempt_id:
-        raise ExtractorError(
-            f"JSON envelope at {target} does not match attempt {ctx.attempt_id!r}."
-        )
-    # The digest covers the trainer input with ``{trial_dir}`` expanded, so an earlier attempt's
-    # differs once the tree has moved; its own identity, from the trial's lineage, names it.
-    if not earlier and data.get("overrides_sha256") != ctx.overrides_sha256:
-        raise ExtractorError(
-            f"JSON envelope at {target} does not match this attempt's resolved overrides."
-        )
+    # Its overrides digest is not compared: it covers the trainer input with ``{trial_dir}``
+    # expanded, which differs once the tree has moved.
+    writer = (data.get("generation_id"), data.get("attempt_id"))
+    earlier = writer in ctx.earlier_attempts
+    if not earlier and (
+        writer != (ctx.generation_id, ctx.attempt_id)
+        or data.get("overrides_sha256") != ctx.overrides_sha256
+    ):
+        raise ExtractorError(f"JSON envelope at {target} was not written by this attempt.")
 
     objective = data.get("objective")
     if not isinstance(objective, dict):
@@ -849,13 +806,10 @@ def _extract_log_regex(
     except (TrialPathError, StaleEvidenceError) as exc:
         raise ExtractorError(str(exc)) from exc
     except FileNotFoundError as exc:
-        step = _missing_file_step(
-            ctx,
-            f"the trainer must write `{cfg.file}` under PHASESWEEP_TRIAL_DIR; `stdout.log` and "
-            "`stderr.log` are written automatically",
-        )
         raise _read_failure(ctx, cfg.file, exc)(
-            f"Log file not found: {exc.args[0]} ({step})"
+            _missing_file_text(
+                ctx, "Log file", trial_file(ctx.trial_dir, ctx.attempt_dir, cfg.file, check="none")
+            )
         ) from exc
     except OSError as exc:
         raise ExtractorError(f"Could not read log file {cfg.file!r}: {exc}") from exc
@@ -893,8 +847,7 @@ def _extract_log_regex(
                     except (TypeError, ValueError):
                         if first_unparseable is None:
                             first_unparseable = (
-                                f"First unparseable capture {captured!r} on line {line_no}. "
-                                "Adjust the capture to exclude delimiters around the number."
+                                f"First unparseable capture {captured!r} on line {line_no}."
                             )
                         continue
                     count += 1
@@ -1019,12 +972,15 @@ def _capture_wandb(
     capped = deadline is not None and deadline <= poll_deadline
     if deadline is not None:
         poll_deadline = min(poll_deadline, deadline)
+    stop = (
+        "the phase or run deadline passed"
+        if capped
+        else f"timeout_seconds ({source.timeout_seconds:g} s) ran out"
+    )
     try:
         destination = source.destination if ctx.baseline is None else ctx.baseline.wandb_destination
         if destination is None:
-            raise ExtractorError(
-                f"Attempt {ctx.attempt_id!r} had no managed W&B destination at launch."
-            )
+            raise ExtractorError("The trial was launched without a W&B target.")
         own: WandbRunAddress = {
             "base_url": destination.base_url,
             "entity": destination.entity,
@@ -1056,10 +1012,7 @@ def _capture_wandb(
             # poll's deadline, when an execution deadline was the binding limit, was cut short.
             deadline_verdict = capture.pop("deadline_verdict", None) is True
             if capped and deadline_verdict:
-                raise DeadlineExceededError(
-                    f"W&B run {target} had not settled its trial's result when the phase or run "
-                    "deadline ended its evidence read."
-                )
+                raise DeadlineExceededError(f"W&B had not served run {target} when {stop}.")
         except (WandbPollTimeout, WandbRunMissingError) as exc:
             unanswered = isinstance(exc, WandbPollTimeout) and not exc.reached
             # The worker stops a reserve before its deadline, so the clock need not have passed
@@ -1072,20 +1025,12 @@ def _capture_wandb(
                 else ExtractorError
             )
             if isinstance(exc, WandbRunMissingError):
-                message = (
-                    f"No W&B run {run_id!r} was found in {destination.entity}/{destination.project} "
-                    "at the evidence deadline. The trainer should call wandb.init() without "
-                    "its own project, entity or id."
-                )
+                message = f"No W&B run {run_id!r} in {destination.entity}/{destination.project}."
+            elif exc.reached:
+                message = f"W&B run {target} was still unfinished when {stop}."
             else:
-                expired = (
-                    f"W&B gave no answer for {target} before the evidence deadline"
-                    if unanswered
-                    else f"W&B evidence deadline expired for {target}"
-                )
-                message = f"{expired}; required summary keys: {query.numeric_keys!r}." + (
-                    f" Last observation: {exc.last_error}" if exc.last_error else ""
-                )
+                cause = f": {exc.last_error}" if exc.last_error else ""
+                message = f"W&B had not served run {target} when {stop}{cause}."
             raise error(message) from exc
         except WandbSetupError as exc:
             raise EvidenceUnreadableError(
@@ -1109,15 +1054,11 @@ def _capture_wandb(
         except ImportError as exc:
             raise EvidenceUnreadableError(WANDB_SDK_MISSING) from exc
         except ValueError as exc:
-            raise ExtractorError(f"Invalid W&B numeric evidence for {target}: {exc}") from exc
+            raise ExtractorError(f"W&B run {target}: {exc}") from exc
         except (ExtractorError, UnsafeProcessCleanupError, WorkerPreparationError):
             raise
-        except OSError as exc:
-            raise EvidenceUnreadableError(
-                f"Could not read W&B worker evidence for {target}: {exc}."
-            ) from exc
-        except RuntimeError as exc:
-            raise EvidenceUnreadableError(f"W&B evidence worker failed for {target}.") from exc
+        except (OSError, RuntimeError) as exc:
+            raise EvidenceUnreadableError(str(exc)) from exc
     except DeadlineExceededError:
         raise
     except ExtractorError as exc:
@@ -1214,17 +1155,8 @@ def locate_objective_position(
             environment=ctx.environment,
             deadline=deadline,
         )
-    except (OSError, ValueError, WorkerPreparationError) as exc:
-        log.warning(
-            PhaseWarning(
-                ctx.phase,
-                with_fix(
-                    f"objective position not recorded: {exc}",
-                    exc.remediation if isinstance(exc, WorkerPreparationError) else None,
-                ),
-                trial=ctx.trial_id,
-            )
-        )
+    except (OSError, ValueError, WorkerPreparationError):
+        # Selection's evaluation-point check says which ranked trials have no position.
         progress["value"] = None
 
 
@@ -1255,7 +1187,8 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[Ru
             or prior["phase"] != binding["phase"]
         ):
             raise ValueError(
-                f"MLflow binding of earlier attempt {attempt_id} names another target or trial."
+                f"The MLflow run of earlier attempt {attempt_id} was recorded for another "
+                "MLflow experiment."
             )
         earlier.append(prior)
     return earlier
@@ -1423,9 +1356,7 @@ def run_extractor(
             }
         )
     if deadline is not None and not (deadline > time.monotonic()):
-        raise DeadlineExceededError(
-            "Phase/run wallclock deadline exceeded before evidence extraction."
-        )
+        raise DeadlineExceededError(_READ_CUT_SHORT)
     if isinstance(cfg, JsonExtractor):
         value = _extract_json(ctx, cfg, provenance)
     elif isinstance(cfg, JsonEnvelopeExtractor):
@@ -1517,9 +1448,7 @@ def _file_gate(
     except (TrialPathError, StaleEvidenceError) as exc:
         return GateResult(gate.type, False, str(exc))
     except FileNotFoundError:
-        gone = _missing_file_step(ctx, "")
-        detail = f"{gate.path} is missing" + (f": {gone}" if gone else "")
-        return GateResult(gate.type, False, detail, nothing_to_score=ctx.reused)
+        return GateResult(gate.type, False, f"{gate.path} is missing", nothing_to_score=ctx.reused)
     except OSError as exc:
         return GateResult(gate.type, False, f"could not read {gate.path}: {exc}")
     if isinstance(gate, RequiredFileGate):
@@ -1642,14 +1571,7 @@ def evaluate_gates(
         # The verdicts are already paired with this reading's exact gate objects.
         measured = next((result for judged, result in ctx.measured_gates if judged is gate), None)
         if deadline is not None and not (deadline > time.monotonic()):
-            results.append(
-                GateResult(
-                    gate.type,
-                    False,
-                    "phase/run wallclock deadline exceeded before this gate ran",
-                    deadline_exhausted=True,
-                )
-            )
+            results.append(GateResult(gate.type, False, _READ_CUT_SHORT, deadline_exhausted=True))
         elif measured is not None:
             results.append(measured)
         elif isinstance(gate, RequiredFileGate | Sha256Gate) or (

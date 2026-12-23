@@ -61,7 +61,7 @@ def test_reread_presence_and_size_gates_follow_unchanged_external_links(tmp_path
         run_extractor(ctx, JsonExtractor(type="json", path=relative, key="value"))
     result_file.write_bytes(b'{"value": 10}')
     for result in evaluate_gates(ctx, gates[:3]):
-        assert not result.passed and "another attempt reused" in result.detail
+        assert not result.passed and "may come from a later attempt" in result.detail
 
 
 def test_directory_size_gate_follows_a_link_at_its_root(tmp_path: Path) -> None:

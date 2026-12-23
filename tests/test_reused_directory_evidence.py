@@ -187,7 +187,7 @@ def test_prune_keeps_the_gate_file_another_reading_read_for_an_earlier_attempt(
     assert kept.params == {"x": 0}
     with pytest.raises(
         TrialEvidenceMissingError,
-        match=f"would select trial {kept.trial_number}, whose directory .* is gone",
+        match=f"would select trial {kept.trial_number}, whose directory .* no longer exists",
     ):
         run_experiment(corrected(tmp_path / "pruned", prune=True))
 
@@ -299,5 +299,5 @@ def test_a_passed_json_gate_stands_when_another_gate_forced_a_retry(tmp_path: Pa
     # The saved pass for a boolean cannot satisfy an integer comparison.
     with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
         run_experiment(reading(copied, 5, [_COMMON.model_copy(update={"value": 1})]))
-    with pytest.raises(TrialEvidenceMissingError, match="would select trial .* is gone"):
+    with pytest.raises(TrialEvidenceMissingError, match="would select trial .* no longer exists"):
         run_experiment(reading(pruned, 5, kept))

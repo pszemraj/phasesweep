@@ -320,7 +320,7 @@ def test_accepted_partial_replay_proves_the_winners_evidence_but_the_preview_lea
     assert _preview(accepting, tmp_path, caplog)[-1] == (
         "a  accepted a partial result at 2 of 4 trials: would replay it"
     )
-    with pytest.raises(TrialEvidenceMissingError, match="now hashes to .*: its bytes have changed"):
+    with pytest.raises(TrialEvidenceMissingError, match="has sha256 .*, but the trial recorded"):
         run_experiment(accepting)
 
 

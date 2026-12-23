@@ -399,7 +399,7 @@ def test_preview_finds_the_directory_of_a_trial_carried_under_a_new_number(
     run_experiment(target, dry_run=True)
 
     assert "target met (3 of 3 trials recorded): would select from the re-read" in caplog.text
-    assert "does not name the attempt that opened it" not in caplog.text
+    assert "recorded evidence is damaged" not in caplog.text
     assert "is refused" not in caplog.text
     winner = run_experiment(target)["p"]
     assert _launches(launches) == 3

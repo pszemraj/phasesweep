@@ -1349,8 +1349,8 @@ def _run_phase(
         if note is not None:
             report.info("%s  %s", phase.name, note)
     # Every phase checks the study it selects from once adoption has added its candidates; the
-    # run's preflight checked root studies before that, so only this check notes pruned trials.
-    _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
+    # run's preflight checked root studies before that.
+    _validate_selection_evidence(experiment, {phase.name: study})
     if siblings or takes:
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
@@ -1505,9 +1505,7 @@ def _run_phase(
                         )
                         log_takes(experiment, phase, study, between.taken)
                         if between.total or between.taken:
-                            _validate_selection_evidence(
-                                experiment, {phase.name: study}, note_pruned=False
-                            )
+                            _validate_selection_evidence(experiment, {phase.name: study})
                             state = _load_phase_policy_state(study, experiment)
                             run.resume_from(state)
                             adopted_trials = study.get_trials(deepcopy=False)

@@ -1390,8 +1390,6 @@ class TrialTable:
     refusal: PhaseRefusal | None = None
     #: ``(draw position, values added)`` per recorded search-space growth.
     growth: tuple[tuple[int, str], ...] = ()
-    #: Finished trials whose directory is gone.
-    pruned: tuple[int, ...] = ()
     checkpoint_warnings: tuple[str, ...] = ()
     reruns: InterruptedReruns = InterruptedReruns()
     #: The distinct code states the trials recorded at launch, empty unless there are two or more.
@@ -1492,8 +1490,6 @@ class StatusInspection:
     refusals: dict[str, PhaseRefusal]
     #: The study each phase's counts and refusal were read from.
     studies: dict[str, optuna.Study]
-    #: Finished trials whose directory is gone, for phases that have any.
-    pruned: dict[str, tuple[int, ...]]
     #: RUNNING trials in every study of the configured phases.
     unsettled_trials: int
 
@@ -1510,22 +1506,21 @@ def inspect_status(
     :raises ArtifactRootConflictError: The root belongs to another ledger or experiment.
     :raises StudySchemaMismatchError: The stored study format is unsupported.
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
-    :return StatusInspection: The payload, refusals, addressed studies and pruned trials.
+    :return StatusInspection: The payload, refusals and addressed studies.
     """
     payload, capture = _experiment_status(
         experiment, generation_id=None, ledger=ledger, run_active=run_active
     )
     studies = dict(capture.addressed)
-    refusals, pruned = (
+    refusals = (
         _phase_refusals(capture.identity_judge, studies, capture.pending)
         if experiment.persistent
-        else ({}, {})
+        else {}
     )
     return StatusInspection(
         payload,
         refusals,
         studies,
-        pruned,
         _unsettled_trial_count(capture.every[phase.name] for phase in experiment.phases),
     )
 
@@ -1641,7 +1636,6 @@ def _trial_table(
     available: bool = True,
     refusal: PhaseRefusal | None = None,
     growth: tuple[tuple[int, str], ...] = (),
-    pruned: tuple[int, ...] = (),
     studies: Sequence[optuna.Study] = (),
 ) -> TrialTable:
     """Build one phase's table from its study's trials and the winner the publication holds for it.
@@ -1656,7 +1650,6 @@ def _trial_table(
     :param bool available: ``False`` when the trials could not be read, so ``study`` is ``None``.
     :param PhaseRefusal | None refusal: Why the phase refuses a run or waits to re-read.
     :param tuple[tuple[int, str], ...] growth: The search-space growths the study recorded.
-    :param tuple[int, ...] pruned: Finished trials whose directory is gone.
     :param Sequence[optuna.Study] studies: Every study of the phase, from the same capture.
     :return TrialTable: The rows and the columns they carry.
     """
@@ -1733,7 +1726,6 @@ def _trial_table(
         groups=() if axis is None else _repeat_group_views(experiment, axis, trials, rows, groups),
         refusal=refusal,
         growth=growth,
-        pruned=pruned,
         checkpoint_warnings=() if winner is None else winner.checkpoint_warnings,
         reruns=_interrupted_reruns(
             trials,
@@ -1859,7 +1851,7 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
             fallback_published=latest,
         )
     }
-    refusals, prunings = _phase_refusals(judge, studies, pending)
+    refusals = _phase_refusals(judge, studies, pending)
     for phase in experiment.phases:
         if unreadable is not None:
             log_storage_read_failure(ledger, phase, unreadable, logger=log)
@@ -1878,7 +1870,6 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
                 )
             )
             continue
-        pruned = prunings.get(phase.name, ())
         identity = _recorded_identity(study)
         winner = winners.get(phase.name)
         tables.append(
@@ -1889,7 +1880,6 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
                 winner if winner is not None and winner.study_name == study.study_name else None,
                 refusal=refusal,
                 growth=() if identity is None else recorded_growth(identity),
-                pruned=pruned,
                 studies=every[phase.name],
             )
         )

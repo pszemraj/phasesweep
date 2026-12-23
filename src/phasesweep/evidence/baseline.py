@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from os import stat_result
 
     from phasesweep.config.models import Experiment, Phase
+    from phasesweep.runtime.json import JsonObject, JsonValue
 
 EVIDENCE_BASELINE_FILE = "evidence_baseline.json"
 
@@ -323,54 +324,67 @@ def read_evidence_baseline(attempt_dir: Path) -> EvidenceBaseline:
         )
     except (OSError, ValueError) as exc:
         raise ValueError(f"Evidence baseline {path} cannot be read: {exc}") from exc
-    reused, files = payload.get("reused"), payload.get("files")
-    launched_at = payload.get("launched_at")
+    try:
+        return _parse_baseline(payload)
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"{path} is damaged.") from exc
+
+
+def _parse_baseline(payload: JsonObject) -> EvidenceBaseline:
+    """Check and type a baseline record of the current format.
+
+    :param JsonObject payload: The record.
+    :raises KeyError: A field is missing.
+    :raises ValueError: A field is malformed.
+    :return EvidenceBaseline: The baseline.
+    """
+    reused, launched_at = payload["reused"], payload.get("launched_at")
+    raw_destination = payload["wandb_destination"]
     if (
         type(reused) is not bool
-        or not isinstance(files, dict)
-        or "wandb_destination" not in payload
         or (launched_at is None) == reused
         or not (launched_at is None or (type(launched_at) is float and launched_at > 0))
     ):
-        raise ValueError(f"Evidence baseline {path} is malformed.")
-    baseline: dict[str, FileStamp | DirectoryStamp | str | None] = {}
-    for relative, fields in files.items():
-        if fields is None or isinstance(fields, str):
-            baseline[relative] = fields
-            continue
-        if isinstance(fields, dict) and set(fields) == set(DirectoryStamp._fields):
-            resolved, tree = fields["path"], fields["tree_sha256"]
-            if not isinstance(resolved, str) or not isinstance(tree, str):
-                raise ValueError(f"Evidence baseline {path} records {relative!r} malformed.")
-            baseline[relative] = DirectoryStamp(resolved, tree)
-            continue
-        if not isinstance(fields, dict) or set(fields) != set(FileStamp._fields):
-            raise ValueError(f"Evidence baseline {path} records {relative!r} malformed.")
-        resolved, size, mtime_ns = fields["path"], fields["size"], fields["mtime_ns"]
-        ctime_ns, nlink = fields["ctime_ns"], fields["nlink"]
-        if (
-            not isinstance(resolved, str)
-            or type(size) is not int
-            or size < 0
-            or type(mtime_ns) is not int
-            or type(ctime_ns) is not int
-            or type(nlink) is not int
-            or nlink < 1
-        ):
-            raise ValueError(f"Evidence baseline {path} records {relative!r} malformed.")
-        baseline[relative] = FileStamp(resolved, size, mtime_ns, ctime_ns, nlink)
+        raise ValueError
+    baseline = {
+        relative: _parse_stamp(fields) for relative, fields in json_object(payload["files"]).items()
+    }
     destination = None
-    raw_destination = payload["wandb_destination"]
     if raw_destination is not None:
-        try:
-            fields = json_object(raw_destination)
-            destination = WandbDestination(
-                json_required(fields["base_url"], str, label="base_url"),
-                json_required(fields["entity"], str, label="entity"),
-                json_required(fields["project"], str, label="project"),
-            )
-        except (KeyError, ValueError) as exc:
-            raise ValueError(
-                f"Evidence baseline {path} records a malformed W&B destination."
-            ) from exc
+        fields = json_object(raw_destination)
+        destination = WandbDestination(
+            json_required(fields["base_url"], str, label="base_url"),
+            json_required(fields["entity"], str, label="entity"),
+            json_required(fields["project"], str, label="project"),
+        )
     return EvidenceBaseline(reused, baseline, launched_at, destination)
+
+
+def _parse_stamp(fields: JsonValue) -> FileStamp | DirectoryStamp | str | None:
+    """Check and type what a baseline recorded for one configured path.
+
+    :param JsonValue fields: The record: a stamp's fields, a link's target or null.
+    :raises ValueError: It is none of these.
+    :return FileStamp | DirectoryStamp | str | None: The typed record.
+    """
+    if fields is None or isinstance(fields, str):
+        return fields
+    stamp = json_object(fields)
+    if set(stamp) == set(DirectoryStamp._fields):
+        resolved, tree = stamp["path"], stamp["tree_sha256"]
+        if isinstance(resolved, str) and isinstance(tree, str):
+            return DirectoryStamp(resolved, tree)
+    if set(stamp) == set(FileStamp._fields):
+        resolved, size, mtime_ns = stamp["path"], stamp["size"], stamp["mtime_ns"]
+        ctime_ns, nlink = stamp["ctime_ns"], stamp["nlink"]
+        if (
+            isinstance(resolved, str)
+            and type(size) is int
+            and size >= 0
+            and type(mtime_ns) is int
+            and type(ctime_ns) is int
+            and type(nlink) is int
+            and nlink >= 1
+        ):
+            return FileStamp(resolved, size, mtime_ns, ctime_ns, nlink)
+    raise ValueError

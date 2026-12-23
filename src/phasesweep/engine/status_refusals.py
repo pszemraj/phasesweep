@@ -66,19 +66,19 @@ PhaseRefusal: TypeAlias = (
 
 def _study_diagnostics(
     experiment: Experiment, phase: Phase, study: optuna.Study
-) -> tuple[PhaseRefusal | None, tuple[int, ...]]:
+) -> PhaseRefusal | None:
     """Report the identity, target, failure policy or evidence refusal for a known study.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The study the phase addresses.
-    :return tuple[PhaseRefusal | None, tuple[int, ...]]: The refusal, and finished trials gone.
+    :return PhaseRefusal | None: The refusal, or ``None``.
     """
     try:
         _verify_recorded_identity(study, experiment, phase)
         recovery = project_stale_trials(experiment, phase.name, phase_studies_for(study))
         if recovery.evidence_pending:
-            return None, ()
+            return None
         projected = study_named(recovery.studies, study.study_name)
         assert projected is not None
         recorded, study = study, projected
@@ -102,8 +102,9 @@ def _study_diagnostics(
                 # already recorded is shown with the step the settled study will need.
                 refusal = None
             if refusal is not None:
-                return refusal, ()
-        return None, _selection_evidence(experiment, phase, study)
+                return refusal
+        _selection_evidence(experiment, phase, study)
+        return None
     except (
         ProcessCleanupUncertainError,
         StudyFingerprintMismatchError,
@@ -111,7 +112,7 @@ def _study_diagnostics(
         TrialEvidenceMissingError,
         TrialTargetRefusedError,
     ) as exc:
-        return exc, ()
+        return exc
 
 
 def _pending_study_notices(
@@ -166,27 +167,23 @@ def _phase_refusals(
     experiment: Experiment,
     studies: Mapping[str, optuna.Study],
     pending: Mapping[str, PhaseRefusal],
-) -> tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]:
+) -> dict[str, PhaseRefusal]:
     """Give the refusal a run would meet at each phase, in the study it would address.
 
     :param Experiment experiment: Current config.
     :param Mapping[str, optuna.Study] studies: Addressed studies by phase name.
     :param Mapping[str, PhaseRefusal] pending: Pending notices by phase name.
-    :return tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]: Refusals by phase, and
-        finished trials gone by phase.
+    :return dict[str, PhaseRefusal]: Refusals by phase.
     """
     refusals: dict[str, PhaseRefusal] = dict(pending)
-    pruned: dict[str, tuple[int, ...]] = {}
     for phase in experiment.phases:
         study = studies.get(phase.name)
         if study is None or phase.name in refusals:
             continue
-        refusal, gone = _study_diagnostics(experiment, phase, study)
-        if gone:
-            pruned[phase.name] = gone
+        refusal = _study_diagnostics(experiment, phase, study)
         if refusal is not None:
             refusals[phase.name] = refusal
-    return refusals, pruned
+    return refusals
 
 
 def unpublished_winner_step(

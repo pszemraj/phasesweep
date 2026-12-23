@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
 import shutil
 from pathlib import Path
@@ -412,9 +411,9 @@ def test_trial_records_the_exact_generated_trainer_input(
     "damage,expected",
     [
         ("winner-directory", "would select trial 0, whose directory"),
-        ("overrides", "missing its 'overrides_resolved.json' audit artifact"),
-        ("objective", "objective evidence in 'stdout.log', which is missing"),
-        ("empty-attempt", "has no attempt lifecycle record"),
+        ("overrides", "/overrides_resolved.json is missing."),
+        ("objective", "/stdout.log is missing or cannot be read."),
+        ("empty-attempt", "/attempt_lifecycle.json is missing."),
     ],
 )
 def test_topup_refuses_a_candidate_whose_evidence_left_the_tree(
@@ -462,7 +461,7 @@ def test_reread_checks_losing_candidates_before_publication(tmp_path: Path) -> N
     for dry_run in (False, True):
         with pytest.raises(
             TrialEvidenceMissingError,
-            match=r"trial 1 .* is missing its 'command.txt' audit artifact",
+            match=re.escape(f"Phase 'p' trial 1: {command} is missing."),
         ):
             run_experiment(reread, dry_run=dry_run)
 
@@ -481,10 +480,8 @@ def _losing_trial_dir(experiment: Experiment, number: int) -> Path:
 
 
 @pytest.mark.parametrize("prune", ["deleted", "dangling_link"])
-def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, prune: str
-) -> None:
-    """A loser whose directory is gone keeps its value and rank; nothing refuses, one note says so.
+def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(tmp_path: Path, prune: str) -> None:
+    """A loser whose directory is gone keeps its value and rank, and nothing refuses.
 
     The run, its dry run and both status reads judge it from one rule, and the top-up launches
     only its one new trial.
@@ -496,69 +493,31 @@ def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(
     if prune == "dangling_link":
         pruned.symlink_to(tmp_path / "moved-away", target_is_directory=True)
     topup = _evidence_experiment(tmp_path, n_trials=3)
-    note = "1 finished trial has no directory (trial 1); it ranks by its recorded value"
 
     run_experiment(topup, dry_run=True)
-    inspection = inspect_status(topup, validate_ledger(topup))
-    assert inspection.refusals == {}
-    assert inspection.pruned == {"p": (1,)}
+    assert inspect_status(topup, validate_ledger(topup)).refusals == {}
     (table,) = read_trial_tables(topup).phases
-    assert (table.refusal, table.pruned) == (None, (1,))
-    caplog.clear()
+    assert table.refusal is None
     winners = run_experiment(topup)
 
-    assert caplog.text.count(note) == 1
     assert winners["p"].trial_number == 0
     trials = phase_trials(topup)
     assert [trial.number for trial in trials] == [0, 1, 2]
     assert trials[1].value == trials[0].value
 
 
-@pytest.mark.parametrize("dry_run", [True, False], ids=["dry_run", "run"])
-def test_a_recorded_study_that_rereads_a_kept_trial_notes_its_pruned_trials_once(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, dry_run: bool
-) -> None:
-    """A study checked before any phase runs, then given a kept trial, notes its pruned trials once.
-
-    The run and its dry run check the recorded study before any phase starts and again once it
-    holds the trial another reading trained; the phase itself reports what has no directory.
-    """
-    experiment = _evidence_experiment(tmp_path, n_trials=2)
-    run_experiment(experiment)
-    shutil.rmtree(_losing_trial_dir(experiment, 1))
-    topup = _evidence_experiment(tmp_path, n_trials=3)
-    other_reading = topup.model_copy(
-        update={"metric": topup.metric.model_copy(update={"goal": "maximize"})}
-    )
-    run_experiment(other_reading)
-    note = "1 finished trial has no directory (trial 1); it ranks by its recorded value"
-    caplog.set_level(logging.INFO, logger="phasesweep")
-    caplog.clear()
-
-    run_experiment(topup, dry_run=dry_run)
-
-    assert caplog.text.count(note) == 1, caplog.text
-
-
 def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> None:
-    """The trial selection picks must keep its directory; the refusal's fix names that path."""
+    """The trial selection picks must keep its directory, and the refusal names that path."""
     experiment = _evidence_experiment(tmp_path, n_trials=2)
     run_experiment(experiment)
     pruned = _losing_trial_dir(experiment, 0)
     shutil.rmtree(pruned)
     pointer_before = _pointer_bytes(experiment)
-    expected = f"phase 'p' would select trial 0, whose directory {str(pruned)!r} is gone"
-    fix = (
-        f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound, "
-        "constraint, metric or gate made this trial the selection, undo that edit. Otherwise "
-        "rename phase 'p' to retrain its trials in a new study"
-    )
+    expected = f"Phase 'p' would select trial 0, whose directory {pruned} no longer exists."
 
     for dry_run in (True, False):
-        with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)) as excinfo:
+        with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)):
             run_experiment(experiment, dry_run=dry_run)
-        assert excinfo.value.remediation is not None
-        assert excinfo.value.remediation.startswith(fix)
     refusal = inspect_status(experiment, validate_ledger(experiment)).refusals["p"]
     assert expected in str(refusal)
     (table,) = read_trial_tables(experiment).phases
@@ -680,7 +639,7 @@ def test_republishing_refuses_a_winner_whose_objective_bytes_changed(tmp_path: P
 
     with pytest.raises(
         TrialEvidenceMissingError,
-        match=f"now hashes to .* at {re.escape(repr(str(source)))}: its bytes have changed",
+        match=f"objective file {re.escape(str(source))} has sha256 .*, but the trial recorded ",
     ):
         run_experiment(_evidence_experiment(tmp_path))
 
@@ -710,14 +669,14 @@ def test_republishing_verifies_a_winners_captured_constraint_stream(
     stream = _captured_stdout(experiment)
     if damage == "alter":
         stream.write_bytes(stream.read_bytes().replace(b"0.5", b"0.4"))
-        reason = "now hashes to"
+        reason = "has sha256 .*, but the trial recorded "
     else:
         stream.unlink()
-        reason = "missing or unreadable"
+        reason = "is missing or cannot be read"
 
     with pytest.raises(
         TrialEvidenceMissingError,
-        match=rf"recorded its constraint evidence in 'stdout\.log'.*{reason}",
+        match=f"constraint file {re.escape(str(stream))} {reason}",
     ):
         run_experiment(experiment)
 
@@ -761,8 +720,8 @@ def test_republishing_refuses_a_winner_whose_constraint_file_changed(tmp_path: P
     with pytest.raises(
         TrialEvidenceMissingError,
         match=(
-            f"constraint evidence in 'r.json' with sha256 .* now hashes to .* "
-            f"at {re.escape(repr(str(constraint_file)))}: its bytes have changed"
+            f"constraint file {re.escape(str(constraint_file))} has sha256 .*, "
+            "but the trial recorded "
         ),
     ):
         run_experiment(experiment())
@@ -819,14 +778,14 @@ def test_group_winner_verifies_every_member_evidence(tmp_path: Path) -> None:
 
     with pytest.raises(
         TrialEvidenceMissingError,
-        match=r"Skipped phase 'p' winner source phase 'p' trial 0 .*now hashes to .*: its bytes",
+        match="Phase 'p' trial 0: its objective file .* has sha256 .*, but the trial recorded ",
     ):
         run_experiment(experiment(3), from_phase="q")
     assert len(phase_trials(original, "q")) == 2
     assert not marker.exists()
     with pytest.raises(
         TrialEvidenceMissingError,
-        match=r"Phase 'p' winner group member trial 0 .*now hashes to .*: its bytes",
+        match="Phase 'p' trial 0: its objective file .* has sha256 .*, but the trial recorded ",
     ):
         run_experiment(carrying)
     assert _pointer_bytes(original) == pointer_before

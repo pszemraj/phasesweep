@@ -759,7 +759,7 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
                 "status": "position",
                 "value": wandb_evidence._locate_wandb_position(**request),
             }
-        return SimpleNamespace(timed_out=clock.now >= deadline), response, None
+        return SimpleNamespace(return_code=0, timed_out=clock.now >= deadline), response, None
 
     monkeypatch.setattr(wandb_evidence, "run_worker", in_process_worker)
     objective = WandbExtractor(

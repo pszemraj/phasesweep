@@ -296,7 +296,10 @@ def test_a_late_summary_scores_the_original_trial_on_resume(
     tracker = switchable_wandb(wandb_worker_sdk, tmp_path)
     tracker.switch("empty")
     experiment, launches = wandb_objective_experiment(tmp_path, n_trials=1, timeout_seconds=6)
-    with pytest.raises(TrackingTargetUnavailableError, match="summary"):
+    with pytest.raises(
+        TrackingTargetUnavailableError,
+        match=r"/e/p/\w+ when timeout_seconds \(6 s\) ran out: W&B is still processing the run",
+    ):
         run_experiment(experiment)
     (pending,) = phase_trials(experiment)
     assert pending.state.name == "RUNNING"
@@ -384,7 +387,7 @@ def test_a_partial_deadline_poll_can_invalidate_a_borrowed_constraint(
         with pytest.raises(WandbPollTimeout) as caught:
             poll()
         assert not caught.value.reached
-        assert "evidence changed" in str(caught.value.last_error)
+        assert str(caught.value.last_error) == "W&B is still processing the run"
     assert paths == ["e/p/rerun", "e/p/opener", "e/p/second", "e/p/rerun"] + (
         ["e/p/opener"] if changed == "opener" else []
     )

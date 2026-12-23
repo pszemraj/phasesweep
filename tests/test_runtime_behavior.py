@@ -173,7 +173,7 @@ def test_invalid_remote_constraint_fails_but_measured_violation_is_complete(
     if state == "COMPLETE":
         assert trial.value == 0.25
     else:
-        assert "numeric evidence" in json.dumps(trial.user_attrs)
+        assert "metric 'memory' is not a finite number" in json.dumps(trial.user_attrs)
 
 
 @pytest.mark.integration
@@ -276,7 +276,7 @@ def test_existing_tree_preflights_missing_reached_phase_before_claim_or_topup(
     )
     monkeypatch.setenv("WANDB_MODE", "offline")
 
-    with pytest.raises(PhaseSweepError, match="requires online"):
+    with pytest.raises(PhaseSweepError, match="WANDB_MODE is 'offline', but W&B evidence needs"):
         run_experiment(expanded)
 
     assert _generation_path(initial).read_bytes() == generation_before

@@ -1265,8 +1265,7 @@ def _reached_study_refusals(
                     study if plan is None else plan.complete,
                     later=() if plan is None else plan.later,
                 )
-            # The phase's own check notes pruned trials, from the study it selects from.
-            _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=False)
+            _validate_selection_evidence(experiment, {phase.name: study})
             if preview_plans is not None and plan is not None:
                 preview_plans[study.study_name] = plan
         except Exception as exc:
