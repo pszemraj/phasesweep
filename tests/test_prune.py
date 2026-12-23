@@ -1582,9 +1582,7 @@ def test_prune_refuses_while_the_next_run_rereads_a_trial_after_a_launch(
         with pytest.raises(prune_ops.PruneReadingChangedError) as refused:
             attempt(grown)
         assert str(refused.value) == refusal
-        assert refused.value.remediation == (
-            "Run this config first, which reuses them without retraining, then prune."
-        )
+        assert refused.value.remediation == "Run this config first, then prune."
     with _experiment_lock(grown), pytest.raises(prune_ops.PruneRefusedError) as waiting:
         prune_ops.plan_prune(grown, active=True)
     assert str(waiting.value) == refusal

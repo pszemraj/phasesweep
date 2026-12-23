@@ -33,6 +33,7 @@ from phasesweep.engine.attempts import (
 from phasesweep.engine.bounds import recorded_constraints
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
+    StudySchemaMismatchError,
     WinnerIntegrityError,
     phase_timeout,
 )
@@ -101,10 +102,12 @@ from phasesweep.engine.study_policy import (
     _abort_decision,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
+    _environment_difference,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
     _record_accepted_partial_decision,
     _record_recovery_boundary,
+    _recorded_environment_step,
     _recorded_outcome_sequence,
     _retire_partial_decision,
     _scheduled_reruns,
@@ -115,6 +118,7 @@ from phasesweep.engine.study_policy import (
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
     TrialResult,
+    _environment_identity,
     record_trial_result,
     result_verdict,
 )
@@ -359,18 +363,97 @@ def _compatible_studies(
     :param Phase phase: The phase.
     :param optuna.Study study: Study with a recorded identity.
     :param Sequence[optuna.Study] others: The phase's studies, oldest first.
-    :return list[optuna.Study]: Compatible studies, oldest first.
+    :return list[optuna.Study]: Compatible studies whose trials can join this study's
+        (:func:`reusable_studies`), oldest first.
     """
     record = _recorded_identity(study)
     if record is None:
         return []
     inherited = _recorded_inheritance(record)
-    return [
+    alike = [
         other
         for other in others
         if other.study_name != study.study_name
         and _trained_alike(experiment, phase, inherited, other)
     ]
+    own = study.get_trials(deepcopy=False)
+    return reusable_studies(experiment, phase, inherited, alike, own) if own else alike
+
+
+def reusable_studies(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, object],
+    studies: Sequence[optuna.Study],
+    joined: Sequence[optuna.trial.FrozenTrial] = (),
+) -> list[optuna.Study]:
+    """Leave out the studies under other inherited values whose trials ran under another trainer environment.
+
+    Such a study only saves training, so a changed variable trains its configurations again
+    instead of stopping the sweep, as when a parent's winner cannot be lent. A study under the
+    same inherited values is the phase's own work, and a launch that does not match it is
+    refused (:func:`_validate_environment_cohort`).
+
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: The phase.
+    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
+    :param Sequence[optuna.Study] studies: The phase's studies, oldest first.
+    :param Sequence[optuna.trial.FrozenTrial] joined: The trials theirs would join, whose
+        environment decides whatever this invocation composes. Defaults to none, which
+        compares with the environment of this invocation, for a caller that launches.
+    :return list[optuna.Study]: The studies a launch from here can continue or adopt from.
+    """
+    values = _inherited_values(phase, inherited)
+    identity: EnvironmentIdentity | None = None
+    reusable = []
+    for study in studies:
+        record = _recorded_identity(study)
+        if record is not None and not _same_value(_recorded_inheritance(record), values):
+            identity = identity or _environment_identity(
+                experiment, phase.name, require_wandb_online=False
+            )
+            try:
+                _validate_environment_cohort(
+                    study,
+                    phase,
+                    identity,
+                    joined,
+                    root=_experiment_dir(experiment),
+                    launching=not joined,
+                )
+            except (StudyFingerprintMismatchError, StudySchemaMismatchError):
+                continue
+        reusable.append(study)
+    return reusable
+
+
+def changed_environment_note(
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, JsonValue],
+    others: Sequence[optuna.Study],
+) -> str | None:
+    """Say that only a changed tracked variable keeps a phase from reusing finished trials.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase, whose addressed study holds no trials yet.
+    :param Mapping[str, JsonValue] inherited: The parent layer it inherits now.
+    :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
+    :return str | None: The sentence, or ``None`` when no variable stands in the way.
+    """
+    identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
+    for study in reversed(others):
+        finished = _finished_trials(study.get_trials(deepcopy=False))
+        if not finished or not _trained_alike(experiment, phase, inherited, study):
+            continue
+        change = _environment_difference(identity, finished)
+        if change.named:
+            return (
+                f"starts a new study, since its {plural(len(finished), 'finished trial')} with "
+                f"the same input ran under another trainer environment. {change.description} "
+                f"{_recorded_environment_step(change, 'to reuse them')}."
+            )
+    return None
 
 
 def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:

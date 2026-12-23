@@ -12,6 +12,7 @@ from phasesweep import run_experiment
 from phasesweep.config.composition import effective_inherited
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _phase_fingerprint,
@@ -351,9 +352,12 @@ def test_a_winner_copied_into_fixed_overrides_retrains_nothing_after_its_phase(
 @pytest.mark.integration
 @pytest.mark.parametrize("inserted", [True, False])
 def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_the_sweep(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inserted: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    inserted: bool,
 ) -> None:
-    """Trials another chain trained only save work, so ones from another environment are left alone, and the dry run counts what the run trains."""
+    """Trials another chain trained only save work, so ones from another environment are left alone, and the dry run names the variable that would reuse them."""
     trainer, calls = _sum_trainer(tmp_path)
 
     def chain(middle: bool, ys: tuple[int, ...]) -> Experiment:
@@ -368,10 +372,45 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
         run_experiment(edited.model_copy(update={"phases": edited.phases[:2]}))
     before = len(_calls(calls))
     assert "last" not in inspect_status(edited, validate_ledger(edited)).refusals
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(edited, dry_run=True)
+    assert 'DATA_TAG "a" -> "b"' in caplog.text
+    assert "to reuse them (prefix the command with `env DATA_TAG=a`)" in caplog.text
 
     run_experiment(edited)
 
     assert _calls(calls)[before:] == ["last"] * 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("inserted", [True, False])
+def test_trials_left_alone_under_another_environment_do_not_make_the_new_study_look_mixed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inserted: bool
+) -> None:
+    """``status``, ``prune`` and the run judge a study with trials left to launch by its own trials, so only the environment those ran in is asked for."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, ys: tuple[int, ...]) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=ys, sampler="grid")
+        return spec.model_copy(update={"execution": ExecutionContext(inherit_env=["DATA_TAG"])})
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    run_experiment(chain(not inserted, (0, 1, 2)))
+    monkeypatch.setenv("DATA_TAG", "b")
+    run_experiment(chain(inserted, (0,)))
+    before = len(_calls(calls))
+    grown = chain(inserted, (0, 1, 2))
+
+    for shell in ("b", "a"):
+        monkeypatch.setenv("DATA_TAG", shell)
+        assert inspect_status(grown, validate_ledger(grown)).refusals == {}
+        plan_prune(grown)
+    with pytest.raises(StudyFingerprintMismatchError, match='DATA_TAG "b" -> "a"'):
+        run_experiment(grown)
+    monkeypatch.setenv("DATA_TAG", "b")
+    run_experiment(grown)
+
+    assert _calls(calls)[before:] == ["last"] * 2
 
 
 @pytest.mark.parametrize(

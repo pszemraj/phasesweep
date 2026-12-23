@@ -287,10 +287,8 @@ def _load_winner(
             f"{short_digest(stored_fp)} != current {short_digest(current_fp)}).",
             action=OperatorAction.FIX_CONFIG,
             remediation=(
-                f"{fingerprint_ops.restore_or_rename_step(phase, recorded=produced)} "
-                "If its search_space only gained values or an `env` name moved to "
-                f"`execution.passthrough_env`, run from `{phase.name}` "
-                f"(`--from-phase {phase.name}`)."
+                f"Run with `--from-phase {phase.name}`, which reuses the trials this config still "
+                "matches and names any setting that must change back."
                 if experiment.persistent
                 else f"Restore {produced}, or run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
             ),

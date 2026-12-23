@@ -58,7 +58,11 @@ from phasesweep.engine.optuna import (
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
-from phasesweep.engine.reread import next_slot
+from phasesweep.engine.reread import (
+    changed_environment_note,
+    next_slot,
+    reusable_studies,
+)
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
     _PhaseResume,
@@ -77,7 +81,6 @@ from phasesweep.engine.study_policy import (
     _pending_rerun_count,
     _reached_study_refusals,
     _validate_study_direction,
-    reusable_studies,
     same_cohort,
     validate_adopted_environment,
     warn_unset_listed,
@@ -327,11 +330,9 @@ def _addressed_study(
         )
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if not trials and not adopts:
-        note = new_study_note(
-            experiment,
-            phase,
-            inherited,
-            [other for other in siblings if other.study_name != name],
+        earlier = [other for other in siblings if other.study_name != name]
+        note = changed_environment_note(experiment, phase, inherited, earlier) or new_study_note(
+            experiment, phase, inherited, earlier
         )
         if note is not None:
             out.notes.append(note)

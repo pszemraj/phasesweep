@@ -85,8 +85,10 @@ from phasesweep.engine.reread import (
     Deadline,
     adopt_kept_attempts,
     adoption_identity,
+    changed_environment_note,
     launch_batch,
     next_slot,
+    reusable_studies,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -141,7 +143,6 @@ from phasesweep.engine.study_policy import (
     _validate_recorded_adoption_target,
     _validate_study_direction,
     _validate_study_schema,
-    reusable_studies,
     warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts, log_takes, take_winner
@@ -1315,7 +1316,9 @@ def _run_phase(
     # the trials of a study that trained the same input, now or between launches.
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if chosen is None and not adopts and len(study.get_trials(deepcopy=False)) == len(takes):
-        note = new_study_note(experiment, phase, inherited, siblings)
+        note = changed_environment_note(experiment, phase, inherited, siblings) or new_study_note(
+            experiment, phase, inherited, siblings
+        )
         if note is not None:
             report.info("%s  %s", phase.name, note)
     # Every phase checks the study it selects from once adoption has added its candidates; the

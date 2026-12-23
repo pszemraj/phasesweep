@@ -39,6 +39,7 @@ from phasesweep.engine.reread import (
     kept_attempts,
     mirror_study,
     next_slot,
+    reusable_studies,
     walk,
 )
 from phasesweep.engine.state import (
@@ -50,7 +51,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _standing_abort,
-    reusable_studies,
     validate_adopted_environment,
 )
 from phasesweep.engine.taking import Lending, take_winner

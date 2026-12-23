@@ -743,10 +743,7 @@ def test_from_phase_names_the_run_that_keeps_a_winner_after_an_env_name_moves_to
     with pytest.raises(StudyFingerprintMismatchError, match="different config") as refused:
         run_experiment(moved, from_phase="lr")
 
-    assert (
-        "or an `env` name moved to `execution.passthrough_env`, run from `arch` "
-        "(`--from-phase arch`)."
-    ) in operator_step(refused.value)
+    assert operator_step(refused.value).startswith("Run with `--from-phase arch`")
     rerun = run_experiment(moved, from_phase="arch")
     assert rerun["arch"].attempt_id == published["arch"].attempt_id
 

@@ -110,13 +110,16 @@ def test_from_phase_names_the_skipped_phase_to_reread(tmp_path: Path, changed_se
         message = cli_refusal_text(refused.value)
         if training_changed:
             assert "was produced by a different config" in message
-            assert "Restore the config that produced the winner" in message
+            assert "Run with `--from-phase parent`, which reuses" in message
         else:
             assert (
                 "Skipped phase 'parent' was selected under different reading settings." in message
             )
             assert "Run with `--from-phase parent` to re-read the phase's kept trials." in message
 
+    if training_changed:
+        with pytest.raises(StudyFingerprintMismatchError, match="fixed_overrides.width"):
+            run_experiment(changed, from_phase="parent")
     if changed_setting == "goal":
         replayed = run_experiment(changed, from_phase="parent")
         assert {name: winner.source for name, winner in replayed.items()} == {

@@ -103,7 +103,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _accepted_trial_target,
     _scheduled_reruns,
-    validate_adopted_environment,
 )
 from phasesweep.engine.trial_dirs import (
     DirectoryLaunch,
@@ -753,8 +752,6 @@ def _refuse_unplaced_trials(
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
         run's recovery leaves it (:func:`_recovered_studies`).
-    :raises StudyFingerprintMismatchError: The run needed before pruning would mix trainer
-        environments.
     :raises PruneReadingChangedError: A phase would re-read finished trials or carry their scores,
         before or after a launch, or its study depends on a parent winner the next run selects
         first while another study of the phase holds finished trials.
@@ -797,8 +794,6 @@ def _refuse_unplaced_trials(
                 )
         if projected is None or not reused:
             continue
-        # Only a prune that needs a run first depends on that run's environment checks.
-        validate_adopted_environment(experiment, phase, projected.plan)
         trials = plural(reused, "finished trial")
         changes = format_changed_keys(projected.changes)
         raise PruneReadingChangedError(
@@ -808,9 +803,7 @@ def _refuse_unplaced_trials(
             if changes
             else f"The next run can move {trials} of phase {phase.name!r} to a new study, so prune "
             "cannot tell which trial it selects.",
-            remediation="Run this config first, which reuses them without retraining, then prune."
-            if changes
-            else "Run this config first, then prune.",
+            remediation="Run this config first, then prune.",
         )
     return addresses
 
@@ -828,8 +821,6 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         must re-read or carry finished trials or select a parent winner first.
     :raises PruneReadingChangedError: Without ``active``, the next run of this config re-reads
         finished trials or carries their scores, or reads a finished trainer's result first.
-    :raises StudyFingerprintMismatchError: Without ``active``, the run needed before pruning
-        would mix trainer environments.
     :raises PhaseSweepError: With ``active``, the active operation has yet to read a finished
         trainer's result.
     :raises ArtifactRootConflictError: The tree is a copy sharing what it writes or signals with
@@ -1129,8 +1120,6 @@ def prune_trial_directories(
     :raises ExperimentLockBusyError: Another operation holds the experiment's lock.
     :raises ArtifactRootConflictError: A study publishes into another tree.
     :raises PruneRefusedError: The plan cannot be computed, or a file could not be copied.
-    :raises StudyFingerprintMismatchError: The run needed before pruning would mix trainer
-        environments.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: The plan that was carried out.
     """

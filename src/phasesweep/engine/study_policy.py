@@ -37,10 +37,8 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
-    _inherited_values,
     _recorded_inheritance,
     _render_value,
-    _same_value,
     _verify_recorded_identity,
     capped_listing,
     phase_study_name,
@@ -1573,44 +1571,6 @@ def _validate_environment_cohort(
         )
 
 
-def reusable_studies(
-    experiment: Experiment,
-    phase: Phase,
-    inherited: Mapping[str, object],
-    studies: Sequence[optuna.Study],
-) -> list[optuna.Study]:
-    """Leave out the studies under other inherited values whose trials ran under another trainer environment.
-
-    Such a study only saves training, so a changed variable trains its configurations again
-    instead of stopping the sweep, as when a parent's winner cannot be lent. A study under the
-    same inherited values is the phase's own work, and a launch that does not match it is
-    refused (:func:`_validate_environment_cohort`).
-
-    :param Experiment experiment: Current experiment config.
-    :param Phase phase: The phase.
-    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
-    :param Sequence[optuna.Study] studies: The phase's studies, oldest first.
-    :return list[optuna.Study]: The studies a launch from here can continue or adopt from.
-    """
-    values = _inherited_values(phase, inherited)
-    identity: EnvironmentIdentity | None = None
-    reusable = []
-    for study in studies:
-        record = _recorded_identity(study)
-        if record is not None and not _same_value(_recorded_inheritance(record), values):
-            identity = identity or _environment_identity(
-                experiment, phase.name, require_wandb_online=False
-            )
-            try:
-                _validate_environment_cohort(
-                    study, phase, identity, root=_experiment_dir(experiment)
-                )
-            except (StudyFingerprintMismatchError, StudySchemaMismatchError):
-                continue
-        reusable.append(study)
-    return reusable
-
-
 #: Reserved words and builtins of dash and bash, either of which may be ``/bin/sh``.
 _SHELL_OWN_WORDS = frozenset(
     [
@@ -1916,6 +1876,7 @@ def _reached_study_refusals(
     :param dict[str, AdoptionPlan] | None preview_plans: If given, receives plans by study name.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
+    from phasesweep.engine.reread import reusable_studies
     from phasesweep.engine.selection import accepted_partial
 
     siblings = checked if siblings is None else siblings
