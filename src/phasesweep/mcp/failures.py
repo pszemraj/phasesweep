@@ -679,7 +679,9 @@ _BOUNDS = "`metric.min`, `metric.max` or a constraint bound"
 # Either correction stands alone: the next launch re-judges the recorded trials under corrected
 # bounds, or re-reads their kept evidence under a corrected extractor, and replays the failure
 # streak under the result, without retraining. A fixed trainer runs again only with a raise.
-_CORRECTIONS = f"correct {_BOUNDS} to re-judge the trials or the `metric` extractor to re-read them"
+_CORRECTIONS = (
+    f"correct {_BOUNDS} to re-judge the trials, or the `metric` extractor or a gate to re-read them"
+)
 
 
 def _fix_trainer(run_id: str) -> str:
@@ -853,9 +855,9 @@ def _no_feasible_wording(error: PhaseSweepError, run_id: str) -> str:
         step = f"{_CORRECTIONS}, or {change_search}"
     else:
         step = f"{_CORRECTIONS}, or {_fix_trainer(run_id)} and {more}"
-    causes = "(trainer exit, unreadable objective or non-finite metric)"
+    causes = "(trainer exit, unreadable objective, non-finite metric or failed gate)"
     failed = (
-        f"A trial of {_phase_named(phase)} failed {causes} and none finished feasible"
+        f"A trial of {_phase_named(phase)} failed {causes} and the phase has no winner"
         if retiring is None
         else f"Consecutive trials of {_phase_named(phase)} failed {causes}, which stopped it"
     )

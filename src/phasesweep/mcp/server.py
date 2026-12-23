@@ -496,7 +496,8 @@ class PhaseStatusPayload(_ToolPayload):
         default=None,
         description=(
             "Set when a reading setting (metric extractor or goal, constraints, gates) changed "
-            "since this phase's trials were measured: its counts are empty until the next run "
+            "since this phase's trials were measured, or an earlier phase was inserted, removed or "
+            "replaced without changing its trainer input: its counts are empty until the next run "
             "carries recorded outcomes or re-reads kept evidence. Null otherwise."
         ),
     )
