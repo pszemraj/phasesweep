@@ -385,6 +385,47 @@ def test_a_renamed_parents_run_follows_its_childs_selection(
         assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == "rate"
 
 
+def test_a_run_its_parent_rejected_finishes_again_once_a_child_selects_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate rejects the parent's winner and moves the child to another study, so the run is marked failed. Without the gate, and with the parent renamed, the child returns to the study that took the run, whose reading replaces the failure."""
+    chain, _ = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    earlier, _ = _published(chain)
+    taken = earlier["rate"].attempt_id
+    assert taken == earlier["depth"].attempt_id
+
+    def delivered(config: JsonObject) -> tuple[dict[str, Winner], JsonObject]:
+        """Publish the config and return its winners and the record of the taken run."""
+        experiment = Experiment.model_validate(config)
+        winners, generation = _published(experiment)
+        assert publication.sync_tracking(experiment)["pending"] == 0
+        path = session.delivery_record_path(experiment, generation, f"attempt-{taken}")
+        return winners, session.read_record(path)
+
+    gated = chain.model_dump(mode="json", exclude_unset=True)
+    gated["phases"][0].setdefault("gates", []).append(
+        {"type": "required_file", "path": "report.txt"}
+    )
+    for trained in _experiment_dir(chain).glob("depth/trial_*"):
+        if str(taken) not in trained.name:
+            (trained / "report.txt").touch()
+    winners, failed = delivered(gated)
+    assert taken not in {winner.attempt_id for winner in winners.values()}
+    assert failed["finish"] == "FAILED"
+    renamed = chain.model_dump(mode="json", exclude_unset=True)
+    renamed["phases"][0]["name"] = "layers"
+    renamed["phases"][1]["inherits"] = ["layers"]
+
+    winners, finished = delivered(renamed)
+
+    assert winners["rate"].attempt_id == taken
+    assert finished["finish"] == "FINISHED"
+    tags = finished["projection"]["tags"]
+    assert "phasesweep.outcome" not in tags
+    assert (tags["phasesweep.winner"], tags["phasesweep.trial_number"]) == ("true", "0")
+    assert finished["projection"]["metrics"]["phasesweep.objective"] == _PARENT_LOSS
+
+
 def _objectives(uploads: list[JsonObject], attempt_id: str | None) -> list[float]:
     """List the objectives sent to an attempt's run, in order."""
     return [

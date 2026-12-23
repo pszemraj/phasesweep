@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Callable, Collection, Iterable, Mapping
+from copy import copy
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -31,7 +31,7 @@ from phasesweep.runtime.shutdown import (
     signal_handler_scope,
 )
 from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportText, plural
-from phasesweep.tracking.mlflow import OperationRejectedError, read_projection
+from phasesweep.tracking.mlflow import OperationRejectedError
 from phasesweep.tracking.projections import (
     _accepted_projection,
     _projection,
@@ -806,9 +806,8 @@ def _reading_attempts(
     """Find the bound attempts a published generation read, with the rows it read them from.
 
     The rows are each selecting study's outcomes through its winner's frozen completion sequence.
-    A row taken from a parent's winner is none of them, since its run shows the reading of the
-    phase that trained it, but the attempt behind it counts as read. An attempt that phase rejects
-    while a child still holds it has no row, so a later gate of the parent never fails its run.
+    A run shows the reading of the phase that trained it. When that phase no longer reads the
+    attempt or rejects it, a row a child took from it stands in, under the trained trial's number.
 
     :param Experiment experiment: Configured experiment.
     :param ValidatedLedger ledger: The experiment's ledger.
@@ -831,7 +830,7 @@ def _reading_attempts(
     }
     trials: dict[str, _AttemptTrial] = {}
     read: dict[str, Path] = {}
-    held: set[str] = set()
+    taken: dict[str, FrozenTrial] = {}
     for phase, winner in sorted(publication.winners.items()):
         try:
             studies = read_every_phase_study(ledger, [phase])[phase]
@@ -851,16 +850,17 @@ def _reading_attempts(
             if outcome is None or outcome.sequence > sequence:
                 continue
             read[attempt_id] = bound[attempt_id]
-            if taken_from(trial) is None:
+            source = taken_from(trial)
+            if source is None:
                 trials[attempt_id] = _AttemptTrial(trial, trial.number in recovered)
             elif trial.state == TrialState.COMPLETE:
-                held.add(attempt_id)
-    rows = {
-        attempt_id: found
-        for attempt_id, found in trials.items()
-        if found.trial.state == TrialState.COMPLETE or attempt_id not in held
-    }
-    return _unrecorded_attempts(experiment, publication.generation_id, read.values()), rows
+                taken[attempt_id] = copy(trial)
+                taken[attempt_id].number = source.trial
+    for attempt_id, trial in taken.items():
+        trained = trials.get(attempt_id)
+        if trained is None or trained.trial.state != TrialState.COMPLETE:
+            trials[attempt_id] = _AttemptTrial(trial, cleanup_confirmed=True)
+    return _unrecorded_attempts(experiment, publication.generation_id, read.values()), trials
 
 
 def _save_reading(
@@ -910,29 +910,6 @@ def _save_reading(
             timestamp=timestamp,
             winners=winners,
             reading=_load_generation_experiment(_experiment_dir(experiment), generation_id),
-        )
-    for _, binding in attempts:
-        attempt_id = binding["attempt_id"]
-        if attempt_id in trials or (newest := shown.get(attempt_id)) is None:
-            continue
-        # Only a phase that took this result holds it here. Its run keeps the values it shows, and
-        # the winner tag follows this generation's selection.
-        projection = read_projection(
-            {
-                **json_object(newest.content["projection"]),
-                "timestamp": int(time.time() * 1000) if timestamp is None else timestamp,
-            }
-        )
-        if attempt_id in winners:
-            projection["tags"][WINNER_TAG] = "true"
-        _save_intent(
-            experiment,
-            generation_id,
-            f"attempt-{attempt_id}",
-            binding,
-            projection,
-            finish=newest.finish,
-            newest=newest,
         )
     # A rebuilt winner reference leaves the winner tag to a newer reading its run shows.
     superseded = {
