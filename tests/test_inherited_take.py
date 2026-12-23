@@ -826,7 +826,7 @@ def test_a_dry_run_promises_no_take_from_a_parent_measured_in_another_environmen
 
     run_experiment(experiment("loss2"), dry_run=True)
 
-    assert "c  would launch 2 trials" in plan_lines(caplog)
+    assert "c  would launch 0 to 2 trials, depending on the re-read results" in plan_lines(caplog)
     before = count_launches(launches)
     run_experiment(experiment("loss2"))
     assert count_launches(launches) == before + 2

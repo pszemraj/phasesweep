@@ -36,6 +36,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _PositionCmaEsSampler
 from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -66,6 +67,7 @@ from tests.conftest import (
     invoke_cli_boundary,
     record_accepted_partial_timeout,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.conftest import count_launches as _launches
@@ -142,7 +144,9 @@ def test_a_misspelled_key_is_corrected_by_re_reading_every_finished_trial(
     fixed = _experiment(tmp_path, trainer, _metric("loss"))
     caplog.set_level(logging.INFO)
     run_experiment(fixed, dry_run=True)
-    assert "p  nothing to run, 3 trials already finished" in plan_lines(caplog)
+    assert (
+        "p  nothing to run if the re-read leaves a usable winner, 3 trials already finished"
+    ) in plan_lines(caplog)
     assert "refused" not in caplog.text
     winners = run_experiment(fixed)
 
@@ -202,8 +206,11 @@ def test_a_dry_run_allows_the_one_trial_a_corrected_key_would_measure(
 
     run_experiment(corrected, dry_run=True)
 
-    assert "p  nothing to run, 1 trial already finished" in plan_lines(caplog)
-    assert "c  would launch 3 trials" in plan_lines(caplog)
+    lines = plan_lines(caplog)
+    assert (
+        "p  nothing to run if the re-read leaves a usable winner, 1 trial already finished"
+    ) in lines
+    assert "c  would launch 0 to 3 trials, depending on the re-read results" in lines
     assert run_experiment(corrected)["p"].metric == 1.0
     assert _launches(launches) == 1 + 3
 
@@ -724,10 +731,10 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     run_experiment(
         changed.model_copy(update={"phases": [*changed.phases, new_child]}), dry_run=True
     )
-    assert "new_child  would launch 2 trials" in plan_lines(caplog)
-    assert plan_total(caplog) == (
-        "would launch 2 trials across 1 phase. Launch counts are unresolved for 1 phase"
-    )
+    assert (
+        "new_child  would launch 0 to 2 trials, depending on the re-read results"
+    ) in plan_lines(caplog)
+    assert plan_total(caplog) == "Launch counts are unresolved for 2 phases"
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     assert _launches(launches) == 5
     # Status agrees with the dry run: the child's re-read holds only if the parent keeps x.
@@ -806,7 +813,9 @@ def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
         'p  reading settings changed (metric.extractor.key: "loss" -> "acc"): '
         "would re-read 3 finished trials"
     ) in lines
-    assert "p  nothing to run, 3 trials already finished" in lines
+    assert (
+        "p  nothing to run if the re-read leaves a usable winner, 3 trials already finished"
+    ) in lines
     assert plan_total(caplog) == "would launch 0 trials"
     assert not any("warning:" in line for line in lines)
 
@@ -892,6 +901,35 @@ def test_a_dry_run_counts_the_member_retry_a_failing_re_read_would_owe(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("limit", [2, 4])
+def test_a_dry_run_leaves_open_every_launch_a_failing_re_read_can_stop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, limit: int
+) -> None:
+    """Re-reads that fail up to the failure limit end the run before this phase or a later one launches, so neither count is certain; below the limit both are."""
+    trainer, launches = _counting_trainer(tmp_path)
+    phase = _random_phase("p", 3, limit=limit)
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
+    raised = [phase.model_copy(update={"n_trials": 5}), _random_phase("q", 2)]
+    changed = _experiment(tmp_path, trainer, _metric("never_written"), phases=raised)
+    caplog.set_level(logging.INFO)
+
+    run_experiment(changed, dry_run=True)
+
+    lines = plan_lines(caplog)
+    if limit == 4:
+        assert "p  would launch 2 trials (3 already finished)" in lines
+        assert "q  would launch 2 trials" in lines
+        assert plan_total(caplog) == "would launch 4 trials across 2 phases"
+        return
+    assert "p  would launch 0 to 2 trials, depending on the re-read results" in lines
+    assert "q  would launch 0 to 2 trials, depending on the re-read results" in lines
+    assert plan_total(caplog) == "Launch counts are unresolved for 2 phases"
+    with pytest.raises(PhaseAbortRefusedError):
+        run_experiment(changed)
+    assert _launches(launches) == 3
+
+
+@pytest.mark.integration
 def test_a_phase_its_re_reads_stop_claims_no_earlier_stop(tmp_path: Path) -> None:
     """No earlier run stopped on a streak of re-read trials, so the run that reads them, the next one, its dry run and status all say that the phase launches no trial."""
     trainer, launches = _counting_trainer(tmp_path)
@@ -911,6 +949,80 @@ def test_a_phase_its_re_reads_stop_claims_no_earlier_stop(tmp_path: Path) -> Non
         "Phase 'p' launches no trial: 3 consecutive trials failed or were outside the bounds "
         "(max_consecutive_failures=2). It runs again once phases[p].n_trials is at least 6."
     }
+    assert _launches(launches) == 3
+
+
+@pytest.mark.integration
+def test_a_dry_run_leaves_open_the_launches_after_a_re_read_outside_the_bounds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The spare trial of a grid retries a cell that fails, not one measured outside the bounds, so such re-reads end the run at a phase that would launch nothing."""
+    trainer, launches = _counting_trainer(tmp_path)
+    grid = _phases()[0].model_copy(update={"n_trials": 4})
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[grid]))
+    bounded = _metric("acc").model_copy(update={"max": 0.0})
+    changed = _experiment(tmp_path, trainer, bounded, phases=[grid, _random_phase("q", 2)])
+    caplog.set_level(logging.INFO)
+
+    run_experiment(changed, dry_run=True)
+
+    assert "q  would launch 0 to 2 trials, depending on the re-read results" in plan_lines(caplog)
+    with pytest.raises(NoFeasibleTrialError, match="'p' has no winner"):
+        run_experiment(changed)
+    assert _launches(launches) == 3
+
+
+@pytest.mark.integration
+def test_a_dry_run_leaves_open_a_count_whose_re_read_can_select_a_pruned_trial(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The run refuses to select a trial without its directory, and only the re-read says which trial wins."""
+    trainer, launches = write_launching_trainer(
+        tmp_path, 'out.write_text(json.dumps({"loss": 1 / launch, "acc": launch}))'
+    )
+    phase = _random_phase("p", 3)
+    recorded = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
+    run_experiment(recorded)
+    raised = phase.model_copy(update={"n_trials": 5})
+    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[raised])
+    caplog.set_level(logging.INFO)
+    run_experiment(changed, dry_run=True)
+    assert "p  would launch 2 trials (3 already finished)" in plan_lines(caplog)
+
+    prune_trial_directories(recorded, planned=lambda plan: None, deleted=lambda path, size: None)
+
+    caplog.clear()
+    run_experiment(changed, dry_run=True)
+    assert "p  would launch 0 to 2 trials, depending on the re-read results" in plan_lines(caplog)
+    with pytest.raises(TrialEvidenceMissingError, match="would select trial 0, whose directory"):
+        run_experiment(changed)
+    assert _launches(launches) == 3
+
+
+@pytest.mark.integration
+def test_a_dry_run_leaves_open_a_kept_score_that_wins_without_its_directory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two scores carry over to the reversed goal and the third is read again. If that read fails, the better of the two wins, whose directory was pruned."""
+    trainer, launches = write_launching_trainer(
+        tmp_path, 'out.write_text(json.dumps({"loss": 1 / launch, "acc": launch}))'
+    )
+    phase = _random_phase("p", 3)
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
+    placed = _experiment(
+        tmp_path, trainer, _metric("acc"), phases=[phase.model_copy(update={"n_trials": 2})]
+    )
+    run_experiment(placed)
+    prune_trial_directories(placed, planned=lambda plan: None, deleted=lambda path, size: None)
+    reversed_goal = _experiment(tmp_path, trainer, _metric("acc", "maximize"), phases=[phase])
+    caplog.set_level(logging.INFO)
+
+    run_experiment(reversed_goal, dry_run=True)
+
+    assert (
+        "p  nothing to run if the re-read leaves a usable winner, 3 trials already finished"
+    ) in plan_lines(caplog)
+    assert run_experiment(reversed_goal)["p"].metric == 3
     assert _launches(launches) == 3
 
 

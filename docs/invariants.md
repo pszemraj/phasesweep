@@ -444,6 +444,14 @@ A new draw takes the next position, 0, 1, 2 and so on in row order, and a rerun 
 
 **Tests:** `tests/test_draw_positions.py::test_model_samplers_resume_exactly_as_an_uninterrupted_run`, `tests/test_inherited_take.py::test_the_take_is_the_first_row_and_only_the_other_cell_trains`, `tests/test_inherited_take.py::test_a_stop_right_after_a_take_keeps_it_and_trains_every_other_cell_once`
 
+#### 53. A dry run's launch counts hold for every re-read outcome
+
+No re-read outcome makes a run launch fewer or more trials than the dry run right before it allowed, or refuse a phase whose verdict did not depend on the re-read. The dry run projects the study once with every re-read measured and once with every one failed. When either projection is refused, or a re-read can select a trial whose directory is gone, the fewest launches of that phase and of every later one are 0 and the verdict says that it depends on the re-read. Later phases start at 0 also after a phase that a re-read outside the bounds leaves without a winner. Two kinds of count stay as planned although a re-read can end the run before them: those after a phase whose own count waits for a parent's choice, and those after a repeat phase whose spare trials cannot retry every member that a re-read fails.
+
+**Held by:** `engine.adoption_plan.plan_adoption` makes both projections, and `engine.adoption_plan._most_launches` bounds the mixes between them. `engine.preview._preview_adoption` judges each projection as `engine.phase._run_phase` judges the study after adoption, and `engine.run._run_experiment_inner` passes `engine.preview.PhasePreview.stops` on to the phases after it.
+
+**Tests:** `tests/test_reread.py::test_a_dry_run_leaves_open_every_launch_a_failing_re_read_can_stop`, `tests/test_reread.py::test_a_dry_run_leaves_open_the_launches_after_a_re_read_outside_the_bounds`, `tests/test_reread.py::test_a_dry_run_leaves_open_a_count_whose_re_read_can_select_a_pruned_trial`, `tests/test_reread.py::test_a_dry_run_leaves_open_a_kept_score_that_wins_without_its_directory`, `tests/test_timeouts.py::test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ranks`
+
 #### 30. Managed run status follows the retained attempt outcome
 
 Terminal delivery requires a retained outcome and confirmed cleanup for each bound attempt, including earlier attempts of a checkpoint retry. [Run ownership](mlflow.md#choose-run-ownership) determines which statuses PhaseSweep can change. A trainer-owned run keeps its native status and end time across readings. Its failed reading clears the winner tag and its next accepted reading clears the outcome tag.

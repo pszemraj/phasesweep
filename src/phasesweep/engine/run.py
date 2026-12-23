@@ -669,7 +669,16 @@ def _run_experiment_inner(
         if ledger is None:
             assert recorded is not None
             outlooks.append(PhaseOutlook(phase.name))
-            previews.append(_preview_phase(experiment, phase, inherited, recorded, outlooks[-1]))
+            previews.append(
+                _preview_phase(
+                    experiment,
+                    phase,
+                    inherited,
+                    recorded,
+                    outlooks[-1],
+                    reached=not any(preview.stops for preview in previews),
+                )
+            )
             winner = previews[-1].winner
         else:
             assert generation is not None

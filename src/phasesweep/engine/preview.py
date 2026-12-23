@@ -31,7 +31,6 @@ from phasesweep.engine.artifact_roots import (
 )
 from phasesweep.engine.cleanup import project_stale_trials, unread_result_refusal
 from phasesweep.engine.errors import (
-    ReplayWithoutFeasibleTrialError,
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
@@ -72,7 +71,12 @@ from phasesweep.engine.resume import (
     _replay_met_target,
     _winner_completion,
 )
-from phasesweep.engine.selection import _only_taken_is_left, effective_target, trials_left
+from phasesweep.engine.selection import (
+    _only_taken_is_left,
+    effective_target,
+    rank_study,
+    trials_left,
+)
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     DURATION_ATTR,
@@ -83,6 +87,7 @@ from phasesweep.engine.state import (
     Winner,
     _finished_trials,
     _recorded_identity,
+    _recorded_trial_dir,
     _trainer_seconds,
 )
 from phasesweep.engine.study_policy import (
@@ -94,6 +99,7 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.engine.taking import Lending, drawable_inheritance, lent_attempts
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
+from phasesweep.engine.trial_dirs import _unavailable_trial_directory
 from phasesweep.errors import PhaseSweepError
 from phasesweep.plan_report import PhaseOutlook
 from phasesweep.run_report import rerun_clause, taken_clause
@@ -128,6 +134,8 @@ class PhasePreview:
     reruns: int
     #: Trials taken from an inherited parent's winner instead of launched.
     taken: int = 0
+    #: Whether a re-read outcome stops the run at this phase, so that no later one launches.
+    stops: bool = False
 
 
 class _AddressedStudy(NamedTuple):
@@ -394,6 +402,8 @@ def _preview_phase(
     inherited_winners: dict[str, Winner],
     recorded: RecordedStudies,
     out: PhaseOutlook,
+    *,
+    reached: bool,
 ) -> PhasePreview:
     """Predict the phase's replay or trial work, and record what the plan says of it.
 
@@ -402,6 +412,7 @@ def _preview_phase(
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
     :param RecordedStudies recorded: Single study snapshot.
     :param PhaseOutlook out: Receives the verdict, study, notes and example command.
+    :param bool reached: Whether the run reaches the phase whatever the re-reads before it yield.
     :raises PhaseSweepError: A launch would refuse the phase's recorded state or launch preflight.
     :return PhasePreview: The winner or placeholder, and the trials a launch would run.
     """
@@ -413,7 +424,15 @@ def _preview_phase(
     study_name, study, plan = addressed
     if plan is not None:
         return _preview_adoption(
-            experiment, phase, inherited_winners, study, plan, study_name, recorded.studies, out
+            experiment,
+            phase,
+            inherited_winners,
+            study,
+            plan,
+            study_name,
+            recorded.studies,
+            out,
+            reached=reached,
         )
     running = 0 if study is None else recorded.running.get(study.study_name, 0)
     trials = () if study is None else study.get_trials(deepcopy=False)
@@ -453,7 +472,7 @@ def _preview_phase(
         )
         _validate_selection_evidence(experiment, {phase.name: study})
         if isinstance(resumed, Winner):
-            out.verdict = _partial_verdict(finished, phase)
+            out.verdict = _nothing_to_run(phase, study, finished, partial=True)
             return PhasePreview(winner=resumed, launches=0, reruns=0)
         resume = resumed
     out.study = study_name
@@ -467,7 +486,7 @@ def _preview_phase(
             )
         )
     if remaining == 0:
-        out.verdict = _nothing_to_run(study, finished)
+        out.verdict = _nothing_to_run(phase, study, finished, partial=False)
         if study is None or resume is None:
             winner = _placeholder_winner(phase, inherited_winners)
         else:
@@ -487,6 +506,7 @@ def _preview_phase(
         reruns,
         finished,
         out,
+        least=remaining if reached else 0,
         conditional_reruns=conditional_retries(phase, target, remaining),
     )
 
@@ -590,30 +610,28 @@ def _stand_in_lending(
     return Lending(found.parent, lender, tuple(members))
 
 
-def _partial_verdict(finished: int, phase: Phase, *, open_reread: bool = False) -> str:
-    """Say that a phase stands on the partial result it accepted.
-
-    :param int finished: The finished trials that result rests on.
-    :param Phase phase: The phase.
-    :param bool open_reread: Whether a re-read can still overturn that result, defaults to False.
-    :return str: The verdict.
-    """
-    at = f"{finished} of {phase.n_trials} trials"
-    if open_reread:
-        return f"nothing to run if the re-read keeps the partial result accepted at {at}"
-    return f"nothing to run, accepted a partial result at {at}"
+#: What a verdict without a launch rests on when a re-read outcome refuses the phase.
+_IF_A_WINNER_IS_LEFT = " if the re-read leaves a usable winner"
 
 
-def _nothing_to_run(study: optuna.Study | None, finished: int) -> str:
+def _nothing_to_run(
+    phase: Phase, study: optuna.Study | None, finished: int, *, partial: bool, condition: str = ""
+) -> str:
     """Say that a phase needs no trial, as the run's own start line does (:func:`phasesweep.run_report.phase_start`).
 
+    :param Phase phase: The phase.
     :param optuna.Study | None study: The phase's study as the run leaves it, if it has one.
     :param int finished: Its finished trials, those taken from a parent's winner included.
+    :param bool partial: Whether the phase stands on the partial result it accepted.
+    :param str condition: What that rests on, defaults to nothing.
     :return str: Such as ``nothing to run, 2 trials already finished, 1 taken from depth``.
     """
+    opening = f"nothing to run{condition}"
+    if partial:
+        return f"{opening}, accepted a partial result at {finished} of {phase.n_trials} trials"
     taken = Counter(() if study is None else (row.phase for row in taken_rows(study).values()))
     own = finished - sum(taken.values())
-    clauses = ["nothing to run"]
+    clauses = [opening]
     if own or not taken:
         clauses.append(f"{plural(own, 'trial')} already finished")
     if taken:
@@ -630,6 +648,8 @@ def _preview_adoption(
     study_name: str,
     studies: dict[str, Sequence[optuna.Study]],
     out: PhaseOutlook,
+    *,
+    reached: bool,
 ) -> PhasePreview:
     """Preview a phase whose study would adopt kept attempts from the phase's other studies.
 
@@ -641,6 +661,7 @@ def _preview_adoption(
     :param str study_name: The addressed study's name.
     :param dict[str, Sequence[optuna.Study]] studies: The preview's studies, updated with any fully determined selection for later phases.
     :param PhaseOutlook out: Receives the verdict, study, notes and example command.
+    :param bool reached: Whether the run reaches the phase whatever the re-reads before it yield.
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
@@ -650,12 +671,6 @@ def _preview_adoption(
         # the rows taken from a parent's winner.
         reading = plan.whole_run.changed_reading(reading_settings(experiment, phase))
         out.notes.append(f"{reading}would {reuses}")
-    study = plan.complete
-    low = min(plan.launches)
-    most, retries = plan.most_launches
-    high_or_unknown: int | None = most
-    upper = most + retries
-    conditional = plan.failures_add
     # A parent's winner still to come stands in as a row without a value.
     pending = (
         plan.taken > 0
@@ -663,9 +678,11 @@ def _preview_adoption(
         and inherited_winners[plan.lender].trial_number < 0
     )
     placeholder = plan.adoption.rereads > 0
-    verdicts: list[_PhaseResume | Winner | PhaseSweepError | None] = []
-    for projected in (plan.complete, plan.failed):
-        verdict: _PhaseResume | Winner | None
+    refusals: list[PhaseSweepError] = []
+    # The outcomes the run goes on from: the study, its launches and the winner it replays, if any.
+    standing: list[tuple[optuna.Study, int, Winner | None]] = []
+    for projected, launches in zip((plan.complete, plan.failed), plan.launches, strict=True):
+        replayed: Winner | None = None
         try:
             verdict = _judge_recorded_phase(
                 experiment,
@@ -676,46 +693,33 @@ def _preview_adoption(
                 phase_fingerprint=_phase_fingerprint(experiment, phase, inherited_winners),
                 verify_evidence=False,
             )
-            if isinstance(verdict, _PhaseResume) and not trials_left(projected, experiment, phase):
+            if isinstance(verdict, Winner):
+                replayed = verdict
+            elif not trials_left(projected, experiment, phase) and not (
                 # The stand-in for a winner to come cannot rank, but the winner itself will.
-                rows = projected.get_trials(deepcopy=False)
-                verdict = (
-                    None
-                    if pending and not _only_taken_is_left(rows, taken_rows(projected))
-                    else _replay_met_target(
-                        experiment,
-                        phase,
-                        inherited_winners,
-                        projected,
-                        verdict,
-                        verify_evidence=False,
-                    )
+                pending
+                and not _only_taken_is_left(
+                    projected.get_trials(deepcopy=False), taken_rows(projected)
                 )
-            verdicts.append(verdict)
+            ):
+                replayed = _replay_met_target(
+                    experiment, phase, inherited_winners, projected, verdict, verify_evidence=False
+                )
         except TrialEvidenceMissingError as exc:
             # A trial whose first reading failed has no evidence record to select by until the
             # run re-reads it. A trial kept as recorded has its evidence checked below.
-            verdicts.append(None if placeholder and projected is plan.complete else exc)
+            if not placeholder or projected is plan.failed:
+                refusals.append(exc)
+                continue
         except PhaseSweepError as exc:
-            verdicts.append(exc)
-    refusals = [verdict for verdict in verdicts if isinstance(verdict, PhaseSweepError)]
-    if len(refusals) == len(verdicts):
-        if type(refusals[0]) is type(refusals[1]):
-            raise refusals[0]
-        low, high_or_unknown = 0, None
-    elif refusals:
-        kept = 1 if isinstance(verdicts[0], PhaseSweepError) else 0
-        study = (plan.complete, plan.failed)[kept]
-        if plan.partial and phase.repeats is not None:
-            # An accepted partial result ends once nothing ranks. One failed member in each repeat
-            # group does that without the streak that aborts when every re-read fails.
-            rejected = plan.failed.get_trials(deepcopy=False)
-            target = _trial_target(phase, rejected)
-            rest = max(0, target - len(_finished_trials(rejected)))
-            retries = conditional_retries(phase, target, rest)
-            upper, conditional = rest + retries, retries > 0
-        if not kept and not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
-            low = plan.launches[0]
+            refusals.append(exc)
+            continue
+        standing.append((projected, launches, replayed))
+    if not standing and type(refusals[0]) is type(refusals[1]):
+        raise refusals[0]
+    study = standing[0][0] if standing else plan.complete
+    launching = min((launches for _, launches, _ in standing), default=0)
+    most, retries = plan.most_launches
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     own = finished - len(plan.adoption.taken)
@@ -728,75 +732,87 @@ def _preview_adoption(
                 {phase.name: plan.failed},
                 siblings={phase.name: plan.siblings},
             )
-        except TrialEvidenceMissingError:
+        except TrialEvidenceMissingError as exc:
             # What the run selects is known once it has re-read the trials.
             if not placeholder:
                 raise
+            refusals.append(exc)
     elif source is not None and source.get_trials(deepcopy=False):
         _validate_selection_evidence(experiment, {phase.name: source})
-    if plan.partial or high_or_unknown == 0:
+    stops = bool(refusals) or _rereads_a_pruned_trial(experiment, plan)
+    if most == 0:
         # A result made entirely of recorded measurements can itself lend to a later
         # phase. Give that phase the exact winner and the projection its rows live in.
-        if not placeholder and not pending and verdicts and isinstance(verdicts[0], Winner):
-            winner = verdicts[0]
+        winner = standing[0][2] if standing else None
+        if winner is None or placeholder or pending:
+            winner = _placeholder_winner(phase, inherited_winners)
+        else:
             studies[phase.name] = (
                 *(other for other in studies.get(phase.name, ()) if other.study_name != study_name),
                 study,
             )
-        else:
-            winner = _placeholder_winner(phase, inherited_winners)
-        if plan.taken and not plan.partial:
-            out.verdict = _launch_verdict(0, 0, own, plan.taken, plan.lender)
-            return PhasePreview(winner=winner, launches=0, reruns=0, taken=plan.taken)
-        if plan.partial and upper:
-            out.verdict = _range_verdict(0, upper, conditional=conditional)
-            return PhasePreview(winner=winner, launches=None, reruns=0)
+        condition = _IF_A_WINNER_IS_LEFT if stops else ""
+        taken = 0 if plan.partial else plan.taken
         out.verdict = (
-            _partial_verdict(finished, phase, open_reread=placeholder and bool(refusals))
-            if plan.partial
-            else _nothing_to_run(study, finished)
+            _launch_verdict(0, 0, own, taken, plan.lender) + condition
+            if taken
+            else _nothing_to_run(phase, study, finished, partial=plan.partial, condition=condition)
         )
-        return PhasePreview(winner=winner, launches=0, reruns=0)
-    if low > 0:
+        return PhasePreview(winner=winner, launches=0, reruns=0, taken=taken, stops=stops)
+    if launching > 0:
         if phase.inherits or source is None:
             _launch_preflight(experiment, phase.name, study, later=plan.later)
         warn_unset_listed(experiment, _environment_identity(experiment, phase.name))
         check_gpus(experiment, phase, out)
-    if low == high_or_unknown:
-        out.study = study_name
-        reruns = min(low, _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment)))
-        return _preview_launches(
-            experiment,
-            phase,
-            inherited_winners,
-            low,
-            reruns,
-            own,
-            out,
-            conditional_reruns=max(0, upper - low),
-            taken=plan.taken,
-            lender=plan.lender,
-        )
-    out.verdict = (
-        "launch count unresolved until the run re-reads its finished trials"
-        if high_or_unknown is None
-        else _range_verdict(low, upper, conditional=conditional)
+    out.study = study_name
+    preview = _preview_launches(
+        experiment,
+        phase,
+        inherited_winners,
+        most,
+        min(most, _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))),
+        own,
+        out,
+        least=launching if reached and not stops else 0,
+        conditional_reruns=retries,
+        failures_add=plan.failures_add,
+        taken=plan.taken,
+        lender=plan.lender,
     )
-    winner = _preview_trial_command(experiment, phase, inherited_winners, out)
-    return PhasePreview(winner=winner, launches=None, reruns=0)
+    # Fewer launches when every re-read fails are those the failure limit stops part way. A phase
+    # that launches only then has no winner but a re-read one, and nothing retries a trial re-read
+    # outside the bounds.
+    stops = (
+        stops
+        or 0 < plan.launches[1] < plan.launches[0]
+        or (
+            plan.launches[0] == 0
+            and not plan.partial
+            and not rank_study(plan.failed, experiment, phase).members
+        )
+    )
+    return replace(preview, stops=stops)
 
 
-def _range_verdict(low: int, most: int, *, conditional: bool) -> str:
-    """Say how many trials a phase launches once its kept trials are read again.
+def _rereads_a_pruned_trial(experiment: Experiment, plan: AdoptionPlan) -> bool:
+    """Say whether a re-read can score a trial whose directory is gone, which the run refuses to select.
 
-    :param int low: The fewest launches the re-reads leave.
-    :param int most: The most they leave.
-    :param bool conditional: Whether that counts retries of trials that fail.
-    :return str: Such as ``would launch 1 to 3 trials, depending on the re-read results``.
+    :param Experiment experiment: Parsed experiment naming the artifact tree.
+    :param AdoptionPlan plan: The phase's projections.
+    :return bool: Whether a trial that only a re-read measures has no directory.
     """
-    failures = " and any trial failures" if conditional else ""
-    return (
-        f"would launch {low} to {plural(most, 'trial')}, depending on the re-read results{failures}"
+    root = _experiment_dir(experiment)
+    complete = (optuna.trial.TrialState.COMPLETE,)
+    recorded = {
+        row.user_attrs.get(ATTEMPT_ID_ATTR)
+        for row in plan.failed.get_trials(deepcopy=False, states=complete)
+    }
+    # The stand-in for a winner to come records no directory.
+    return any(
+        (directory := _recorded_trial_dir(row, root)) is not None
+        and _unavailable_trial_directory(directory) is not None
+        for row in plan.complete.get_trials(deepcopy=False, states=complete)
+        if row.user_attrs.get(ATTEMPT_ID_ATTR) not in recorded
     )
 
 
@@ -885,7 +901,9 @@ def _preview_launches(
     finished: int,
     out: PhaseOutlook,
     *,
-    conditional_reruns: int = 0,
+    least: int,
+    conditional_reruns: int,
+    failures_add: bool = False,
     taken: int = 0,
     lender: str | None = None,
 ) -> PhasePreview:
@@ -894,15 +912,28 @@ def _preview_launches(
     :param Experiment experiment: Configuration whose command is being previewed.
     :param Phase phase: Phase that needs the launches.
     :param dict[str, Winner] inherited_winners: Winners that supply the phase's inherited values.
-    :param int launches: Number of physical launches still required.
-    :param int reruns: Required launches that resume or retry an earlier trial.
+    :param int launches: The most physical launches the re-reads leave, if every launch measures.
+    :param int reruns: Launches that resume or retry an earlier trial.
     :param int finished: Trials that already count toward the target, none of them in ``taken``.
     :param PhaseOutlook out: Receives the verdict and the example command.
-    :param int conditional_reruns: Additional budget for retries of failures, defaults to zero.
+    :param int least: The fewest launches the re-reads leave, 0 when one of their outcomes stops the
+        run before the phase launches.
+    :param int conditional_reruns: Additional budget for retries of failures.
+    :param bool failures_add: Whether a failure can add a launch below that budget, defaults to
+        False.
     :param int taken: Trials taken from ``lender``'s winner instead of launched, defaults to zero.
     :param str | None lender: The inherited phase whose winner they are, defaults to None.
     :return PhasePreview: Projected winner and the reported counts.
     """
+    if least < launches:
+        most = plural(launches + conditional_reruns, "trial")
+        failures = " and any trial failures" if conditional_reruns or failures_add else ""
+        out.verdict = (
+            f"would launch {least} to {most}{_take_clause(taken, lender)}, "
+            f"depending on the re-read results{failures}"
+        )
+        winner = _preview_trial_command(experiment, phase, inherited_winners, out)
+        return PhasePreview(winner=winner, launches=None, reruns=0)
     out.verdict = _launch_verdict(launches, reruns, finished, taken, lender)
     if conditional_reruns:
         out.notes.append(
@@ -910,6 +941,16 @@ def _preview_launches(
         )
     winner = _preview_trial_command(experiment, phase, inherited_winners, out)
     return PhasePreview(winner=winner, launches=launches, reruns=reruns, taken=taken)
+
+
+def _take_clause(taken: int, lender: str | None) -> str:
+    """Say what a phase that launches takes from a parent's winner.
+
+    :param int taken: Trials taken from ``lender``'s winner instead of launched.
+    :param str | None lender: The inherited phase whose winner they are.
+    :return str: Such as `` and take 1 from depth's winner``, empty when it takes none.
+    """
+    return f" and take {taken} from {lender}'s winner" if taken else ""
 
 
 def _launch_verdict(
@@ -928,7 +969,7 @@ def _launch_verdict(
     if taken and not launches:
         return f"would take {plural(taken, 'trial')} from {lender}'s winner and launch none{done}"
     of_them = f", {rerun_clause(reruns)}" if reruns else ""
-    take = f"{',' if reruns else ''} and take {taken} from {lender}'s winner" if taken else ""
+    take = f"{',' if of_them and taken else ''}{_take_clause(taken, lender)}"
     return f"would launch {plural(launches, 'trial')}{of_them}{take}{done}"
 
 
