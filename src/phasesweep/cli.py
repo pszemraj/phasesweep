@@ -1156,10 +1156,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
             )
         )
         raise_for_unusable_publication(
-            tables.experiment,
-            tables.publication_integrity,
-            tables.publication_error,
-            _experiment_dir(config),
+            tables.publication_integrity, tables.publication_error, _experiment_dir(config)
         )
         return
     payload = inspection.payload
@@ -1191,7 +1188,6 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     # The counts and generation print before a publication error, to show what to inspect.
     click.echo(yaml.dump(payload, Dumper=_WinnerDumper, sort_keys=False).rstrip())
     raise_for_unusable_publication(
-        str(payload["experiment"]),
         str(payload["publication_integrity"]),
         None if payload.get("publication_error") is None else str(payload["publication_error"]),
         Path(str(payload["workdir"])),

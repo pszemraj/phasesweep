@@ -479,8 +479,11 @@ def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
         captured = capsys.readouterr()
         assert "Traceback" not in captured.err
         assert generation_id in captured.err
-        assert "does not match its recorded hash" in captured.err
-        assert "Inspect or restore the generation namespace under" in captured.err
+        assert f"{artifact} changed after it was published." in captured.err
+        assert (
+            f"The published result in {_experiment_dir(materialized.experiment)} cannot be used: "
+            in captured.err
+        )
         if command[0] == "show-winners":
             assert "no winner yet" not in captured.out
         elif "--trials" in command:
@@ -490,7 +493,9 @@ def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
         else:
             payload = yaml.safe_load(captured.out)
             assert payload["publication_integrity"] == "failed"
-            assert "does not match its recorded hash" in payload["publication_error"]
+            assert payload["publication_error"] == (
+                f"generations/{generation_id}/{artifact} changed after it was published."
+            )
             assert payload["published_generation_id"] is None
 
 

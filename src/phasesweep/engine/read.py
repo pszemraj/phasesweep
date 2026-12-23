@@ -963,9 +963,7 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     selection = _read_generation_selection(experiment)
     generation_id, publication = selection.latest_id, selection.publication
     root = _experiment_dir(experiment)
-    raise_for_unusable_publication(
-        experiment.experiment, publication.state, publication.error, root
-    )
+    raise_for_unusable_publication(publication.state, publication.error, root)
     is_published = publication.validated is not None and generation_id == publication.generation_id
     validated = publication.validated if is_published else None
     producing = (

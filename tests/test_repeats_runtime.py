@@ -230,8 +230,7 @@ def test_group_winner_repeats_block_is_manifest_validated(tmp_path: Path) -> Non
 
     pointer = _resolve_publication_pointer(experiment)
     assert pointer.state == "failed"
-    assert pointer.error is not None
-    assert "no valid repeats block (the repeats block is damaged)" in pointer.error
+    assert pointer.error == f"generations/{generation_id}/phases/p/winner.yaml is damaged."
 
 
 @pytest.mark.integration
@@ -245,8 +244,7 @@ def test_manifest_binds_the_repeats_block_to_the_snapshot_axis(tmp_path: Path) -
 
     pointer = _resolve_publication_pointer(experiment)
     assert pointer.state == "failed"
-    assert pointer.error is not None
-    assert "repeats member values are not the configured repeats.values" in pointer.error
+    assert pointer.error == f"generations/{generation_id}/phases/p/winner.yaml is damaged."
 
 
 @pytest.mark.integration

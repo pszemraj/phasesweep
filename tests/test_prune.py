@@ -668,7 +668,9 @@ def test_an_altered_earlier_publication_names_the_way_out_that_works(tmp_path: P
     winner = run_experiment(experiment)["p"].trial_number
     (earlier / "phases" / "p" / "winner.yaml").write_text("altered\n")
 
-    with pytest.raises(prune_ops.PruneRefusedError, match="manifest validation failed") as refused:
+    with pytest.raises(
+        prune_ops.PruneRefusedError, match="phases/p/winner.yaml changed after it was published"
+    ) as refused:
         _prune(experiment)
 
     assert refused.value.remediation is not None

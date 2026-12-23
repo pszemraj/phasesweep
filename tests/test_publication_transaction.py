@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import signal
 import stat
 from collections.abc import Callable
@@ -154,7 +155,8 @@ def test_an_unusable_summary_is_refused_before_the_pointer_commits(
         summary_path.rename(elsewhere)
         summary_path.symlink_to(elsewhere)
 
-    with pytest.raises(PublicationIntegrityError, match="the summary is missing, unreadable"):
+    problem = "is damaged" if damage == "wrong-owner" else "is missing or cannot be read"
+    with pytest.raises(PublicationIntegrityError, match=f"/summary.yaml {problem}"):
         publication_ops._validate_generation(experiment, generation_id)
 
 
@@ -293,18 +295,14 @@ def test_postcommit_write_failure_leaves_run_successful(
     second_generation = published_generation_id(experiment)
     assert second_generation is not None
     assert second_generation != first_generation
+    unfinished = (
+        f"Could not finish recording generation {second_generation}; its published result stands."
+    )
+    assert unfinished in caplog.messages
     if record_write:
-        assert any(
-            r.name == "phasesweep.engine.generation"
-            and "failed to write the immutable generation record" in r.message
-            for r in caplog.records
-        )
         assert not _generation_record_path(experiment, second_generation).is_file()
     else:
         assert _record_state(experiment, second_generation) == "published"
-        assert any(
-            "failed to refresh the current-generation pointer" in r.message for r in caplog.records
-        )
         # The seeded second trial measures better, so the new publication selected its own winner.
         published_winner_path = _generation_winner_path(experiment, second_generation, "p")
         assert published_winner_path.is_file()
@@ -471,46 +469,26 @@ def test_next_publication_records_the_generation_whose_record_was_lost(
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "error_match"),
+    ("field", "value"),
     [
-        pytest.param("kind", "unknown_source", "invalid winner_source kind", id="unknown-kind"),
-        pytest.param("phase", "../other", "winner_source phase name", id="unsafe-phase"),
-        pytest.param("phase", "other", "names phase 'other', expected 'p'", id="other-phase"),
-        pytest.param(
-            "trial_number",
-            999,
-            "winner_source that disagrees with its trial_number",
-            id="trial-number",
-        ),
-        pytest.param("trial_number", True, "invalid winner_source trial_number", id="bool-trial"),
-        pytest.param("trial_number", 0.0, "invalid winner_source trial_number", id="float-trial"),
-        pytest.param("trial_number", "0", "invalid winner_source trial_number", id="string-trial"),
-        pytest.param("study", 999, "missing [], unexpected ['study']", id="extra-key"),
-        pytest.param(
-            "phase_fingerprint",
-            999,
-            "has no valid phase_fingerprint",
-            id="phase-fingerprint",
-        ),
+        pytest.param("kind", "unknown_source", id="unknown-kind"),
+        pytest.param("phase", "../other", id="unsafe-phase"),
+        pytest.param("phase", "other", id="other-phase"),
+        pytest.param("trial_number", 999, id="trial-number"),
+        pytest.param("trial_number", True, id="bool-trial"),
+        pytest.param("trial_number", 0.0, id="float-trial"),
+        pytest.param("trial_number", "0", id="string-trial"),
+        pytest.param("study", 999, id="extra-key"),
+        pytest.param("phase_fingerprint", 999, id="phase-fingerprint"),
         # The hash-covered winner's two provenance copies must identify one attempt.
-        pytest.param(
-            "generation_id",
-            "different-generation_id",
-            "winner_source that disagrees with its generation_id",
-            id="source-generation-id",
-        ),
-        pytest.param(
-            "attempt_id",
-            "different-attempt_id",
-            "winner_source that disagrees with its attempt_id",
-            id="source-attempt-id",
-        ),
+        pytest.param("generation_id", "different-generation_id", id="source-generation-id"),
+        pytest.param("attempt_id", "different-attempt_id", id="source-attempt-id"),
     ],
 )
 def test_manifest_rejects_malformed_reanchored_winner_provenance(
-    tmp_path: Path, field: str, value: object, error_match: str
+    tmp_path: Path, field: str, value: object
 ) -> None:
-    """Each malformed field is refused by its own check, not by an earlier cross-check."""
+    """Each malformed field alone makes the winner file damaged, in a summary that matches it."""
     experiment, generation_id = golden_publication(tmp_path)
     winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
     if field == "phase_fingerprint":
@@ -519,44 +497,28 @@ def test_manifest_rejects_malformed_reanchored_winner_provenance(
         winner["winner_source"][field] = value
     reseal_winner(experiment, generation_id, winner)
 
-    pointer = _resolve_publication_pointer(experiment)
-    assert pointer.state == "failed"
-    assert pointer.error is not None
-    assert error_match in pointer.error
+    _assert_damaged(experiment, f"generations/{generation_id}/phases/p/winner.yaml")
     assert read_status(experiment)["publication_integrity"] == "failed"
     assert read_result(experiment)[1] == []
 
 
+def _assert_damaged(experiment: Experiment, relative: str) -> None:
+    """Require the publication's verdict to name one damaged file, relative to the experiment."""
+    pointer = _resolve_publication_pointer(experiment)
+    assert (pointer.state, pointer.error) == ("failed", f"{relative} is damaged.")
+
+
 @pytest.mark.parametrize(
-    ("field", "error_match"),
+    "field",
     [
-        pytest.param(
-            "objective_provenance",
-            "winner for phase 'p' has malformed 'phasesweep_objective_provenance' evidence "
-            "(missing source)",
-            id="objective-provenance",
-        ),
-        pytest.param(
-            "trainer_env_digest",
-            "winner for phase 'p' has no valid trainer_env_digest",
-            id="trainer-env-digest",
-        ),
-        pytest.param(
-            "metric",
-            "winner for phase 'p' has no valid metric (metric is not a finite number)",
-            id="non-finite-metric",
-        ),
+        "objective_provenance",
+        "trainer_env_digest",
+        "metric",
         # A bare directory name would resolve against the experiment directory, not the phase.
-        pytest.param(
-            "trial_dir",
-            "winner for phase 'p' has invalid winner trial_dir 'trial_00000__",
-            id="bare-trial-dir-name",
-        ),
+        "trial_dir",
     ],
 )
-def test_manifest_rejects_a_malformed_reanchored_winner_record(
-    tmp_path: Path, field: str, error_match: str
-) -> None:
+def test_manifest_rejects_a_malformed_reanchored_winner_record(tmp_path: Path, field: str) -> None:
     """A winner field that readers take as typed is checked when the publication is validated.
 
     The summary's metric copy is changed with the winner's, so only the winner decoding can refuse
@@ -580,12 +542,44 @@ def test_manifest_rejects_a_malformed_reanchored_winner_record(
         summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
     reseal_winner(experiment, generation_id, winner)
 
-    pointer = _resolve_publication_pointer(experiment)
-    assert pointer.state == "failed"
-    assert pointer.error is not None
-    assert error_match in pointer.error
-    if field == "trial_dir":
-        assert "expected <phase>/<trial directory name>" in pointer.error
+    _assert_damaged(experiment, f"generations/{generation_id}/phases/p/winner.yaml")
+
+
+@pytest.mark.parametrize("damage", ["missing", "unlisted", "foreign-config"])
+def test_an_unusable_published_file_is_named_with_its_problem(tmp_path: Path, damage: str) -> None:
+    """A lost winner, one the summary does not list and a rejected config are told apart."""
+    experiment, generation_id = golden_publication(tmp_path)
+    winner_path = _generation_winner_path(experiment, generation_id, "p")
+    if damage == "missing":
+        winner_path.unlink()
+        named, problem = winner_path, "is missing or cannot be read"
+    elif damage == "unlisted":
+        named = _generation_winner_path(experiment, generation_id, "late")
+        named.parent.mkdir()
+        named.write_bytes(winner_path.read_bytes())
+        problem = "is not listed in summary.yaml"
+    else:
+        # Every digest agrees, as when another PhaseSweep's config model wrote the snapshot.
+        named, record_path = _provenance_paths(experiment, generation_id)
+        snapshot = yaml.safe_load(named.read_text())
+        snapshot["metric"]["retired_key"] = 1
+        named.write_text(yaml.safe_dump(snapshot))
+        record = json.loads(record_path.read_text())
+        record["config_snapshot"]["sha256"] = hashlib.sha256(named.read_bytes()).hexdigest()
+        record_path.write_text(json.dumps(record))
+        summary_path = _generation_summary_path(experiment, generation_id)
+        summary = yaml.safe_load(summary_path.read_text())
+        for entry in summary["artifacts"]:
+            for path in (named, record_path):
+                if entry.get("path") == path.name:
+                    entry["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
+        reanchor_summary_pointer(_last_successful_generation_path(experiment), summary_path)
+        problem = "is not a config this PhaseSweep reads"
+
+    verdict = _resolve_publication_pointer(experiment)
+    relative = named.relative_to(_experiment_dir(experiment))
+    assert (verdict.state, verdict.error) == ("failed", f"{relative} {problem}.")
 
 
 def test_published_reads_consume_the_bytes_validation_read(
@@ -645,7 +639,7 @@ def test_published_reads_consume_the_bytes_validation_read(
 
 # --------------------------------------------------------------------------
 # Publication integrity states: nothing published and a recorded publication
-# that no longer validates are distinct facts.
+# that cannot be used are distinct facts.
 # --------------------------------------------------------------------------
 
 
@@ -706,7 +700,8 @@ def test_a_symlinked_experiment_directory_publishes_readably_and_still_refuses_l
     generations.symlink_to(tmp_path / "moved-generations", target_is_directory=True)
     verdict = _resolve_publication_pointer(experiment)
     assert verdict.state == "failed"
-    assert verdict.error is not None and "the summary is missing, unreadable" in verdict.error
+    assert verdict.error is not None
+    assert verdict.error.endswith("/summary.yaml is missing or cannot be read.")
 
 
 def _memory_publication(tmp_path: Path) -> tuple[Experiment, str]:
@@ -757,10 +752,15 @@ def test_memory_run_refuses_a_corrupt_publication_before_any_write(
         _tamper_winner_artifact(_generation_winner_path(experiment, generation_id, "p"))
     else:
         _last_successful_generation_path(experiment).write_text("not a pointer\n")
-    assert _resolve_publication_pointer(experiment).state == "failed"
+    verdict = _resolve_publication_pointer(experiment)
+    assert verdict.state == "failed"
 
     _assert_memory_launches_refuse_before_any_write(
-        experiment, PublicationIntegrityError, "no longer validates"
+        experiment,
+        PublicationIntegrityError,
+        re.escape(
+            f"The published result in {_experiment_dir(experiment)} cannot be used: {verdict.error}"
+        ),
     )
 
 
@@ -781,7 +781,7 @@ def test_memory_run_refuses_an_unreadable_publication_before_any_write(
     try:
         assert _resolve_publication_pointer(experiment).state == "permission_denied"
         _assert_memory_launches_refuse_before_any_write(
-            experiment, PublicationAccessError, "cannot be validated as the current user"
+            experiment, PublicationAccessError, "cannot be read as this user"
         )
     finally:
         path.chmod(original_mode)
@@ -809,7 +809,7 @@ def test_summary_anchor_mismatch_fails_the_publication_and_refuses_a_resume(
     summary_path = _generation_summary_path(experiment, generation_id)
     content = summary_path.read_bytes()
     summary_path.write_bytes(content + b"\n" if tamper == "append" else content[:-2] + b"#\n")
-    match = "byte length or digest does not match the last-success pointer"
+    match = f"generations/{generation_id}/summary.yaml changed after it was published"
 
     verdict = _resolve_publication_pointer(experiment)
     assert verdict.state == "failed" and verdict.error is not None and match in verdict.error
@@ -946,12 +946,11 @@ def test_generation_reproducibility_record_is_shareable_digests_only(tmp_path: P
 
 
 @pytest.mark.parametrize(
-    ("filename", "mutate", "error_match"),
+    ("filename", "mutate"),
     [
         pytest.param(
             _REPRODUCIBILITY_NAME,
             lambda payload: {**payload, "generation_id": "not-this-generation"},
-            "reproducibility artifact names a different generation",
             id="reproducibility-names-another-generation",
         ),
         pytest.param(
@@ -960,22 +959,17 @@ def test_generation_reproducibility_record_is_shareable_digests_only(tmp_path: P
                 **payload,
                 "config_snapshot": {**payload["config_snapshot"], "sha256": "0" * 64},
             },
-            "reproducibility artifact does not anchor the config snapshot it published",
             id="reproducibility-unanchors-the-snapshot",
         ),
         pytest.param(
             _CONFIG_SNAPSHOT_NAME,
             lambda payload: {**payload, "experiment": "some-other-experiment"},
-            "config_snapshot artifact names a different experiment",
             id="snapshot-names-another-experiment",
         ),
     ],
 )
 def test_rehashed_provenance_edit_still_fails_the_manifest_cross_checks(
-    tmp_path: Path,
-    filename: str,
-    mutate,
-    error_match: str,
+    tmp_path: Path, filename: str, mutate
 ) -> None:
     """Re-hashing an edited provenance file into the manifest does not launder it.
 
@@ -1000,9 +994,6 @@ def test_rehashed_provenance_edit_still_fails_the_manifest_cross_checks(
     # Re-anchored, so the pointer's byte anchors pass and the cross-check itself refuses it.
     reanchor_summary_pointer(_last_successful_generation_path(experiment), summary_path)
 
-    pointer = _resolve_publication_pointer(experiment)
-    assert pointer.state == "failed"
-    assert pointer.error is not None
-    assert error_match in pointer.error
+    _assert_damaged(experiment, f"generations/{generation_id}/{filename}")
     assert published_generation_id(experiment) is None
     assert read_result(experiment)[1] == []
