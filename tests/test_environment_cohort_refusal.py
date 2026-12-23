@@ -506,7 +506,7 @@ def test_a_rotated_listed_credential_is_named_without_either_value(
 def test_listing_the_variable_every_trial_missed_continues_the_study(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Trials that all failed on a variable the config did not list define no cohort, so listing it, as the failure's hint says, and raising the target measures in the same study. A name that is listed and still unset is reported as unset, and a measured trial does hold the study to its value."""
+    """Trials that all failed on a variable the config did not list define no cohort, so listing it, as the failure's hint says, and raising the target measures in the same study. A name that is listed and still unset is reported as unset, and a measured trial does hold the study to its value. A later change of another variable is refused by that variable's name, though the failed trials recorded fewer names."""
     trainer = write_trainer(
         tmp_path / "trainer.py", "import os\nprint('x=' + os.environ['MY_DATA_SCALE'])\n"
     )
@@ -527,19 +527,25 @@ def test_listing_the_variable_every_trial_missed_continues_the_study(
         )
 
     monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("DATASET", "a")
     for n_trials, listed in ((2, ()), (3, ("MY_DATA_SCALE",))):
         caplog.clear()
         with pytest.raises(PhaseSweepError):
-            run_experiment(experiment(n_trials, *listed))
+            run_experiment(experiment(n_trials, "DATASET", *listed))
     assert "execution.inherit_env lists MY_DATA_SCALE, which is not set" in caplog.text
 
     monkeypatch.setenv("MY_DATA_SCALE", "0.5")
-    winners = run_experiment(experiment(4, "MY_DATA_SCALE"))
+    winners = run_experiment(experiment(4, "DATASET", "MY_DATA_SCALE"))
 
     assert (winners["p"].trial_number, winners["p"].metric) == (3, 0.5)
-    monkeypatch.setenv("MY_DATA_SCALE", "0.25")
-    with pytest.raises(StudyFingerprintMismatchError, match="different trainer environment"):
-        run_experiment(experiment(5, "MY_DATA_SCALE"))
+    for name, value, change in (
+        ("MY_DATA_SCALE", "0.25", 'MY_DATA_SCALE "0.5" -> "0.25"'),
+        ("DATASET", "b", 'DATASET "a" -> "b"'),
+    ):
+        with monkeypatch.context() as shell:
+            shell.setenv(name, value)
+            with pytest.raises(StudyFingerprintMismatchError, match=f"trial 3: {change}\\.$"):
+                run_experiment(experiment(5, "DATASET", "MY_DATA_SCALE"))
 
 
 @pytest.mark.parametrize("stopped", ["before-its-attempt", "before-its-trainer"])
@@ -733,15 +739,16 @@ def test_a_failed_trials_checkpoint_continues_only_under_the_values_it_trained_w
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    "stopped_by", ["timeout", pytest.param("ctrl-c", marks=pytest.mark.signals_own_pid)]
+    "stopped_by", ["timeout", "kill", pytest.param("ctrl-c", marks=pytest.mark.signals_own_pid)]
 )
 def test_a_trainer_stopped_while_training_continues_only_in_its_exact_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped_by: str
 ) -> None:
-    """A trainer that runs without the listed ``DATASET`` is stopped by its timeout or by Ctrl-C, and the shell then sets the variable. Continuing its checkpoint would mix two datasets in one result, so the retry is refused; without the variable again it continues in place."""
+    """A trainer that runs without the listed ``DATASET`` is stopped by its timeout, by a kill such as the kernel's when memory runs out, or by Ctrl-C, and the shell then sets the variable. Continuing its checkpoint would mix two datasets in one result, so the retry is refused; without the variable again it continues in place."""
     started = tmp_path / "started"
-    # A timed-out trial spends one of ``n_trials``; an interrupted one does not.
-    limit, target = (3.0, 2) if stopped_by == "timeout" else (60.0, 1)
+    limit = 3.0 if stopped_by == "timeout" else 60.0
+    # Only an interrupted trial spends none of ``n_trials``.
+    target = 1 if stopped_by == "ctrl-c" else 2
     trainer, launches = write_launching_trainer(
         tmp_path,
         f"""
@@ -750,6 +757,8 @@ def test_a_trainer_stopped_while_training_continues_only_in_its_exact_environmen
         checkpoint.write_text(json.dumps([*trained, os.environ.get("DATASET", "default")]))
         if launch == 1:
             {announce_start(started)}
+            if {stopped_by == "kill"}:
+                os.kill(os.getpid(), 9)
             time.sleep(60)
         out.write_text(json.dumps({{"loss": 1 + len(trained)}}))
         """,

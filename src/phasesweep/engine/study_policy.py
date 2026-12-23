@@ -67,6 +67,7 @@ from phasesweep.engine.state import (
     PHASE_DECISION_ATTR,
     PHASE_RECOVERY_ATTR,
     RERUN_OF_ATTR,
+    RETURN_CODE_ATTR,
     STUDY_SCHEMA_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
@@ -90,6 +91,7 @@ from phasesweep.engine.trial import (
     _environment_identity,
     _is_search_path,
     _missing_trainer_cwd,
+    _shell_reported_signal,
     _unset_listed_names,
     unset_listed_sentence,
 )
@@ -1457,13 +1459,16 @@ def _trainer_failed(trial: optuna.trial.FrozenTrial) -> bool:
     """Say whether a trial's trainer failed by itself, as one does on a variable it misses.
 
     :param optuna.trial.FrozenTrial trial: The trial.
-    :return bool: Whether it ended without a result and nothing stopped it.
+    :return bool: Whether it ended without a result and neither PhaseSweep nor a signal, such as
+        the kernel's out-of-memory kill, stopped it.
     """
+    code = trial.user_attrs.get(RETURN_CODE_ATTR)
     return (
         trial.state == optuna.trial.TrialState.FAIL
         and not _trainer_finished(trial)
         and not _trial_interrupted(trial)
         and not _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX)
+        and not (type(code) is int and (code < 0 or _shell_reported_signal(code) is not None))
     )
 
 
@@ -1494,26 +1499,18 @@ def _validate_environment_cohort(
     :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort,
         or to more than one.
     """
-    trials = [
+    trials = (*study.get_trials(deepcopy=False), *later)
+    exact = [
         trial
-        for trial in (*study.get_trials(deepcopy=False), *later)
+        for trial in trials
         if _trainer_finished(trial)
-        or (
-            launching
-            and not _trainer_never_started(trial, root)
-            and not (
-                _trainer_failed(trial)
-                and current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
-            )
-        )
+        or (launching and not _trainer_failed(trial) and not _trainer_never_started(trial, root))
     ]
-    if not trials:
-        return
-    mappings = _environment_mappings(trials)
+    mappings = _environment_mappings(exact)
     missing: list[int] = []
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
-    for trial in trials:
+    for trial in exact:
         environment = _trial_cohort(current, trial, mappings)
         if environment is None:
             missing.append(trial.number)
@@ -1526,7 +1523,15 @@ def _validate_environment_cohort(
             f"Study {study.study_name!r} contains populated trial(s) without a "
             f"semantic trainer-environment identity: {missing}.",
         )
-    if len(recorded) > 1 or (launching and recorded != {current.digest}):
+    if launching and not elsewhere:
+        elsewhere = [
+            trial
+            for trial in trials
+            if _trainer_failed(trial)
+            and not _trainer_never_started(trial, root)
+            and not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
+        ]
+    if len(recorded) > 1 or (launching and elsewhere):
         # A name tracked for only some trials cannot be restored by listing or unlisting it.
         # Either choice would still disagree with one of the recorded environments.
         if len(recorded) > 1 and mappings:
@@ -1546,10 +1551,7 @@ def _validate_environment_cohort(
                         f"change results, {_RERUN_PHASE}, or {FRESH_STUDY}."
                     ),
                 )
-        # A failed trainer holds the study to fewer names, so another trial's differences print.
-        change = _environment_difference(
-            current, sorted(elsewhere, key=_trainer_failed, reverse=True)
-        )
+        change = _environment_difference(current, elsewhere)
         cohorts = (
             ""
             if change.named
