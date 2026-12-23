@@ -39,7 +39,7 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
+    TRAINER_ENV_ATTR,
     TRIAL_TARGET_ATTR,
     Winner,
 )
@@ -288,7 +288,7 @@ def test_populated_study_without_environment_identity_fails_closed(
     monkeypatch.setenv("PHASESWEEP_DATASET_REV", "revision-a")
     run_experiment(experiment)
     assert experiment.storage is not None
-    _drop_trial_user_attr_records(experiment.storage, TRAINER_ENV_DIGEST_ATTR)
+    _drop_trial_user_attr_records(experiment.storage, TRAINER_ENV_ATTR)
 
     with pytest.raises(StudySchemaMismatchError, match="holds records this PhaseSweep cannot use"):
         run_experiment(_with_trial_target(experiment, 2))

@@ -256,9 +256,8 @@ OBJECTIVE_PROVENANCE_ATTR = "phasesweep_objective_provenance"
 # The record stores only format, trial-relative filename, byte length, and
 # SHA-256; the generated file itself remains the evidence.
 TRAINER_INPUT_ATTR = "phasesweep_trainer_input"
-# The environment cohort key: the SHA-256 of the tracked mapping recorded under
-# ``TRAINER_ENV_ATTR``, so the cohort check, winner.yaml, publication validation and the
-# drift warning compare one string. It is a checksum of that mapping, not a secrecy measure.
+# The SHA-256 of the tracked mapping recorded under ``TRAINER_ENV_ATTR``, for winner.yaml,
+# publication validation and the inherited advisory. It is a checksum, not a secrecy measure.
 # Written at allocation, so failed trials carry it too.
 TRAINER_ENV_DIGEST_ATTR = "phasesweep_trainer_env_digest"
 # The tracked trainer environment in plain text, as a name -> value mapping: only what the

@@ -36,7 +36,6 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     TRAINER_ENV_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
     _failure_reason_starts,
     _trainer_never_started,
     _trainer_seconds,
@@ -156,7 +155,7 @@ def _recorded_environment(
         when the trial has no environment identity.
     """
     mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
-    if mapping is None or not trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR):
+    if mapping is None:
         return None
     return current.comparable(mapping)
 

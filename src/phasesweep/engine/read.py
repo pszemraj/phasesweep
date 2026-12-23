@@ -1580,7 +1580,7 @@ def _trial_table(
     available: bool = True,
     refusal: PhaseRefusal | None = None,
 ) -> TrialTable:
-    """Build one phase's table from its study's trials and the winner the publication holds for it.
+    """Build one phase's table from its study's trials and its latest winner.
 
     Rows group by the repeat axis the study recorded, as selection ranks them.
 
@@ -1588,7 +1588,7 @@ def _trial_table(
     :param Phase phase: The configured phase the trials belong to.
     :param optuna.Study | None study: The phase's addressed study, or ``None`` when it has none
         or the trials could not be read.
-    :param PhaseWinnerView | None winner: The published winner for the phase, if any.
+    :param PhaseWinnerView | None winner: The phase's latest winner, if any.
     :param bool available: ``False`` when the trials could not be read, so ``study`` is ``None``.
     :param PhaseRefusal | None refusal: Why the phase refuses a run or waits to re-read.
     :return TrialTable: The rows and the columns they carry.
