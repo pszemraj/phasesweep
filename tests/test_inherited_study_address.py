@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 import optuna
@@ -30,7 +31,7 @@ from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import make_experiment, write_trainer
-from tests.plan_helpers import plan_lines
+from tests.plan_helpers import plan_lines, plan_total
 from tests.recovery_helpers import fabricate_stale_trial
 
 
@@ -91,10 +92,13 @@ def _plan(tmp_path: Path, trainer: Path, choices: list[int], parent: str = "pare
     )
 
 
-def _child_studies(experiment: Experiment) -> dict[str, list[optuna.trial.FrozenTrial]]:
-    """Read every study of phase ``child`` with its trials.
+def _child_studies(
+    experiment: Experiment, phase: str = "child"
+) -> dict[str, list[optuna.trial.FrozenTrial]]:
+    """Read every study of a child phase with its trials.
 
     :param Experiment experiment: The experiment.
+    :param str phase: The phase's name, defaults to ``child``.
     :return dict[str, list[optuna.trial.FrozenTrial]]: Trials by study name.
     """
     storage = _resolve_storage(experiment.resolved_storage)
@@ -103,7 +107,7 @@ def _child_studies(experiment: Experiment) -> dict[str, list[optuna.trial.Frozen
             study_name=summary.study_name, storage=storage
         ).get_trials(deepcopy=False)
         for summary in optuna.get_all_study_summaries(storage)
-        if summary.study_name.startswith(f"{experiment.experiment}::child::")
+        if summary.study_name.startswith(f"{experiment.experiment}::{phase}::")
     }
 
 
@@ -373,7 +377,7 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
     caplog: pytest.LogCaptureFixture,
     inserted: bool,
 ) -> None:
-    """Trials another chain trained only save work, so ones from another environment are left alone, and the dry run names the variable that would reuse them."""
+    """Trials another chain trained only save work, so ones from another environment are left alone, and the dry run names the variable that would reuse them. Until a run placed them prune refuses, because the next run may start from either shell."""
     trainer, calls = _sum_trainer(tmp_path)
 
     def chain(middle: bool, ys: tuple[int, ...]) -> Experiment:
@@ -389,7 +393,8 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
     before = len(_calls(calls))
     assert "last" not in inspect_status(edited, validate_ledger(edited)).refusals
     if inserted:
-        plan_prune(edited)
+        with pytest.raises(PruneReadingChangedError, match="can move 2 finished trials"):
+            plan_prune(edited)
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         run_experiment(edited, dry_run=True)
     assert 'DATA_TAG "a" -> "b"' in caplog.text
@@ -398,6 +403,42 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
     run_experiment(edited)
 
     assert _calls(calls)[before:] == ["last"] * 3
+
+
+@pytest.mark.integration
+def test_a_refused_shell_leaves_the_study_as_the_shell_it_names_can_finish_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The last phase finished a cell under one ``DATA_TAG``, and after a phase was inserted another cell crashed under a second one. A run over both cells from the first shell is refused without touching any study, and the shell its message names trains what is missing and publishes that environment's results only."""
+    trainer, _ = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, ys: tuple[int, ...], n_trials: int) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=ys, sampler="grid")
+        tracked = spec.model_copy(update={"execution": ExecutionContext(inherit_env=["DATA_TAG"])})
+        return _last(tracked, n_trials=n_trials)
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    run_experiment(chain(False, (0,), 1))
+    monkeypatch.setenv("DATA_TAG", "b")
+    (tmp_path / "broken").write_text("1")
+    with pytest.raises(PhaseSweepError, match="No completed trials"):
+        run_experiment(chain(True, (1,), 1))
+    (tmp_path / "broken").unlink()
+    grown = chain(True, (0, 1), 3)
+    before = _child_studies(grown, "last")
+    monkeypatch.setenv("DATA_TAG", "a")
+
+    with pytest.raises(StudyFingerprintMismatchError, match='DATA_TAG "b" -> "a"') as refused:
+        run_experiment(grown)
+
+    assert _child_studies(grown, "last") == before
+    named = re.search(r"`env DATA_TAG=(\w+)`", str(refused.value.remediation))
+    assert named is not None
+    monkeypatch.setenv("DATA_TAG", named[1])
+    assert run_experiment(grown)["last"].metric == 3
+    finished = _newest_last_study(grown).get_trials(states=[TrialState.COMPLETE])
+    assert sorted(trial.params["y"] for trial in finished) == [0, 1]
+    assert {trial.user_attrs[TRAINER_ENV_ATTR]["DATA_TAG"] for trial in finished} == {named[1]}
 
 
 @pytest.mark.integration
@@ -626,20 +667,56 @@ def test_a_kept_retry_that_measured_goes_before_the_crash_it_replaced(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("edit", ["insert", "gate"])
+@pytest.mark.parametrize(
+    "sampler",
+    [Sampler(), Sampler(type="grid"), Sampler(type="random", seed=0)],
+    ids=["default", "grid", "random"],
+)
+def test_a_fixed_phases_retry_that_measured_goes_before_the_crash_it_replaced(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: Sampler, edit: str
+) -> None:
+    """A fixed phase draws nothing, so its sampler changes nothing: back at the ``n_trials`` its first attempt used up, the phase publishes the retry's measurement and launches nothing, as the dry run says."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, n_trials: int, *gates: RequiredFileGate) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, sampler="grid")
+        fixed = {"search_space": {}, "fixed_overrides": {"y": 1}, "sampler": sampler}
+        return _last(spec, n_trials=n_trials, gates=list(gates), **fixed)
+
+    (tmp_path / "broken").touch()
+    with pytest.raises(PhaseSweepError, match="No completed trials in phase"):
+        run_experiment(chain(False, 1))
+    (tmp_path / "broken").unlink()
+    assert run_experiment(chain(False, 2))["last"].metric == 4
+    gate = RequiredFileGate(type="required_file", path="stdout.log")
+    edited = chain(True, 1) if edit == "insert" else chain(False, 1, gate)
+    run_experiment(edited.model_copy(update={"phases": edited.phases[:-1]}))
+    before = _calls(calls)
+
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(edited, dry_run=True)
+
+    assert plan_total(caplog).startswith("would launch 0 trials")
+    assert run_experiment(edited)["last"].metric == 4
+    assert _calls(calls) == before
+
+
+@pytest.mark.integration
 def test_an_accepted_timeout_past_a_retired_abort_is_replayed_where_the_phase_returns(
     tmp_path: Path,
 ) -> None:
     """The first study aborted before the raise, the second was cut short and accepted, so going back trains nothing and the dry run says so."""
     trainer, calls = _sum_trainer(tmp_path)
 
-    def chain(middle: bool, n_trials: int) -> Experiment:
+    def chain(middle: bool, n_trials: int, seconds: float = 1.5) -> Experiment:
         spec = _chain(tmp_path, trainer, middle=middle, ys=(1, 2, 3, 4), sampler="grid")
-        limits = {"timeout_seconds_per_phase": 1.5, "allow_incomplete_on_timeout": True}
+        limits = {"timeout_seconds_per_phase": seconds, "allow_incomplete_on_timeout": True}
         return _last(spec, n_trials=n_trials, max_consecutive_failures=2, **limits)
 
     (tmp_path / "broken").touch()
     with pytest.raises(PhaseSweepError, match="2 consecutive failed/infeasible trials"):
-        run_experiment(chain(False, 4))
+        run_experiment(chain(False, 4, seconds=60))
     (tmp_path / "broken").unlink()
     tried = [trial.params["y"] for trial in _newest_last_study(chain(False, 4)).trials]
     (tmp_path / "slow").write_text(str(max(tried)))

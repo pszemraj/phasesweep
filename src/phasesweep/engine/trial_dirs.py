@@ -273,6 +273,8 @@ def rerun_directory_reuse(
     trials: Mapping[int, FrozenTrial],
     reruns: Sequence[int],
     root: Path,
+    *,
+    continues: Callable[[FrozenTrial], bool],
 ) -> tuple[list[tuple[int, str]], list[int]]:
     """Find the reruns that launch where an earlier attempt trained, and those that can overwrite a finished model.
 
@@ -280,6 +282,8 @@ def rerun_directory_reuse(
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
     :param Sequence[int] reruns: Trial numbers of reruns about to launch.
     :param Path root: The artifact root where the tree is now.
+    :param Callable[[FrozenTrial], bool] continues: Whether the launch can continue what an earlier
+        attempt trained; its directory stays unused otherwise.
     :return tuple[list[tuple[int, str]], list[int]]: ``(rerun, directory name)`` for each rerun
         whose directory holds a finished attempt's model, and the reruns that continue an
         earlier attempt's directory.
@@ -301,7 +305,10 @@ def rerun_directory_reuse(
         except PhaseSweepError:
             # Its launch refuses the unresolved directory.
             continue
-        if any(not _trainer_never_started(source, root) for source in sources):
+        started = [source for source in sources if not _trainer_never_started(source, root)]
+        if not all(map(continues, started)):
+            continue
+        if started:
             continuing.append(number)
         if name is None:
             continue

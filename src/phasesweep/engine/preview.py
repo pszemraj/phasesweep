@@ -19,7 +19,6 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
     conditional_retries,
-    retries_failures,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
 from phasesweep.engine.artifact_roots import (
@@ -63,6 +62,7 @@ from phasesweep.engine.reread import (
     changed_environment_note,
     continued_studies,
     next_slot,
+    reusable_studies,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -319,15 +319,18 @@ def _addressed_study(
         _verify_recorded_identity(study, experiment, phase)
     plan = recorded.plans.get(name)
     if study is None or phase.inherits:
+        _, environment = reusable_studies(experiment, phase, inherited, study, siblings)
         lending = (
             lent_attempts(
                 experiment,
                 phase,
                 inherited_winners,
                 lambda parent: recorded.studies.get(parent, ()),
-                _environment_identity(experiment, phase.name, require_wandb_online=False),
+                environment,
             )
-            if phase.inherits and (study is None or next_slot(study, experiment, phase) is not None)
+            if phase.inherits
+            and environment is not None
+            and (study is None or next_slot(study, experiment, phase) is not None)
             else None
         )
         plan = plan_adoption(
@@ -658,7 +661,7 @@ def _preview_adoption(
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
-    validate_adopted_environment(experiment, phase, plan)
+    validate_adopted_environment(experiment, phase, plan, launching=min(plan.launches) > 0)
     if plan.whole_run.total:
         # The note names every kept row the run adopts, between launches too; the verdict counts
         # the rows taken from a parent's winner.
@@ -668,10 +671,13 @@ def _preview_adoption(
         )
     study = plan.complete
     low = min(plan.launches)
-    high_or_unknown: int | None = max(plan.launches)
+    high_or_unknown: int | None = plan.most_launches
     upper = max(
-        launches + retries
-        for launches, retries in zip(plan.launches, plan.conditional_reruns, strict=True)
+        plan.most_launches,
+        *(
+            launches + retries
+            for launches, retries in zip(plan.launches, plan.conditional_reruns, strict=True)
+        ),
     )
     conditional = any(plan.conditional_reruns)
     placeholder = plan.adoption.rereads > 0
@@ -711,8 +717,6 @@ def _preview_adoption(
     elif refusals:
         kept = 1 if isinstance(verdicts[0], PhaseSweepError) else 0
         study = (plan.complete, plan.failed)[kept]
-        upper = plan.launches[kept] + plan.conditional_reruns[kept]
-        conditional = plan.conditional_reruns[kept] > 0
         if plan.partial and phase.repeats is not None:
             # An accepted partial result ends once nothing ranks. One failed member in each repeat
             # group does that without the streak that aborts when every re-read fails.
@@ -721,11 +725,8 @@ def _preview_adoption(
             rest = max(0, target - len(_finished_trials(rejected)))
             retries = conditional_retries(phase, target, rest)
             upper, conditional = rest + retries, retries > 0
-        if kept:
-            low, high_or_unknown = 0, plan.launches[1]
-        elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
+        if not kept and not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
             low = plan.launches[0]
-            high_or_unknown = None if retries_failures(phase) else low
     for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
         if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
             continue

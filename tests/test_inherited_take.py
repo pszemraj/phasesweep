@@ -23,7 +23,7 @@ import yaml
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine import phase as phase_ops
-from phasesweep.engine import taking as taking_ops
+from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import PhaseTimeoutError
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validate_ledger
 from phasesweep.engine.paths import _experiment_dir
@@ -92,13 +92,14 @@ def _taken(study: optuna.Study, lender: str = "p") -> list[optuna.trial.FrozenTr
 
 
 def _interrupt_after_take(experiment: Experiment) -> None:
-    """Interrupt the child after it takes a row, before it adopts or launches anything."""
+    """Interrupt the child once its adoption took the row, before it launches anything."""
     original = phase_ops.adopt_kept_attempts
 
     def adopt(config: Experiment, adopting: Phase, *args: object, **kwargs: object) -> object:
+        adoption = original(config, adopting, *args, **kwargs)
         if adopting.name == "c":
             raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-        return original(config, adopting, *args, **kwargs)
+        return adoption
 
     with patch.object(phase_ops, "adopt_kept_attempts", adopt), pytest.raises(PhaseSweepShutdown):
         run_experiment(experiment)
@@ -153,17 +154,18 @@ def test_the_starter_trains_three_trials_and_takes_the_depth_winner_at_its_base_
 
 
 def _stop_at_take(number: int) -> AbstractContextManager[object]:
-    """Shut the run down as it is about to write its ``number``-th take to the ledger, counted from one; the target check before it projects the takes in memory."""
-    build = taking_ops._adopted_row
+    """Shut the run down as it is about to write its ``number``-th take to the ledger, counted from one."""
+    write = reread_ops._write_adopted
     calls = itertools.count(1)
 
-    def stop(phase: Phase, study: optuna.Study, *args: object) -> optuna.trial.FrozenTrial:
-        projected = isinstance(study._storage, optuna.storages.InMemoryStorage)
-        if not projected and next(calls) == number:
+    def stop(
+        study: optuna.Study, phase: Phase, step: reread_ops.Adopt, *, launch_follows: bool
+    ) -> None:
+        if step.candidate.lent and next(calls) == number:
             raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-        return build(phase, study, *args)
+        write(study, phase, step, launch_follows=launch_follows)
 
-    return patch.object(taking_ops, "_adopted_row", stop)
+    return patch.object(reread_ops, "_write_adopted", stop)
 
 
 def test_the_take_is_the_first_row_and_only_the_other_cell_trains(tmp_path: Path) -> None:
@@ -939,7 +941,7 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
         _environment_identity(experiment, "c", require_wandb_online=False),
     )
     assert lending is not None
-    assert taking_ops.take_winner(experiment, experiment.phase("c"), study, (), lending) == []
+    assert reread_ops.kept_attempts(experiment, experiment.phase("c"), study, (), lending)[0] == []
 
 
 def _improving_trainer(tmp_path: Path) -> Path:
@@ -1305,6 +1307,44 @@ def test_a_childs_own_crash_does_not_keep_it_from_its_parents_result(tmp_path: P
 
     assert winner.attempt_id == parent.attempt_id
     assert count_launches(launches) == 3 + 2
+
+
+@pytest.mark.parametrize("crashed", [1, 2])
+@pytest.mark.parametrize("seeds", [[1, 2], [2, 1]], ids=["ascending", "descending"])
+def test_a_child_takes_only_the_repeat_that_crashed_whatever_the_repeat_order(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, seeds: list[int], crashed: int
+) -> None:
+    """The child's gate made it train its parent's configuration itself, and one repeat crashed. Without the gate the child takes the parent's result for that repeat, keeps its own for the other and publishes that configuration. Nothing launches, and the dry run says so."""
+    trainer, launches = _trainer(tmp_path)
+    repeats: JsonObject = {"repeats": {"key": "seed", "values": seeds}}
+    one_x: JsonObject = {"x": {"type": "categorical", "choices": [2]}}
+    parent: JsonObject = {**repeats, "n_trials": 2, "search_space": one_x}
+    child: JsonObject = {**repeats, "n_trials": 4}
+    lent = run_experiment(_experiment(tmp_path, trainer, parent=parent, parent_only=True))["p"]
+    _trainer(tmp_path, fail_y=0)
+    crash = trainer.read_text().replace("args.y == 0", f"(args.y, args.seed) == (0, {crashed})")
+    trainer.write_text(crash)
+    gated = _experiment(tmp_path, trainer, parent=parent, child={**child, "gates": [_FILE]})
+    assert run_experiment(gated)["c"].params == {"y": 1}
+    (own,) = [
+        row.user_attrs[ATTEMPT_ID_ATTR]
+        for row in _studies(gated)[0].get_trials(states=[optuna.trial.TrialState.COMPLETE])
+        if row.params["y"] == 0
+    ]
+    _trainer(tmp_path)
+    plain = _experiment(tmp_path, trainer, parent=parent, child=child)
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(plain, dry_run=True)
+    winner = run_experiment(plain)["c"]
+
+    assert (winner.params, winner.metric) == ({"y": 0}, lent.metric)
+    assert plan_total(caplog).startswith("would launch 0 trials")
+    assert count_launches(launches) == 2 + 4
+    assert winner.repeats is not None and lent.repeats is not None
+    members = {member["repeat"]: member["attempt_id"] for member in winner.repeats["members"]}
+    lent_members = {member["repeat"]: member["attempt_id"] for member in lent.repeats["members"]}
+    assert members == {crashed: lent_members[crashed], 3 - crashed: own}
 
 
 @pytest.mark.parametrize("accepts", [True, False], ids=["opted-in", "default"])

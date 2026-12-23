@@ -295,15 +295,16 @@ def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
         """Interrupt the child once its takes are written.
 
         :param Experiment experiment: The config.
-        :param Phase phase: The phase about to adopt its earlier attempts.
+        :param Phase phase: The phase that adopts its earlier attempts.
         :param object args: Remaining positional arguments.
         :param object kwargs: Remaining keyword arguments.
         :raises PhaseSweepShutdown: The phase is the child.
         :return object: The parent's adoption result.
         """
+        adoption = adopt(experiment, phase, *args, **kwargs)
         if phase.name == "rate":
             raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-        return adopt(experiment, phase, *args, **kwargs)
+        return adoption
 
     monkeypatch.setattr(session, "request_operation", improve)
     monkeypatch.setattr(worker, "request_operation", improve)

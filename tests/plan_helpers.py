@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from phasesweep.plan_report import PlanReport
@@ -39,6 +41,23 @@ def plan_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
         lines.extend(f"{item.name}  {note}" for note in item.notes)
         lines.extend(f"{item.name}  warning: {warning}" for warning in item.warnings)
     return lines
+
+
+def most_launches(caplog: pytest.LogCaptureFixture, phase: str) -> int | None:
+    """Return the most launches the dry run says a phase can make.
+
+    :param pytest.LogCaptureFixture caplog: The capture the dry run logged into.
+    :param str phase: The phase's name.
+    :return int | None: The bound, or ``None`` when the plan leaves the count open without one.
+    """
+    lines = [line for line in plan_lines(caplog) if line.startswith(f"{phase}  ")]
+    if found := re.search(r"may need to launch up to (\d+) trial", "\n".join(lines)):
+        return int(found[1])
+    if "unresolved" in lines[0] or "at least" in lines[0]:
+        return None
+    certain = re.search(r"would launch (\d+) trial", lines[0])
+    retries = re.search(r"budget allows up to (\d+) additional rerun", "\n".join(lines))
+    return sum(int(found[1]) for found in (certain, retries) if found)
 
 
 def plan_total(caplog: pytest.LogCaptureFixture) -> str:

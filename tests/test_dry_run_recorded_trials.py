@@ -50,16 +50,19 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.mcp import failures as mcp_failures
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     add_synthetic_trial,
     addressed_phase_study,
     bounded_metric,
     cli_refusal_text,
+    count_launches,
     fresh_identity,
     invoke_cli_boundary,
     make_experiment,
     new_phase_study,
+    parent_child_experiment,
     phase_study,
     phase_trials,
     record_accepted_partial_timeout,
@@ -68,10 +71,11 @@ from tests.conftest import (
     trial_outcome,
     write_flaky_trainer,
     write_trainer,
+    write_xy_trainer,
 )
 from tests.experiments import phase_payload, write_experiment
 from tests.ledger_fixtures import forbid_file_backed_storage, tree_changes, tree_snapshot
-from tests.plan_helpers import example_commands, plan_lines, plan_warnings
+from tests.plan_helpers import example_commands, most_launches, plan_lines, plan_warnings
 from tests.recovery_helpers import stamp_artifact_root
 
 _STATE = optuna.trial.TrialState
@@ -561,6 +565,41 @@ def test_a_top_up_under_another_environment_is_refused_for_the_environment_first
         rf"Study '{study_name(experiment(3), 'a')}' ran its trials under a different trainer "
         r"environment",
     )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("highest", "launched"),
+    [(9.0, 0), (3.5, 2), (0.5, 0)],
+    ids=["all-pass", "two-fail", "all-fail"],
+)
+def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, highest: float, launched: int
+) -> None:
+    """A child gains its parent's gate, so it takes the parent's winner and re-reads its own five trials. The dry run reads none of them, so its bound holds whether they all pass, two fail and spend the two spare trials on retries, or all fail and reach the failure limit."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    gate: JsonObject = {
+        "type": "json_scalar_bound",
+        "path": "r.json",
+        "key": "loss",
+        "max": highest,
+    }
+    cells: JsonObject = {"y": {"type": "categorical", "choices": [0, 1, 2, 3, 4, 5]}}
+    child: JsonObject = {"n_trials": 8, "search_space": cells}
+    gated: JsonObject = {"gates": [gate]}
+    run_experiment(parent_child_experiment(tmp_path, trainer, parent=gated, child=child))
+    before = count_launches(launches)
+    edited = parent_child_experiment(tmp_path, trainer, parent=gated, child={**child, **gated})
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(edited, dry_run=True)
+    most = most_launches(caplog, "c")
+    assert count_launches(launches) == before == 3 + 5
+    run_experiment(edited)
+
+    assert count_launches(launches) - before == launched
+    assert most is not None
+    assert launched <= most <= 2
 
 
 def _two_cell_grid(tmp_path: Path, n_trials: int) -> Experiment:

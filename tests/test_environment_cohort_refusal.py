@@ -60,10 +60,12 @@ from tests.conftest import (
     run_log_text,
     study_with_stamped_environment,
     write_constant_trainer,
+    write_experiment_config,
     write_launching_trainer,
     write_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
+from tests.recovery_helpers import runner_once
 
 _AMBIENT = {
     "PATH": "/opt/first/bin:/usr/bin",
@@ -758,10 +760,10 @@ def test_a_failed_trial_whose_retry_ran_holds_no_later_launch(
     assert count_launches(launches) == 3
 
 
-def test_a_failed_trials_checkpoint_continues_only_under_the_values_it_trained_with(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A trial trains on ``DATASET=a``, saves a checkpoint and dies on a variable the config does not list. From a shell with another ``DATASET`` the retry is refused before it launches and names both ways to continue. Under ``a``, with the missed variable now listed, it resumes the checkpoint."""
+    """A trial trains on ``DATASET=a``, saves a checkpoint and dies on a variable the config does not list. From a shell with another ``DATASET`` the retry is refused before it launches and names both ways to continue. Under ``a``, with the missed variable now listed, it launches at step 0 in a directory of its own, since the checkpoint trained without that variable."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -799,8 +801,12 @@ def test_a_failed_trials_checkpoint_continues_only_under_the_values_it_trained_w
     monkeypatch.setenv("DATASET", "a")
     winner = run_experiment(listed(2))["p"]
     first, retry = phase_trials(listed(2), "p")
-    assert (winner.trial_number, winner.metric) == (1, 2 * 0.5)
-    assert first.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
+    assert (winner.trial_number, winner.metric) == (1, 0.5)
+    assert first.user_attrs[TRIAL_DIR_ATTR] != retry.user_attrs[TRIAL_DIR_ATTR]
+    assert (
+        "reruns trial 0 from step 0" in caplog.text
+        and 'under another trainer environment (added LATE_SCALE="0.5")' in caplog.text
+    )
 
 
 @pytest.mark.integration
@@ -856,6 +862,85 @@ def test_a_trainer_stopped_while_training_continues_only_in_its_exact_environmen
     run_experiment(experiment(target))
     first, retry = phase_trials(experiment(target), "p")
     assert (retry.value, retry.user_attrs[TRIAL_DIR_ATTR]) == (2, first.user_attrs[TRIAL_DIR_ATTR])
+
+
+def _histories(tmp_path: Path) -> list[list[str]]:
+    """Return the ``DATASET`` of every launch behind each result, from the results :data:`_CONTINUE_CHECKPOINT` trainers wrote."""
+    return [json.loads(path.read_text())["history"] for path in tmp_path.rglob("r.json")]
+
+
+#: Trainer statements that continue the trial's checkpoint, whose ``history`` lists the ``DATASET`` of each launch that trained it.
+_CONTINUE_CHECKPOINT = """
+checkpoint = out.parent / "checkpoint.json"
+history = json.loads(checkpoint.read_text()) if checkpoint.exists() else []
+history.append(os.environ.get("DATASET", "default"))
+checkpoint.write_text(json.dumps(history))
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "run"])
+def test_a_trainer_killed_after_its_runner_continues_only_in_its_exact_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    """The runner is SIGKILLed while a trainer without the listed ``DATASET`` trains, and then so is the trainer, as when memory runs out. The next command is the first to read how it ended, and with the variable set it refuses the retry as it does when the runner survives. Without the variable the retry continues the checkpoint."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""{_CONTINUE_CHECKPOINT}
+if launch == 1:
+    Path({str(started)!r}).with_suffix(".pid").write_text(str(os.getpid()))
+    {announce_start(started)}
+    time.sleep(60)
+out.write_text(json.dumps({{"loss": 1, "history": history}}))
+""",
+    )
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.delenv("DATASET", raising=False)
+    first = _one_cell(tmp_path, trainer, 1)
+    with runner_once(write_experiment_config(tmp_path / "experiment.yaml", first), started):
+        pass
+    os.kill(int(started.with_suffix(".pid").read_text()), signal.SIGKILL)
+    (record,) = (tmp_path / "runs").rglob("attempt_lifecycle.json")
+    deadline = time.monotonic() + 15
+    while (ending := json.loads(record.read_text()))["state"] != "exited":
+        assert time.monotonic() < deadline, "the trainer's exit was never recorded"
+        time.sleep(0.05)
+    assert ending["return_code"] in (-signal.SIGKILL, 128 + signal.SIGKILL)
+    monkeypatch.setenv("DATASET", "b")
+
+    with pytest.raises(StudyFingerprintMismatchError, match='added DATASET="b"'):
+        run_experiment(_one_cell(tmp_path, trainer, 2), dry_run=dry_run)
+
+    assert count_launches(launches) == 1
+    monkeypatch.delenv("DATASET")
+    run_experiment(_one_cell(tmp_path, trainer, 2))
+    assert _histories(tmp_path) == [["default", "default"]]
+
+
+@pytest.mark.integration
+def test_a_corrected_variable_does_not_continue_a_checkpoint_trained_without_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trainer that ran without the listed ``DATASET`` saved a checkpoint and then failed by itself. Setting the variable may be the correction it needs, so the retry runs, but its result comes from training under the new value alone."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""{_CONTINUE_CHECKPOINT}
+if launch == 1:
+    raise SystemExit(1)
+out.write_text(json.dumps({{"loss": 1, "history": history}}))
+""",
+    )
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.delenv("DATASET", raising=False)
+    with pytest.raises(PhaseSweepError, match="No completed trials"):
+        run_experiment(_one_cell(tmp_path, trainer, 1))
+    monkeypatch.setenv("DATASET", "b")
+
+    assert run_experiment(_one_cell(tmp_path, trainer, 2))["p"].metric == 1
+
+    assert count_launches(launches) == 2
+    assert _histories(tmp_path) == [["b"]]
 
 
 def test_an_accepted_partial_result_replays_every_time_under_another_environment(

@@ -13,7 +13,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import conditional_retries
+from phasesweep.config.search import conditional_retries, retries_failures
 from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialEvidenceMissingError
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -31,6 +31,7 @@ from phasesweep.engine.reread import (
     Launch,
     _compatible_studies,
     _partial_replay,
+    _PartialReplay,
     _replay_walk,
     _with_abort,
     adoption_identity,
@@ -54,7 +55,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import Lending, take_winner
+from phasesweep.engine.taking import Lending
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import plural
 
@@ -78,6 +79,10 @@ class AdoptionPlan:
     failed: optuna.Study
     #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
+    #: Launches that no mix of re-read outcomes exceeds, if every launch measures. A mix can pass
+    #: both of :attr:`launches`: it owes retries that no failure exists for when all measure, and
+    #: that the failure limit stops when all fail.
+    most_launches: int
     #: Extra retry slots if the projected launches fail, by re-read outcome.
     conditional_reruns: tuple[int, int]
     #: Whether a compatible study's accepted partial boundary carries over if every re-read measures.
@@ -144,12 +149,13 @@ def plan_adoption(
     *,
     study_name: str,
     lending: Lending | None = None,
+    any_shell: bool = False,
 ) -> AdoptionPlan | None:
     """Project adoption for a read that writes nothing: dry run, preflight, status.
 
     Only re-read verdicts are unknown, so the walk runs once assuming each measures and once
-    assuming each fails. The failure policy applies to adopted rows only, so the most launches
-    is an upper bound.
+    assuming each fails (:func:`_project`), and :func:`_most_launches` bounds what lies between.
+    The failure policy applies to adopted rows only.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -159,11 +165,13 @@ def plan_adoption(
     :param str study_name: The addressed study's name.
     :param Lending | None lending: An inherited parent's winner the phase's draws can take,
         defaults to None.
+    :param bool any_shell: Whether the run may start from another shell than this one
+        (:func:`reusable_studies`), defaults to False.
     :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
     :return AdoptionPlan | None: The projection, or ``None`` when no compatible study exists
         and nothing is lent.
     """
-    others = reusable_studies(experiment, phase, inherited, study, studies)
+    others, _ = reusable_studies(experiment, phase, inherited, study, studies, any_shell=any_shell)
     if not others and lending is None:
         return None
     record = None if study is None else _recorded_identity(study)
@@ -195,123 +203,190 @@ def plan_adoption(
             record = judged.record or record
     if record is None:
         return None
-    projections = []
-    later: list[optuna.trial.FrozenTrial] = []
-    replay = None
-    for assumed in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL):
-        mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
-        if lending is None and not _compatible_studies(experiment, phase, mirror, others):
-            return None
-        # The run takes its parent's winner before it adopts or launches anything.
-        taken = len(take_winner(experiment, phase, mirror, others, lending))
-        pool, draws = kept_attempts(experiment, phase, mirror, others)
-        abort, retired = _standing_abort(
-            phase, mirror, _load_phase_policy_state(mirror, experiment)
-        )
-        if not retired:
-            # The run adopts nothing past an abort the config does not retire.
-            pool = []
-        elif abort is not None:
-            _record_recovery_boundary(mirror, phase)
-        adoption = Adoption()
-        # The last finished row adopted and the interrupted ones after it: the first carries the
-        # abort its streak trips if a launch follows them.
-        tail: list[Adopt] = []
-        read = assumed_reader(experiment, assumed)
-        if assumed == _COMPLETE and retired:
-            replay = _partial_replay(experiment, phase, mirror, others, pool, draws)
-        if replay is not None:
-            asked: int | None = None
-            for step in _replay_walk(
-                experiment, phase, mirror, pool, read, draws=draws, replay=replay
-            ):
-                if isinstance(step, Launch):
-                    asked = step.asked
-                else:
-                    _extend_tail(tail, step)
-                    adoption.count(step, experiment, phase)
-            left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
-            partial = carry_partial_decision(left, experiment, phase, replay)
-            trials = left.get_trials(deepcopy=False)
-            target = _trial_target(phase, trials)
-            # Without a trial that ranks no boundary carries, and the phase trains on.
-            launches = 0 if partial else max(0, target - len(_finished_trials(trials)))
-            if launches and _tripped(tail):
-                left = _left_for_launch(experiment, phase, mirror, tail, study_name, asked)
-                launches = 0
-            conditional = conditional_retries(phase, target, launches)
-            projections.append((left, adoption, adoption, launches, conditional, partial))
-            continue
-        whole_run = Adoption()
-        first: optuna.Study | None = None
-        # Every slot is adopted or launched, so the launches are the finished trials the target
-        # still needs after the adopted ones, unless a stop comes first. The target is read once
-        # the walk has projected the re-reads, since a draw whose re-read fails owes a retry the
-        # target's remainder pays for.
-        launches = 0
-        unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
-        stopped = False
-        for step in walk(experiment, phase, mirror, pool, read, draws=draws, through_launches=True):
-            if isinstance(step, Adopt):
-                whole_run.count(step, experiment, phase)
-                _extend_tail(tail, step)
-                if first is None:
-                    adoption.count(step, experiment, phase)
-                elif assumed == _COMPLETE:
-                    later.append(step.row)
-                unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
-                continue
-            if (
-                first is None
-                and step.slot.rerun is not None
-                and _trial_interrupted(step.slot.rerun)
-                and not _tripped(tail)
-            ):
-                # The run adopts past an interrupted trial's rerun and launches it with the
-                # first batch (:func:`walk`).
-                launches += 1
-                continue
-            if first is None:
-                first = _left_for_launch(experiment, phase, mirror, tail, study_name, step.asked)
-            if _tripped(tail):
-                stopped = True
-                break
-            launches += 1
-        launch_follows = next_slot(mirror, experiment, phase) is not None
-        stopped = stopped or (launch_follows and _tripped(tail))
-        if first is None:
-            first = (
-                _left_for_launch(experiment, phase, mirror, tail, study_name, None)
-                if launch_follows
-                else mirror_study(experiment, phase, mirror, study_name=study_name)
-            )
-        conditional = 0
-        if not stopped:
-            # The walked target less the rows finished before the walk or adopted in it counts
-            # the launches the walk projected as finished rows and every slot left after them.
-            target = _trial_target(phase, mirror.get_trials(deepcopy=False))
-            launches = max(0, target + unfilled)
-            if launches:
-                before_launch = len(_finished_trials(first.get_trials(deepcopy=False)))
-                conditional = conditional_retries(phase, target, max(0, target - before_launch))
-        projections.append((first, adoption, whole_run, launches, conditional, False))
-    (
-        (complete, adoption, measured_run, low, low_retries, partial),
-        (failed, _, failed_run, high, high_retries, _),
-    ) = projections
+    mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
+    if lending is None and not _compatible_studies(experiment, phase, mirror, others):
+        return None
+    complete, replay = _project(
+        experiment, phase, mirror, others, lending, _COMPLETE, replay=None, study_name=study_name
+    )
+    failed, _ = _project(
+        experiment,
+        phase,
+        mirror_study(experiment, phase, study, study_name=study_name, record=record),
+        others,
+        lending,
+        optuna.trial.TrialState.FAIL,
+        replay=replay,
+        study_name=study_name,
+    )
     return AdoptionPlan(
-        taken=taken,
+        taken=len(complete.adoption.taken),
         lender=None if lending is None else lending.lender,
-        adoption=adoption,
+        adoption=complete.adoption,
         # A re-read in either projection is pending.
-        whole_run=max(measured_run, failed_run, key=lambda run: run.rereads),
-        later=tuple(later),
-        complete=complete,
-        failed=failed,
-        launches=(low, high),
-        conditional_reruns=(low_retries, high_retries),
-        partial=partial,
+        whole_run=max(complete.whole_run, failed.whole_run, key=lambda run: run.rereads),
+        later=complete.later,
+        complete=complete.study,
+        failed=failed.study,
+        launches=(complete.launches, failed.launches),
+        most_launches=_most_launches(phase, complete, failed),
+        conditional_reruns=(complete.conditional, failed.conditional),
+        partial=complete.partial,
         siblings=tuple(others),
+    )
+
+
+class _Projection(NamedTuple):
+    """What a run leaves and launches when every re-read has one outcome."""
+
+    #: The study at its first launch.
+    study: optuna.Study
+    #: Rows adopted before the first launch, and anywhere in the run.
+    adoption: Adoption
+    whole_run: Adoption
+    #: Kept rows adopted after the first launch.
+    later: tuple[optuna.trial.FrozenTrial, ...]
+    launches: int
+    #: Extra retry slots if those launches fail.
+    conditional: int
+    #: Whether an accepted partial result ends the phase.
+    partial: bool
+
+
+def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> int:
+    """Bound the launches over every mix of re-read outcomes.
+
+    Each re-read that fails can owe its draw one retry, within the trials of the target that the
+    kept ones leave.
+
+    :param Phase phase: The phase.
+    :param _Projection complete: The projection in which every re-read measures.
+    :param _Projection failed: The projection in which every one fails.
+    :return int: The bound, when every launch measures.
+    """
+    most = max(complete.launches, failed.launches)
+    if complete.partial or not retries_failures(phase):
+        return most
+    kept = len(_finished_trials(complete.study.get_trials(deepcopy=False))) + sum(
+        _trial_run_state(row) in FINISHED_TRIAL_STATES for row in complete.later
+    )
+    owed = min(phase.n_trials - kept, complete.launches + complete.whole_run.rereads)
+    return max(most, owed)
+
+
+def _project(
+    experiment: Experiment,
+    phase: Phase,
+    mirror: optuna.Study,
+    others: Sequence[optuna.Study],
+    lending: Lending | None,
+    assumed: optuna.trial.TrialState,
+    *,
+    replay: _PartialReplay | None,
+    study_name: str,
+) -> tuple[_Projection, _PartialReplay | None]:
+    """Walk a phase's kept and lent attempts once, giving every re-read the same outcome.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param optuna.Study mirror: In-memory copy of the addressed study, which the walk advances.
+    :param Sequence[optuna.Study] others: The phase's other studies the run can adopt from.
+    :param Lending | None lending: A parent's winner the phase's draws can take.
+    :param optuna.trial.TrialState assumed: COMPLETE, or FAIL.
+    :param _PartialReplay | None replay: The accepted partial cohort the measuring projection
+        found, or ``None`` in that projection itself, which looks for one.
+    :param str study_name: The study's address.
+    :return tuple[_Projection, _PartialReplay | None]: The projection, and the replay it used.
+    """
+    pool, draws = kept_attempts(experiment, phase, mirror, others, lending)
+    abort, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
+    if not retired:
+        # The run adopts nothing past an abort the config does not retire.
+        pool = []
+    elif abort is not None:
+        _record_recovery_boundary(mirror, phase)
+    adoption = Adoption()
+    # The last finished row adopted and the interrupted ones after it: the first carries the
+    # abort its streak trips if a launch follows them.
+    tail: list[Adopt] = []
+    read = assumed_reader(experiment, assumed)
+    if assumed == _COMPLETE and retired:
+        replay = _partial_replay(experiment, phase, mirror, others, pool, draws)
+    if replay is not None:
+        asked: int | None = None
+        for step in _replay_walk(experiment, phase, mirror, pool, read, draws=draws, replay=replay):
+            if isinstance(step, Launch):
+                asked = step.asked
+            else:
+                _extend_tail(tail, step)
+                adoption.count(step, experiment, phase)
+        left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
+        partial = carry_partial_decision(left, experiment, phase, replay)
+        trials = left.get_trials(deepcopy=False)
+        target = _trial_target(phase, trials)
+        # Without a trial that ranks no boundary carries, and the phase trains on.
+        launches = 0 if partial else max(0, target - len(_finished_trials(trials)))
+        if launches and _tripped(tail):
+            left = _left_for_launch(experiment, phase, mirror, tail, study_name, asked)
+            launches = 0
+        conditional = conditional_retries(phase, target, launches)
+        return _Projection(left, adoption, adoption, (), launches, conditional, partial), replay
+    whole_run = Adoption()
+    later: list[optuna.trial.FrozenTrial] = []
+    first: optuna.Study | None = None
+    # Every slot is adopted or launched, so the launches are the finished trials the target
+    # still needs after the adopted ones, unless a stop comes first. The target is read once
+    # the walk has projected the re-reads, since a draw whose re-read fails owes a retry the
+    # target's remainder pays for.
+    launches = 0
+    unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
+    stopped = False
+    for step in walk(experiment, phase, mirror, pool, read, draws=draws, through_launches=True):
+        if isinstance(step, Adopt):
+            whole_run.count(step, experiment, phase)
+            _extend_tail(tail, step)
+            if first is None:
+                adoption.count(step, experiment, phase)
+            else:
+                later.append(step.row)
+            unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
+            continue
+        if (
+            first is None
+            and step.slot.rerun is not None
+            and _trial_interrupted(step.slot.rerun)
+            and not _tripped(tail)
+        ):
+            # The run adopts past an interrupted trial's rerun and launches it with the
+            # first batch (:func:`walk`).
+            launches += 1
+            continue
+        if first is None:
+            first = _left_for_launch(experiment, phase, mirror, tail, study_name, step.asked)
+        if _tripped(tail):
+            stopped = True
+            break
+        launches += 1
+    launch_follows = next_slot(mirror, experiment, phase) is not None
+    stopped = stopped or (launch_follows and _tripped(tail))
+    if first is None:
+        first = (
+            _left_for_launch(experiment, phase, mirror, tail, study_name, None)
+            if launch_follows
+            else mirror_study(experiment, phase, mirror, study_name=study_name)
+        )
+    conditional = 0
+    if not stopped:
+        # The walked target less the rows finished before the walk or adopted in it counts
+        # the launches the walk projected as finished rows and every slot left after them.
+        target = _trial_target(phase, mirror.get_trials(deepcopy=False))
+        launches = max(0, target + unfilled)
+        if launches:
+            before_launch = len(_finished_trials(first.get_trials(deepcopy=False)))
+            conditional = conditional_retries(phase, target, max(0, target - before_launch))
+    return (
+        _Projection(first, adoption, whole_run, tuple(later), launches, conditional, False),
+        replay,
     )
 
 
@@ -447,7 +522,12 @@ class AddressedAdoption(NamedTuple):
 
 
 def addressed_adoption(
-    experiment: Experiment, phase: Phase, address: StudyAddress, studies: Sequence[optuna.Study]
+    experiment: Experiment,
+    phase: Phase,
+    address: StudyAddress,
+    studies: Sequence[optuna.Study],
+    *,
+    any_shell: bool = False,
 ) -> AddressedAdoption | None:
     """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
 
@@ -457,6 +537,8 @@ def addressed_adoption(
     :param Phase phase: The phase.
     :param StudyAddress address: The study the run addresses.
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
+    :param bool any_shell: Whether the run may start from another shell than this one
+        (:func:`reusable_studies`), defaults to False.
     :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
     :return AddressedAdoption | None: The projection, or ``None`` when no other study is
         compatible.
@@ -468,6 +550,7 @@ def addressed_adoption(
         study_named(studies, address.name),
         studies,
         study_name=address.name,
+        any_shell=any_shell,
     )
     if plan is None:
         return None

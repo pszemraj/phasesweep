@@ -6,25 +6,31 @@ import csv
 import logging
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Constraint
+from phasesweep.config.models import Constraint, Metric
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine import progress
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
+    TRAINER_ENV_ATTR,
+    TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
+from phasesweep.engine.trial import _environment_identity
+from phasesweep.evidence.models import WandbExtractor
 from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
@@ -450,8 +456,48 @@ def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
     caplog.set_level(logging.INFO)
 
     phase = experiment.phases[0]
-    progress._log_reruns(experiment, phase, study, [1])
+    identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
+    progress._log_reruns(experiment, phase, study, [1], identity=identity)
 
     (line,) = (r.getMessage() for r in caplog.records if "RERUN of trial 0" in r.getMessage())
     assert specific in line
     assert "stale RUNNING" not in line
+
+
+@pytest.mark.parametrize("same_environment", [True, False])
+def test_only_a_retry_in_the_trials_directory_warns_about_the_runs_it_continues(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, same_environment: bool
+) -> None:
+    """A W&B aggregate that a rerun would log for its own part alone is warned about when the rerun continues the crashed trial's directory, and not when it adds a listed variable and so starts in a fresh one."""
+    experiment = make_experiment(
+        persistent=tmp_path,
+        metric=Metric(
+            name="loss",
+            goal="minimize",
+            extractor=WandbExtractor(
+                type="wandb", entity="e", project="p", metric_key="eval/loss.min"
+            ),
+        ),
+        env={"SCALE": "0.5"},
+    )
+    phase = experiment.phases[0]
+    identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
+    recorded = identity if same_environment else replace(identity, digest="0" * 64, tracked={})
+    study = optuna.create_study(study_name="rerun-directory")
+    add_synthetic_trial(
+        study,
+        state=optuna.trial.TrialState.FAIL,
+        user_attrs={
+            RETURN_CODE_ATTR: 1,
+            TRIAL_DIR_ATTR: str(tmp_path / "runs/t/p/trial_00000__a0"),
+            ATTEMPT_ID_ATTR: "a0",
+            TRAINER_ENV_ATTR: dict(recorded.tracked),
+            TRAINER_ENV_DIGEST_ATTR: recorded.digest,
+            TRIAL_OUTCOME_ATTR: trial_outcome(1, "failed", cause="non-zero exit code 1"),
+        },
+    )
+    add_synthetic_trial(study, state=optuna.trial.TrialState.WAITING, user_attrs={RERUN_OF_ATTR: 0})
+
+    progress._log_reruns(experiment, phase, study, [1], identity=identity)
+
+    assert ("in an earlier attempt's directory" in caplog.text) is same_environment

@@ -735,21 +735,26 @@ def _validate_recorded_adoption_target(
     )
     _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
     if plan is not None:
-        validate_adopted_environment(experiment, phase, plan)
+        validate_adopted_environment(experiment, phase, plan, launching=min(plan.launches) > 0)
     return plan
 
 
-def validate_adopted_environment(experiment: Experiment, phase: Phase, plan: AdoptionPlan) -> None:
+def validate_adopted_environment(
+    experiment: Experiment, phase: Phase, plan: AdoptionPlan, *, launching: bool = False
+) -> None:
     """Refuse to add kept or taken trials to a study whose trials ran under another trainer environment.
 
     Kept trials can fill the whole target, and then no launch compares environments before the
     study is ranked. A study whose trials all share one environment is only replayed, so it passes
-    whatever this invocation composes.
+    whatever this invocation composes. A phase that also launches is judged as the launch will be,
+    before a row is written for a run that ends in its refusal.
 
     :param Experiment experiment: Current experiment config.
     :param Phase phase: The phase.
     :param AdoptionPlan plan: The projection of the study with the trials it would add.
-    :raises StudyFingerprintMismatchError: The trials ran under more than one environment.
+    :param bool launching: Whether the run goes on to launch trials, defaults to False.
+    :raises StudyFingerprintMismatchError: The trials ran under more than one environment, or a
+        launch would.
     """
     if plan.taken or plan.whole_run.total:
         identity = _environment_identity(experiment, phase.name, require_wandb_online=False)
@@ -759,7 +764,7 @@ def validate_adopted_environment(experiment: Experiment, phase: Phase, plan: Ado
             identity,
             plan.later,
             root=_experiment_dir(experiment),
-            launching=False,
+            launching=launching,
         )
 
 

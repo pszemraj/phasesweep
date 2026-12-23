@@ -54,7 +54,11 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
 )
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.launch_environment import _launch_preflight, warn_unset_listed
+from phasesweep.engine.launch_environment import (
+    _launch_preflight,
+    checkpoint_from_elsewhere,
+    warn_unset_listed,
+)
 from phasesweep.engine.ledger import (
     ClaimedLedger,
     open_phase_study,
@@ -144,12 +148,11 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     _validate_study_schema,
 )
-from phasesweep.engine.taking import lent_attempts, log_takes, take_winner
+from phasesweep.engine.taking import lent_attempts, log_takes
 from phasesweep.engine.trial import (
     _STOPPED_BY_PHASESWEEP,
     EnvironmentIdentity,
     TrialExecutionError,
-    _environment_identity,
     extract_trial_result,
     launch_trial,
     prepare_trainer_input,
@@ -687,6 +690,19 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             if reusing_directory
             else {}
         )
+        if reusing_directory and (
+            elsewhere := checkpoint_from_elsewhere(
+                run.environment_identity,
+                (
+                    attempts[launch.attempt_id]
+                    for launch in started_launches(launches.get(directory.path.name, ()))
+                ),
+            )
+        ):
+            directory = fresh_trial_directory(
+                experiment, phase.name, current, attempt_id, elsewhere
+            )
+            reusing_directory, launches = False, {}
         if reusing_directory:
             earlier_attempts = directory_history(
                 launches,
@@ -1276,7 +1292,7 @@ def _run_phase(
     _validate_study_schema(study)
     if study.user_attrs.get(STUDY_SCHEMA_ATTR) is None:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    others = reusable_studies(experiment, phase, inherited, study, siblings)
+    others, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     # A stopped first read can leave a stamped identity without rows.
     chosen = None
     if not study.get_trials(deepcopy=False):
@@ -1293,9 +1309,11 @@ def _run_phase(
             phase,
             inherited_winners,
             functools.partial(studies_of_phase, study._storage, experiment.experiment),
-            _environment_identity(experiment, phase.name, require_wandb_online=False),
+            environment,
         )
-        if phase.inherits and next_slot(study, experiment, phase) is not None
+        if phase.inherits
+        and environment is not None
+        and next_slot(study, experiment, phase) is not None
         else None
     )
     plan = None
@@ -1304,16 +1322,16 @@ def _run_phase(
         plan = _validate_recorded_adoption_target(
             experiment, phase, inherited, study, others, lending
         )
-    takes = take_winner(experiment, phase, study, others, lending)
-    adopt_kept_attempts(
+    takes = adopt_kept_attempts(
         experiment,
         phase,
         study,
         others,
         deadline,
         generation.generation_id,
+        lending=lending,
         launched_under=None,
-    )
+    ).taken
     resumed = _judge_recorded_phase(
         experiment,
         phase,
@@ -1451,6 +1469,7 @@ def _run_phase(
                         phase,
                         study,
                         recorded_reruns,
+                        identity=environment_identity,
                         explain=explain_reruns,
                     )
                     settled_before = _settled_trial_count(study)

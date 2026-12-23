@@ -19,8 +19,15 @@ import pytest
 
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
-from phasesweep.config.models import Constraint, Experiment, Metric, Observation, Phase
-from phasesweep.config.search import IntParam, Repeats, Sampler
+from phasesweep.config.models import (
+    Constraint,
+    ExecutionContext,
+    Experiment,
+    Metric,
+    Observation,
+    Phase,
+)
+from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
@@ -59,13 +66,16 @@ from tests.conftest import (
     add_synthetic_trial,
     addressed_phase_study,
     announce_start,
+    count_launches,
     cut_trial_at_phase_deadline,
     invoke_cli_boundary,
+    json_key_metric,
     killed_while_training,
     make_experiment,
     requires_nonroot,
     trial_outcome,
     write_experiment_config,
+    write_launching_trainer,
     write_linked_checkpoint_trainer,
     write_trainer,
 )
@@ -1438,6 +1448,81 @@ def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
     assert run_experiment(grown)["child"].metric == 4
     _prune(grown)
     assert run_experiment(grown)["child"].metric == 4
+
+
+def _without_its_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Experiment, Path]:
+    """Run a parent and its child ``p`` under the listed ``DATA_TAG=a``, then drop the parent from the config.
+
+    The child fixes the value it inherited, so its trials still count, and a new gate rejects its
+    best trial ``y=0``, so the runner-up ``y=1`` wins the next run.
+
+    :param Path tmp_path: Directory holding the ledger, the runs and the trainer.
+    :param pytest.MonkeyPatch monkeypatch: Sets the variable.
+    :return tuple[Experiment, Path]: The edited experiment and the trainer's launch log.
+    """
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        out.write_text(json.dumps({"loss": args.y, "converged": args.y > 0}))
+        (out.parent / "ckpt.bin").write_bytes(b"w")
+        """,
+    )
+    grid = {"gpu_policy": "none", "sampler": Sampler(type="grid")}
+    space = {"x": CategoricalParam(type="categorical", choices=[1])}
+    parent = Phase(name="parent", n_trials=1, search_space=space, **grid)
+    space = {"y": IntParam(type="int", low=0, high=2)}
+    child = Phase(name="p", inherits=["parent"], n_trials=3, search_space=space, **grid)
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=json_key_metric("loss"),
+        phases=[parent, child],
+        execution=ExecutionContext(inherit_env=["DATA_TAG"]),
+    )
+    monkeypatch.setenv("DATA_TAG", "a")
+    fixed = run_experiment(experiment)["parent"].params
+    gate = JsonEqualsGate(type="json_equals", path="r.json", key="converged", value=True)
+    alone = child.model_copy(update={"inherits": [], "fixed_overrides": fixed, "gates": [gate]})
+    return experiment.model_copy(update={"phases": [alone]}), launches
+
+
+def test_prune_refuses_from_a_shell_whose_run_would_not_reuse_the_trials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shell without the listed variable the trials ran under cannot tell that the next run from the original shell selects among them, so neither prune nor its preview goes through, and that run publishes the runner-up without training."""
+    edited, launches = _without_its_parent(tmp_path, monkeypatch)
+    trained = count_launches(launches)
+    checkpoints = sorted((tmp_path / "runs").rglob("ckpt.bin"))
+    command = ["prune", str(write_experiment_config(tmp_path / "exp.yaml", edited))]
+    monkeypatch.delenv("DATA_TAG")
+
+    for argv in ([*command, "--confirm"], command):
+        status = invoke_cli_boundary(argv, monkeypatch)
+        assert (status, sorted((tmp_path / "runs").rglob("ckpt.bin"))) == (1, checkpoints)
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    assert run_experiment(edited)["p"].params == {"y": 1}
+    assert count_launches(launches) == trained
+
+
+@pytest.mark.parametrize("shell", ["original", "other"])
+def test_prune_goes_through_from_any_shell_once_a_run_placed_the_trials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell: str
+) -> None:
+    """After the edited config ran, its study holds the trials whatever the shell sets, so prune deletes the loser and the winner still replays."""
+    edited, launches = _without_its_parent(tmp_path, monkeypatch)
+    trained = count_launches(launches)
+    run_experiment(edited)
+    directories = {row.params["y"]: _directory(row) for row in _rows(edited)}
+    command = ["prune", str(write_experiment_config(tmp_path / "exp.yaml", edited)), "--confirm"]
+    if shell == "other":
+        monkeypatch.delenv("DATA_TAG")
+
+    assert invoke_cli_boundary(command, monkeypatch) == 0
+
+    assert (directories[1].is_dir(), directories[2].is_dir()) == (True, False)
+    assert run_experiment(edited)["p"].params == {"y": 1}
+    assert count_launches(launches) == trained
 
 
 @pytest.mark.parametrize("busy", [False, True], ids=["idle", "during a run"])

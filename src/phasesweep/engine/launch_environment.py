@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from stat import S_ISREG
+from typing import NamedTuple
 
 import optuna
 
@@ -51,6 +52,7 @@ from phasesweep.engine.trial import (
     _unset_listed_names,
     unset_listed_sentence,
 )
+from phasesweep.engine.trial_dirs import ProducingAttempt
 from phasesweep.errors import (
     OperatorAction,
     short_digest,
@@ -341,6 +343,28 @@ def same_cohort(
     return _trial_cohort(current, trial, mappings) == current.digest
 
 
+def checkpoint_from_elsewhere(
+    current: EnvironmentIdentity, producers: Iterable[ProducingAttempt]
+) -> str | None:
+    """Say that a trainer directory holds training from another environment, which no launch may continue.
+
+    A retry can launch with a listed variable its failed trial missed (:func:`_environment_holders`).
+    Continuing that trial's checkpoint would train one result under two environments.
+
+    :param EnvironmentIdentity current: Semantic environment this invocation composes.
+    :param Iterable[ProducingAttempt] producers: The attempts that may have trained in the directory.
+    :return str | None: What differs, following "because", or ``None`` when all share this environment.
+    """
+    for study, trial, _ in producers:
+        if same_cohort(current, study, trial):
+            continue
+        recorded = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {}
+        changes = _environment_entries(current.comparable(recorded), current.tracked)
+        named = f" ({capped_listing(list(changes.values()))})" if changes else ""
+        return f"trial {trial.number} trained there under another trainer environment{named}"
+    return None
+
+
 def _trainer_finished(trial: optuna.trial.FrozenTrial) -> bool:
     """Say whether a trial has a result: one a reading ranks, or can rank once corrected.
 
@@ -363,8 +387,101 @@ def _trainer_failed(trial: optuna.trial.FrozenTrial) -> bool:
         and not _trainer_finished(trial)
         and not _trial_interrupted(trial)
         and not _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX)
-        and not (type(code) is int and (code < 0 or _shell_reported_signal(code) is not None))
+        # Without its exit status nothing says that the trainer ended by itself.
+        and type(code) is int
+        and code > 0
+        and _shell_reported_signal(code) is None
     )
+
+
+class _EnvironmentHolders(NamedTuple):
+    """The trials that tie a study to the trainer environment they ran under."""
+
+    #: Held to every tracked name: the trials with a result, then those stopped while training.
+    exact: list[optuna.trial.FrozenTrial]
+    #: Held to the values they recorded: those whose trainer failed by itself, owed a retry.
+    failed: list[optuna.trial.FrozenTrial]
+
+
+def _environment_holders(
+    trials: Sequence[optuna.trial.FrozenTrial],
+    phase: Phase,
+    root: Path,
+    later: Sequence[optuna.trial.FrozenTrial] = (),
+    *,
+    launching: bool = True,
+) -> _EnvironmentHolders:
+    """Name the trials that tie a study to a trainer environment: the one rule for what it may join and launch.
+
+    A trial whose trainer finished has a result a reading ranks, or can rank once corrected. One
+    that was stopped, or failed, holds only a launch: a stopped trainer's retry continues its
+    checkpoint, and a failed one ran under the values it recorded, though a variable it missed
+    may be why it failed. A trial whose trainer never started, or whose retry launched, holds
+    nothing, nor does a failed one no retry can continue.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the study.
+    :param Phase phase: The phase, whose sampler says whether failures are retried.
+    :param Path root: The artifact root where the tree is now, which holds the attempt records.
+    :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
+    :param bool launching: Whether the study launches trials, defaults to True.
+    :return _EnvironmentHolders: The trials, by how much they hold.
+    """
+    exact = [trial for trial in (*trials, *later) if _trainer_finished(trial)]
+    failed: list[optuna.trial.FrozenTrial] = []
+    if launching:
+        launched = [trial for trial in trials if not _trainer_never_started(trial, root)]
+        retried = {trial.user_attrs.get(RERUN_OF_ATTR) for trial in launched}
+        for trial in (*(trial for trial in launched if trial.number not in retried), *later):
+            if _trainer_failed(trial):
+                if retries_failures(phase):
+                    failed.append(trial)
+            elif not _trainer_finished(trial) and not _trainer_never_started(trial, root):
+                exact.append(trial)
+    return _EnvironmentHolders(exact, failed)
+
+
+def phase_environment(
+    phase: Phase,
+    current: EnvironmentIdentity,
+    studies: Sequence[optuna.Study],
+    root: Path,
+    *,
+    any_shell: bool,
+) -> EnvironmentIdentity | None:
+    """Return the trainer environment that whatever a phase reuses must have run under.
+
+    The first study with a trial that holds one (:func:`_environment_holders`) decides, whatever
+    this invocation composes, so a launch refused for another environment names the one that
+    every trial of the study shares. Where none does, the launch decides.
+
+    :param Phase phase: The phase.
+    :param EnvironmentIdentity current: The environment this invocation composes.
+    :param Sequence[optuna.Study] studies: The phase's own studies, the one that decides first.
+    :param Path root: The artifact root where the tree is now.
+    :param bool any_shell: Whether the launch may come from another shell than this one.
+    :return EnvironmentIdentity | None: The environment, as the current config compares it, or
+        ``None`` when only a launch from a shell this invocation cannot know decides it.
+    """
+    for study in studies:
+        held = _environment_holders(study.get_trials(deepcopy=False), phase, root)
+        failed = [
+            trial
+            for trial in held.failed
+            if not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
+        ]
+        if held.failed and not held.exact and any_shell:
+            return None
+        for trial in (*held.exact, *failed):
+            recorded = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
+            if recorded is not None:
+                return replace(
+                    current,
+                    digest=current.comparable_digest(recorded),
+                    tracked=current.comparable(recorded),
+                )
+        if held.exact or held.failed:
+            break
+    return None if any_shell else current
 
 
 def _validate_environment_cohort(
@@ -378,13 +495,8 @@ def _validate_environment_cohort(
 ) -> None:
     """Refuse to allocate into a different or unknown environment cohort.
 
-    Each trial is compared as the current config would compare it, without the names it passes
-    through. A trial whose trainer finished has a result a reading ranks, or can rank once
-    corrected, and holds the study to its exact environment. One that was stopped, or failed,
-    holds a launch, since its retry continues its checkpoint: a stopped trainer to the exact
-    environment it was training under, a failed one only to the values it recorded, because a
-    variable it missed may be why it failed. A trial whose trainer never started, or whose retry
-    launched, holds nothing, nor does a failed one no retry can continue.
+    Each trial that holds the study (:func:`_environment_holders`) is compared as the current
+    config would compare it, without the names it passes through.
 
     :param optuna.Study study: Existing study whose trials define the cohort.
     :param Phase phase: The phase, whose sampler says whether failures are retried.
@@ -397,18 +509,9 @@ def _validate_environment_cohort(
     :raises StudyFingerprintMismatchError: Recorded trials belong to another environment cohort,
         or to more than one.
     """
-    own = study.get_trials(deepcopy=False)
-    exact = [trial for trial in (*own, *later) if _trainer_finished(trial)]
-    failed: list[optuna.trial.FrozenTrial] = []
-    if launching:
-        launched = [trial for trial in own if not _trainer_never_started(trial, root)]
-        retried = {trial.user_attrs.get(RERUN_OF_ATTR) for trial in launched}
-        for trial in (*(trial for trial in launched if trial.number not in retried), *later):
-            if _trainer_failed(trial):
-                if retries_failures(phase):
-                    failed.append(trial)
-            elif not _trainer_finished(trial) and not _trainer_never_started(trial, root):
-                exact.append(trial)
+    exact, failed = _environment_holders(
+        study.get_trials(deepcopy=False), phase, root, later, launching=launching
+    )
     mappings = _environment_mappings(exact)
     missing: list[int] = []
     recorded: set[str] = set()

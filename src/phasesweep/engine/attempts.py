@@ -1362,6 +1362,8 @@ class _StaleSettlement(NamedTuple):
     finished: _FinishedTraining | None
     failure: str | None
     refused: str | None
+    #: The exit status and trainer time of a failure, as its lifecycle recorded them.
+    return_code: int | None = None
     duration_seconds: float | None = None
 
 
@@ -1421,8 +1423,11 @@ def _stale_trial_settlement(
     failure = _trainer_failure_reason(trial, lifecycle, attempt_dir)
     if failure is None:
         return interrupted
-    duration = None if lifecycle is None else lifecycle.duration_seconds
-    return _StaleSettlement("FAIL", None, failure, None, duration)
+    if lifecycle is None:
+        return _StaleSettlement("FAIL", None, failure, None)
+    return _StaleSettlement(
+        "FAIL", None, failure, None, lifecycle.return_code, lifecycle.duration_seconds
+    )
 
 
 def _recover_completed_trial(
@@ -1762,7 +1767,7 @@ def _record_unfinished_trial_outcome(
             _record_stale_trial_outcome(study, trial)
         return None
     line = None
-    seconds = settlement.duration_seconds
+    code, seconds = settlement.return_code, settlement.duration_seconds
     if outcome is None:
         reason = settlement.failure
         assert reason is not None
@@ -1777,19 +1782,22 @@ def _record_unfinished_trial_outcome(
                 raise _settlement_error(study, trial, "record its failure reason", exc) from exc
     elif outcome.outcome != "failure":
         return None
-    elif DURATION_ATTR not in trial.user_attrs:
+    elif DURATION_ATTR not in trial.user_attrs or RETURN_CODE_ATTR not in trial.user_attrs:
         # A committed verdict did not need the lifecycle to classify its outcome.
         with contextlib.suppress(ValueError):
             lifecycle = read_attempt_lifecycle(
                 record.attempt_dir, expected_attempt_id=record.attempt_id
             )
             if lifecycle is not None:
-                seconds = lifecycle.duration_seconds
-    if seconds is not None and DURATION_ATTR not in trial.user_attrs:
+                code, seconds = lifecycle.return_code, lifecycle.duration_seconds
+    # As after a live launch, the exit status says whether the trainer failed by itself.
+    for key, value in ((RETURN_CODE_ATTR, code), (DURATION_ATTR, seconds)):
+        if value is None or key in trial.user_attrs:
+            continue
         try:
-            optuna.Trial(study, trial._trial_id).set_user_attr(DURATION_ATTR, seconds)
+            optuna.Trial(study, trial._trial_id).set_user_attr(key, value)
         except Exception as exc:
-            raise _settlement_error(study, trial, "record its trainer time", exc) from exc
+            raise _settlement_error(study, trial, "record how its trainer ended", exc) from exc
     if line is None:
         # Without a generation the line is printed under the current config, which may no
         # longer have the phase. The line never blocks the settlement.
