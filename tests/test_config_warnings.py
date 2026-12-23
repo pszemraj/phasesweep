@@ -27,7 +27,7 @@ from tests.plan_helpers import plan_text
 def test_preview_renders_config_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Validation and dry run identify fixable risks in the trainer launch contract."""
+    """Validation and dry run print the same warnings about what the trainer receives and what the sampler does."""
     monkeypatch.setenv("COLUMNS", "200")
     path = write_experiment(
         tmp_path / "sweep.yaml",
@@ -42,11 +42,10 @@ def test_preview_renders_config_warnings(
         ],
     )
     expected = (
-        "move them to execution.passthrough_env",
-        "a store_true flag",
-        "samples every trial at random; set sampler.n_startup_trials below n_trials so TPE "
-        "adapts, or, before the first trial, use sampler type random with a seed.",
-        "Write 1e-4 as 1.0e-4",
+        "execution.inherit_env records the values of HF_TOKEN in plain text in the study ledger.",
+        "argparse passes booleans as --key=true or --key=false: --shuffle (trainer_config).",
+        "phases[p]: all 4 tpe trials are random, because n_startup_trials is 10.",
+        "phases[p].search_space.lr holds strings: '1e-4', '1e-3'; YAML reads 1.0e-4 as a number.",
     )
 
     report = invoke_cli(["validate", str(path)])
@@ -89,9 +88,10 @@ def test_a_real_run_prints_the_plan_warnings_before_its_first_trial(
     )
 
     first, *_ = after_banner(console).splitlines()
-    assert "warning: Phase 'p': tpe with n_trials=2 <= n_startup_trials=10" in first
-    assert console.count("samples every trial at random") == 1
-    assert run_log.count("samples every trial at random") == 1
+    warning = "phases[p]: all 2 tpe trials are random, because n_startup_trials is 10."
+    assert f"warning: {warning}" in first
+    assert console.count(warning) == 1
+    assert run_log.count(warning) == 1
 
 
 def test_a_real_run_without_plan_warnings_prints_no_warning(
@@ -104,8 +104,8 @@ def test_a_real_run_without_plan_warnings_prints_no_warning(
 
     first, *_ = after_banner(console).splitlines()
     assert "warning:" not in first
-    assert "tpe with" not in console
-    assert "tpe with" not in run_log
+    assert "trials are random" not in console
+    assert "trials are random" not in run_log
 
 
 def _warnings(tmp_path: Path, **fields: object) -> list[str]:
@@ -121,27 +121,29 @@ def test_argparse_warns_about_a_list_or_null_value(tmp_path: Path) -> None:
         phases=[phase_payload(name="warm", fixed_overrides={"scheduler": None})],
     )
 
-    assert "--milestones (trainer_config)" in warning
-    assert "--scheduler (phase 'warm' fixed_overrides)" in warning
-    assert "list or null" in warning
+    assert warning == (
+        "argparse passes a list as --key=[a,b] and null as --key=None: --milestones "
+        "(trainer_config), --scheduler (phases[warm].fixed_overrides)."
+    )
 
 
 def test_a_numeric_looking_string_warns_outside_categorical_choices(tmp_path: Path) -> None:
-    """YAML 1.1 reads ``1e-4`` as text; a trainer_config or fixed_overrides value warns as a choice does."""
+    """YAML 1.1 reads ``1e-4`` as text; a trainer_config or fixed_overrides value warns as a choice does. A number a user had to quote to make a string, such as ``"2024"``, does not."""
     warnings = _warnings(
         tmp_path,
-        trainer_config={"optimizer": {"lr": "1e-4"}},
+        trainer_config={"optimizer": {"lr": "1e-4"}, "year": "2024"},
         phases=[phase_payload(name="warm", fixed_overrides={"decay": "1e-2"})],
     )
 
-    assert any("'optimizer.lr' in trainer_config is the string '1e-4'" in w for w in warnings)
-    assert any(
-        "'decay' in phase 'warm' fixed_overrides is the string '1e-2'" in w for w in warnings
-    )
+    assert warnings == [
+        "'optimizer.lr' in trainer_config holds the string '1e-4'; YAML reads 1.0e-4 as a number.",
+        "'decay' in phases[warm].fixed_overrides holds the string '1e-2'; YAML reads 1.0e-2 as a "
+        "number.",
+    ]
 
 
 def test_numeric_strings_in_repeat_values_warn_once_per_phase(tmp_path: Path) -> None:
-    """Each repeat axis with numeric-looking strings names its values in one warning."""
+    """Each repeat axis with numbers written as strings names its values in one warning."""
     path = write_experiment(
         tmp_path / "sweep.yaml",
         phases=[
@@ -152,14 +154,17 @@ def test_numeric_strings_in_repeat_values_warn_once_per_phase(tmp_path: Path) ->
                 search_space={},
                 repeats={"key": "seed", "values": values},
             )
-            for name, values in [("first", ["0", "1"]), ("second", ["0", "1"]), ("ints", [0, 1])]
+            for name, values in [
+                ("first", ["1e3", "2e3"]),
+                ("second", ["1e3", "2e3"]),
+                ("ints", [0, 1]),
+            ]
         ],
     )
-    warnings = plan_warnings(load_experiment(path))
-    assert len(warnings) == 2
-    for name, warning in zip(("first", "second"), warnings, strict=True):
-        assert f"phases[{name}].repeats.values" in warning
-        assert "strings, not numbers: '0', '1'" in warning
+    assert plan_warnings(load_experiment(path)) == [
+        f"phases[{name}].repeats.values holds strings: '1e3', '2e3'; YAML reads 1.0e+3 as a number."
+        for name in ("first", "second")
+    ]
 
 
 def test_a_placeholder_outside_trainer_config_warns_that_it_stays_literal(tmp_path: Path) -> None:
@@ -175,9 +180,15 @@ def test_a_placeholder_outside_trainer_config_warns_that_it_stays_literal(tmp_pa
         ],
     )
 
-    assert any("'out' in phase 'warm' fixed_overrides holds {trial_dir}" in w for w in warnings)
-    assert any("'tag' in phase 'warm' search_space holds {phase}" in w for w in warnings)
-    assert all("Put the value in trainer_config" in w for w in warnings)
+    expanded = "which is expanded only in trainer_config and trial_command."
+    assert warnings == [
+        f"'out' in phases[warm].fixed_overrides holds {{trial_dir}}, {expanded}",
+        f"'tag' in phases[warm].search_space holds {{phase}}, {expanded}",
+    ]
+
+
+# Both warnings about a searched key and the value its inherited phases run at hold this.
+_INHERITED_VALUE = "its inherited phases run at"
 
 
 def _chained(child_space: dict[str, object], **parent: object) -> list[dict[str, object]]:
@@ -203,14 +214,13 @@ def _chained(child_space: dict[str, object], **parent: object) -> list[dict[str,
 def test_a_space_without_the_inherited_value_warns(
     tmp_path: Path, space: dict[str, object], parent: dict[str, object], baseline: str
 ) -> None:
-    """A grid or range that excludes the value the inherited phases ran at warns once per phase."""
+    """A grid or range that excludes the value the inherited phases run at warns once per key."""
     (warning,) = _warnings(
         tmp_path, trainer_config={"lr": 0.0002}, phases=_chained(space, **parent)
     )
 
     assert warning == (
-        f"Phase 'b': search_space lr does not contain {baseline}, the value its inherited "
-        "phases ran at; widen the space or add that value."
+        f"phases[b].search_space.lr leaves out {baseline}, the value its inherited phases run at."
     )
 
 
@@ -227,7 +237,7 @@ def test_roundoff_never_absorbs_an_explicit_choice_or_another_rate(
 ) -> None:
     """An explicit choice stays exact, and a rate far below any fixed tolerance stays apart from zero."""
     warnings = _warnings(tmp_path, trainer_config={"lr": baseline}, phases=_chained({"lr": axis}))
-    assert any("lr does not contain" in warning for warning in warnings)
+    assert any("lr leaves out" in warning for warning in warnings)
 
 
 @pytest.mark.parametrize(
@@ -242,16 +252,15 @@ def test_roundoff_never_absorbs_an_explicit_choice_or_another_rate(
 def test_a_grid_that_draws_the_inherited_number_as_another_type_names_both_spellings(
     tmp_path: Path, space: dict[str, object], baseline: float, drawn: str
 ) -> None:
-    """The phase retrains what its parent measured, since the trainer gets other text. The warning shows both spellings and never says to add the value, which a choice list holding its equal refuses. A sampler that never takes stays silent over a range holding the number."""
+    """The phase retrains what its parent measured, since the trainer gets other text. The warning shows both spellings. A sampler that never takes stays silent over a range holding the number."""
     phases = _chained({"lr": space})
     phases[1] |= {"sampler": {"type": "grid"}, "n_trials": 2, "allow_partial_grid": True}
 
     (warning,) = _warnings(tmp_path, trainer_config={"lr": baseline}, phases=phases)
 
     assert warning == (
-        f"Phase 'b': search_space lr draws {drawn} where its inherited phases ran at {baseline}. "
-        "A trainer can read an integer and a float differently, so that value trains again; write "
-        "the number the same way in both."
+        f"phases[b].search_space.lr draws {drawn} where its inherited phases run at {baseline}, "
+        "so that value trains again."
     )
     if space["type"] != "categorical":
         phases[1] |= {"sampler": {"type": "random", "seed": 0}, "allow_partial_grid": False}
@@ -328,11 +337,11 @@ def test_a_file_baseline_follows_the_actual_nested_override_path(
             trainer_config=trainer_config,
             phases=phases,
         )
-        if "its inherited phases ran at" in warning
+        if _INHERITED_VALUE in warning
     ]
     if nested:
         assert len(baseline) == 1
-        assert "optimizer.lr does not contain 5" in baseline[0]
+        assert "optimizer.lr leaves out 5" in baseline[0]
     else:
         assert baseline == []
 
@@ -473,7 +482,7 @@ def test_packaged_configs_search_the_values_their_inherited_phases_ran_at(config
     experiment = load_experiment(config)
     warnings = [*experiment_warnings(experiment), *plan_warnings(experiment)]
 
-    assert not [warning for warning in warnings if "its inherited phases ran at" in warning]
+    assert not [warning for warning in warnings if _INHERITED_VALUE in warning]
     assert not [warning for warning in warnings if _CELL_WARNING in warning]
 
 
@@ -485,9 +494,10 @@ def test_cmaes_warns_when_the_metric_has_bounds(tmp_path: Path) -> None:
         phases=[phase_payload(name="narrow", sampler={"type": "cmaes", "seed": 0})],
     )
 
-    assert "Phase 'narrow'" in warning
-    assert "metric.min/metric.max" in warning
-    assert "tpe steers away from infeasible trials and cmaes does not" in warning
+    assert warning == (
+        "phases[narrow]: sampler cmaes ignores metric.min/metric.max, so it can keep sampling "
+        "where they fail."
+    )
 
 
 def test_only_drawn_cmaes_phase_warns_about_constraints(tmp_path: Path) -> None:
@@ -502,5 +512,6 @@ def test_only_drawn_cmaes_phase_warns_about_constraints(tmp_path: Path) -> None:
         ],
     )
 
-    assert "Phase 'drawn'" in warning
-    assert "breaks constraints" in warning
+    assert warning == (
+        "phases[drawn]: sampler cmaes ignores constraints, so it can keep sampling where they fail."
+    )

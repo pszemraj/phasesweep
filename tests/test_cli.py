@@ -59,26 +59,16 @@ def _wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
             [
                 "r.json",
                 "eval.loss",
-                "evaluation_point check: n/a (json objectives record no evaluation position)",
+                "evaluation_point check: n/a",
             ],
         ),
         (
             {"type": "wandb", "entity": "e", "project": "p", "metric_key": "eval/loss"},
-            [
-                "eval/loss",
-                "api.wandb.ai",
-                "evaluation_point check: supported (axis '_step' located in W&B run history; "
-                "n/a when the history lookup finds no position)",
-            ],
+            ["eval/loss", "api.wandb.ai", "evaluation_point check: axis '_step'"],
         ),
         (
             {"type": "log_regex", "pattern": "loss=(?P<value>[0-9.]+)"},
-            [
-                "select",
-                "last",
-                "stdout.log",
-                "evaluation_point check: n/a (log_regex objectives record no evaluation position)",
-            ],
+            ["select", "last", "stdout.log", "evaluation_point check: n/a"],
         ),
         (
             {
@@ -93,8 +83,7 @@ def _wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
                 "final",
                 "expected_step",
                 "20",
-                "evaluation_point check: supported (axis 'step' from the envelope; any other "
-                "axis from evaluation.progress)",
+                "evaluation_point check: axis 'step'",
             ],
         ),
         (
@@ -105,25 +94,15 @@ def _wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
                 "policy": "final",
                 "evaluation_axis": "tokens",
             },
-            [
-                "evaluation_point check: supported (axis 'tokens' from the envelope's "
-                "evaluation.progress)",
-            ],
+            ["evaluation_point check: axis 'tokens'"],
         ),
         (
             {"type": "mlflow", "metric_key": "eval/loss", "select": "last"},
-            [
-                "eval/loss",
-                "evaluation_point check: supported (position is the step of the selected "
-                "observation)",
-            ],
+            ["eval/loss", "evaluation_point check: axis 'step'"],
         ),
         (
             {"type": "mlflow", "metric_key": "eval/loss", "select": "min"},
-            [
-                "evaluation_point check: n/a (mlflow select: min records the step where the "
-                "best value fell, not how far each trial trained)",
-            ],
+            ["evaluation_point check: n/a"],
         ),
     ],
 )
@@ -164,16 +143,11 @@ def test_validate_and_dry_run_explain_scoring_without_sdk(
     assert not (tmp_path / "runs").exists()
 
 
-_BASE_LINE = "base: PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ (inherited when set, not digested)"
+_INHERITS_BASE = "inherits PATH, HOME, LANG, LC_ALL, TMPDIR, USER, LOGNAME, TZ"
 _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {},
-        [
-            "inherit_env: none (digested: none)",
-            _BASE_LINE,
-            "env keys: none",
-            "passthrough_env: TMPDIR (built in, not digested)",
-        ],
+        [_INHERITS_BASE, "compared with the study: none"],
         id="default-in-memory",
     ),
     pytest.param(
@@ -185,49 +159,31 @@ _ENVIRONMENT_CONTRACT_CASES = [
             "persistent": True,
         },
         [
-            "inherit_env: [PATH, HF_HOME] (digested: PATH, HF_HOME)",
-            "base: HOME, LANG, LC_ALL, USER, LOGNAME, TZ (inherited when set, not digested)",
-            "env keys: A_FLAG, B_FLAG",
-            "passthrough_env: HF_TOKEN and built-in TMPDIR (not digested)",
+            f"{_INHERITS_BASE}, HF_HOME, HF_TOKEN",
+            "compared with the study: A_FLAG, B_FLAG, HF_HOME, PATH",
         ],
         id="list-and-passthrough-persistent",
     ),
     pytest.param(
         {"execution": ExecutionContext(inherit_env="all")},
-        [
-            "inherit_env: all (every ambient variable inherited, none digested)",
-            "env keys: none",
-            "passthrough_env: TMPDIR (built in, not digested)",
-        ],
+        ["inherits every variable of the shell", "compared with the study: none"],
         id="all",
     ),
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["TMPDIR"])},
-        [
-            "inherit_env: none (digested: none)",
-            _BASE_LINE,
-            "env keys: none",
-            "passthrough_env: TMPDIR (built in, not digested)",
-        ],
+        [_INHERITS_BASE, "compared with the study: none"],
         id="listed-tmpdir-is-redundant",
     ),
     pytest.param(
         {"env": {"TMPDIR": "/scratch"}},
-        [
-            "inherit_env: none (digested: none)",
-            _BASE_LINE,
-            "env keys: TMPDIR",
-            "passthrough_env: TMPDIR (built in, not digested)",
-        ],
+        [_INHERITS_BASE.replace(" TMPDIR,", ""), "compared with the study: none"],
         id="configured-tmpdir-stays-passthrough",
     ),
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["HF_TOKEN"]), "env": {"TMPDIR": "/s"}},
         [
-            "inherit_env: none (digested: none)",
-            _BASE_LINE,
-            "env keys: TMPDIR",
-            "passthrough_env: HF_TOKEN and built-in TMPDIR (not digested)",
+            f"{_INHERITS_BASE.replace(' TMPDIR,', '')}, HF_TOKEN",
+            "compared with the study: none",
         ],
         id="configured-tmpdir-beside-a-listed-token",
     ),
@@ -294,12 +250,9 @@ def test_validate_and_dry_run_disclose_the_trainer_cwd(
     trainer_dir.mkdir()
     execution = ExecutionContext(cwd=str(trainer_dir)) if configured else ExecutionContext()
     expected = (
-        [str(trainer_dir.resolve()), "execution.cwd; part of the study identity"]
+        str(trainer_dir.resolve())
         if configured
-        else [
-            "follows the directory phasesweep runs from (the catalog cwd under MCP) and is part "
-            "of the study identity; set execution.cwd to pin it"
-        ]
+        else "the directory phasesweep runs from; compared with the study"
     )
     experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1, execution=execution)
     config = tmp_path / "experiment.yaml"
@@ -310,7 +263,7 @@ def test_validate_and_dry_run_disclose_the_trainer_cwd(
         run_experiment(experiment, dry_run=True)
 
     for text in (result.output, plan_text(caplog)):
-        assert _row_lines(text, "trainer cwd", len(expected)) == expected
+        assert _row_lines(text, "trainer cwd", 1)[0] == expected
         assert _row_lines(text, "artifact root", 1)[0] == str(_experiment_dir(experiment))
 
 
@@ -686,7 +639,7 @@ def test_an_unknown_key_names_the_documented_key_it_resembles(
     place: tuple[str | int, ...],
     closest: str,
 ) -> None:
-    """A key at the wrong level or misspelt is refused with the documented key and its explain command."""
+    """A key at the wrong level or misspelt is refused with the documented key it resembles."""
 
     def misplace(data: dict) -> None:
         target = data
@@ -701,10 +654,8 @@ def test_an_unknown_key_names_the_documented_key_it_resembles(
     assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
     lines = capsys.readouterr().err.rstrip().splitlines()
     location = ".".join(str(part) for part in place)
-    assert lines[-2].endswith(f"{location}: Extra inputs are not permitted; closest key: {closest}")
-    command = lines[-1].removeprefix("see: `phasesweep ").removesuffix("`")
-    assert command != lines[-1]
-    assert f"\n{closest}: " in "\n" + invoke_cli(shlex.split(command)).output
+    assert lines[-1].endswith(f"{location}: unknown key; closest: {closest}")
+    assert f"\n{closest}: " in "\n" + invoke_cli(["explain", closest]).output
 
 
 def test_an_unknown_key_that_resembles_no_documented_key_gets_no_suggestion(
@@ -712,7 +663,7 @@ def test_an_unknown_key_that_resembles_no_documented_key_gets_no_suggestion(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A key that only shares its parent with documented keys keeps the parent's hint."""
+    """A key that only shares its parent with documented keys is refused by its place alone."""
 
     def unknown(data: dict) -> None:
         data["phases"][0]["zebra"] = 1
@@ -723,8 +674,7 @@ def test_an_unknown_key_that_resembles_no_documented_key_gets_no_suggestion(
 
     assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
     lines = capsys.readouterr().err.rstrip().splitlines()
-    assert lines[-2].endswith("phases.0.zebra: Extra inputs are not permitted")
-    assert lines[-1] == "see: `phasesweep explain phases`"
+    assert lines[-1].endswith("phases.0.zebra: unknown key")
 
 
 def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:

@@ -65,7 +65,7 @@ def test_the_longest_experiment_name_still_fits_its_lock_file_names(tmp_path: Pa
     """Config load refuses an experiment name whose lock file name would exceed a 255-byte filename."""
     longest = make_experiment(experiment="e" * 215, persistent=tmp_path)
     assert max(len(path.name) for path in _run_lock_paths(longest)) == 255
-    with pytest.raises(ValidationError, match="use at most 215"):
+    with pytest.raises(ValidationError, match="name is 216 characters; the limit is 215"):
         make_experiment(experiment="e" * 216, persistent=tmp_path)
 
 

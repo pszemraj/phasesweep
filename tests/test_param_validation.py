@@ -48,13 +48,13 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             "log_float",
             {"lr": {"type": "float", "low": 1e-5, "high": 1e-2, "log": True}},
             1,
-            "search_space.lr: the grid sampler cannot enumerate log: true",
+            "search_space.lr: the grid sampler does not take log: true",
         ),
         (
             "log_int",
             {"n": {"type": "int", "low": 1, "high": 1024, "log": True}},
             1,
-            "search_space.n: the grid sampler cannot enumerate log: true",
+            "search_space.n: the grid sampler does not take log: true",
         ),
         (
             "float_no_step",
@@ -66,19 +66,19 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             "rounded_below_low",
             {"eps": {"type": "float", "low": 1.0e-13, "high": 1.1e-12, "step": 1.0e-12}},
             2,
-            "rounding the grid points to 12 decimal places breaks",
+            "grid points round to 12 decimal places, which breaks",
         ),
         (
             "rounded_above_high",
             {"eps": {"type": "float", "low": 6.0e-13, "high": 1.6e-12, "step": 1.0e-12}},
             2,
-            "rounding the grid points to 12 decimal places breaks",
+            "grid points round to 12 decimal places, which breaks",
         ),
         (
             "collapsed_rounding",
             {"x": {"type": "float", "low": 0.0, "high": 1.0e-12, "step": 1.0e-13}},
             11,
-            "rounding the grid points to 12 decimal places breaks",
+            "grid points round to 12 decimal places, which breaks",
         ),
         (
             "partial_matrix",
@@ -126,7 +126,7 @@ def test_grid_rejects_oversized_cardinality_before_materializing_values(
     search_space: dict[str, IntParam | FloatParam | CategoricalParam],
 ) -> None:
     """Grid validation bounds ranges and products before expanding values."""
-    with pytest.raises(ValidationError, match="combinations, above the limit of 4,096"):
+    with pytest.raises(ValidationError, match="combinations; the limit is 4,096"):
         make_experiment(
             phases=[
                 Phase(

@@ -90,7 +90,7 @@ def test_non_journal_storage_is_refused_at_config_load(tmp_path: Path, storage: 
     with pytest.raises(ValidationError) as excinfo:
         load_experiment(path)
 
-    message = str(excinfo.value)
-    assert "storage must be null, auto, or a journal:/// URL" in message
-    assert repr(storage) in message
-    assert "see: `phasesweep explain storage`" in describe_validation_error(excinfo.value)
+    assert describe_validation_error(excinfo.value) == (
+        f"storage: must be null, auto or a journal:/// URL; got {storage!r}.\n"
+        "see: `phasesweep explain storage`"
+    )

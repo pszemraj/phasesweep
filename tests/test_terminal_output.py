@@ -66,15 +66,10 @@ _STARTER_DRY_RUN_AT_80 = [
     f"{_PAD}read by json_envelope: path result.json,",
     f"{_PAD}objective_name eval_loss, split validation, policy synthetic,",
     f"{_PAD}checkpoint toy_formula, expected_step 100, evaluation_axis step",
-    f"{_PAD}evaluation_point check: supported (axis 'step' from the",
-    f"{_PAD}envelope; any other axis from evaluation.progress)",
-    "  environment    inherit_env: none (digested: none)",
-    f"{_PAD}base: PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ (inherited",
-    f"{_PAD}when set, not digested)",
-    f"{_PAD}env keys: none",
-    f"{_PAD}passthrough_env: TMPDIR (built in, not digested)",
+    f"{_PAD}evaluation_point check: axis 'step'",
+    "  environment    inherits PATH, HOME, LANG, LC_ALL, TMPDIR, USER, LOGNAME, TZ",
+    f"{_PAD}compared with the study: none",
     "  trainer cwd TMP",
-    f"{_PAD}execution.cwd; part of the study identity",
     "  artifact root TMP/runs/phasesweep_starter",
     "  code state     not recorded: the trainer cwd is not in a git work tree",
     "  storage TMP/runs/phasesweep_starter/study.journal",
@@ -87,14 +82,11 @@ _STARTER_DRY_RUN_AT_80 = [
     "    phase          trials  sampler  at a time  gpu   inherits",
     "    depth               2  grid     1          none",
     "      searches model.n_layers: 6, 8",
-    "      grid order: configurations are shuffled by seed 0 (sampler.seed unset),",
-    "      not listed choice order.",
+    "      grid order: shuffled, not as listed",
     "      comment: Compare two model depths before tuning the learning rate.",
     "    learning_rate       2  grid     1          none  depth",
     "      searches optimizer.lr: 0.0001, 0.0003",
-    "      grid order: the inherited configuration first, if the grid has it, then",
-    "      the others shuffled by seed 0 (sampler.seed unset), not listed choice",
-    "      order.",
+    "      grid order: shuffled, not as listed",
     "      comment: Keep the winning depth fixed and compare two learning rates.",
     "",
     "    every phase is resumable, reproducible",
@@ -227,7 +219,7 @@ def test_validate_wraps_its_rows_under_their_labels_without_dict_syntax(
         assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 0
 
     lines = _paths_beside_labels(stdout.text, str(tmp_path.resolve()))
-    assert lines[:11] == [
+    assert lines[:10] == [
         "phasesweep validate  phasesweep_starter",
         "",
         "OK: the config is valid and nothing was launched.",
@@ -237,8 +229,7 @@ def test_validate_wraps_its_rows_under_their_labels_without_dict_syntax(
         "                 objective_name eval_loss, split validation,",
         "                 policy synthetic, checkpoint toy_formula,",
         "                 expected_step 100, evaluation_axis step",
-        "                 evaluation_point check: supported (axis",
-        "                 'step' from the envelope; any other axis",
+        "                 evaluation_point check: axis 'step'",
     ]
     assert "{" not in "\n".join(lines)
     # Everything fits once the temporary directory is shortened; only paths and the pasted
@@ -459,7 +450,7 @@ def test_a_config_error_wraps_under_its_label_on_a_terminal_and_not_when_redirec
 ) -> None:
     """Each line of the error wraps to stderr's width on a terminal; redirected, the message is as raised."""
     monkeypatch.chdir(tmp_path)
-    Path("c.yaml").write_text("an_unknown_top_level_key_with_a_long_name: 1\n", encoding="utf-8")
+    Path("c.yaml").write_text("storage: sqlite:///x.db\n", encoding="utf-8")
     assert invoke_cli_boundary(["validate", "c.yaml"], monkeypatch) == 2
     redirected = capsys.readouterr().err
     assert redirected.startswith("phasesweep: c.yaml: ")

@@ -117,7 +117,7 @@ def describe_yaml_error(exc: yaml.YAMLError, text: str) -> str:
 
     :param yaml.YAMLError exc: Failure raised by :func:`load_yaml_document`.
     :param str text: The document that failed, which places an unprintable character.
-    :return str: ``context (line L, column C): problem (line L, column C)``, with quoting advice for an unquoted ``': '``; an unprintable character as its code and position; any other failure, which quotes no source line, keeps its own text.
+    :return str: ``context (line L, column C): problem (line L, column C)``; an unprintable character as its code and position; any other failure, which quotes no source line, keeps its own text.
     """
     if isinstance(exc, yaml.reader.ReaderError):
         # PyYAML stores the offending code point as an int for text input.
@@ -140,12 +140,7 @@ def describe_yaml_error(exc: yaml.YAMLError, text: str) -> str:
         parts.append(f"{exc.context} ({context_at})" if shown else exc.context)
     if exc.problem:
         parts.append(exc.problem if problem_at is None else f"{exc.problem} ({problem_at})")
-    hint = (
-        ". Quote text values containing ': ' with single or double quotes."
-        if exc.problem == "mapping values are not allowed here"
-        else ""
-    )
-    return ": ".join(parts) + hint
+    return ": ".join(parts)
 
 
 def _yaml_position(mark: yaml.Mark) -> str:
@@ -179,28 +174,27 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
     """Render one ``location: message`` line per error, without library URLs.
 
     :param ValidationError exc: Model validation failure.
-    :param bool hints: Append a backticked ``phasesweep explain KEY`` command for the first three distinct documented config keys, and name the closest documented key for an unknown one; only an :class:`Experiment` failure has such keys.
-    :return str: The error lines, then any hint lines.
+    :param bool hints: Name the closest documented key for an unknown one, and append a backticked ``phasesweep explain KEY`` command for the first documented key with an error; only an :class:`Experiment` failure has such keys.
+    :return str: The error lines, then any hint line.
     """
     lines: list[str] = []
-    paths: list[str] = []
+    see: str | None = None
     for error in exc.errors(include_url=False):
         location = ".".join(str(part) for part in error["loc"])
         message = error["msg"].removeprefix("Value error, ")
         if error["type"] == "finite_number":
             message = f"must be finite; got {error['input']!r}"
-        path = loc_to_path(error["loc"]) if hints else None
-        if hints and error["type"] == "extra_forbidden":
+        if error["type"] == "extra_forbidden":
             # An unknown key is usually a documented one written at the wrong level or misspelt,
             # and its parent's entry does not say where it belongs.
-            suggestion = closest_for_unknown(error["loc"])
-            if suggestion is not None:
-                message = f"{message}; closest key: {suggestion}"
-                path = suggestion
+            suggestion = closest_for_unknown(error["loc"]) if hints else None
+            message = "unknown key" + (f"; closest: {suggestion}" if suggestion else "")
+        elif hints and see is None:
+            see = loc_to_path(error["loc"])
         lines.append(f"{location}: {message}" if location else message)
-        if path is not None and path not in paths:
-            paths.append(path)
-    return "\n".join([*lines, *(f"see: `{command_line('explain', path)}`" for path in paths[:3])])
+    if see is not None:
+        lines.append(f"see: `{command_line('explain', see)}`")
+    return "\n".join(lines)
 
 
 def load_experiment_bytes(

@@ -1121,13 +1121,13 @@ def _read_status(
     published_generation_id = selection.published_id
     represented_generation_id = selection.latest_id if latest else published_generation_id
     if generation_id is not None:
-        represented_generation_id = _validate_safe_name("generation", generation_id)
+        represented_generation_id = _validate_safe_name(generation_id)
 
     trial_scope_generation_id = (
         represented_generation_id if generation_id is not None or latest else current_generation_id
     )
     if trial_generation_id is not None:
-        trial_scope_generation_id = _validate_safe_name("generation", trial_generation_id)
+        trial_scope_generation_id = _validate_safe_name(trial_generation_id)
 
     is_published = (
         represented_generation_id is not None

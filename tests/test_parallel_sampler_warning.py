@@ -1,4 +1,4 @@
-"""Explicit reproducibility guidance for adaptive samplers with parallel workers."""
+"""The warning that parallel workers make adaptive samplers' draws irreproducible."""
 
 from __future__ import annotations
 
@@ -21,11 +21,8 @@ def test_adaptive_sampler_parallelism_warns_about_completion_order(
         search_space={"x": FloatParam(type="float", low=0.1, high=1.0)},
     )
 
-    warnings = " ".join(sampler_warnings(phase)).lower()
-
-    if n_jobs > 1:
-        assert "completion order" in warnings
-        assert "not reproducible" in warnings
-        assert "n_jobs: 1" in warnings
-    else:
-        assert "completion order" not in warnings
+    warning = (
+        f"phases[adaptive]: parallel {sampler_type} draws depend on completion order, so they are "
+        "not reproducible."
+    )
+    assert sampler_warnings(phase) == ([warning] if n_jobs > 1 else [])

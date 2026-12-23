@@ -100,7 +100,7 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     phase = data.get("phase")
     if not isinstance(phase, str) or not phase:
         raise ValueError("invalid winner_source phase")
-    _validate_safe_name("winner_source phase", phase)
+    _validate_safe_name(phase)
     if phase != expected_phase:
         raise ValueError(f"winner_source names phase {phase!r}, expected {expected_phase!r}")
     trial_number = data["trial_number"]

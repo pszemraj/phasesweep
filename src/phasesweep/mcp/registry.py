@@ -137,7 +137,7 @@ class _Entry(_CatalogModel):
             would be longer than a run id may be, or it ends like a minted run id.
         """
         limit = _MAX_RUN_ID_LENGTH - len(RunStore.new_run_id(""))
-        if len(_validate_safe_name("catalog id", value)) > limit:
+        if len(_validate_safe_name(value)) > limit:
             raise ValueError(
                 f"catalog id {value!r} has {len(value)} characters, but at most {limit} fit in "
                 "the run ids minted from it; shorten the id"

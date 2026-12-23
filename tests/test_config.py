@@ -231,7 +231,7 @@ def test_diamond_carrying_one_sampled_origin_is_valid_and_reaches_the_child() ->
                 Phase(name="right", n_trials=1, fixed_overrides={"lr": 2e-4}),
                 Phase(name="join", n_trials=1, inherits=["left", "right"]),
             ],
-            "with different origins",
+            r"phases\[join\] inherits 'lr' from 'left' and 'right', which each set it\.",
             id="unresolved-origins",
         ),
         pytest.param(
@@ -248,7 +248,7 @@ def test_diamond_carrying_one_sampled_origin_is_valid_and_reaches_the_child() ->
                     search_space={"lr": {"type": "float", "low": 1e-5, "high": 1e-3}},
                 ),
             ],
-            "re-samples lr",
+            r"phases\[child\]\.search_space samples again what .* sampled: lr from 'base'\.",
             id="inherited-resampling",
         ),
         pytest.param(
@@ -271,8 +271,8 @@ def test_diamond_carrying_one_sampled_origin_is_valid_and_reaches_the_child() ->
                     search_space={"n_layers": {"type": "categorical", "choices": [12, 16]}},
                 ),
             ],
-            r"phases\[reg\]\.search_space re-samples n_layers from 'arch', which an inherited "
-            r"phase already sampled; remove the key from search_space or drop the inherit\.",
+            r"phases\[reg\]\.search_space samples again what an inherited phase sampled: "
+            r"n_layers from 'arch'\.",
             id="transitive-resampling",
         ),
     ],
@@ -347,13 +347,11 @@ def test_env_rejects_per_attempt_variables(env: dict[str, str]) -> None:
         make_experiment(env=env)
     message = str(caught.value)
     assert all(name in message for name in env)
-    assert "PhaseSweep sets" in message
-    assert "every attempt" in message
-    assert "remove them" in message
+    assert "which PhaseSweep sets for every attempt" in message
 
 
 def test_execution_rejects_ambiguous_environment_classification() -> None:
-    with pytest.raises(ValidationError, match=r"both list \['HF_TOKEN'\]; keep each name in one"):
+    with pytest.raises(ValidationError, match=r"passthrough_env both list \['HF_TOKEN'\]"):
         ExecutionContext(inherit_env=["HF_TOKEN"], passthrough_env=["HF_TOKEN"])
 
 
@@ -540,16 +538,16 @@ def _sampler_policy_experiment(
 
 
 @pytest.mark.parametrize(
-    ("sampler", "message"),
+    ("sampler", "kind"),
     [
-        pytest.param(None, "sampler.type tpe needs on persistent", id="default_tpe_unseeded"),
-        pytest.param({"type": "tpe"}, "sampler.type tpe needs on persistent", id="tpe_unseeded"),
-        pytest.param({"type": "cmaes"}, "type cmaes needs on persistent", id="cmaes_unseeded"),
-        pytest.param({"type": "random"}, "type random needs on persistent", id="random_unseeded"),
+        pytest.param(None, "tpe", id="default_tpe_unseeded"),
+        pytest.param({"type": "tpe"}, "tpe", id="tpe_unseeded"),
+        pytest.param({"type": "cmaes"}, "cmaes", id="cmaes_unseeded"),
+        pytest.param({"type": "random"}, "random", id="random_unseeded"),
     ],
 )
 def test_persistent_storage_rejects_unseeded_samplers(
-    tmp_path: Path, sampler: JsonObject | None, message: str
+    tmp_path: Path, sampler: JsonObject | None, kind: str
 ) -> None:
     """Persistent storage refuses an unseeded stochastic sampler at config load.
 
@@ -557,9 +555,11 @@ def test_persistent_storage_rejects_unseeded_samplers(
     a durable study resume and grow without drawing a configuration twice.
     """
     storage = f"journal:///{tmp_path}/phases.journal"
-    with pytest.raises(ValueError, match=message) as excinfo:
+    with pytest.raises(
+        ValueError,
+        match=rf"phases\[lr\]\.sampler\.type {kind} needs sampler\.seed on persistent storage\.",
+    ):
         _sampler_policy_experiment(storage=storage, sampler=sampler)
-    assert "phases[lr].sampler.seed is unset" in str(excinfo.value)
 
 
 _LOG_EXTRACTOR: JsonObject = {"type": "log_regex", "pattern": r"m=(?P<value>[0-9.]+)"}
@@ -592,7 +592,8 @@ def test_observe_names_are_distinct_from_metric_and_constraints() -> None:
         )
 
     for clash in (("loss",), ("memory",), ("peak", "peak")):
-        with pytest.raises(ValidationError, match="Metric, constraint and observe names"):
+        named = f"two of metric, constraints and observe are named '{clash[-1]}'"
+        with pytest.raises(ValidationError, match=named):
             build(*clash)
     assert [o.name for o in build("peak", "temperature").observe] == ["peak", "temperature"]
     assert make_experiment().observe == []
@@ -619,20 +620,17 @@ def _repeats_phase(name: str = "p", **fields: JsonValue) -> Phase:
     [
         pytest.param(
             {"sampler": {"type": "grid"}, "n_trials": 3},
-            r"phases\[p\]\.n_trials=3 is below the grid size 6 \(2 configurations x 3 repeats\); "
-            r"a grid with repeats runs every cell, so set n_trials: 6\.",
+            r"phases\[p\]\.n_trials=3 is below the grid size 6 \(2 configurations x 3 repeats\)\.",
             id="grid-short",
         ),
         pytest.param(
             {"n_trials": 2},
-            r"phases\[p\]\.n_trials=2 must be at least the 3 repeats.values, because "
-            r"seeded random runs each configuration once per value\.",
+            r"phases\[p\]\.n_trials=2 is below the 3 repeats\.values\.",
             id="random-short",
         ),
         pytest.param(
             {"sampler": {"type": "grid"}, "search_space": {}, "n_trials": 2},
-            r"phases\[p\]\.n_trials=2 is below the grid size 3 \(1 configuration x 3 repeats\); "
-            r"a grid with repeats runs every cell, so set n_trials: 3\.",
+            r"phases\[p\]\.n_trials=2 is below the grid size 3 \(1 configuration x 3 repeats\)\.",
             id="empty-space",
         ),
         pytest.param(
@@ -654,7 +652,7 @@ def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
         Phase(name="a", n_trials=1, fixed_overrides={"data.shard": 1}),
         Phase(name="b", n_trials=1, fixed_overrides={"data.shard": 2}),
     ]
-    with pytest.raises(ValidationError, match="with different origins"):
+    with pytest.raises(ValidationError, match="'data.shard' from 'a' and 'b', which each set it"):
         make_experiment(phases=[*parents, Phase(name="c", n_trials=1, inherits=["a", "b"])])
     repeats: JsonObject = {"key": "data.shard", "values": [0, 1, 2]}
     child = _repeats_phase("c", inherits=["a", "b"], repeats=repeats)
@@ -667,7 +665,7 @@ def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
     winning: JsonObject = {"lr": 0.2, "data.shard": 1}
     assert trial_overrides(repeated, layer, winning) == winning
     assert winner_overrides(repeated, layer, repeated.fixed_overrides, winning) == {"lr": 0.2}
-    with pytest.raises(ValidationError, match="keys that are dotted prefixes of each other"):
+    with pytest.raises(ValidationError, match=r"phases\[d\] has keys inside one another: 'data'"):
         make_experiment(
             phases=[*parents, grandchild.model_copy(update={"inherits": ["a"]})],
         )
@@ -684,13 +682,12 @@ def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
         "model.random_state",
     ],
 )
-def test_seed_search_keys_say_how_to_fix_the_seed(key: str) -> None:
+def test_seed_keys_cannot_be_searched(key: str) -> None:
     with pytest.raises(ValidationError) as excinfo:
         Phase(name="p", n_trials=2, search_space={key: {"type": "int", "low": 0, "high": 9}})
-    assert (
-        f"search_space key '{key}' is a seed, and a searched seed lets noise win; "
-        "fix it in fixed_overrides or trainer_config, or use repeats."
-    ) in str(excinfo.value)
+    assert f"search_space key '{key}' is a seed, and a searched seed lets noise win." in str(
+        excinfo.value
+    )
     assert Phase(
         name="p", n_trials=2, search_space={"seedling": {"type": "int", "low": 0, "high": 9}}
     )

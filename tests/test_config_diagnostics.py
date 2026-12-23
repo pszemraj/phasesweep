@@ -1,4 +1,4 @@
-"""YAML parse errors identify their source file and explain how to fix them."""
+"""YAML parse errors identify their source file and the place in it."""
 
 from pathlib import Path
 
@@ -8,8 +8,8 @@ from phasesweep import load_experiment
 from phasesweep.config.io import ConfigError
 
 
-def test_yaml_error_names_the_file_and_explains_colon_text(tmp_path: Path) -> None:
-    """A malformed free-text comment shows the real source and quoting advice."""
+def test_yaml_error_names_the_file_and_line_of_colon_text(tmp_path: Path) -> None:
+    """An unquoted colon in a free-text comment is placed in the real source."""
     path = tmp_path / "broken.yaml"
     path.write_text(
         "experiment: demo\nphases:\n  - name: p\n    comment: text: with colon\n", encoding="utf-8"
@@ -18,11 +18,7 @@ def test_yaml_error_names_the_file_and_explains_colon_text(tmp_path: Path) -> No
     with pytest.raises(ConfigError) as caught:
         load_experiment(path)
 
-    message = str(caught.value)
-    assert str(path) in message
-    assert "<unicode string>" not in message
-    assert "line 4" in message
-    assert "quote" in message.lower()
+    assert str(caught.value) == f"{path}: mapping values are not allowed here (line 4, column 18)"
 
 
 def test_yaml_error_gives_positions_but_never_the_source_lines(tmp_path: Path) -> None:

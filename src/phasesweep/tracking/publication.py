@@ -1725,7 +1725,7 @@ def sync_tracking(
     from phasesweep.tracking.mlflow import require_mlflow_sdk
 
     if generation_id is not None:
-        _validate_safe_name("generation", generation_id)
+        _validate_safe_name(generation_id)
     require_mlflow_block(experiment)
     require_mlflow_sdk()
     with signal_handler_scope(), _experiment_lock(experiment):

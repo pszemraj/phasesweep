@@ -272,9 +272,7 @@ def run_experiment(
         )
     require_supported_runtime()
 
-    requested_generation_id = (
-        None if generation_id is None else _validate_safe_name("generation", generation_id)
-    )
+    requested_generation_id = None if generation_id is None else _validate_safe_name(generation_id)
     if (
         experiment.mlflow is not None
         and requested_generation_id is not None

@@ -479,8 +479,8 @@ def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
     refusal = err.index("phasesweep: nvidia-smi reported no GPU indices to validate ['7']")
     assert err.index(_LEDGER_REFUSED) < refusal
     assert err.count(_LEDGER_REFUSED) == 1
-    assert err.index("argparse renders booleans") < refusal
-    assert err.count("argparse renders booleans") == 1
+    assert err.index("argparse passes booleans") < refusal
+    assert err.count("argparse passes booleans") == 1
     assert "first   warning: recorded trials could not be read" in err
     assert "total  would launch" not in err
     assert not workdir.exists()

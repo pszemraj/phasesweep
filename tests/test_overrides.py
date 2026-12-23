@@ -64,7 +64,7 @@ def test_yaml_file_base_leaf_is_checked_only_as_composed() -> None:
     make_experiment(
         override_format="yaml_file", trial_command=command, trainer_config=base, phases=[replaced]
     )
-    with pytest.raises(ValidationError, match=r"phases\[p\]: the trainer input cannot be built"):
+    with pytest.raises(ValidationError, match=r"phases\[p\]: trainer_config\.when "):
         make_experiment(
             override_format="yaml_file",
             trial_command=command,

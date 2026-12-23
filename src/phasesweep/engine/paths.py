@@ -105,7 +105,7 @@ def _parse_trial_dir_reference(value: object, *, label: str) -> str:
     parts = value.split("/") if isinstance(value, str) else []
     try:
         phase, name = parts
-        _validate_safe_name("phase", phase)
+        _validate_safe_name(phase)
         _parse_trial_dir_name(name)
     except ValueError as exc:
         raise ValueError(

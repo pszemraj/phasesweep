@@ -246,11 +246,7 @@ def test_inspection_returns_the_sampler_warning_of_a_phase_inside_its_startup_tr
         tmp_path, n_trials=2, sampler=Sampler(type="tpe", seed=0), gpu_policy="none"
     )
 
-    assert warnings == [
-        "Phase 'p': tpe with n_trials=2 <= n_startup_trials=10 samples every trial at random; "
-        "set sampler.n_startup_trials below n_trials so TPE adapts, or, before the first trial, "
-        "use sampler type random with a seed."
-    ]
+    assert warnings == ["phases[p]: all 2 tpe trials are random, because n_startup_trials is 10."]
 
 
 def test_inspection_names_a_grid_that_trains_its_parents_result_again_and_no_value(

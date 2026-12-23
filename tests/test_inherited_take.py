@@ -651,9 +651,9 @@ def test_an_inherited_float_matches_its_stepped_draw(
     assert f"would launch {expected - count_launches(launches)} trials" in total
     if draw is None:
         assert "would take" not in caplog.text
-        assert f"does not contain {baseline}" in caplog.text
+        assert f"leaves out {baseline}" in caplog.text
     else:
-        assert "does not contain" not in caplog.text
+        assert "leaves out" not in caplog.text
     winners = run_experiment(experiment)
     assert count_launches(launches) == expected
     assert float(launches.read_text().splitlines()[0].split()[1]) == baseline

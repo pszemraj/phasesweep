@@ -6,9 +6,8 @@ import importlib
 import math
 import re
 from collections.abc import Mapping
-from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeAlias
 
 from pydantic import AfterValidator, Field, SkipValidation, model_validator
 
@@ -53,9 +52,7 @@ def _step_count(low: float, high: float, step: float) -> int:
     :return int: Number of steps between the bounds.
     """
     if (steps := lattice_steps(high, low, step)) is None:
-        raise ValueError(
-            f"step {step} does not divide high - low ({high} - {low}); choose a step that does."
-        )
+        raise ValueError(f"step {step} does not divide high - low ({high} - {low}).")
     return steps
 
 
@@ -80,9 +77,7 @@ class _RangeParam(_Frozen):
             raise ValueError(f"log: true needs low > 0; got low={self.low}.")
         if self.step is not None:
             if self.log and self.step != type(self).model_fields["step"].default:
-                raise ValueError(
-                    f"log: true cannot be combined with step {self.step}; remove step."
-                )
+                raise ValueError(f"log: true cannot be combined with step {self.step}.")
             _step_count(self.low, self.high, self.step)
         return self
 
@@ -132,16 +127,16 @@ def _check_choices(choices: list[StrictJsonScalar]) -> list[StrictJsonScalar]:
     for index, choice in enumerate(choices):
         if not isinstance(choice, str | int | float | None):
             raise ValueError(
-                f"element {index} is a {type(choice).__name__}; use null, a boolean, an "
-                "integer, a finite float or a string."
+                f"element {index} is a {type(choice).__name__}, not null, a boolean, an "
+                "integer, a float or a string."
             )
         if isinstance(choice, float) and not math.isfinite(choice):
-            raise ValueError(f"element {index} is {choice!r}; use a finite float.")
+            raise ValueError(f"element {index} is {choice!r}, not a finite float.")
         earlier = next((i for i in range(index) if choices[i] == choice), None)
         if earlier is not None:
             raise ValueError(
                 f"elements {earlier} ({choices[earlier]!r}) and {index} ({choice!r}) are equal "
-                "under Python equality; remove one."
+                "in Python."
             )
     return choices
 
@@ -229,15 +224,9 @@ def respelled_number(param: SearchParam, value: object) -> int | float | None:
 class Repeats(_Frozen):
     """Run every configuration once per repeat value and rank it by a reducer over them."""
 
-    key: str = Field(description="Override key that receives each repeat value, such as seed.")
-    values: OptunaChoices = Field(
-        min_length=2,
-        description="Repeat values, at least two; every configuration runs once per value.",
-    )
-    reduce: Literal["mean", "median"] = Field(
-        default="mean",
-        description="How a configuration's member metrics combine into the value it ranks by.",
-    )
+    key: str
+    values: OptunaChoices = Field(min_length=2)
+    reduce: Literal["mean", "median"] = "mean"
 
 
 def sampler_search_space(
@@ -260,15 +249,7 @@ class Sampler(_Frozen):
 
     type: Literal["tpe", "random", "grid", "cmaes"] = "tpe"
     seed: ConfigInt | None = Field(default=None, ge=0, le=2**32 - 1)
-    n_startup_trials: ConfigInt = Field(
-        default=10,
-        ge=0,
-        description=(
-            "Number of random trials TPE runs before it starts fitting its "
-            "surrogate model. Applies only to sampler.type 'tpe'; other "
-            "sampler types never read it and must leave it at the default."
-        ),
-    )
+    n_startup_trials: ConfigInt = Field(default=10, ge=0)
 
     @model_validator(mode="after")
     def _validate_n_startup_trials_applies(self) -> Sampler:
@@ -280,8 +261,7 @@ class Sampler(_Frozen):
         default = Sampler.model_fields["n_startup_trials"].default
         if self.type != "tpe" and self.n_startup_trials != default:
             raise ValueError(
-                f"n_startup_trials={self.n_startup_trials} applies only to type tpe, not "
-                f"{self.type}; remove it."
+                f"n_startup_trials={self.n_startup_trials} applies only to type tpe, not {self.type}."
             )
         return self
 
@@ -326,20 +306,18 @@ def sampler_warnings(phase: Phase) -> list[str]:
         distinct = drawn_cells(phase, retried=0)
         if distinct is not None and phase.n_trials > distinct:
             warnings.append(
-                f"Phase {phase.name!r}: n_trials={phase.n_trials} is above its "
+                f"phases[{phase.name}].n_trials={phase.n_trials} is above its "
                 f"{plural(distinct, 'distinct trial')}; the extra trials only retry failures."
             )
     if sampler.type == "tpe" and draws and phase.n_trials <= sampler.n_startup_trials:
         warnings.append(
-            f"Phase {phase.name!r}: tpe with n_trials={phase.n_trials} <= "
-            f"n_startup_trials={sampler.n_startup_trials} samples every trial at random; set "
-            "sampler.n_startup_trials below n_trials so TPE adapts, or, before the first trial, "
-            "use sampler type random with a seed."
+            f"phases[{phase.name}]: all {phase.n_trials} tpe trials are random, because "
+            f"n_startup_trials is {sampler.n_startup_trials}."
         )
     if sampler.type in ("tpe", "cmaes") and draws and phase.n_jobs > 1:
         warnings.append(
-            f"Phase {phase.name!r}: parallel {sampler.type} suggestions depend on trial "
-            "completion order, so they are not reproducible; use n_jobs: 1 with sampler.seed."
+            f"phases[{phase.name}]: parallel {sampler.type} draws depend on completion order, so "
+            "they are not reproducible."
         )
     repeats = phase.repeats
     if (
@@ -351,57 +329,32 @@ def sampler_warnings(phase: Phase) -> list[str]:
     ):
         count = len(repeats.values)
         warnings.append(
-            f"Phase {phase.name!r}: max_consecutive_failures={phase.max_consecutive_failures} "
-            f"<= {count} repeats.values, so one failing configuration can abort the phase by "
-            f"itself. Set max_consecutive_failures above {count}."
+            f"phases[{phase.name}].max_consecutive_failures={phase.max_consecutive_failures} is "
+            f"not above its {count} repeats.values, so one failing configuration can abort the "
+            "phase."
         )
     return warnings
 
 
 _MAX_REPORTED_CHOICES = 6
-_EXPONENT_LITERAL = re.compile(r"([+-]?\d+)(?:\.(\d*))?e([+-]?)(\d+)")
-_MAX_DECIMAL_SPELLING_CHARS = 24
+_EXPONENT_LITERAL = re.compile(r"([+-]?\d+)(?:\.(\d*))?e([+-]?)(\d+)", re.IGNORECASE)
 
 
-def _is_numeric_string(choice: object) -> TypeGuard[str]:
-    """Say whether a categorical choice is a string that Python reads as a finite float.
+def exponent_spelling(value: object) -> str | None:
+    """Spell a string such as ``1e-4``, which PyYAML's YAML 1.1 loads as text, as the YAML number it looks like.
 
-    :param object choice: One configured categorical choice.
-    :return TypeGuard[str]: ``True`` for a string such as ``"1e-4"``.
+    :param object value: One configured value.
+    :return str | None: The number with a decimal point and a signed exponent, or ``None`` for any other value.
     """
-    if not isinstance(choice, str):
-        return False
-    try:
-        return math.isfinite(float(choice))
-    except ValueError:
-        return False
-
-
-def _numeric_spellings(text: str) -> str:
-    """Spell a numeric string as the YAML 1.1 numbers that mean it.
-
-    :param str text: A string for which :func:`_is_numeric_string` holds.
-    :return str: The decimal-point-and-signed-exponent form, with a short plain decimal when one exists, or the number unquoted.
-    """
-    stripped = text.strip()
-    match = _EXPONENT_LITERAL.fullmatch(stripped.lower())
+    match = _EXPONENT_LITERAL.fullmatch(value) if isinstance(value, str) else None
     if match is None:
-        return f"{stripped} without quotes"
+        return None
     whole, fraction, sign, exponent = match.groups()
-    spellings = [f"{whole}.{fraction or '0'}e{sign or '+'}{exponent}"]
-    try:
-        number = Decimal(stripped)
-    except InvalidOperation:
-        return spellings[0]
-    if abs(number.adjusted()) <= _MAX_DECIMAL_SPELLING_CHARS:
-        plain = format(number, "f")
-        if len(plain) <= _MAX_DECIMAL_SPELLING_CHARS:
-            spellings.append(plain)
-    return " or ".join(spellings)
+    return f"{whole}.{fraction or '0'}e{sign or '+'}{exponent}"
 
 
 def search_space_warnings(phase: Phase) -> list[str]:
-    """Warn about categorical choices that are numeric-looking strings (PyYAML's YAML 1.1 loads ``1e-4`` as text).
+    """Warn about categorical choices that are numbers written as strings (see :func:`exponent_spelling`).
 
     :param Phase phase: Phase whose search space and repeat values are checked.
     :return list[str]: One warning per categorical axis with such choices.
@@ -410,22 +363,23 @@ def search_space_warnings(phase: Phase) -> list[str]:
     for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
         if not isinstance(param, CategoricalParam):
             continue
-        numeric = [choice for choice in param.choices if _is_numeric_string(choice)]
+        numeric = [
+            (choice, spelling)
+            for choice in param.choices
+            if (spelling := exponent_spelling(choice)) is not None
+        ]
         if not numeric:
             continue
-        shown = [repr(choice) for choice in numeric[:_MAX_REPORTED_CHOICES]]
+        shown = [repr(choice) for choice, _ in numeric[:_MAX_REPORTED_CHOICES]]
         if len(numeric) > _MAX_REPORTED_CHOICES:
             shown.append(f"and {len(numeric) - _MAX_REPORTED_CHOICES} more")
         location = (
             f"phases[{phase.name}].repeats.values"
             if phase.repeats is not None and key == phase.repeats.key
-            else f"Phase {phase.name!r}: search_space {key!r}"
+            else f"phases[{phase.name}].search_space.{key}"
         )
         warnings.append(
-            f"{location} has categorical choices that load as "
-            f"strings, not numbers: {', '.join(shown)} (YAML 1.1 reads an exponent without a "
-            "decimal point and sign as text). Write "
-            f"{numeric[0].strip()} as {_numeric_spellings(numeric[0])}, and the rest likewise."
+            f"{location} holds strings: {', '.join(shown)}; YAML reads {numeric[0][1]} as a number."
         )
     return warnings
 
@@ -530,12 +484,7 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
     if phase.allow_partial_grid and sampler.type != "grid":
         raise ValueError(
             f"phases[{name}].allow_partial_grid: true applies only to sampler.type grid, not "
-            f"{sampler.type}; remove it."
-        )
-    if persistent and phase_draws(phase) and sampler.type != "grid" and sampler.seed is None:
-        raise ValueError(
-            f"phases[{name}].sampler.seed is unset, which sampler.type {sampler.type} needs "
-            "on persistent storage; add an integer seed to the sampler block."
+            f"{sampler.type}."
         )
     repeats = phase.repeats
     if repeats is not None:
@@ -547,41 +496,40 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
                 + (" without a seed." if sampler.type == "random" else ".")
             )
         if phase.allow_partial_grid:
-            raise ValueError(
-                f"phases[{name}].allow_partial_grid and repeats cannot be combined; for a "
-                "subset of configurations use sampler.type random with a seed."
-            )
+            raise ValueError(f"phases[{name}].allow_partial_grid and repeats cannot be combined.")
         if sampler.type == "random" and phase.n_trials < count:
             raise ValueError(
-                f"phases[{name}].n_trials={phase.n_trials} must be at least the {count} "
-                "repeats.values, because seeded random runs each configuration once per value."
+                f"phases[{name}].n_trials={phase.n_trials} is below the {count} repeats.values."
             )
+    if persistent and phase_draws(phase) and sampler.type != "grid" and sampler.seed is None:
+        raise ValueError(
+            f"phases[{name}].sampler.type {sampler.type} needs sampler.seed on persistent storage."
+        )
     if sampler.type == "cmaes":
         categorical = [k for k, p in phase.search_space.items() if isinstance(p, CategoricalParam)]
         if categorical:
             raise ValueError(
                 f"phases[{name}].sampler.type cmaes cannot sample the categorical search_space "
-                f"keys {categorical}; use sampler.type tpe or remove them."
+                f"keys {categorical}."
             )
         try:
             # cmaes ships no type information; importing it by name only proves it imports.
             importlib.import_module("cmaes")
         except ImportError as exc:
             raise ValueError(
-                f"phases[{name}].sampler.type cmaes needs the cmaes package, which is not "
-                "installed; run `pip install cmaes`."
+                f"phases[{name}].sampler.type cmaes needs the cmaes package: pip install cmaes"
             ) from exc
     if sampler.type == "grid" and phase_draws(phase):
         cardinality = grid_cardinality(phase)
         if not phase.allow_partial_grid and phase.n_trials < cardinality:
-            note, remedy = "", "raise n_trials or set allow_partial_grid: true."
-            if repeats is not None:
+            if repeats is None:
+                tail = ", and allow_partial_grid is false"
+            else:
                 count = len(repeats.values)
-                note = f" ({plural(cardinality // count, 'configuration')} x {count} repeats)"
-                remedy = f"a grid with repeats runs every cell, so set n_trials: {cardinality}."
+                tail = f" ({plural(cardinality // count, 'configuration')} x {count} repeats)"
             raise ValueError(
                 f"phases[{name}].n_trials={phase.n_trials} is below the grid size "
-                f"{cardinality}{note}; {remedy}"
+                f"{cardinality}{tail}."
             )
 
 
@@ -605,17 +553,17 @@ def grid_search_space(
             continue
         if param.log:
             raise ValueError(
-                f"{where}: the grid sampler cannot enumerate log: true; remove log or use "
-                "another sampler."
+                f"{where}: the grid sampler does not take log: true; a log-spaced grid is a list "
+                "of choices."
             )
         if param.step is None:
-            raise ValueError(f"{where}: the grid sampler needs a step on a float; add one.")
+            raise ValueError(f"{where}: the grid sampler needs a step on a float.")
         counts[name] = _step_count(param.low, param.high, param.step) + 1
     cardinality = math.prod(counts.values())
     if cardinality > _MAX_GRID_CARDINALITY:
         raise ValueError(
-            f"phases[{phase_name}]: the grid has {cardinality:,} combinations, above the limit "
-            f"of {_MAX_GRID_CARDINALITY:,}; shrink the search space or use a stochastic sampler."
+            f"phases[{phase_name}]: the grid has {cardinality:,} combinations; the limit is "
+            f"{_MAX_GRID_CARDINALITY:,}."
         )
     grid: dict[str, list[StrictJsonScalar]] = {}
     for name, param in search_space.items():
@@ -635,9 +583,8 @@ def grid_search_space(
             for index, value in enumerate(points)
         ):
             raise ValueError(
-                f"phases[{phase_name}].search_space.{name}: rounding the grid points to 12 "
-                f"decimal places breaks low={param.low}, high={param.high} or step="
-                f"{param.step}; rescale the parameter or use categorical choices."
+                f"phases[{phase_name}].search_space.{name}: grid points round to 12 decimal "
+                f"places, which breaks low={param.low}, high={param.high} or step={param.step}."
             )
         grid[name] = list(points)
     return grid
