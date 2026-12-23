@@ -60,7 +60,9 @@ def _chain(
             for key, observation in result["observations"].items():
                 if "eval/loss" in key:
                     trained = request["binding"]["phase"]
-                    observation["value"] = child_loss if trained == names[1] else _PARENT_LOSS
+                    observation["value"] = (
+                        child_loss if trained.endswith(names[1]) else _PARENT_LOSS
+                    )
         return result
 
     monkeypatch.setattr(session, "request_operation", capture)
@@ -385,3 +387,113 @@ def test_a_renamed_parents_run_shows_the_childs_reading_of_it(
     assert "winner-rate" in run.artifacts
     assert run.tags["phasesweep.winner"] == "true"
     assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == "rate"
+
+
+def _cost_key(monkeypatch: pytest.MonkeyPatch, taken: str | None, cost: float) -> None:
+    """Score the taken attempt ``cost`` under the metric key ``cost``, and leave every other answer alone.
+
+    :param pytest.MonkeyPatch monkeypatch: Replaces the MLflow answers.
+    :param str | None taken: The attempt the child took.
+    :param float cost: Its value under the key.
+    """
+    respond = session.request_operation
+
+    def capture(request: JsonObject, **kwargs: object) -> JsonObject:
+        result = respond(request, **kwargs)
+        if request["action"] == "capture" and request["binding"]["attempt_id"] == taken:
+            for key, observation in result["observations"].items():
+                if "cost" in key:
+                    observation["value"] = cost
+        return result
+
+    monkeypatch.setattr(session, "request_operation", capture)
+    monkeypatch.setattr(worker, "request_operation", capture)
+
+
+def _objectives(uploads: list[JsonObject], attempt_id: str | None) -> list[float]:
+    """List the objectives sent to an attempt's run, in order."""
+    return [
+        upload["projection"]["metrics"]["phasesweep.objective"]
+        for upload in uploads
+        if upload["binding"]["run_id"] == f"run-{attempt_id}"
+        and "phasesweep.objective" in upload["projection"]["metrics"]
+    ]
+
+
+@pytest.mark.parametrize("rejecting", ["a_rate", "z_rate"])
+@pytest.mark.parametrize("parent", ["renamed", "rejects"])
+def test_a_run_shows_the_reading_of_the_phase_that_accepts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rejecting: str, parent: str
+) -> None:
+    """Two children took the same result. Under a new metric key one selects it, and the other's own gate rejects it. Its run shows the value the first child selected, whichever name sorts first, and also when the phase that trained it now rejects it with a gate of its own."""
+    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    config = chain.model_dump(mode="json", exclude_unset=True)
+    child = config["phases"].pop()
+    # Both parent trials run one configuration, so the children read one study whichever wins.
+    config["phases"][0] |= {
+        "sampler": {"type": "random", "seed": 0},
+        "search_space": {"model.depth": {"type": "categorical", "choices": [2]}},
+    }
+    config["phases"] += [child | {"name": name} for name in ("a_rate", "z_rate")]
+    earlier, _ = _published(Experiment.model_validate(config))
+    taken = earlier["a_rate"].attempt_id
+    assert taken == earlier["z_rate"].attempt_id == earlier["depth"].attempt_id
+    accepting = "z_rate" if rejecting == "a_rate" else "a_rate"
+    missing: JsonObject = {"type": "required_file", "path": "report.txt"}
+    config["metric"]["extractor"]["metric_key"] = "cost"
+    for trained in _experiment_dir(chain).glob("*/trial_*"):
+        if taken not in trained.name:
+            (trained / "report.txt").touch()
+    for phase in config["phases"]:
+        if phase["name"] == rejecting or (phase["name"] == "depth" and parent == "rejects"):
+            phase["gates"] = [*phase.get("gates", []), missing]
+        elif phase["name"] == accepting:
+            # The parent lacks this gate, so it lends nothing that would replace the copy.
+            phase["gates"] = [{"type": "mlflow_required", "params": ["rate"]}]
+        if parent == "renamed":
+            phase["inherits"] = ["layers" for _ in phase.get("inherits", [])]
+    if parent == "renamed":
+        config["phases"][0]["name"] = "layers"
+    _cost_key(monkeypatch, taken, 0.5)
+    experiment = Experiment.model_validate(config)
+    sent = len(uploads)
+
+    winners, _ = _published(experiment)
+
+    assert publication.sync_tracking(experiment)["pending"] == 0
+    assert (winners[accepting].attempt_id, winners[accepting].metric) == (taken, 0.5)
+    assert winners[rejecting].attempt_id != taken
+    assert _objectives(uploads[sent:], taken) == [0.5]
+    assert _shown(uploads)[f"run-{taken}"].tags["phasesweep.winner"] == "true"
+
+
+def test_a_child_that_rejects_a_taken_result_leaves_its_runs_objective(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the child still reads the run it took, after its parent is renamed. A new metric key moves the run's objective to 0.5. A gate that then rejects the result takes the winner tag away and sends no objective, so the run keeps 0.5."""
+    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    earlier, _ = _published(chain)
+    taken = earlier["rate"].attempt_id
+    config = chain.model_dump(mode="json", exclude_unset=True)
+    config["phases"][0]["name"] = "layers"
+    config["phases"][1] |= {
+        "inherits": ["layers"],
+        "gates": [{"type": "mlflow_required", "params": ["rate"]}],
+    }
+    config["metric"]["extractor"]["metric_key"] = "cost"
+    _cost_key(monkeypatch, taken, 0.5)
+    reread, _ = _published(Experiment.model_validate(config))
+    assert (reread["rate"].attempt_id, reread["rate"].metric) == (taken, 0.5)
+    for trained in _experiment_dir(chain).glob("rate/trial_*"):
+        (trained / "report.txt").touch()
+    config["phases"][1]["gates"].append({"type": "required_file", "path": "report.txt"})
+    experiment = Experiment.model_validate(config)
+
+    winners, _ = _published(experiment)
+
+    assert publication.sync_tracking(experiment)["pending"] == 0
+    assert winners["rate"].attempt_id != taken
+    shown = [upload for upload in uploads if upload["binding"]["run_id"] == f"run-{taken}"]
+    assert set(_objectives(uploads, taken)[1:]) == {0.5}
+    assert "phasesweep.winner" not in shown[-1]["projection"]["tags"]
+    assert shown[-1]["finish"] == "FINISHED"

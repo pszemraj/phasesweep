@@ -969,8 +969,8 @@ def _publish(client: _SdkClient, request: PublishRequest) -> JsonObject:
     return {}
 
 
-def _projection(value: object) -> Projection:
-    """Narrow a decoded retry projection to the shape the upload reads.
+def read_projection(value: object) -> Projection:
+    """Narrow a decoded projection to the shape an upload reads.
 
     :param object value: Decoded projection from a delivery record.
     :raises ValueError: A field is absent or has the wrong type.
@@ -1078,7 +1078,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 "settings": settings,
                 "name": json_required(request["name"], str, label="name"),
                 "binding": validate_binding(request["binding"]),
-                "projection": _projection(request["projection"]),
+                "projection": read_projection(request["projection"]),
                 "finish": json_required(request["finish"], str, type(None), label="finish"),
                 "historical": request.get("historical") is True,
                 "current_winner": current_winner if isinstance(current_winner, bool) else None,

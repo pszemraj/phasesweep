@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import time
 from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -31,7 +32,7 @@ from phasesweep.runtime.shutdown import (
     signal_handler_scope,
 )
 from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportText, plural
-from phasesweep.tracking.mlflow import OperationRejectedError
+from phasesweep.tracking.mlflow import OperationRejectedError, read_projection
 from phasesweep.tracking.projections import (
     _accepted_projection,
     _projection,
@@ -491,6 +492,7 @@ class _Shown(NamedTuple):
     timestamp: int
     content: JsonObject
     """The record's projection without its timestamp and winner tag, and its finish."""
+    finish: str | None
     winner: bool
     """The record's generation selected the attempt, so its run carries the winner tag."""
     generation_id: str
@@ -550,6 +552,7 @@ def _shown_attempts(experiment: Experiment, attempt_ids: Collection[str]) -> dic
         attempt_id: _Shown(
             delivery.timestamp,
             _content(delivery.projection, delivery.finish),
+            delivery.finish,
             (generation, attempt_id) in selected,
             delivery.generation_id,
         )
@@ -804,16 +807,18 @@ def _reading_attempts(
     """Find the bound attempts a published generation read, with the rows it read them from.
 
     The rows are each selecting study's outcomes through its winner's frozen completion sequence.
-    An attempt that only a phase which took it read keeps the number and parameters of the trial
-    that trained it.
+    An attempt that several phases read shows one an accepted reading if any accepted it, its own
+    phase's first, and else its own phase's rejection. One that only phases which took it read
+    keeps the number and parameters of the trial that trained it, and has no row when all of them
+    rejected it: a gate only those phases have never fails the run.
 
     :param Experiment experiment: Configured experiment.
     :param ValidatedLedger ledger: The experiment's ledger.
     :param ValidatedPublication publication: The generation's validated publication.
     :raises ValueError: An attempt's binding names another generation or attempt.
     :return tuple[list[tuple[Path, RunBinding]], dict[str, _AttemptTrial]]: Each attempt the
-        generation records no outcome for, with its tracking directory and binding, and the
-        generation's rows by attempt ID.
+        generation read and records no outcome for, with its tracking directory and binding, and
+        the row each attempt's run shows, by attempt ID.
     """
     from optuna.trial import TrialState
 
@@ -829,7 +834,9 @@ def _reading_attempts(
         path.parent.name: path.parent
         for path in attempt_tracking_records(experiment, BINDING_FILE, None)
     }
-    trials: dict[str, _AttemptTrial] = {}
+    # The reading each run shows, ranked by whether it accepted the attempt, then whether the
+    # phase that trained it made it.
+    readings: dict[str, tuple[tuple[bool, bool], _AttemptTrial | None]] = {}
     for phase, winner in sorted(publication.winners.items()):
         try:
             studies = read_every_phase_study(ledger, [phase])[phase]
@@ -849,21 +856,23 @@ def _reading_attempts(
             outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
             if outcome is None or outcome.sequence > sequence:
                 continue
-            row = trial
-            if taken_from(phase, trial) is not None:
-                producer = producers.get(attempt_id)
-                if producer is None or attempt_id in trials:
-                    continue
-                # The run names the trial that trained it and shows the values this phase read. A
-                # gate only this phase has can reject the result but never fails the run.
+            accepted, own = trial.state == TrialState.COMPLETE, taken_from(phase, trial) is None
+            if attempt_id in readings and readings[attempt_id][0] >= (accepted, own):
+                continue
+            shown: _AttemptTrial | None = None
+            if own:
+                shown = _AttemptTrial(trial, trial.number in recovered)
+            elif accepted and (producer := producers.get(attempt_id)) is not None:
+                # The run names the trial that trained it and shows the values this phase read.
                 row = copy.copy(producer.trial)
-                if trial.state == TrialState.COMPLETE:
-                    row.state, row.value = trial.state, trial.value
-                    row.user_attrs = trial.user_attrs
-            # The training phase's own row replaces one built from a taken copy.
-            trials[attempt_id] = _AttemptTrial(row, trial.number in recovered)
-    directories = [bound[attempt_id] for attempt_id in trials]
-    return _unrecorded_attempts(experiment, publication.generation_id, directories), trials
+                row.state, row.value = trial.state, trial.value
+                row.user_attrs = trial.user_attrs
+                shown = _AttemptTrial(row, trial.number in recovered)
+            readings[attempt_id] = ((accepted, own), shown)
+    attempts = _unrecorded_attempts(
+        experiment, publication.generation_id, [bound[attempt_id] for attempt_id in readings]
+    )
+    return attempts, {key: shown for key, (_, shown) in readings.items() if shown is not None}
 
 
 def _save_reading(
@@ -912,6 +921,23 @@ def _save_reading(
             timestamp=timestamp,
             winners={binding["attempt_id"] for binding in bindings.values()},
             reading=_load_generation_experiment(_experiment_dir(experiment), generation_id),
+        )
+    for _, binding in attempts:
+        attempt_id = binding["attempt_id"]
+        if attempt_id in trials or (newest := shown.get(attempt_id)) is None:
+            continue
+        # Only phases that took this result read it, and all rejected it. Its run keeps the
+        # reading it shows, without the winner tag.
+        now = int(time.time() * 1000) if timestamp is None else timestamp
+        projection = json_object(newest.content["projection"])
+        _save_intent(
+            experiment,
+            generation_id,
+            f"attempt-{attempt_id}",
+            binding,
+            read_projection({**projection, "timestamp": now}),
+            finish=newest.finish,
+            newest=newest,
         )
     # A rebuilt winner reference leaves the winner tag to a newer reading its run shows.
     superseded = {
