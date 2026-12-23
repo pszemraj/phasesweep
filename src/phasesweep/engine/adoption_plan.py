@@ -260,8 +260,8 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     """Bound the launches over every mix of re-read outcomes.
 
     Each re-read that fails can owe its draw a retry, within the trials of the target that the
-    kept ones leave. A kept retry that crashed leaves its trial too, since a draw that fails later
-    can owe its own retry first.
+    kept ones leave. A kept retry that failed too stays only if the target reaches it: retries go
+    round the failed draws oldest first, so a draw that fails now can come before it each round.
 
     :param Phase phase: The phase.
     :param _Projection complete: The projection in which every re-read measures.
@@ -274,13 +274,40 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
         return most, max(complete.conditional, failed.conditional)
     rows = [*complete.study.get_trials(deepcopy=False), *complete.later]
     finished = {row.number: row for row in rows if _trial_run_state(row) in FINISHED_TRIAL_STATES}
-    kept = sum(
-        row.state == _COMPLETE or row.user_attrs.get(RERUN_OF_ATTR) not in finished
-        for row in finished.values()
+    first_launch = len(rows) - len(complete.later)
+    # Each kept retry that failed: its round, and the launches it waits for whatever fails.
+    retries = sorted(
+        (depth, complete.launches if at >= first_launch else 0)
+        for at, row in enumerate(rows)
+        if row.number in finished
+        and row.state != _COMPLETE
+        and (depth := _retry_depth(row, finished))
     )
-    owed = min(phase.n_trials - kept, complete.launches + complete.whole_run.rereads)
-    most = max(most, owed)
+    settled = len(finished) - len(retries)
+    rereads = complete.whole_run.rereads
+    slots = phase.n_trials - settled
+    kept = settled + sum(at + waits + rereads < slots for at, (_, waits) in enumerate(retries))
+    most = max(most, min(phase.n_trials - kept, complete.launches + rereads))
+    # Launches that fail come round again with the re-reads that did.
+    kept = settled + sum(
+        at + waits + depth * (waits + rereads) < slots for at, (depth, waits) in enumerate(retries)
+    )
     return most, conditional_retries(phase, kept + most, most + len(complete.later))
+
+
+def _retry_depth(
+    row: optuna.trial.FrozenTrial, rows: Mapping[int, optuna.trial.FrozenTrial]
+) -> int:
+    """Count the finished attempts a trial is a retry of, one after another.
+
+    :param optuna.trial.FrozenTrial row: The trial.
+    :param Mapping[int, optuna.trial.FrozenTrial] rows: The study's finished trials by number.
+    :return int: 0 for a draw's first finished attempt.
+    """
+    depth = 0
+    while (source := rows.get(row.user_attrs.get(RERUN_OF_ATTR, -1))) is not None:
+        depth, row = depth + 1, source
+    return depth
 
 
 def _project(
