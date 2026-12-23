@@ -476,7 +476,8 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     assert killed_while_training(cut)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment(1, gate))
     preview = invoke_cli(["run", str(config), "--dry-run"])
-    assert "p  nothing to run, accepted a partial result at 1 of 2 trials" in preview.output
+    kept = "nothing to run if the re-read keeps the partial result accepted at 1 of 2 trials"
+    assert kept in " ".join(preview.output.split())
     assert "would launch 0 trials" in preview.output
     for dry_run in (False, True, False):
         with pytest.raises(PhaseAbortRefusedError, match="max_consecutive_failures=1"):

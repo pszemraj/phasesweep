@@ -590,14 +590,18 @@ def _stand_in_lending(
     return Lending(found.parent, lender, tuple(members))
 
 
-def _partial_verdict(finished: int, phase: Phase) -> str:
+def _partial_verdict(finished: int, phase: Phase, *, open_reread: bool = False) -> str:
     """Say that a phase stands on the partial result it accepted.
 
     :param int finished: The finished trials that result rests on.
     :param Phase phase: The phase.
+    :param bool open_reread: Whether a re-read can still overturn that result, defaults to False.
     :return str: The verdict.
     """
-    return f"nothing to run, accepted a partial result at {finished} of {phase.n_trials} trials"
+    at = f"{finished} of {phase.n_trials} trials"
+    if open_reread:
+        return f"nothing to run if the re-read keeps the partial result accepted at {at}"
+    return f"nothing to run, accepted a partial result at {at}"
 
 
 def _nothing_to_run(study: optuna.Study | None, finished: int) -> str:
@@ -748,7 +752,9 @@ def _preview_adoption(
             out.verdict = _range_verdict(0, upper, conditional=conditional)
             return PhasePreview(winner=winner, launches=None, reruns=0)
         out.verdict = (
-            _partial_verdict(finished, phase) if plan.partial else _nothing_to_run(study, finished)
+            _partial_verdict(finished, phase, open_reread=placeholder and bool(refusals))
+            if plan.partial
+            else _nothing_to_run(study, finished)
         )
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if low > 0:
