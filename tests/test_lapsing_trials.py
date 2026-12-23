@@ -18,6 +18,7 @@ from phasesweep.config.search import sampler_warnings
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
+    PhaseTimeoutError,
     PhaseTrialsFailedError,
     TrialTargetRefusedError,
 )
@@ -508,8 +509,13 @@ def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
     assert len(_launched(launches)) == 3 + 5
 
 
-def test_a_value_added_later_trains_before_the_retries_a_stopped_run_left(tmp_path: Path) -> None:
-    """A queued trial launches before any draw, so leftover retries would reach the limit again before the new value trains."""
+@pytest.mark.parametrize(
+    "stopped", [False, True], ids=["straight-on", "stopped-in-its-first-trial"]
+)
+def test_a_value_added_later_trains_before_the_retries_an_earlier_run_left(
+    tmp_path: Path, stopped: bool
+) -> None:
+    """Leftover retries would reach the limit again before the new value trains, also when a first try of it was cut short."""
     failing = [f"{x} 0 0" for x in (4, 5, 6, 7)]
     trainer, launches = _trainer(tmp_path, *failing, always=True)
 
@@ -528,9 +534,17 @@ def test_a_value_added_later_trains_before_the_retries_a_stopped_run_left(tmp_pa
     run_experiment(experiment)
     before = len(_launched(launches))
 
-    assert run_experiment(grid(1, 2, 3, 4, 5, 6, 7, 8))["p"].params == {"x": 3}
+    grown = grid(1, 2, 3, 4, 5, 6, 7, 8)
+    if stopped:
+        (tmp_path / "slow").write_text("8 0 0")
+        cut = grown.phases[0].model_copy(update={"timeout_seconds_per_phase": 1.0})
+        with pytest.raises(PhaseTimeoutError):
+            run_experiment(grown.model_copy(update={"phases": [cut]}))
+        (tmp_path / "slow").unlink()
 
-    assert _launched(launches)[before] == "8 0 0"
+    assert run_experiment(grown)["p"].params == {"x": 3}
+
+    assert _launched(launches)[before : before + 1 + stopped] == ["8 0 0"] * (1 + stopped)
 
 
 def test_a_value_added_after_an_accepted_timeout_trains(tmp_path: Path) -> None:
@@ -781,3 +795,38 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
     kept = addressed_phase_study(tune(6, "maximize")).get_trials(states=[TrialState.COMPLETE])
     assert sorted(trial.value for trial in kept) == sorted(trial.value for trial in measured)
     assert winner.params["x"] in {trial.params["x"] for trial in kept}
+
+
+def test_the_launch_count_leaves_out_every_retry_the_run_reads_later(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Kept retries lift the target only once the run places them after its first launch, so counting them against the target before that went below zero."""
+    trainer, launches = _trainer(tmp_path, "3 1 0", always=True)
+    parent = _experiment(tmp_path, trainer, "grid", 3, fixed_overrides={"y": 0})
+
+    def chain(*gates: JsonObject) -> Experiment:
+        child = Phase.model_validate(
+            {
+                "name": "q",
+                "gpu_policy": "none",
+                "inherits": ["p"],
+                "sampler": {"type": "grid"},
+                "n_trials": 10,
+                "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2]}},
+                "gates": list(gates),
+            }
+        )
+        return parent.model_copy(update={"phases": [*parent.phases, child]})
+
+    run_experiment(chain())
+    gated = chain({"type": "required_file", "path": "stdout.log"})
+    before = len(_launched(launches))
+    caplog.set_level(logging.INFO)
+    run_experiment(gated, dry_run=True)
+    assert "q  would launch at least 1 trial to fill the target" in plan_lines(caplog)
+    caplog.clear()
+
+    run_experiment(gated)
+
+    assert _launched(launches)[before:] == ["3 0 0"]
+    assert any("q  1 trial to run" in message for message in caplog.messages)

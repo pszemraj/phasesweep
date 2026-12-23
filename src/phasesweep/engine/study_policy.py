@@ -835,8 +835,8 @@ def _scheduled_reruns(
 ) -> list[optuna.trial.FrozenTrial]:
     """Return the trials a run reruns before any new draw and has not yet queued.
 
-    Interrupted trials whose draw nothing measured come first, then retried failures, each in
-    trial-number order. A failure is retried in its draw position, so under seeded random with
+    Interrupted trials whose draw nothing measured come first, those of a draw no trial finished
+    before a failure's retries, then retried failures, each in trial-number order. A failure is retried in its draw position, so under seeded random with
     ``repeats`` the retry takes the failed member's place in its incomplete group.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
@@ -848,9 +848,12 @@ def _scheduled_reruns(
     interrupted = _unreplaced_attempts(trials, interrupted=True)
     positions = _draw_positions(trials) if interrupted else {}
     measured = _measured_draw_positions(trials) if interrupted else set()
+    tried = (
+        {positions[trial.number] for trial in _finished_trials(trials)} if interrupted else set()
+    )
     sources = sorted(
         (trial for trial in interrupted if positions[trial.number] not in measured),
-        key=lambda trial: trial.number,
+        key=lambda trial: (positions[trial.number] in tried, trial.number),
     )
     if phase is None:
         return sources

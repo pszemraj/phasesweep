@@ -277,14 +277,14 @@ def plan_adoption(
                 stopped = True
                 break
             launches += 1
+        launch_follows = next_slot(mirror, experiment, phase) is not None
+        stopped = stopped or (launch_follows and _tripped(tail))
         if first is None:
-            launch_follows = next_slot(mirror, experiment, phase) is not None
             first = (
                 _left_for_launch(experiment, phase, mirror, tail, study_name, None)
                 if launch_follows
                 else mirror_study(experiment, phase, mirror, study_name=study_name)
             )
-            stopped = launch_follows and _tripped(tail)
         conditional = 0
         if not stopped:
             # The walked target less the rows finished before the walk or adopted in it counts
