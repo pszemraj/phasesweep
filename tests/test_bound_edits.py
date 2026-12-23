@@ -19,9 +19,10 @@ from phasesweep.engine.errors import (
     PhaseTrialsInfeasibleError,
     ResumeSelectionChangedError,
 )
+from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _suggest_all
 from phasesweep.engine.paths import _experiment_dir, _generations_dir
-from phasesweep.engine.read import read_trial_tables
+from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.reread import mirror_study
 from phasesweep.evidence.models import LogRegexExtractor
 from tests.conftest import (
@@ -121,6 +122,29 @@ def test_loosening_a_bound_publishes_from_the_recorded_trials_and_clears_the_str
         str(row["reason"]).startswith("outside the metric bounds or constraints: metric")
         for row in table.rows
     )
+
+
+@pytest.mark.integration
+def test_status_reports_a_finished_phase_without_a_winner_as_the_run_did(tmp_path: Path) -> None:
+    """A phase that spent its target without a winner ends every later run, so status gives that run's text. A corrected bound or a raised target clears it."""
+    tight = _experiment(tmp_path, max=0.0001)
+    (phase,) = tight.phases
+    tight = tight.model_copy(
+        update={"phases": [phase.model_copy(update={"max_consecutive_failures": 9})]}
+    )
+    with pytest.raises(PhaseTrialsInfeasibleError, match="has no winner") as failed:
+        run_experiment(tight)
+
+    def reported(experiment: Experiment) -> dict[str, str]:
+        """Read what ``status`` says about each phase that would refuse a run."""
+        refusals = inspect_status(experiment, validate_ledger(experiment)).refusals
+        return {name: str(refusal) for name, refusal in refusals.items()}
+
+    assert reported(tight) == {"p": str(failed.value)}
+    assert reported(tight.model_copy(update={"metric": bounded_metric(max=10.0)})) == {}
+    raised = tight.phases[0].model_copy(update={"n_trials": 4})
+    assert reported(tight.model_copy(update={"phases": [raised]})) == {}
+    assert _launches(tmp_path) == 3
 
 
 @pytest.mark.integration

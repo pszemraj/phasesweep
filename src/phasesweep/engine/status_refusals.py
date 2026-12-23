@@ -11,6 +11,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.adoption_plan import PendingNotice, pending_reread
 from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     PhaseAbortRefusedError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
@@ -25,7 +26,13 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import study_named
-from phasesweep.engine.selection import _phase_refusal, accepted_partial
+from phasesweep.engine.selection import (
+    _phase_refusal,
+    accepted_partial,
+    no_winner_error,
+    rank_study,
+    trials_left,
+)
 from phasesweep.engine.state import _recorded_identity
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
@@ -35,7 +42,8 @@ from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.runtime.terminal import and_list
 
 PhaseRefusal: TypeAlias = (
-    PhaseAbortRefusedError
+    NoFeasibleTrialError
+    | PhaseAbortRefusedError
     | StudySchemaMismatchError
     | StudyFingerprintMismatchError
     | PendingNotice
@@ -84,6 +92,9 @@ def _study_diagnostics(
                 refusal = None
             if refusal is not None:
                 return refusal
+            ranking = rank_study(study, experiment, phase)
+            if not ranking.members and not trials_left(study, experiment, phase):
+                return no_winner_error(ranking, study, experiment, phase.name)
         _selection_evidence(experiment, phase, study)
         return None
     except (

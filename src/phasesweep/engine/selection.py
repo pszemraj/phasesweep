@@ -24,6 +24,7 @@ from phasesweep.engine.bounds import trial_bound_violations
 from phasesweep.engine.code_state import CodeState, trial_code_state
 from phasesweep.engine.confound import _assess_population, _describe_flagged
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     PhaseAbortRefusedError,
     PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
@@ -325,6 +326,31 @@ def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> in
     return max(0, effective_target(study, experiment, phase) - finished)
 
 
+def no_winner_error(
+    ranking: StudyRanking, study: optuna.Study, experiment: Experiment, phase_name: str | None
+) -> NoFeasibleTrialError:
+    """Say why a phase has no winner and what launches it again.
+
+    :param StudyRanking ranking: The study's ranking, which selected no trial.
+    :param optuna.Study study: The phase's study.
+    :param Experiment experiment: Config whose bounds judged the trials.
+    :param str | None phase_name: The phase, or ``None`` for a study of no configured phase.
+    :return NoFeasibleTrialError: The failure a run raises and ``status`` reports.
+    """
+    phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
+    trials = ranking.trials
+    reason = (
+        "every trial it trained failed"
+        if _only_taken_is_left(trials, taken_rows(study))
+        else _no_winner_reason(trials, experiment, ranking.groups)
+    )
+    text = f"Phase {phase_name or study.study_name!r} has no winner: {reason}."
+    failed = any(_trial_run_state(trial) == "FAIL" for trial in trials)
+    return (PhaseTrialsFailedError if failed else PhaseTrialsInfeasibleError)(
+        text if phase is None else with_next_launch(text, experiment, phase, study, None)
+    )
+
+
 def select_winner(
     study: optuna.Study,
     experiment: Experiment,
@@ -353,16 +379,7 @@ def select_winner(
     ranking = rank_study(study, experiment, phase)
     trials, ranked, winning = ranking.trials, ranking.groups, ranking.group
     if not ranking.members:
-        reason = (
-            "every trial it trained failed"
-            if _only_taken_is_left(trials, taken_rows(study))
-            else _no_winner_reason(trials, experiment, ranked)
-        )
-        text = f"Phase {phase_name or study.study_name!r} has no winner: {reason}."
-        failed = any(_trial_run_state(trial) == "FAIL" for trial in trials)
-        raise (PhaseTrialsFailedError if failed else PhaseTrialsInfeasibleError)(
-            text if phase is None else with_next_launch(text, experiment, phase, study, None)
-        )
+        raise no_winner_error(ranking, study, experiment, phase_name)
 
     survivors = [trial for trial, _ in ranking.scored]
     best, metric = ranking.members[-1]
