@@ -96,6 +96,7 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
+    OBJECTIVE_PROVENANCE_ATTR,
     OVERRIDES_ATTR,
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
@@ -301,6 +302,12 @@ class _Candidate(NamedTuple):
     def measured(self) -> bool:
         """Say whether the attempt holds a finished trainer's result."""
         return self.terminal and _trainer_seconds(self.owner.trial) is not None
+
+    @property
+    def scored(self) -> bool:
+        """Say whether the attempt's objective was read, whatever its bounds and gates then said."""
+        content = self.content
+        return content.state == _COMPLETE or OBJECTIVE_PROVENANCE_ATTR in content.user_attrs
 
     @property
     def rereads(self) -> bool:
@@ -996,7 +1003,7 @@ def _best_fit(
         candidates,
         key=lambda candidate: (
             by_result and not candidate.measured,
-            by_result and candidate.content.state != _COMPLETE,
+            by_result and not candidate.scored,
             candidate.lent,
             draw is not None and candidate.draw != draw,
             candidate.position != at,
