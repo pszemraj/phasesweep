@@ -25,7 +25,6 @@ from phasesweep.engine.errors import COPY_SHARES_TEXT
 from phasesweep.engine.fingerprints import _execution_identity
 from phasesweep.engine.ledger import claim_ledger, open_existing_studies, validate_ledger
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
-from phasesweep.errors import FRESH_STUDY
 from phasesweep.mcp.errors import McpToolError
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore, handle_in_tree
@@ -51,7 +50,10 @@ from tests.recovery_helpers import PhasesweepRuns, recover_run_cli
 _TOP_UP = ("--set", "phases[depth].n_trials=3")
 
 _CONTINUES_THERE = "While that tree stands, the sweep continues only there."
-_RESTORE = f"Restore the recorded value(s) to continue this study, or {FRESH_STUDY}."
+_RESTORE = (
+    "Restore the recorded value(s) to continue this study, or train the phase again under a new "
+    "`name`."
+)
 
 
 def _config_text(

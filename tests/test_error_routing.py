@@ -229,8 +229,8 @@ def test_a_refused_copy_names_what_it_shares_with_the_standing_project(
     [
         (
             restore_or_new_study("the `storage` this tree was created with"),
-            " Ask the user to restore the `storage` this tree was created with, or set a new "
-            "`experiment` name.",
+            " Ask the user to restore the `storage` this tree was created with, or train "
+            "everything again under a new `experiment` name.",
         ),
         ("Set `storage: journal:////private/study.journal`.", ""),
     ],

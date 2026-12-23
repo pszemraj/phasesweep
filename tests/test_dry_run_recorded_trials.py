@@ -514,7 +514,38 @@ def test_a_top_up_of_a_changed_phase_is_refused_as_a_changed_study_first(
     )
     assert isinstance(refusal, StudyFingerprintMismatchError)
     assert refusal.remediation is not None
-    assert refusal.remediation.endswith("or give the phase a new `name`.")
+    assert refusal.remediation.endswith("or train the phase again under a new `name`.")
+
+
+@pytest.mark.integration
+def test_a_changed_shared_value_is_answered_by_renaming_the_one_phase_that_reads_it(
+    tmp_path: Path,
+) -> None:
+    """A phase that sets the changed `trainer_config` key itself is not refused, so the step names a new phase `name`: following it launches the refused phase's trials alone, while a new `experiment` name would launch every phase again."""
+    setter = _phase("a", 2).model_copy(update={"fixed_overrides": {"k": 1}})
+    reader = _phase("b", 1)
+    run_experiment(
+        _persistent(tmp_path, setter, reader).model_copy(update={"trainer_config": {"k": 0}})
+    )
+    changed = {"trainer_config": {"k": 5}}
+
+    refusal = _refusals_match(
+        _persistent(tmp_path, setter, reader).model_copy(update=changed),
+        tmp_path,
+        StudyFingerprintMismatchError,
+        r"^Study 't::b(::[0-9a-f]{16})?' was created .* Changed: trainer_config\.k: 0 -> 5\.$",
+    )
+    assert isinstance(refusal, StudyFingerprintMismatchError)
+    assert refusal.remediation == (
+        "Restore the recorded value(s) to continue this study, or train the phase again under a "
+        "new `name`."
+    )
+    renamed = reader.model_copy(update={"name": "b2"})
+    followed = _persistent(tmp_path, setter, renamed).model_copy(update=changed)
+    run_experiment(followed)
+
+    assert len(phase_trials(followed, "a")) == 2
+    assert len(phase_trials(followed, "b2")) == 1
 
 
 @pytest.mark.integration
@@ -535,7 +566,7 @@ def test_repeats_over_a_shared_key_are_refused_as_a_change_of_that_phase_alone(
     )
 
     assert "Study 't::b" in str(refusal)
-    assert "give the phase a new `name`" in str(refusal.remediation)
+    assert "train the phase again under a new `name`" in str(refusal.remediation)
 
 
 @pytest.mark.integration

@@ -76,7 +76,9 @@ _AMBIENT = {
 }
 #: The shell's own ``PATH``, which a case that launches a real trainer needs to find ``python``.
 _REAL_PATH = os.environ.get("PATH", "")
-_FIX = "Restore that environment to continue this study, or give the phase a new `name`."
+_FIX = (
+    "Restore that environment to continue this study, or train the phase again under a new `name`."
+)
 
 
 @pytest.fixture(autouse=True)

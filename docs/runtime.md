@@ -277,7 +277,7 @@ With [`cost_key`](config.md#repeats), selection advises the cheapest complete fe
 
 To resume or top up a study across invocations, [configure persistent storage](config.md#experiment-yaml). The journal supports parallel trials on one host. An in-memory run still binds `<workdir>/<experiment>` to in-memory storage. Give that run its own `experiment` or `workdir` before using the same config for persistent work.
 
-When input changes require a fresh study, set a new `experiment` name or, with `storage: auto`, a new `workdir`. Changing only `workdir` leaves an explicit journal's studies in place. The old study stays in its ledger, readable under the config that created it.
+When input changes require a fresh study, give the refused phase a new `name`, which trains that phase again. A new `experiment` name or, with `storage: auto`, a new `workdir` trains every phase again. Changing only `workdir` leaves an explicit journal's studies in place. The old study stays in its ledger, readable under the config that created it.
 
 When PhaseSweep refuses an older artifact or study format, start with a fresh artifact root and journal. With `storage: auto`, changing the artifact root changes the journal path too. With an explicit journal, choose a fresh path because the format check covers every study in that journal. Use the release or source checkout that wrote older records to read them through PhaseSweep. The raw artifacts (`summary.yaml`, `winner.yaml`, trial logs and journal) remain readable as files.
 

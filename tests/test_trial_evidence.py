@@ -533,7 +533,7 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     )["remediation"]
     assert remediation == (
         "A recorded trial's files are missing or changed. `logs/r0.log` under the catalog's "
-        "`state_dir` says why. Ask the user to give the phase a new `name`."
+        "`state_dir` says why. Ask the user to train the phase again under a new `name`."
     )
     (table,) = read_trial_tables(experiment).phases
     assert expected in str(table.refusal)

@@ -699,7 +699,9 @@ def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
     assert not (tmp_path / "studies.journal").exists()
 
 
-@pytest.mark.parametrize("step", [None, "Give the phase a new `name`."], ids=["none", "step"])
+@pytest.mark.parametrize(
+    "step", [None, "Train the phase again under a new `name`."], ids=["none", "step"]
+)
 @pytest.mark.parametrize("action", [OperatorAction.RETRY, OperatorAction.FIX_CONFIG])
 def test_cli_boundary_prints_a_step_only_for_an_error_that_has_one(
     action: OperatorAction,

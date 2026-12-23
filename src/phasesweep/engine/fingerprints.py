@@ -39,7 +39,7 @@ from phasesweep.engine.state import (
     _finished_trials,
     _recorded_identity,
 )
-from phasesweep.errors import NEW_STUDY_STEP, PathFreeStep, restore_or_new_study
+from phasesweep.errors import NEW_PHASE_STEP, restore_or_new_phase
 from phasesweep.evidence.models import WANDB_DESTINATION_ENV, Gate, compile_wandb_query
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
@@ -849,7 +849,6 @@ _HIDDEN = object()
 _MAX_REPORTED_CHANGES = 10
 _MAX_REPORTED_VALUE_CHARS = 80
 _REPORTED_VALUE_LEAD_CHARS = 24
-_RECORDED_VALUES = "the recorded value(s) to continue this study"
 
 
 def _trainer_directory_change(experiment: Experiment, recorded: str, recorded_root: object) -> str:
@@ -1204,7 +1203,7 @@ def _judge_record(
         if trials:
             raise StudyFingerprintMismatchError(
                 f"Study {study_name!r} holds records this PhaseSweep cannot use.",
-                remediation=NEW_STUDY_STEP,
+                remediation=NEW_PHASE_STEP,
             )
         return _IdentityVerdict(fingerprint, fresh)
     if record["fingerprint"] == fingerprint:
@@ -1396,14 +1395,8 @@ def _mismatch_refusal(
         ),
         "",
     )
-    # Another `name` gives a phase a new study, which only a change inside the phase needs.
-    step = (
-        PathFreeStep(f"Restore {_RECORDED_VALUES}, or give the phase a new `name`.")
-        if all(path.startswith("phase.") for path, _old, _new in changes)
-        else restore_or_new_study(_RECORDED_VALUES)
-    )
     return StudyFingerprintMismatchError(
         f"Study {study_name!r} was created with a different config. Changed: "
         f"{capped_listing(entries)}.{reason}",
-        remediation=step,
+        remediation=restore_or_new_phase("the recorded value(s)"),
     )

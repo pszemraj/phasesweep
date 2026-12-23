@@ -51,7 +51,10 @@ from tests.recovery_helpers import RerunHarness
 
 _ORIGINAL = [1e-4, 3e-4, 1e-3, 3e-3]
 _GROWN = [1e-5, *_ORIGINAL, 1e-2, 3e-2]
-_RESTORE = "Restore the recorded value(s) to continue this study, or give the phase a new `name`."
+_RESTORE = (
+    "Restore the recorded value(s) to continue this study, or train the phase again under a new "
+    "`name`."
+)
 
 
 def _trainer(

@@ -476,7 +476,7 @@ def test_preflight_failure_is_actionable_through_run_reads(tmp_path: Path) -> No
         assert payload["failure"]["remediation"] == (
             "A phase's recorded study ran under another config or trainer environment. "
             f"{run_log_reference(run_id)} says why. Ask the user to restore the recorded value(s) "
-            "to continue this study, or give the phase a new `name`."
+            "to continue this study, or train the phase again under a new `name`."
         )
     assert status["result_source"] == "frozen_run_snapshot"
     assert status["summary_present"] is False

@@ -269,7 +269,7 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
     for dry in (True, False):
         with pytest.raises(StudyFingerprintMismatchError, match="they differ in `TZ`") as refusal:
             run_experiment(target.model_copy(update={"execution": pinned}), dry_run=dry)
-        assert refusal.value.remediation == "Give the phase a new `name`."
+        assert refusal.value.remediation == "Train the phase again under a new `name`."
         assert _launches(launches) == 2
 
     fixed = target.model_copy(update={"execution": passed})

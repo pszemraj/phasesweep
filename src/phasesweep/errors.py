@@ -75,16 +75,28 @@ class PathFreeStep(str):
     """
 
 
-FRESH_STUDY = "set a new `experiment` name"
+NEW_PHASE_STEP = PathFreeStep("Train the phase again under a new `name`.")
 
-NEW_STUDY_STEP = PathFreeStep(f"{FRESH_STUDY[0].upper()}{FRESH_STUDY[1:]}.")
 
-#: The step when a phase's recorded trials can no longer be used: a new name trains it again.
-NEW_PHASE_STEP = PathFreeStep("Give the phase a new `name`.")
+def restore_or_new_phase(recorded: str) -> PathFreeStep:
+    """Offer restoring what changed, or a new study for the refused phase alone.
+
+    It is right wherever the changed key stands: a phase that reads it is refused by itself, and
+    the others keep their results, which a new `experiment` name would train again.
+
+    :param str recorded: What to restore, such as ``the recorded value(s)``, never its value.
+    :return PathFreeStep: The step.
+    """
+    return PathFreeStep(
+        f"Restore {recorded} to continue this study, or train the phase again under a new `name`."
+    )
+
+
+FRESH_STUDY = "train everything again under a new `experiment` name"
 
 
 def restore_or_new_study(recorded: str) -> PathFreeStep:
-    """Offer restoring what changed, or starting a fresh study.
+    """Offer restoring what the whole tree is bound to, or starting a fresh experiment.
 
     :param str recorded: What to restore, such as ``the recorded value(s)``, never its value.
     :return PathFreeStep: The step.
@@ -106,7 +118,7 @@ def phase_names(names: Sequence[str]) -> str:
 
 # A ledger the config names holds every experiment's studies, so a new `experiment` name alone
 # leaves the unsupported study in it, and a new ledger alone leaves the tree bound to the old one.
-FRESH_FORMAT_STUDY = "set a new `experiment` name, and a new ledger if `storage` names one"
+FRESH_FORMAT_STUDY = f"{FRESH_STUDY}, and in a new ledger if `storage` names one"
 OTHER_FORMAT_STEP = f"{FRESH_FORMAT_STUDY[0].upper()}{FRESH_FORMAT_STUDY[1:]}."
 
 
