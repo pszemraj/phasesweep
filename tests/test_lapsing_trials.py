@@ -63,19 +63,22 @@ _CELLS = {
 }
 
 
-def _trainer(tmp_path: Path, *failing: str, always: bool = False) -> tuple[Path, Path]:
+def _trainer(
+    tmp_path: Path, *failing: str, always: bool = False, seconds: float = 0
+) -> tuple[Path, Path]:
     """Write a trainer that logs each launch's ``x y seed`` and writes ``loss``, lowest at x=3 and y=0.
 
     :param Path tmp_path: Directory for the trainer and its launch log.
     :param str failing: Launches, as logged, that exit 1 the first time.
     :param bool always: Fail those launches every time instead, defaults to False.
+    :param float seconds: How long a launch trains before it fails, defaults to 0.
     :return tuple[Path, Path]: The trainer script and its launch log.
     """
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import argparse, json, sys
+        import argparse, json, sys, time
         from pathlib import Path
 
         parser = argparse.ArgumentParser()
@@ -89,6 +92,7 @@ def _trainer(tmp_path: Path, *failing: str, always: bool = False) -> tuple[Path,
         with log.open("a") as handle:
             handle.write(launch + "\\n")
         if launch in {failing!r} and ({always!r} or launch not in seen):
+            time.sleep({seconds!r})
             sys.exit(1)
         args.out.write_text(json.dumps({{"loss": (args.x - 3) ** 2 + args.y}}))
         """,
@@ -520,6 +524,32 @@ def test_the_failure_limit_leaves_no_retry_queued_ahead_of_a_later_value(tmp_pat
     assert run_experiment(grid(1, 2, 3, 4, 5, 6, 7, 8))["p"].params == {"x": 3}
 
     assert _launched(launches)[before] == "8 0 0"
+
+
+def test_a_value_added_after_an_accepted_timeout_trains(tmp_path: Path) -> None:
+    """The timed-out result was accepted for the grid it had, so the same config replays it and a larger grid continues."""
+    trainer, launches = _trainer(tmp_path, "1 0 0", always=True, seconds=1.0)
+
+    def grid(*choices: int) -> Experiment:
+        space = {"x": {"type": "categorical", "choices": list(choices)}}
+        spec = _experiment(tmp_path, trainer, "grid", 30, search_space=space)
+        limits = {"timeout_seconds_per_phase": 2.5, "allow_incomplete_on_timeout": True}
+        return spec.model_copy(
+            update={
+                "phases": [
+                    spec.phases[0].model_copy(update={**limits, "max_consecutive_failures": 9})
+                ]
+            }
+        )
+
+    for _ in range(2):
+        winner = run_experiment(grid(1, 2))["p"]
+        assert (winner.params, winner.completion["incomplete"]) == ({"x": 2}, True)
+    before = len(_launched(launches))
+
+    assert run_experiment(grid(1, 2, 3))["p"].params == {"x": 3}
+
+    assert _launched(launches)[before] == "3 0 0"
 
 
 @pytest.mark.parametrize("n_trials", [5, 6])

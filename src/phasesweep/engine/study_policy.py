@@ -337,6 +337,8 @@ class _AcceptedPartialDecision:
     measured_trials: int
     """Finished trials that measured their values."""
     timeout_scope: str
+    grid_cells: int | None
+    """The size of the grid it was accepted for, or ``None`` for another sampler."""
 
 
 def _at_accepted_partial_target(
@@ -348,12 +350,13 @@ def _at_accepted_partial_target(
 
     :param _AcceptedPartialDecision | None decision: Recorded decision, if any.
     :param Phase phase: Phase whose current target and opt-in are judged.
-    :return bool: Whether it was accepted at this target.
+    :return bool: Whether it was accepted at this target, for a grid no value was added to since.
     """
     return (
         decision is not None
         and phase.n_trials == decision.trial_target
         and phase.allow_incomplete_on_timeout
+        and (decision.grid_cells is None or grid_cardinality(phase) <= decision.grid_cells)
     )
 
 
@@ -387,6 +390,7 @@ def _load_accepted_partial_decision(
     finished_trials = fields.get("finished_trials")
     measured_trials = fields.get("measured_trials")
     timeout_scope = fields.get("timeout_scope")
+    grid_cells = fields.get("grid_cells")
     if (
         fields.get("decision") != "accepted_partial_timeout"
         or type(trial_target) is not int
@@ -400,6 +404,7 @@ def _load_accepted_partial_decision(
         or measured_trials < 0
         or measured_trials > finished_trials
         or timeout_scope not in ("phase", "run")
+        or not (grid_cells is None or (type(grid_cells) is int and grid_cells > 0))
     ):
         raise _malformed_record(study, PHASE_DECISION_ATTR, raw)
     return _AcceptedPartialDecision(
@@ -408,12 +413,13 @@ def _load_accepted_partial_decision(
         finished_trials=finished_trials,
         measured_trials=measured_trials,
         timeout_scope=timeout_scope,
+        grid_cells=grid_cells,
     )
 
 
 def _record_accepted_partial_decision(
     study: optuna.Study,
-    trial_target: int,
+    phase: Phase,
     *,
     outcome_sequence: int,
     finished_trials: int,
@@ -423,7 +429,7 @@ def _record_accepted_partial_decision(
     """Write the accepted timeout boundary.
 
     :param optuna.Study study: The study accepting the boundary.
-    :param int trial_target: The ``n_trials`` the boundary was accepted at.
+    :param Phase phase: The phase, whose ``n_trials`` and grid the boundary was accepted for.
     :param int outcome_sequence: The last completion sequence inside the boundary.
     :param int finished_trials: Finished trials inside the boundary.
     :param int measured_trials: COMPLETE trials inside the boundary.
@@ -434,11 +440,12 @@ def _record_accepted_partial_decision(
         {
             "schema_version": PHASE_DECISION_SCHEMA_VERSION,
             "decision": "accepted_partial_timeout",
-            "trial_target": trial_target,
+            "trial_target": phase.n_trials,
             "outcome_sequence": outcome_sequence,
             "finished_trials": finished_trials,
             "measured_trials": measured_trials,
             "timeout_scope": timeout_scope,
+            "grid_cells": grid_cardinality(phase) if phase.sampler.type == "grid" else None,
         },
     )
 

@@ -1621,7 +1621,7 @@ def carry_partial_decision(
         return False
     _record_accepted_partial_decision(
         study,
-        replay.decision.trial_target,
+        phase,
         outcome_sequence=_recorded_outcome_sequence(study),
         finished_trials=finished,
         measured_trials=_measured_trial_count(trials),

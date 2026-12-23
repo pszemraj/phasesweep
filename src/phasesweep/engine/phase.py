@@ -1197,7 +1197,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
         _record_accepted_partial_decision(
             study,
-            phase.n_trials,
+            phase,
             outcome_sequence=current_policy_state.max_sequence,
             finished_trials=finished_after,
             measured_trials=measured_after,
