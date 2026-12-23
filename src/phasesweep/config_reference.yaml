@@ -473,7 +473,7 @@ execution: object = {}
 
   # Which ambient variables the trainer inherits: none, a list of names added to what none keeps, or all of them.
   # none keeps only PATH, HOME, LANG, LC_ALL, TMPDIR, USER, LOGNAME and TZ when set, dropping PYTHONPATH, HF_HOME, proxies and CUDA_VISIBLE_DEVICES.
-  # Among inherited values, only listed names are recorded and compared. List a base variable such as PATH to pin it.
+  # Among inherited values, only listed names are recorded and compared, so a credential belongs in passthrough_env. List a base variable such as PATH to pin it.
   # A list's names are unique, nonempty, unpadded, free of = and NUL, and neither TMPDIR nor a passthrough_env name; [] and none are one study.
   inherit_env: "all" | "none" | list[string] = "none"
 

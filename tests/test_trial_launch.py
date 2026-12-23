@@ -411,6 +411,35 @@ def test_stderr_naming_a_missing_environment_input_keeps_the_hint(
     assert hint.endswith("(execution.inherit_env: none).")
 
 
+@pytest.mark.parametrize(
+    ("line", "passthrough", "named"),
+    [
+        ("KeyError: 'HF_TOKEN'", [], "HF_TOKEN"),
+        ("RuntimeError: the WANDB_API_KEY environment variable must be set", [], "WANDB_API_KEY"),
+        ("KeyError: 'HF_TOKEN'", ["HF_TOKEN"], None),
+        ("FileNotFoundError: No such file or directory: '/data/API_KEY_FILE'", [], None),
+    ],
+)
+def test_the_hint_for_a_missing_credential_names_the_list_that_lets_it_rotate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    line: str,
+    passthrough: list[str],
+    named: str | None,
+) -> None:
+    """A credential listed in ``inherit_env`` would tie the study to its value, so the hint names ``passthrough_env`` unless the config already lists it there."""
+    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
+    experiment = make_experiment(execution=ExecutionContext(passthrough_env=passthrough))
+
+    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.trial"):
+        _exit_code_result(tmp_path, experiment, "p", 1, stderr=line.encode())
+
+    (hint,) = _environment_hints(caplog)
+    step = f" List {named} in execution.passthrough_env, which lets its value change."
+    assert hint.endswith("(execution.inherit_env: none)." + ("" if named is None else step))
+
+
 def test_missing_environment_hint_lists_only_set_names_without_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

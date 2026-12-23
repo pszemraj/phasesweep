@@ -31,6 +31,7 @@ from phasesweep.config.models import (
     ExecutionContext,
     Experiment,
     Observation,
+    looks_like_credential,
 )
 from phasesweep.engine.errors import LaunchEnvironmentError, TrialEvidenceMissingError
 from phasesweep.engine.evidence import (
@@ -281,6 +282,8 @@ _MISSING_ENVIRONMENT_STDERR = re.compile(
     r"|KeyError: ['\"][A-Z][A-Z0-9_]*['\"]"
     r"|(?i:environment variable|is not set)"
 )
+# A variable's name as such a line spells it, outside a path: ``HF_TOKEN`` in ``KeyError: 'HF_TOKEN'``.
+_VARIABLE_NAME = re.compile(r"(?<![\w/.-])[A-Z][A-Z0-9]*_[A-Z0-9_]+\b")
 
 
 def _received_ambient_names(
@@ -995,6 +998,16 @@ def extract_trial_result(
             and received is not None
             and (stderr_line is None or _MISSING_ENVIRONMENT_STDERR.search(stderr_line))
         ):
+            # Listed in inherit_env, a credential's value would be recorded and could not rotate.
+            passed = experiment.execution.effective_passthrough_env()
+            credential = next(
+                (
+                    f" List {name} in execution.passthrough_env, which lets its value change."
+                    for name in _VARIABLE_NAME.findall(stderr_line or "")
+                    if looks_like_credential(name) and name not in passed
+                ),
+                "",
+            )
             _warn_once(
                 log,
                 ("narrowed-environment-exit", experiment.experiment, ctx.phase),
@@ -1002,7 +1015,7 @@ def extract_trial_result(
                     ctx.phase,
                     f"the trainer received only {', '.join(received)} from this shell, plus the "
                     "config's env values (execution.inherit_env: "
-                    f"{experiment.execution.inherit_env}).",
+                    f"{experiment.execution.inherit_env}).{credential}",
                     trial=ctx.trial_id,
                 ),
             )
