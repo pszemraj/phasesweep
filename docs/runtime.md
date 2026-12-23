@@ -543,7 +543,7 @@ Every sampler gets this comparison. It needs the match described above in traine
 
 The warning leaves the winner and inheritance unchanged. If the winner is the starting configuration itself, taken from the parent or measured again, search further: raise `n_trials` or [extend an exhausted grid](config.md#search-spaces-and-samplers); if an accepted timeout cut the phase short, remove `allow_incomplete_on_timeout` and rerun to finish it. Otherwise you can also use the measured parent directly: point later phases' `inherits` at that parent and preview with `run --dry-run`. Changed inherited values can select a [different dependent study](#run-in-stages).
 
-`show-winners` recomputes `inherited_advisory` using the parent records from the child's winning generation, even if a later run selected new parents. It returns `null` when there is no advisory or the producing config is unavailable. [MCP results](mcp.md#reading-status-responses) omit the values.
+`show-winners` recomputes `inherited_advisory` using the parent records from the child's winning generation, even if a later run selected new parents. It returns `null` when there is no advisory, the producing config is unavailable or the config was edited since that run. [MCP results](mcp.md#reading-status-responses) omit the values.
 
 ### Interrupted trials rerun
 
