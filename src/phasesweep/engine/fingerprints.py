@@ -39,7 +39,7 @@ from phasesweep.engine.state import (
     _finished_trials,
     _recorded_identity,
 )
-from phasesweep.errors import NEW_STUDY_STEP, restore_or_new_study
+from phasesweep.errors import NEW_STUDY_STEP, PathFreeStep, restore_or_new_study
 from phasesweep.evidence.models import WANDB_DESTINATION_ENV, Gate, compile_wandb_query
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
@@ -1398,7 +1398,7 @@ def _mismatch_refusal(
     )
     # Another `name` gives a phase a new study, which only a change inside the phase needs.
     step = (
-        f"Restore {_RECORDED_VALUES}, or give the phase a new `name`."
+        PathFreeStep(f"Restore {_RECORDED_VALUES}, or give the phase a new `name`.")
         if all(path.startswith("phase.") for path, _old, _new in changes)
         else restore_or_new_study(_RECORDED_VALUES)
     )

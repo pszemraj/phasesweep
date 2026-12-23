@@ -52,7 +52,7 @@ from phasesweep.engine.trial import (
     unset_listed_sentence,
 )
 from phasesweep.engine.trial_dirs import ProducingAttempt
-from phasesweep.errors import NEW_PHASE_STEP, OperatorAction
+from phasesweep.errors import NEW_PHASE_STEP, OperatorAction, PathFreeStep
 from phasesweep.runtime.json import json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
@@ -413,8 +413,9 @@ def _validate_environment_cohort(
             f"The recorded trials of phase {phase.name!r} ran under another trainer environment. "
             f"{change}",
             action=OperatorAction.FIX_CONFIG,
-            remediation="Restore that environment to continue this study, or give the phase a new "
-            "`name`.",
+            remediation=PathFreeStep(
+                "Restore that environment to continue this study, or give the phase a new `name`."
+            ),
         )
 
 

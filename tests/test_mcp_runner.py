@@ -44,7 +44,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
 )
 from phasesweep.mcp import runner as mcp_runner
-from phasesweep.mcp.errors import NEW_RUN_RESUMES, SweepsRunningError
+from phasesweep.mcp.errors import NEW_RUN_RESUMES, SweepsRunningError, run_log_reference
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
@@ -476,6 +476,12 @@ def test_preflight_failure_is_actionable_through_run_reads(tmp_path: Path) -> No
     for payload in (latest["run"], status["run"], awaited["run"]):
         assert payload["failure"]["code"] == "fingerprint_mismatch"
         assert payload["failure"]["retryable"] is False
+        # A new `experiment` name would train the phases before this one again too.
+        assert payload["failure"]["remediation"] == (
+            "A phase's recorded study ran under another config or trainer environment. "
+            f"{run_log_reference(run_id)} says why. Ask the user to restore the recorded value(s) "
+            "to continue this study, or give the phase a new `name`."
+        )
     assert status["result_source"] == "frozen_run_snapshot"
     assert status["summary_present"] is False
     assert status["phases"][0]["attempts_this_run"] == 0

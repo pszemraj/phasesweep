@@ -54,7 +54,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _validate_trial_target,
 )
-from phasesweep.errors import OperatorAction
+from phasesweep.errors import OperatorAction, PathFreeStep
 from phasesweep.runtime.json import JsonObject, json_map
 
 
@@ -183,7 +183,7 @@ def _load_winner(
     """
     inherited_winners = {parent: winners[parent] for parent in phase.inherits}
     # Skipped phases are checked in order, so every phase before this one has its winner.
-    run_it_first = f"Run with `--from-phase {phase.name}`."
+    run_it_first = PathFreeStep(f"Run with `--from-phase {phase.name}`.")
     if publication is None or phase.name not in publication.winners:
         raise ResumeWinnerMissingError(
             f"Skipped phase {phase.name!r} has no published winner.", remediation=run_it_first

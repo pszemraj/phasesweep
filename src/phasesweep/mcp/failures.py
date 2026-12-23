@@ -38,12 +38,12 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.errors import (
     FRESH_FORMAT_STUDY,
-    FRESH_STUDY,
     OTHER_FORMAT_STEP,
     AmbientCudaVisibilityError,
     ForeignPidNamespaceError,
     GpuConfigurationError,
     OperatorAction,
+    PathFreeStep,
     PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
@@ -229,11 +229,13 @@ def _with_users_step(fact: str, error: PhaseSweepError) -> str:
     """Follow a fact with the step the command line prints for the same error.
 
     :param str fact: What happened, as a sentence.
-    :param PhaseSweepError error: The failure, whose step names no path.
-    :return str: The fact, then the step if the error has one.
+    :param PhaseSweepError error: The failure.
+    :return str: The fact, then the step if the error has one that names no path.
     """
     step = error.remediation
-    return f"{fact} Ask the user to {step[0].lower()}{step[1:]}" if step else fact
+    if not isinstance(step, PathFreeStep):
+        return fact
+    return f"{fact} Ask the user to {step[0].lower()}{step[1:]}"
 
 
 #: What a copy of a standing tree shares with its original, as the refusal names it.
@@ -256,9 +258,10 @@ def copy_wording(error: ArtifactRootConflictError) -> str | None:
     """
     if error.copy_shares is None:
         return None
-    return (
+    return _with_users_step(
         "This experiment's artifact tree is a copy of another project's, which still stands, and "
-        f"shares its {_SHARED_WITH_ORIGINAL[error.copy_shares]}. Ask the user to {FRESH_STUDY}."
+        f"shares its {_SHARED_WITH_ORIGINAL[error.copy_shares]}.",
+        error,
     )
 
 
@@ -286,21 +289,18 @@ def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
     changed = (
         "The experiment's artifact tree or ledger was created under another `storage` or `workdir`."
     )
-    return f"{_with_log(changed, run_id)} Ask the user to restore those values, or {FRESH_STUDY}."
+    return _with_users_step(_with_log(changed, run_id), error)
 
 
-def _fingerprint_wording(_error: PhaseSweepError, run_id: str) -> str:
+def _fingerprint_wording(error: PhaseSweepError, run_id: str) -> str:
     """Say that a study ran under another config, whose changed values the log lists.
 
-    :param PhaseSweepError _error: Unused; its message and step can name a directory.
+    :param PhaseSweepError error: The mismatch, whose message can name a directory.
     :param str run_id: Run whose log lists what changed.
     :return str: The remediation.
     """
     changed = "A phase's recorded study ran under another config or trainer environment."
-    return (
-        f"{_with_log(changed, run_id)} Ask the user to restore the recorded value(s), or "
-        f"{FRESH_STUDY}."
-    )
+    return _with_users_step(_with_log(changed, run_id), error)
 
 
 def _resume_wording(error: PhaseSweepError, _run_id: str) -> str:

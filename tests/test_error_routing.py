@@ -46,6 +46,7 @@ from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
+    restore_or_new_study,
 )
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.failures import _FAILURE_CODES, FailureCode, terminal_failure_payload
@@ -208,6 +209,32 @@ def test_a_refused_copy_names_what_it_shares_with_the_standing_project(
     )
 
 
+@pytest.mark.parametrize(
+    ("step", "told"),
+    [
+        (
+            restore_or_new_study("the `storage` this tree was created with"),
+            " Ask the user to restore the `storage` this tree was created with, or set a new "
+            "`experiment` name.",
+        ),
+        ("Set `storage: journal:////private/study.journal`.", ""),
+    ],
+    ids=["another-storage", "moved-away-from-its-journal"],
+)
+def test_an_artifact_root_conflict_gives_its_own_step_or_leaves_it_to_the_log(
+    step: str, told: str
+) -> None:
+    """A tree moved away from its journal needs that journal's path, which only the log may name; a new experiment would train its finished trials again."""
+    error = ArtifactRootConflictError("m", action=OperatorAction.FIX_CONFIG, remediation=step)
+    failure = terminal_failure_payload(
+        error, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert failure["remediation"] == (
+        "The experiment's artifact tree or ledger was created under another `storage` or "
+        f"`workdir`. {_LOG_SAYS_WHY}{told}"
+    )
+
+
 #: PhaseSweepError subclasses no MCP run, launch, read or recovery can raise, with the reason.
 _UNREACHABLE_FROM_MCP: dict[type[PhaseSweepError], str] = {
     NoFeasibleTrialError: "never raised itself; its three subclasses are",
@@ -258,7 +285,7 @@ _FORWARDED: set[type[PhaseSweepError]] = {
 def test_every_failure_code_is_worded_without_the_message_of_an_error_that_can_name_a_path(
     tmp_path: Path,
 ) -> None:
-    """Each row has its code and a text of its own, and only the types whose raises name no path or sampled value forward their message."""
+    """Each row has its code and a text of its own, only the types whose raises name no path or sampled value forward their message, and no row forwards a step that its raise does not mark path-free."""
     leak = f"{tmp_path}/trial secret_lr=3"
     typed: dict[type[PhaseSweepError], dict[str, object]] = {
         PhaseAbortRefusedError: {"path_free": "Phase 'p' stopped in an earlier run."},
@@ -273,6 +300,7 @@ def test_every_failure_code_is_worded_without_the_message_of_an_error_that_can_n
             if error_type is WorkerPreparationError
             else error_type(leak, **typed.get(error_type, {}))
         )
+        error.remediation = f"Restore {leak}."
         failure = terminal_failure_payload(
             error, run_id="r0", stage="execution", cleanup_confirmed=True
         )
