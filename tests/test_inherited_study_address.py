@@ -601,6 +601,31 @@ def test_failures_their_study_went_on_past_do_not_stop_the_one_that_adopts_them(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("edit", ["insert", "gate"])
+def test_a_kept_retry_that_measured_goes_before_the_crash_it_replaced(
+    tmp_path: Path, edit: str
+) -> None:
+    """The target alone would leave the retry out, and the phase would publish a worse winner than it has."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, n_trials: int, *gates: RequiredFileGate) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=(1, 2, 3), sampler="grid")
+        return _last(spec, n_trials=n_trials, gates=list(gates))
+
+    (tmp_path / "broken").write_text("1")
+    run_experiment(chain(False, 3))
+    (tmp_path / "broken").unlink()
+    assert run_experiment(chain(False, 4))["last"].metric == 4
+    before = _calls(calls)
+
+    gate = RequiredFileGate(type="required_file", path="stdout.log")
+    edited = chain(True, 3) if edit == "insert" else chain(False, 3, gate)
+
+    assert run_experiment(edited)["last"].metric == 4
+    assert _calls(calls)[len(before) :] == (["middle"] if edit == "insert" else [])
+
+
+@pytest.mark.integration
 def test_the_dry_run_counts_kept_failures_from_the_raise_that_retired_an_abort(
     tmp_path: Path,
 ) -> None:

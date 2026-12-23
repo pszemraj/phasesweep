@@ -973,20 +973,24 @@ def _assumed_verdict(
 
 
 def _best_fit(
-    candidates: Iterable[_Candidate], at: int, draw: str | None = None
+    candidates: Iterable[_Candidate], at: int, draw: str | None = None, *, by_result: bool
 ) -> _Candidate | None:
     """Pick the attempt that fills a slot out of those that can.
 
     One of the same physical draw goes first, then one that trained at the slot's position, so an attempt that fits several draws leaves each to the attempt made for it. The oldest goes first among equals.
 
+    Before all that, a grid cell or fixed configuration takes an attempt whose trainer finished, so a crash never holds the slot of the retry that replaced it. A random draw's retry is placed after it instead (:func:`walk`), since the crash spends a trial its groups are sized by.
+
     :param Iterable[_Candidate] candidates: Kept attempts that can fill the slot, oldest first.
     :param int at: The slot's draw position.
     :param str | None draw: The physical draw a rerun repeats, if known.
+    :param bool by_result: Whether an attempt whose trainer finished goes first.
     :return _Candidate | None: The attempt, or ``None`` without one.
     """
     return min(
         candidates,
         key=lambda candidate: (
+            by_result and not candidate.measured,
             draw is not None and candidate.draw != draw,
             candidate.position != at,
         ),
@@ -1035,6 +1039,7 @@ def walk(
         else set()
     )
     positioned = phase.sampler.type == "random" and phase_draws(phase)
+    by_result = phase.sampler.type == "grid" or not phase_draws(phase)
     cells = None
     if phase.sampler.type == "grid" and phase_draws(phase):
         sampler = mirror.sampler
@@ -1052,16 +1057,28 @@ def walk(
             return
         candidates = pool if replay is None else pool[:1]
         positions = _draw_positions(trials)
-        if slot.rerun is None and draws_whole_groups(phase):
-            # Retries run before a new group, and one left out would leave its slot to that group.
-            for failed in _failed_draws(trials):
-                at = positions[failed.number]
-                if any(
-                    kept.terminal and kept.fills_draw(phase, failed.params, at)
-                    for kept in candidates
-                ):
-                    slot = Slot(failed)
-                    break
+        if (
+            replay is None
+            and slot.waiting is None
+            and draws_whole_groups(phase)
+            and (slot.rerun is None or not _trial_interrupted(slot.rerun))
+        ):
+            # Kept draws come before kept retries, as they were first tried, and both before a
+            # launch, which would end the walk or give a kept retry's slot to a new group.
+            drawn = max(positions.values(), default=-1)
+            if _undrawn_cells(phase, trials) and any(kept.position > drawn for kept in pool):
+                slot = Slot(None)
+            else:
+                retried = (
+                    Slot(failed)
+                    for failed in _failed_draws(trials)
+                    if any(
+                        kept.terminal
+                        and kept.fills_draw(phase, failed.params, positions[failed.number])
+                        for kept in pool
+                    )
+                )
+                slot = next(retried, slot)
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
             at = positions[slot.rerun.number]
@@ -1078,7 +1095,7 @@ def walk(
             )
             attempt_id = slot.rerun.user_attrs.get(ATTEMPT_ID_ATTR)
             draw = draws.get(attempt_id) if isinstance(attempt_id, str) else None
-            match = _best_fit(eligible, at, draw)
+            match = _best_fit(eligible, at, draw, by_result=by_result)
         else:
             at = max(positions.values(), default=-1) + 1
             if cells is not None and at >= cells:
@@ -1098,6 +1115,7 @@ def walk(
                         if candidate.fills_draw(phase, asked.params, at)
                     ),
                     at,
+                    by_result=by_result,
                 )
         if match is None:
             if replay is not None:

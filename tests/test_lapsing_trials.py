@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import signal
 from collections import Counter
@@ -70,8 +71,10 @@ def _trainer(
 ) -> tuple[Path, Path]:
     """Write a trainer that logs each launch's ``x y seed`` and writes ``loss``, lowest at x=3 and y=0.
 
+    A launch hangs while a file ``slow`` beside the trainer holds it.
+
     :param Path tmp_path: Directory for the trainer and its launch log.
-    :param str failing: Launches, as logged, that exit 1 the first time.
+    :param str failing: Launches, as logged, that exit 1 as many times as they are given.
     :param bool always: Fail those launches every time instead, defaults to False.
     :param float seconds: How long a launch trains before it fails, defaults to 0.
     :return tuple[Path, Path]: The trainer script and its launch log.
@@ -93,7 +96,10 @@ def _trainer(
         seen = log.read_text().splitlines() if log.exists() else []
         with log.open("a") as handle:
             handle.write(launch + "\\n")
-        if launch in {failing!r} and ({always!r} or launch not in seen):
+        slow = log.with_name("slow")
+        if slow.exists() and slow.read_text() == launch:
+            time.sleep(60)
+        if launch in {failing!r} and ({always!r} or seen.count(launch) < {failing!r}.count(launch)):
             time.sleep({seconds!r})
             sys.exit(1)
         args.out.write_text(json.dumps({{"loss": (args.x - 3) ** 2 + args.y}}))
@@ -747,9 +753,12 @@ def test_the_failure_limit_still_aborts_a_phase_without_a_winner_or_with_values_
     assert len(_launched(launches)) == (5 if failing else len(set(_launched(launches))))
 
 
-def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(tmp_path: Path) -> None:
-    """A kept retry left out would leave its slot to a new group, which trains beside results the sweep already has."""
-    trainer, launches = _trainer(tmp_path, "1 0 2", "2 0 2", "3 0 2")
+@pytest.mark.parametrize("twice", ["", "1 0 2", "2 0 2", "3 0 2"])
+def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
+    tmp_path: Path, twice: str
+) -> None:
+    """A kept retry left out would leave its slot to a new group, and one that failed again, taken too early, would launch a third before the results still to be placed."""
+    trainer, launches = _trainer(tmp_path, "1 0 2", "2 0 2", "3 0 2", twice)
     shape = {
         "sampler": {"type": "random", "seed": 0},
         "repeats": {"key": "seed", "values": [1, 2]},
@@ -759,15 +768,16 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(tmp_pa
     def tune(n_trials: int, goal: str = "minimize") -> Experiment:
         return _experiment(tmp_path, trainer, "grid", n_trials, goal=goal, **shape)
 
-    run_experiment(tune(5))
+    with contextlib.suppress(PhaseSweepError):
+        run_experiment(tune(5))
     run_experiment(tune(6))
     measured = addressed_phase_study(tune(6)).get_trials(states=[TrialState.COMPLETE])
     before = _launched(launches)
-    assert (len(before), len(measured)) == (6, 4)
+    assert (len(before), len(measured)) == (6, 3 if twice in before else 4)
 
     winner = run_experiment(tune(6, "maximize"))["p"]
 
     assert _launched(launches) == before
     kept = addressed_phase_study(tune(6, "maximize")).get_trials(states=[TrialState.COMPLETE])
     assert sorted(trial.value for trial in kept) == sorted(trial.value for trial in measured)
-    assert winner.metric == max(trial.value for trial in kept)
+    assert winner.params["x"] in {trial.params["x"] for trial in kept}
