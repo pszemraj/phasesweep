@@ -513,6 +513,7 @@ def test_a_new_commit_between_runs_warns_and_flags_the_winner(
         0,
     )
     assert states in summary["remedy"]
+    assert "set a new `experiment` name" in summary["remedy"]
     assert "patch" not in summary["remedy"]
     # The winner is trial 0, whose code is the first commit, whichever commit the publishing
     # generation started under.

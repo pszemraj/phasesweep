@@ -1210,8 +1210,8 @@ def _confound_summary(
             "verdict": revision["verdict"],
             "remedy": (
                 f"Ranked trials ran under {plural(len(states), 'code state')}: "
-                f"{code_states_text(states)}. Judge whether the difference can move the "
-                "objective."
+                f"{code_states_text(states)}. If the difference can move the objective, set a new "
+                "`experiment` name to train every trial under one version."
                 if states is not None and revision["verdict"] == "heterogeneous"
                 else None
             ),
