@@ -1567,19 +1567,12 @@ def report_delivery(experiment: Experiment) -> None:
 
 
 class DeliveryCounts(NamedTuple):
-    """What a scope still owes MLflow, records and creations apart, and what it delivered."""
+    """What a scope still owes MLflow and what it delivered."""
 
-    records: int
-    """Delivery records still to be sent."""
-    creations: int
-    """Unconfirmed run creations still to be settled by a search."""
+    pending: int
+    """Delivery records to send and unconfirmed run creations for a search to settle."""
     delivered: int
     """Delivery records MLflow accepted."""
-
-    @property
-    def pending(self) -> int:
-        """Return everything still owed: the pending records and creations together."""
-        return self.records + self.creations
 
 
 def delivery_counts(
@@ -1599,7 +1592,7 @@ def delivery_counts(
     :param str | None live: A run known to be live, whose summary run is saved at its closeout.
     :raises OSError: A record cannot be read.
     :raises ValueError: A record is malformed.
-    :return DeliveryCounts: Pending records and creations, and delivered records.
+    :return DeliveryCounts: The counts.
     """
     states = [_read_delivery(path).state for path in _records(experiment, generation_id)]
     records = (
@@ -1612,7 +1605,7 @@ def delivery_counts(
     creations = len(pending_creation_records(experiment, generation_id)) + len(unbound)
     owed = records + sum(generation != live for generation in unsaved)
     # A dropped record's run is gone for good: it is owed nowhere and was delivered nowhere.
-    return DeliveryCounts(owed, creations, len(states) - records - states.count("dropped"))
+    return DeliveryCounts(owed + creations, len(states) - records - states.count("dropped"))
 
 
 def require_mlflow_block(experiment: Experiment) -> None:

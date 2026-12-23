@@ -53,7 +53,7 @@ from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
-from phasesweep.tracking.mlflow import _publish
+from phasesweep.tracking.mlflow import OperationUnavailableError, _publish
 from phasesweep.tracking.session import (
     BINDING_FILE,
     INHERITS_FILE,
@@ -543,7 +543,12 @@ def test_failure_projection_outage_preserves_error_and_retries(tmp_path, monkeyp
         requests.append(args[2])
         raise RuntimeError("Transport disconnected")
 
+    def unanswered(*args, **kwargs):
+        raise OperationUnavailableError("MLflow did not answer in time.")
+
     monkeypatch.setattr(publication, "call_tracking", outage)
+    # The question whether the refused record's run still exists meets the same outage.
+    monkeypatch.setattr(session, "call_tracking", unanswered)
     reports = []
     with pytest.raises(type(error)) as caught:
         run_experiment(experiment, terminal_callback=reports.append)

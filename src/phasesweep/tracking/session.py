@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,10 +32,9 @@ from phasesweep.runtime.json import (
     strict_json_loads,
     versioned_object,
 )
-from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, recorded_process_check
 from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import servicing_shutdown_signal
-from phasesweep.runtime.terminal import command_line, plural
+from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.mlflow import (
     OperationOutcomeUnknownError,
     OperationRejectedError,
@@ -164,35 +163,6 @@ def record_generation(path: Path) -> str:
     """
     depth = {PENDING_GENERATION_BINDING_FILE: 0, PENDING_ATTEMPT_BINDING_FILE: 2}.get(path.name, 1)
     return path.parents[depth].name
-
-
-def count_text(records: int, creations: int, *, verbs: tuple[str, str] = ("", "")) -> str:
-    """Count delivery records and unconfirmed run creations in the words every MLflow line uses.
-
-    :param int records: Delivery records.
-    :param int creations: Unconfirmed run creations, the intents a search settles.
-    :param tuple[str, str] verbs: Words put before the record count and the creation count.
-    :return str: For example ``2 records and 1 unconfirmed run creation``; ``0 records`` when
-        both are zero.
-    """
-    parts = [f"{verbs[0]}{plural(records, 'record')}"] if records or not creations else []
-    if creations:
-        parts.append(f"{verbs[1]}{plural(creations, 'unconfirmed run creation')}")
-    return " and ".join(parts)
-
-
-def refused_text(refused: Collection[Path]) -> str:
-    """Say what MLflow refused in a delivery and where each cause was logged.
-
-    :param Collection[Path] refused: The records and creation intents MLflow refused.
-    :return str: A sentence with a leading space, or an empty string when none were refused.
-    """
-    if not refused:
-        return ""
-    creations = sum(path.name.endswith(_PENDING_SUFFIX) for path in refused)
-    what = count_text(len(refused) - creations, creations, verbs=("", "the search for "))
-    where = "its cause is in its warning" if len(refused) == 1 else "each cause is in its warning"
-    return f" MLflow refused {what}; {where} above."
 
 
 def tracking_root(experiment: Experiment) -> Path:
@@ -414,7 +384,6 @@ def tracking_operation(experiment: Experiment, generation_id: str) -> Iterator[t
     :return Iterator[tuple[str, Path]]: Operation identity and process directory.
     """
     from phasesweep.engine.attempts import _register_tracking_operation, _retire_active_attempt
-    from phasesweep.engine.paths import _attempts_dir
     from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
 
     operation_id = uuid4().hex
@@ -436,13 +405,9 @@ def tracking_operation(experiment: Experiment, generation_id: str) -> Iterator[t
         except ValueError as exc:
             # The body's own failure may already say the worker is unresolved, so it wins.
             if not body_raised:
-                entry_path = _attempts_dir(experiment) / f"{operation_id}.json"
                 raise ProcessCleanupUncertainError(
                     f"Tracking operation {operation_id} has an unreadable lifecycle record in "
-                    f"{directory} ({str(exc).rstrip('.')}); its worker may still be running. "
-                    + recorded_process_check(
-                        str(directory / PROCESS_IDENTITY_FILE), entry=str(entry_path)
-                    ),
+                    f"{directory} ({str(exc).rstrip('.')}); its worker may still be running.",
                     action=OperatorAction.RESTORE_TREE,
                 ) from exc
             log.warning(

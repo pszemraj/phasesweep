@@ -102,7 +102,8 @@ def test_scoped_sync_delivers_an_equivalent_older_pending_attempt(tmp_path, monk
     assert session.read_record(later_path)["state"] == "delivered"
     assert _run_shows(uploads, attempt) == ("FINISHED", 1.0, 1.0)
     scoped = publication.delivery_counts(newest, newer, shared=True)
-    assert scoped.records == 3
+    # Its attempt, the older upload it shares, the winner, and a summary run still to create.
+    assert scoped.pending == 4
     path = write_experiment_config(tmp_path / "newest.yaml", newest)
     app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, path))
     stage_dead_run(store, newer, path, registry.get("srv").id, cleanup_uncertain=False)

@@ -151,34 +151,6 @@ def same_pid_namespace(pid_namespace: str) -> bool:
     return current is not None and current == pid_namespace
 
 
-def group_members_command(pgid: str) -> str:
-    """Render the ``pgrep`` command that lists every live member of a process group.
-
-    A group outlives its leader while any child remains, so it is listed by its number.
-
-    :param str pgid: The recorded process group, or a placeholder for the reader to fill in.
-    :return str: The command, in backticks, for a refusal's remedy.
-    """
-    return f"`pgrep -a -g {pgid}`"
-
-
-def recorded_process_check(identity_location: str, entry: str = "the entry file") -> str:
-    """Word the manual check of a recorded trial process and the deletion it makes safe.
-
-    The recorded group number means something only in the PID namespace the sweep ran in, so
-    a host shell's listing answers for a sandbox-recorded group only once that sandbox ended.
-
-    :param str identity_location: Path or description of where ``process_identity.json`` is.
-    :param str entry: The registry entry to delete, as a path or ``the entry file``.
-    :return str: The step to read the group, list its members and then delete the entry.
-    """
-    return (
-        f"Read pgid from {identity_location} and run {group_members_command('<pgid>')} where "
-        "the sweep ran, in a host shell or inside its sandbox; a sandbox that has ended left no "
-        f"process. Once it lists none, delete {entry}."
-    )
-
-
 def recorded_process_blockers(
     pid_namespace: str, *, processes: Mapping[int, int | None], pgids: Collection[int]
 ) -> tuple[int, ...] | None:
