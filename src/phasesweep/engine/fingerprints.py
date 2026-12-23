@@ -267,15 +267,8 @@ def moved_trainer_directory(
         return None
     trainer = trainer_directory(experiment)
     directory = resolve_trainer_directory(experiment, recorded, recorded_root, trainer)
-    if directory is None:
+    if directory is None or (directory.exists() and not _same_directory(directory, trainer)):
         return None
-    if directory.exists():
-        try:
-            if not directory.samefile(trainer):
-                return None
-        except OSError:
-            # Keep the recorded-directory diagnostic when the current place is unavailable.
-            return None
     return directory
 
 
