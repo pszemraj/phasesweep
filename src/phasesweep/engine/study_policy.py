@@ -43,6 +43,7 @@ from phasesweep.engine.fingerprints import (
     capped_listing,
     phase_study_name,
 )
+from phasesweep.engine.grid_order import recorded_search_space
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
     TargetRaise,
@@ -277,9 +278,33 @@ def _standing_abort(
     if _awaits_cleanup_recovery(study, abort):
         return abort, False
     streak = _tripped_streak(abort)
-    raised_limit = streak is not None and phase.max_consecutive_failures > streak
+    retires = _target_raised(phase, abort) or (
+        streak is not None
+        and (phase.max_consecutive_failures > streak or _grew_once_tried(phase, study))
+    )
     # A raised n_trials whose remainder lapsed leaves no slot, so the abort still stands.
-    return abort, finished < target and (_target_raised(phase, abort) or raised_limit)
+    return abort, finished < target and retires
+
+
+def _grew_once_tried(phase: Phase, study: optuna.Study) -> bool:
+    """Say whether a grid gained values after every one it had was drawn, so its next draws are new work.
+
+    :param Phase phase: The phase, whose search space may be larger than the study's.
+    :param optuna.Study study: The phase's study.
+    :return bool: Whether the draws fill an earlier grid of the study and leave the current one open.
+    """
+    trials = study.get_trials(deepcopy=False)
+    record = _recorded_identity(study)
+    if record is None or phase.sampler.type != "grid" or not _undrawn_cells(phase, trials):
+        return False
+    drawn = len(set(_draw_positions(trials).values()))
+    return any(
+        drawn
+        == grid_cardinality(
+            phase.model_copy(update={"search_space": recorded_search_space(entry["search_space"])})
+        )
+        for entry in record["search_spaces"]
+    )
 
 
 def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:
@@ -612,19 +637,25 @@ def _accepted_trial_target(study: optuna.Study) -> int:
     return max(stored or 0, finished, 0 if recovery is None else recovery.trial_target)
 
 
-def _trial_target_floor(study: optuna.Study, experiment: Experiment) -> tuple[int, str]:
+def _trial_target_floor(
+    study: optuna.Study, phase: Phase, experiment: Experiment
+) -> tuple[int, str]:
     """Return the lowest ``n_trials`` the study's recorded state allows, and the reason.
 
     Finished trials stand, and so do the targets a recorded decision was taken at: the
     target that resumed the phase past an abort, and the target a standing abort stopped at,
     which only a higher one retires. A target a launch accepted but never reached records no
-    decision, so a run after an interruption may lower it.
+    decision, so a run after an interruption may lower it. Nor does an abort that only ended
+    the retries of a phase whose result stands.
 
     :param optuna.Study study: Study whose recorded state is read.
+    :param Phase phase: The phase.
     :param Experiment experiment: Config whose bounds judge whether a recorded streak abort stands.
     :return tuple[int, str]: The floor and what holds it, worded to follow the phase name.
     :raises StudySchemaMismatchError: The recovery record or the recorded outcomes are malformed.
     """
+    from phasesweep.engine.selection import retries_ended
+
     finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     floors = [(finished, f"already has {plural(finished, 'finished trial')}")]
     recovery = _load_recovery_record(study)
@@ -632,7 +663,11 @@ def _trial_target_floor(study: optuna.Study, experiment: Experiment) -> tuple[in
         resumed = recovery.trial_target
         floors.append((resumed, f"continued past an abort at n_trials={resumed}"))
     abort = _load_phase_policy_state(study, experiment).abort
-    if abort is not None and isinstance(stopped := abort["trial_target"], int):
+    if (
+        abort is not None
+        and isinstance(stopped := abort["trial_target"], int)
+        and not retries_ended(study, experiment, phase)
+    ):
         floors.append((stopped, f"aborted at n_trials={stopped}"))
     # On a tie the finished count is the reason given: it is the one that cannot change.
     return max(floors, key=lambda floor: floor[0])
@@ -647,7 +682,7 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
     :raises TrialTargetRefusedError: The target is below the recorded floor or too low for the
         grid.
     """
-    floor, reason = _trial_target_floor(study, experiment)
+    floor, reason = _trial_target_floor(study, phase, experiment)
     name = phase.name
     if phase.n_trials < floor:
         raise TrialTargetRefusedError(
@@ -1877,7 +1912,7 @@ def _reached_study_refusals(
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
     from phasesweep.engine.reread import reusable_studies
-    from phasesweep.engine.selection import accepted_partial
+    from phasesweep.engine.selection import accepted_partial, retries_ended
 
     siblings = checked if siblings is None else siblings
     reached: list[tuple[Phase, optuna.Study]] = []
@@ -1904,10 +1939,14 @@ def _reached_study_refusals(
             judged = study if plan is None else plan.failed
             judged_trials = judged.get_trials(deepcopy=False)
             finished = len(_finished_trials(judged_trials))
-            needs_new_trials = accepted_partial(judged, experiment, phase) is None and (
-                _trial_target(phase, judged_trials) > finished
-                if plan is None
-                else min(plan.launches) > 0
+            needs_new_trials = (
+                accepted_partial(judged, experiment, phase) is None
+                and not retries_ended(judged, experiment, phase)
+                and (
+                    _trial_target(phase, judged_trials) > finished
+                    if plan is None
+                    else min(plan.launches) > 0
+                )
             )
             if needs_new_trials:
                 _launch_preflight(

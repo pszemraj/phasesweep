@@ -867,7 +867,7 @@ def test_winner_carried_from_a_generation_that_crashed_before_publication_publis
     recovery_marker = tmp_path / "recovered.txt"
     crashing = _evidence_experiment(
         tmp_path,
-        n_trials=2,
+        n_trials=3,
         trainer_body=_FLAKY_TRAINER,
         max_consecutive_failures=1,
         fixed_overrides={"recovered": str(recovery_marker)},
@@ -885,7 +885,7 @@ def test_winner_carried_from_a_generation_that_crashed_before_publication_publis
     recovery_marker.write_text("ok\n")
     recovering = _evidence_experiment(
         tmp_path,
-        n_trials=3,
+        n_trials=4,
         trainer_body=_FLAKY_TRAINER,
         max_consecutive_failures=1,
         fixed_overrides={"recovered": str(recovery_marker)},

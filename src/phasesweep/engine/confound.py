@@ -187,7 +187,6 @@ SlotState: TypeAlias = Literal["measured", "infeasible", "pending"] | int
 """How one slot of a configuration ended: measured inside the bounds, measured outside them,
 still waiting for an attempt, or failed, as the number of its latest failed attempt."""
 
-_PENDING_STATES = frozenset({"WAITING", "RUNNING"})
 # Evaluation positions within this fraction of the furthest one count as one
 # point: a fixed-token batch-size sweep stops each trial within a batch of its
 # budget, while a truncated trial falls short by far more.
@@ -373,7 +372,8 @@ def _slot_state(
     measured = [number for number, state in states.items() if state == "COMPLETE"]
     if measured:
         return "measured" if any(number in feasible for number in measured) else "infeasible"
-    if any(state in _PENDING_STATES or number in waiting for number, state in states.items()):
+    # A retry only queued when the winner is selected never ran, so the failure before it stands.
+    if any(state == "RUNNING" or number in waiting for number, state in states.items()):
         return "pending"
     failures = [number for number, state in states.items() if state == "FAIL"]
     return max(failures) if failures else "pending"

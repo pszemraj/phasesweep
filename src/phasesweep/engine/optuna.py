@@ -241,6 +241,22 @@ def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     return len(holding) - len(set(holding))
 
 
+def _untried_draws(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
+    """Count the draws the phase's ``n_trials`` still pays for that no finished attempt tried.
+
+    :param Phase phase: Phase whose ``n_trials`` is judged.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :return int: The draws whose trainer never ran to an end, failed or not.
+    """
+    finished = _finished_trials(trials)
+    left = phase.n_trials - len(finished)
+    cells = drawn_cells(phase, retried=_retried_attempts(trials))
+    if cells is not None:
+        positions = _draw_positions(trials)
+        left = min(left, cells - len({positions[trial.number] for trial in finished}))
+    return max(0, left)
+
+
 def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     """Return the finished trials that meet the phase's target: the one completion rule.
 

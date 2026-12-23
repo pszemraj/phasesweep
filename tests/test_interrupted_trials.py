@@ -916,7 +916,7 @@ def test_a_recovered_verdict_trips_the_failure_limit_as_a_live_one_does(
     limit = 1 if verdict == "failure" else 2
     experiment, launches = wandb_objective_experiment(
         tmp_path,
-        n_trials=2,
+        n_trials=3,
         switch_at_launch=(tracker, 2, "denied" if path == "recovered" else final_mode),
         max_consecutive_failures=limit,
         metric_max=None if verdict == "failure" else 0.5,
@@ -938,7 +938,7 @@ def test_a_recovered_verdict_trips_the_failure_limit_as_a_live_one_does(
         "schema_version": 1,
         "policy": "max_consecutive_failures",
         "completion_sequence": 2,
-        "trial_target": 2,
+        "trial_target": 3,
         "cause": f"{limit} consecutive failed/infeasible trials reached "
         f"max_consecutive_failures={limit}.",
         "threshold": limit,
@@ -961,7 +961,7 @@ def test_tracker_outage_preserves_a_parallel_peers_failure_limit_abort(
     from phasesweep.runtime.time import utc_now_iso
 
     experiment, launches = wandb_objective_experiment(
-        tmp_path, n_trials=2, n_jobs=2, max_consecutive_failures=1
+        tmp_path, n_trials=3, n_jobs=2, max_consecutive_failures=1
     )
     both_reading = threading.Barrier(2)
     launches_stopped = threading.Event()

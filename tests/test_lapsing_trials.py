@@ -15,6 +15,7 @@ from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import sampler_warnings
 from phasesweep.engine.errors import PhaseTrialsFailedError
 from phasesweep.engine.state import ATTEMPT_ID_ATTR
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
@@ -360,3 +361,218 @@ def test_only_a_target_above_a_bounded_phases_draws_warns(
     """A seeded random phase draws a new repeat group as ``n_trials`` grows, so its remainder is no mistake to point at."""
     phase = Phase.model_validate({"name": "p", "n_trials": n_trials, **fields})
     assert any("only retry failures" in text for text in sampler_warnings(phase)) is warns
+
+
+@pytest.mark.parametrize("persistent", [True, False], ids=["recorded", "in-memory"])
+@pytest.mark.parametrize("shape", ["grid", "parallel-grid", "repeat-grid"])
+def test_a_value_that_always_fails_ends_its_retries_and_keeps_the_phases_winner(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, shape: str, persistent: bool
+) -> None:
+    """With every value tried and a winner in hand, the failure limit saves only retries, so it never withholds the results."""
+    cells = _CELLS[shape]
+    trainer, launches = _trainer(tmp_path, cells[0], always=True)
+    experiment = _experiment(tmp_path, trainer, shape, 40, persistent=persistent)
+
+    winner = run_experiment(experiment)["p"]
+
+    counts = Counter(_launched(launches))
+    assert winner.metric == min((float(cell.split()[0]) - 3) ** 2 for cell in cells[1:])
+    assert {cell: counts[cell] for cell in cells[1:]} == dict.fromkeys(cells[1:], 1)
+    # Other running retries finish, so a parallel phase can pass the limit by one per other job.
+    assert 4 <= counts[cells[0]] <= 5 + experiment.phases[0].n_jobs
+    assert "max_consecutive_failures=5 ended the retries" in caplog.text
+
+
+def test_an_ended_phase_replays_and_a_raise_starts_another_round_of_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The dry run, ``status`` and a replay read the phase as complete, and a raise of either key retries the failure again."""
+    trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
+    caplog.set_level(logging.INFO)
+
+    def run(n_trials: int, limit: int) -> int:
+        experiment = _experiment(
+            tmp_path, trainer, "grid", n_trials, max_consecutive_failures=limit
+        )
+        before = len(_launched(launches))
+        assert run_experiment(experiment)["p"].params == {"x": 3}
+        return len(_launched(launches)) - before
+
+    first = run(20, 3)
+    ended = _experiment(tmp_path, trainer, "grid", 20, max_consecutive_failures=3)
+    caplog.clear()
+    run_experiment(ended, dry_run=True)
+    assert plan_total(caplog).startswith("would launch 0 trials")
+    config = write_experiment_config(tmp_path / "sweep.yaml", ended)
+    capsys.readouterr()
+    assert invoke_cli_boundary(["status", str(config)], monkeypatch) == 0
+    assert f"n_trials: {first}\n" in capsys.readouterr().out
+
+    assert [run(20, 3), run(first, 3), run(21, 3), run(21, 5)] == [0, 0, 3, 5]
+
+
+def test_a_grid_that_grows_after_its_retries_ended_trains_the_new_value(tmp_path: Path) -> None:
+    """The limit ended retries, not the search, and a retry it left queued neither blocks the new value nor hides its value's failure."""
+    trainer, launches = _trainer(tmp_path, "1 0 0", "2 0 0", always=True)
+
+    def grid(*choices: int) -> Experiment:
+        space = {"x": {"type": "categorical", "choices": list(choices)}}
+        return _experiment(
+            tmp_path, trainer, "grid", 20, max_consecutive_failures=3, search_space=space
+        )
+
+    run_experiment(grid(1, 2, 3))
+    before = len(_launched(launches))
+    grown = grid(1, 2, 3, 4)
+
+    winner = run_experiment(grown)["p"]
+    trained = _launched(launches)[before:]
+
+    assert winner.params == {"x": 3} and trained.count("4 0 0") == 1
+    assert winner.confound is not None
+    assert winner.confound["checks"]["survivorship"]["detail"]["failed"] == 2
+    run_experiment(grown)
+    assert len(_launched(launches)) == before + len(trained)
+
+
+def test_a_changed_reading_keeps_what_a_second_round_of_retries_found(tmp_path: Path) -> None:
+    """The first round ended the retries it had, so a study that reads the trials again still reaches the later success."""
+    trainer, launches = _trainer(tmp_path, "3 0 0", always=True)
+
+    def run(n_trials: int, **fields: JsonValue) -> JsonObject:
+        experiment = _experiment(tmp_path, trainer, "grid", n_trials, **fields)
+        return run_experiment(experiment)["p"].params
+
+    assert run(20) == {"x": 2}
+    _trainer(tmp_path)
+    assert run(21) == {"x": 3}
+    before = _launched(launches)
+
+    assert run(21, gates=[{"type": "required_file", "path": "stdout.log"}]) == {"x": 3}
+
+    assert _launched(launches) == before
+
+
+def test_a_limit_lowered_after_stopping_the_retries_publishes_the_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The limit is judged as the config has it now, with the same answer as one that ended the retries as they ran."""
+    trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            phase_ops,
+            "servicing_shutdown_signal",
+            lambda: signal.SIGINT if len(_launched(launches)) >= 5 else None,
+        )
+        with pytest.raises(PhaseSweepShutdown):
+            run_experiment(_experiment(tmp_path, trainer, "grid", 20))
+    stopped = _launched(launches)
+    lowered = _experiment(tmp_path, trainer, "grid", 20, max_consecutive_failures=2)
+
+    assert run_experiment(lowered)["p"].params == {"x": 3}
+
+    assert _launched(launches) == stopped
+
+
+@pytest.mark.parametrize(
+    "search",
+    [
+        {
+            "sampler": {"type": "grid"},
+            "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4, 5, 6]}},
+        },
+        {
+            "sampler": {"type": "random", "seed": 1},
+            "search_space": {"x": {"type": "float", "low": 1, "high": 6}},
+        },
+    ],
+    ids=["grid", "random"],
+)
+def test_a_failure_streak_that_ends_on_the_last_trial_publishes_the_winner(
+    tmp_path: Path, search: JsonObject
+) -> None:
+    """An abort with no trial left to stop would only withhold the one result that can win."""
+    launches = tmp_path / "launches.txt"
+    trainer = write_trainer(
+        tmp_path / "worse.py",
+        f"""
+        import json, sys
+        from pathlib import Path
+
+        log = Path({str(launches)!r})
+        seen = len(log.read_text()) if log.exists() else 0
+        with log.open("a") as handle:
+            handle.write("x")
+        out = Path(sys.argv[sys.argv.index("--out") + 1])
+        out.write_text(json.dumps({{"loss": seen}}))
+        """,
+    )
+    experiment = _experiment(tmp_path, trainer, "grid", 6, **search)
+    metric = experiment.metric.model_copy(update={"max": 0.5})
+    experiment = experiment.model_copy(update={"metric": metric})
+
+    assert [run_experiment(experiment)["p"].metric for _ in range(2)] == [0.0, 0.0]
+
+    assert len(launches.read_text()) == 6
+
+
+@pytest.mark.parametrize("last_one_works", [True, False], ids=["works", "fails"])
+def test_a_failure_streak_waits_for_a_trial_that_still_runs(
+    tmp_path: Path, last_one_works: bool
+) -> None:
+    """A parallel trial still training when the others reach the limit can win, and only its own failure leaves the phase without a result."""
+    launches = tmp_path / "launches.txt"
+    trainer = write_trainer(
+        tmp_path / "slow.py",
+        f"""
+        import json, sys, time
+        from pathlib import Path
+
+        log = Path({str(launches)!r})
+        first = not log.exists()
+        with log.open("a") as handle:
+            handle.write("run\\n")
+        if first:
+            # Let the two others launch and fail.
+            while len(log.read_text().splitlines()) < 3:
+                time.sleep(0.02)
+            time.sleep(0.5)
+        if not first or not {last_one_works!r}:
+            sys.exit(1)
+        out = Path(sys.argv[sys.argv.index("--out") + 1])
+        out.write_text(json.dumps({{"loss": 0.5}}))
+        """,
+    )
+    experiment = _experiment(
+        tmp_path, trainer, "parallel-grid", 3, n_jobs=2, max_consecutive_failures=2
+    )
+
+    for _ in range(2):
+        if last_one_works:
+            assert run_experiment(experiment)["p"].metric == 0.5
+        else:
+            with pytest.raises(PhaseSweepError):
+                run_experiment(experiment)
+
+    assert len(_launched(launches)) == 3
+
+
+@pytest.mark.parametrize(
+    "failing", [("1 0 0", "2 0 0", "3 0 0"), ()], ids=["nothing-wins", "untried"]
+)
+def test_the_failure_limit_still_aborts_a_phase_without_a_winner_or_with_values_untried(
+    tmp_path: Path, failing: tuple[str, ...]
+) -> None:
+    """The limit is there to stop a broken phase before it spends the rest of its search."""
+    trainer, launches = _trainer(tmp_path, *(failing or ("1 0 0", "2 0 0")), always=True)
+    experiment = _experiment(
+        tmp_path, trainer, "grid", 9, max_consecutive_failures=5 if failing else 1
+    )
+
+    with pytest.raises(PhaseTrialsFailedError, match="aborted"):
+        run_experiment(experiment)
+
+    assert len(_launched(launches)) == (5 if failing else len(set(_launched(launches))))

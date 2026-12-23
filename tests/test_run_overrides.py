@@ -222,7 +222,7 @@ def test_published_winner_survives_a_failed_later_generation(
         phases = [
             experiment.phases[0].model_copy(
                 update={
-                    "n_trials": 2,
+                    "n_trials": 3,
                     "max_consecutive_failures": 1,
                 }
             )

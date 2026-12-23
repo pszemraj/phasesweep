@@ -28,6 +28,7 @@ from phasesweep.engine.errors import (
     PhaseAbortRefusedError,
     PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
+    StudySchemaMismatchError,
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.evidence import (
@@ -44,6 +45,7 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_run_state,
     _trial_target,
+    _untried_draws,
     taken_rows,
 )
 from phasesweep.engine.paths import (
@@ -87,6 +89,7 @@ from phasesweep.engine.study_policy import (
     _at_accepted_partial_target,
     _failure_advice,
     _load_accepted_partial_decision,
+    _load_phase_policy_state,
     _PhasePolicyState,
     _raise_answer,
     _raised_target_step,
@@ -94,6 +97,7 @@ from phasesweep.engine.study_policy import (
     _recovery_advice,
     _standing_abort,
     _trainer_finished,
+    _tripped_streak,
 )
 from phasesweep.engine.trial_dirs import (
     directory_history,
@@ -170,7 +174,7 @@ def _phase_refusal(
     :return PhaseAbortRefusedError | None: The refusal, or ``None`` when the phase may run.
     """
     abort, retired = _standing_abort(phase, study, policy_state)
-    if abort is None or retired:
+    if abort is None or retired or retries_ended(study, experiment, phase):
         return None
     advice = _recovery_advice(experiment, phase, study, abort)
     trials = study.get_trials(deepcopy=False)
@@ -315,6 +319,44 @@ def accepted_partial(
     if not _at_accepted_partial_target(decision, phase):
         return None
     return decision if has_partial_result(study, experiment, phase) else None
+
+
+def retries_ended(study: optuna.Study, experiment: Experiment, phase: Phase) -> bool:
+    """Say whether a failure streak only ended a phase's retries, so the phase is complete.
+
+    The failure limit saves the training a broken phase would waste. Once every draw was tried
+    and a trial the phase trained can win, only retries are left to save: withholding the winner
+    would help nothing. The abort is recorded as any other and judged here, so a corrected
+    bound, a later success or a config that retires it needs no rule of its own.
+
+    :param optuna.Study study: The phase's study, live or an in-memory copy.
+    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
+    :param Phase phase: The phase.
+    :return bool: Whether the phase stops at the limit with a result that stands.
+    """
+    abort, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
+    return (
+        abort is not None
+        and not retired
+        and _tripped_streak(abort) is not None
+        and not _untried_draws(phase, study.get_trials(deepcopy=False))
+        and has_partial_result(study, experiment, phase)
+    )
+
+
+def effective_target(study: optuna.Study, experiment: Experiment, phase: Phase) -> int:
+    """Return the finished trials a phase needs, for a report that must not fail on a damaged record.
+
+    :param optuna.Study study: The phase's study.
+    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
+    :param Phase phase: The phase.
+    :return int: The finished count once the failure limit ended the retries, else the target.
+    """
+    trials = study.get_trials(deepcopy=False)
+    with contextlib.suppress(StudySchemaMismatchError):
+        if retries_ended(study, experiment, phase):
+            return len(_finished_trials(trials))
+    return _trial_target(phase, trials)
 
 
 def select_winner(

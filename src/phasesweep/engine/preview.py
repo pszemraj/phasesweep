@@ -475,6 +475,8 @@ def _preview_phase(
                 "the preview projects recovery before planning its trials",
             )
         )
+    if resume is not None and resume.retries_ended:
+        remaining, target = 0, finished
     if remaining == 0:
         out.verdict = (
             f"target met ({finished} of {target} trials recorded): would replay its existing result"
@@ -680,9 +682,7 @@ def _preview_adoption(
                 verify_evidence=False,
             )
             trials = projected.get_trials(deepcopy=False)
-            if isinstance(verdict, _PhaseResume) and len(_finished_trials(trials)) >= _trial_target(
-                phase, trials
-            ):
+            if isinstance(verdict, _PhaseResume) and not verdict.remaining(phase, trials):
                 verdict = _replay_met_target(
                     experiment,
                     phase,
@@ -896,7 +896,7 @@ def replay_addresses(
             )
             if isinstance(resumed, Winner):
                 winners[phase.name] = resumed
-            elif len(_finished_trials(trials)) >= _trial_target(phase, trials):
+            elif not resumed.remaining(phase, trials):
                 winners[phase.name] = _replay_met_target(
                     experiment, phase, inherited_winners, study, resumed, verify_evidence=False
                 )

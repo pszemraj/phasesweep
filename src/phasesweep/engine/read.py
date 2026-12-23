@@ -109,6 +109,7 @@ from phasesweep.engine.selection import (
     _edge_advisory,
     _inherited_advisory,
     _rank_groups,
+    effective_target,
 )
 from phasesweep.engine.state import (
     DURATION_ATTR,
@@ -1299,7 +1300,9 @@ def _read_status(
                 # Unread trials leave the target at n_trials; a phase with no study yet
                 # completes where a fresh one does.
                 target=(
-                    _trial_target(phase, () if study is None else study.get_trials(deepcopy=False))
+                    _trial_target(phase, ())
+                    if study is None
+                    else effective_target(study, experiment, phase)
                     if stats.available
                     else phase.n_trials
                 ),
@@ -1759,7 +1762,13 @@ def _trial_table(
         columns=columns,
         rows=tuple(rows),
         finished=len(_finished_trials(trials)),
-        target=_trial_target(phase, trials) if available else phase.n_trials,
+        target=(
+            phase.n_trials
+            if not available
+            else _trial_target(phase, trials)
+            if study is None
+            else effective_target(study, experiment, phase)
+        ),
         uncounted=tuple(
             (state, states_counted[state])
             for state in TRIAL_STATE_NAMES

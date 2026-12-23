@@ -844,7 +844,8 @@ def test_parallel_failure_threshold_uses_completion_order(tmp_path: Path) -> Non
         workdir=tmp_path / "runs",
         storage=f"journal:///{db}",
         trainer=trainer,
-        n_trials=3,
+        # More than the three workers can start before the second failure.
+        n_trials=5,
         n_jobs=3,
         gpu_policy="none",
         allow_no_gpu_isolation=True,
@@ -862,7 +863,8 @@ def test_parallel_failure_threshold_uses_completion_order(tmp_path: Path) -> Non
         (trial.user_attrs[TRIAL_OUTCOME_ATTR] for trial in study.trials),
         key=lambda outcome: outcome["sequence"],
     )
-    assert [outcome["outcome"] for outcome in outcomes] == ["failure", "failure", "success"]
+    recorded = [outcome["outcome"] for outcome in outcomes]
+    assert recorded[:2] == ["failure", "failure"] and recorded[-1] == "success"
     # The abort was decided when the second failure recorded its outcome —
     # before the sleeping success could reset the consecutive counter — and
     # is written with that outcome.

@@ -502,25 +502,13 @@ def test_fixed_seeded_random_preview_bounds_retries_by_the_failure_limit(
 @pytest.mark.integration
 def test_seeded_random_remainder_does_not_retire_an_abort_it_cannot_follow(tmp_path: Path) -> None:
     """A raise below a whole group, with no failed member to retry, leaves an infeasible-streak abort standing with its own advice."""
-    calls = tmp_path / "calls.log"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        from pathlib import Path
-
-        calls = Path({str(calls)!r})
-        seen = len(calls.read_text().splitlines()) if calls.exists() else 0
-        with calls.open("a") as log:
-            log.write("run\\n")
-        print("x=" + ("1.0" if seen < 3 else "100.0"))
-        """,
-    )
+    trainer = write_trainer(tmp_path / "trainer.py", 'print("x=100.0")')
 
     def experiment(target: int) -> Experiment:
         phase = Phase(
             name="p",
             n_trials=target,
-            max_consecutive_failures=3,
+            max_consecutive_failures=6,
             sampler=Sampler(type="random", seed=0),
             search_space={"x": IntParam(type="int", low=1, high=9)},
             repeats=Repeats(key="seed", values=[1, 2, 3]),
@@ -535,7 +523,6 @@ def test_seeded_random_remainder_does_not_retire_an_abort_it_cannot_follow(tmp_p
         run_experiment(experiment(7))
 
     _assert_rejudge_remedy(str(refused.value.remediation))
-    assert len(calls.read_text().splitlines()) == 6
 
 
 def _scripted_trainer(tmp_path: Path, script: str) -> tuple[Path, Path]:
@@ -592,19 +579,16 @@ def _mcp_remedy(error: PhaseSweepError) -> str:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("script", "limit"), [("...III", 3), ("IIIIII", 6)], ids=["second-group", "every-group"]
-)
 def test_seeded_random_with_nothing_left_advises_the_target_that_draws_the_next_group(
-    tmp_path: Path, script: str, limit: int
+    tmp_path: Path,
 ) -> None:
-    """An infeasible streak that ends on the target's last whole group advises raising n_trials to the next whole group, never "nothing is left", and that raise draws exactly one more group."""
-    trainer, calls = _scripted_trainer(tmp_path, script)
+    """An infeasible streak that covers every group of the target advises raising n_trials to the next whole group, never "nothing is left", and that raise draws exactly one more group."""
+    trainer, calls = _scripted_trainer(tmp_path, "IIIIII")
     step = "Otherwise, raise phases[p].n_trials from 6 to 9 and rerun to draw a new group of 3 members."
     with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
-        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=limit))
+        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=6))
     with pytest.raises(PhaseAbortRefusedError) as refused:
-        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=limit))
+        run_experiment(_group_experiment(tmp_path, trainer, 6, limit=6))
     for error in (aborted.value, refused.value):
         remedy = str(error.remediation)
         _assert_rejudge_remedy(remedy)
@@ -618,7 +602,7 @@ def test_seeded_random_with_nothing_left_advises_the_target_that_draws_the_next_
         assert "max_consecutive_failures" not in mcp, mcp
     assert len(calls.read_text().splitlines()) == 6
 
-    assert run_experiment(_group_experiment(tmp_path, trainer, 9, limit=limit))["p"].metric == 0.5
+    assert run_experiment(_group_experiment(tmp_path, trainer, 9, limit=6))["p"].metric == 0.5
     assert len(calls.read_text().splitlines()) == 9
 
 

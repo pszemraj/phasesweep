@@ -53,7 +53,7 @@ def test_parallel_outcome_write_with_lost_acknowledgment(
 
     experiment = make_experiment(
         persistent=tmp_path,
-        n_trials=2,
+        n_trials=3,
         n_jobs=2,
         gpu_policy="none",
         allow_no_gpu_isolation=True,
@@ -127,10 +127,10 @@ def test_parallel_outcome_write_with_lost_acknowledgment(
 def test_aborted_phase_is_not_published_by_identical_noop_retry(tmp_path: Path) -> None:
     """A durable abort survives restart: the identical no-op re-run stays failed.
 
-    First invocation: one success, then failures reach the threshold with every
-    trial terminal. A second identical invocation sees ``remaining == 0`` but
-    must not publish the lone COMPLETE trial as a completed phase, which would
-    convert a recorded failure into a success with no new work.
+    First invocation: one success, then failures reach the threshold with a
+    trial still untried. A second identical invocation must neither launch it
+    nor publish the lone COMPLETE trial, which would convert a recorded failure
+    into a success with no new work.
     """
     marker = tmp_path / "succeeded_once"
     trainer = write_trainer(
@@ -149,7 +149,7 @@ def test_aborted_phase_is_not_published_by_identical_noop_retry(tmp_path: Path) 
         workdir=tmp_path / "runs",
         storage=f"journal:///{db}",
         trainer=trainer,
-        n_trials=3,
+        n_trials=4,
         max_consecutive_failures=2,
         sampler={"type": "random", "seed": 7},
     )
@@ -165,8 +165,8 @@ def test_aborted_phase_is_not_published_by_identical_noop_retry(tmp_path: Path) 
     assert record["policy"] == "max_consecutive_failures"
     assert record["consecutive_failures"] == 2
 
-    # Identical retry: no new work is schedulable (3/3 terminal trials), so the
-    # durable abort must keep the phase failed instead of publishing.
+    # Identical retry: one trial is untried, and only a raise retires the durable abort, so the
+    # phase stays failed.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
         run_experiment(exp)
     assert not _last_successful_generation_path(exp).exists()

@@ -228,6 +228,7 @@ phases: list[object] (required)
 
     # Stop the phase after this many consecutive failed or infeasible attempts, an integer >= 1.
     # A feasible success resets the count, and an interrupted attempt leaves it unchanged.
+    # Once every draw was tried and a trial can win, it only ends the retries and the phase completes.
     # Recommended: lower it for an expensive trainer, so a broken configuration stops the phase quickly.
     # Recommended: with repeats over several configurations, keep it above the repeat count, so one failing configuration cannot abort the phase.
     max_consecutive_failures: int = 5

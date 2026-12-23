@@ -396,7 +396,7 @@ def test_cli_verbose_deepens_run_log_and_leaves_the_console_alone(
 
 @pytest.mark.parametrize("n_jobs", [1, 2])
 def test_run_log_reports_abort_after_its_triggering_trial(tmp_path: Path, n_jobs: int) -> None:
-    """The abort stays in its triggering outcome and prints after that trial's progress line."""
+    """The abort stays in its triggering outcome, and the log says that the phase stopped after that trial's progress line."""
     experiment = make_experiment(
         persistent=tmp_path,
         trial_command="false {overrides}",
@@ -415,7 +415,7 @@ def test_run_log_reports_abort_after_its_triggering_trial(tmp_path: Path, n_jobs
     )
     abort = triggering.user_attrs[TRIAL_OUTCOME_ATTR]["abort"]
     lines = run_log_text(experiment).splitlines()
-    abort_lines = [index for index, line in enumerate(lines) if "phase=p ABORTED:" in line]
+    abort_lines = [index for index, line in enumerate(lines) if "phase=p STOPPED:" in line]
     trial_index = next(
         index for index, line in enumerate(lines) if f" p  trial {triggering.number}  " in line
     )

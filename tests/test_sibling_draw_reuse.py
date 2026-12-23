@@ -132,16 +132,16 @@ def test_recovered_abort_accepts_sibling_draw_under_raised_target(tmp_path: Path
         args.out.write_text(json.dumps({"alt": -n} if n == 2 else {"alt": -n, "loss": -n}))
         """,
     )
-    phase = _phase("random", 2).model_copy(update={"max_consecutive_failures": 1})
+    phase = _phase("random", 3).model_copy(update={"max_consecutive_failures": 1})
     with pytest.raises(PhaseTrialsFailedError):
         run_experiment(_config(tmp_path, trainer, phase))
-    raised = phase.model_copy(update={"n_trials": 3})
+    raised = phase.model_copy(update={"n_trials": 4})
     donor = run_experiment(_config(tmp_path, trainer, raised, "alt"))["p"]
     target = _config(tmp_path, trainer, raised)
     for _ in range(2):
         winner = run_experiment(target)["p"]
-        assert (winner.metric, winner.attempt_id) == (-3, donor.attempt_id)
-    assert trainer.with_name("count").read_text() == "3"
+        assert (winner.metric, winner.attempt_id) == (-4, donor.attempt_id)
+    assert trainer.with_name("count").read_text() == "4"
 
 
 @pytest.mark.integration

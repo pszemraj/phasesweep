@@ -30,10 +30,20 @@ from phasesweep.engine.errors import (
     phase_timeout,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
-from phasesweep.engine.optuna import _measured_trial_count, study_named, winning_trial
+from phasesweep.engine.optuna import (
+    _measured_trial_count,
+    _trial_target,
+    study_named,
+    winning_trial,
+)
 from phasesweep.engine.publication import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
-from phasesweep.engine.selection import _phase_refusal, accepted_partial, select_winner
+from phasesweep.engine.selection import (
+    _phase_refusal,
+    accepted_partial,
+    retries_ended,
+    select_winner,
+)
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     Winner,
@@ -537,7 +547,21 @@ class _PhaseResume:
 
     policy_state: _PhasePolicyState
     phase_fingerprint: str
+    #: The abort the config retires, which the run records before new work.
     recovery_abort: JsonObject | None
+    #: Whether the failure limit ended the retries, so nothing is left to launch.
+    retries_ended: bool
+
+    def remaining(self, phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
+        """Count the finished trials the phase still needs.
+
+        :param Phase phase: The phase.
+        :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+        :return int: The trials, none once the retries ended.
+        """
+        if self.retries_ended:
+            return 0
+        return max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
 
 
 def _judge_recorded_phase(
@@ -599,10 +623,12 @@ def _judge_recorded_phase(
     refusal = _phase_refusal(experiment, phase, study, policy_state)
     if refusal is not None:
         raise refusal
+    ended = retries_ended(study, experiment, phase)
     return _PhaseResume(
         policy_state=policy_state,
         phase_fingerprint=phase_fingerprint,
-        recovery_abort=_standing_abort(phase, study, policy_state)[0],
+        recovery_abort=None if ended else _standing_abort(phase, study, policy_state)[0],
+        retries_ended=ended,
     )
 
 

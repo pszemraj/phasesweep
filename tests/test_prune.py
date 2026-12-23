@@ -1790,7 +1790,10 @@ def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_publis
         sampler=Sampler(type="grid"),
         search_space={"x": IntParam(type="int", low=0, high=1)},
     )
-    q = p.model_copy(update={"name": "q", "max_consecutive_failures": 1})
+    wider = {"x": IntParam(type="int", low=0, high=2)}
+    q = p.model_copy(
+        update={"name": "q", "max_consecutive_failures": 1, "n_trials": 3, "search_space": wider}
+    )
     if shared:
         (tmp_path / "shared").mkdir()
         gate = ArtifactSizeGate(
