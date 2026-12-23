@@ -51,7 +51,6 @@ from phasesweep.engine.evidence import (
 from phasesweep.engine.fingerprints import (
     StudyAddress,
     _recorded_inheritance,
-    format_changed_keys,
     phase_study_name,
     reading_settings,
     recorded_gates,
@@ -745,7 +744,7 @@ def _refuse_unplaced_trials(
         if projected is None or not reused:
             continue
         trials = plural(reused, "finished trial")
-        changes = format_changed_keys(projected.changes)
+        changes = projected.changes.text
         raise PruneRefusedError(
             f"The reading settings of phase {phase.name!r} changed since {trials} "
             f"{'was' if reused == 1 else 'were'} scored ({changes}), so prune cannot tell which "

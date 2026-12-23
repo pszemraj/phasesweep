@@ -19,7 +19,6 @@ from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
     StudyAddress,
     _judge_record,
-    format_changed_keys,
     reading_settings,
     study_recorded_root,
 )
@@ -29,6 +28,7 @@ from phasesweep.engine.reread import (
     Adopt,
     Adoption,
     Launch,
+    ReadingChanges,
     _compatible_studies,
     _partial_replay,
     _PartialReplay,
@@ -450,26 +450,25 @@ class PendingRereadNotice(PendingNotice):
     finished_trials: int
 
 
-def _pending_notice(
-    rereads: int, changes: Sequence[tuple[str, object, object]], phase: str
-) -> PendingRereadNotice:
+def _pending_notice(rereads: int, changes: ReadingChanges, phase: str) -> PendingRereadNotice:
     """Build both texts of a :class:`PendingRereadNotice` from one description of the re-read.
 
     :param int rereads: Finished trials the next run re-reads or keeps as recorded.
-    :param Sequence[tuple[str, object, object]] changes: Each changed reading setting, with its
-        recorded and current value.
+    :param ReadingChanges changes: The reading settings that changed since those trials were read.
     :param str phase: The phase's name.
     :return PendingRereadNotice: The notice, with its :attr:`PendingRereadNotice.statement`.
     """
     reuses = f"the next run reuses up to {plural(rereads, 'finished trial')}."
-    if not changes:
+    if not changes.keys:
         text = f"Phase {phase!r} has not run since the phases before it changed; {reuses}"
         return PendingRereadNotice(message=text, statement=text, finished_trials=rereads)
     opening = f"Phase {phase!r} has not started under the current reading settings"
-    keys = ", ".join(dict.fromkeys(path for path, _, _ in changes))
+    statement = f"{opening} ({changes.keys} changed); {reuses}"
     return PendingRereadNotice(
-        message=f"{opening} ({format_changed_keys(changes)}); {reuses}",
-        statement=f"{opening} ({keys} changed); {reuses}",
+        message=statement
+        if changes.text == changes.keys
+        else f"{opening} ({changes.text}); {reuses}",
+        statement=statement,
         finished_trials=rereads,
     )
 
@@ -518,16 +517,15 @@ def pending_reread(
             )
         except TrialEvidenceMissingError as exc:
             return exc
-    return _pending_notice(finished, tuple(projected.changes), phase.name)
+    return _pending_notice(finished, projected.changes, phase.name)
 
 
 class AddressedAdoption(NamedTuple):
     """What a run adopts into the study it addresses, and how its reading differs from theirs."""
 
     plan: AdoptionPlan
-    #: Each reading setting changed since the source study scored its trials, with its recorded
-    #: and current value.
-    changes: list[tuple[str, object, object]]
+    #: The reading settings that changed since those trials were read.
+    changes: ReadingChanges
 
 
 def addressed_adoption(

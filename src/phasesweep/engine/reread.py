@@ -277,6 +277,8 @@ class _Candidate(NamedTuple):
     measurements: Sequence[GateMeasurement]
     #: Whether an inherited parent's winner lends it, rather than the phase having trained it.
     lent: bool = False
+    #: Reading settings of every study that read its result, the launching study's among them.
+    readings: Sequence[JsonObject] = ()
 
     @property
     def content(self) -> optuna.trial.FrozenTrial:
@@ -620,6 +622,7 @@ def kept_attempts(
     # carried it. Two such studies hold the same measurement, so taking the newest is right.
     recorded: dict[str, tuple[optuna.Study, optuna.trial.FrozenTrial]] = {}
     measurements: dict[str, list[GateMeasurement]] = {}
+    readings: dict[str, list[JsonObject]] = {}
     has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
     positions: dict[str, dict[int, int]] = {}
     pool = []
@@ -641,6 +644,8 @@ def kept_attempts(
                 outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
                 if outcome and outcome.outcome in _REREAD_OUTCOMES:
                     recorded[attempt_id] = other, trial
+            if reading is not None and trial.state.is_finished():
+                readings.setdefault(attempt_id, []).append(reading)
             if gates and trial.state.is_finished():
                 original = owners[attempt_id].study.study_name == other.study_name
                 measurements.setdefault(attempt_id, []).append(
@@ -683,6 +688,7 @@ def kept_attempts(
                 draws.get(attempt_id),
                 kept,
                 measurements.get(attempt_id, ()),
+                readings=readings.get(attempt_id, ()),
             )
         )
     return [*_allocation_order(pool), *lent], draws
@@ -1387,6 +1393,16 @@ def _evidence_reader(
     return read
 
 
+class ReadingChanges(NamedTuple):
+    """The reading settings that changed since finished trials were read; both texts are empty for none."""
+
+    #: The changed keys.
+    keys: str
+    #: Each changed key with its old and new value, or :attr:`keys` when the trials were read
+    #: under several earlier settings, which have no one old value.
+    text: str
+
+
 @dataclass
 class Adoption:
     """What adoption appended to a study: rows by kind, and outcomes a re-read changed."""
@@ -1399,7 +1415,8 @@ class Adoption:
     carried: int = 0
     failures: int = 0
     interrupted: int = 0
-    #: Settings of the studies supplying the measurements we carry or re-read.
+    #: Every earlier reading of the re-read trials, or, while none is re-read, the readings that
+    #: recorded the carried scores.
     readings: list[JsonObject] = field(default_factory=list)
     #: Re-reads with an artifact gate their measurement never judged and a trial directory gone.
     untested: int = 0
@@ -1438,13 +1455,17 @@ class Adoption:
             self.unread += 1
             self.unread_files.extend(path for path in unread if path not in self.unread_files)
         candidate = step.candidate
-        study = candidate.owner.study if candidate.recorded is None else candidate.recorded[0]
-        reading = recorded_reading(study)
-        if candidate.measured and reading is not None and reading not in self.readings:
-            self.readings.append(reading)
-        if step.candidate.rereads:
+        if candidate.rereads:
+            if not self.rereads:
+                self.readings.clear()
+            self.readings.extend(candidate.readings)
+        elif candidate.measured and candidate.recorded is not None and not self.rereads:
+            reading = recorded_reading(candidate.recorded[0])
+            if reading is not None:
+                self.readings.append(reading)
+        if candidate.rereads:
             self.rereads += 1
-            producer = step.candidate.owner.trial
+            producer = candidate.owner.trial
             # A constraint the earlier reading never read rejected nothing under it.
             read = recorded_constraints(producer, experiment)
             earlier = experiment.model_copy(
@@ -1456,30 +1477,35 @@ class Adoption:
                 _trial_count_state(producer, earlier),
                 producer.value,
             )
-        elif step.candidate.measured:
+        elif candidate.measured:
             self.carried += 1
-        elif step.candidate.terminal:
+        elif candidate.terminal:
             self.failures += 1
         else:
             self.interrupted += 1
 
-    def reading_changes(self, reading: JsonObject) -> list[tuple[str, object, object]]:
-        """Compare with the studies that supplied the scores.
+    def reading_changes(self, reading: JsonObject) -> ReadingChanges:
+        """Compare with every earlier reading of the re-read trials, else with those that recorded the carried scores.
 
         A goal change alone carries scores. When any scores need re-reading, report only
         extraction changes, so the carried rows contribute no misleading differences.
 
         :param JsonObject reading: The current reading settings.
-        :return list[tuple[str, object, object]]: Distinct changes in adoption order.
+        :return ReadingChanges: The changed keys, with their values when one earlier reading
+            holds every old value. Pairing the values of several would show a config change
+            nobody made.
         """
         current = _extracted_reading(reading) if self.rereads else reading
-        changes: list[tuple[str, object, object]] = []
+        earlier: list[JsonObject] = []
         for source in self.readings:
             previous = _extracted_reading(source) if self.rereads else source
-            for change in _changed_payload_keys(previous, current):
-                if change not in changes:
-                    changes.append(change)
-        return changes
+            if previous not in earlier:
+                earlier.append(previous)
+        changes = [
+            each for previous in earlier for each in _changed_payload_keys(previous, current)
+        ]
+        keys = ", ".join(sorted({path for path, _, _ in changes}))
+        return ReadingChanges(keys, format_changed_keys(changes) if len(earlier) == 1 else keys)
 
     def changed_reading(self, reading: JsonObject) -> str:
         """Name the reading settings that changed for the adopted scores.
@@ -1487,7 +1513,7 @@ class Adoption:
         :param JsonObject reading: The phase's current reading settings.
         :return str: ``reading settings changed (<keys>): ``, or empty for no changes.
         """
-        changes = format_changed_keys(self.reading_changes(reading))
+        changes = self.reading_changes(reading).text
         return f"reading settings changed ({changes}): " if changes else ""
 
     def describe(self, *, planned: bool) -> str:

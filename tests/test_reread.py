@@ -22,8 +22,10 @@ from phasesweep.config.models import Constraint, ExecutionContext, Experiment, M
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine import adoption_plan as adoption_plan_ops
 from phasesweep.engine import preview as preview_ops
+from phasesweep.engine import prune as prune_ops
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine import trial as trial_ops
+from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseTimeoutError,
@@ -794,6 +796,30 @@ def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
     assert "p  nothing to run, 3 trials already finished" in lines
     assert plan_total(caplog) == "would launch 0 trials"
     assert not any("warning:" in line for line in lines)
+
+
+def test_trials_read_under_two_earlier_settings_have_no_one_old_value(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After loss and then acc, a change to mem names the key alone: the reader last ran acc, and the trials were first read as loss."""
+    trainer, _ = _counting_trainer(tmp_path)
+    for key in ("loss", "acc"):
+        run_experiment(_experiment(tmp_path, trainer, _metric(key)))
+    changed = _experiment(tmp_path, trainer, _metric("mem"))
+
+    notice = inspect_status(changed, validate_ledger(changed)).refusals["p"]
+    assert isinstance(notice, PendingRereadNotice)
+    assert str(notice) == notice.statement
+    assert "(metric.extractor.key changed)" in notice.statement
+    with pytest.raises(prune_ops.PruneRefusedError, match=r"scored \(metric\.extractor\.key\), so"):
+        prune_ops.plan_prune(changed)
+    caplog.set_level(logging.INFO)
+    for dry_run, reuses in ((True, "would re-read"), (False, "re-read")):
+        caplog.clear()
+        run_experiment(changed, dry_run=dry_run)
+        lines = plan_lines(caplog) if dry_run else caplog.messages
+        expected = f"p  reading settings changed (metric.extractor.key): {reuses} 3 finished trials"
+        assert any(line.startswith(expected) for line in lines)
 
 
 @pytest.mark.integration
