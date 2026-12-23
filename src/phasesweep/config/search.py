@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, Self, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeAlias, TypeGuard
 
 from pydantic import AfterValidator, Field, SkipValidation, model_validator
 
@@ -321,11 +321,14 @@ def sampler_warnings(phase: Phase) -> list[str]:
     sampler = phase.sampler
     draws = phase_draws(phase)
     warnings: list[str] = []
-    if not draws and phase.n_trials > 1:
-        warnings.append(
-            f"phase {phase.name!r} is a fixed configuration: n_trials above 1 only retries "
-            "failed attempts, and a launch refuses more than one past the failed ones."
-        )
+    if not (draws_whole_groups(phase) and phase.search_space):
+        # Only whole repeat groups grow with n_trials; every other bounded phase draws this many.
+        distinct = drawn_cells(phase, retried=0)
+        if distinct is not None and phase.n_trials > distinct:
+            warnings.append(
+                f"Phase {phase.name!r}: n_trials={phase.n_trials} is above its "
+                f"{plural(distinct, 'distinct trial')}; the extra trials only retry failures."
+            )
     if sampler.type == "tpe" and draws and phase.n_trials <= sampler.n_startup_trials:
         warnings.append(
             f"Phase {phase.name!r}: tpe with n_trials={phase.n_trials} <= "
@@ -436,47 +439,46 @@ def draws_whole_groups(phase: Phase) -> bool:
     return phase.sampler.type == "random" and phase.repeats is not None
 
 
-def conditional_member_retries(phase: Phase, target: int, remaining: int) -> int:
-    """Bound extra retries by the unspent budget and the failure streak limit.
+def conditional_retries(phase: Phase, target: int, remaining: int) -> int:
+    """Bound the retries that failures could add by the unspent budget and the failure streak limit.
 
     :param Phase phase: Phase with more trials to launch under its effective target.
     :param int target: The effective target if those launches measure.
     :param int remaining: Planned slots from the next launch onward, including later adoption.
-    :return int: Extra retry slots a later member failure could use.
+    :return int: Extra retry slots a later failure could use.
     """
-    if not draws_whole_groups(phase) or phase.max_consecutive_failures == 1:
+    if remaining == 0 or phase.max_consecutive_failures == 1:
         return 0
-    budget = max(0, phase.n_trials - target)
-    if phase.n_jobs == 1:
-        # Each planned measurement can end a streak. The last can instead end in an abort.
-        return min(budget, remaining * (phase.max_consecutive_failures - 1))
-    return budget
+    # Each planned measurement can end a streak, and the last can instead end in an abort that
+    # the other running jobs outlast.
+    streaks = remaining * (phase.max_consecutive_failures - 1) + phase.n_jobs - 1
+    return min(max(0, phase.n_trials - target), streaks)
 
 
 def drawn_cells(phase: Phase, *, retried: int) -> int | None:
     """Return the draws a phase's target makes before the rest of it only retries failed draws.
 
-    A grid draws its cells. Seeded random with ``repeats`` draws the whole repeat groups that
+    An empty ``search_space`` is one configuration, drawn once or once per repeat value. A grid
+    draws its cells. Seeded random with ``repeats`` draws the whole repeat groups that
     ``n_trials`` buys beyond the retries its study already spent, none when a lowered target
-    leaves no room past them, or the one group of an empty ``search_space``, so a remainder never
-    starts a partial group.
+    leaves no room past them, so a remainder never starts a partial group.
 
     :param Phase phase: Phase whose target is split into draws and retries.
     :param int retried: Attempts beyond the first at their draw position, finished or still owed.
     :return int | None: The draws, or ``None`` when every slot of the target draws.
     """
-    if phase.sampler.type == "grid":
-        return grid_cardinality(phase)
-    if phase.repeats is None or not draws_whole_groups(phase):
-        return None
-    count = len(phase.repeats.values)
+    count = 1 if phase.repeats is None else len(phase.repeats.values)
     if not phase.search_space:
         return count
+    if phase.sampler.type == "grid":
+        return grid_cardinality(phase)
+    if not draws_whole_groups(phase):
+        return None
     return max(0, phase.n_trials - retried) // count * count
 
 
 def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried: int) -> int | None:
-    """Return the most finished trials a fixed configuration (one retry until COMPLETE), grid or seeded random repeats phase (one per unmeasured draw) can use.
+    """Return the most finished trials a phase can use when it holds a bounded number of draws, one more per unmeasured draw.
 
     A lowered target that buys fewer draws than the study has measured leaves zero unmeasured draws. Seeded random repeats also stop below the next whole group, since a target that reaches it draws that group instead of retrying.
 
@@ -486,8 +488,6 @@ def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried:
     :param int retried: Attempts beyond the first at their draw position, finished or still owed.
     :return int | None: The ceiling, or ``None`` when the phase is unrestricted.
     """
-    if not phase_draws(phase):
-        return finished if measured >= 1 else finished + 1
     cells = drawn_cells(phase, retried=retried)
     if cells is None:
         return None
@@ -507,99 +507,6 @@ def grid_cardinality(phase: Phase) -> int:
         sampler_search_space(phase.search_space, phase.repeats), phase_name=phase.name
     )
     return math.prod(len(values) for values in grid.values())
-
-
-def _repeat_note(phase: Phase, cardinality: int) -> str:
-    """Break a repeats grid's cell count into configurations and repeats.
-
-    :param Phase phase: Grid phase whose cells are counted.
-    :param int cardinality: The grid's cell count, repeat axis included.
-    :return str: ``" (2 configurations x 3 repeats)"``, or an empty string without repeats.
-    """
-    if phase.repeats is None:
-        return ""
-    repeats = len(phase.repeats.values)
-    return f" ({cardinality // repeats} configurations x {repeats} repeats)"
-
-
-class TargetCeilingRefusal(NamedTuple):
-    """A fixed-configuration or grid target above what the phase can run."""
-
-    diagnosis: str
-    remedy: str
-    #: The most trials the phase can run: :func:`retry_target_ceiling`.
-    at_most: int
-    #: Whether the ceiling equals the lowest target the study's records allow, the only one left.
-    exact: bool
-
-
-def trial_target_refusal(
-    phase: Phase, *, finished: int, measured: int, floor: int
-) -> TargetCeilingRefusal | None:
-    """Refuse a fixed-configuration or grid target above :func:`retry_target_ceiling`.
-
-    Seeded random with ``repeats`` is never refused: a target's remainder beyond whole groups
-    only retries failed members, and it lapses when none owes a retry.
-
-    :param Phase phase: Phase whose ``n_trials`` is checked.
-    :param int finished: Finished attempts its study already holds, interrupted ones left out.
-    :param int measured: Draws that have a COMPLETE attempt, feasible or not.
-    :param int floor: The lowest target its study's records allow, 0 without a study; a ceiling
-        equal to it is the only target the remedy can name.
-    :return TargetCeilingRefusal | None: Diagnosis, remedy and ceiling, or ``None`` when the
-        target is allowed.
-    """
-    if draws_whole_groups(phase):
-        return None
-    # Only seeded random repeats draw fewer cells after retries, so the retries spent are moot.
-    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured, retried=0)
-    name, target = phase.name, phase.n_trials
-    if ceiling is None or target <= ceiling:
-        return None
-    exact = f"Set phases[{name}].n_trials to {floor}." if ceiling == floor else None
-    bound = (ceiling, ceiling == floor)
-    if phase_draws(phase):
-        cardinality = ceiling - finished + measured
-        repeat_note = _repeat_note(phase, cardinality)
-        # More trials than the grid holds need more cells, which is the route that keeps the
-        # finished ones.
-        lower = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
-        remedy = f"{lower[:-1]}, or add values to its search_space to run more."
-        if finished == 0:
-            return TargetCeilingRefusal(
-                f"phases[{name}].n_trials={target} exceeds the grid size "
-                f"{cardinality}{repeat_note}.",
-                remedy,
-                *bound,
-            )
-        return TargetCeilingRefusal(
-            f"phases[{name}].n_trials={target} exceeds what the grid allows: "
-            f"{plural(finished, 'finished attempt')} and "
-            f"{plural(measured, 'COMPLETE or INFEASIBLE cell')} "
-            f"in a {cardinality}-cell grid{repeat_note} allow at most {ceiling}.",
-            remedy,
-            *bound,
-        )
-    if measured >= 1:
-        return TargetCeilingRefusal(
-            f"phases[{name}] is a fixed configuration that already has a COMPLETE or "
-            f"INFEASIBLE trial; n_trials={target} would run the same configuration again.",
-            f"Keep n_trials at {finished}.",
-            *bound,
-        )
-    if finished == 0:
-        return TargetCeilingRefusal(
-            f"phases[{name}].n_trials={target} with an empty search_space would run {target} "
-            "identical trials.",
-            exact or "Use n_trials: 1.",
-            *bound,
-        )
-    return TargetCeilingRefusal(
-        f"phases[{name}] is a fixed configuration with {plural(finished, 'failed attempt')} "
-        "and no completed one; raising n_trials retries it one attempt at a time.",
-        exact or f"Use n_trials at most {finished + 1}, not {target}.",
-        *bound,
-    )
 
 
 def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
@@ -640,17 +547,6 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
                 f"phases[{name}].n_trials={phase.n_trials} must be at least the {count} "
                 "repeats.values, because seeded random runs each configuration once per value."
             )
-        if (
-            sampler.type == "grid"
-            and not phase.search_space
-            and phase.n_trials != count
-            and not (persistent and phase.n_trials > count)
-        ):
-            raise ValueError(
-                f"phases[{name}].n_trials={phase.n_trials} must equal the {count} "
-                "repeats.values, because an empty search_space runs one configuration once "
-                "per repeat value."
-            )
     if sampler.type == "cmaes":
         categorical = [k for k, p in phase.search_space.items() if isinstance(p, CategoricalParam)]
         if categorical:
@@ -666,19 +562,17 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
                 f"phases[{name}].sampler.type cmaes needs the cmaes package, which is not "
                 "installed; run `pip install cmaes`."
             ) from exc
-    if not persistent and (refusal := trial_target_refusal(phase, finished=0, measured=0, floor=0)):
-        raise ValueError(f"{refusal.diagnosis} {refusal.remedy}")
     if sampler.type == "grid" and phase_draws(phase):
         cardinality = grid_cardinality(phase)
         if not phase.allow_partial_grid and phase.n_trials < cardinality:
-            remedy = (
-                "raise n_trials or set allow_partial_grid: true."
-                if repeats is None
-                else f"a grid with repeats runs every cell, so set n_trials: {cardinality}."
-            )
+            note, remedy = "", "raise n_trials or set allow_partial_grid: true."
+            if repeats is not None:
+                count = len(repeats.values)
+                note = f" ({plural(cardinality // count, 'configuration')} x {count} repeats)"
+                remedy = f"a grid with repeats runs every cell, so set n_trials: {cardinality}."
             raise ValueError(
                 f"phases[{name}].n_trials={phase.n_trials} is below the grid size "
-                f"{cardinality}{_repeat_note(phase, cardinality)}; {remedy}"
+                f"{cardinality}{note}; {remedy}"
             )
 
 

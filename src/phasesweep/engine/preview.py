@@ -18,10 +18,8 @@ from phasesweep.config.composition import (
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
-    conditional_member_retries,
-    draws_whole_groups,
+    conditional_retries,
     retry_target_ceiling,
-    trial_target_refusal,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
 from phasesweep.engine.artifact_roots import (
@@ -36,8 +34,6 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
     StudyStorageUnavailableError,
     TrialEvidenceMissingError,
-    TrialTargetRefusedError,
-    target_above_ceiling,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -56,7 +52,6 @@ from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
 from phasesweep.engine.inherited_measurement import InheritedMeasurement
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
 from phasesweep.engine.optuna import (
-    _measured_draw_positions,
     _phase_namespace,
     _suggest_all,
     _trial_target,
@@ -71,7 +66,6 @@ from phasesweep.engine.resume import (
     _winner_completion,
 )
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
     Winner,
     _finished_trials,
     _recorded_identity,
@@ -82,7 +76,6 @@ from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
-    _trial_target_floor,
     _validate_study_direction,
     reusable_studies,
     same_cohort,
@@ -91,7 +84,7 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.engine.taking import drawable_inheritance, lent_attempts
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.plan_report import PhaseOutlook
 from phasesweep.run_report import rerun_clause
 from phasesweep.runtime.commands import render_command
@@ -124,7 +117,7 @@ class PhasePreview:
     reruns: int
     #: Whether the phase would replay an existing result.
     replays: bool = False
-    #: Additional budget for retries if a planned repeat member fails.
+    #: Additional budget for retries if a planned trial fails.
     conditional_reruns: int = 0
     #: Trials taken from an inherited parent's winner instead of launched.
     taken: int = 0
@@ -190,12 +183,12 @@ def place_held_warnings(
 
 
 def _conditional_rerun_clause(reruns: int) -> str:
-    """Describe the additional launch allocation for repeat member failures.
+    """Describe the launches the budget leaves for retrying trials that fail.
 
     :param int reruns: Maximum extra reruns the forecast includes.
     :return str: The clause used in the phase and total lines.
     """
-    return f"up to {plural(reruns, 'additional rerun')} if repeat members fail"
+    return f"up to {plural(reruns, 'additional rerun')} if trials fail"
 
 
 def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
@@ -349,45 +342,6 @@ def _addressed_study(
     return name, study, None if unchanged else plan
 
 
-def validate_trial_targets(experiment: Experiment) -> None:
-    """Refuse a fixed-configuration or grid target that ``run`` refuses over the recorded attempts.
-
-    :param Experiment experiment: Config whose targets may retry recorded failures.
-    :raises TrialTargetRefusedError: A fixed configuration or grid requests more attempts
-        than its recorded attempts let it retry.
-    :raises StudyStorageUnavailableError: The ledger cannot be read to justify a raised target.
-    """
-    phases = [
-        phase
-        for phase in experiment.phases
-        if not draws_whole_groups(phase)
-        and (fresh := retry_target_ceiling(phase, finished=0, measured=0, retried=0)) is not None
-        and phase.n_trials > fresh
-    ]
-    if not phases:
-        return
-    every = read_every_phase_study(validate_ledger(experiment), [phase.name for phase in phases])
-    for phase in phases:
-        if phase.inherits and every[phase.name]:
-            continue
-        projected = project_stale_trials(
-            experiment, phase.name, every[phase.name], assume_pending_failures=True
-        )
-        name = phase_study_name(experiment, phase, {})
-        study = study_named(projected.studies, name)
-        plan = plan_adoption(experiment, phase, {}, study, projected.studies, study_name=name)
-        judged = study if plan is None else plan.failed
-        trials = [] if judged is None else judged.get_trials(deepcopy=False)
-        refusal = trial_target_refusal(
-            phase,
-            finished=len(_finished_trials(trials)),
-            measured=len(_measured_draw_positions(trials)),
-            floor=0 if study is None else _trial_target_floor(study, experiment)[0],
-        )
-        if refusal is not None:
-            raise target_above_ceiling(refusal, phase.name)
-
-
 def _preview_ledger(
     experiment: Experiment, *, from_phase: str | None, active: bool
 ) -> RecordedStudies | None:
@@ -421,9 +375,6 @@ def _preview_ledger(
         )
     )
     _raise_collected_errors(errors)
-    resume_ops._reject_fixed_targets_without_study(
-        experiment, from_phase=from_phase, existing_studies=studies
-    )
     return replace(recorded, plans=plans)
 
 
@@ -555,7 +506,7 @@ def _preview_phase(
         reruns,
         finished,
         out,
-        conditional_reruns=conditional_member_retries(phase, target, remaining),
+        conditional_reruns=conditional_retries(phase, target, remaining - taken),
         taken=taken,
         lender=lender,
     )
@@ -675,54 +626,6 @@ def _stand_in_takes(
     return 0, None
 
 
-def _refusal_over_both_verdicts(
-    phase: Phase, plan: AdoptionPlan, refusals: Sequence[PhaseSweepError]
-) -> PhaseSweepError:
-    """Combine the refusals of both projections when every re-read outcome is refused.
-
-    :param Phase phase: The phase.
-    :param AdoptionPlan plan: The projections.
-    :param Sequence[PhaseSweepError] refusals: The refusal when every re-read measures, then fails.
-    :return PhaseSweepError: A refusal naming both outcomes or ceilings, else the first refusal.
-    """
-    refusal, other = refusals
-    if type(refusal) is not type(other):
-        actions = {refusal.action, other.action}
-        return PhaseSweepError(
-            f"Phase {phase.name!r} is refused whichever way its re-read ends. If it measures: "
-            f"{refusal} If it fails: {other}",
-            action=actions.pop() if len(actions) == 1 else OperatorAction.INSPECT_LOGS,
-            remediation=f"If it measures: {operator_step(refusal)} If it fails: "
-            f"{operator_step(other)}",
-        )
-    ceilings = [
-        retry_target_ceiling(
-            phase,
-            finished=len(_finished_trials(trials := projected.get_trials(deepcopy=False))),
-            measured=len(_measured_draw_positions(trials)),
-            retried=0,
-        )
-        for projected in (plan.complete, plan.failed)
-    ]
-    measured, failed = ceilings
-    if (
-        not isinstance(refusal, TrialTargetRefusedError)
-        or draws_whole_groups(phase)
-        or measured is None
-        or failed is None
-        or measured == failed
-        or max(measured, failed) >= phase.n_trials
-    ):
-        return refusal
-    return TrialTargetRefusedError(
-        f"Phase {phase.name!r}: n_trials={phase.n_trials} exceeds what its kept attempts allow: "
-        f"at most {measured} if every re-read measures, at most {failed} if every one fails.",
-        remediation=f"Set phases[{phase.name}].n_trials to at most {min(measured, failed)}.",
-        phase=phase.name,
-        n_trials_at_most=min(measured, failed),
-    )
-
-
 def _preview_adoption(
     experiment: Experiment,
     phase: Phase,
@@ -795,14 +698,9 @@ def _preview_adoption(
         except PhaseSweepError as exc:
             verdicts.append(exc)
     refusals = [verdict for verdict in verdicts if isinstance(verdict, PhaseSweepError)]
-    attempts = [
-        {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in projected.get_trials(deepcopy=False)}
-        for projected in (plan.complete, plan.failed)
-    ]
-    lone_reread = plan.adoption.rereads <= 1 and attempts[0] == attempts[1]
-    if len(refusals) == len(verdicts) and (type(refusals[0]) is type(refusals[1]) or lone_reread):
-        raise _refusal_over_both_verdicts(phase, plan, refusals)
     if len(refusals) == len(verdicts):
+        if type(refusals[0]) is type(refusals[1]):
+            raise refusals[0]
         low, high_or_unknown = 0, None
     elif refusals:
         kept = 1 if isinstance(verdicts[0], PhaseSweepError) else 0
@@ -815,7 +713,7 @@ def _preview_adoption(
             rejected = plan.failed.get_trials(deepcopy=False)
             target = _trial_target(phase, rejected)
             rest = max(0, target - len(_finished_trials(rejected)))
-            retries = conditional_member_retries(phase, target, rest)
+            retries = conditional_retries(phase, target, rest)
             upper, conditional = rest + retries, retries > 0
         if kept:
             low, high_or_unknown = 0, plan.launches[1]
@@ -919,9 +817,9 @@ def _warn_possible_launches(phase: Phase, most: int, *, conditional: bool) -> No
 
     :param Phase phase: The phase.
     :param int most: The most launches either verdict on the re-reads leaves.
-    :param bool conditional: Whether that counts retries of failed repeat members.
+    :param bool conditional: Whether that counts retries of trials that fail.
     """
-    failures = " and any repeat member failures" if conditional else ""
+    failures = " and any trial failures" if conditional else ""
     log.warning(
         PhaseWarning(
             phase.name,
@@ -1028,7 +926,7 @@ def _preview_launches(
     :param int reruns: Required launches that resume or retry an earlier trial.
     :param int finished: Trials that already count toward the target, none of them in ``taken``.
     :param PhaseOutlook out: Receives the verdict and the example command.
-    :param int conditional_reruns: Additional budget for repeat member failures, defaults to zero.
+    :param int conditional_reruns: Additional budget for retries of failures, defaults to zero.
     :param int taken: Trials taken from ``lender``'s winner instead of launched, defaults to zero.
     :param str | None lender: The inherited phase whose winner they are, defaults to None.
     :return PhasePreview: Projected winner and the reported counts.

@@ -30,7 +30,6 @@ from phasesweep.engine.errors import (
     PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
     ReplayWithoutFeasibleTrialError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.optuna import _trial_run_state, _trial_target
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
@@ -95,8 +94,6 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
         assert "raise phases[p].n_trials from 2 to 3" in str(refused.value.remediation)
     else:
         assert run_experiment(original)["p"].metric == 1.0
-    with pytest.raises(TrialTargetRefusedError):
-        run_experiment(_grid(tmp_path, trainer, 4, repeats=repeats))
     assert len(calls.read_text().splitlines()) == 2
 
     raised = _grid(tmp_path, trainer, 3, repeats=repeats)
@@ -105,7 +102,8 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
     assert [trial.state.name for trial in trials] == ["FAIL", "COMPLETE", "COMPLETE"]
     assert trials[2].params == trials[0].params
     assert trials[2].params != trials[1].params
-    assert run_experiment(raised)["p"].metric == 1.0
+    for target in (3, 4):
+        assert run_experiment(_grid(tmp_path, trainer, target, repeats=repeats))["p"].metric == 1.0
     assert len(calls.read_text().splitlines()) == 3
 
 
@@ -154,7 +152,7 @@ def test_replayed_infeasible_grid_advises_only_available_work(
         assert last.user_attrs.get(RERUN_OF_ATTR) == (0 if open_slot == "failed" else None)
         return
 
-    with pytest.raises(TrialTargetRefusedError, match="exceeds what the grid allows"):
+    with pytest.raises(ReplayWithoutFeasibleTrialError, match="launched no trial"):
         run_experiment(raised)
     assert len(calls.read_text().splitlines()) == 2
     config = write_experiment_config(tmp_path / "experiment.yaml", original)
@@ -164,7 +162,7 @@ def test_replayed_infeasible_grid_advises_only_available_work(
     assert "launched no trial" in cli_error
     assert len(calls.read_text().splitlines()) == 2
 
-    # A raised target alone is refused above; it runs only the cells added values make.
+    # A raised target alone ran nothing above; it runs only the cells added values make.
     assert "so more trials run" not in mcp_remedy
     assert "add values to the search space and raise `phases[p].n_trials`" in mcp_remedy
     assert grown_grid_step("phases[p].n_trials") in cli_error
@@ -457,7 +455,7 @@ def test_seeded_random_preview_distinguishes_extra_member_retries(
     caplog.set_level(logging.INFO)
     run_experiment(experiment, dry_run=True)
     assert "p  would launch 3 trials" in plan_lines(caplog)
-    retry = "up to 1 additional rerun if repeat members fail"
+    retry = "up to 1 additional rerun if trials fail"
     assert f"p  budget allows {retry}" in plan_lines(caplog)
     assert plan_total(caplog) == f"would launch 3 trials across 1 phase. The budget allows {retry}"
     assert not calls.exists()
@@ -496,7 +494,7 @@ def test_fixed_seeded_random_preview_bounds_retries_by_the_failure_limit(
     run_experiment(experiment, dry_run=True)
 
     assert "p  would launch 2 trials" in plan_lines(caplog)
-    retry = "up to 2 additional reruns if repeat members fail"
+    retry = "up to 2 additional reruns if trials fail"
     assert f"p  budget allows {retry}" in plan_lines(caplog)
     assert plan_total(caplog) == f"would launch 2 trials across 1 phase. The budget allows {retry}"
 

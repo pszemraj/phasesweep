@@ -88,8 +88,8 @@ def _preflight_existing_studies(
     :raises StudySchemaMismatchError: A phase's study uses an incompatible
         storage schema.
     :raises TrialTargetRefusedError: A phase's study already accepted a
-        higher trial target than the current config requests, or a fixed
-        configuration asks for more attempts than its trials let it retry.
+        higher trial target than the current config requests, or an enlarged
+        grid needs more trials than it requests.
     :raises ProcessCleanupUncertainError: Stale-trial cleanup could not be
         confirmed safe for a phase's study.
     :raises StudyFingerprintMismatchError: A reached study recorded another experiment or

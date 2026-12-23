@@ -358,11 +358,6 @@ def run_experiment(
             )
             if cleanup.unreadable_evidence:
                 raise attempt_ops._pending_evidence_refusal(cleanup.unreadable_evidence)
-            resume_ops._reject_fixed_targets_without_study(
-                experiment,
-                from_phase=from_phase,
-                existing_studies=existing_studies,
-            )
             preloaded_winners = resume_ops._preflight_skipped_winners(
                 experiment,
                 from_phase=from_phase,

@@ -412,7 +412,7 @@ class PhaseStatusPayload(_ToolPayload):
         ge=0,
         description=(
             "Finished trials at which the phase is complete: the configured n_trials, less the "
-            "retry headroom of a seeded random repeats phase once no failed member owes a retry."
+            "retries that no failed trial needs."
         ),
     )
     finished_trials_total: int | None = Field(

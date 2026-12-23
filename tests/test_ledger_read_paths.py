@@ -24,9 +24,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.search import Sampler, grid_cardinality
-from phasesweep.engine.errors import ArtifactRootConflictError, TrialTargetRefusedError
-from phasesweep.engine.preview import validate_trial_targets
+from phasesweep.engine.errors import ArtifactRootConflictError
 from phasesweep.engine.read import read_result, read_status, read_trial_tables
 from phasesweep.engine.state import STUDY_SCHEMA_ATTR
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
@@ -60,7 +58,6 @@ PURE_READ_PATHS = (
     "engine-read_status",
     "engine-read_result",
     "engine-read_trial_tables",
-    "engine-validate_trial_targets",
     "cli-status",
     "cli-status-trials",
     "cli-show-winners",
@@ -207,22 +204,6 @@ def test_read_path_never_constructs_file_backed_storage_or_writes_bytes(
             read_result(materialized.experiment)
         elif read_path == "engine-read_trial_tables":
             read_trial_tables(materialized.experiment)
-        elif read_path == "engine-validate_trial_targets":
-            experiment = materialized.experiment.model_copy(
-                update={
-                    "phases": [
-                        phase.model_copy(
-                            update={
-                                "sampler": Sampler(type="grid"),
-                                "n_trials": phase.n_trials + grid_cardinality(phase),
-                            }
-                        )
-                        for phase in materialized.experiment.phases
-                    ]
-                }
-            )
-            with pytest.raises(TrialTargetRefusedError, match="n_trials"):
-                validate_trial_targets(experiment)
         elif read_path == "mcp-snapshot":
             capture_result_snapshot(materialized.experiment)
         elif read_path == "cli-status":

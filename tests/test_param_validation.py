@@ -86,12 +86,6 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             2,
             "n_trials=2 is below the grid size 3",
         ),
-        (
-            "over_budget",
-            {"x": {"type": "categorical", "choices": [1, 2]}},
-            3,
-            r"n_trials=3 exceeds the grid size 2\. Set phases\[p\]\.n_trials to at most 2, or add values",
-        ),
     ]
 
     for _case, search_space, n_trials, match in cases:

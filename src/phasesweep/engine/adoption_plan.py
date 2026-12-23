@@ -1,6 +1,6 @@
 """Project what adoption would do to a study, for the reads that write nothing.
 
-A dry run, preflight, ``validate`` and ``status`` need the study a run would leave without reading evidence or writing a row. :func:`plan_adoption` walks the kept attempts in memory with :func:`~phasesweep.engine.reread.walk`, once assuming every re-read measures and once assuming every one fails, and :func:`addressed_adoption` and :func:`pending_reread` build the status notices from it. The module is separate from :mod:`phasesweep.engine.reread` because that module is the writing path (:func:`~phasesweep.engine.reread.adopt_kept_attempts`), and these projections only read it: they depend on its walk and never the reverse.
+A dry run, preflight and ``status`` need the study a run would leave without reading evidence or writing a row. :func:`plan_adoption` walks the kept attempts in memory with :func:`~phasesweep.engine.reread.walk`, once assuming every re-read measures and once assuming every one fails, and :func:`addressed_adoption` and :func:`pending_reread` build the status notices from it. The module is separate from :mod:`phasesweep.engine.reread` because that module is the writing path (:func:`~phasesweep.engine.reread.adopt_kept_attempts`), and these projections only read it: they depend on its walk and never the reverse.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import conditional_member_retries
+from phasesweep.config.search import conditional_retries
 from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialEvidenceMissingError
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -144,7 +144,7 @@ def plan_adoption(
     study_name: str,
     lending: Lending | None = None,
 ) -> AdoptionPlan | None:
-    """Project adoption for a read that writes nothing: dry run, preflight, ``validate``, status.
+    """Project adoption for a read that writes nothing: dry run, preflight, status.
 
     Only re-read verdicts are unknown, so the walk runs once assuming each measures and once
     assuming each fails. The failure policy applies to adopted rows only, so the most launches
@@ -234,28 +234,19 @@ def plan_adoption(
             if launches and _tripped(tail):
                 left = _left_for_launch(experiment, phase, mirror, tail, study_name, asked)
                 launches = 0
-            conditional = conditional_member_retries(phase, target, launches) if launches else 0
+            conditional = conditional_retries(phase, target, launches)
             projections.append((left, adoption, adoption, launches, conditional, partial))
             continue
         whole_run = Adoption()
         first: optuna.Study | None = None
         # Every slot is adopted or launched, so the launches are the finished trials the target
         # still needs after the adopted ones, unless a stop comes first. The target is read once
-        # the walk has projected the re-reads, since a re-read that fails a repeat member owes it
-        # a retry the target's remainder pays for.
+        # the walk has projected the re-reads, since a draw whose re-read fails owes a retry the
+        # target's remainder pays for.
         launches = 0
         unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
         stopped = False
-        for step in walk(
-            experiment,
-            phase,
-            mirror,
-            pool,
-            read,
-            draws=draws,
-            through_launches=True,
-            assumed=assumed,
-        ):
+        for step in walk(experiment, phase, mirror, pool, read, draws=draws, through_launches=True):
             if isinstance(step, Adopt):
                 whole_run.count(step, experiment, phase)
                 _extend_tail(tail, step)
@@ -297,9 +288,7 @@ def plan_adoption(
             launches = max(0, target + unfilled)
             if launches:
                 before_launch = len(_finished_trials(first.get_trials(deepcopy=False)))
-                conditional = conditional_member_retries(
-                    phase, target, max(0, target - before_launch)
-                )
+                conditional = conditional_retries(phase, target, max(0, target - before_launch))
         projections.append((first, adoption, whole_run, launches, conditional, False))
     (
         (complete, adoption, measured_run, low, low_retries, partial),

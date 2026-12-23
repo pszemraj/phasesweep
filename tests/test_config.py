@@ -562,37 +562,6 @@ def test_persistent_storage_rejects_unseeded_samplers(
     assert "phases[lr].sampler.seed is unset" in str(excinfo.value)
 
 
-@pytest.mark.parametrize(
-    "sampler", [{"type": "tpe"}, {"type": "random", "seed": 0}, {"type": "grid"}]
-)
-def test_in_memory_fixed_configuration_refuses_identical_trials(
-    tmp_path: Path, sampler: JsonObject
-) -> None:
-    """With ``storage: null`` nothing is ever retried, so load refuses what every launch would.
-
-    Several runs of one fixed configuration are repeats, so only repeats may ask for them. A
-    persistent study may hold failed attempts for the extra trials to replace, which only a
-    launch can see, so the same phase loads there.
-    """
-    phase = Phase.model_validate({"name": "x", "n_trials": 3, "sampler": sampler})
-    with pytest.raises(ValidationError) as excinfo:
-        make_experiment(phases=[phase])
-    assert (
-        "phases[x].n_trials=3 with an empty search_space would run 3 identical trials. Use "
-        "n_trials: 1."
-    ) in str(excinfo.value)
-
-    persistent = make_experiment(storage=f"journal:///{tmp_path}/phases.journal", phases=[phase])
-    assert persistent.phases[0].n_trials == 3
-
-    fixed = make_experiment(phases=[Phase.model_validate({"name": "x", "n_trials": 1})])
-    assert fixed.phases[0].n_trials == 1
-    audit = Phase.model_validate(
-        {"name": "x", "n_trials": 3, "sampler": {"type": "grid"}, "repeats": _SEEDS}
-    )
-    assert make_experiment(phases=[audit]).phases[0].repeats is not None
-
-
 _LOG_EXTRACTOR: JsonObject = {"type": "log_regex", "pattern": r"m=(?P<value>[0-9.]+)"}
 
 
@@ -655,21 +624,15 @@ def _repeats_phase(name: str = "p", **fields: JsonValue) -> Phase:
             id="grid-short",
         ),
         pytest.param(
-            {"sampler": {"type": "grid"}, "n_trials": 9},
-            r"n_trials=9 exceeds the grid size 6 \(2 configurations x 3 repeats\)\. "
-            r"Set phases\[[^\]]+\]\.n_trials to at most 6, or add values to its search_space",
-            id="grid-over",
-        ),
-        pytest.param(
             {"n_trials": 2},
             r"phases\[p\]\.n_trials=2 must be at least the 3 repeats.values, because "
             r"seeded random runs each configuration once per value\.",
             id="random-short",
         ),
         pytest.param(
-            {"sampler": {"type": "grid"}, "search_space": {}, "n_trials": 6},
-            r"phases\[p\]\.n_trials=6 must equal the 3 repeats.values, because an empty "
-            r"search_space runs one configuration once per repeat value\.",
+            {"sampler": {"type": "grid"}, "search_space": {}, "n_trials": 2},
+            r"phases\[p\]\.n_trials=2 is below the grid size 3 \(1 configuration x 3 repeats\); "
+            r"a grid with repeats runs every cell, so set n_trials: 3\.",
             id="empty-space",
         ),
         pytest.param(

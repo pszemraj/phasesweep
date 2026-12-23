@@ -18,7 +18,6 @@ import phasesweep.engine.study_policy as study_policy_ops
 from phasesweep.config.composition import winner_overrides
 from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import trial_target_refusal
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
@@ -30,7 +29,6 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     WinnerIntegrityError,
     phase_timeout,
-    target_above_ceiling,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
 from phasesweep.engine.optuna import _measured_trial_count, study_named, winning_trial
@@ -392,30 +390,6 @@ def _preflight_missing_reached_phase_environments(
             study_policy_ops._launch_preflight(
                 experiment, phase.name, None, later=(), recorded=recorded
             )
-
-
-def _reject_fixed_targets_without_study(
-    experiment: Experiment,
-    *,
-    from_phase: str | None,
-    existing_studies: Mapping[str, object],
-) -> None:
-    """Reject the oversized fixed-configuration target of each reached phase with no study, before any phase launches.
-
-    :param Experiment experiment: Parsed experiment whose phase chain is scanned
-        from ``from_phase`` (or the start) onward.
-    :param str | None from_phase: Optional resume point; phases before it are skipped.
-    :param Mapping[str, object] existing_studies: Every existing study of each phase, keyed by
-        phase name, as returned by :func:`phasesweep.engine.guards._preflight_existing_studies`.
-        A phase with any study is left to the check of the study it addresses.
-    :raises TrialTargetRefusedError: A reached fixed configuration without a
-        study asks for more than one trial.
-    """
-    for _index, phase in experiment.phases_from(from_phase):
-        if phase.name not in existing_studies:
-            refusal = trial_target_refusal(phase, finished=0, measured=0, floor=0)
-            if refusal is not None:
-                raise target_above_ceiling(refusal, phase.name)
 
 
 def _preflight_reached_fingerprint(

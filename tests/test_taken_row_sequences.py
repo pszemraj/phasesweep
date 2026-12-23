@@ -9,10 +9,9 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment
-from phasesweep.engine.errors import StudyFingerprintMismatchError
+from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialTargetRefusedError
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_DIR_ATTR
-from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     announce_start,
@@ -166,27 +165,30 @@ def test_a_metric_goal_change_previews_a_taken_row_as_the_run_reads_it(tmp_path:
 
 
 def test_a_refused_target_leaves_no_take_behind(tmp_path: Path) -> None:
-    """A target above the grid is refused before the parent's winner is taken, so the config the refusal asks to restore still runs."""
-    trainer, launches = write_xy_trainer(tmp_path)
+    """A target too low for the child's grown grid is refused before the parent's winner is taken for a cell it gained, and the target the refusal names takes it."""
+    trainer, launches = write_xy_trainer(tmp_path, fail_y=1)
 
-    def experiment(n_trials: int) -> Experiment:
+    def experiment(low: int, high: int, n_trials: int) -> Experiment:
         child: JsonObject = {
             "n_trials": n_trials,
-            "allow_partial_grid": True,
-            "sampler": {"type": "grid", "seed": 0},
+            "search_space": {"y": {"type": "int", "low": low, "high": high}},
         }
         return parent_child_experiment(
             tmp_path, trainer, parent={**_ONE_CELL, "n_trials": 1}, child=child
         )
 
-    first = run_experiment(experiment(1))
-    assert first["c"].params == {"y": 0}
-    with pytest.raises(PhaseSweepError, match="n_trials"):
-        run_experiment(experiment(3))
+    for n_trials in (2, 3):
+        run_experiment(experiment(1, 2, n_trials))
+    before = phase_trials(experiment(1, 2, 3), "c")
+    assert [row.state.name for row in before].count("FAIL") == 2
+    with pytest.raises(TrialTargetRefusedError, match="too few trials") as refused:
+        run_experiment(experiment(0, 3, 4))
+    assert refused.value.n_trials_at_least == 5
 
-    assert [row.params for row in phase_trials(experiment(1), "c")] == [{"y": 0}]
-    assert run_experiment(experiment(1))["c"].attempt_id == first["c"].attempt_id
-    assert count_launches(launches) == 1
+    assert phase_trials(experiment(1, 2, 3), "c") == before
+    winners = run_experiment(experiment(0, 3, 5))
+    assert winners["c"].attempt_id == winners["p"].attempt_id
+    assert count_launches(launches) == 1 + 3 + 1
 
 
 def test_a_child_says_when_its_parent_retrained_in_the_directory_it_took(

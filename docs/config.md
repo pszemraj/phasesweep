@@ -80,7 +80,7 @@ When a child searches a key, include the value its parent used from `fixed_overr
 
 `phasesweep explain phases` prints the load-time rules on which keys a phase may fix, search or inherit, such as that `optimizer` and `optimizer.lr` cannot coexist, and `phasesweep explain 'phases[].name'` the naming rules.
 
-A list of fixed runs is one phase per configuration with `fixed_overrides`, an empty `search_space`, no `repeats` and `n_trials: 1`. Such a phase draws nothing from its sampler and keeps at most one COMPLETE or INFEASIBLE result. A larger target can only [retry failed attempts](runtime.md#retry-fixed-configurations-and-grids); to measure one configuration several times, use [repeats](#repeats).
+A list of fixed runs is one phase per configuration with `fixed_overrides`, an empty `search_space`, no `repeats` and `n_trials: 1`. Such a phase draws nothing from its sampler and keeps at most one COMPLETE or INFEASIBLE result. A larger target only [retries failed attempts](runtime.md#retry-fixed-configurations-and-grids); to measure one configuration several times, use [repeats](#repeats).
 
 ```yaml
 phases:
@@ -173,8 +173,8 @@ Most phases run one trial per configuration; [Noisy objectives and small budgets
 
 `repeats` runs one trial per value of a key, often a trainer seed. It ranks complete, feasible groups by their configured mean or median. `N` configurations with `R` repeat values need `N * R` initial trials. An empty `search_space` is one configuration.
 
-- With `grid`, the fresh target covers every cell and repeat. Persistent grids can raise it to replace failed members without repeating measured ones.
-- With seeded `random`, the target must be at least `R`. Count retries already spent against the target first. Each full set of `R` remaining slots covers one group, and spare slots can retry failed members. An empty `search_space` draws one group and reserves everything above `R` for retries. Unused retry slots lapse.
+- With `grid`, the target must cover every cell and repeat. Trials above that retry failed members.
+- With seeded `random`, the target must be at least `R`. Count retries already spent against the target first. Each full set of `R` remaining slots covers one group, and spare slots can retry failed members. An empty `search_space` draws one group and reserves everything above `R` for retries.
 
 Only these two samplers support repeats, and both reject `allow_partial_grid` with them. See [retry rules](runtime.md#retry-fixed-configurations-and-grids).
 

@@ -842,7 +842,6 @@ def walk(
     *,
     draws: Mapping[str, str],
     through_launches: bool = False,
-    assumed: optuna.trial.TrialState = optuna.trial.TrialState.COMPLETE,
     replay: _PartialReplay | None = None,
 ) -> Iterator[Adopt | Launch]:
     """Walk a study's next slots, filling each with the oldest kept attempt that trained it.
@@ -857,9 +856,8 @@ def walk(
     :param list[_Candidate] pool: Kept attempts, consumed as slots take them.
     :param Reader read: Gives each taken attempt's content under the current settings.
     :param Mapping[str, str] draws: Physical draw identities for adaptive attempts.
-    :param bool through_launches: Keep projecting past unfilled slots, assuming each launch ends
-        in ``assumed``, until no kept attempt can fill a later slot; otherwise stop at the first.
-    :param optuna.trial.TrialState assumed: State a projected launch ends in.
+    :param bool through_launches: Keep projecting past unfilled slots, assuming each launch
+        measures, until no kept attempt can fill a later slot; otherwise stop at the first.
     :param _PartialReplay | None replay: Replay already allocated slots at a sibling's accepted
         boundary in its recorded order, without scheduling slots beyond that boundary.
     :return Iterator[Adopt | Launch]: The slots in allocation order.
@@ -943,18 +941,17 @@ def walk(
                 or (positioned and all(candidate.position <= at for candidate in pool))
             ):
                 return
-            # The projected launch leaves its slot finished in the assumed state.
             if slot.waiting is not None:
                 _settle_waiting(mirror, slot.waiting.number)
-            value, attrs = _assumed_verdict(experiment, mirror, assumed)
+            value, attrs = _assumed_verdict(experiment, mirror, _COMPLETE)
             source = slot.waiting or slot.rerun
             if asked is not None:
-                _finish_asked(mirror, asked._trial_id, assumed, value, attrs)
+                _finish_asked(mirror, asked._trial_id, _COMPLETE, value, attrs)
             else:
                 assert source is not None  # An adaptive new draw ended the walk above.
                 mirror.add_trial(
                     optuna.trial.create_trial(
-                        state=assumed,
+                        state=_COMPLETE,
                         value=value,
                         params=dict(source.params),
                         distributions=source.distributions,
@@ -1486,7 +1483,7 @@ def carry_partial_decision(
     """
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    if finished == replay.decision.trial_target or not has_partial_result(study, experiment, phase):
+    if finished >= _trial_target(phase, trials) or not has_partial_result(study, experiment, phase):
         return False
     _record_accepted_partial_decision(
         study,

@@ -29,12 +29,10 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
     TrialEvidenceMissingError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _PositionCmaEsSampler
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -246,9 +244,7 @@ def test_reread_keeps_a_repeat_measurement_before_an_unsuccessful_retry(tmp_path
     regex = Metric(
         extractor=LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>[0-9.]+)")
     )
-    with pytest.raises(TrialTargetRefusedError, match="allow at most 2"):
-        run_experiment(_experiment(tmp_path, trainer, regex, phases=[retry]))
-    fixed = _experiment(tmp_path, trainer, regex, phases=[phase])
+    fixed = _experiment(tmp_path, trainer, regex, phases=[retry])
 
     winner = run_experiment(fixed)["p"]
 
@@ -266,7 +262,7 @@ def test_reread_keeps_a_repeat_measurement_before_an_unsuccessful_retry(tmp_path
 def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """An old retry budget can exceed what the reread grid is able to measure.
+    """An old retry budget lapses once the corrected reading measures every cell.
 
     Each retry rewrote its cell's file, so its retry slot takes it: five kept attempts, not six.
     """
@@ -282,32 +278,20 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     assert source[-1].state == optuna.trial.TrialState.WAITING
     assert _launches(launches) == 5
 
-    fixed = _experiment(tmp_path, trainer, _metric("loss"), phases=[retry])
-    phase = phase.model_copy(update={"n_trials": 5})
-    corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
+    corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[retry])
     caplog.set_level(logging.INFO)
     before = tree_snapshot(tmp_path)
-    run_experiment(fixed, dry_run=True)
-    assert "warning: aborts if every re-read fails (max_consecutive_failures=5)" in caplog.text
-    assert "warning: is refused if every re-read measures" in caplog.text
-    caplog.clear()
     run_experiment(corrected, dry_run=True)
-    assert "warning: is refused if every re-read measures" in caplog.text
-    assert "may need to launch" not in caplog.text
-    assert "p  would launch" not in caplog.text
+    assert "warning: aborts if every re-read fails (max_consecutive_failures=5)" in caplog.text
+    assert "is refused" not in caplog.text
+    assert "p  launch count unresolved" in plan_lines(caplog)
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     assert _launches(launches) == 5
 
-    with pytest.raises(TrialTargetRefusedError, match="allow at most 5") as refused:
-        run_experiment(fixed)
-    assert refused.value.remediation == (
-        "Set phases[p].n_trials to 5, or add values to its search_space to run more."
-    )
-
-    assert run_experiment(corrected)["p"].metric == 1.0
+    for _ in range(2):
+        assert run_experiment(corrected)["p"].metric == 1.0
     assert _launches(launches) == 5
     assert addressed_phase_study(typo).user_attrs[TRIAL_TARGET_ATTR] == 6
-    assert addressed_phase_study(corrected).user_attrs.get(TRIAL_TARGET_ATTR) != 6
     copied = addressed_phase_study(corrected).get_trials()
     assert sorted(t.user_attrs[ATTEMPT_ID_ATTR] for t in copied) == sorted(
         t.user_attrs[ATTEMPT_ID_ATTR] for t in source[:-1]
@@ -509,7 +493,7 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
 ) -> None:
     """A directory retry keeps its own result and is taken only for a first attempt that fails.
 
-    A private stream keeps the first score, so the raised target is refused as a fresh study's.
+    A private stream keeps the first score, so the raised target has no failure left to retry.
 
     :param Path tmp_path: Scratch directory for the experiment and trainer.
     :param bool fixed: Retry a fixed configuration instead of a grid cell.
@@ -528,11 +512,7 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
         if private
         else _metric("loss")
     )
-    if private:
-        with pytest.raises(TrialTargetRefusedError):
-            run_experiment(_experiment(tmp_path, trainer, metric, phases=[retried]))
-    planned = phase if private else retried
-    corrected = _experiment(tmp_path, trainer, metric, phases=[planned])
+    corrected = _experiment(tmp_path, trainer, metric, phases=[retried])
     run_experiment(corrected)
     trials = addressed_phase_study(corrected).get_trials()
     first = trials[0]
@@ -548,12 +528,9 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
         assert first.state == optuna.trial.TrialState.FAIL
         assert "changed after this attempt finished" in first.user_attrs[FAILURE_REASON_ATTR]
 
-    validate_trial_targets(corrected)
-    run_experiment(corrected, dry_run=True)
-    run_experiment(corrected)
-    too_many = planned.model_copy(update={"n_trials": planned.n_trials + 1})
-    with pytest.raises(TrialTargetRefusedError):
-        validate_trial_targets(_experiment(tmp_path, trainer, metric, phases=[too_many]))
+    more = retried.model_copy(update={"n_trials": target + 1})
+    for planned in (retried, more):
+        run_experiment(_experiment(tmp_path, trainer, metric, phases=[planned]))
     assert _launches(launches) == target
 
 
@@ -843,7 +820,7 @@ def test_a_dry_run_counts_the_member_retry_a_failing_re_read_would_owe(
     assert "p  would launch at least 2 trials to fill the target" in lines
     assert (
         "p  warning: may need to launch up to 3 trials depending on the re-read results "
-        "and any repeat member failures"
+        "and any trial failures"
     ) in lines
     assert not any("additional rerun" in line for line in lines)
     assert _launches(launches) == 2
@@ -1038,29 +1015,43 @@ def test_goal_flip_carries_the_scores_from_the_changed_reader(tmp_path: Path) ->
     assert _launches(launches) == 3
 
 
-def test_dry_run_refuses_both_outcomes_of_its_only_reread(
+def test_dry_run_refuses_a_reread_that_leaves_no_result_either_way(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A lone reread cannot open work when both verdicts encounter a refusal."""
-    trainer, launches = _counting_trainer(tmp_path)
+    """A crashed repeat leaves no whole group to rank, whether its partner's reread measures or fails."""
+    launches = tmp_path / "launches.txt"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, sys
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        ap.add_argument("--seed", type=int)
+        args, _ = ap.parse_known_args()
+        with open({str(launches)!r}, "a") as handle:
+            handle.write("launch\\n")
+        if args.seed == 1:
+            sys.exit(1)
+        Path(args.out).write_text(json.dumps({{"loss": 1.0, "acc": 1.0}}))
+        """,
+    )
     phase = Phase(
         name="p",
-        n_trials=1,
+        n_trials=2,
         gpu_policy="none",
-        fixed_overrides={"x": 1},
-        max_consecutive_failures=1,
+        sampler=Sampler(type="grid"),
+        repeats=Repeats(key="seed", values=[1, 2]),
     )
-    run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[phase]))
-    reread = _experiment(
-        tmp_path, trainer, _metric("loss"), phases=[phase.model_copy(update={"n_trials": 2})]
-    )
+    with pytest.raises(NoFeasibleTrialError, match="No complete repeat group"):
+        run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[phase]))
+    reread = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
     config = write_experiment_config(tmp_path / "reread.yaml", reread)
     before = tree_snapshot(tmp_path / "runs")
 
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
-    err = capsys.readouterr().err
-    assert "If it measures:" in err and "If it fails:" in err
+    assert "No complete repeat group" in capsys.readouterr().err
     assert tree_snapshot(tmp_path / "runs") == before
-    with pytest.raises(TrialTargetRefusedError):
+    with pytest.raises(NoFeasibleTrialError, match="No complete repeat group"):
         run_experiment(reread)
-    assert _launches(launches) == 1
+    assert _launches(launches) == 2

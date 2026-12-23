@@ -61,9 +61,8 @@ metric: object (required)
 # If parents supply a key from different origins, resolve it with fixed_overrides or repeats.key. A key inherited as a sampled value cannot be searched again.
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
 # grid needs a step on every float parameter, no log parameter and at most 4096 combinations, repeat values included, even with allow_partial_grid.
-# On storage null a grid's n_trials is at most the grid size, and a fixed configuration (empty search_space, no repeats) needs n_trials 1.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
-# With persistent storage, extra grid slots cover retries, including those already spent. A fixed configuration is a one-cell grid.
+# A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a grid's size or whole repeat groups only retry failures.
 # See: ../../docs/config.md#phase-composition
 
 # Ordered list of phase objects, at least one. Preview the plan and its warnings with run --dry-run. See ../../docs/runtime.md#validate-and-preview
@@ -100,7 +99,7 @@ phases: list[object] (required)
     fixed_overrides: map[string, any] = {}
 
     # Map from a dotted trainer key, under the fixed_overrides key rules, to the parameter sampled for it. The sampled value reaches the trainer like a fixed one.
-    # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are. n_trials above 1 then only retries failed attempts.
+    # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
     # Only numeric ranges (grid, random, tpe) and all-int or all-float grid choices can grow in place. See ../../docs/config.md#search-spaces-and-samplers

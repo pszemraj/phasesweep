@@ -26,7 +26,6 @@ from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     PhaseTrialsFailedError,
     TrialEvidenceMissingError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import validate_ledger
@@ -732,8 +731,9 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
     assert {trial.number: trial.value for trial in _rows(rekeyed)} == {
         trial.number: 2 * float(trial.value or 0) for trial in _rows(experiment)
     }
-    with pytest.raises(TrialTargetRefusedError, match="exceeds what the grid allows"):
-        run_experiment(_experiment(tmp_path, key="aux.double", **{**grid, "n_trials": 5}))
+    raised = _experiment(tmp_path, key="aux.double", **{**grid, "n_trials": 5})
+    assert run_experiment(raised)["p"].trial_number == winner
+    assert len(_rows(raised)) == 4
 
     sized = ArtifactSizeGate(type="artifact_size", source="file", path="ckpt.bin", min_bytes=1)
     gated = _experiment(tmp_path, **{**grid, "gates": [sized]})

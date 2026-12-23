@@ -1,0 +1,362 @@
+"""An ``n_trials`` above the trials a phase can use retries its failures, and the rest of it lapses."""
+
+from __future__ import annotations
+
+import logging
+import signal
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+import phasesweep.engine.phase as phase_ops
+from phasesweep import run_experiment
+from phasesweep.config.models import Experiment, Metric, Phase
+from phasesweep.config.search import sampler_warnings
+from phasesweep.engine.errors import PhaseTrialsFailedError
+from phasesweep.engine.state import ATTEMPT_ID_ATTR
+from phasesweep.evidence.models import LogRegexExtractor
+from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from tests.conftest import (
+    addressed_phase_study,
+    announce_start,
+    cut_trial_at_phase_deadline,
+    invoke_cli_boundary,
+    json_key_metric,
+    killed_while_training,
+    make_experiment,
+    parent_child_experiment,
+    write_experiment_config,
+    write_trainer,
+)
+from tests.plan_helpers import plan_lines, plan_text, plan_total
+
+pytestmark = pytest.mark.integration
+
+_GRID: JsonObject = {
+    "sampler": {"type": "grid"},
+    "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3]}},
+}
+#: A phase of each kind that has only so many trials to run.
+_SHAPES: dict[str, JsonObject] = {
+    "grid": _GRID,
+    "parallel-grid": {**_GRID, "n_jobs": 6, "allow_no_gpu_isolation": True},
+    "repeat-grid": {
+        "sampler": {"type": "grid"},
+        "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
+        "repeats": {"key": "seed", "values": [1, 2]},
+    },
+    "fixed": {"fixed_overrides": {"x": 1}},
+}
+#: The launches that measure each shape once, as the trainer logs them: ``x y seed``.
+_CELLS = {
+    "grid": ["1 0 0", "2 0 0", "3 0 0"],
+    "parallel-grid": ["1 0 0", "2 0 0", "3 0 0"],
+    "repeat-grid": ["1 0 1", "1 0 2", "2 0 1", "2 0 2"],
+    "fixed": ["1 0 0"],
+}
+
+
+def _trainer(tmp_path: Path, *failing: str, always: bool = False) -> tuple[Path, Path]:
+    """Write a trainer that logs each launch's ``x y seed`` and writes ``loss``, lowest at x=3 and y=0.
+
+    :param Path tmp_path: Directory for the trainer and its launch log.
+    :param str failing: Launches, as logged, that exit 1 the first time.
+    :param bool always: Fail those launches every time instead, defaults to False.
+    :return tuple[Path, Path]: The trainer script and its launch log.
+    """
+    launches = tmp_path / "launches.txt"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, sys
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path)
+        for name in ("x", "y", "seed"):
+            parser.add_argument(f"--{{name}}", type=float, default=0)
+        args = parser.parse_args()
+        launch = f"{{args.x:g}} {{args.y:g}} {{args.seed:g}}"
+        log = Path({str(launches)!r})
+        seen = log.read_text().splitlines() if log.exists() else []
+        with log.open("a") as handle:
+            handle.write(launch + "\\n")
+        if launch in {failing!r} and ({always!r} or launch not in seen):
+            sys.exit(1)
+        args.out.write_text(json.dumps({{"loss": (args.x - 3) ** 2 + args.y}}))
+        """,
+    )
+    return trainer, launches
+
+
+def _launched(launches: Path) -> list[str]:
+    """Read the launches so far, in order."""
+    return launches.read_text().splitlines() if launches.exists() else []
+
+
+def _experiment(
+    tmp_path: Path,
+    trainer: Path,
+    shape: str,
+    n_trials: int,
+    *,
+    persistent: bool = True,
+    goal: str = "minimize",
+    **fields: JsonValue,
+) -> Experiment:
+    """Build an experiment of one phase of the given shape, recorded or with ``storage: null``."""
+    phase = Phase.model_validate(
+        {"name": "p", "gpu_policy": "none", "n_trials": n_trials, **_SHAPES[shape], **fields}
+    )
+    return make_experiment(
+        persistent=tmp_path if persistent else None,
+        workdir=tmp_path / "runs",
+        trainer=trainer,
+        metric=json_key_metric("loss", goal),
+        phases=[phase],
+    )
+
+
+@pytest.mark.parametrize("persistent", [True, False], ids=["recorded", "in-memory"])
+@pytest.mark.parametrize("shape", list(_SHAPES))
+def test_a_high_target_measures_each_draw_once_and_retries_only_a_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    shape: str,
+    persistent: bool,
+) -> None:
+    """A mistyped target costs nothing: ``validate`` and the dry run warn of it once, the run trains every draw once and the failed one again, and a replay launches nothing."""
+    cells = _CELLS[shape]
+    trainer, launches = _trainer(tmp_path, cells[0])
+    experiment = _experiment(tmp_path, trainer, shape, 12, persistent=persistent)
+    config = write_experiment_config(tmp_path / "sweep.yaml", experiment)
+    assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 0
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment, dry_run=True)
+    planned = f"would launch {len(cells)} trial{'s' * (len(cells) > 1)}"
+    retries = f"budget allows up to {min(12 - len(cells), 4 * len(cells))} additional reruns"
+    assert f"p  {planned}" in plan_lines(caplog)
+    assert f"p  {retries} if trials fail" in plan_lines(caplog)
+    warning = f"above its {len(cells)} distinct trial{'s' * (len(cells) > 1)}; the extra trials only retry failures."
+    assert plan_text(caplog).count(warning) == 1
+
+    winner = run_experiment(experiment)["p"]
+
+    assert Counter(_launched(launches)) == Counter([*cells, cells[0]])
+    if not persistent:
+        return
+    finished = len(cells) + 1
+    caplog.clear()
+    run_experiment(experiment, dry_run=True)
+    assert (
+        f"p  target met ({finished} of {finished} trials recorded): would replay its existing result"
+    ) in plan_lines(caplog)
+    assert run_experiment(experiment)["p"].metric == winner.metric
+    assert len(_launched(launches)) == finished
+
+
+@pytest.mark.parametrize("persistent", [True, False], ids=["recorded", "in-memory"])
+@pytest.mark.parametrize(("limit", "retries"), [(None, 4), (1, 0)], ids=["default", "one"])
+def test_a_repeated_failure_stops_at_the_failure_limit_under_a_high_target(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    persistent: bool,
+    limit: int | None,
+    retries: int,
+) -> None:
+    """A trainer that always fails ends the phase at ``max_consecutive_failures``, and the dry run bounds its launches by that limit, not by ``n_trials``."""
+    trainer, launches = _trainer(tmp_path, *_CELLS["fixed"], always=True)
+    fields: JsonObject = {} if limit is None else {"max_consecutive_failures": limit}
+    experiment = _experiment(tmp_path, trainer, "fixed", 50, persistent=persistent, **fields)
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment, dry_run=True)
+    allowed = f". The budget allows up to {retries} additional reruns if trials fail"
+    assert plan_total(caplog) == f"would launch 1 trial across 1 phase{allowed if retries else ''}"
+    with pytest.raises(PhaseTrialsFailedError):
+        run_experiment(experiment)
+
+    assert len(_launched(launches)) == 1 + retries
+
+
+@pytest.mark.parametrize(
+    ("child", "cells", "trained"),
+    [
+        pytest.param(
+            {"search_space": {"y": {"type": "int", "low": 1, "high": 2}}},
+            2,
+            ["3 1 0", "3 2 0"],
+            id="grid",
+        ),
+        pytest.param(
+            {"search_space": {"y": {"type": "int", "low": 0, "high": 1}}},
+            2,
+            ["3 1 0"],
+            id="grid-taking-one",
+        ),
+        pytest.param({"search_space": {}, "fixed_overrides": {"y": 1}}, 1, ["3 1 0"], id="fixed"),
+    ],
+)
+def test_a_child_runs_on_under_a_new_parent_winner_after_its_target_was_raised_for_a_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    child: JsonObject,
+    cells: int,
+    trained: list[str],
+) -> None:
+    """The child's new study has no failure to retry, so the raise lapses and it trains its cells."""
+    trainer, launches = _trainer(tmp_path, "2 1 0")
+    config = tmp_path / "sweep.yaml"
+
+    def run(parent_cells: int, n_trials: int) -> int:
+        experiment = parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={
+                "n_trials": parent_cells,
+                "search_space": {"x": {"type": "int", "low": 1, "high": parent_cells}},
+            },
+            child={**child, "n_trials": n_trials},
+        )
+        write_experiment_config(config, experiment)
+        return invoke_cli_boundary(["run", str(config)], monkeypatch)
+
+    run(2, cells)
+    assert _launched(launches).count("2 1 0") == 1
+    assert run(2, cells + 1) == 0
+    assert _launched(launches).count("2 1 0") == 2
+    before = len(_launched(launches))
+
+    assert run(3, cells + 1) == 0
+
+    assert sorted(_launched(launches)[before:]) == ["3 0 0", *trained]
+    assert run(3, cells + 1) == 0
+    assert len(_launched(launches)) == before + 1 + len(trained)
+
+
+@pytest.mark.parametrize("shape", ["grid", "fixed"])
+def test_an_interrupted_trial_under_a_high_target_reruns_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """The rerun of an interrupted trial measures its draw, so no spare trial repeats it."""
+    trainer, launches = _trainer(tmp_path)
+    experiment = _experiment(tmp_path, trainer, shape, 12)
+    with monkeypatch.context() as patch:
+        patch.setattr(phase_ops, "servicing_shutdown_signal", lambda: signal.SIGINT)
+        with pytest.raises(PhaseSweepShutdown):
+            run_experiment(experiment)
+    assert not _launched(launches)
+
+    run_experiment(experiment)
+
+    assert sorted(_launched(launches)) == _CELLS[shape]
+
+
+def test_a_dry_run_counts_launches_between_kept_trials_apart_from_possible_retries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A trial kept from another reading study may fill a draw past one that launches. The launches the run makes are still counted exactly, and spare trials show only as possible reruns."""
+    trainer, launches = _trainer(tmp_path)
+    partial: JsonObject = {"allow_partial_grid": True}
+    run_experiment(_experiment(tmp_path, trainer, "grid", 1, **partial))
+    run_experiment(_experiment(tmp_path, trainer, "grid", 2, goal="maximize", **partial))
+    assert len(_launched(launches)) == 2
+    grown: JsonObject = {
+        "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}},
+    }
+    experiment = _experiment(tmp_path, trainer, "grid", 9, **grown)
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment, dry_run=True)
+    assert plan_total(caplog) == (
+        "would launch 2 trials across 1 phase. "
+        "The budget allows up to 5 additional reruns if trials fail"
+    )
+    run_experiment(experiment)
+
+    assert sorted(_launched(launches)) == ["1 0 0", "2 0 0", "3 0 0", "4 0 0"]
+
+
+def test_a_partial_result_whose_every_cell_the_new_reading_measured_is_complete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deadline cut the retry of a cell one reading failed. Another reading measures every cell, so nothing of its target is left and its result is no partial one."""
+    started, launches = tmp_path / "started", tmp_path / "launches.txt"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, time
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--x", type=float)
+        args, _ = parser.parse_known_args()
+        with Path({str(launches)!r}).open("a") as log:
+            print(args.x, file=log)
+        launch = len(Path({str(launches)!r}).read_text().splitlines())
+        if launch == 4:
+            {announce_start(started)}
+            time.sleep(60)
+        print(f"loss={{args.x}}")
+        if launch != 3:
+            print(f"acc={{args.x}}")
+        """,
+    )
+    phase = Phase.model_validate(
+        {
+            "name": "p",
+            "gpu_policy": "none",
+            "n_trials": 4,
+            "allow_incomplete_on_timeout": True,
+            "timeout_seconds_per_phase": 600,
+            **_GRID,
+        }
+    )
+
+    def reading(key: str) -> Experiment:
+        # Each attempt keeps its own stream, so the retry in its cell's directory replaces nothing.
+        pattern = rf"{key}=(?P<value>[0-9.]+)"
+        metric = Metric(extractor=LogRegexExtractor(type="log_regex", pattern=pattern))
+        return make_experiment(persistent=tmp_path, trainer=trainer, metric=metric, phases=[phase])
+
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=3, started=started)
+    completion = run_experiment(reading("acc"))["p"].completion
+    assert killed_while_training(cut)
+    assert (completion["incomplete"], completion["finished_trials"]) == (True, 3)
+
+    winner = run_experiment(reading("loss"))["p"]
+
+    assert not winner.completion["incomplete"]
+    assert len(_launched(launches)) == 4
+    rows = [addressed_phase_study(reading(key)).trials[:3] for key in ("acc", "loss")]
+    assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows[1]] == [
+        row.user_attrs[ATTEMPT_ID_ATTR] for row in rows[0]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("n_trials", "fields", "warns"),
+    [
+        pytest.param(3, _SHAPES["grid"], False, id="whole-grid"),
+        pytest.param(4, _SHAPES["grid"], True, id="grid"),
+        pytest.param(4, _SHAPES["repeat-grid"], False, id="whole-repeat-grid"),
+        pytest.param(1, _SHAPES["fixed"], False, id="one-fixed"),
+        pytest.param(2, _SHAPES["fixed"], True, id="fixed"),
+        pytest.param(
+            7,
+            {**_SHAPES["repeat-grid"], "sampler": {"type": "random", "seed": 0}},
+            False,
+            id="random-groups",
+        ),
+    ],
+)
+def test_only_a_target_above_a_bounded_phases_draws_warns(
+    n_trials: int, fields: JsonObject, warns: bool
+) -> None:
+    """A seeded random phase draws a new repeat group as ``n_trials`` grows, so its remainder is no mistake to point at."""
+    phase = Phase.model_validate({"name": "p", "n_trials": n_trials, **fields})
+    assert any("only retry failures" in text for text in sampler_warnings(phase)) is warns

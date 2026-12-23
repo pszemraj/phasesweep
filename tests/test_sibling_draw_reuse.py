@@ -22,7 +22,6 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     PhaseTrialsFailedError,
     StudyFingerprintMismatchError,
-    TrialTargetRefusedError,
     phase_timeout,
 )
 from phasesweep.engine.optuna import tpe_feasibility
@@ -621,7 +620,8 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
     Cells A, B, C launch in grid order. Under "loss" A fails and B, C measure; under "acc" A
     measures and B, C fail. The "acc" donor retries B, then is stopped by its deadline in the
     retry of C and accepts 4 of 5. Its own next slot never offers B a retry, so the returning
-    study takes B's retry only through the cohort's retry link, and launches nothing.
+    study takes B's retry only through the cohort's retry link, and launches nothing. A study
+    that has measured every cell itself takes nothing.
     """
     (tmp_path / "case").write_text(case)
     started = tmp_path / "started"
@@ -677,14 +677,11 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
         assert trainer.with_name("count").read_text() == "6"
         own = addressed_phase_study(returning).trials
         run_experiment(returning, dry_run=True)
-        assert "target met (5 of 5 trials recorded)" in caplog.text
+        assert "target met (4 of 4 trials recorded)" in caplog.text
         assert "would launch 0 trials" in caplog.text
         assert not run_experiment(returning)["p"].completion["incomplete"]
         assert trainer.with_name("count").read_text() == "6"
-        rows = addressed_phase_study(returning).trials
-        assert rows[:-1] == own
-        assert rows[-1].user_attrs[ATTEMPT_ID_ATTR] == cohort[3]
-        assert rows[-1].user_attrs[RERUN_OF_ATTR] == 1
+        assert addressed_phase_study(returning).trials == own
         return
 
     run_experiment(returning, dry_run=True)
@@ -724,16 +721,11 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
     assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows] == cohort
     assert rows[3].user_attrs[RERUN_OF_ATTR] == 1
 
-    with pytest.raises(TrialTargetRefusedError) as refused:
-        run_experiment(_config(tmp_path, trainer, target.model_copy(update={"n_trials": 6})))
-    assert str(refused.value) == (
-        "phases[p].n_trials=6 exceeds what the grid allows: 4 finished attempts and "
-        "2 COMPLETE or INFEASIBLE cells in a 3-cell grid allow at most 5."
-    )
-    assert refused.value.remediation == (
-        "Set phases[p].n_trials to at most 5, or add values to its search_space to run more."
-    )
-    assert trainer.with_name("count").read_text() == "5"
+    raised = _config(tmp_path, trainer, target.model_copy(update={"n_trials": 6}))
+    assert not run_experiment(raised)["p"].completion["incomplete"]
+    assert trainer.with_name("count").read_text() == "6"
+    rows = addressed_phase_study(raised).trials
+    assert [row.user_attrs.get(RERUN_OF_ATTR) for row in rows] == [None, None, None, 1, 0]
 
 
 @pytest.mark.integration

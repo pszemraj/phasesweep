@@ -62,7 +62,7 @@ from phasesweep.engine.paths import (
     _experiment_dir,
     _run_log_path,
 )
-from phasesweep.engine.preview import check_gpus, place_held_warnings, validate_trial_targets
+from phasesweep.engine.preview import check_gpus, place_held_warnings
 from phasesweep.engine.publication import (
     raise_for_unusable_publication,
 )
@@ -790,9 +790,6 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     :raises LaunchEnvironmentError: ``execution.cwd`` is not a directory on this host, or the
         trial command's program is written with a ``/`` and is not an executable file. A program
         found through ``PATH`` is left to a launch, which judges it on the PATH it starts with.
-    :raises TrialTargetRefusedError: A fixed-configuration or grid target exceeds its
-        recorded retry ceiling.
-    :raises StudyStorageUnavailableError: The ledger cannot be read to check a raised target.
     """
     with _console_logging(verbose=False, dry_run=True) as console:
         config = _command_config(config_path, settings=settings)
@@ -804,7 +801,6 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
             log_plan_warnings(config)
             preview_busy(config, counts=False)
             _require_launch_target(config)
-            validate_trial_targets(config)
             for phase, found in zip(config.phases, checked, strict=True):
                 check_gpus(config, phase, found)
         unplaced: list[str] = []
@@ -816,9 +812,8 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     # Validation never compares the config with a study's recorded identity or the environment
     # of its recorded trials, and it leaves a trial program found through PATH to the launch's
     # PATH, so an edit that a recorded study refuses and a program that is not installed both
-    # pass it. The ledger is read only for some targets, so this cannot tell whether a study is
-    # recorded and says it every time. Whether a listed variable is set is ambient state, which
-    # only a dry run reads.
+    # pass it. It reads no ledger, so it cannot tell whether a study is recorded and says it
+    # every time. Whether a listed variable is set is ambient state, which only a dry run reads.
     sentence = (
         "Checked the config alone. A dry run also compares it with the recorded study and "
         "its trials' environment, checks the trial program on PATH, and names any listed "

@@ -24,7 +24,6 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
     TrialEvidenceMissingError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
@@ -33,7 +32,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import _attempt_dir, _trial_dir_for
-from phasesweep.engine.preview import _placeholder_winner, validate_trial_targets
+from phasesweep.engine.preview import _placeholder_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -599,15 +598,12 @@ def _add_pending_evidence(experiment: Experiment, phase: str) -> None:
     )
 
 
-def test_validate_counts_pending_evidence_as_the_failure_a_run_may_record(tmp_path: Path) -> None:
-    """A grid's pending evidence may settle as a failure, which buys a retry, so validate allows it."""
+def test_dry_run_names_the_run_that_recovers_pending_evidence(tmp_path: Path) -> None:
+    """A dry run cannot count a grid whose finished trainer awaits its reading, so it names the run that settles it."""
     experiment = _two_cell_grid(tmp_path, 2)
     _record(experiment, "g", _STATE.FAIL, target=2)
     _add_pending_evidence(experiment, "g")
 
-    validate_trial_targets(_two_cell_grid(tmp_path, 4))
-    with pytest.raises(TrialTargetRefusedError, match="allow at most 4"):
-        validate_trial_targets(_two_cell_grid(tmp_path, 5))
     with pytest.raises(
         PhaseSweepError, match="completed trainer evidence awaiting recovery"
     ) as caught:

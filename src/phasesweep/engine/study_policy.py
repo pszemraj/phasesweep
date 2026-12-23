@@ -25,7 +25,6 @@ from phasesweep.config.search import (
     draws_whole_groups,
     grid_cardinality,
     phase_draws,
-    trial_target_refusal,
 )
 from phasesweep.engine.attempts import _cleanup_uncertain_trials
 from phasesweep.engine.errors import (
@@ -35,7 +34,6 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     TrialTargetRefusedError,
-    target_above_ceiling,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -649,7 +647,7 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
     :param Phase phase: Phase config supplying the requested ``n_trials`` target.
     :param Experiment experiment: Config whose bounds judge the recorded abort.
     :raises TrialTargetRefusedError: The target is below the recorded floor or too low for the
-        grid, or too high for a fixed configuration or grid.
+        grid.
     """
     floor, reason = _trial_target_floor(study, experiment)
     name = phase.name
@@ -660,20 +658,15 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
             phase=name,
             n_trials_at_least=floor,
         )
-    trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    refusal = trial_target_refusal(
-        phase, finished=finished, measured=len(_measured_draw_positions(trials)), floor=floor
-    )
-    if refusal is not None:
-        raise target_above_ceiling(refusal, name)
-    # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
     # Seeded random repeats draw the groups n_trials has room for, so only a grid can come short.
     grid = phase.sampler.type == "grid" and not phase.allow_partial_grid
+    trials = study.get_trials(deepcopy=False)
     undrawn = _undrawn_cells(phase, trials) if grid else 0
     if not undrawn:
         return
+    # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
     running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
+    finished = len(_finished_trials(trials))
     minimum = finished + running + _pending_rerun_count(study, None) + undrawn
     if phase.n_trials < minimum:
         raise TrialTargetRefusedError(
@@ -781,13 +774,13 @@ def _record_allocation_context(study: optuna.Study, *, generation_id: str) -> No
 
 
 def _undrawn_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the draws a grid or seeded random repeats target owes that hold no position yet.
+    """Count the draws a phase's target owes that hold no position yet.
 
     :param Phase phase: Current phase, whose grid or target may have grown.
     :param Sequence[optuna.trial.FrozenTrial] trials: Existing attempts, including reruns.
-    :return int: Unallocated draws, or zero for any other phase.
+    :return int: Unallocated draws, or zero for a phase whose every slot draws.
     """
-    cells = drawn_cells(phase, retried=_retried_attempts(trials)) if phase_draws(phase) else None
+    cells = drawn_cells(phase, retried=_retried_attempts(trials))
     if cells is None:
         return 0
     return max(0, cells - len(set(_draw_positions(trials).values())))
@@ -829,22 +822,17 @@ def _scheduled_reruns(
     )
     if phase is None:
         return sources
-    finished = len(_finished_trials(trials))
-    if not phase_draws(phase):
-        last_failed = bool(trials) and _trial_run_state(trials[-1]) == "FAIL"
-        if not sources and last_failed and finished < phase.n_trials:
-            sources.append(trials[-1])
-        return sources
     undrawn = _undrawn_cells(phase, trials)
     if phase.sampler.type == "grid":
         retries = phase.n_trials > grid_cardinality(phase)
         if undrawn and not after_undrawn:
             return sources
     else:
-        retries = draws_whole_groups(phase)
+        retries = _retries_failures(phase)
     if not retries:
         return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
+    finished = len(_finished_trials(trials))
     slots = max(0, phase.n_trials - finished - len(sources) - waiting - undrawn)
     return [*sources, *_failed_draws(trials)[:slots]]
 

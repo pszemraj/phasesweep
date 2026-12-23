@@ -33,7 +33,6 @@ from phasesweep.engine.growth import (
     _search_space_growth,
 )
 from phasesweep.engine.optuna import _build_sampler, _draw_positions, _suggest_all
-from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     RERUN_OF_ATTR,
@@ -431,7 +430,6 @@ def test_dry_run_of_grown_phase_leaves_the_journal_unchanged(
     caplog.set_level(logging.INFO, logger="phasesweep")
 
     run_experiment(grown, dry_run=True)
-    validate_trial_targets(grown)
 
     assert journal.read_bytes() == before
     assert len(_calls(calls)) == len(_ORIGINAL)

@@ -17,7 +17,6 @@ from phasesweep.engine.attempts import (
     _preflight_active_attempts,
     _PreflightCleanupReport,
     _record_cleanup_recovery,
-    _record_stale_trial_outcome,
     _record_unfinished_trial_outcome,
     _retire_active_attempt,
     _settle_stale_attempt,
@@ -32,8 +31,6 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     TRIAL_DIR_ATTR,
-    TRIAL_OUTCOME_ATTR,
-    _trial_outcome_payload,
     _unique_trial_outcomes,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
@@ -72,18 +69,13 @@ class RecoveryProjection(NamedTuple):
 
 
 def project_stale_trials(
-    experiment: Experiment,
-    phase_name: str,
-    studies: Sequence[optuna.Study],
-    *,
-    assume_pending_failures: bool = False,
+    experiment: Experiment, phase_name: str, studies: Sequence[optuna.Study]
 ) -> RecoveryProjection:
     """Settle predictable stale rows in an in-memory copy of a phase's sibling studies before planning.
 
     :param Experiment experiment: Current configuration supplying the artifact root.
     :param str phase_name: Phase whose studies a launch recovers.
     :param Sequence[optuna.Study] studies: Captured sibling studies, oldest first.
-    :param bool assume_pending_failures: Whether to count unresolved reads as failures.
     :return RecoveryProjection: Studies with their settled rows, or the original capture when
         no settlement is needed or the launch plan awaits evidence.
     """
@@ -96,7 +88,6 @@ def project_stale_trials(
         return RecoveryProjection(studies, running, False)
 
     projected = copy_studies_for_recovery(studies)
-    evidence_pending = False
     for mirror in projected:
         if mirror.study_name not in running:
             continue
@@ -105,18 +96,8 @@ def project_stale_trials(
             outcome = outcomes.get(trial.number)
             settlement = _stale_trial_settlement(trial, outcome, _experiment_dir(experiment))
             if settlement.state == "EVIDENCE_PENDING":
-                evidence_pending = True
-                if not assume_pending_failures:
-                    return RecoveryProjection(studies, running, True)
-                if outcome is None:
-                    _record_stale_trial_outcome(mirror, trial, "failure")
-                else:
-                    mirror._storage.set_trial_user_attr(
-                        trial._trial_id,
-                        TRIAL_OUTCOME_ATTR,
-                        _trial_outcome_payload(outcome.sequence, "failure"),
-                    )
-            elif outcome is None:
+                return RecoveryProjection(studies, running, True)
+            if outcome is None:
                 _record_unfinished_trial_outcome(
                     mirror,
                     trial,
@@ -131,7 +112,7 @@ def project_stale_trials(
                 )
             _record_cleanup_recovery(mirror, trial)
             mirror._storage.set_trial_state_values(trial._trial_id, optuna.trial.TrialState.FAIL)
-    return RecoveryProjection(projected, running, evidence_pending)
+    return RecoveryProjection(projected, running, False)
 
 
 def _recover_study_trials(
