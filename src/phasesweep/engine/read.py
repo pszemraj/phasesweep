@@ -485,8 +485,7 @@ def _represented_winners(
     phase_names: Sequence[str],
     *,
     winners: Mapping[str, Winner],
-    ledger: ValidatedLedger,
-    captured: Mapping[str, Sequence[optuna.Study]] | None = None,
+    captured: Mapping[str, Sequence[optuna.Study]],
     fallback_published: bool = False,
     comparison_experiment: Experiment | None = None,
 ) -> list[PhaseWinnerView]:
@@ -497,8 +496,7 @@ def _represented_winners(
     :param str | None represented_generation_id: Generation whose winners are represented.
     :param Sequence[str] phase_names: Safe phase names to enumerate.
     :param Mapping[str, Winner] winners: Winner records already captured for this generation.
-    :param ValidatedLedger ledger: Ledger the phases' trials are read from.
-    :param Mapping[str, Sequence[optuna.Study]] | None captured: Captured studies by phase.
+    :param Mapping[str, Sequence[optuna.Study]] captured: Captured studies of each named phase.
     :param bool fallback_published: Fill missing phase winners from the publication.
     :param Experiment | None comparison_experiment: Current config for the drift verdict.
     :return list[PhaseWinnerView]: One view per named phase that has a usable winner.
@@ -557,8 +555,7 @@ def _represented_winners(
             winner,
             name,
             config_matches=advice_matches is True,
-            ledger=ledger,
-            captured=captured,
+            studies=captured[name],
             inherited=generation_winners,
         )
         cost_status = view.cost_advisory_status
@@ -636,9 +633,8 @@ def phase_winner_view(
     phase_name: str,
     *,
     config_matches: bool,
-    ledger: ValidatedLedger,
-    captured: Mapping[str, Sequence[optuna.Study]] | None = None,
-    inherited: Mapping[str, Winner] | None = None,
+    studies: Sequence[optuna.Study],
+    inherited: Mapping[str, Winner],
 ) -> PhaseWinnerView:
     """Describe a winner with the advice and rerun counts its phase's retained trials give.
 
@@ -646,21 +642,14 @@ def phase_winner_view(
     :param Winner winner: The winner to describe.
     :param str phase_name: Phase the winner is exposed under.
     :param bool config_matches: Whether ``experiment`` is the producing config.
-    :param ValidatedLedger ledger: Ledger the phase's trials are read from.
-    :param Mapping[str, Sequence[optuna.Study]] | None captured: Captured studies by phase.
-    :param Mapping[str, Winner] | None inherited: The winners of the generation ``winner`` belongs to, by phase, which supply the measurements of the parents it inherited, defaults to None.
+    :param Sequence[optuna.Study] studies: The phase's studies, from the read's one capture.
+    :param Mapping[str, Winner] inherited: The winners of the generation ``winner`` belongs to, by phase, which supply the measurements of the parents it inherited.
     :raises RuntimeError: The winner carries no confound verdicts.
     :return PhaseWinnerView: The view, without generation identity.
     """
     if winner.confound is None:
         raise RuntimeError("Current-format winner is missing confound verdicts.")
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
-    studies: Sequence[optuna.Study] = ()
-    if captured is not None and phase_name in captured:
-        studies = captured[phase_name]
-    elif winner.study_name:
-        with suppress(StudyStorageUnavailableError):
-            studies = read_every_phase_study(ledger, [phase_name])[phase_name]
     study = study_named(studies, winner.study_name)
     trials = None if study is None else study.get_trials(deepcopy=False)
     root = _experiment_dir(experiment)
@@ -700,7 +689,7 @@ def phase_winner_view(
         edge = _edge_advisory(phase, finished[:selected], winner.params)
         edge_status = "not_at_edge" if edge is None else "available"
     start = (
-        _inherited_advisory(experiment, phase, winner, inherited or {})
+        _inherited_advisory(experiment, phase, winner, inherited)
         if config_matches and phase is not None
         else None
     )
@@ -866,7 +855,6 @@ def read_result(
         status.represented_generation_id,
         status.result_phase_plan,
         winners=status.represented_winners,
-        ledger=ledger,
         captured=status.every,
         comparison_experiment=comparison_experiment,
     )
@@ -970,7 +958,6 @@ def read_winners(experiment: Experiment) -> WinnersRead:
             generation_id,
             names,
             winners=winner_records,
-            ledger=ledger,
             captured=captured,
             fallback_published=True,
         )
@@ -1210,7 +1197,6 @@ def _read_status(
                 represented_generation_id,
                 result_phase_plan,
                 winners=represented,
-                ledger=ledger,
                 captured=every,
                 fallback_published=True,
                 comparison_experiment=comparison_experiment,
@@ -1816,7 +1802,6 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
             represented_generation_id,
             names,
             winners=represented,
-            ledger=ledger,
             captured=every,
             fallback_published=latest,
         )

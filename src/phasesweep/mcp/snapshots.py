@@ -521,8 +521,7 @@ def capture_result_snapshot(
                 winner,
                 phase_name,
                 config_matches=True,
-                ledger=ledger,
-                captured=status.every,
+                studies=status.every[phase_name],
                 inherited=engine_winners,
             )
             for phase_name, winner in engine_winners.items()
