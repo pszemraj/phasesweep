@@ -1,37 +1,34 @@
-"""Operator recovery identifies a still-running MCP runner from its host or container."""
+"""Operator recovery refuses a run whose runner is still alive."""
 
 import os
 from pathlib import Path
 
 import pytest
 
-from phasesweep.mcp import errors as mcp_errors
+from phasesweep.errors import OperatorAction
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import RunStore
-from tests.mcp_helpers import UNUSED_RUNNER_PGID, make_run_handle
+from tests.mcp_helpers import make_run_handle
 
 
-@pytest.mark.parametrize("on_host", [True, False], ids=["host", "container"])
-def test_surviving_runner_refusal_names_the_runner_and_the_host_step(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_host: bool
+@pytest.mark.parametrize("confirm", [False, True], ids=["preview", "confirm"])
+def test_recover_run_of_a_live_runner_says_there_is_nothing_to_recover_yet(
+    tmp_path: Path, confirm: bool
 ) -> None:
-    """Recovery identifies the live runner without exposing a foreign process ID."""
+    """A live runner's run is refused with its PID and no step, so nothing suggests stopping a healthy run."""
     state_dir = tmp_path / "mcp-state"
     store = RunStore(state_dir)
     handle = make_run_handle(run_id="wrap-recover")
     store.create(handle)
     store.mark_cleanup_uncertain(handle)
-    monkeypatch.setattr(mcp_errors, "in_initial_pid_namespace", lambda: on_host)
 
     with pytest.raises(RunRecoveryError) as refused:
-        recover_run(state_dir, handle.run_id, confirm=False, emit=lambda _message: None)
+        recover_run(state_dir, handle.run_id, confirm=confirm, emit=lambda _message: None)
 
-    step = refused.value.remediation
-    assert step is not None
-    if on_host:
-        assert f"runner PID {os.getpid()} (process group {UNUSED_RUNNER_PGID})" in step
-    else:
-        assert "pgrep -af wrap-recover" in step
-        assert "runner PID" not in step
-    assert "cancel_run" in step
-    assert "on the host" in step
+    assert str(refused.value) == (
+        f"run wrap-recover is still running (runner PID {os.getpid()}), so there is nothing to "
+        "recover yet."
+    )
+    assert refused.value.action is OperatorAction.RETRY
+    assert refused.value.remediation is None
+    assert store.cleanup_uncertain_path(handle.run_id).is_file()

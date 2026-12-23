@@ -160,13 +160,11 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
             assert "the next run recovers it" in diagnostic
         else:
             assert "The trial result was lost" in diagnostic
-            # The trial's start line names RUNNING, and the reconciliation that settles it names
-            # the state it left; nothing else may claim it is still running.
+            # Only the trial's start line may claim it is running.
             assert all(
                 "RUNNING" not in line
                 for line in diagnostic.splitlines()
                 if "trial 0  RUNNING" not in line
-                and "Confirmed process cleanup for RUNNING trial 0" not in line
             )
     if not persistent:
         with (_phase_dir(experiment, "p") / "trials.csv").open(newline="") as handle:
@@ -448,7 +446,7 @@ def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
             TRIAL_OUTCOME_ATTR: trial_outcome(
                 1,
                 "interrupted",
-                cause="stale RUNNING trial recovered after its orchestrator stopped",
+                cause="the run ended while this trial was running",
             ),
         },
     )
@@ -461,7 +459,7 @@ def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
 
     (line,) = (r.getMessage() for r in caplog.records if "RERUN of trial 0" in r.getMessage())
     assert specific in line
-    assert "stale RUNNING" not in line
+    assert "the run ended" not in line
 
 
 @pytest.mark.parametrize("same_environment", [True, False])

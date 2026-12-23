@@ -219,8 +219,8 @@ def _write_status(
             _write_status_file_with_retry(status_path, terminal)
         except OSError:
             log.exception(
-                "failed to persist the finalized result snapshot state; "
-                f"to recover it, {recover_run_step(str(payload['run_id']))}"
+                f"failed to save the final results of run {payload['run_id']}; to recover it, "
+                f"{recover_run_step(str(payload['run_id']))}"
             )
         return True
 
@@ -248,8 +248,8 @@ def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
             if value is None
         ]
         raise RuntimeError(
-            f"cannot persist a PID-reuse-safe MCP runner handle: {', '.join(unreadable)} "
-            "unavailable"
+            f"the {' and '.join(unreadable)} of this runner cannot be read, so the run is not "
+            "started"
         )
     pending = store.get(run_id)
     # The server created the handle before the spawn, and the lease this runner holds keeps it.
@@ -274,23 +274,25 @@ def _complete_launch_handshake(ready_fd: int, ack_fd: int) -> None:
     :param int ack_fd: Pipe descriptor supplying the server acknowledgement.
     :raises RuntimeError: If either half of the launch handshake is unavailable.
     """
+    # The server closes its ends when it exits, and when this runner took too long to report.
+    unacknowledged = "the MCP server stopped waiting before this run started"
     try:
         if os.write(ready_fd, LAUNCH_READY_BYTE) != len(LAUNCH_READY_BYTE):
-            raise RuntimeError("could not report the durable MCP launch receipt")
+            raise RuntimeError(unacknowledged)
     except OSError as exc:
-        raise RuntimeError("could not report the durable MCP launch receipt") from exc
+        raise RuntimeError(unacknowledged) from exc
     finally:
         with contextlib.suppress(OSError):
             os.close(ready_fd)
     try:
         acknowledgement = os.read(ack_fd, len(LAUNCH_ACK_BYTE))
     except OSError as exc:
-        raise RuntimeError("could not receive the MCP launch acknowledgement") from exc
+        raise RuntimeError(unacknowledged) from exc
     finally:
         with contextlib.suppress(OSError):
             os.close(ack_fd)
     if acknowledgement != LAUNCH_ACK_BYTE:
-        raise RuntimeError("MCP server exited before acknowledging the runner launch")
+        raise RuntimeError(unacknowledged)
 
 
 def main(argv: list[str] | None = None) -> int:

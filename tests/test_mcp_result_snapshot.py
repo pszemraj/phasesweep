@@ -405,7 +405,10 @@ def test_pending_snapshot_uses_actual_recovered_state_without_changing_frozen_co
 
     with monkeypatch.context() as interrupted:
         interrupted.setattr(mcp_recovery, "finalize_result_snapshot", interrupted_finalization)
-        with pytest.raises(mcp_recovery.RunRecoveryError, match="failed to finalize"):
+        with pytest.raises(
+            mcp_recovery.RunRecoveryError,
+            match="results could not be saved: interrupted snapshot persistence",
+        ):
             mcp_recovery.recover_run(registry.state_dir, run_id, confirm=True, emit=lambda _: None)
     # A later measured trial must not replace the captured counts on retry.
     add_synthetic_trial(study, value=2.0)

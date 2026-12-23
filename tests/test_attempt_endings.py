@@ -237,16 +237,18 @@ def test_a_shutdown_after_the_trainer_exits_settles_the_trial_as_recovery_would(
     if body in (_CANCELLED, _KILLED):
         (trial,) = phase_trials(experiment)
         cause = (
-            "orchestrator interrupted by SIGINT"
+            "stopped by SIGINT"
             if body == _CANCELLED
             else "killed by signal 9 (SIGKILL); the kernel's out-of-memory killer is a common sender"
         )
         assert _outcome(trial) == (verdict, cause)
 
     if damaged == ATTEMPT_LIFECYCLE_FILE:
-        with pytest.raises(ProcessCleanupUncertainError, match="Attempt lifecycle record"):
+        with pytest.raises(ProcessCleanupUncertainError, match="cannot be read"):
             run_experiment(experiment, dry_run=True)
-        with pytest.raises(ProcessCleanupUncertainError, match="attempt lifecycle record"):
+        with pytest.raises(
+            ProcessCleanupUncertainError, match="so its processes cannot be checked"
+        ):
             run_experiment(experiment)
         assert phase_trials(experiment)[0].state == optuna.trial.TrialState.RUNNING
         status = inspect_status(experiment, validate_ledger(experiment))
@@ -302,7 +304,6 @@ def _training_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
         record.getMessage()
         for record in caplog.records
         if "finished training" in record.getMessage()
-        or "cannot be recovered as finished" in record.getMessage()
     ]
 
 

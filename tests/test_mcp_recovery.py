@@ -51,7 +51,6 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.failures import cleanup_uncertain_payload
 from phasesweep.mcp.runs import (
-    FRESH_STATE_DIR_STEP,
     RunHandle,
     RunStore,
 )
@@ -95,8 +94,8 @@ from tests.recovery_helpers import (
 )
 
 
-def test_recovery_cli_renders_state_directory_remedy(tmp_path: Path) -> None:
-    """An unsupported MCP store calls for pointing the catalog's state_dir at a new directory."""
+def test_recovery_cli_names_both_formats_of_an_unsupported_state_directory(tmp_path: Path) -> None:
+    """An MCP store in another format is refused with both format numbers and left as it is."""
     write_srv_config, _app, registry, store = side_effect_app(tmp_path)
     marker = store._format_marker_path
     marker.write_text(json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION + 1}))
@@ -107,7 +106,7 @@ def test_recovery_cli_renders_state_directory_remedy(tmp_path: Path) -> None:
     assert result.exit_code == 1
     assert result.output.startswith("phasesweep: ")
     assert f"format marker uses format {MCP_STATE_FORMAT_VERSION + 1}" in result.output
-    assert f"fix: {FRESH_STATE_DIR_STEP}" in result.output
+    assert f"reads format {MCP_STATE_FORMAT_VERSION}." in result.output
     assert "artifact root" not in result.output
     assert marker.read_bytes() == before
 
@@ -292,9 +291,7 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
     cleanup.assert_not_called()
 
     assert held.exit_code != 0
-    assert "launch outcome is unresolved" in held.output
-    assert "stays reserved" in held.output
-    assert "look for its runner on the host" in held.output
+    assert f"run {run_id} has no recorded runner: it is still starting" in held.output
     assert "fix:" not in held.output
     assert "start a new run" not in held.output
     assert not store.cleanup_recovery_path(run_id).exists()
@@ -313,16 +310,20 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
     preflight = recover_run_cli(registry.state_dir, run_id)
 
     assert preflight.exit_code == 0, preflight.output
-    assert "would remove the abandoned launch preparation" in preflight.output
-    assert f" runner log {log_path} as {recovered_log}." in preflight.output
+    assert preflight.output == (
+        f"Run {run_id} never started; --confirm removes its record.\n"
+        "Report only: nothing is changed without --confirm.\n"
+    )
     assert not recovered_log.exists()
     assert {path: path.read_bytes() for path in original} == original
 
     confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
 
     assert confirmed.exit_code == 0, confirmed.output
-    assert "no runner can still start a trainer under this identity" in confirmed.output
-    assert str(recovered_log) in confirmed.output
+    assert confirmed.output == (
+        f"Removed the record of run {run_id}, which never started. "
+        f"Its log is now {recovered_log}.\n"
+    )
     assert all(not path.exists() for path in artifacts)
     assert recovered_log.read_bytes() == log_bytes
     assert store.launch_inventory() == ([], set())
@@ -348,15 +349,16 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     dry = recover_run_cli(registry.state_dir, run_id)
 
     assert dry.exit_code == 0, dry.output
-    assert dry.output.endswith(f"--run-id {run_id} --confirm\n")
-    assert "Recovery preflight" in dry.output
+    assert dry.output == (
+        f"Run {run_id}: its runner has ended.\nReport only: nothing is changed without --confirm.\n"
+    )
     assert store.cleanup_uncertain_path(run_id).is_file()
     assert not store.status_path(run_id).exists()
 
     confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
 
     assert confirmed.exit_code == 0, confirmed.output
-    assert "Cleared cleanup uncertainty" in confirmed.output
+    assert confirmed.output.endswith(f"\nRecovered run {run_id}.\n")
     assert not store.cleanup_uncertain_path(run_id).exists()
     recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
     assert recovery["run_id"] == run_id
@@ -424,10 +426,9 @@ def test_the_relayed_recover_run_step_recovers_a_first_run_killed_before_its_cla
             registry.state_dir, run_id, confirm=confirm, catalog=registry.catalog_path
         )
         assert refused.exit_code == 1, refused.output
-        assert (
-            f"If the run never created the tree or it was deleted, create the empty directory "
-            f"{root} and rerun." in " ".join(refused.output.split())
-        )
+        text = " ".join(refused.output.split())
+        assert f"artifact tree {root} is missing." in text
+        assert "an empty directory counts as a run that started none." in text
         assert not root.exists()
     root.mkdir(parents=True)
     for confirm in (False, True):
@@ -526,9 +527,9 @@ def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
     confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True, catalog=catalog)
 
     assert preview.exit_code == 0, preview.output
-    assert "settle 1 stale trial(s)" in preview.output
+    assert f"Trial {trial_number} of phase 'p': its processes are gone." in preview.output
     assert confirmed.exit_code == 0, confirmed.output
-    assert "settled 1 stale trial(s)" in confirmed.output
+    assert f"Recovered run {run_id}." in confirmed.output
     assert _load_phase_trial(config, trial_number).state == optuna.trial.TrialState.FAIL
     assert not absent_workdir.exists()
     assert app.status(run_id=run_id)["run"]["recovery_required"] is False
@@ -542,7 +543,7 @@ def test_recover_run_with_the_catalog_settles_the_run_in_its_moved_tree(
 def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: bool, step: str
 ) -> None:
-    """A run's tree gone from the place its catalog entry still names is refused, creating nothing there, whether it held the generation current at the run's launch or is a first run's whose runner reported no status, with a step for each cause: setting ``workdir`` recovers the run in the moved tree, settling a first run's RUNNING trial there, and creating the empty directory recovers the run of a deleted tree."""
+    """A run's tree gone from the place its catalog entry still names is refused, creating nothing there, whether it held the generation current at the run's launch or is a first run's whose runner reported no status: setting ``workdir`` recovers the run in the moved tree, settling a first run's RUNNING trial there, and creating the empty directory recovers the run of a deleted tree."""
     project = tmp_path / "proj"
     project.mkdir()
     config = _write_moved_tree_config(project / "srv.yaml", workdir="./runs", storage="auto")
@@ -565,7 +566,9 @@ def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_na
         store.mark_cleanup_uncertain(handle)
     else:
         handle = stage_dead_run(store, run_id, config, "srv", cleanup_uncertain=False, claimed=True)
-        write_launched_stale_trial(config, cleanup_confirmed=False, generation_id=run_id)
+        trial_number = write_launched_stale_trial(
+            config, cleanup_confirmed=False, generation_id=run_id
+        )
         monkeypatch.setattr(
             "phasesweep.engine.attempts.cleanup_stale_trial_process", Mock(return_value=True)
         )
@@ -586,47 +589,13 @@ def test_recover_run_refuses_a_tree_moved_away_from_the_place_its_entry_still_na
     text = " ".join(refused.output.split())
     assert refused.exit_code == 1, text
     assert f"Run {run_id}'s artifact tree {project / 'runs' / 'srv'} is missing." in text
-    assert "set `workdir` in the config of catalog entry 'srv' to the directory that holds" in text
-    assert f"create the empty directory {project / 'runs' / 'srv'} and rerun" in text
+    assert "an empty directory counts as a run that started none" in text
     assert not created_by_refusal
     assert recovered.exit_code == 0, recovered.output
-    assert ("settled 1 stale trial(s)" in recovered.output) == (not later and step == "workdir")
+    if not later and step == "workdir":
+        assert _load_phase_trial(config, trial_number).state == optuna.trial.TrialState.FAIL
     assert store.status_path(run_id).is_file()
     assert (project / "runs").exists() == (step == "empty-directory")
-
-
-def test_recover_run_preview_ends_with_its_confirm_command_and_skips_zero_counts(
-    tmp_path: Path,
-) -> None:
-    """The preview lists only actions with something to act on, then the --confirm command whole."""
-    config, _app, registry, store = side_effect_app(tmp_path)
-    run_id = "srv-preview-command"
-    stage_dead_run(
-        store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
-    )
-
-    preview = recover_run_cli(registry.state_dir, run_id)
-
-    assert preview.exit_code == 0, preview.output
-    command = shlex.join(
-        [
-            "phasesweep",
-            "mcp",
-            "recover-run",
-            "--state-dir",
-            str(registry.state_dir.resolve()),
-            "--run-id",
-            run_id,
-            "--confirm",
-        ]
-    )
-    assert preview.output == (
-        f"Recovery preflight for {run_id}: would clean up the runner's process group and record "
-        "that the run has no terminal result snapshot.\n"
-        "\n"
-        "Recover the run:\n"
-        f"  {command}\n"
-    )
 
 
 def test_recover_run_repeated_after_it_settled_a_run_without_snapshot_exits_zero(
@@ -634,32 +603,29 @@ def test_recover_run_repeated_after_it_settled_a_run_without_snapshot_exits_zero
 ) -> None:
     """A run settled without a snapshot is reported settled by preview and --confirm alike.
 
-    The first confirmed pass and every repeat give one reason the results are unavailable, and a
-    repeat writes nothing.
+    The first confirmed pass and every repeat say the same of its results, and a repeat writes
+    nothing.
     """
     config, _app, registry, store = side_effect_app(tmp_path)
     run_id = "srv-settled-repeat"
     handle = stage_dead_run(
         store, run_id, config, registry.get("srv").id, cleanup_uncertain=True, claimed=True
     )
-    reason = (
-        "it has no terminal result snapshot, and none is rebuilt from the shared study, which "
-        "later runs may have changed."
+    unrecorded = (
+        f"Run {run_id} ended before it recorded its results; its finished trials are kept, and a "
+        "new run of this experiment continues from them.\n"
     )
 
     first = recover_run_cli(registry.state_dir, run_id, confirm=True)
 
     assert first.exit_code == 0, first.output
-    assert f"Run {run_id}'s results are unavailable: {reason}\n" in first.output
+    assert first.output == f"{unrecorded}Recovered run {run_id}.\n"
     settled = store.status_path(run_id).read_bytes()
     for confirm in (False, True):
         repeat = recover_run_cli(registry.state_dir, run_id, confirm=confirm)
 
         assert repeat.exit_code == 0, repeat.output
-        assert repeat.output == (
-            f"Nothing is left to clean up for run {run_id}, and its results are unavailable: "
-            f"{reason}\n"
-        )
+        assert repeat.output == unrecorded
         assert store.status_path(run_id).read_bytes() == settled
     assert not store.observe(handle).recovery_required
 
@@ -931,7 +897,7 @@ def test_tracking_receipt_of_another_generation_is_evidence_only_when_reported(
     refused = recover_run_cli(run.state_dir, run.handle.run_id, confirm=True)
 
     assert refused.exit_code != 0
-    assert "found no trial-level cleanup evidence" in refused.output
+    assert "could not be confirmed gone, and no record names them" in refused.output
     assert run.store.observe(run.handle).recovery_required
 
 
@@ -954,7 +920,6 @@ def test_tracking_receipt_of_another_generation_is_evidence_only_when_reported(
 def test_damaged_tracking_receipt_is_not_cleanup_evidence(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
     damage: str,
 ) -> None:
     """Only an intact receipt filed under its own generation and operation proves cleanup."""
@@ -990,21 +955,19 @@ def test_damaged_tracking_receipt_is_not_cleanup_evidence(
     else:
         path.rename(path.with_name(f"{'b' * 32}.json"))
 
-    with caplog.at_level("WARNING", logger=attempts_module.log.name):
-        assert _tracking_cleanup_receipts(run.experiment) == {}
+    assert _tracking_cleanup_receipts(run.experiment) == {}
     refused = recover_run_cli(run.state_dir, run_id, confirm=True)
 
-    assert "Ignoring" in caplog.text
     assert refused.exit_code != 0
-    assert "found no trial-level cleanup evidence" in refused.output
+    assert "could not be confirmed gone, and no record names them" in refused.output
     assert run.store.observe(run.handle).recovery_required
 
 
 @pytest.mark.parametrize("terminal", [False, True], ids=["running", "cleanup-uncertain-terminal"])
-def test_registered_trial_recovery_counts_match_preflight_and_ledger(
+def test_registered_trial_previews_and_recovers_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: bool
 ) -> None:
-    """Registry reconciliation contributes the same trial count preflight promised."""
+    """A registered trial that its study also names previews once and is recovered once."""
     config = write_srv_config(tmp_path)
     run_id = "srv-registered-trial-count"
     trial_number = write_launched_stale_trial(config, generation_id=run_id, terminal=terminal)
@@ -1047,10 +1010,10 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     preflight = recover_run_cli(registry.state_dir, run_id)
 
     assert preflight.exit_code == 0, preflight.output
-    planned = "confirm 1 cleanup-uncertain trial" if terminal else "settle 1 stale trial"
-    assert planned in preflight.output
-    assert preflight.output.count(f"Attempt {attempt_id} phase=") == 1
-    assert "training process group: the recorded process group has exited" in preflight.output
+    assert preflight.output == (
+        f"Trial {trial_number} of phase 'p': its processes are gone.\n"
+        "Report only: nothing is changed without --confirm.\n"
+    )
     confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
 
     assert confirmed.exit_code == 0, confirmed.output
@@ -1058,8 +1021,6 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     assert recovery["registered_attempts_reconciled"] == 1
     assert recovery["reaped_running_trials"] == (0 if terminal else 1)
     assert recovery["cleanup_uncertain_terminal_trials"] == (1 if terminal else 0)
-    actual = "confirmed 1 cleanup-uncertain trial" if terminal else "settled 1 stale trial"
-    assert actual in confirmed.output
     trial = _load_phase_trial(config, trial_number)
     assert trial.state == optuna.trial.TrialState.FAIL
     study = _load_first_phase_study(config)
@@ -1107,7 +1068,9 @@ def test_operator_snapshot_repair_retry_reuses_cleanup_recovery(
     first = recover()
 
     assert first.exit_code != 0
-    assert "failed to finalize terminal result snapshot" in first.output
+    assert f"run {run_id}'s results could not be saved: snapshot finalization failed" in (
+        first.output
+    )
     assert store.cleanup_recovery_path(run_id).is_file()
     recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
     assert recovery["reaped_attempt_ids"] == [attempt_id]
@@ -1122,7 +1085,7 @@ def test_operator_snapshot_repair_retry_reuses_cleanup_recovery(
     retry = recover()
 
     assert retry.exit_code == 0, retry.output
-    assert "Finalized stored terminal result snapshot" in retry.output
+    assert f"Recovered run {run_id}." in retry.output
     assert runner_cleanup.call_count == (0 if earlier_boot else 1)
     trial_cleanup.assert_called_once()
     assert snapshot.call_count == 2
@@ -1156,7 +1119,7 @@ def test_operator_snapshot_repair_retry_reuses_cleanup_recovery(
         repeat = recover()
 
     assert repeat.exit_code == 0, repeat.output
-    assert "No cleanup uncertainty or terminal result repair" in repeat.output
+    assert repeat.output == f"Nothing is left to recover for run {run_id}.\n"
     assert store.status_path(run_id).read_bytes() == final_status
     assert not store.observe(handle).recovery_required
 
@@ -1167,7 +1130,7 @@ def test_operator_snapshot_repair_retry_reuses_cleanup_recovery(
         pytest.param(
             b"",
             True,
-            "found no trial-level cleanup evidence",
+            "could not be confirmed gone, and no record names them",
             id="terminal-uncertainty-without-trial-evidence",
         ),
         pytest.param(

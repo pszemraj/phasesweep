@@ -56,7 +56,7 @@ from phasesweep.runtime.reaper import (
     cleanup_stale_trial_process,
     read_pid_namespace,
     read_stale_process_identity,
-    recorded_process_blocker,
+    recorded_process_blockers,
     same_pid_namespace,
 )
 from tests.conftest import cli_refusal_text, make_experiment, reaped_pid
@@ -73,6 +73,8 @@ OTHER = "pid:[4026539002]@100"
 NESTED_READER = "pid:[4026539333]@100"
 #: The reader in the host's initial PID namespace, whose PID 1 started at tick 5.
 INITIAL_READER = f"{INITIAL_PID_NAMESPACE_LINK}@5"
+#: How recovery names the attempt it checks.
+_SUBJECT = "Trial 3 of phase 'lr'"
 
 
 def _link(namespace: str) -> str:
@@ -178,8 +180,8 @@ def test_a_reused_inode_with_another_pid_1_start_time_is_foreign(
 
     assert same_pid_namespace(reused)
     assert not same_pid_namespace(RECORDED)
-    with pytest.raises(ForeignPidNamespaceError, match="cannot be cleaned from here"):
-        cleanup_stale_trial_process(_identity(pid_namespace=RECORDED))
+    with pytest.raises(ForeignPidNamespaceError, match="cannot be checked from here"):
+        cleanup_stale_trial_process(_identity(pid_namespace=RECORDED), subject=_SUBJECT)
 
     _app, _registry, store, handle = _stage_foreign_run(
         tmp_path, monkeypatch, leases=leases, reader=reused
@@ -200,16 +202,14 @@ def test_absence_proof_needs_the_initial_namespace(
 
     # A reader inside a nested namespace sees only its own subtree of /proc, so
     # an absent entry proves nothing there.
-    blocker = recorded_process_blocker(RECORDED, processes={7: None}, pgids=(7,))
-    assert blocker is not None
-    assert "initial PID namespace" in blocker
+    assert recorded_process_blockers(RECORDED, processes={7: None}, pgids=(7,)) == ()
 
     monkeypatch.setattr(reaper, "read_pid_namespace", lambda: INITIAL_READER)
-    assert recorded_process_blocker(RECORDED, processes={7: None}, pgids=(7,)) is None
+    assert recorded_process_blockers(RECORDED, processes={7: None}, pgids=(7,)) is None
     # The initial namespace is never freed: a differing PID 1 start time is a
     # different clock, and its processes may still run.
     other_clock = f"{INITIAL_PID_NAMESPACE_LINK}@9"
-    assert recorded_process_blocker(other_clock, processes={7: None}, pgids=(7,)) is not None
+    assert recorded_process_blockers(other_clock, processes={7: None}, pgids=(7,)) == ()
 
 
 def test_an_unreadable_candidate_blocks_only_for_its_exact_numbers(
@@ -221,10 +221,8 @@ def test_an_unreadable_candidate_blocks_only_for_its_exact_numbers(
     _hide_namespace(proc, 503)
 
     for processes, pgids in (({7: None}, (7,)), ({7: None}, (8,)), ({8: None}, (7,))):
-        blocker = recorded_process_blocker(RECORDED, processes=processes, pgids=pgids)
-        assert blocker is not None
-        assert "503" in blocker
-    assert recorded_process_blocker(RECORDED, processes={8: None}, pgids=(8,)) is None
+        assert recorded_process_blockers(RECORDED, processes=processes, pgids=pgids) == (503,)
+    assert recorded_process_blockers(RECORDED, processes={8: None}, pgids=(8,)) is None
 
 
 def test_a_hidden_candidate_born_at_another_time_never_blocks_the_proof(
@@ -243,12 +241,10 @@ def test_a_hidden_candidate_born_at_another_time_never_blocks_the_proof(
         _hide_namespace(proc, pid)
 
     # Every fake entry started at tick 5.
-    assert recorded_process_blocker(RECORDED, processes={7: 111}, pgids=(7,)) is None
-    same_birth = recorded_process_blocker(RECORDED, processes={7: 5}, pgids=(7,))
-    assert same_birth is not None and "503" in same_birth
+    assert recorded_process_blockers(RECORDED, processes={7: 111}, pgids=(7,)) is None
+    assert recorded_process_blockers(RECORDED, processes={7: 5}, pgids=(7,)) == (503,)
     # A member of a recorded group has no recorded start time to compare.
-    group_only = recorded_process_blocker(RECORDED, processes={8: 111}, pgids=(9,))
-    assert group_only is not None and "504" in group_only
+    assert recorded_process_blockers(RECORDED, processes={8: 111}, pgids=(9,)) == (504,)
 
 
 def test_a_hidden_group_leader_born_at_another_time_never_blocks_the_proof(
@@ -264,12 +260,10 @@ def test_a_hidden_group_leader_born_at_another_time_never_blocks_the_proof(
     _hide_namespace(proc, 503)
 
     # The fake entry started at tick 5 and leads group 7 in its namespace.
-    assert recorded_process_blocker(RECORDED, processes={7: 111}, pgids=(7,)) is None
-    same_birth = recorded_process_blocker(RECORDED, processes={7: 5}, pgids=(7,))
-    assert same_birth is not None and "503" in same_birth
+    assert recorded_process_blockers(RECORDED, processes={7: 111}, pgids=(7,)) is None
+    assert recorded_process_blockers(RECORDED, processes={7: 5}, pgids=(7,)) == (503,)
     # With no recorded process of that number, the group alone still blocks.
-    group_only = recorded_process_blocker(RECORDED, processes={8: 111}, pgids=(7,))
-    assert group_only is not None and "503" in group_only
+    assert recorded_process_blockers(RECORDED, processes={8: 111}, pgids=(7,)) == (503,)
 
 
 @pytest.mark.parametrize("case", ["unreadable_status", "missing_link"])
@@ -282,10 +276,7 @@ def test_absence_proof_treats_an_uninspectable_candidate_as_blocking(
         (proc / "60" / "status").unlink()
         (proc / "60" / "status").mkdir()
 
-    blocker = recorded_process_blocker(RECORDED, processes={7: None}, pgids=(7,))
-
-    assert blocker is not None
-    assert "60" in blocker
+    assert recorded_process_blockers(RECORDED, processes={7: None}, pgids=(7,)) == (60,)
 
 
 def test_trial_launch_refuses_an_unreadable_pid_namespace_before_anything_exists(
@@ -339,18 +330,14 @@ def test_cleanup_stale_trial_process_refuses_foreign_namespace_without_signallin
     _forbid_run_signals(monkeypatch, reaper)
 
     with pytest.raises(ForeignPidNamespaceError) as caught:
-        cleanup_stale_trial_process(_identity(pid_namespace=RECORDED))
+        cleanup_stale_trial_process(_identity(pid_namespace=RECORDED), subject=_SUBJECT)
 
-    message = str(caught.value)
     assert caught.value.action is OperatorAction.FIX_CONFIG
-    assert RECORDED in message
-    assert NESTED_READER in message
-    assert "cannot be cleaned from here" in message
-    assert "kill -9" not in message
-    assert len(message) < 280 and "so run this from there" not in message
-    assert caught.value.remediation.startswith(
-        "Run the same command from a host shell outside any sandbox"
+    assert str(caught.value) == (
+        "Trial 3 of phase 'lr' was started in another sandbox or on the host, so its processes "
+        "cannot be checked from here."
     )
+    assert caught.value.remediation == FOREIGN_NAMESPACE_STEP
 
 
 def test_a_foreign_namespace_met_after_another_failure_keeps_the_outside_sandbox_step(
@@ -482,8 +469,13 @@ def test_foreign_guardian_blocks_absence_without_a_trainer_group(
         reaper, "_stop_stale_guardian", lambda _: pytest.fail("cannot signal a foreign guardian")
     )
 
-    with pytest.raises(ForeignPidNamespaceError, match="701"):
-        cleanup_stale_trial_process(identity)
+    with pytest.raises(ForeignPidNamespaceError) as caught:
+        cleanup_stale_trial_process(identity, subject=_SUBJECT)
+    assert str(caught.value) == (
+        "Trial 3 of phase 'lr' was started in a sandbox; host processes 701 may still belong to it."
+    )
+    # Already on the host, so no other place to run this from.
+    assert caught.value.remediation is None
 
 
 def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
@@ -506,7 +498,7 @@ def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
         lambda *_args, **_kwargs: pytest.fail("guardian may own more than the trainer group"),
     )
 
-    assert cleanup_stale_trial_process(identity) is False
+    assert cleanup_stale_trial_process(identity, subject=_SUBJECT) is False
 
 
 #: Prints the namespace's link, its PID 1's start time, and the holder's own PID
@@ -562,7 +554,9 @@ def test_absence_proof_tracks_a_real_child_pid_namespace() -> None:
     try:
         assert same_pid_namespace(current)
         assert not same_pid_namespace(namespace)
-        assert recorded_process_blocker(namespace, processes=processes, pgids=processes) is not None
+        assert (
+            recorded_process_blockers(namespace, processes=processes, pgids=processes) is not None
+        )
 
         child.kill()
         child.wait(timeout=10)
@@ -570,17 +564,17 @@ def test_absence_proof_tracks_a_real_child_pid_namespace() -> None:
         # that hides its namespace from this user (a browser sandbox is not dumpable)
         # and that its start time cannot rule out: one born on the same tick, or one
         # in a group of the recorded number.
-        unrelated = recorded_process_blocker("pid:[1]@0", processes=processes, pgids=processes)
+        unrelated = recorded_process_blockers("pid:[1]@0", processes=processes, pgids=processes)
         if unrelated is not None:
             pytest.skip(f"an unrelated process collides on {processes} here: {unrelated}")
         deadline = time.monotonic() + 10
         while (
             time.monotonic() < deadline
-            and recorded_process_blocker(namespace, processes=processes, pgids=processes)
+            and recorded_process_blockers(namespace, processes=processes, pgids=processes)
             is not None
         ):
             time.sleep(0.05)
-        assert recorded_process_blocker(namespace, processes=processes, pgids=processes) is None
+        assert recorded_process_blockers(namespace, processes=processes, pgids=processes) is None
     finally:
         child.kill()
         child.wait(timeout=10)
@@ -771,7 +765,7 @@ def test_only_recover_run_settles_a_released_runner_and_its_status_outlives_the_
     _add_runner_blocker(proc, handle)
     before = tree_snapshot(registry.state_dir)
 
-    with pytest.raises(RunRecoveryError, match="host process"):
+    with pytest.raises(RunRecoveryError, match="host processes 900"):
         recover_run(registry.state_dir, handle.run_id, confirm=True, emit=lambda _m: None)
     assert tree_snapshot(registry.state_dir) == before
     assert app.status(run_id=handle.run_id)["run"]["state"] == "running"
@@ -813,16 +807,22 @@ def test_recover_run_refuses_a_runner_it_cannot_prove_gone(
         with pytest.raises(RunRecoveryError) as caught:
             recover_run(registry.state_dir, handle.run_id, confirm=confirm, emit=lambda _m: None)
         message = str(caught.value)
-        assert "kill -9" not in message
         if alive:
             assert caught.value.action is OperatorAction.RETRY
-            assert "runner still appears live" in message
+            assert message == (
+                f"run {handle.run_id} is still running in another sandbox or on the host, so "
+                "there is nothing to recover yet."
+            )
             continue
         assert caught.value.action is OperatorAction.FIX_CONFIG
-        assert RECORDED in message
-        assert reader in message
         if reader == INITIAL_READER:
-            assert "host process(es) 900" in message
+            assert message == (
+                f"Run {handle.run_id} was started in a sandbox; host processes 900 may still "
+                "belong to it."
+            )
+        else:
+            assert "its processes cannot be checked from here" in message
+            assert caught.value.remediation == FOREIGN_NAMESPACE_STEP
 
     assert tree_snapshot(registry.state_dir) == before
 

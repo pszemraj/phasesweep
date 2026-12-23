@@ -817,7 +817,7 @@ sys.exit(trained)
             with pytest.raises(TrackingTargetUnavailableError) as refused:
                 run_experiment(no_tracker)
         assert str(refused.value).startswith(
-            "1 completed trial(s) finished training, but the tracker could not be read: "
+            "1 trial finished training, but its result could not be read: "
         )
         assert refused.value.remediation == TRACKER_UNREADABLE_STEP
         [pending] = held()

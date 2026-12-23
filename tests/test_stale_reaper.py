@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import logging
 import os
 import signal
 import subprocess
@@ -318,28 +317,12 @@ def test_kill_stale_group_escalates_to_sigkill():
             proc.wait(timeout=2)
 
 
-def test_process_cleanup_logs_an_exited_group_as_info_and_a_refusal_as_a_warning(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A recorded group found gone needs nothing from the reader; one cleanup cannot confirm does."""
-    caplog.set_level(logging.INFO, logger="phasesweep.runtime.process")
+def test_kill_stale_group_confirms_an_exited_group_and_refuses_an_unidentified_one() -> None:
+    """A recorded group found gone is confirmed; a live PID without its saved birth time is never signalled."""
     exited = reaped_pid()
 
     assert kill_stale_group(exited, 1, pgid=exited) is True
-    # A live PID without its saved birth time is never signalled.
     assert kill_stale_group(os.getpid(), None) is False
-
-    assert [
-        (record.levelno, record.getMessage())
-        for record in caplog.records
-        if record.getMessage().startswith("Process cleanup:")
-    ] == [
-        (logging.INFO, "Process cleanup: the recorded process group has exited."),
-        (
-            logging.WARNING,
-            "Process cleanup: saved process start time is unavailable; nothing will be signalled.",
-        ),
-    ]
 
 
 def test_cleanup_stale_trial_process_accepts_prior_boot_without_signalling(
@@ -364,7 +347,7 @@ def test_cleanup_stale_trial_process_accepts_prior_boot_without_signalling(
         ),
     )
 
-    assert cleanup_stale_trial_process(identity) is True
+    assert cleanup_stale_trial_process(identity, subject="Trial 0 of phase 'p'") is True
 
 
 @pytest.mark.parametrize(
@@ -396,8 +379,9 @@ def test_cleanup_stale_trial_process_never_signals_when_the_boot_cannot_be_told(
         ),
     )
 
-    assert stale_trial_process_decision(identity).action == "refuse"
-    assert cleanup_stale_trial_process(identity) is False
+    subject = "Trial 0 of phase 'p'"
+    assert stale_trial_process_decision(identity, subject=subject).action == "refuse"
+    assert cleanup_stale_trial_process(identity, subject=subject) is False
 
 
 _MISSING = object()
@@ -447,21 +431,10 @@ def test_a_trial_that_stopped_before_recording_its_environment_blocks_no_later_r
 
 
 @pytest.mark.parametrize(
-    ("failure_site", "match"),
-    [
-        pytest.param("outcome", "could not record its interrupted outcome", id="outcome"),
-        pytest.param("outcome-read", "could not read its recorded outcome", id="outcome-read"),
-        pytest.param("policy-read", "could not record its interrupted outcome", id="policy-read"),
-        pytest.param("ledger", "could not record its confirmed cleanup", id="ledger"),
-        pytest.param("ledger-read", "could not record its confirmed cleanup", id="ledger-read"),
-        pytest.param("tell", "could not make it terminal", id="tell"),
-    ],
+    "failure_site", ["outcome", "outcome-read", "policy-read", "ledger", "ledger-read", "tell"]
 )
 def test_reaper_reports_storage_failures_after_cleanup(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure_site: str,
-    match: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_site: str
 ) -> None:
     """Every failed durable recovery read or write is an operator-facing storage outage."""
     exp = make_experiment(workdir=tmp_path / "runs")
@@ -538,7 +511,11 @@ def test_reaper_reports_storage_failures_after_cleanup(
             lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("storage write failed")),
         )
 
-    with pytest.raises(StudyStorageUnavailableError, match=match):
+    failed = "read" if failure_site.endswith("-read") else "write"
+    with pytest.raises(
+        StudyStorageUnavailableError,
+        match=f"could not be recorded: storage {failed} failed. The next run recovers it",
+    ):
         _recover_study_trials(study, exp, exp.phases[0].name, confirm=True)
 
     assert study.trials[trial.number].state == optuna.trial.TrialState.RUNNING
@@ -547,7 +524,7 @@ def test_reaper_reports_storage_failures_after_cleanup(
 def test_reaper_keeps_uncertain_cleanup_actionable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Unconfirmed cleanup retains the trial and names process inspection before recovery."""
+    """Unconfirmed cleanup retains the trial and names its process group."""
     experiment = make_experiment(
         workdir=tmp_path / "runs", storage=f"journal:///{tmp_path / 'study.journal'}"
     )
@@ -564,8 +541,10 @@ def test_reaper_keeps_uncertain_cleanup_actionable(
         _recover_study_trials(stale.study, experiment, "p", confirm=True, report=report)
 
     text = cli_refusal_text(excinfo.value)
-    assert "pid=99999 pgid=99998" in text
-    assert "List the group's members with `pgrep -a -g 99998`, then retry recovery" in text
+    assert (
+        f"Trial {stale.number} of phase 'p': process group 99998 could not be confirmed gone."
+        in text
+    )
     assert "fix:" not in text
     assert report.uncertain_attempt_ids == {"uncertain-attempt"}
     assert stale.study.trials[stale.number].state == optuna.trial.TrialState.RUNNING
@@ -654,7 +633,8 @@ def test_registry_retains_attempt_when_journal_snapshot_is_unreadable(
     ledger_before = ledger.read_bytes()
     entry_before = entry_path.read_bytes()
 
-    _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
+    with pytest.raises(StudyStorageUnavailableError):
+        _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
 
     assert ledger.read_bytes() == ledger_before
     assert entry_path.read_bytes() == entry_before
@@ -789,15 +769,19 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
     )
     report = _PreflightCleanupReport()
     if identity_change == "generation":
-        with pytest.raises(StudySchemaMismatchError, match="identifies generation"):
+        with pytest.raises(StudySchemaMismatchError, match="its generation is 'new-generation'"):
             _preflight_active_attempts(experiment, report, confirm=True)
     elif identity_change in {"missing-attempt", "missing-generation"}:
-        with pytest.raises(ProcessCleanupUncertainError, match="identity is missing") as exc_info:
+        with pytest.raises(
+            ProcessCleanupUncertainError, match="its attempt or generation is missing"
+        ) as exc_info:
             _preflight_active_attempts(experiment, report, confirm=True)
         assert exc_info.value.action == OperatorAction.RESTORE_LEDGER
         assert report.uncertain_attempt_ids == {"old-attempt"}
     elif identity_change == "exited-lifecycle":
-        with pytest.raises(ProcessCleanupUncertainError, match="process identity is missing"):
+        with pytest.raises(
+            ProcessCleanupUncertainError, match="so its processes cannot be checked"
+        ):
             _preflight_active_attempts(experiment, report, confirm=True)
         assert report.uncertain_attempt_ids == {"old-attempt"}
     else:
@@ -819,7 +803,7 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
         assert exc_info.value.action is (
             OperatorAction.RESTORE_LEDGER
             if identity_change == "missing-attempt"
-            else OperatorAction.INSPECT_LOGS
+            else OperatorAction.RESTORE_TREE
         )
     assert bool(list(_attempts_dir(experiment).glob("*.json"))) == (
         identity_change
@@ -859,11 +843,6 @@ def test_study_scan_confirms_a_terminal_trial_whose_launch_withheld_its_payload(
 
     assert stale.study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [stale.number]
     assert report.cleanup_recovered_trials == 1
-    assert report.process_actions == {
-        _AttemptRecord(
-            "withheld", stale.attempt_dir, stale.trial_dir, "old-generation", "p", stale.number
-        ): False
-    }
 
 
 @pytest.mark.integration
@@ -1010,7 +989,7 @@ poll_wandb_summary(base_url="https://example.test", entity="e", project="p",
             parent.kill()
             parent.wait(timeout=5)
         if identity is not None:
-            cleanup_stale_trial_process(identity)
+            cleanup_stale_trial_process(identity, subject="Trial 0 of phase 'p'")
 
 
 @pytest.mark.parametrize("change", ["storage", "cwd"])
@@ -1119,9 +1098,9 @@ def test_unpersistable_attempt_refuses_to_launch_its_trainer(
 
     message = str(excinfo.value)
     if failure_site == "registry":
-        assert str(attempts_dir) in message
+        assert f"Could not write {attempts_dir}" in message
     else:
-        assert "allocated lifecycle marker" in message
+        assert "injected lifecycle write failure" in message
     assert "No trainer was started" in message
     # Nothing was launched: no marker, and no durable process identity.
     assert not launched.exists()

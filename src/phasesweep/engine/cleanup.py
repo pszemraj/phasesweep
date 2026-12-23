@@ -174,13 +174,7 @@ def _recover_study_trials(
             trial,
             record,
             terminal=terminal,
-            context=(
-                f"{'Finished' if terminal else 'RUNNING'} trial {trial.number} "
-                f"in study {study.study_name!r}"
-                if launched
-                else None
-            ),
-            evidence_action=OperatorAction.INSPECT_LOGS,
+            launched=launched,
             confirm=confirm,
             experiment=experiment,
             report=report,

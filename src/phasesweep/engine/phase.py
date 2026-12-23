@@ -745,12 +745,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         attempt_dir.mkdir(parents=True, exist_ok=True)
         write_attempt_lifecycle(attempt_dir, attempt_id=attempt_id, state="allocated")
     except OSError as exc:
-        raise _active_attempt_persistence_error(
-            "persist",
-            f"the allocated lifecycle marker for trial {trial.number} (attempt {attempt_id})",
-            attempt_dir,
-            exc,
-        ) from exc
+        raise _active_attempt_persistence_error(attempt_dir, exc) from exc
     _register_active_attempt(
         experiment,
         attempt_id=attempt_id,

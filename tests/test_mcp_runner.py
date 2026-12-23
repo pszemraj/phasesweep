@@ -303,7 +303,6 @@ def test_damaged_storage_recovery_unblocks_launches(
             assert (
                 "could not be read" if damage == "permission-denied" else "holds a malformed record"
             ) in blocked.output
-            assert "then run the same recover-run command again" in blocked.output
             if damage == "permission-denied":
                 assert ledger.stat().st_mode & 0o777 == 0
             else:
@@ -331,7 +330,7 @@ def test_damaged_storage_recovery_unblocks_launches(
         store.status_path(run_id).write_text(json.dumps(unrelated))
         refused_recovery = recover_run_cli(state_dir, run_id)
         assert refused_recovery.exit_code != 0
-        assert "found no trial-level cleanup evidence" in refused_recovery.output
+        assert "could not be confirmed gone, and no record names them" in refused_recovery.output
         assert not store.cleanup_recovery_path(run_id).exists()
     store.status_path(run_id).write_bytes(terminal_before)
     preflight = recover_run_cli(state_dir, run_id)
@@ -590,7 +589,7 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
         generation_id=generation_id,
     )
 
-    with pytest.raises(ProcessCleanupUncertainError, match="identity is missing"):
+    with pytest.raises(ProcessCleanupUncertainError, match="its attempt or generation is missing"):
         run_claimed_runner(store, run_id, config)
 
     status = json.loads(status_path.read_text())
@@ -629,7 +628,7 @@ def test_runner_preserves_engine_failure_when_final_status_write_fails(
     with pytest.raises(RuntimeError, match="engine stopped") as caught:
         run_claimed_runner(store, run_id, write_srv_config(tmp_path))
     assert caught.value is engine_error
-    assert "failed to persist the finalized result snapshot state" in caplog.text
+    assert f"failed to save the final results of run {run_id}; to recover it, " in caplog.text
     assert json.loads(store.status_path(run_id).read_text())["result_snapshot_state"] == "pending"
 
 
@@ -798,15 +797,15 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
     if damage_publication:
         assert read_status(experiment)["publication_integrity"] == "failed"
         assert dry_run.exit_code != 0
-        assert "last-success publication is invalid or unreadable" in dry_run.output
+        assert f"run {run_id}'s published result is unreadable: " in dry_run.output
         recovered = recover_run_cli(tmp_path / "state", run_id, confirm=True)
         assert recovered.exit_code != 0
-        assert "last-success publication is invalid or unreadable" in recovered.output
+        assert recovered.output == dry_run.output
         assert store.status_path(run_id).read_bytes() == prepared_bytes
         assert not store.cleanup_recovery_path(run_id).exists()
         return
     assert dry_run.exit_code == 0, dry_run.output
-    assert "prepared" in dry_run.output
+    assert store.status_path(run_id).read_bytes() == prepared_bytes
     recovered = recover_run_cli(tmp_path / "state", run_id, confirm=True)
     assert recovered.exit_code == 0, recovered.output
 
@@ -835,9 +834,7 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
             "stage": "execution",
             "retryable": True,
             "actor": "agent",
-            "remediation": (
-                f"Recovery could not confirm this run as the published result; {NEW_RUN_RESUMES}."
-            ),
+            "remediation": f"This run's result was not published; {NEW_RUN_RESUMES}.",
         }
 
     assert terminal.get("failure") == failure

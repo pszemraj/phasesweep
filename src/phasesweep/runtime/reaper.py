@@ -38,14 +38,9 @@ INITIAL_PID_NAMESPACE_LINK = "pid:[4026531836]"
 #: time. The pair distinguishes namespace-inode reuse within one boot.
 _PID_NAMESPACE_PATTERN = re.compile(r"pid:\[[1-9][0-9]*\]@(?:0|[1-9][0-9]*)")
 _PROC = Path("/proc")
-#: The step that clears a foreign-namespace refusal. The processes were recorded on the host or
-#: in a sandbox that has usually ended with them, and only the host's initial namespace can
-#: prove either gone, so a host shell is the way out.
-FOREIGN_NAMESPACE_STEP = (
-    "Run the same command from a host shell outside any sandbox (or, if a sandbox that is "
-    "still running recorded the processes, from inside it), after any host process the error "
-    "names has exited."
-)
+#: The step of a foreign-namespace refusal met inside a sandbox. The processes were recorded on
+#: the host or in another sandbox, and only the host's initial namespace can prove either gone.
+FOREIGN_NAMESPACE_STEP = "Run the same command from a host shell."
 #: Where :func:`read_pid_namespace` succeeds: ``/proc`` is this process's own and PID 1 is
 #: readable, which a sandbox sharing the host's ``/proc`` or a ``hidepid`` mount prevents.
 READABLE_PID_NAMESPACE_STEP = (
@@ -156,15 +151,6 @@ def same_pid_namespace(pid_namespace: str) -> bool:
     return current is not None and current == pid_namespace
 
 
-def ps_inspect_command(pids: str) -> str:
-    """Render the ``ps`` command that lists named processes with their groups and sessions.
-
-    :param str pids: Comma-separated PIDs of processes that were seen alive.
-    :return str: The command, in backticks, for a refusal's remedy.
-    """
-    return f"`ps -o pid,pgid,sid,cmd -p {pids}`"
-
-
 def group_members_command(pgid: str) -> str:
     """Render the ``pgrep`` command that lists every live member of a process group.
 
@@ -193,10 +179,10 @@ def recorded_process_check(identity_location: str, entry: str = "the entry file"
     )
 
 
-def recorded_process_blocker(
+def recorded_process_blockers(
     pid_namespace: str, *, processes: Mapping[int, int | None], pgids: Collection[int]
-) -> str | None:
-    """Explain why recorded processes in another PID namespace cannot be proven gone.
+) -> tuple[int, ...] | None:
+    """List what keeps recorded processes in another PID namespace from being proven gone.
 
     Only the host's initial PID namespace can make this proof. A candidate whose namespace
     link is hidden, as a browser sandbox's is, is told apart from a recorded process by its
@@ -208,30 +194,46 @@ def recorded_process_blocker(
     :param Mapping[int, int | None] processes: Recorded PIDs, numbered in that namespace, each
         with its recorded start time, or ``None`` when none was recorded.
     :param Collection[int] pgids: Recorded process groups, numbered in that namespace.
-    :return str | None: ``None`` when no candidate remains, else a clause naming the blocker.
+    :return tuple[int, ...] | None: ``None`` when no candidate remains, else the host PIDs that
+        may be recorded processes, empty when this process cannot check them at all.
     """
     if not in_initial_pid_namespace():
-        return "only the host's initial PID namespace can see another namespace's processes"
+        return ()
     link = _pid_namespace_link(pid_namespace)
     if link == INITIAL_PID_NAMESPACE_LINK:
         # That namespace is never freed, so a differing PID 1 start time means
         # the identity was recorded under another clock (a time namespace).
-        return "it names the host's initial PID namespace under another clock"
+        return ()
     try:
         entries = tuple(_PROC.iterdir())
     except OSError:
-        return "/proc cannot be listed"
-    blockers = [
-        entry.name
+        return ()
+    blockers = sorted(
+        int(entry.name)
         for entry in entries
         if entry.name.isdigit() and _may_be_recorded_process(entry, link, processes, pgids)
-    ]
-    if not blockers:
-        return None
-    named = ",".join(sorted(blockers, key=int))
+    )
+    return tuple(blockers) or None
+
+
+def foreign_process_refusal(subject: str, blockers: tuple[int, ...]) -> tuple[str, str | None]:
+    """Word the refusal to act on processes recorded in another PID namespace.
+
+    :param str subject: What started them, such as ``Trial 3 of phase 'lr'`` or ``Run <id>``.
+    :param tuple[int, ...] blockers: What :func:`recorded_process_blockers` found.
+    :return tuple[str, str | None]: The fact, and the step inside a sandbox: only the host can
+        check them.
+    """
+    if blockers:
+        named = ", ".join(map(str, blockers))
+        return (
+            f"{subject} was started in a sandbox; host processes {named} may still belong to it.",
+            None,
+        )
     return (
-        f"host process(es) {named} may be among its recorded processes; inspect them with "
-        f"{ps_inspect_command(named)} and retry once they have exited"
+        f"{subject} was started in another sandbox or on the host, so its processes cannot be "
+        "checked from here.",
+        None if in_initial_pid_namespace() else FOREIGN_NAMESPACE_STEP,
     )
 
 
@@ -293,17 +295,6 @@ def _entry_starttime(entry: Path) -> int | None:
         return int(data[data.rfind(b")") + 2 :].split()[19])
     except (IndexError, OSError, ValueError):
         return None
-
-
-def foreign_pid_namespace_reason(pid_namespace: str, blocker: str) -> str:
-    """Explain why processes recorded in another PID namespace cannot be acted on here.
-
-    :param str pid_namespace: Namespace recorded with the process identity.
-    :param str blocker: What stopped the proof, from :func:`recorded_process_blocker`.
-    :return str: A clause naming both namespaces and what blocked the proof.
-    """
-    current = read_pid_namespace() or "unreadable"
-    return f"recorded in PID namespace {pid_namespace}, this process is in {current}; {blocker}"
 
 
 def process_info(pid: int) -> ProcessInfo | None:
@@ -381,19 +372,34 @@ def read_stale_process_identity(
 
     :param Path attempt_dir: Attempt directory containing ``process_identity.json``.
     :param str expected_attempt_id: Attempt identity stored on the Optuna trial.
-    :raises OSError: When the identity record is missing or unreadable.
-    :raises ValueError: When the record is malformed, partial, of another schema or attempt.
+    :raises ValueError: When the record is missing, unreadable, malformed, partial, or of another
+        schema or attempt.
     :return StaleProcessIdentity: A complete, attempt-bound identity.
     """
     path = attempt_dir / PROCESS_IDENTITY_FILE
     try:
-        payload = versioned_object(
-            strict_json_loads(path.read_text(encoding="utf-8")),
-            record="the record",
-            version=PROCESS_IDENTITY_SCHEMA_VERSION,
+        return _validated_process_identity(
+            versioned_object(
+                strict_json_loads(path.read_text(encoding="utf-8")),
+                record="the record",
+                version=PROCESS_IDENTITY_SCHEMA_VERSION,
+            ),
+            expected_attempt_id,
         )
-    except ValueError as exc:
-        raise ValueError(f"Trial process identity at {path} cannot be read: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} cannot be read: {exc}") from exc
+
+
+def _validated_process_identity(
+    payload: Mapping[str, object], expected_attempt_id: str
+) -> StaleProcessIdentity:
+    """Validate the fields of a decoded process identity.
+
+    :param Mapping[str, object] payload: The decoded record.
+    :param str expected_attempt_id: Attempt identity stored on the Optuna trial.
+    :raises ValueError: When a field is missing or invalid, or names another attempt.
+    :return StaleProcessIdentity: A complete, attempt-bound identity.
+    """
     required_fields = {
         "attempt_id",
         "pid",
@@ -404,11 +410,11 @@ def read_stale_process_identity(
         "guardian_pid",
         "guardian_starttime",
     }
-    if not required_fields.issubset(payload):
-        raise ValueError(f"Trial process identity at {path} is partial.")
+    if missing := sorted(required_fields.difference(payload)):
+        raise ValueError(f"field {missing[0]!r} is missing")
     attempt_id = payload.get("attempt_id")
     if attempt_id != expected_attempt_id:
-        raise ValueError(f"Trial process identity at {path} belongs to another attempt.")
+        raise ValueError("belongs to another attempt")
 
     def positive_int(field: str) -> int:
         """Validate and return one required positive-int identity field.
@@ -419,7 +425,7 @@ def read_stale_process_identity(
         """
         value = payload.get(field)
         if type(value) is not int or value <= 0:
-            raise ValueError(f"Trial process identity field {field!r} is invalid at {path}.")
+            raise ValueError(f"field {field!r} is invalid")
         return value
 
     proc_starttime = None if payload["proc_starttime"] is None else positive_int("proc_starttime")
@@ -429,13 +435,13 @@ def read_stale_process_identity(
     )
     pid, pgid = positive_int("pid"), positive_int("pgid")
     if guardian_pid in {pid, pgid}:
-        raise ValueError(f"Trial process identity field 'guardian_pid' is invalid at {path}.")
+        raise ValueError("field 'guardian_pid' is invalid")
     boot_id = payload.get("boot_id")
     if boot_id is not None and (not isinstance(boot_id, str) or not boot_id):
-        raise ValueError(f"Trial process identity field 'boot_id' is invalid at {path}.")
+        raise ValueError("field 'boot_id' is invalid")
     pid_namespace = payload.get("pid_namespace")
     if not is_pid_namespace(pid_namespace):
-        raise ValueError(f"Trial process identity field 'pid_namespace' is invalid at {path}.")
+        raise ValueError("field 'pid_namespace' is invalid")
     return StaleProcessIdentity(
         schema_version=PROCESS_IDENTITY_SCHEMA_VERSION,
         attempt_id=attempt_id,
@@ -454,22 +460,24 @@ class StaleProcessDecision:
     """One read-only cleanup decision, shared by inspection and termination."""
 
     action: Literal["gone", "guardian", "terminate", "refuse"]
-    reason: str
     pgid: int | None = None
 
 
-def stale_trial_process_decision(identity: StaleProcessIdentity) -> StaleProcessDecision:
+def stale_trial_process_decision(
+    identity: StaleProcessIdentity, *, subject: str
+) -> StaleProcessDecision:
     """Decide whether a guardian owns cleanup or the recorded trial group needs it.
 
     :param StaleProcessIdentity identity: Attempt-bound durable process identity.
+    :param str subject: How a refusal names what started the processes.
     :raises ForeignPidNamespaceError: When another namespace's processes cannot be proven absent.
-    :return StaleProcessDecision: Current action and the evidence supporting it.
+    :return StaleProcessDecision: Current action and, for ``terminate``, the group it signals.
     """
     current_boot_id = read_boot_id()
     if identity_from_earlier_boot(identity.boot_id, current_boot_id):
-        return StaleProcessDecision("gone", "an earlier host boot proves the process group gone")
+        return StaleProcessDecision("gone")
     if not same_pid_namespace(identity.pid_namespace):
-        blocker = recorded_process_blocker(
+        blockers = recorded_process_blockers(
             identity.pid_namespace,
             processes={
                 identity.pid: identity.proc_starttime,
@@ -477,55 +485,45 @@ def stale_trial_process_decision(identity: StaleProcessIdentity) -> StaleProcess
             },
             pgids=(identity.pgid, identity.guardian_pid),
         )
-        if blocker is None:
-            return StaleProcessDecision(
-                "gone", "the host proves its foreign-namespace processes absent"
-            )
-        raise ForeignPidNamespaceError(
-            f"Attempt {identity.attempt_id} (pid={identity.pid}) cannot be cleaned from here: "
-            f"{foreign_pid_namespace_reason(identity.pid_namespace, blocker)}.",
-            remediation=FOREIGN_NAMESPACE_STEP,
-        )
+        if blockers is None:
+            return StaleProcessDecision("gone")
+        fact, step = foreign_process_refusal(subject, blockers)
+        raise ForeignPidNamespaceError(fact, remediation=step)
     if identity.boot_id is None or current_boot_id is None:
-        return StaleProcessDecision("refuse", "robust process-birth identity is unavailable")
+        return StaleProcessDecision("refuse")
     guardian = _stale_guardian_state(identity)
     if guardian == "unknown":
-        return StaleProcessDecision("refuse", "the recorded lease guardian cannot be verified")
+        return StaleProcessDecision("refuse")
     if guardian == "alive":
-        return StaleProcessDecision(
-            "guardian", f"lease guardian PID {identity.guardian_pid} owns descendant cleanup"
-        )
+        return StaleProcessDecision("guardian")
     if identity.proc_starttime is None:
-        return StaleProcessDecision("refuse", "robust process-birth identity is unavailable")
+        return StaleProcessDecision("refuse")
     return _stale_group_decision(identity.pid, identity.proc_starttime, pgid=identity.pgid)
 
 
 def cleanup_stale_trial_process(
     identity: StaleProcessIdentity,
     *,
-    before_signal: Callable[[], None] | None = None,
+    subject: str,
     before_terminate: Callable[[], None] | None = None,
     guardian_completed: Callable[[], bool] | None = None,
 ) -> bool:
     """Clean up a stale trial's processes as :func:`stale_trial_process_decision` decides.
 
     :param StaleProcessIdentity identity: Attempt-bound durable process identity.
-    :param Callable[[], None] | None before_signal: Check the caller's authority before any signal.
+    :param str subject: How a refusal names what started the processes.
     :param Callable[[], None] | None before_terminate: Record intent before signalling a live group.
     :param Callable[[], bool] | None guardian_completed: Read the guardian's verdict after it exits.
     :raises ForeignPidNamespaceError: When another namespace's processes cannot be proven absent.
     :return bool: Whether cleanup is confirmed; unsafe identities remain untouched.
     """
-    decision = stale_trial_process_decision(identity)
-    if decision.action in {"guardian", "terminate"} and before_signal is not None:
-        before_signal()
+    decision = stale_trial_process_decision(identity, subject=subject)
     if decision.action != "guardian":
         return _apply_stale_process_decision(
             decision, grace_seconds=_KILL_GRACE_SECONDS, before_terminate=before_terminate
         )
     # The guardian alone knows if its root is still running. It saves cancellation
     # before signalling a live root and preserves a finished root's verdict.
-    log.info("Process cleanup: %s.", decision.reason)
     if not _stop_stale_guardian(identity):
         return False
     return guardian_completed is None or guardian_completed()
@@ -583,7 +581,7 @@ def _stop_stale_guardian(identity: StaleProcessIdentity) -> bool:
     except ProcessLookupError:
         return True
     except OSError as exc:
-        log.warning("Could not request cleanup from lease guardian PID %d: %s", pid, exc)
+        log.debug("Could not request cleanup from lease guardian PID %d: %s", pid, exc)
         return False
     finally:
         if pidfd is not None:
@@ -608,13 +606,6 @@ def _apply_stale_process_decision(
     :param Callable[[], None] | None before_terminate: Persist intent before sending a signal.
     :return bool: Whether the group is confirmed gone.
     """
-    # A group found gone is routine after any interruption and asks nothing of the reader; one
-    # this cleanup signals or cannot confirm gone is worth a warning.
-    log.log(
-        logging.INFO if decision.action == "gone" else logging.WARNING,
-        "Process cleanup: %s.",
-        decision.reason,
-    )
     if decision.action != "terminate":
         return decision.action == "gone"
     assert decision.pgid is not None
@@ -697,13 +688,13 @@ def _terminate_process_groups(
                 if not group_alive(pgid):
                     confirmed[pgid] = True
                     return False
-                log.warning("Process group %d is still alive; sending SIGKILL", pgid)
+                log.info("process group %d is still running; sending SIGKILL", pgid)
             os.killpg(pgid, signum)
         except ProcessLookupError:
             confirmed[pgid] = not group_alive(pgid)
             return False
-        except OSError as exc:
-            log.error("Could not signal process group %d: %s", pgid, exc)
+        except OSError:
+            log.info("process group %d could not be confirmed gone", pgid)
             confirmed[pgid] = False
             return False
         return True
@@ -745,11 +736,7 @@ def _terminate_process_groups(
     if any(pgid in guarded for pgid in survivors):
         kill_window = max(kill_window, guardian_exit_timeout() - grace_seconds)
     for pgid in watch(survivors, kill_window, signal.SIGKILL):
-        log.error(
-            "Process group %d still appears alive after %s",
-            pgid,
-            "guardian cancellation" if pgid in guarded else "SIGKILL",
-        )
+        log.info("process group %d could not be confirmed gone", pgid)
         confirmed[pgid] = False
     return confirmed
 
@@ -787,46 +774,29 @@ def _stale_group_decision(
     :param int | None pgid: Recorded process group.
     :return StaleProcessDecision: Absence, refusal, or the safe signal target.
     """
-    gone = StaleProcessDecision("gone", "the recorded process group has exited")
+    gone, refuse = StaleProcessDecision("gone"), StaleProcessDecision("refuse")
     if saved_starttime is None:
         if (pid is not None and is_pid_alive(pid)) or (
             pgid is not None and _supervisor.group_alive(pgid)
         ):
-            return StaleProcessDecision(
-                "refuse", "saved process start time is unavailable; nothing will be signalled"
-            )
+            return refuse
         return gone
     if pid is not None and is_pid_alive(pid):
         info = process_info(pid)
         if info is None:
-            return StaleProcessDecision(
-                "refuse", "live PID has an unreadable start time; nothing will be signalled"
-            )
+            return refuse
         if info.starttime == saved_starttime:
             if not _supervisor.group_alive(info.pgrp):
                 return gone
-            return StaleProcessDecision(
-                "terminate",
-                "live process group verified using matching process-birth identity",
-                info.pgrp,
-            )
+            return StaleProcessDecision("terminate", info.pgrp)
         if pgid is None:
-            return StaleProcessDecision(
-                "refuse", "PID was reused and no stored PGID exists; nothing will be signalled"
-            )
+            return refuse
     if pgid is None or not _supervisor.group_alive(pgid):
         return gone
     leader = process_info(pgid)
     if leader is None and is_pid_alive(pgid):
-        return StaleProcessDecision(
-            "refuse", "stored PGID has an unreadable leader; nothing will be signalled"
-        )
+        return refuse
     if leader is not None and leader.pgrp == pgid and leader.starttime != saved_starttime:
-        return StaleProcessDecision(
-            "refuse", "stored PGID is led by a reused process; that unrelated group will be spared"
-        )
-    return StaleProcessDecision(
-        "terminate",
-        "live process group verified using stored PGID fallback after leader exit or PID reuse",
-        pgid,
-    )
+        # An unrelated process now leads the recorded number's group.
+        return refuse
+    return StaleProcessDecision("terminate", pgid)

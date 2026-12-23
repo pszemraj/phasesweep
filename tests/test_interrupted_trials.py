@@ -66,11 +66,11 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
     _trial_interrupted,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import read_attempt_lifecycle
 from phasesweep.runtime.reaper import read_boot_id
-from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.terminal import REPORT_LOGGER
 from tests.conftest import (
@@ -178,7 +178,7 @@ def _interrupted(number_of_params: int = 0) -> optuna.trial.FrozenTrial:
     )
 
 
-_SIGINT_CAUSE = "orchestrator interrupted by SIGINT"
+_SIGINT_CAUSE = "stopped by SIGINT"
 
 
 def _cause(trial: optuna.trial.FrozenTrial) -> str | None:
@@ -551,7 +551,7 @@ def test_completed_orphan_evidence_survives_runner_sigkill(
                 runner.kill()
             runner.wait(timeout=5)
             if identity is not None:
-                reaper.cleanup_stale_trial_process(identity)
+                reaper.cleanup_stale_trial_process(identity, subject="The trainer")
 
 
 def _assert_evidence_pending(experiment: Experiment, trial: optuna.trial.FrozenTrial) -> None:
@@ -655,7 +655,7 @@ def test_unreadable_tracker_leaves_finished_training_pending_until_it_answers(
     }
     assert reconciliation.unreadable_tracker == str(refused.value)
     trainer_cwd.rmdir()
-    with pytest.raises(TrackingTargetUnavailableError, match="tracker could not be read"):
+    with pytest.raises(TrackingTargetUnavailableError, match="finished training, but .* could not"):
         run_experiment(experiment)
     _assert_restored_tracker_keeps_training(experiment, tracker, launches, caplog)
     # Only a failed run reconciles.
@@ -737,11 +737,11 @@ def test_uncertain_evidence_worker_cleanup_keeps_finished_training(
     with monkeypatch.context() as fault:
         fault.setattr(process, "run_supervised", stall_cleanup)
         fault.setattr(attempts_module, "cleanup_stale_trial_process", lambda *a, **kw: False)
-        with pytest.raises(ProcessCleanupUncertainError, match="cleanup"):
+        with pytest.raises(ProcessCleanupUncertainError, match="could not be confirmed gone"):
             run_experiment(experiment)
         [trial] = phase_trials(experiment)
         _assert_evidence_pending(experiment, trial)
-        with pytest.raises(ProcessCleanupUncertainError, match="cleanup"):
+        with pytest.raises(ProcessCleanupUncertainError, match="could not be confirmed gone"):
             run_experiment(experiment)
     _assert_restored_tracker_keeps_training(experiment, tracker, launches, caplog)
 
@@ -788,10 +788,9 @@ def test_unsent_tracker_read_keeps_finished_training(
         if backend == "mlflow":
             # Keep resolve, create and publish local. Only evidence capture tries the cache.
             fault.setattr(mlflow, "request_operation", real_request)
-        with pytest.raises(WorkerPreparationError, match="request was not sent") as refused:
+        with pytest.raises(WorkerPreparationError, match="nothing was sent") as refused:
             run_experiment(experiment)
     assert str(worker_cache) in str(refused.value)
-    assert refused.value.remediation == WORKER_CACHE_STEP
     assert "failed to reconcile all existing studies" not in caplog.text
     [pending] = phase_trials(experiment, phase)
     _assert_evidence_pending(experiment, pending)
@@ -861,7 +860,7 @@ def test_recovered_evidence_failure_survives_a_journal_write_failure(
         failed_write = TRIAL_OUTCOME_ATTR
         with monkeypatch.context() as journal:
             journal.setattr(optuna.Trial, "set_user_attr", fail_journal)
-            with pytest.raises(StudyStorageUnavailableError, match="could not record its"):
+            with pytest.raises(StudyStorageUnavailableError, match="could not be recorded"):
                 run_experiment(experiment)
         (partial,) = phase_trials(experiment)
         assert OBJECTIVE_PROVENANCE_ATTR in partial.user_attrs
@@ -872,7 +871,7 @@ def test_recovered_evidence_failure_survives_a_journal_write_failure(
 
     with monkeypatch.context() as journal:
         journal.setattr(optuna.Trial, "set_user_attr", fail_journal)
-        with pytest.raises(StudyStorageUnavailableError, match="could not record its"):
+        with pytest.raises(StudyStorageUnavailableError, match="could not be recorded"):
             run_experiment(experiment)
 
     (pending,) = phase_trials(experiment)
@@ -1166,7 +1165,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
         if recovery == "run":
             reports: list[TerminalReport] = []
             with pytest.raises(
-                TrackingTargetUnavailableError, match="1 completed trial"
+                TrackingTargetUnavailableError, match="1 trial finished training"
             ) as refused:
                 run_experiment(experiment, terminal_callback=reports.append)
             assert refused.value.remediation == TRACKER_UNREADABLE_STEP
@@ -1181,10 +1180,11 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
             stage_dead_run(store, "orphan-generation", config, "srv", cleanup_uncertain=False)
             recovered_run = recover_run_cli(registry.state_dir, "orphan-generation", confirm=True)
             assert recovered_run.exit_code == 0, recovered_run.output
-            assert "completed trial result(s)" not in recovered_run.output
-            # The run's own refusal and recover-run end with the same step.
-            assert "Left 1 completed trial(s) pending" in recovered_run.output
-            assert f"). {TRACKER_UNREADABLE_STEP}\n" in recovered_run.output
+            # In the words of the run's own refusal.
+            assert "1 trial finished training, but its result could not be read: " in (
+                recovered_run.output
+            )
+            assert ". The next run reads it without retraining.\n" in recovered_run.output
         assert not reaper._supervisor.group_alive(reader.pgid)
         (trial,) = phase_trials(experiment)
         _assert_evidence_pending(experiment, trial)
@@ -1195,7 +1195,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
             runner.kill()
         runner.wait(timeout=5)
         if reader is not None:
-            reaper.cleanup_stale_trial_process(reader)
+            reaper.cleanup_stale_trial_process(reader, subject="The reader")
 
 
 @pytest.mark.parametrize(
@@ -1214,7 +1214,7 @@ def test_recovery_preview_names_trial_group_liveness(
         reaper, "read_boot_id", lambda: "old" if case == "prior_boot" else read_boot_id()
     )
     monkeypatch.setattr(reaper, "same_pid_namespace", lambda _: case != "foreign_absent")
-    monkeypatch.setattr(reaper, "recorded_process_blocker", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(reaper, "recorded_process_blockers", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 12345 and case == "live")
     monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: case != "group_exited")
     starttimes = {"live": 1, "reused_group": 2}
@@ -1234,37 +1234,27 @@ def test_recovery_preview_names_trial_group_liveness(
         lambda pgids, **_: {pgid: signalled.append(pgid) or True for pgid in pgids},
     )
     record = _AttemptRecord("preview", tmp_path, tmp_path, "generation", "p", 0)
-    attempts_module._resolve_attempt(
-        record,
-        context="RUNNING trial 0",
-        evidence_action=OperatorAction.RESTORE_TREE,
-        confirm=False,
-    )
+    preview: dict[_AttemptRecord, str] = {}
+    attempts_module._resolve_attempt(record, confirm=False, inspection_messages=preview)
     assert not signalled
     should_signal = case in {"live", "leader_exited"}
-    assert ("--confirm will terminate it if still alive" in caplog.text) is should_signal
-    assert (
-        "wait for the trainer to exit successfully to keep its result" in caplog.text
-    ) is should_signal
-    assert "pid=12345 pgid=12345" in caplog.text
-    if case == "leader_exited":
-        assert "stored PGID fallback" in caplog.text
-    if case == "reused_group":
-        assert "unrelated group will be spared" in caplog.text
-        with pytest.raises(attempts_module.ProcessCleanupUncertainError):
-            attempts_module._resolve_attempt(
-                record,
-                context="RUNNING trial 0",
-                evidence_action=OperatorAction.RESTORE_TREE,
-                confirm=True,
-            )
+    if should_signal:
+        state = "its processes are still running (process group 12345); --confirm stops them"
+    elif case == "reused_group":
+        state = "process group 12345 cannot be checked"
     else:
-        attempts_module._resolve_attempt(
-            record,
-            context="RUNNING trial 0",
-            evidence_action=OperatorAction.RESTORE_TREE,
-            confirm=True,
-        )
+        state = "its processes are gone"
+    assert preview == {record: f"Trial 0 of phase 'p': {state}."}
+    if case == "reused_group":
+        with pytest.raises(
+            attempts_module.ProcessCleanupUncertainError,
+            match="Trial 0 of phase 'p': process group 12345 could not be confirmed gone",
+        ):
+            attempts_module._resolve_attempt(record, confirm=True)
+    else:
+        with caplog.at_level(logging.INFO):
+            attempts_module._resolve_attempt(record, confirm=True)
+        assert ("process group 12345 was stopped" in caplog.text) is should_signal
     assert signalled == ([12345] if should_signal else [])
 
 
@@ -1296,6 +1286,4 @@ def test_a_trial_stopped_before_launch_is_replaced_not_rerun(
     (table,) = read_trial_tables(experiment).phases
     assert "rerun_of" not in table.columns
     assert table.reruns.reruns == 0
-    assert table.rows[0]["reason"] == (
-        "orchestrator interrupted by SIGINT; never launched, replaced by trial 1"
-    )
+    assert table.rows[0]["reason"] == ("stopped by SIGINT; never launched, replaced by trial 1")

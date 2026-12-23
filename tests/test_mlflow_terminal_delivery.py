@@ -49,7 +49,7 @@ from phasesweep.formats import (
 )
 from phasesweep.runtime import process
 from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
+from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
@@ -79,7 +79,7 @@ from tests.tracking_helpers import (
 def test_unsent_mirror_keeps_the_result_and_pending_delivery_for_a_later_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A local cache failure leaves accepted results intact and sync names the same repair."""
+    """A local cache failure leaves accepted results intact, and a sync refuses with the same error."""
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     failure = WorkerPreparationError(
@@ -98,7 +98,6 @@ def test_unsent_mirror_keeps_the_result_and_pending_delivery_for_a_later_sync(
     counts = publication.delivery_counts(experiment)
     assert counts.pending > 0
     assert str(failure) in caplog.text
-    assert WORKER_CACHE_STEP in caplog.text
     assert session.NO_ANSWER_STEP not in caplog.text
     with pytest.raises(WorkerPreparationError) as caught:
         publication.sync_tracking(experiment)
@@ -154,10 +153,10 @@ def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
 
     with monkeypatch.context() as fault:
         fault.setattr(session, "request_operation", attempt_creation)
-        with pytest.raises(WorkerPreparationError, match="request was not sent") as refused:
+        with pytest.raises(WorkerPreparationError, match="nothing was sent") as refused:
             run_experiment(experiment)
     assert str(worker_cache) in str(refused.value)
-    assert refused.value.remediation == WORKER_CACHE_STEP
+    assert refused.value.remediation is None
     [interrupted] = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert _trial_interrupted(interrupted)
     attempt_id = interrupted.user_attrs[ATTEMPT_ID_ATTR]
@@ -837,7 +836,9 @@ def test_scoped_sync_confirms_workers_from_other_generations_before_retrying(
         publication.deliver_ended_generations(experiment, ledger, "newer", DeliveryTally())
     ((operation_id, directory),) = uploads
     entry = _attempts_dir(experiment) / f"{operation_id}.json"
-    with pytest.raises(ProcessCleanupUncertainError, match="durable process identity is missing"):
+    with pytest.raises(
+        ProcessCleanupUncertainError, match="A tracker worker of run newer: .*cannot be checked"
+    ):
         publication.sync_tracking(experiment, "older")
     assert entry.is_file()
     assert uploads == [(operation_id, directory)]

@@ -1137,7 +1137,6 @@ def test_recover_run_naming_a_copied_projects_catalog_leaves_the_originals_train
     text = " ".join(refused.output.split())
     assert refused.exit_code != 0, refused.output
     assert f"a copy of run {run_id}'s tree {tmp_path / 'proj' / 'runs' / 't'}" in text
-    assert "rerun without `--catalog`" in text
     assert ending["return_code"] == 0, ending
 
 
@@ -1791,7 +1790,7 @@ def test_recover_run_after_a_move_needs_the_catalog_and_never_touches_the_old_pl
     assert refused.exit_code != 0, refused.output
     text = " ".join(refused.output.split())
     assert f"config {old / 'experiment.yaml'} no longer exists" in text
-    assert "--catalog CATALOG" in text
+    assert "Rerun with --catalog naming the catalog that lists the run's project." in text
     assert not old.exists()
 
     recovered = recover_run_cli(registry.state_dir, generation, confirm=True, catalog=catalog)
@@ -1826,8 +1825,8 @@ def test_recover_run_without_its_catalog_leaves_a_new_project_at_the_old_path_al
 
     text = " ".join(refused.output.split())
     assert refused.exit_code != 0, refused.output
-    assert f"artifact tree {old / 'runs' / 't'} holds no generation {generation}" in text
-    assert "--catalog CATALOG" in text
+    assert f"artifact tree {old / 'runs' / 't'} holds no record of it" in text
+    assert "Rerun with --catalog naming the catalog that lists the run's project." in text
     assert after == before
     assert recovered.exit_code == 0, recovered.output
     assert store.status_path(generation).exists()
@@ -1897,7 +1896,6 @@ def test_recover_run_through_a_copy_taken_before_the_run_is_refused_once_its_pro
     text = " ".join(refused.output.split())
     assert refused.exit_code == 1, text
     assert f"names artifact tree {tmp_path / 'copy' / 'runs' / 't'}, which does not hold" in text
-    assert f"Point the entry's config at the project that holds generation {handle.run_id}" in text
     assert untouched and unrecorded
     assert recovered.exit_code == 0, recovered.output
     assert store.status_path(handle.run_id).is_file()
@@ -1908,17 +1906,11 @@ def test_recover_run_through_a_copy_taken_before_the_run_is_refused_once_its_pro
 def test_recover_run_sends_a_run_killed_before_its_claim_back_to_where_it_launched(
     tmp_path: Path, later: bool
 ) -> None:
-    """A run killed before its claim leaves no generation of its own, and the one current at its launch is in every copy taken before it, so a catalog naming a copy, another project or the renamed project is refused with a step that works: rerun without ``--catalog`` while a later run's project stands where it launched, else move the project back and recover it there, where a first run, which left no tree, is recovered once its empty directory says so."""
+    """A run killed before its claim leaves no generation of its own, and the one current at its launch is in every copy taken before it, so a catalog naming a copy, another project or the renamed project is refused with the directory the run launched in, and with the step that works while a later run's project stands there: rerun without ``--catalog``. The project moved back is recovered in place, where a first run, which left no tree, is recovered once its empty directory says so."""
     config, registry, store, handle = _stage_killed_run(tmp_path, later=later)
     project, renamed = config.parent, tmp_path / "proj-renamed"
     shutil.copytree(project, tmp_path / "copy")
     _project(tmp_path / "other", tmp_path / "gate")
-    back = (
-        f"move the project back to where the run launched it, with its config at {config}, "
-        "and rerun with a catalog whose entry names it there."
-    )
-    in_place = f"Rerun without `--catalog`: the run's project is still at {project}, where the"
-    standing = in_place if later else back
     texts: dict[Path, str] = {}
     for elsewhere in (tmp_path / "copy", tmp_path / "other", renamed):
         if elsewhere == renamed:
@@ -1939,8 +1931,12 @@ def test_recover_run_sends_a_run_killed_before_its_claim_back_to_where_it_launch
     )
 
     for elsewhere, text in texts.items():
-        assert f"{elsewhere / 'runs' / 't'}, which does not hold run {handle.run_id}." in text
-        assert (back if elsewhere == renamed else standing) in text, text
+        assert (
+            f"{elsewhere / 'runs' / 't'}, which does not hold run {handle.run_id}; the run was "
+            f"launched in {project}."
+        ) in text
+        # Only a project that provably stands where it launched can be recovered in place.
+        assert ("Rerun without --catalog." in text) == (later and elsewhere != renamed), text
     assert (followed.exit_code == 0) is later, followed.output
     assert unrecorded
     assert recovered.exit_code == 0, recovered.output

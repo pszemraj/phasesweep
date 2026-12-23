@@ -111,8 +111,8 @@ def test_collected_refusals_print_one_per_line_and_a_step_only_when_all_share_it
     assert failure["remediation"].startswith("Ask the operator to read `logs/r0.log`")
 
 
-def test_unusable_attempt_entry_gets_the_process_check_and_the_deletion(tmp_path: Path) -> None:
-    """An unreadable attempt registry entry requires checking its group before deletion."""
+def test_unusable_attempt_entry_refuses_recovery_naming_its_file(tmp_path: Path) -> None:
+    """An unreadable attempt registry entry stops recovery, since the processes it records are unknown."""
     experiment = make_experiment(workdir=tmp_path / "runs")
     trial_dir = tmp_path / "attempt"
     trial_dir.mkdir()
@@ -132,11 +132,11 @@ def test_unusable_attempt_entry_gets_the_process_check_and_the_deletion(tmp_path
     with pytest.raises(ProcessCleanupUncertainError) as refused:
         _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
 
-    assert str(entry) in str(refused.value)
-    step = refused.value.remediation
-    assert step is not None
-    assert "process_identity.json" in step
-    assert step.index("pgrep -a -g <pgid>") < step.index("delete the entry file")
+    text = str(refused.value)
+    assert text.startswith(f"{entry} cannot be read: ")
+    assert text.endswith(", so the processes it records cannot be checked.")
+    assert refused.value.action is OperatorAction.RESTORE_TREE
+    assert entry.exists()
 
 
 def test_runner_cleanup_keeps_repairs_in_recovery_order() -> None:

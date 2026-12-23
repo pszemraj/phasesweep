@@ -47,7 +47,6 @@ from tests.mcp_helpers import make_mcp_app, stage_dead_run, write_srv_catalog
 from tests.recovery_helpers import fabricate_stale_trial, recover_run_cli, write_trial_identity
 
 _GENERATION = "stranded-generation"
-_WITHHELD = "no worker received its payload; settles without signalling."
 
 # The runner SIGKILLs itself at one launch boundary. Launch 1 is the trainer's own; launch 2
 # is the evidence worker an MLflow capture starts in the same attempt slot after the trainer
@@ -272,7 +271,7 @@ def test_a_new_reading_reruns_an_adopted_trial_whose_payload_never_crossed(
 def test_recover_run_preview_names_a_withheld_payload_and_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scored: bool
 ) -> None:
-    """Recovery previews the evidence read without writing, then counts only a recorded result."""
+    """Recovery previews without writing, then keeps the finished trainer's result."""
     experiment, config, launches = _strand_launch(tmp_path, slot="evidence", point="before-spawn")
     (stranded,) = phase_trials(experiment)
     stranded_attempt_dir = _trial_attempt_dir(stranded, _experiment_dir(experiment))
@@ -285,7 +284,10 @@ def test_recover_run_preview_names_a_withheld_payload_and_changes_nothing(
     preview = recover_run_cli(registry.state_dir, _GENERATION)
 
     assert preview.exit_code == 0, preview.output
-    assert "lifecycle=launching with no process identity: " + _WITHHELD in preview.output
+    assert preview.output == (
+        f"Trial {stranded.number} of phase 'p': its processes are gone.\n"
+        "Report only: nothing is changed without --confirm.\n"
+    )
     assert lifecycle_path.read_bytes() == before
     (unchanged,) = phase_trials(experiment)
     assert unchanged.state == optuna.trial.TrialState.RUNNING
@@ -310,8 +312,6 @@ def test_recover_run_preview_names_a_withheld_payload_and_changes_nothing(
         assert settled.user_attrs[LEFT_NOTHING_TO_SCORE_ATTR] is True
         assert settled.user_attrs[TRIAL_OUTCOME_ATTR]["outcome"] == "interrupted"
     assert launches.read_text() == "launch\n"
-    assert ("kept 1 completed trial result(s)" in confirmed.output) is scored
-    assert "read results from 1 finished trainer(s)" in preview.output
 
 
 @pytest.mark.parametrize("identity", ["empty", "malformed", "partial", "foreign"])
@@ -342,7 +342,7 @@ def test_launching_with_any_identity_file_keeps_the_strict_read(
 
     with pytest.raises(
         ProcessCleanupUncertainError,
-        match="durable process identity is missing, malformed, partial",
+        match=f"{PROCESS_IDENTITY_FILE} cannot be read: .*so its processes cannot be checked",
     ):
         _recover_study_trials(study, experiment, "p", confirm=True)
 

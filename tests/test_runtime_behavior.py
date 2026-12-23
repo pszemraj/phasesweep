@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import errno
 import json
-import logging
 import shlex
 import textwrap
 import threading
@@ -632,7 +631,6 @@ def test_tpe_feasibility_is_retained_in_stale_trial_recovery(
     recovery = RecoveryPass(experiment, confirm=True)
     recovery.registry()
 
-    assert recovery.report.retained_results == 1
     (settled,) = phase_trials(experiment)
     assert settled.number == stale.number
     assert settled.state is optuna.trial.TrialState.COMPLETE
@@ -961,19 +959,21 @@ def test_sdk_worker_cache_failure_prevents_launch(
             )
     finally:
         cache_home.chmod(0o700)
-    assert f"cannot prepare worker cache directory {worker_cache}" in str(caught.value)
-    assert caught.value.remediation == remote_worker.WORKER_CACHE_STEP
+    assert str(caught.value).startswith(
+        f"Cannot prepare the tracker worker's cache directory {worker_cache} ("
+    )
+    assert str(caught.value).endswith("); nothing was sent.")
     assert not list(worker_cache.glob("operation-*"))
 
 
-def test_sdk_worker_logs_supervision_notice_before_cleanup_refusal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_sdk_worker_refuses_unconfirmed_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A supervision warning is visible even when the tracker worker cannot confirm cleanup."""
-    notice = "Lease guardian exited while the process group stayed alive."
-    result = ProcessResult(-1, False, 123, 0.1, cleanup_confirmed=False, notices=(notice,))
+    """A tracker worker that may still run is refused by its backend and attempt."""
+    result = ProcessResult(-1, False, 123, 0.1, cleanup_confirmed=False)
     monkeypatch.setattr(process_module, "run_supervised", lambda *args, **kwargs: result)
-    with pytest.raises(UnsafeProcessCleanupError):
+    refusal = r"^The W&B worker of attempt 'a' could not be confirmed gone\.$"
+    with pytest.raises(UnsafeProcessCleanupError, match=refusal):
         run_worker(
             {},
             tmp_path / "worker.py",
@@ -984,7 +984,6 @@ def test_sdk_worker_logs_supervision_notice_before_cleanup_refusal(
             environment={},
             deadline=time.monotonic() + 10,
         )
-    assert ("phasesweep.runtime.remote_worker", logging.WARNING, notice) in caplog.record_tuples
 
 
 @pytest.mark.parametrize("no_user_site", [0, 1])

@@ -361,7 +361,8 @@ def test_an_upload_worker_recover_run_cannot_confirm_leaves_the_run_for_another_
 
     [operation] = leaked
     assert failed.exit_code != 0
-    assert "worker cleanup is uncertain" in failed.output
+    assert "The MLflow worker of attempt" in failed.output
+    assert "could not be confirmed gone" in " ".join(failed.output.split())
     assert run.store.observe(run.handle).recovery_required
     status = run.store.recorded_terminal_status(run.handle)
     # recover-run writes the status of a runner that left none only after its uploads.
@@ -632,7 +633,10 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
 
     preview = recover_run_cli(registry.state_dir, _SENDING_RUN_ID)
     assert preview.exit_code == 0, preview.output
-    assert "reconcile 1 registered MLflow tracking operation" in preview.output
+    assert preview.output == (
+        f"A tracker worker of run {_SENDING_RUN_ID}: its processes are gone.\n"
+        "Report only: nothing is changed without --confirm.\n"
+    )
     assert entry.is_file() and not receipt.exists()
     assert store.status_path(_SENDING_RUN_ID).read_bytes() == before
 
@@ -642,7 +646,7 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
         )
         failed = recover_run_cli(registry.state_dir, _SENDING_RUN_ID, confirm=True)
     assert failed.exit_code != 0
-    assert "process cleanup could not be confirmed" in failed.output
+    assert re.search(r"process group \d+ could not be confirmed gone", failed.output)
     assert entry.is_file() and not receipt.exists()
     assert store.status_path(_SENDING_RUN_ID).read_bytes() == before
     assert store.observe(handle).recovery_required

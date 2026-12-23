@@ -95,12 +95,12 @@ def test_unreadable_ledger_blocks_stale_guardian_cancellation(
 
         :param str locator: The tree's journal.
         :param str study_name: Recorded owning study.
-        :raises OSError: The ledger cannot answer.
+        :raises StudyStorageUnavailableError: The ledger cannot answer.
         """
-        raise OSError("ledger cannot be read")
+        raise StudyStorageUnavailableError("ledger cannot be read")
 
     monkeypatch.setattr(attempts, "open_registry_study", unreadable)
-    with pytest.raises(StudyStorageUnavailableError, match="Nothing was signalled"):
+    with pytest.raises(StudyStorageUnavailableError, match="ledger cannot be read"):
         attempts._preflight_active_attempts(
             experiment, attempts._PreflightCleanupReport(), confirm=True
         )
