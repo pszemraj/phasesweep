@@ -78,17 +78,17 @@ class PathFreeStep(str):
 NEW_PHASE_STEP = PathFreeStep("Train the phase again under a new `name`.")
 
 
-def restore_or_new_phase(recorded: str) -> PathFreeStep:
-    """Offer restoring what changed, or a new study for the refused phase alone.
+def continue_or_new_phase(how: str) -> PathFreeStep:
+    """Offer the edit that continues a refused study, or a new study for its phase alone.
 
     It is right wherever the changed key stands: a phase that reads it is refused by itself, and
     the others keep their results, which a new `experiment` name would train again.
 
-    :param str recorded: What to restore, such as ``the recorded value(s)``, never its value.
+    :param str how: The edit, such as ``Restore the recorded value(s)``, without any value.
     :return PathFreeStep: The step.
     """
     return PathFreeStep(
-        f"Restore {recorded} to continue this study, or train the phase again under a new `name`."
+        f"{how} to continue this study, or train the phase again under a new `name`."
     )
 
 

@@ -34,9 +34,12 @@ class _GrowthVerdict:
     gained: tuple[str, ...] = ()
     #: Why the key cannot change in place, when its two values do not show it.
     reason: str | None = None
+    #: Whether only dropped values refuse the change, so keeping them beside the new ones grows it.
+    cut: bool = False
 
 
 _REFUSED = _GrowthVerdict(grows=False)
+_CUT = _GrowthVerdict(grows=False, cut=True)
 
 
 def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
@@ -46,7 +49,8 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     :param SearchParam new: The configured axis.
     :return _GrowthVerdict: The verdict.
     """
-    if "categorical" in (_grid_axis_kind(old), _grid_axis_kind(new)):
+    kinds = {_grid_axis_kind(old), _grid_axis_kind(new)}
+    if "categorical" in kinds:
         return _GrowthVerdict(
             grows=False,
             reason="holds choices that are not all ints or all floats, which Optuna fixes for "
@@ -55,7 +59,7 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     old_values = [_json_text(value) for value in grid_search_space({"axis": old})["axis"]]
     new_values = [_json_text(value) for value in grid_search_space({"axis": new})["axis"]]
     if not set(old_values) <= set(new_values):
-        return _REFUSED
+        return _CUT if len(kinds) == 1 else _REFUSED
     return _GrowthVerdict(
         grows=True, gained=tuple(value for value in new_values if value not in old_values)
     )
@@ -74,8 +78,10 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
         )
     if not isinstance(old, IntParam | FloatParam) or not isinstance(new, IntParam | FloatParam):
         return _REFUSED
-    if old.type != new.type or old.log != new.log or new.low > old.low or new.high < old.high:
+    if old.type != new.type or old.log != new.log:
         return _REFUSED
+    if new.low > old.low or new.high < old.high:
+        return _CUT
     # A stepped range must still hold every value the recorded one could draw.
     if new.step is not None and (
         lattice_steps(old.low, new.low, new.step) is None
@@ -84,7 +90,7 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
             and (old.step is None or lattice_steps(old.step, 0, new.step) is None)
         )
     ):
-        return _REFUSED
+        return _CUT
     step = "" if old.step == new.step else f" step {_json_text(old.step)} -> {_json_text(new.step)}"
     return _GrowthVerdict(
         grows=True,

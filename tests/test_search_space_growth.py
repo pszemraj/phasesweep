@@ -330,7 +330,7 @@ def test_int_to_float_choice_is_a_removal(
 
 @pytest.mark.integration
 def test_dropping_a_value_refuses_and_names_it(tmp_path: Path) -> None:
-    """A removal beside an addition refuses before any trial launches, shows both lists, and leaves the record as it was."""
+    """A removal beside an addition refuses before any trial launches, shows both lists, and leaves the record as it was. Following its step trains only the added value."""
     trainer, calls = _trainer(tmp_path)
     original = _experiment(tmp_path, trainer, _phase(_ORIGINAL))
     run_experiment(original)
@@ -344,9 +344,25 @@ def test_dropping_a_value_refuses_and_names_it(tmp_path: Path) -> None:
         "Changed: phase.search_space.lr.choices: [0.0001,0.0003,0.001,0.003] -> "
         "[0.0001,0.001,0.003,0.01]."
     )
-    assert caught.value.remediation == _RESTORE
+    assert caught.value.remediation == (
+        "Keep the recorded values and only add new ones to continue this study, or give the phase "
+        "a new `name`."
+    )
     assert len(_calls(calls)) == len(_ORIGINAL)
     assert _recorded_identity(phase_study(original)) == recorded
+
+    run_experiment(_experiment(tmp_path, trainer, _phase([*_ORIGINAL, 1e-2])))
+    assert _calls(calls)[len(_ORIGINAL) :] == [1e-2]
+
+
+def test_a_cut_beside_a_change_that_cannot_grow_is_only_restored() -> None:
+    """Two keys changed and one of them switched its type, so adding values would not continue the study and the step does not offer it."""
+    both = _phase([1, 2]).model_copy(
+        update={"search_space": {"a": _choices(1, 2), "b": _choices(1, 2)}, "n_trials": 4}
+    )
+    changed = both.model_copy(update={"search_space": {"a": _choices(1, 3), "b": _choices(1.0)}})
+    error = fingerprint_refusal(_stamped(both), make_experiment(phases=[changed]))
+    assert error.remediation == _RESTORE
 
 
 @pytest.mark.integration
@@ -511,11 +527,13 @@ def _choices(*values: object) -> SearchParam:
 @pytest.mark.contract
 @pytest.mark.parametrize(
     ("old", "new", "sampler", "expected"),
-    # What the change gives: growth, a refusal its two values explain, or the reason it adds.
+    # What the change gives: growth, a cut that keeping the values undoes, a refusal its two values
+    # explain, or the reason it adds.
     [
         (_int(0, 4), _int(0, 8), _GRID, "grows"),
         (_int(0, 8, 2), _int(0, 8), _GRID, "grows"),
-        (_int(0, 8), _int(0, 8, 2), _GRID, None),
+        (_int(0, 8), _int(0, 8, 2), _GRID, "cut"),
+        (_choices(0.1, 1.0), _choices(0.1, 3.0), _GRID, "cut"),
         (_float(0.1, 0.4, step=0.1), _float(0.0, 0.4, step=0.05), _GRID, "grows"),
         (_choices(1e-4, 1e-3), _choices(1e-4, 1e-3, 1e-2), _GRID, "grows"),
         (_choices(4, 8), _int(0, 12, 4), _GRID, "grows"),
@@ -526,16 +544,16 @@ def _choices(*values: object) -> SearchParam:
         (_choices(1, 2), _choices(1, 2, 2.5), _GRID, "not all ints or all floats"),
         (_float(1e-4, 1e-3, log=True), _float(1e-5, 1e-2, log=True), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.2), _float(0.0, 2.0, step=0.1), _RANDOM, "grows"),
-        (_float(0.0, 1.0, step=0.2), _float(0.0, 1.2, step=0.3), _RANDOM, None),
-        (_float(0.0, 1.0), _float(0.0, 1.0, step=0.5), _RANDOM, None),
+        (_float(0.0, 1.0, step=0.2), _float(0.0, 1.2, step=0.3), _RANDOM, "cut"),
+        (_float(0.0, 1.0), _float(0.0, 1.0, step=0.5), _RANDOM, "cut"),
         (_float(0.2, 0.2, step=0.05), _float(0.1, 0.3, step=0.1), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.5), _float(-1.0, 1.0), _RANDOM, "grows"),
-        (_float(0.1, 1.0), _float(0.2, 1.0), _RANDOM, None),
-        (_int(0, 10), _int(1, 10), _RANDOM, None),
-        (_int(0, 10, 2), _int(1, 11, 2), _RANDOM, None),
+        (_float(0.1, 1.0), _float(0.2, 1.0), _RANDOM, "cut"),
+        (_int(0, 10), _int(1, 10), _RANDOM, "cut"),
+        (_int(0, 10, 2), _int(1, 11, 2), _RANDOM, "cut"),
         (_int(2, 2), _int(0, 4, 2), _RANDOM, "grows"),
-        (_int(2, 2), _int(1, 5, 2), _RANDOM, None),
-        (_float(0.1, 1.0, log=True), _float(0.1, 2.0), _RANDOM, None),
+        (_int(2, 2), _int(1, 5, 2), _RANDOM, "cut"),
+        (_float(0.1, 1.0, log=True), _float(0.2, 2.0), _RANDOM, None),
         (_int(0, 10), _float(0.0, 10.0), _RANDOM, None),
         (_choices(1, 2), _choices(1, 2, 3), Sampler(type="tpe", seed=0), "holds choices, which"),
         (_float(0.0, 1.0), _float(0.0, 2.0), Sampler(type="cmaes", seed=0), "under CMA-ES"),
@@ -544,13 +562,14 @@ def _choices(*values: object) -> SearchParam:
 def test_range_superset_rules(
     old: SearchParam, new: SearchParam, sampler: Sampler, expected: str | None
 ) -> None:
-    """A change grows a key only when every recorded value stays, and a rule the two values do not show is named."""
+    """A change grows a key only when every recorded value stays, a cut is told from a change no added value mends, and a rule the two values do not show is named."""
     verdict = _search_space_growth(dump_json(old), dump_json(new), sampler=sampler)
     if expected == "grows":
         assert verdict.grows and verdict.gained
         return
     assert not verdict.grows and not verdict.gained
-    if expected is None:
+    assert verdict.cut is (expected == "cut")
+    if expected in (None, "cut"):
         assert verdict.reason is None
     else:
         assert verdict.reason is not None and expected in verdict.reason

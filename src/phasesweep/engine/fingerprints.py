@@ -39,7 +39,7 @@ from phasesweep.engine.state import (
     _finished_trials,
     _recorded_identity,
 )
-from phasesweep.errors import NEW_PHASE_STEP, restore_or_new_phase
+from phasesweep.errors import NEW_PHASE_STEP, continue_or_new_phase
 from phasesweep.evidence.models import WANDB_DESTINATION_ENV, Gate, compile_wandb_query
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
@@ -1395,8 +1395,10 @@ def _mismatch_refusal(
         ),
         "",
     )
+    only_cut = growth and all(verdict.grows or verdict.cut for verdict in growth.values())
+    keep = "Keep the recorded values and only add new ones"
     return StudyFingerprintMismatchError(
         f"Study {study_name!r} was created with a different config. Changed: "
         f"{capped_listing(entries)}.{reason}",
-        remediation=restore_or_new_phase("the recorded value(s)"),
+        remediation=continue_or_new_phase(keep if only_cut else "Restore the recorded value(s)"),
     )
