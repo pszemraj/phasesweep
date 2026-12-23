@@ -1133,6 +1133,39 @@ def test_a_dry_run_carries_a_known_take_into_the_next_phase(
     assert count_launches(launches) == 3
 
 
+def test_a_dry_run_leaves_a_phase_open_whose_crash_an_inserted_parent_replaces(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The middle phase crashed at the base value, and a parent that trains exactly that configuration is inserted before it. The run takes the parent's result there, which changes the middle phase's winner and so what the last phase trains, and the dry run does not call either settled."""
+    trainer, launches = _trainer(tmp_path, fail_y=0)
+    base: JsonObject = {"x": 2, "y": 0, "z": 0}
+    parent: JsonObject = {"search_space": {}, "fixed_overrides": {"x": 2}, "n_trials": 1}
+    chain = _experiment(tmp_path, trainer, trainer_config=base, parent=parent)
+    middle = chain.phase("c")
+    last = Phase.model_validate(
+        {
+            **middle.model_dump(),
+            "name": "g",
+            "inherits": ["c"],
+            "search_space": {"z": {"type": "categorical", "choices": [0, 1]}},
+        }
+    )
+    alone = [middle.model_copy(update={"inherits": []}), last]
+    assert run_experiment(chain.model_copy(update={"phases": alone}))["c"].params == {"y": 1}
+    _trainer(tmp_path)
+    before = count_launches(launches)
+    edited = chain.model_copy(update={"phases": [*chain.phases, last]})
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(edited, dry_run=True)
+
+    lines = plan_lines(caplog)
+    assert "c  a draw at y=0 would take p's winner instead of training it" in lines
+    assert "g  launch count unresolved" in lines
+    assert run_experiment(edited)["c"].params == {"y": 0}
+    assert count_launches(launches) - before == 2
+
+
 @pytest.mark.parametrize("trained", [[], [1, 2]], ids=["new-grid", "grown-grid"])
 def test_a_partial_grid_draws_the_cell_it_inherits_next(tmp_path: Path, trained: list[int]) -> None:
     """One more trial of a partial grid is the take, in a new study and in one whose grid gains the starting cell among others, so nothing launches for it."""

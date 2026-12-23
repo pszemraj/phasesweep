@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import optuna
 
@@ -491,7 +492,7 @@ def _preview_phase(
         out.verdict = (
             f"target met ({finished} of {target} trials recorded): would replay its existing result"
         )
-        if study is None or resume is None or running:
+        if study is None or resume is None:
             winner = _placeholder_winner(phase, inherited_winners)
         else:
             winner = _replay_met_target(
@@ -639,6 +640,57 @@ def _stand_in_takes(
     return 0, None
 
 
+class _PendingTake(NamedTuple):
+    """A take from a parent whose winner the run has yet to publish or re-read."""
+
+    parent: str
+    note: str
+    #: Trials it saves for certain, or 0 when they depend on more than the draws.
+    trials: int
+
+
+def _pending_take(
+    experiment: Experiment,
+    phase: Phase,
+    inherited_winners: Mapping[str, Winner],
+    source: optuna.Study | None,
+    plan: AdoptionPlan,
+    studies: Mapping[str, Sequence[optuna.Study]],
+) -> _PendingTake | None:
+    """Find the cells of an adopting phase that a winner still to come would fill.
+
+    The plan counts the takes from a recorded winner only. The phase's own measurement of a cell
+    goes first, and its crash makes way, which changes what the phase selects from.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: The phase being previewed.
+    :param Mapping[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
+    :param optuna.Study | None source: The addressed study, if it already exists.
+    :param AdoptionPlan plan: Adoption projections for the addressed study.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every recorded phase's studies.
+    :return _PendingTake | None: The take, or ``None`` when no such winner fills a cell.
+    """
+    lender = _stand_in_lender(experiment, phase, inherited_winners, studies)
+    if lender is None:
+        return None
+    found, conditions = lender
+    own = () if source is None else source.get_trials(deepcopy=False)
+    kept = plan.complete.get_trials(deepcopy=False)
+    measured = [row for row in kept if row.state == optuna.trial.TrialState.COMPLETE]
+    open_cells = [
+        cell
+        for cell in found.cells or ()
+        if not any(_same_value(row.params, cell) for row in (*own, *measured))
+    ]
+    if not open_cells:
+        return None
+    crashed = any(_same_value(row.params, cell) for row in kept for cell in open_cells)
+    certain = not conditions and not crashed and len(open_cells) <= min(plan.launches)
+    return _PendingTake(
+        found.parent, _possible_take_note(found, conditions), len(open_cells) if certain else 0
+    )
+
+
 def _preview_adoption(
     experiment: Experiment,
     phase: Phase,
@@ -662,20 +714,11 @@ def _preview_adoption(
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
-    # The plan counts the takes from a recorded winner. A parent that has yet to re-read its own
-    # lends one too, for each cell the phase does not hold itself.
-    take, lender = 0, plan.lender
-    pending = _stand_in_lender(experiment, phase, inherited_winners, studies)
-    if pending is not None:
-        found, conditions = pending
-        held = plan.complete.get_trials(deepcopy=False)
-        open_cells = sum(
-            not any(_same_value(row.params, cell) for row in held) for cell in found.cells or ()
-        )
-        if not conditions and open_cells <= min(plan.launches):
-            take, lender = open_cells, found.parent
-        elif open_cells:
-            out.notes.append(_possible_take_note(found, conditions))
+    pending = _pending_take(experiment, phase, inherited_winners, source, plan, studies)
+    take = 0 if pending is None else pending.trials
+    lender = plan.lender if pending is None else pending.parent
+    if pending is not None and not take:
+        out.notes.append(pending.note)
     validate_adopted_environment(experiment, phase, plan, launching=min(plan.launches) > take)
     if plan.whole_run.total:
         # The note names every kept row the run adopts, between launches too; the verdict counts
@@ -777,7 +820,7 @@ def _preview_adoption(
     if plan.partial or high_or_unknown == 0:
         # A result made entirely of recorded measurements can itself lend to a later
         # phase. Give that phase the exact winner and the projection its rows live in.
-        if not placeholder and not take and verdicts and isinstance(verdicts[0], Winner):
+        if not placeholder and pending is None and verdicts and isinstance(verdicts[0], Winner):
             winner = verdicts[0]
             studies[phase.name] = (
                 *(other for other in studies.get(phase.name, ()) if other.study_name != study_name),
@@ -819,8 +862,8 @@ def _preview_adoption(
             taken=taken,
             lender=lender,
         )
-    if take and pending is not None:
-        out.notes.append(_possible_take_note(*pending))
+    if pending is not None and take:
+        out.notes.append(pending.note)
     out.verdict = (
         f"would launch at least {plural(low, 'trial')} to fill the target"
         if low > 0

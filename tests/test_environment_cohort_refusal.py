@@ -27,7 +27,11 @@ import phasesweep.engine.phase as phase_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
+from phasesweep.engine.errors import (
+    LaunchEnvironmentError,
+    NoFeasibleTrialError,
+    StudyFingerprintMismatchError,
+)
 from phasesweep.engine.launch_environment import (
     _environment_cohort_remediation,
     _EnvironmentChange,
@@ -883,7 +887,7 @@ checkpoint.write_text(json.dumps(history))
 def test_a_trainer_killed_after_its_runner_continues_only_in_its_exact_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
 ) -> None:
-    """The runner is SIGKILLed while a trainer without the listed ``DATASET`` trains, and then so is the trainer, as when memory runs out. The next command is the first to read how it ended, and with the variable set it refuses the retry as it does when the runner survives. Without the variable the retry continues the checkpoint."""
+    """The runner is SIGKILLed while a trainer without the listed ``DATASET`` trains, and then so is the trainer, as when memory runs out. The next command is the first to read how it ended, and with the variable set it refuses the retry as it does when the runner survives. Without the variable the retry continues the checkpoint. A dry run at the target the killed trial used up says that nothing is left to select, as the run would."""
     started = tmp_path / "started"
     trainer, launches = write_launching_trainer(
         tmp_path,
@@ -907,6 +911,8 @@ out.write_text(json.dumps({{"loss": 1, "history": history}}))
         assert time.monotonic() < deadline, "the trainer's exit was never recorded"
         time.sleep(0.05)
     assert ending["return_code"] in (-signal.SIGKILL, 128 + signal.SIGKILL)
+    with pytest.raises(NoFeasibleTrialError, match="already meet n_trials=1"):
+        run_experiment(first, dry_run=True)
     monkeypatch.setenv("DATASET", "b")
 
     with pytest.raises(StudyFingerprintMismatchError, match='added DATASET="b"'):
