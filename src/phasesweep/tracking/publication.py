@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Collection, Iterable, Mapping
 from copy import copy
 from pathlib import Path
@@ -31,7 +32,7 @@ from phasesweep.runtime.shutdown import (
     signal_handler_scope,
 )
 from phasesweep.runtime.terminal import REPORT_LOGGER, ReportText, plural
-from phasesweep.tracking.mlflow import OperationRejectedError
+from phasesweep.tracking.mlflow import OperationRejectedError, read_projection
 from phasesweep.tracking.projections import (
     _accepted_projection,
     _projection,
@@ -885,6 +886,9 @@ def _save_reading(
             winners=winners,
             reading=_load_generation_experiment(_experiment_dir(experiment), generation_id),
         )
+    _save_former_winners(
+        experiment, generation_id, bindings, read=trials.keys() | winners, timestamp=timestamp
+    )
     # A rebuilt winner reference leaves the winner tag to a newer reading its run shows.
     superseded = {
         attempt_id
@@ -892,6 +896,57 @@ def _save_reading(
         if timestamp is not None and newest.timestamp > timestamp
     }
     _save_generation_intents(experiment, publication, bindings, superseded=superseded)
+
+
+def _save_former_winners(
+    experiment: Experiment,
+    generation_id: str,
+    phases: Collection[str],
+    *,
+    read: Collection[str],
+    timestamp: int | None,
+) -> None:
+    """Save a record without the winner tag for each run a published phase's former study selected.
+
+    A parent's new winner gives its child another study, as every in-memory run gives each phase.
+    That study's reading never reaches the runs of the former one, so the newest record of the
+    run the former one selected is repeated without the tag. A generation whose summary record
+    is saved has done this.
+
+    :param Experiment experiment: Configured experiment.
+    :param str generation_id: Published generation.
+    :param Collection[str] phases: Phases the generation published a winner for.
+    :param Collection[str] read: Attempt IDs the generation read or selected.
+    :param int | None timestamp: Metric timestamp of a rebuilt generation, whose records leave a
+        newer reading alone, or ``None`` for now.
+    :raises OSError: A delivery record cannot be read or written.
+    :raises ValueError: A delivery record is malformed.
+    """
+    if delivery_record_path(experiment, generation_id, SUMMARY_RECORD).exists():
+        return
+    former: set[str] = set()
+    for phase in phases:
+        for path in tracking_root(experiment).glob(f"*/{DELIVERY_DIR}/winner-{phase}.json"):
+            binding = validate_binding(_read_delivery(path).binding)
+            if binding["phase"] in phases and binding["attempt_id"] not in read:
+                former.add(binding["attempt_id"])
+    for attempt_id, shown in _shown_attempts(experiment, former).items():
+        if not shown.winner or (timestamp is not None and shown.timestamp > timestamp):
+            continue
+        name = f"attempt-{attempt_id}"
+        newest = _read_delivery(delivery_record_path(experiment, shown.generation_id, name))
+        projection = read_projection(newest.projection)
+        projection["tags"].pop(WINNER_TAG, None)
+        projection["timestamp"] = int(time.time() * 1000) if timestamp is None else timestamp
+        _save_intent(
+            experiment,
+            generation_id,
+            name,
+            validate_binding(newest.binding),
+            projection,
+            finish=newest.finish,
+            newest=shown,
+        )
 
 
 def _repeats_reference(repeats: RepeatsRecord | None) -> dict[str, object]:

@@ -862,24 +862,36 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     """An ended generation's sync ignores other bindings and reports its own unreadable intents."""
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
     config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, gpu_policy="none", sampler={"type": "random", "seed": 1})
+    config["phases"][0].update(n_trials=2, gpu_policy="none", sampler={"type": "random", "seed": 1})
     experiment = Experiment.model_validate(config)
     run_experiment(experiment, generation_id="older")
     run_experiment(experiment, generation_id="newer")
     assert not experiment.persistent
 
-    (older_binding,) = session.attempt_tracking_records(experiment, BINDING_FILE, "older")
+    def loser(generation: str) -> Path:
+        """Return the binding of the attempt its generation did not select."""
+        winner = read_record(session.delivery_record_path(experiment, generation, "winner-depth"))
+        (binding,) = (
+            path
+            for path in session.attempt_tracking_records(experiment, BINDING_FILE, generation)
+            if read_record(path)["attempt_id"] != winner["binding"]["attempt_id"]
+        )
+        return binding
+
+    # The newer generation holds a record for the older winner, whose tag it cleared, and none
+    # for the older loser.
+    older_binding = loser("older")
     older_attempt = read_record(older_binding)["attempt_id"]
     broken = session.delivery_record_path(experiment, "older", f"attempt-{older_attempt}")
     write_record(broken, {**read_record(broken), "state": "garbage"})
     with pytest.raises(ValueError, match=f"{broken} is damaged"):
         publication._read_delivery(broken)
-    (newer_binding,) = session.attempt_tracking_records(experiment, BINDING_FILE, "newer")
+    newer_binding = loser("newer")
     name = f"attempt-{read_record(newer_binding)['attempt_id']}"
     selected = session.delivery_record_path(experiment, "newer", name)
     write_record(selected, {**read_record(selected), "state": "pending"})
     uploads.clear()
-    assert publication.sync_tracking(experiment, "newer") == {"pending": 0, "delivered": 3}
+    assert publication.sync_tracking(experiment, "newer") == {"pending": 0, "delivered": 5}
     assert [request["name"] for request in uploads] == [name]
     assert read_record(selected)["state"] == "delivered"
     assert read_record(broken)["state"] == "garbage"
@@ -890,7 +902,7 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     uploads.clear()
 
     reopened = Experiment.model_validate(config)
-    assert publication.sync_tracking(reopened, "newer") == {"pending": 0, "delivered": 3}
+    assert publication.sync_tracking(reopened, "newer") == {"pending": 0, "delivered": 5}
     assert [request["binding"]["generation_id"] for request in uploads] == ["newer"]
 
     orphan = session.attempt_tracking_dir(_experiment_dir(experiment), "newer", "orphan")
@@ -898,7 +910,7 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     pending = orphan / session.PENDING_ATTEMPT_BINDING_FILE
     pending.write_text("{}", encoding="utf-8")
     counts = publication.delivery_counts(reopened, "newer")
-    assert (counts.pending, counts.delivered) == (1, 3)
+    assert (counts.pending, counts.delivered) == (1, 5)
     with pytest.raises(TrackingSyncRefusedError, match=f"{pending} is damaged"):
         publication.sync_tracking(reopened, "newer")
     assert pending.read_text(encoding="utf-8") == "{}"

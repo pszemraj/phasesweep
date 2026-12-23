@@ -93,6 +93,8 @@ def _shown(uploads: list[JsonObject]) -> dict[str, _Run]:
         run.tags.update(tags)
         if not upload.get("historical"):
             run.artifacts.add(upload["name"])
+            if upload["name"].startswith("attempt-") and "phasesweep.winner" not in tags:
+                run.tags.pop("phasesweep.winner", None)
     return dict(runs)
 
 
@@ -468,3 +470,37 @@ def test_a_parents_later_gate_never_fails_the_run_its_child_still_selects(
     assert {
         upload["finish"] for upload in uploads if upload["binding"]["run_id"] == f"run-{taken}"
     } <= {"FINISHED", None}
+
+
+def test_the_winner_tag_leaves_the_run_a_childs_former_study_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate that moves the parent's winner gives the child another study, and only the run that study selects keeps the child's winner tag; removing the gate moves the tag back. Each move sends the former run one record, without changing its objective."""
+    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=0.0)
+    first, _ = _published(chain)
+    gated = chain.model_dump(mode="json", exclude_unset=True)
+    parent = gated["phases"][0]
+    parent["gates"] = [*parent.get("gates", []), {"type": "required_file", "path": "report.txt"}]
+    for trained in _experiment_dir(chain).glob("depth/trial_*"):
+        if str(first["depth"].attempt_id) not in trained.name:
+            (trained / "report.txt").touch()
+
+    def tagged(winners: dict[str, Winner]) -> bool:
+        """Say whether the runs that show the winner tag are exactly the winners'."""
+        return {
+            run for run, shown in _shown(uploads).items() if "phasesweep.winner" in shown.tags
+        } == {f"run-{winner.attempt_id}" for winner in winners.values()}
+
+    assert tagged(first)
+    moved, _ = _published(Experiment.model_validate(gated))
+    assert moved["depth"].attempt_id != first["depth"].attempt_id
+    assert moved["rate"].attempt_id != first["rate"].attempt_id
+    assert tagged(moved)
+    back, _ = _published(chain)
+    assert back["rate"].attempt_id == first["rate"].attempt_id
+    assert tagged(back)
+    assert set(_objectives(uploads, first["rate"].attempt_id)) == {0.0}
+    sent = len(uploads)
+    _published(chain)
+    assert publication.sync_tracking(chain)["pending"] == 0
+    assert len(uploads) == sent
