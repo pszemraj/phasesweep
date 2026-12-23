@@ -19,6 +19,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import StudyFingerprintMismatchError, StudySchemaMismatchError
 from phasesweep.engine.fingerprints import _same_value, reading_settings, recorded_reading
 from phasesweep.engine.inherited_measurement import InheritedMeasurement, measured_inheritance
+from phasesweep.engine.launch_environment import _trainer_finished, _validate_environment_cohort
 from phasesweep.engine.optuna import (
     TakenFrom,
     _study_phase,
@@ -51,9 +52,7 @@ from phasesweep.engine.study_policy import (
     _record_recovery_boundary,
     _retire_partial_decision,
     _standing_abort,
-    _trainer_finished,
     _trials_before_undrawn,
-    _validate_environment_cohort,
 )
 from phasesweep.engine.trial import EnvironmentIdentity
 from phasesweep.runtime.json import JsonObject, canonical_json_sha256, strict_json_loads

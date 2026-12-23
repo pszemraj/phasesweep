@@ -439,6 +439,15 @@ def draws_whole_groups(phase: Phase) -> bool:
     return phase.sampler.type == "random" and phase.repeats is not None
 
 
+def retries_failures(phase: Phase) -> bool:
+    """Say whether a raised target can rerun a failed trial of a phase in its directory.
+
+    :param Phase phase: The phase.
+    :return bool: ``True`` for a fixed configuration, a grid and seeded random with ``repeats``.
+    """
+    return not phase_draws(phase) or phase.sampler.type == "grid" or draws_whole_groups(phase)
+
+
 def conditional_retries(phase: Phase, target: int, remaining: int) -> int:
     """Bound the retries that failures could add by the unspent budget and the failure streak limit.
 

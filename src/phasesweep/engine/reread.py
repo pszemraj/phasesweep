@@ -68,6 +68,13 @@ from phasesweep.engine.fingerprints import (
     study_recorded_root,
 )
 from phasesweep.engine.inherited_measurement import PER_TRIAL_STAND_INS
+from phasesweep.engine.launch_environment import (
+    _environment_difference,
+    _recorded_environment_step,
+    _trainer_failed,
+    _trainer_finished,
+    _validate_environment_cohort,
+)
 from phasesweep.engine.optuna import (
     _counted_outcome,
     _distribution,
@@ -112,20 +119,15 @@ from phasesweep.engine.study_policy import (
     _abort_decision,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
-    _environment_difference,
     _failed_draws,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
     _record_accepted_partial_decision,
     _record_recovery_boundary,
-    _recorded_environment_step,
     _recorded_outcome_sequence,
     _retire_partial_decision,
     _scheduled_reruns,
     _standing_abort,
-    _trainer_failed,
-    _trainer_finished,
-    _validate_environment_cohort,
 )
 from phasesweep.engine.trial import (
     EnvironmentIdentity,

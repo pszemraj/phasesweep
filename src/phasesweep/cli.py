@@ -51,6 +51,7 @@ from phasesweep.engine.code_state import (
 )
 from phasesweep.engine.errors import ArtifactRootConflictError
 from phasesweep.engine.evidence import pruned_trials_note
+from phasesweep.engine.launch_environment import _require_launch_target
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import (
     BUSY_PROBE_ERRORS,
@@ -78,7 +79,6 @@ from phasesweep.engine.status_refusals import (
     PhaseRefusal,
     unpublished_winner_step,
 )
-from phasesweep.engine.study_policy import _require_launch_target
 from phasesweep.errors import (
     STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,

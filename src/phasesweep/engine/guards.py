@@ -97,7 +97,7 @@ def _preflight_existing_studies(
         trainer-environment cohort; see
         :func:`phasesweep.engine.study_policy._reached_study_refusals` for the order.
     :raises PhaseSweepError: A reached phase that needs new trials could not start them
-        (see :func:`phasesweep.engine.study_policy._launch_preflight`), or multiple studies
+        (see :func:`phasesweep.engine.launch_environment._launch_preflight`), or multiple studies
         failed preflight for mixed expected reasons not covered by a more specific common
         exception type.
     :raises RuntimeError: Multiple studies failed and at least one error is an

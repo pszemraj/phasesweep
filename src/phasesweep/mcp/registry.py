@@ -25,6 +25,7 @@ from phasesweep.config.io import (
 )
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import LaunchEnvironmentError
+from phasesweep.engine.launch_environment import _require_launch_target
 from phasesweep.engine.locking import (
     BUSY_PROBE_ERRORS,
     BUSY_PROBE_FAILED,
@@ -32,7 +33,6 @@ from phasesweep.engine.locking import (
     unwritable_launch_directory,
 )
 from phasesweep.engine.paths import _artifact_root_identity
-from phasesweep.engine.study_policy import _require_launch_target
 from phasesweep.errors import PhaseSweepError, operator_step
 from phasesweep.mcp.errors import (
     LAUNCH_LOCK_BUSY,

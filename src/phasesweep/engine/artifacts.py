@@ -15,6 +15,7 @@ import yaml
 import phasesweep.engine.paths as path_ops
 from phasesweep.config.models import Experiment
 from phasesweep.engine.fingerprints import capped_listing
+from phasesweep.engine.launch_environment import _environment_entries
 from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named, taken_rows
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
@@ -28,7 +29,6 @@ from phasesweep.engine.state import (
     Winner,
     _trial_attempt_dir,
 )
-from phasesweep.engine.study_policy import _environment_entries
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import (
     PhaseSweepError,

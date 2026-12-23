@@ -23,10 +23,8 @@ from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
+from phasesweep.engine.launch_environment import _launch_preflight
 from phasesweep.engine.paths import _artifact_root_binding_path
-from phasesweep.engine.study_policy import (
-    _launch_preflight,
-)
 from phasesweep.engine.trial import (
     UnsetListedNames,
     _environment_identity,

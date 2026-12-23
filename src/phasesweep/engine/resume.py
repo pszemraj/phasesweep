@@ -14,7 +14,6 @@ import phasesweep.engine.evidence as evidence_ops
 import phasesweep.engine.fingerprints as fingerprint_ops
 import phasesweep.engine.paths as path_ops
 import phasesweep.engine.publication as publication_ops
-import phasesweep.engine.study_policy as study_policy_ops
 from phasesweep.config.composition import winner_overrides
 from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
@@ -30,6 +29,7 @@ from phasesweep.engine.errors import (
     phase_timeout,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
+from phasesweep.engine.launch_environment import _launch_preflight
 from phasesweep.engine.optuna import (
     _measured_trial_count,
     study_named,
@@ -383,16 +383,14 @@ def _preflight_missing_reached_phase_environments(
     :param str | None from_phase: Optional first phase this invocation can execute.
     :raises LaunchEnvironmentError: A missing reached phase has an invalid launch environment, a
         missing trainer directory or a trial program its trainer cannot find; see
-        :func:`phasesweep.engine.study_policy._launch_preflight`.
+        :func:`phasesweep.engine.launch_environment._launch_preflight`.
     """
     recorded = [study for studies in existing_studies.values() for study in studies]
     for _index, phase in experiment.phases_from(from_phase):
         if phase.name not in existing_studies:
             # Checked even if its parent's winner could fill every draw, which is known only once
             # the phases ahead have their winners.
-            study_policy_ops._launch_preflight(
-                experiment, phase.name, None, later=(), recorded=recorded
-            )
+            _launch_preflight(experiment, phase.name, None, later=(), recorded=recorded)
 
 
 def _preflight_reached_fingerprint(

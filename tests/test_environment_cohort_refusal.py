@@ -28,17 +28,17 @@ from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
+from phasesweep.engine.launch_environment import (
+    _environment_cohort_remediation,
+    _EnvironmentChange,
+    _validate_environment_cohort,
+)
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
-)
-from phasesweep.engine.study_policy import (
-    _environment_cohort_remediation,
-    _EnvironmentChange,
-    _validate_environment_cohort,
 )
 from phasesweep.engine.trial import (
     EnvironmentIdentity,

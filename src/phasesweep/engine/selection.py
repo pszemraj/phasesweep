@@ -38,6 +38,7 @@ from phasesweep.engine.evidence import (
 )
 from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.inherited_measurement import measured_inheritance
+from phasesweep.engine.launch_environment import _trainer_finished
 from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
 from phasesweep.engine.optuna import (
     _draw_positions,
@@ -98,7 +99,6 @@ from phasesweep.engine.study_policy import (
     _recovery_action,
     _recovery_advice,
     _standing_abort,
-    _trainer_finished,
     _tripped_streak,
 )
 from phasesweep.engine.trial_dirs import (

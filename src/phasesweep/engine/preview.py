@@ -19,6 +19,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
     conditional_retries,
+    retries_failures,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
 from phasesweep.engine.artifact_roots import (
@@ -49,6 +50,7 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.growth import describe_gains
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
 from phasesweep.engine.inherited_measurement import InheritedMeasurement
+from phasesweep.engine.launch_environment import _launch_preflight, same_cohort, warn_unset_listed
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
 from phasesweep.engine.optuna import (
     _phase_namespace,
@@ -76,15 +78,11 @@ from phasesweep.engine.state import (
     _trainer_seconds,
 )
 from phasesweep.engine.study_policy import (
-    _launch_preflight,
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
-    _retries_failures,
     _validate_study_direction,
-    same_cohort,
     validate_adopted_environment,
-    warn_unset_listed,
 )
 from phasesweep.engine.taking import drawable_inheritance, lent_attempts
 from phasesweep.engine.trial import _environment_identity
@@ -727,7 +725,7 @@ def _preview_adoption(
             low, high_or_unknown = 0, plan.launches[1]
         elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
             low = plan.launches[0]
-            high_or_unknown = None if _retries_failures(phase) else low
+            high_or_unknown = None if retries_failures(phase) else low
     for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
         if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
             continue

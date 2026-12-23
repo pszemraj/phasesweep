@@ -54,6 +54,7 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
 )
 from phasesweep.engine.generation import InvocationGeneration
+from phasesweep.engine.launch_environment import _launch_preflight, warn_unset_listed
 from phasesweep.engine.ledger import (
     ClaimedLedger,
     open_phase_study,
@@ -125,7 +126,6 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
-    _launch_preflight,
     _load_phase_policy_state,
     _next_consecutive_failures,
     _pending_rerun_count,
@@ -143,7 +143,6 @@ from phasesweep.engine.study_policy import (
     _validate_recorded_adoption_target,
     _validate_study_direction,
     _validate_study_schema,
-    warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts, log_takes, take_winner
 from phasesweep.engine.trial import (
