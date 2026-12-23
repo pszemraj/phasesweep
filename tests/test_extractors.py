@@ -36,7 +36,7 @@ from tests.conftest import make_experiment, make_trial_context
 
 
 @pytest.mark.parametrize("reader", ["mlflow-summary", "wandb-summary", "wandb-position"])
-def test_tracker_cache_failure_keeps_its_directory_and_repair_step(
+def test_tracker_cache_failure_names_its_directory_and_cause(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -45,7 +45,7 @@ def test_tracker_cache_failure_keeps_its_directory_and_repair_step(
     """Summary reads preserve the unsent failure; advisory reads warn without losing the score."""
     from phasesweep.evidence.evaluation import _capture_mlflow, locate_objective_position
     from phasesweep.runtime import remote_worker
-    from phasesweep.runtime.remote_worker import WORKER_CACHE_STEP, WorkerPreparationError
+    from phasesweep.runtime.remote_worker import WorkerPreparationError
     from tests.tracking_helpers import bind_mlflow_attempt
 
     source = WandbExtractor(type="wandb", entity="e", project="p", metric_key="loss")
@@ -69,7 +69,6 @@ def test_tracker_cache_failure_keeps_its_directory_and_repair_step(
         message = caplog.text
         assert provenance["source"]["evaluation"]["progress"]["value"] is None
         assert "objective position not recorded" in message
-        assert WORKER_CACHE_STEP in message
     else:
         with pytest.raises(WorkerPreparationError) as caught:
             if reader == "mlflow-summary":
@@ -77,11 +76,10 @@ def test_tracker_cache_failure_keeps_its_directory_and_repair_step(
             else:
                 run_extractor(ctx, source)
         message = str(caught.value)
-        assert caught.value.remediation == WORKER_CACHE_STEP
     backend = reader.split("-", 1)[0]
     assert str(remote_worker.worker_cache_directory(backend)) in message
     assert "[Errno 28] No space left on device" in message
-    assert "Tracker request was not sent" in message
+    assert "nothing was sent" in message
 
 
 def _wandb_poll(**kwargs):
@@ -608,8 +606,8 @@ def test_wandb_supervision_bounds_blocked_sdk_and_descendants(wandb_worker_sdk, 
         (None, "loss", "PHASESWEEP_TRIAL_DIR"),
         ('{"m": {"score": 1}}', "m.loss", "'m' has 'score'"),
         ('{"loss": NaN}', "loss", "not a finite number"),
-        ('{"loss": "1.25"}', "loss", "(str) is not a number"),
-        ('{"loss": true}', "loss", "(bool) is not a number"),
+        ('{"loss": "1.25"}', "loss", "'loss' is not a number (str)."),
+        ('{"loss": true}', "loss", "'loss' is not a number (bool)."),
     ],
 )
 def test_json_extractor_reports_missing_or_nonnumeric_values(tmp_path, content, key, diagnostic):

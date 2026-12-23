@@ -1001,7 +1001,7 @@ def test_latest_run_and_visibility_follow_the_launch_root(
         root.symlink_to(replacement, target_is_directory=True)
         handle = store.get(run_id)
         assert handle is not None
-        with pytest.raises(ValueError, match="Restore the original workdir") as refused:
+        with pytest.raises(ValueError, match="instead of its launch artifact root") as refused:
             store.load_config_snapshot(handle)
         assert str(original) in str(refused.value) and str(replacement) in str(refused.value)
     else:
@@ -1353,7 +1353,8 @@ def test_experiment_id_reads_and_launch_refuse_a_journal_that_cannot_be_reached(
     assert "write access" not in str(launched.content)
     assert str(tmp_path) not in str(launched.content)
     assert not spawned
-    with pytest.raises(PhaseSweepError, match="Cannot use storage ledger"):
+    unreachable = "Cannot use storage ledger" if path == "link" else "Journal .* is missing"
+    with pytest.raises(PhaseSweepError, match=unreachable):
         capture_result_snapshot(experiment)
     stage_live_run(store, "srv-live", config, "srv")
     with pytest.raises(RunPersistentStateUnavailableError):

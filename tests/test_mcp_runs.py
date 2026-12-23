@@ -119,10 +119,10 @@ def test_free_launch_lease_cannot_override_missing_handle_with_runner_log(
 @pytest.mark.parametrize(
     ("marker_text", "match"),
     [
-        ("not json\n", "format marker .* is malformed"),
+        ("not json\n", "format marker .* is damaged"),
         (
             json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION, "unexpected": True}),
-            "format marker .* is malformed",
+            "format marker .* is damaged",
         ),
         (
             '{"schema_version": 0}\n',
@@ -134,9 +134,9 @@ def test_free_launch_lease_cannot_override_missing_handle_with_runner_log(
             f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
         # A missing or non-integer version is damage to restore, never another format.
-        ('{"schema_version": true}\n', "format marker .* is malformed"),
-        ('{"schema_version": "x"}\n', "format marker .* is malformed"),
-        ("{}\n", "format marker .* is malformed"),
+        ('{"schema_version": true}\n', "format marker .* is damaged"),
+        ('{"schema_version": "x"}\n', "format marker .* is damaged"),
+        ("{}\n", "format marker .* is damaged"),
     ],
 )
 def test_run_store_rejects_invalid_format_marker_without_mutation(
@@ -153,7 +153,7 @@ def test_run_store_rejects_invalid_format_marker_without_mutation(
     # A malformed marker is damage to restore; another format is a format refusal.
     with pytest.raises((mcp_runs.DamagedStateError, ValueError), match=match) as caught:
         RunStore(state_dir)
-    damaged = "is malformed" in match
+    damaged = "is damaged" in match
     assert isinstance(caught.value, mcp_runs.DamagedStateError) is damaged
     assert isinstance(caught.value, mcp_runs.UnsupportedStateFormatError) is not damaged
 

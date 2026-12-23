@@ -144,6 +144,7 @@ def ends_like_minted_run_id(value: str) -> bool:
 FRESH_STATE_DIR_STEP = "Point the catalog's `state_dir` at a new directory."
 _STATE_FORMAT_MARKER_NAME = ".phasesweep-format.json"
 _STATE_FORMAT_MARKER_PAYLOAD = {"schema_version": MCP_STATE_FORMAT_VERSION}
+_UNMARKED_RUNS = "it holds runs but no format marker"
 
 
 @dataclass(frozen=True)
@@ -428,7 +429,7 @@ class RunStore:
         if not fresh:
             self._require_current_marker()
         elif self._has_durable_state_evidence():
-            raise UnsupportedStateFormatError(state_dir, "durable run data has no format marker")
+            raise UnsupportedStateFormatError(state_dir, _UNMARKED_RUNS)
         for directory in (state_dir, self._runs_dir, self._logs_dir):
             ensure_private_dir(directory)
         if fresh:
@@ -454,9 +455,7 @@ class RunStore:
             os.lstat(self._format_marker_path)
         except (FileNotFoundError, NotADirectoryError):
             if self._has_durable_state_evidence():
-                raise UnsupportedStateFormatError(
-                    state_dir, "durable run data has no format marker"
-                ) from None
+                raise UnsupportedStateFormatError(state_dir, _UNMARKED_RUNS) from None
             # A missing state directory already says its subdirectories are missing.
             layout = (self._runs_dir, self._logs_dir) if state_dir.is_dir() else (state_dir,)
             missing = [str(path) for path in layout if not path.is_dir()]
@@ -475,8 +474,7 @@ class RunStore:
         if missing:
             raise DamagedStateError(
                 f"MCP state directory {state_dir} has its format marker but is missing "
-                f"{', '.join(missing)}.",
-                remediation="restore the state directory from a backup",
+                f"{', '.join(missing)}."
             )
         self._require_current_marker()
 
@@ -491,8 +489,7 @@ class RunStore:
             raw = marker.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             raise DamagedStateError(
-                f"MCP state format marker {marker} cannot be read: {exc}.",
-                remediation="restore the marker and this account's access to it",
+                f"MCP state format marker {marker} cannot be read: {exc}."
             ) from exc
         try:
             payload = versioned_object(
@@ -503,10 +500,7 @@ class RunStore:
         except ValueError:
             payload = None
         if payload != _STATE_FORMAT_MARKER_PAYLOAD:
-            raise DamagedStateError(
-                f"MCP state format marker {marker} is malformed.",
-                remediation="restore the marker from a backup of the state directory",
-            )
+            raise DamagedStateError(f"MCP state format marker {marker} is damaged.")
 
     def _has_durable_state_evidence(self) -> bool:
         """Return whether the layout holds any run or log entry.
@@ -627,8 +621,7 @@ class RunStore:
         if not handle_in_tree(handle, root):
             raise ValueError(
                 f"the run's config resolves to {root} instead of its launch artifact root "
-                f"{handle.artifact_root}. Restore the original workdir or experiment symlink "
-                "before recovery"
+                f"{handle.artifact_root}"
             )
         return experiment
 

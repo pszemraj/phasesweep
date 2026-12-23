@@ -232,15 +232,15 @@ def test_check_catalog_refuses_pre_cutover_state_cleanly(tmp_path: Path) -> None
 
     report = check_catalog(catalog)
     assert not report.ok
-    assert "durable run data has no format marker" in (report.state_dir_error or "")
+    assert "it holds runs but no format marker" in (report.state_dir_error or "")
     assert report.state_dir_suggestion == FRESH_STATE_DIR_STEP
-    with pytest.raises(CatalogError, match="durable run data has no format marker"):
+    with pytest.raises(CatalogError, match="it holds runs but no format marker"):
         Registry.load(catalog)
 
     result = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
 
     assert result.exit_code == 2
-    assert "durable run data has no format marker" in result.output
+    assert "it holds runs but no format marker" in result.output
     assert f"\nfix: {FRESH_STATE_DIR_STEP}" in result.output
     assert "directory path this user can write" not in result.output
 
