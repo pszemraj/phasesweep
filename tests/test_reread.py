@@ -49,6 +49,7 @@ from phasesweep.evidence.evaluation import GateResult, TrialContext
 from phasesweep.evidence.models import (
     Gate,
     JsonEnvelopeExtractor,
+    JsonScalarBoundGate,
     LogRegexExtractor,
     RequiredFileGate,
     Sha256Gate,
@@ -304,6 +305,45 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
 
 
 @pytest.mark.integration
+def test_a_retry_that_scored_keeps_its_cell_from_the_nan_it_replaced(tmp_path: Path) -> None:
+    """One configuration diverges to NaN with exit code 0, and its retry scores best. A new gate that rejects only another configuration keeps that score as the winner."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out")
+        ap.add_argument("--x", type=int)
+        args, _ = ap.parse_known_args()
+        diverged = Path(__file__).with_name("diverged")
+        loss = float(args.x)
+        if args.x == 1 and not diverged.exists():
+            diverged.touch()
+            loss = float("nan")
+        Path(args.out).write_text(json.dumps({"loss": loss, "size": args.x}))
+        """,
+    )
+
+    def experiment(*gates: Gate) -> Experiment:
+        cells = CategoricalParam(type="categorical", choices=[1, 2, 3])
+        phase = Phase(
+            name="p",
+            n_trials=4,
+            sampler=Sampler(type="grid"),
+            search_space={"x": cells},
+            gates=list(gates),
+        )
+        return _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
+
+    first = run_experiment(experiment())["p"]
+    bound = JsonScalarBoundGate(type="json_scalar_bound", path="r.json", key="size", max=2)
+
+    again = run_experiment(experiment(bound))["p"]
+
+    assert (again.attempt_id, again.params) == (first.attempt_id, {"x": 1})
+
+
 def test_cmaes_topup_relearns_from_the_reread_values(tmp_path: Path) -> None:
     """A direction change replays all retained CMA-ES batches before the next draw."""
     trainer, launches = _counting_trainer(tmp_path)

@@ -443,7 +443,7 @@ def test_unreadable_trial_data_previews_a_fresh_phase_and_says_so(
     assert plan_warnings(caplog)[0].startswith(_LEDGER_REFUSED)
     assert plan_lines(caplog) == [
         "a  would launch 2 trials",
-        "a  study: t::a",
+        f"a  study: {study_name(experiment, 'a')}",
         _UNREADABLE.format(name="a"),
         "b  would launch 2 trials",
         "b  study: t::b",
@@ -601,6 +601,27 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
     assert count_launches(launches) - before == launched
     assert most is not None
     assert launched <= most <= 2
+
+
+@pytest.mark.integration
+def test_the_dry_run_bound_counts_the_first_retry_of_a_draw_beside_a_kept_failed_retry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One kept configuration crashed twice, and its retry holds the grid's spare trial. If the only launch crashes, its own first retry comes before that second one, so the bound allows for it."""
+    trainer, launches = write_xy_trainer(tmp_path, fail_y=2)
+    cells: JsonObject = {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}}
+    child: JsonObject = {"n_trials": 5, "search_space": cells}
+    run_experiment(parent_child_experiment(tmp_path, trainer, child=child))
+    before = count_launches(launches)
+    write_xy_trainer(tmp_path, fail_y=0)
+    gate: JsonObject = {"gates": [{"type": "required_file", "path": "r.json"}]}
+    edited = parent_child_experiment(tmp_path, trainer, child={**child, **gate})
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(edited, dry_run=True)
+    run_experiment(edited)
+
+    assert count_launches(launches) - before == most_launches(caplog, "c") == 2
 
 
 @pytest.mark.integration

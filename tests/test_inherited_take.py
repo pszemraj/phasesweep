@@ -56,6 +56,7 @@ from tests.conftest import (
     run_log_text,
     write_counting_trainer,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.conftest import parent_child_experiment as _experiment
@@ -590,6 +591,25 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     assert ("take 1 from a parent's winner" in plan_total(caplog)) == ("and take 1" in verdict)
 
 
+def test_a_dry_run_of_a_new_sweep_counts_a_child_whose_only_cell_is_taken(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A child grid holds only the configuration it inherits, so it takes its parent's winner and launches nothing. A dry run before the first run says so instead of finding the child without a result."""
+    trainer, launches = _trainer(tmp_path)
+    only: JsonObject = {
+        "n_trials": 1,
+        "search_space": {"y": {"type": "categorical", "choices": [0]}},
+    }
+    experiment = _experiment(tmp_path, trainer, child=only)
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(experiment, dry_run=True)
+
+    assert "c  would take 1 trial from p's winner and launch none" in plan_lines(caplog)
+    run_experiment(experiment)
+    assert count_launches(launches) == 3
+
+
 @pytest.mark.parametrize(
     ("baseline", "draw"),
     [
@@ -779,9 +799,37 @@ def test_a_grid_grown_to_its_start_takes_that_cell_under_a_changed_metric(
 
     run_experiment(experiment("loss2", [1, 2, 0]), dry_run=True)
 
-    assert "c  would take 1 trial from p's winner and launch none" in plan_lines(caplog)
+    assert "c  would take 1 trial from p's winner and launch none (2 already finished)" in (
+        plan_lines(caplog)
+    )
     run_experiment(experiment("loss2", [1, 2, 0]))
     assert count_launches(launches) == 3
+
+
+def test_a_dry_run_judges_a_take_by_the_environment_the_phase_trained_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every trial ran under one value of a tracked variable, and a new metric is then read from a shell with another. Nothing trains, so the run refuses nothing and the child takes its parent's re-read winner; the dry run says what the take depends on and refuses nothing either."""
+    trainer, launches = _trainer(tmp_path)
+    parent: JsonObject = {"search_space": {}, "fixed_overrides": {"x": 2}, "n_trials": 1}
+
+    def experiment(key: str) -> Experiment:
+        tracked = ExecutionContext(inherit_env=["TAKE_PROBE"])
+        return _experiment(tmp_path, trainer, key=key, parent=parent, execution=tracked)
+
+    monkeypatch.setenv("TAKE_PROBE", "a")
+    run_experiment(experiment("loss"))
+    monkeypatch.setenv("TAKE_PROBE", "b")
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(experiment("loss2"), dry_run=True)
+    run_experiment(experiment("loss2"))
+
+    assert (
+        "c  a draw at y=0 would take p's winner instead of training it, "
+        "if it ran under this trainer environment"
+    ) in plan_lines(caplog)
+    assert count_launches(launches) == 1 + 1
 
 
 def test_a_dry_run_promises_no_take_from_a_parent_measured_in_another_environment(
@@ -1136,7 +1184,7 @@ def test_a_dry_run_carries_a_known_take_into_the_next_phase(
 def test_a_dry_run_leaves_a_phase_open_whose_crash_an_inserted_parent_replaces(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The middle phase crashed at the base value, and a parent that trains exactly that configuration is inserted before it. The run takes the parent's result there, which changes the middle phase's winner and so what the last phase trains, and the dry run does not call either settled."""
+    """The middle phase crashed at the base value, and a parent that trains exactly that configuration is inserted before it. The run takes the parent's result there, which changes the middle phase's winner and so what the last phase trains, and the dry run counts the take and leaves the last phase open."""
     trainer, launches = _trainer(tmp_path, fail_y=0)
     base: JsonObject = {"x": 2, "y": 0, "z": 0}
     parent: JsonObject = {"search_space": {}, "fixed_overrides": {"x": 2}, "n_trials": 1}
@@ -1160,7 +1208,7 @@ def test_a_dry_run_leaves_a_phase_open_whose_crash_an_inserted_parent_replaces(
         run_experiment(edited, dry_run=True)
 
     lines = plan_lines(caplog)
-    assert "c  a draw at y=0 would take p's winner instead of training it" in lines
+    assert "c  would take 1 trial from p's winner and launch none (1 already finished)" in lines
     assert "g  launch count unresolved" in lines
     assert run_experiment(edited)["c"].params == {"y": 0}
     assert count_launches(launches) - before == 2
@@ -1340,6 +1388,27 @@ def test_a_childs_own_crash_does_not_keep_it_from_its_parents_result(tmp_path: P
 
     assert winner.attempt_id == parent.attempt_id
     assert count_launches(launches) == 3 + 2
+
+
+def test_a_childs_own_nan_does_not_keep_it_from_its_parents_result(tmp_path: Path) -> None:
+    """The child's gate made it train its starting cell itself, and that trial diverged to NaN with exit code 0. Without the gate the child takes the parent's result there and selects it."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        loss = float("nan") if launch > 1 and args.y == 0 else args.y
+        out.write_text(json.dumps({"loss": loss}))
+        """,
+    )
+    one_cell: JsonObject = {"search_space": {"x": {"type": "categorical", "choices": [2]}}}
+    parent: JsonObject = {**one_cell, "n_trials": 1}
+    lent = run_experiment(_experiment(tmp_path, trainer, parent=parent, parent_only=True))["p"]
+    gated = _experiment(tmp_path, trainer, parent=parent, child={"gates": [_FILE]})
+    assert run_experiment(gated)["c"].params == {"y": 1}
+
+    winner = run_experiment(_experiment(tmp_path, trainer, parent=parent))["c"]
+
+    assert winner.attempt_id == lent.attempt_id
+    assert count_launches(launches) == 1 + 2
 
 
 @pytest.mark.parametrize("crashed", [1, 2])

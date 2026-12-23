@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import optuna
@@ -9,9 +10,14 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment
-from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialTargetRefusedError
+from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
+    StudyFingerprintMismatchError,
+    TrialTargetRefusedError,
+)
 from phasesweep.engine.ledger import _resolve_storage, studies_of_phase
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_DIR_ATTR
+from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     announce_start,
@@ -28,6 +34,7 @@ from tests.conftest import (
     write_launching_trainer,
     write_xy_trainer,
 )
+from tests.plan_helpers import plan_lines
 
 pytestmark = pytest.mark.integration
 
@@ -61,6 +68,70 @@ def test_a_running_launch_beside_a_take_reads_as_running(tmp_path: Path) -> None
     assert "would launch 1 trial, 1 of them a rerun (1 already finished)" in preview.output
     for result in (*shown, preview):
         assert "evidence directory" not in result.output
+
+
+def test_a_take_due_after_the_first_launch_is_taken(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A run stops in the first launch of the child's repeat groups, and its grid then gains the cell its parent measured. The groups it had started train first, and the run still takes the parent's two members, as the dry run says."""
+    repeats: JsonObject = {"repeats": {"key": "seed", "values": [1, 2]}}
+
+    def experiment(trainer: Path, *cells: int) -> Experiment:
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**repeats, "n_trials": 6},
+            child={
+                **repeats,
+                "n_trials": 2 * len(cells),
+                "search_space": {"y": {"type": "categorical", "choices": [*cells]}},
+            },
+        )
+
+    trainer, launches = write_xy_trainer(tmp_path, hold_y=1.0)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment(trainer, 1))
+    with held_run(tmp_path, config):
+        pass
+    before = count_launches(launches)
+    grown = experiment(trainer, 1, 2, 0)
+
+    with caplog.at_level(logging.INFO):
+        run_experiment(grown, dry_run=True)
+    winners = run_experiment(grown)
+
+    assert "c  would launch 4 trials, 1 of them a rerun, and take 2 from p's winner" in plan_lines(
+        caplog
+    )
+    assert count_launches(launches) - before == 4
+    assert winners["c"].params == {"y": 0}
+
+
+def test_a_dry_run_refuses_a_standing_abort_beside_a_take_to_come(tmp_path: Path) -> None:
+    """The child stopped at its failure limit, and a new metric makes its parent's winner a take to come. The abort still stands, so the dry run refuses as the run does."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    broken = trainer.read_text().replace("args.y == None", "args.y > 0")
+    child: JsonObject = {
+        "n_trials": 5,
+        "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3, 4]}},
+        "max_consecutive_failures": 3,
+    }
+    parent: JsonObject = {"search_space": {}, "fixed_overrides": {"x": 2}, "n_trials": 1}
+
+    def experiment(key: str, *, parent_only: bool = False) -> Experiment:
+        return parent_child_experiment(
+            tmp_path, trainer, parent=parent, child=child, key=key, parent_only=parent_only
+        )
+
+    run_experiment(experiment("loss", parent_only=True))
+    trainer.write_text(broken)
+    with pytest.raises(PhaseSweepError, match="reached max_consecutive_failures"):
+        run_experiment(experiment("loss"))
+    before = count_launches(launches)
+
+    for dry_run in (True, False):
+        with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
+            run_experiment(experiment("loss2"), dry_run=dry_run)
+    assert count_launches(launches) == before
 
 
 def test_a_refused_environment_adds_no_take_to_the_childs_study(
@@ -97,6 +168,51 @@ def test_a_refused_environment_adds_no_take_to_the_childs_study(
     monkeypatch.setenv("TAKE_PROBE", "child")
     run_experiment(experiment(1, 0))
     assert count_launches(launches) == 3 + 2
+
+
+def test_an_accepted_partial_child_takes_its_parents_result_over_its_own_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The child's gate made it train its parent's configuration itself. That trial crashed, one measured and the phase deadline cut the third, which the config accepts. Without the gate the accepted result replays with the parent's measurement in place of the crash, and wins with it."""
+    started = tmp_path / "started"
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch > 1 and args.y == 0:
+            raise SystemExit(1)
+        if launch == 4:
+            {announce_start(started)}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": args.y}}))
+        """,
+    )
+
+    def experiment(*gates: JsonObject, parent_only: bool = False) -> Experiment:
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={**_ONE_CELL, "n_trials": 1},
+            child={
+                "gates": list(gates),
+                "n_trials": 3,
+                "sampler": {"type": "grid", "seed": None},
+                "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2]}},
+                "timeout_seconds_per_phase": 60.0,
+                "allow_incomplete_on_timeout": True,
+            },
+            parent_only=parent_only,
+        )
+
+    lent = run_experiment(experiment(parent_only=True))["p"]
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=2, started=started)
+    gated = run_experiment(experiment({"type": "required_file", "path": "r.json"}))["c"]
+    assert killed_while_training(cut)
+    assert gated.params != {"y": 0}
+
+    winner = run_experiment(experiment())["c"]
+
+    assert winner.attempt_id == lent.attempt_id
+    assert count_launches(launches) == 4
 
 
 def test_an_accepted_partial_child_keeps_its_parents_configuration_through_every_edit(

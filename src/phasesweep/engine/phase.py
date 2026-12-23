@@ -1473,7 +1473,7 @@ def _run_phase(
                         explain=explain_reruns,
                     )
                     settled_before = _settled_trial_count(study)
-                    batch = launch_batch(experiment, phase, study, others)
+                    batch = launch_batch(experiment, phase, study, others, lending)
                     bounded = batch < remaining
                     with defer_parallel_shutdown_exit(phase.n_jobs):
                         study.optimize(
@@ -1509,9 +1509,11 @@ def _run_phase(
                             others,
                             deadline,
                             generation_id,
+                            lending=lending,
                             launched_under=run.environment_identity,
                         )
-                        if between.total:
+                        log_takes(experiment, phase, study, between.taken)
+                        if between.total or between.taken:
                             _validate_selection_evidence(
                                 experiment, {phase.name: study}, note_pruned=False
                             )

@@ -1,7 +1,7 @@
 """Re-read a phase's kept attempts into the study its current reading settings address.
 
-:func:`walk` gives each of the study's next slots, in the order a run fills them, the oldest
-compatible attempt that trained it; an interrupted attempt is copied as interrupted so the
+:func:`walk` gives each of the study's next slots, in the order a run fills them, the best
+compatible attempt that trained it (:func:`_best_fit`); an interrupted attempt is copied as interrupted so the
 ordinary rerun continues it. Each adopted row is one storage write, so an interruption keeps
 every row written.
 """
@@ -989,7 +989,7 @@ def _best_fit(
 
     One of the same physical draw goes first, then one that trained at the slot's position, so an attempt that fits several draws leaves each to the attempt made for it. The oldest goes first among equals.
 
-    Before all that, a grid cell or fixed configuration takes an attempt whose trainer finished, the phase's own before one its parent lends, so a crash never holds the slot of the retry that replaced it or of the parent's result. A random draw's retry is placed after it instead (:func:`walk`), since the crash spends a trial its groups are sized by.
+    Before all that, a grid cell or fixed configuration takes an attempt whose trainer finished, one with a score first, and the phase's own before one its parent lends, so neither a crash nor a NaN holds the slot of the retry that replaced it or of the parent's result. A random draw's retry is placed after it instead (:func:`walk`), since the crash spends a trial its groups are sized by.
 
     :param Iterable[_Candidate] candidates: Kept attempts that can fill the slot, oldest first.
     :param int at: The slot's draw position.
@@ -1001,6 +1001,7 @@ def _best_fit(
         candidates,
         key=lambda candidate: (
             by_result and not candidate.measured,
+            by_result and candidate.content.state != _COMPLETE,
             candidate.lent,
             draw is not None and candidate.draw != draw,
             candidate.position != at,
@@ -1020,10 +1021,10 @@ def walk(
     through_launches: bool = False,
     replay: _PartialReplay | None = None,
 ) -> Iterator[Adopt | Launch]:
-    """Walk a study's next slots, filling each with the oldest kept attempt that trained it.
+    """Walk a study's next slots, filling each with the best kept attempt that trained it (:func:`_best_fit`).
 
     An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
-    So does a measurement a parent lends, which a grid draws before anything else.
+    So does a measurement a parent lends.
     The unfilled rerun of an interrupted trial holds its trial of the target and the walk goes
     on; every other unfilled slot ends it.
 
@@ -1643,11 +1644,20 @@ def _partial_replay(
             for attempt_id, trial in admitted.items()
             if RERUN_OF_ATTR not in trial.user_attrs
         }
-        # The sibling's take stays with it: this study takes what the parent lends now.
+        # The sibling's take stays with it, and so does its failure at a configuration the parent
+        # lends (:func:`_best_fit`): this study takes what the parent lends now.
+        cells = {key: canonical_json_sha256(trial.params) for key, trial in admitted.items()}
+        trained = {
+            cells[key]
+            for key, trial in admitted.items()
+            if trial.state == _COMPLETE and taken_from(trial) is None
+        }
+        lendable = dict(lent)
         taken = {
-            attempt_id: lent.get(canonical_json_sha256(trial.params))
-            for attempt_id, trial in admitted.items()
+            key: lendable.pop(cells[key], None)
+            for key, trial in admitted.items()
             if taken_from(trial) is not None
+            or (key in counted and cells[key] in lent and cells[key] not in trained)
         }
         required = counted - present - taken.keys()
         lends = sum(candidate is not None for candidate in taken.values())
@@ -1898,9 +1908,13 @@ def adopt_kept_attempts(
 
 
 def launch_batch(
-    experiment: Experiment, phase: Phase, study: optuna.Study, others: Sequence[optuna.Study]
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    others: Sequence[optuna.Study],
+    lending: Lending | None,
 ) -> int:
-    """Bound launches before the next slot a kept attempt could fill.
+    """Bound launches before the next slot a kept attempt or a parent's result could fill.
 
     Launches stop at that slot so adoption runs again; with none, the whole remaining target
     launches. A grid with undrawn cells also stops after its queued reruns and those cells, since
@@ -1910,6 +1924,7 @@ def launch_batch(
     :param Phase phase: Phase whose target applies.
     :param optuna.Study study: The study about to launch trials.
     :param Sequence[optuna.Study] others: The phase's other studies.
+    :param Lending | None lending: The parent's winner whose members the study can take, if any.
     :return int: Maximum launches before checking kept attempts again.
     """
     trials = study.get_trials(deepcopy=False)
@@ -1917,7 +1932,7 @@ def launch_batch(
     if undrawn := _undrawn_cells(phase, trials):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
         remaining = min(remaining, waiting + undrawn)
-    pool, draws = kept_attempts(experiment, phase, study, others)
+    pool, draws = kept_attempts(experiment, phase, study, others, lending)
     if not pool:
         return remaining
     mirror = mirror_study(experiment, phase, study, study_name=study.study_name)

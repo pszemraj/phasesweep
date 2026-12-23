@@ -45,6 +45,7 @@ from phasesweep.engine.reread import (
 )
 from phasesweep.engine.state import (
     FINISHED_TRIAL_STATES,
+    RERUN_OF_ATTR,
     _finished_trials,
     _recorded_identity,
     _trial_interrupted,
@@ -64,7 +65,7 @@ from phasesweep.runtime.terminal import plural
 class AdoptionPlan:
     """What adoption would do to a study, projected without reading evidence or writing."""
 
-    #: Rows taken from an inherited parent's winner before anything else, and that parent.
+    #: Rows taken from an inherited parent's winner anywhere in the run, and that parent.
     taken: int
     lender: str | None
     #: Rows adopted before the first launch, by kind.
@@ -222,7 +223,7 @@ def plan_adoption(
     )
     most_launches = _most_launches(phase, complete, failed)
     return AdoptionPlan(
-        taken=len(complete.adoption.taken),
+        taken=len(complete.whole_run.taken),
         lender=None if lending is None else lending.lender,
         adoption=complete.adoption,
         # A re-read in either projection is pending.
@@ -259,7 +260,8 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     """Bound the launches over every mix of re-read outcomes.
 
     Each re-read that fails can owe its draw a retry, within the trials of the target that the
-    kept ones leave.
+    kept ones leave. A kept retry that crashed leaves its trial too, since a draw that fails later
+    can owe its own retry first.
 
     :param Phase phase: The phase.
     :param _Projection complete: The projection in which every re-read measures.
@@ -270,8 +272,11 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     most = max(complete.launches, failed.launches)
     if complete.partial or not retries_failures(phase):
         return most, max(complete.conditional, failed.conditional)
-    kept = len(_finished_trials(complete.study.get_trials(deepcopy=False))) + sum(
-        _trial_run_state(row) in FINISHED_TRIAL_STATES for row in complete.later
+    rows = [*complete.study.get_trials(deepcopy=False), *complete.later]
+    finished = {row.number: row for row in rows if _trial_run_state(row) in FINISHED_TRIAL_STATES}
+    kept = sum(
+        row.state == _COMPLETE or row.user_attrs.get(RERUN_OF_ATTR) not in finished
+        for row in finished.values()
     )
     owed = min(phase.n_trials - kept, complete.launches + complete.whole_run.rereads)
     most = max(most, owed)
