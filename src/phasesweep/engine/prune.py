@@ -538,9 +538,7 @@ def _read_rows(
                 continue
             found.keep(names.get(trial.number), reason)
             try:
-                for resumable in resumable_directories(
-                    phase.name, numbered, trial, attempts=found.attempts
-                ):
+                for resumable in resumable_directories(numbered, trial, attempts=found.attempts):
                     found.keep(_trial_dir_reference(resumable), reason)
             except PhaseSweepError as exc:
                 found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
@@ -903,7 +901,6 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         for study in studies[name]:
             for trial in study.get_trials(deepcopy=False):
                 rows[name].keep(rows[name].record(trial), "phase omitted from the config")
-    # A child can add a gate on a file its parent never read, then stop selecting the row.
     measurements = _shared_measurements(
         study for readings in studies.values() for study in readings
     )
@@ -1000,24 +997,6 @@ def _keep_linked_directories(
         for entry in experiment_dir.iterdir():
             if entry.is_dir():
                 artifact_paths.setdefault(entry.name, set())
-    # A child can gate a taken row after the take. Follow its gates only in the
-    # directories it reads, including ones a kept link reaches later in the walk.
-    inherited: dict[str, set[ReadPath]] = {}
-    for holder, found in rows.items():
-        for reference in found.rows:
-            if _reference_phase(reference) != holder:
-                inherited.setdefault(reference, set()).update(artifact_paths[holder])
-
-    def readers(directory: Path) -> set[ReadPath]:
-        """Collect the gate paths of every phase that reads a trial directory.
-
-        :param Path directory: A trial directory.
-        :return set[ReadPath]: Its own phase's gate paths, and those of phases that took its trial.
-        """
-        return artifact_paths[directory.parent.name].union(
-            inherited.get(_trial_dir_reference(directory), ())
-        )
-
     for phase_name in artifact_paths:
         if phase_name not in kept:
             recorded = rows.get(phase_name)
@@ -1028,7 +1007,7 @@ def _keep_linked_directories(
                 root = recorded is not None and _trial_dir_reference(directory) in recorded.rows
                 _tree_size(directory, kept_links, trial_root=root)
         for directory in kept[phase_name]:
-            _gate_links(directory, readers(directory), kept_links, inspected_trees)
+            _gate_links(directory, artifact_paths[phase_name], kept_links, inspected_trees)
     reasons: dict[Path, str] = {}
     # In path order, so that the same tree always reports the same link as the reason.
     pending = {path: path for path in sorted(kept_links)}
@@ -1056,7 +1035,9 @@ def _keep_linked_directories(
                 reasons[linked.path] = f"{shown} links into it"
                 links: set[Path] = set()
                 _tree_size(linked.path, links)
-                _gate_links(linked.path, readers(linked.path), links, inspected_trees)
+                _gate_links(
+                    linked.path, artifact_paths[linked.path.parent.name], links, inspected_trees
+                )
                 pending.update((link, link) for link in sorted(links) if link not in pending)
             if location.is_symlink():
                 pending.setdefault(location.parent / location.readlink(), origin)

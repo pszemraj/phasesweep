@@ -1,6 +1,8 @@
 """Take an inherited parent's measured winner for the child draw that would train it again.
 
 A child phase inherits its parent's winner and sweeps another field. The child's draw whose searched keys sit at the values the parent ran at is the exact trainer configuration the parent's winner trained, so the draw takes the winner's measurement instead of launching the trainer. :func:`lent_attempts` matches the winner, and :func:`take_winner` adds its rows before the phase launches anything, each at the draw position whose turn it fills (:data:`phasesweep.engine.state.DRAW_POSITION_ATTR`).
+
+A taken row belongs to the study that took it alone. No other study adopts it and nothing reads it again: a study under changed reading settings takes the parent's winner as the parent then reads it. The parent alone re-reads, retains and retries what the trial left on disk, so the two never disagree.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from phasesweep.engine.errors import StudyFingerprintMismatchError, StudySchemaM
 from phasesweep.engine.fingerprints import _same_value, reading_settings, recorded_reading
 from phasesweep.engine.inherited_measurement import InheritedMeasurement, measured_inheritance
 from phasesweep.engine.optuna import (
+    TakenFrom,
     _draw_positions,
     _study_phase,
     _trial_target,
@@ -38,12 +41,12 @@ from phasesweep.engine.reread import (
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GATES_ATTR,
+    TAKEN_FROM_ATTR,
     TRIAL_OUTCOME_ATTR,
     Winner,
     _finished_trials,
     _parsed_trial_outcome,
     _winning_trials,
-    directory_phase,
 )
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
@@ -56,20 +59,10 @@ from phasesweep.engine.study_policy import (
     same_cohort,
 )
 from phasesweep.engine.trial import EnvironmentIdentity
-from phasesweep.engine.trial_dirs import ProducingAttempt, producing_attempts, taken_label
 from phasesweep.runtime.json import JsonObject, strict_json_loads
 
 #: Loads every study of a phase by name.
 PhaseStudies = Callable[[str], Sequence[optuna.Study]]
-
-
-class LentMember(NamedTuple):
-    """One measured row a parent's winner stands on, as the taking phase reads it."""
-
-    #: The row that launched the attempt, in the study of the phase that trained it.
-    producer: ProducingAttempt
-    #: The parent's row under the taking phase's params and gates.
-    row: optuna.trial.FrozenTrial
 
 
 @dataclass(frozen=True)
@@ -78,10 +71,9 @@ class Lending:
 
     #: The inherited phase whose winner lends them.
     lender: str
-    #: One per repeat member in the parent's order, or the winner alone.
-    members: tuple[LentMember, ...]
-    #: The studies of every phase the members' rows and directories are in.
-    studies: tuple[optuna.Study, ...]
+    #: The parent's rows under the taking phase's params and gates: one per repeat member in the
+    #: parent's order, or the winner alone.
+    members: tuple[optuna.trial.FrozenTrial, ...]
     #: The trainer environment the members ran under, as the phase launches now.
     identity: EnvironmentIdentity
 
@@ -89,7 +81,6 @@ class Lending:
 class Take(NamedTuple):
     """A row a phase's study took from its parent's winner."""
 
-    producer: ProducingAttempt
     #: Finished trials of the study once the row was written.
     finished: int
     number: int
@@ -165,7 +156,7 @@ def lent_attempts(
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
     :param PhaseStudies phase_studies: Loads a phase's studies: a run's storage as it is now, or a dry run's capture.
     :param EnvironmentIdentity identity: The environment the phase's trials launch under.
-    :return Lending | None: The members and the studies that own them, or ``None``.
+    :return Lending | None: The members, or ``None``.
     """
     accepted: list[list[optuna.trial.FrozenTrial]] = []
 
@@ -185,29 +176,19 @@ def lent_attempts(
         return None
     # The judge calls the predicate last and stops at the first winner it accepts.
     (rows,) = accepted
-    # A parent's winner can itself be a row taken from a grandparent, trained in its directory.
-    elsewhere = {name for row in rows if (name := taken_from(found.parent, row)) is not None}
-    studies = (
-        *phase_studies(found.parent),
-        *(other for name in sorted(elsewhere) for other in phase_studies(name)),
-    )
-    producers = producing_attempts(studies, root=_experiment_dir(experiment))
     members = []
     for row, cell in zip(rows, found.cells, strict=True):
-        attempt_id = row.user_attrs[ATTEMPT_ID_ATTR]
-        assert isinstance(attempt_id, str)  # Selection requires it of a winner.
-        producer = producers.get(attempt_id)
         content = _read_under(phase, experiment.phase(found.parent), row, cell)
-        if producer is None or content is None:
+        if content is None:
             return None
-        members.append(LentMember(producer, content))
-    return Lending(found.parent, tuple(members), studies, identity)
+        members.append(content)
+    return Lending(found.parent, tuple(members), identity)
 
 
 def _read_under(
     phase: Phase, parent: Phase, row: optuna.trial.FrozenTrial, cell: JsonObject
 ) -> optuna.trial.FrozenTrial | None:
-    """Return a parent's row as the taking phase reads it: under its own params, with a verdict for each of its gates in its order.
+    """Return a parent's row as the taking phase holds it: under its own params, with a verdict for each of its gates in its order and the trial that trained it.
 
     A row records one verdict per gate of the study that measured it, in that study's order (:func:`phasesweep.engine.fingerprints.recorded_gates`), and every reader pairs them by position. The phase's gates are among the parent's (:func:`phasesweep.engine.inherited_measurement.measured_inheritance`), and the parent's winner passed them all, so the taken row keeps the verdicts of the phase's gates and drops the rest.
 
@@ -219,6 +200,9 @@ def _read_under(
     """
     taken = copy.copy(row)
     taken.params = dict(cell)
+    # A parent's winner can itself be a row taken from a grandparent.
+    source = taken_from(row) or TakenFrom(parent.name, row.number)
+    taken.user_attrs = {**row.user_attrs, TAKEN_FROM_ATTR: source._asdict()}
     raw = row.user_attrs.get(GATES_ATTR)
     if raw is None:
         return taken
@@ -227,7 +211,7 @@ def _read_under(
     if not isinstance(verdicts, list) or len(verdicts) != len(order):
         return None
     kept = [verdicts[order.index(gate.model_dump_json())] for gate in phase.gates]
-    taken.user_attrs = {**row.user_attrs, GATES_ATTR: json.dumps(kept, sort_keys=True)}
+    taken.user_attrs[GATES_ATTR] = json.dumps(kept, sort_keys=True)
     return taken
 
 
@@ -280,20 +264,13 @@ def take_winner(
         )
     except (StudyFingerprintMismatchError, StudySchemaMismatchError):
         return []
-    kept = [
-        candidate
-        for candidate in pool
-        # The parent's winner now replaces a copy of an earlier one.
-        if candidate.terminal and directory_phase(candidate.owner.trial) == phase.name
-    ]
+    kept = [candidate for candidate in pool if candidate.terminal]
     wanted = [
-        member
-        for member in lending.members
-        if member.row.user_attrs[ATTEMPT_ID_ATTR] not in present
+        member for member in lending.members if member.user_attrs[ATTEMPT_ID_ATTR] not in present
     ]
     probe = mirror_study(experiment, phase, study, study_name=study.study_name)
     positions = _draw_positions(trials)
-    filled: list[tuple[LentMember, optuna.trial.FrozenTrial]] = []
+    filled: list[tuple[optuna.trial.FrozenTrial, optuna.trial.FrozenTrial]] = []
     for _ in range(_draws_left(phase, trials)):
         if not wanted:
             break
@@ -308,7 +285,7 @@ def take_winner(
             continue
         cell = inheritance_cell(phase, proposal.params)
         for index, member in enumerate(wanted):
-            if _same_value(member.row.params, cell):
+            if _same_value(member.params, cell):
                 filled.append((wanted.pop(index), proposal))
                 break
     if filled and abort is not None:
@@ -318,13 +295,11 @@ def take_winner(
         _retire_partial_decision(study)
     takes = []
     for member, proposal in filled:
-        measured = _parsed_trial_outcome(member.row.user_attrs[TRIAL_OUTCOME_ATTR])
+        measured = _parsed_trial_outcome(member.user_attrs[TRIAL_OUTCOME_ATTR])
         assert measured is not None  # Selection requires it of a winner.
-        study.add_trial(
-            _adopted_row(phase, study, Slot(None), member.producer, member.row, proposal, measured)
-        )
+        study.add_trial(_adopted_row(phase, study, Slot(None), member, proposal, measured))
         rows = study.get_trials(deepcopy=False)
-        takes.append(Take(member.producer, len(_finished_trials(rows)), rows[-1].number))
+        takes.append(Take(len(_finished_trials(rows)), rows[-1].number))
     return takes
 
 
@@ -340,6 +315,8 @@ def log_takes(
     """
     trials = study.get_trials(deepcopy=False)
     for take in takes:
+        source = taken_from(trials[take.number])
+        assert source is not None  # take_winner added the row.
         log_trial_line(
             experiment,
             phase,
@@ -348,5 +325,5 @@ def log_takes(
             take.finished,
             recovered=False,
             target=_trial_target(phase, trials),
-            taken_from=taken_label(take.producer),
+            taken_from=source.label,
         )

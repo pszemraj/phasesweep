@@ -29,7 +29,13 @@ from phasesweep.engine.ledger import _resolve_storage, studies_of_phase, validat
 from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import inspect_status, read_result, read_winners
-from phasesweep.engine.state import ATTEMPT_ID_ATTR, GATES_ATTR, TRIAL_DIR_ATTR, Winner
+from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
+    GATES_ATTR,
+    TAKEN_FROM_ATTR,
+    TRIAL_DIR_ATTR,
+    Winner,
+)
 from phasesweep.engine.taking import lent_attempts
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.mcp.redaction import status_payload
@@ -885,6 +891,43 @@ def test_a_grandchild_takes_the_row_its_parent_took(tmp_path: Path, inherits: li
     assert count_launches(launches) == before
 
 
+def test_a_dry_run_counts_a_take_whose_trainer_phase_was_renamed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After the parent is renamed, the child still holds the row the old name trained. A new phase after the child takes that row, and the dry run counts one launch, as the run makes."""
+    trainer, launches = _trainer(tmp_path)
+    base = _experiment(tmp_path, trainer, trainer_config={"y": 0, "z": 0})
+    first = run_experiment(base)
+    parent, child = base.phases
+    renamed = [
+        parent.model_copy(update={"name": "q"}),
+        child.model_copy(update={"inherits": ["q"]}),
+    ]
+    run_experiment(base.model_copy(update={"phases": renamed}))
+    added = Phase.model_validate(
+        {
+            "name": "g",
+            "inherits": ["c"],
+            "n_trials": 2,
+            "gpu_policy": "none",
+            "sampler": {"type": "grid"},
+            "search_space": {"z": {"type": "categorical", "choices": [0, 1]}},
+        }
+    )
+    grown = base.model_copy(update={"phases": [*renamed, added]})
+    before = count_launches(launches)
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+
+    run_experiment(grown, dry_run=True)
+
+    assert plan_total(caplog).startswith("would launch 1 trial across 1 phase")
+    assert run_experiment(grown)["c"].attempt_id == first["p"].attempt_id
+    assert count_launches(launches) == before + 1
+    (row,) = _taken(_studies(grown, "g")[0])
+    assert row.user_attrs[TAKEN_FROM_ATTR] == {"phase": "p", "trial": first["p"].trial_number}
+
+
 def test_pruning_without_an_interrupted_child_keeps_the_directory_it_took(tmp_path: Path) -> None:
     """A child can take a row before it has a saved config and still need it after a parent-only prune."""
     trainer, launches = _trainer(tmp_path)
@@ -961,41 +1004,6 @@ def _improving_trainer(tmp_path: Path) -> Path:
         (directory / "other.json").write_text(json.dumps({"size": 1}))
         """,
     )
-
-
-def test_a_pruned_taken_row_re_reads_the_gate_file_only_the_child_read(tmp_path: Path) -> None:
-    """A child can tighten its gate after neither phase selects the taken trial and prune removes its directory."""
-    trainer = _improving_trainer(tmp_path)
-    parent: JsonObject = {
-        "search_space": {"x": {"type": "categorical", "choices": [2]}},
-        "sampler": {"type": "random", "seed": 0},
-        "n_trials": 2,
-    }
-    run_experiment(_experiment(tmp_path, trainer, parent=parent, parent_only=True))
-    chain = _experiment(tmp_path, trainer, parent=parent)
-    # The child takes the first trial under a temporary bound, before publication.
-    bounded = chain.model_copy(update={"metric": chain.metric.model_copy(update={"min": 0.7})})
-    _interrupt_after_take(bounded)
-    run_experiment(chain)
-    (taken,) = _taken(_studies(chain)[0])
-
-    def gated(limit: int) -> Experiment:
-        gate: JsonObject = {
-            "type": "json_scalar_bound",
-            "path": "other.json",
-            "key": "size",
-            "max": limit,
-        }
-        return _experiment(tmp_path, trainer, parent=parent, child={"gates": [gate]})
-
-    run_experiment(gated(50))
-    config = write_experiment_config(tmp_path / "gated.yaml", gated(50))
-    invoke_cli(["prune", str(config), "--confirm"])
-    assert not Path(taken.user_attrs[TRIAL_DIR_ATTR]).exists()
-    run_experiment(gated(49))
-    (reread,) = _taken(_studies(chain)[-1])
-    assert reread.user_attrs[ATTEMPT_ID_ATTR] == taken.user_attrs[ATTEMPT_ID_ATTR]
-    assert reread.state == optuna.trial.TrialState.COMPLETE
 
 
 def test_a_group_taken_across_two_parent_winners_reports_both_scores(tmp_path: Path) -> None:
@@ -1322,55 +1330,38 @@ def test_seeded_random_draws_the_same_sequence_with_one_launch_fewer(
     assert counts == [(1, 2), (0, 3)]
 
 
-@pytest.mark.parametrize("change", ["metric-key", "child-gates", "gated-parent"])
-def test_a_changed_reading_rereads_the_taken_row_without_retraining(
-    tmp_path: Path, change: str
-) -> None:
-    """A changed metric key re-reads the parent and gives the child the winner again; a change to the child's gates alone re-reads the taken row under them, also when the row came from a gated parent to a child with none of its gates and the child now adds one the parent lacks. None retrains."""
+def test_a_changed_metric_takes_the_parents_winner_as_the_parent_re_read_it(tmp_path: Path) -> None:
+    """A changed metric key re-reads the parent and gives the child the winner again under it. Nothing retrains, and the earlier study keeps the value it took."""
     trainer, launches = _trainer(tmp_path)
-    parent: JsonObject = {"gates": [_FILE]} if change == "gated-parent" else {}
-    run_experiment(_experiment(tmp_path, trainer, parent=parent))
-    if change == "metric-key":
-        changed = _experiment(tmp_path, trainer, key="loss2")
-    else:
-        gate = _BOUND if change == "gated-parent" else _FILE
-        changed = _experiment(tmp_path, trainer, parent=parent, child={"gates": [gate]})
+    run_experiment(_experiment(tmp_path, trainer))
+    changed = _experiment(tmp_path, trainer, key="loss2")
 
     winners = run_experiment(changed)
 
     assert count_launches(launches) == 4
-    newest = _studies(changed)[-1]
-    (taken,) = _taken(newest)
-    assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["p"].attempt_id
-    assert taken.value == winners["p"].metric
-    assert winners["p"].metric == (0.5 if change == "metric-key" else 0.25)
-    if change == "gated-parent":
-        (verdict,) = json.loads(str(taken.user_attrs[GATES_ATTR]))
-        assert (verdict["type"], verdict["passed"]) == ("json_scalar_bound", True)
-
-
-def test_an_accepted_partial_result_carries_its_take_without_the_parent(tmp_path: Path) -> None:
-    """A phase deadline accepts a grid child that holds one trained trial and a take of the grid's last position. A new gate the parent lacks keeps the parent from lending again, so the re-read carries the recorded take, at the same position, and replays the accepted result without a launch."""
-    trainer, launches = _trainer(tmp_path, hold_y=3)
-    child: JsonObject = {
-        "n_trials": 4,
-        "timeout_seconds_per_phase": 3.0,
-        "allow_incomplete_on_timeout": True,
-        "sampler": {"type": "grid", "seed": 0},
-        "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2, 3]}},
+    before, after = (_taken(study) for study in _studies(changed))
+    assert [row.value for row in (*before, *after)] == [0.25, 0.5]
+    assert {row.user_attrs[ATTEMPT_ID_ATTR] for row in (*before, *after)} == {
+        winners["p"].attempt_id
     }
-    first = run_experiment(_experiment(tmp_path, trainer, child=child))
-    launched = count_launches(launches)
 
-    gated = _experiment(tmp_path, trainer, child={**child, "gates": [_FILE]})
-    second = run_experiment(gated)
 
-    assert count_launches(launches) == launched
-    assert second["c"].attempt_id == first["c"].attempt_id == first["p"].attempt_id
+def test_a_gate_only_the_child_gains_trains_the_parents_configuration_once(tmp_path: Path) -> None:
+    """The parent never tested the gate, so it lends the child's new study nothing: the child re-reads its own trials and trains that one configuration in its own directory. The study that took the result keeps it, and dropping the gate returns to it without a launch."""
+    trainer, launches = _trainer(tmp_path)
+    plain = _experiment(tmp_path, trainer)
+    first = run_experiment(plain)
+    gated = _experiment(tmp_path, trainer, child={"gates": [_FILE]})
+
+    winners = run_experiment(gated)
+
+    assert count_launches(launches) == 4 + 1
     before, after = _studies(gated)
-    for study in (before, after):
-        (taken,) = _taken(study)
-        assert _draw_positions(study.get_trials(deepcopy=False))[taken.number] == 3
+    assert (len(_taken(before)), len(_taken(after))) == (1, 0)
+    assert winners["c"].params == first["c"].params
+    assert str(winners["c"].trial_dir).startswith("c/")
+    assert run_experiment(plain)["c"].attempt_id == first["c"].attempt_id
+    assert count_launches(launches) == 4 + 1
 
 
 @pytest.mark.parametrize("accepts", [True, False], ids=["opted-in", "default"])

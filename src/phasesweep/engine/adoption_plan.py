@@ -24,7 +24,6 @@ from phasesweep.engine.fingerprints import (
     reading_settings,
     study_recorded_root,
 )
-from phasesweep.engine.ledger import parent_studies_for
 from phasesweep.engine.optuna import _trial_run_state, _trial_target, study_named
 from phasesweep.engine.reread import (
     _COMPLETE,
@@ -81,8 +80,7 @@ class AdoptionPlan:
     conditional_reruns: tuple[int, int]
     #: Whether a compatible study's accepted partial boundary carries over if every re-read measures.
     partial: bool
-    #: The phase's other studies the projections adopt from, then the studies of the parent whose
-    #: winner they take, which own the attempts they carry.
+    #: The phase's other studies, which own the attempts the projections adopt.
     siblings: tuple[optuna.Study, ...]
 
 
@@ -195,15 +193,6 @@ def plan_adoption(
             record = judged.record or record
     if record is None:
         return None
-    # A row taken from a parent's winner is verified against the parent's row, whether this plan
-    # takes it or an earlier run did.
-    parents = {
-        other.study_name: other
-        for other in (
-            *parent_studies_for((*others, *(() if study is None else (study,)))),
-            *(() if lending is None else lending.studies),
-        )
-    }
     projections = []
     later: list[optuna.trial.FrozenTrial] = []
     replay = None
@@ -327,7 +316,7 @@ def plan_adoption(
         launches=(low, high),
         conditional_reruns=(low_retries, high_retries),
         partial=partial,
-        siblings=(*others, *parents.values()),
+        siblings=tuple(others),
     )
 
 

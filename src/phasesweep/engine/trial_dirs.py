@@ -16,7 +16,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _attempt_process_resolution
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
-from phasesweep.engine.optuna import _study_phase, taken_from, taken_rows
+from phasesweep.engine.optuna import taken_from
 from phasesweep.engine.paths import (
     _attempt_dir,
     _parse_trial_dir_name,
@@ -57,8 +57,8 @@ def producing_attempts(
 ) -> dict[str, ProducingAttempt]:
     """Resolve physical attempts by ID across all studies of a phase, each owned by the study that launched it.
 
-    A row whose directory is under another phase than its study's is a child's copy of a parent's
-    winner, which the child's run may share a generation with, so it never produces.
+    A row taken from a parent's winner, which the taking run may share a generation with, never
+    produces.
 
     :param Sequence[Study] studies: Studies of the phase from one ledger or live run, and any
         studies of the phases their rows' directories are under.
@@ -86,7 +86,6 @@ def producing_attempts(
     generations = {study.study_name: set(_allocated_generations(study)) for study in studies}
     have_allocations = any(generations.values())
     for study in studies:
-        owner = _study_phase(study.study_name)
         for attempt_id, trial in rows[study.study_name].items():
             generation = trial.user_attrs.get(GENERATION_ID_ATTR)
             # An adopting study keeps the attempt ID but never copies its allocation context.
@@ -94,7 +93,7 @@ def producing_attempts(
                 have_allocations
                 and isinstance(generation, str)
                 and generation not in generations[study.study_name]
-            ) or (owner is not None and taken_from(owner[1], trial) is not None):
+            ) or taken_from(trial) is not None:
                 continue
             owners[attempt_id].append(ProducingAttempt(study, trial, numbered[study.study_name]))
     for attempt_id, matches in owners.items():
@@ -108,47 +107,6 @@ def producing_attempts(
             if launched:
                 owners[attempt_id] = launched
     return {attempt_id: matches[0] for attempt_id, matches in owners.items() if len(matches) == 1}
-
-
-def taken_label(producer: ProducingAttempt) -> str:
-    """Name the trial that trained a measurement another phase took, as ``<phase> trial <n>``.
-
-    :param ProducingAttempt producer: The row that allocated the attempt, in the trainer's phase.
-    :return str: The phase and the trial number it shows in its own table.
-    """
-    owner = _study_phase(producer.study.study_name)
-    phase = producer.study.study_name if owner is None else owner[1]
-    return f"{phase} trial {producer.trial.number}"
-
-
-def taken_labels(
-    study: Study, phase_studies: Sequence[Study] | None = None, *, root: Path
-) -> dict[int, str]:
-    """Label each row of a phase's study that a parent's winner filled with the trial that trained it.
-
-    :param Study study: A phase study, live or captured.
-    :param Sequence[Study] | None phase_studies: The phase's studies, ``study`` among them, when
-        the caller holds them, defaults to those stored beside ``study``.
-    :param Path root: The artifact root where the tree is now.
-    :return dict[int, str]: ``<phase> trial <n>`` by the row's trial number, only the phase when
-        no loaded study holds the producing row; empty when the study holds no taken row.
-    """
-    from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
-
-    taken = taken_rows(study)
-    if not taken:
-        return {}
-    if phase_studies is None:
-        phase_studies = phase_studies_for(study)
-    producers = producing_attempts(producer_studies_for(phase_studies), root=root)
-    labels = {}
-    for trial in study.get_trials(deepcopy=False):
-        if trial.number not in taken:
-            continue
-        attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-        producer = producers.get(attempt_id) if isinstance(attempt_id, str) else None
-        labels[trial.number] = taken[trial.number] if producer is None else taken_label(producer)
-    return labels
 
 
 def _generation_addresses(
@@ -312,7 +270,6 @@ def reused_checkpoint_warnings(
 
 
 def rerun_directory_reuse(
-    phase_name: str,
     studies: Sequence[Study],
     trials: Mapping[int, FrozenTrial],
     reruns: Sequence[int],
@@ -322,7 +279,6 @@ def rerun_directory_reuse(
 ) -> tuple[list[tuple[int, str]], list[int]]:
     """Find the reruns that launch where an earlier attempt trained, and those that can overwrite a finished model.
 
-    :param str phase_name: The phase the reruns launch in.
     :param Sequence[Study] studies: Every study of the phase that can share a directory.
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
     :param Sequence[int] reruns: Trial numbers of reruns about to launch.
@@ -346,11 +302,7 @@ def rerun_directory_reuse(
         try:
             sources = list(
                 _rerun_directory_sources(
-                    trials,
-                    trials[number],
-                    attempts=attempts,
-                    launching_in=phase_name,
-                    elsewhere=elsewhere,
+                    trials, trials[number], attempts=attempts, elsewhere=elsewhere
                 )
             )
             name = _own_directory_name(sources[-1]) if sources else None
@@ -522,21 +474,15 @@ def _rerun_directory_sources(
     trial: FrozenTrial,
     *,
     attempts: Mapping[str, ProducingAttempt] | None = None,
-    launching_in: str | None = None,
     elsewhere: Container[str] = (),
 ) -> Iterator[FrozenTrial]:
     """Yield earlier attempts in the same directory back to its opener, stopping at one that left nothing to score.
 
-    A launch never continues a directory another phase trained in, such as that of a row taken
-    from a parent's winner whose later re-read failed, so the retry opens its own. The environment
-    selects the latest compatible attempt. Its directory can have an older opener that tracked a
-    name a later attempt passed through, so only the directory name matters from there back.
+    The environment selects the latest compatible attempt. Its directory can have an older opener that tracked a name a later attempt passed through, so only the directory name matters from there back.
 
     :param Mapping[int, FrozenTrial] trials: The study's trials by number.
     :param FrozenTrial trial: A trial about to launch or one that recorded its directory.
     :param Mapping[str, ProducingAttempt] | None attempts: Producers to follow for aliases.
-    :param str | None launching_in: The phase ``trial`` is about to launch in, or ``None`` for a
-        trial that recorded its directory, defaults to None.
     :param Container[str] elsewhere: Failed attempts that trained under another environment than
         ``trial`` is about to launch with, defaults to none.
     :raises ProcessCleanupUncertainError: A source is invalid or its recorded directory is malformed.
@@ -545,8 +491,6 @@ def _rerun_directory_sources(
     directory: str | None = None
     for index, current in enumerate(_rerun_chain(trials, trial, attempts=attempts)):
         if index and current.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True:
-            return
-        if index and launching_in is not None and taken_from(launching_in, current) is not None:
             return
         if index and directory is None and current.user_attrs.get(ATTEMPT_ID_ATTR) in elsewhere:
             continue
@@ -567,7 +511,6 @@ def _rerun_directory_sources(
 
 
 def resumable_directories(
-    phase_name: str,
     trials: Mapping[int, FrozenTrial],
     trial: FrozenTrial,
     *,
@@ -578,7 +521,6 @@ def resumable_directories(
     A launch continues the latest attempt of its own environment
     (:func:`_rerun_directory_sources`), and which one the next run has is not known here.
 
-    :param str phase_name: The phase the draw belongs to.
     :param Mapping[int, FrozenTrial] trials: The study's trials by number.
     :param FrozenTrial trial: The draw's latest trial.
     :param Mapping[str, ProducingAttempt] attempts: Producers to follow for aliases.
@@ -587,10 +529,7 @@ def resumable_directories(
     """
     environments: set[object] = set()
     for current in _rerun_chain(trials, trial, attempts=attempts):
-        if (
-            current.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
-            or taken_from(phase_name, current) is not None
-        ):
+        if current.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True:
             return
         try:
             recorded = _recorded_trial_dir(current)
@@ -689,9 +628,7 @@ def _trial_dir_for_attempt(
     :return TrialDirectory: The directory, rebuilt under the current phase directory, with
         the trial number and attempt that opened it and why it started fresh, if applicable.
     """
-    sources = list(
-        _rerun_directory_sources(trials, trial, launching_in=phase_name, elsewhere=elsewhere)
-    )
+    sources = list(_rerun_directory_sources(trials, trial, elsewhere=elsewhere))
     if not sources:
         path = _trial_dir_for(experiment, phase_name, trial.number, attempt_id=attempt_id)
         number = trial.user_attrs.get(RERUN_OF_ATTR)
@@ -734,9 +671,7 @@ def _trial_dir_for_attempt(
     opener = sources[-1]
     if attempts is not None and _required_trial_dir(source).name != _own_directory_name(opener):
         opener = list(
-            _rerun_directory_sources(
-                trials, trial, attempts=attempts, launching_in=phase_name, elsewhere=elsewhere
-            )
+            _rerun_directory_sources(trials, trial, attempts=attempts, elsewhere=elsewhere)
         )[-1]
     try:
         name = _required_trial_dir(opener).name

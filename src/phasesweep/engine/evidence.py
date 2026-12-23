@@ -22,6 +22,7 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.fingerprints import recorded_gates, recorded_reading
+from phasesweep.engine.optuna import taken_from
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir, _trial_dir_reference
 from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
@@ -945,7 +946,7 @@ def _selection_evidence(
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The phase study a run would select from.
-    :param Sequence[optuna.Study] | None siblings: The phase's other studies and those of the phases its rows' directories are under, given for a projection held in memory apart from them, so a trial it carried under a new number resolves to the attempt that opened its directory; defaults to the studies stored beside ``study`` (:func:`~phasesweep.engine.ledger.producer_studies_for`).
+    :param Sequence[optuna.Study] | None siblings: The phase's other studies, given for a projection held in memory apart from them, so a trial it carried under a new number resolves to the attempt that opened its directory; defaults to the studies stored beside ``study`` (:func:`~phasesweep.engine.ledger.phase_studies_for`).
     :raises TrialEvidenceMissingError: A selection-eligible trial records an unusable trial
         directory name; its directory exists but its attempt records, audit artifacts,
         generated trainer input, or recorded objective source are no longer in this tree; or
@@ -954,7 +955,7 @@ def _selection_evidence(
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     :return tuple[int, ...]: The candidates whose directory is gone, ascending.
     """
-    from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
+    from phasesweep.engine.ledger import phase_studies_for
 
     root = _experiment_dir(experiment)
     verification = _EvidenceVerification(experiment, phase)
@@ -980,15 +981,13 @@ def _selection_evidence(
                 "located."
             ) from None
         recorded = recorded_dir.name
-        # The directory must name its own opener, even after a fresh-directory rerun.
-        expected_name = _expected_trial_dir_name(trials, trial)
+        # The directory must name its own opener, even after a fresh-directory rerun. The phase
+        # that trained a taken row checked that before its winner lent it.
+        taken = taken_from(trial) is not None
+        expected_name = recorded if taken else _expected_trial_dir_name(trials, trial)
         if expected_name != recorded:
             if attempts is None:
-                studies = (
-                    producer_studies_for(phase_studies_for(study))
-                    if siblings is None
-                    else (*siblings, study)
-                )
+                studies = phase_studies_for(study) if siblings is None else (*siblings, study)
                 attempts = producing_attempts(studies, root=root)
             expected_name = _expected_trial_dir_name(trials, trial, attempts=attempts)
         if expected_name != recorded:

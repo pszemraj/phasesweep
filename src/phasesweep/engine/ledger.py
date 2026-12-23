@@ -618,59 +618,23 @@ def studies_of_phase(
     return _phase_studies(storage, names, addressed=addressed)
 
 
-def parent_studies_for(studies: Sequence[optuna.Study]) -> tuple[optuna.Study, ...]:
-    """Load the studies of the phases that trained the rows a phase's studies took from a parent's winner.
-
-    :param Sequence[optuna.Study] studies: Studies of one phase, live or captured, the first in the storage that holds the parents.
-    :raises StudyStorageUnavailableError: The storage could not be read.
-    :return tuple[optuna.Study, ...]: Every study of each phase the rows were taken from (:func:`taken_rows`), empty when no row was taken.
-    """
-    owner = _study_phase(studies[0].study_name) if studies else None
-    if owner is None:
-        return ()
-    foreign = sorted({phase for study in studies for phase in taken_rows(study).values()})
-    if not foreign:
-        return ()
-    storage = studies[0]._storage
-    names = _study_names_by_phase(storage, owner[0])
-    return tuple(
-        other for name in foreign for other in _phase_studies(storage, names.get(name, ()))
-    )
-
-
 def producer_studies_for(studies: Sequence[optuna.Study]) -> tuple[optuna.Study, ...]:
     """Add to a phase's studies those of the phases its taken rows were trained in, so every row's producing row is among them.
 
-    :param Sequence[optuna.Study] studies: The phase's studies (:func:`phase_studies_for` loads them from one), live or captured.
+    :param Sequence[optuna.Study] studies: The phase's studies (:func:`phase_studies_for` loads them from one), live or captured, the first in the storage that holds the parents.
     :raises StudyStorageUnavailableError: The storage could not be read.
-    :return tuple[optuna.Study, ...]: The phase's studies, then the parents' (:func:`parent_studies_for`).
+    :return tuple[optuna.Study, ...]: The phase's studies, then every study of each phase it took a row from (:func:`taken_rows`).
     """
-    return (*studies, *parent_studies_for(studies))
-
-
-def studies_taking_from(study: optuna.Study) -> list[optuna.Study]:
-    """Load the studies of other phases that hold a row trained in the directories of a study's phase.
-
-    They come from the ledger, not the config: a child phase left out of one run still holds its row when it is configured again.
-
-    What such a study reads there must outlive a later launch in the directory, as what the
-    phase's own studies read must.
-
-    :param optuna.Study study: A study of the phase about to launch in one of its directories.
-    :raises StudyStorageUnavailableError: The storage could not be read.
-    :return list[optuna.Study]: Those with a row taken from the phase.
-    """
-    owner = _study_phase(study.study_name)
-    if owner is None:
-        return []
-    experiment_name, phase_name = owner
-    return [
-        other
-        for name, names in _study_names_by_phase(study._storage, experiment_name).items()
-        if name != phase_name
-        for other in _phase_studies(study._storage, names)
-        if phase_name in taken_rows(other).values()
-    ]
+    owner = _study_phase(studies[0].study_name) if studies else None
+    trainers = sorted({source.phase for study in studies for source in taken_rows(study).values()})
+    if owner is None or not trainers:
+        return tuple(studies)
+    storage = studies[0]._storage
+    names = _study_names_by_phase(storage, owner[0])
+    return (
+        *studies,
+        *(other for name in trainers for other in _phase_studies(storage, names.get(name, ()))),
+    )
 
 
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:

@@ -97,7 +97,6 @@ from phasesweep.engine.state import (
     _trial_interrupted,
     _trial_outcome_payload,
     constraint_attr,
-    directory_phase,
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
@@ -229,7 +228,7 @@ class _Candidate(NamedTuple):
     """A kept attempt another study of the phase holds, as a slot of this study can take it."""
 
     owner: ProducingAttempt
-    #: Draw position in the study that launched it, or in the first that took it from a parent's winner.
+    #: Draw position in the study that launched it.
     position: int
     #: Whether it finished with a success or failure; otherwise it was interrupted.
     terminal: bool
@@ -245,15 +244,10 @@ class _Candidate(NamedTuple):
         """Return the row whose result a slot takes when the attempt is not read again."""
         return self.owner.trial if self.recorded is None else self.recorded[1]
 
-    @property
-    def placed_ahead(self) -> bool:
-        """Say whether the phase put the attempt at its position by its configuration, before its turn."""
-        return DRAW_POSITION_ATTR in self.owner.trial.user_attrs
-
     def fills_draw(self, phase: Phase, params: Mapping[str, object], at: int) -> bool:
         """Say whether the attempt stands for a grid or random draw.
 
-        A random draw belongs to its position, so an attempt drawn at another one never stands for it. One taken from a parent's winner was matched by its configuration, which fills any draw of it.
+        A random draw belongs to its position, so an attempt drawn at another one never stands for it.
 
         :param Phase phase: The phase whose sampler makes the draw.
         :param Mapping[str, object] params: The draw's parameters.
@@ -261,7 +255,7 @@ class _Candidate(NamedTuple):
         :return bool: Whether it trained these parameters as this draw.
         """
         positioned = phase.sampler.type == "random" and phase_draws(phase)
-        return (not positioned or self.placed_ahead or self.position == at) and _same_value(
+        return (not positioned or self.position == at) and _same_value(
             self.owner.trial.params, params
         )
 
@@ -382,7 +376,9 @@ def kept_attempts(
     """Collect the attempts compatible studies hold and this study does not, oldest first.
 
     An attempt comes from the study that launched it, else from the oldest compatible study
-    holding a copy, so deleting a study never retrains its work.
+    holding a copy, so deleting a study never retrains its work. A row taken from a parent's
+    winner stays in the study that took it: this study takes the parent's current winner instead
+    (:func:`phasesweep.engine.taking.take_winner`).
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -391,8 +387,6 @@ def kept_attempts(
     :return tuple[list[_Candidate], dict[str, str]]: Compatible terminal and interrupted
         attempts and the mapping from attempt IDs to physical draws for adaptive samplers.
     """
-    from phasesweep.engine.ledger import parent_studies_for
-
     compatible = _compatible_studies(experiment, phase, study, others)
     if not compatible:
         return [], {}
@@ -408,8 +402,7 @@ def kept_attempts(
     has_artifacts = any(artifact_path(gate) is not None for gate in phase.gates)
     positions: dict[str, dict[int, int]] = {}
     pool = []
-    root = _experiment_dir(experiment)
-    owners = producing_attempts((study, *compatible), root=root)
+    owners = producing_attempts((study, *compatible), root=_experiment_dir(experiment))
     for other in (*compatible, study):
         rows = {trial.number: trial for trial in other.get_trials(deepcopy=False)}
         reading = recorded_reading(other)
@@ -417,7 +410,7 @@ def kept_attempts(
         gates = recorded_gates(reading) if has_artifacts else []
         for trial in rows.values():
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-            if not isinstance(attempt_id, str):
+            if not isinstance(attempt_id, str) or taken_from(trial) is not None:
                 continue
             if attempt_id not in owners:
                 owners[attempt_id] = ProducingAttempt(other, trial, rows)
@@ -432,21 +425,6 @@ def kept_attempts(
                 measurements.setdefault(attempt_id, []).append(
                     GateMeasurement(trial, gates, original)
                 )
-    if has_artifacts:
-        # A row taken from a parent's winner keeps the verdicts of this phase's gates alone, while
-        # the parent's study recorded one for each gate it had.
-        parents = parent_studies_for(compatible)
-        trained = producing_attempts(parents, root=root)
-        taken = owners.keys() & trained.keys() - present
-        for other in parents:
-            gates = recorded_gates(recorded_reading(other))
-            for trial in other.get_trials(deepcopy=False):
-                attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-                if gates and attempt_id in taken and trial.state.is_finished():
-                    original = trained[attempt_id].study.study_name == other.study_name
-                    measurements.setdefault(attempt_id, []).append(
-                        GateMeasurement(trial, gates, original)
-                    )
     # An adaptive draw is identified by the earliest physical attempt along its rerun chain.
     draws: dict[str, str] = {}
     if phase.sampler.type in _ADAPTIVE_SAMPLERS:
@@ -681,7 +659,6 @@ def _adopted_row(
     phase: Phase,
     study: optuna.Study,
     slot: Slot,
-    owner: ProducingAttempt,
     content: optuna.trial.FrozenTrial,
     proposal: optuna.trial.FrozenTrial | None,
     measured: _ParsedTrialOutcome,
@@ -696,7 +673,6 @@ def _adopted_row(
     :param Phase phase: The phase, whose search space an adaptive new draw takes.
     :param optuna.Study study: The study, or its in-memory copy.
     :param Slot slot: The slot being filled.
-    :param ProducingAttempt owner: The row that launched the attempt.
     :param optuna.trial.FrozenTrial content: The attempt's row as read under this study.
     :param optuna.trial.FrozenTrial | None proposal: The study's own draw for a seeded new slot.
     :param _ParsedTrialOutcome measured: The content's recorded outcome.
@@ -799,36 +775,6 @@ def _best_fit(
     )
 
 
-def _position_ahead(
-    experiment: Experiment,
-    phase: Phase,
-    mirror: optuna.Study,
-    candidates: Sequence[_Candidate],
-    held: Collection[int],
-    cells: int | None,
-) -> int | None:
-    """Find the open draw a kept attempt was placed at ahead of its turn.
-
-    The target can end before that draw, so the attempt returns to it before the walk draws in order. Otherwise a new reading would drop a measurement the last one counted and train another in its place.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param optuna.Study mirror: In-memory copy of the study, left as it is.
-    :param Sequence[_Candidate] candidates: Kept attempts the next slot can take.
-    :param Collection[int] held: Draw positions the study's rows hold.
-    :param int | None cells: The grid's size, or ``None`` for another sampler.
-    :return int | None: The position, or ``None`` when no such attempt's draw is open.
-    """
-    for candidate in candidates:
-        at = candidate.position
-        if not candidate.placed_ahead or at in held or (cells is not None and at >= cells):
-            continue
-        probe = mirror_study(experiment, phase, mirror, study_name=mirror.study_name)
-        if candidate.fills_draw(phase, ask_draw(probe, phase, at).params, at):
-            return at
-    return None
-
-
 def walk(
     experiment: Experiment,
     phase: Phase,
@@ -843,7 +789,7 @@ def walk(
 ) -> Iterator[Adopt | Launch]:
     """Walk a study's next slots, filling each with the oldest kept attempt that trained it.
 
-    An attempt placed ahead of its turn returns to its draw first (:func:`_position_ahead`). An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
+    An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
     The unfilled rerun of an interrupted trial holds its trial of the target and the walk goes
     on; every other unfilled slot ends it.
 
@@ -907,10 +853,7 @@ def walk(
             draw = draws.get(attempt_id) if isinstance(attempt_id, str) else None
             match = _best_fit(eligible, at, draw)
         else:
-            ahead = _position_ahead(
-                experiment, phase, mirror, candidates, positions.values(), cells
-            )
-            at = next_draw_position(positions) if ahead is None else ahead
+            at = next_draw_position(positions)
             if cells is not None and at >= cells:
                 return
             if adaptive:
@@ -920,7 +863,7 @@ def walk(
             else:
                 # A queued retry can already be counted in launching or be deferred until after
                 # a partial replay.
-                asked = ask_draw(mirror, phase, ahead)
+                asked = ask_draw(mirror, phase)
                 match = _best_fit(
                     (
                         candidate
@@ -939,13 +882,7 @@ def walk(
             if (
                 not through_launches
                 or (slot.rerun is None and adaptive)
-                or (
-                    positioned
-                    and all(
-                        candidate.position <= at and not candidate.placed_ahead
-                        for candidate in pool
-                    )
-                )
+                or (positioned and all(candidate.position <= at for candidate in pool))
             ):
                 return
             # The projected launch leaves its slot finished in the assumed state.
@@ -974,7 +911,7 @@ def walk(
         state = _load_phase_policy_state(mirror, experiment)
         measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
         assert measured is not None  # kept_attempts takes only attempts with an outcome.
-        row = _adopted_row(phase, mirror, slot, match.owner, content, asked, measured)
+        row = _adopted_row(phase, mirror, slot, content, asked, measured)
         if row.state == optuna.trial.TrialState.COMPLETE:
             row.system_attrs.update(tpe_feasibility(phase, experiment, row))
         abort = _abort_decision(
@@ -1080,15 +1017,9 @@ def _evidence_reader(
     :param str reader_generation_id: Generation that owns any supervised tracker work.
     :return Reader: The reader.
     """
-    from phasesweep.engine.ledger import producer_studies_for
-
     root = _experiment_dir(experiment)
-    # A copy of a parent's winner is produced by the parent's row, in the parent's studies.
     attempts = producing_attempts(
-        producer_studies_for(
-            (study, *(other for other in others if other.study_name != study.study_name))
-        ),
-        root=root,
+        (study, *(other for other in others if other.study_name != study.study_name)), root=root
     )
     launches = directory_launches(attempts, root)
     producing: dict[str, Experiment | WinnerIntegrityError] = {}
@@ -1126,8 +1057,7 @@ def _evidence_reader(
             return trial
         record = None
         with contextlib.suppress(ProcessCleanupUncertainError):
-            # The attempt is the trained phase's; this phase's gates judge it below.
-            record = _trial_attempt(physical, directory_phase(physical) or phase.name, root)
+            record = _trial_attempt(physical, phase.name, root)
         if record is None or record.generation_id is None or record.trial_dir is None:
             _require_reread_time(experiment, phase, deadline)
             return trial
@@ -1413,7 +1343,6 @@ def _partial_replay(
         return None
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in trials}
     available = {item.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: item for item in pool}
-    taken = [trial.params for trial in trials if taken_from(phase.name, trial) is not None]
     for other in reversed(_compatible_studies(experiment, phase, study, others)):
         decision = _load_accepted_partial_decision(other)
         if not _at_accepted_partial_target(decision, phase):
@@ -1437,21 +1366,18 @@ def _partial_replay(
             for attempt_id, trial in admitted.items()
             if RERUN_OF_ATTR not in trial.user_attrs
         }
-        # The study's own take of a parent's later winner stands for the sibling's earlier one.
-        replaced = {
-            attempt_id
-            for attempt_id, trial in admitted.items()
-            if taken_from(phase.name, trial) is not None
-            and any(_same_value(trial.params, params) for params in taken)
+        # The sibling's take stays with it: this study took the parent's winner itself, if it could.
+        taken = {
+            attempt_id for attempt_id, trial in admitted.items() if taken_from(trial) is not None
         }
-        required = counted - present - replaced
+        required = counted - present - taken
         if (
             len(counted) != decision.finished_trials
             or finished + len(required) > phase.n_trials
             or not required <= available.keys()
         ):
             continue
-        missing = required | ((roots - present - replaced) & available.keys())
+        missing = required | ((roots - present) & available.keys())
         represented = present | missing
         retry_sources: dict[str, str] = {}
         for attempt_id in missing:

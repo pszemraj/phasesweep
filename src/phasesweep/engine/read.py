@@ -137,7 +137,6 @@ from phasesweep.engine.status_refusals import (
 from phasesweep.engine.trial_dirs import (
     producing_attempts,
     reused_checkpoint_warnings,
-    taken_labels,
 )
 from phasesweep.errors import (
     OperatorAction,
@@ -1706,7 +1705,7 @@ def _trial_table(
     }
     reasons = {trial.number: _row_reason(trial, experiment, replacements) for trial in trials}
     has_reason = any(reasons.values())
-    taken = {} if study is None else taken_labels(study, studies or None, root=root)
+    taken = {} if study is None else taken_rows(study)
     columns = (
         *(header for header, _ in _CORE_TRIAL_COLUMNS),
         *([] if axis is None else [_REPEAT_GROUP_COLUMN]),
@@ -1735,7 +1734,8 @@ def _trial_table(
         if reruns:
             row[_RERUN_OF_COLUMN] = sources[trial.number]
         if taken:
-            row[_TAKEN_FROM_COLUMN] = taken.get(trial.number)
+            source = taken.get(trial.number)
+            row[_TAKEN_FROM_COLUMN] = None if source is None else source.label
         for name in observed:
             row[name] = number_or_none(trial.user_attrs.get(name))
         if has_reason:
@@ -1770,7 +1770,7 @@ def _trial_table(
             root=root,
         ),
         code_states=tuple(code_groups) if len(code_groups) > 1 else (),
-        taken=() if study is None else tuple(sorted(Counter(taken_rows(study).values()).items())),
+        taken=tuple(sorted(Counter(source.phase for source in taken.values()).items())),
     )
 
 

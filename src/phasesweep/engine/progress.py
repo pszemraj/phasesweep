@@ -114,7 +114,7 @@ def log_trial_line(
     :param bool recovered: Whether a later run's recovery settled the trial.
     :param int target: The study's ``_trial_target``, the finished trials that complete the phase.
     :param str | None taken_from: The trial that trained the measurement a parent's winner filled
-        this one with, as :func:`~phasesweep.engine.trial_dirs.taken_label` spells it; the line
+        this one with, as :attr:`~phasesweep.engine.optuna.TakenFrom.label` spells it; the line
         then carries no duration, which is the parent's, defaults to None.
     """
     # Optuna's span also covers the lease wait, the evidence read and any recovery, so the
@@ -247,7 +247,6 @@ def _log_reruns(
     from phasesweep.engine.trial_dirs import rerun_directory_reuse
 
     overwriting, continuing = rerun_directory_reuse(
-        phase.name,
         phase_studies_for(study),
         trials,
         reruns,

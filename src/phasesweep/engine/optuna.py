@@ -11,7 +11,7 @@ import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, assert_never
+from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import optuna
 from optuna._transform import _SearchSpaceTransform
@@ -48,6 +48,7 @@ from phasesweep.engine.state import (
     DRAW_POSITION_ATTR,
     GENERATION_ID_ATTR,
     RERUN_OF_ATTR,
+    TAKEN_FROM_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_STATE_NAMES,
     InterruptedReruns,
@@ -59,7 +60,6 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _stands_under_winner,
     _trial_interrupted,
-    directory_phase,
 )
 from phasesweep.runtime.json import JsonObject, dump_json
 
@@ -964,32 +964,41 @@ def _study_phase(study_name: str) -> tuple[str, str] | None:
     return (experiment_name, phase_name) if separator else None
 
 
-def taken_from(phase_name: str, trial: optuna.trial.FrozenTrial) -> str | None:
-    """Name the phase that trained a row of ``phase_name``'s study that a parent's winner filled.
+class TakenFrom(NamedTuple):
+    """The trial that trained a result another phase took."""
 
-    A taken row copies the winner's recorded directory, which stays under the phase that trained it.
+    phase: str
+    #: Its number in the study that phase read when the result was taken.
+    trial: int
 
-    :param str phase_name: The phase the row's study belongs to.
-    :param optuna.trial.FrozenTrial trial: A row of that study.
-    :return str | None: The phase its directory is under, or ``None`` for a row the phase trained.
+    @property
+    def label(self) -> str:
+        """Name the trial as ``<phase> trial <n>``."""
+        return f"{self.phase} trial {self.trial}"
+
+
+def taken_from(trial: optuna.trial.FrozenTrial) -> TakenFrom | None:
+    """Read which trial trained a row that a parent's winner filled.
+
+    :param optuna.trial.FrozenTrial trial: A study row.
+    :return TakenFrom | None: The trial, or ``None`` for a row the phase trained.
     """
-    directory = directory_phase(trial)
-    return None if directory in {None, phase_name} else directory
+    match trial.user_attrs.get(TAKEN_FROM_ATTR):
+        case {"phase": str(phase), "trial": int(number)}:
+            return TakenFrom(phase, number)
+    return None
 
 
-def taken_rows(study: optuna.Study) -> dict[int, str]:
+def taken_rows(study: optuna.Study) -> dict[int, TakenFrom]:
     """Find the rows of a phase's study that a parent's winner filled without training.
 
     :param optuna.Study study: A phase study.
-    :return dict[int, str]: The phase that trained each such row, by the row's trial number.
+    :return dict[int, TakenFrom]: The trial that trained each such row, by the row's trial number.
     """
-    owner = _study_phase(study.study_name)
-    if owner is None:
-        return {}
     return {
-        trial.number: phase
+        trial.number: source
         for trial in study.get_trials(deepcopy=False)
-        if (phase := taken_from(owner[1], trial)) is not None
+        if (source := taken_from(trial)) is not None
     }
 
 

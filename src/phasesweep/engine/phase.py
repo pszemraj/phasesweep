@@ -58,7 +58,6 @@ from phasesweep.engine.ledger import (
     ClaimedLedger,
     open_phase_study,
     studies_of_phase,
-    studies_taking_from,
 )
 from phasesweep.engine.optuna import (
     _measured_trial_count,
@@ -605,9 +604,7 @@ def _keep_earlier_attempt_files(
     """
     with run.outcome_lock:
         if run.shared_measurements is None:
-            run.shared_measurements = _shared_measurements(
-                (*run.other_studies, *studies_taking_from(run.study))
-            )
+            run.shared_measurements = _shared_measurements(run.other_studies)
         shared = run.shared_measurements.get(_trial_dir_reference(trial_dir), _SharedFiles())
     recorded = set(shared.measurements)
     for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:
@@ -1335,7 +1332,7 @@ def _run_phase(
     finished = len(_finished_trials(trials))
     remaining = max(0, _trial_target(phase, trials) - finished)
     reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
-    taken = Counter(taken_rows(study).values())
+    taken = Counter(source.phase for source in taken_rows(study).values())
     report.info(
         phase_start(
             experiment,

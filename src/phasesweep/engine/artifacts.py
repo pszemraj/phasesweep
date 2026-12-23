@@ -15,7 +15,7 @@ import yaml
 import phasesweep.engine.paths as path_ops
 from phasesweep.config.models import Experiment
 from phasesweep.engine.fingerprints import capped_listing
-from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named
+from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named, taken_rows
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
     RepeatAxis,
@@ -23,13 +23,13 @@ from phasesweep.engine.repeats import (
     study_repeat_axis,
 )
 from phasesweep.engine.state import (
+    TAKEN_FROM_ATTR,
     TRAINER_ENV_ATTR,
     Winner,
     _trial_attempt_dir,
 )
 from phasesweep.engine.study_policy import _environment_entries
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.engine.trial_dirs import taken_labels
 from phasesweep.errors import (
     PhaseSweepError,
     operator_step,
@@ -115,7 +115,7 @@ def _write_trials_csv(
     *,
     repeats: RepeatAxis | None = None,
 ) -> None:
-    """Snapshot every trial in ``study`` to ``path`` as stdlib CSV, with run-log state labels and every user attribute but the environment.
+    """Snapshot every trial in ``study`` to ``path`` as stdlib CSV, with run-log state labels and every user attribute but the environment and a take's source, which the ``taken_from`` column names.
 
     :param optuna.Study study: Study whose trials are serialized.
     :param Path path: Destination CSV path.
@@ -127,10 +127,12 @@ def _write_trials_csv(
         return
     param_names = sorted({n for t in trials for n in t.params})
     # The tracked environment is ledger provenance; its PATH and HOME are noise in a results table.
-    attr_names = sorted({n for t in trials for n in t.user_attrs} - {TRAINER_ENV_ATTR})
+    attr_names = sorted(
+        {n for t in trials for n in t.user_attrs} - {TRAINER_ENV_ATTR, TAKEN_FROM_ATTR}
+    )
     # The highest trial number in each trial's repeat group so far, grouped as selection groups.
     labels = group_labels_for(trials, repeats)
-    taken = taken_labels(study, root=path_ops._experiment_dir(experiment))
+    taken = taken_rows(study)
     fieldnames = [
         "number",
         "state",
@@ -161,7 +163,8 @@ def _write_trials_csv(
             if repeats is not None:
                 row["repeat_group"] = labels.get(t.number)
             if taken:
-                row["taken_from"] = taken.get(t.number)
+                source = taken.get(t.number)
+                row["taken_from"] = None if source is None else source.label
             for n in param_names:
                 row[f"param:{n}"] = t.params.get(n)
             for n in attr_names:

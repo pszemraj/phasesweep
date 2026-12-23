@@ -255,6 +255,10 @@ RERUN_OF_ATTR = "phasesweep_rerun_of"
 # its parent's winner before its first launch, wherever its own order draws that configuration, so
 # parallel launches never wait for the draw to come up.
 DRAW_POSITION_ATTR = "phasesweep_draw_position"
+# On a row a parent's winner filled: the phase and trial that trained it, as ``phase`` and
+# ``trial``. The row belongs to the study that took it alone: no other study adopts it, and
+# nothing reads it again.
+TAKEN_FROM_ATTR = "phasesweep_taken_from"
 # Durable boundary established when the operator explicitly raises n_trials
 # after an abort. Outcomes through this sequence belong to the aborted attempt;
 # later failures form the new recovery streak.
@@ -869,21 +873,6 @@ def _recorded_trial_dir(trial: FrozenTrial | Trial, root: Path | None = None) ->
     if TRIAL_DIR_ATTR not in trial.user_attrs:
         return None
     return _required_trial_dir(trial, root)
-
-
-def directory_phase(trial: FrozenTrial) -> str | None:
-    """Return the phase a row's recorded trial directory is under.
-
-    A child phase can hold a row its parent trained, whose directory stays under the parent.
-
-    :param FrozenTrial trial: A study row.
-    :return str | None: The directory's phase, or ``None`` when the row records no usable one.
-    """
-    try:
-        directory = _recorded_trial_dir(trial)
-    except ValueError:
-        return None
-    return None if directory is None else directory.parent.name
 
 
 def _required_trial_dir(trial: FrozenTrial | Trial, root: Path | None = None) -> Path:
