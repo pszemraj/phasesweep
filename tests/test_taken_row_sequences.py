@@ -129,7 +129,7 @@ def test_a_dry_run_refuses_a_standing_abort_beside_a_take_to_come(tmp_path: Path
     before = count_launches(launches)
 
     for dry_run in (True, False):
-        with pytest.raises(PhaseAbortRefusedError, match="stopped in an earlier run"):
+        with pytest.raises(PhaseAbortRefusedError, match="launches no trial: 3 consecutive"):
             run_experiment(experiment("loss2"), dry_run=dry_run)
     assert count_launches(launches) == before
 

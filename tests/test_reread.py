@@ -28,6 +28,7 @@ from phasesweep.engine import trial as trial_ops
 from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
+    PhaseAbortRefusedError,
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
     TrialEvidenceMissingError,
@@ -96,6 +97,18 @@ def _counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
         """,
     )
     return trainer, launches
+
+
+def _random_phase(name: str, n_trials: int, *, limit: int = 5) -> Phase:
+    """A seeded random phase over ``x``, whose raised target draws new trials and retries none."""
+    return Phase(
+        name=name,
+        n_trials=n_trials,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": IntParam(type="int", low=1, high=99)},
+        max_consecutive_failures=limit,
+    )
 
 
 def _stop_after_adopted_rows(rows: int) -> Callable[..., None]:
@@ -875,6 +888,29 @@ def test_a_dry_run_counts_the_member_retry_a_failing_re_read_would_owe(
 
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(changed)
+    assert _launches(launches) == 3
+
+
+@pytest.mark.integration
+def test_a_phase_its_re_reads_stop_claims_no_earlier_stop(tmp_path: Path) -> None:
+    """No earlier run stopped on a streak of re-read trials, so the run that reads them, the next one, its dry run and status all say that the phase launches no trial."""
+    trainer, launches = _counting_trainer(tmp_path)
+    phase = _random_phase("p", 3, limit=2)
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
+    raised = phase.model_copy(update={"n_trials": 5})
+    changed = _experiment(tmp_path, trainer, _metric("never_written"), phases=[raised])
+
+    refusals = []
+    for dry_run in (False, True, False):
+        with pytest.raises(PhaseAbortRefusedError) as refused:
+            run_experiment(changed, dry_run=dry_run)
+        refusals.append(str(refused.value))
+    refusals.append(str(inspect_status(changed, validate_ledger(changed)).refusals["p"]))
+
+    assert set(refusals) == {
+        "Phase 'p' launches no trial: 3 consecutive trials failed or were outside the bounds "
+        "(max_consecutive_failures=2). It runs again once phases[p].n_trials is at least 6."
+    }
     assert _launches(launches) == 3
 
 

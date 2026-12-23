@@ -81,6 +81,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _AcceptedPartialDecision,
+    _allocated_generations,
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
@@ -130,13 +131,15 @@ def _phase_refusal(
     abort, retired = _standing_abort(phase, study, policy_state)
     if abort is None or retired or retries_ended(study, experiment, phase):
         return None
-    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
-    lead = (
-        # Only the current limit or bounds make this streak an abort: no earlier run stopped on it.
-        "launches no trial"
-        if policy_state.abort is None
-        else f"stopped in an earlier run after {finished} of {abort['trial_target']} trials"
-    )
+    trials = study.get_trials(deepcopy=False)
+    ended_by = trials[policy_state.streak[-1]].user_attrs.get(GENERATION_ID_ATTR)
+    if policy_state.abort is None or ended_by not in _allocated_generations(study):
+        # Only the current limit or bounds make this streak an abort, or a kept trial ended it: no
+        # earlier run stopped on it.
+        lead = "launches no trial"
+    else:
+        finished = len(_finished_trials(trials))
+        lead = f"stopped in an earlier run after {finished} of {abort['trial_target']} trials"
 
     def stopped(cause: object) -> str:
         """Say what stops the phase and what launches it again.
