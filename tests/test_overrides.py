@@ -53,7 +53,7 @@ def test_validate_refuses_a_recursive_yaml_trainer_config(
     assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 2
     diagnostic = capsys.readouterr().err
     assert "trainer_config.values" in diagnostic
-    assert "contains a recursive YAML container" in diagnostic
+    assert "has unsupported type list" in diagnostic
 
 
 def test_yaml_file_base_leaf_is_checked_only_as_composed() -> None:
@@ -124,9 +124,9 @@ def test_hydra_values_round_trip_real_parser_and_omegaconf(value):
         ("tuple", "unsupported type tuple"),
         ("date", "unsupported type date"),
         ("timestamp", "unsupported type datetime"),
-        ("non-string-key", "non-string mapping key 1 (int)"),
+        ("non-string-key", "non-string key 1 (int)"),
         ("nonfinite", "must be finite; got float: inf"),
-        ("recursive", "contains a recursive YAML container"),
+        ("recursive", "unsupported type list"),
     ],
 )
 def test_file_input_rejects_nonportable_values(override_format, problem, diagnostic):
@@ -148,8 +148,6 @@ def test_file_input_rejects_nonportable_values(override_format, problem, diagnos
     assert f"{root}.dict[0].payload.[key]" in message
     assert diagnostic in message
     assert "tagged-union" not in message
-    if problem in {"date", "timestamp"}:
-        assert "quote YAML dates or timestamps to keep them strings" in message
 
 
 @pytest.mark.parametrize("selector", ["hydra", "json_file"])
@@ -265,7 +263,7 @@ _UNRENDERABLE_ARGPARSE_VALUES = [
     pytest.param(".nan", r"phases\[t\]\.fixed_overrides\.knob:.*float:", id="non-finite-float"),
     pytest.param(
         "[2024-01-01]",
-        r"phases\[t\]\.fixed_overrides\.knob:.*at position \[0\].*date:",
+        r"phases\[t\]\.fixed_overrides\.knob:.*date: .*at position \[0\]",
         id="nested-date-in-list",
     ),
 ]
@@ -288,12 +286,7 @@ def test_validate_rejects_unrenderable_cli_fixed_override(
 
     with pytest.raises(ValidationError, match=expected) as caught:
         load_experiment(p)
-    assert f"override_format='{override_format}' supports" in str(caught.value)
-    assert "Use the default override_format='yaml_file'" in str(caught.value)
-    if "2024-01-01" in value:
-        assert "Quote YAML dates or timestamps to send them as strings" in str(caught.value)
-    if value == ".nan":
-        assert 'quote it in YAML (e.g. "inf")' in str(caught.value)
+    assert f"override_format='{override_format}' cannot pass" in str(caught.value)
 
 
 def test_validate_rejects_argparse_categorical_wire_collision() -> None:

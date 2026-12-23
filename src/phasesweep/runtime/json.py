@@ -152,7 +152,7 @@ def json_value(value: object) -> JsonValue:
                 raise ValueError(f"JSON object keys must be strings, not {type(key).__name__}.")
             narrowed[key] = json_value(item)
         return narrowed
-    raise ValueError(f"{type(value).__name__} is not a JSON value.")
+    raise ValueError(f"unsupported type {type(value).__name__}.")
 
 
 def json_object(value: object) -> JsonObject:
