@@ -103,7 +103,5 @@ def test_a_full_output_device_fails_the_command_once_with_status_1(
 
     assert (result.returncode, result.stderr) == (
         1,
-        f"phasesweep: operational error: {OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))}\n"
-        "fix: Delete something else on the full disk to free a little space, then run the same "
-        "command again.\n",
+        f"phasesweep: operational error: {OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))}\n",
     )

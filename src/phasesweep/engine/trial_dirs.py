@@ -40,7 +40,6 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUnc
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
 from phasesweep.runtime.files import broken_symlink_detail
 from phasesweep.runtime.process import read_attempt_lifecycle
-from phasesweep.runtime.reaper import read_stale_process_identity, stale_trial_process_decision
 
 
 class ProducingAttempt(NamedTuple):
@@ -547,23 +546,6 @@ def _expected_trial_dir_name(
     )
 
 
-def _process_gone(attempt_dir: Path, attempt_id: str) -> bool:
-    """Say whether an attempt's recorded processes no longer exist.
-
-    Its lifecycle cannot say so when the disk was full as it ended.
-
-    :param Path attempt_dir: Attempt directory holding the process identity file.
-    :param str attempt_id: The attempt.
-    :raises ForeignPidNamespaceError: Another namespace's processes cannot be proven absent.
-    :return bool: Whether that is proven; False for a missing or unreadable record.
-    """
-    try:
-        identity = read_stale_process_identity(attempt_dir, expected_attempt_id=attempt_id)
-    except (OSError, ValueError):
-        return False
-    return stale_trial_process_decision(identity).action == "gone"
-
-
 def _trial_dir_for_attempt(
     experiment: Experiment,
     phase_name: str,
@@ -587,8 +569,6 @@ def _trial_dir_for_attempt(
         studies, which may supply a continuation's physical opener, defaults to None.
     :raises ProcessCleanupUncertainError: The directory's last attempt may still be running,
         or the recorded directory is unusable.
-    :raises ForeignPidNamespaceError: That attempt ran in another process namespace, where it
-        cannot be proven gone.
     :raises PhaseSweepError: The directory path could not be inspected.
     :return TrialDirectory: The directory, rebuilt under the current phase directory, with
         the trial number and attempt that opened it and why it started fresh, if applicable.
@@ -620,9 +600,7 @@ def _trial_dir_for_attempt(
                 lifecycle = None
             # Recovery's own rule for an attempt that needs no signal: a process identity is
             # one it would have to inspect or clean first.
-            settled = _attempt_process_resolution(
-                source_dir, lifecycle
-            ) != "identity" or _process_gone(source_dir, source_attempt)
+            settled = _attempt_process_resolution(source_dir, lifecycle) != "identity"
         else:
             settled = False
         if not settled:

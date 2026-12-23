@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import errno
 import functools
 import json
 import logging
@@ -118,7 +117,6 @@ from phasesweep.engine.state import (
     _finished_trials,
     _parsed_trial_outcome,
     _recorded_identity,
-    _trainer_never_started,
     _trainer_seconds,
     _trial_lifecycle,
     _trial_outcome_payload,
@@ -1038,17 +1036,6 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             raise
         except BaseException as exc:
             run.record_fatal(exc)
-            failed = exc.__cause__ if isinstance(exc, ActiveAttemptPersistenceError) else exc
-            if (
-                isinstance(failed, OSError)
-                and failed.errno == errno.ENOSPC
-                and _trainer_never_started(
-                    run.study._storage.get_trial(trial._trial_id), _experiment_dir(run.experiment)
-                )
-            ):
-                # The same command draws this trial again once the disk has space.
-                _record_outcome(run, trial, "interrupted", cause=str(exc))
-                raise
             cause = str(exc)
             if isinstance(exc, UnsafeProcessCleanupError):
                 with contextlib.suppress(Exception):
