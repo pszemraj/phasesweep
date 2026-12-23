@@ -36,7 +36,7 @@ Validate the reviewed catalog with its absolute path:
 phasesweep mcp check --catalog /absolute/path/to/catalog.yaml
 ```
 
-The check prints `ok` with permissions and `trainer cwd` for ready entries and a reason and fix for failures. It exits 0 when all checks pass and 2 when any entry fails. It probes the state directory whether or not an entry failed: an unusable `state_dir`, or unreadable or orphaned records that block launch, is named after the table and also exits 2. A catalog can pass while a recorded run still needs [recovery](mcp.md#run-state-and-recovery). For launch-enabled entries the check covers the trainer directory, a program written as an executable path, whether a launch could use the lock directory and read the experiment's lock files, and whether it could write the artifact root and journal directory. Run `phasesweep run CONFIG --dry-run` in the launch environment to check a program found through `PATH`.
+The check prints `ok` with permissions and `trainer cwd` for ready entries and the reason for a failure, with a fix when only one applies. It exits 0 when all checks pass and 2 when any entry fails. It probes the state directory whether or not an entry failed: an unusable `state_dir`, or unreadable or orphaned records that block launch, is named after the table and also exits 2. A catalog can pass while a recorded run still needs [recovery](mcp.md#run-state-and-recovery). For launch-enabled entries the check covers the trainer directory, a program written as an executable path, whether a launch could use the lock directory and read the experiment's lock files, and whether it could write the artifact root and journal directory. Run `phasesweep run CONFIG --dry-run` in the launch environment to check a program found through `PATH`.
 
 ### 3. Configure your client
 
@@ -108,7 +108,7 @@ See [shell calls](mcp.md#calling-a-tool-from-a-shell) for arguments, exit codes 
 
 Use the [catalog check](#2-create-and-review-the-catalog) after edits. If you replace the environment that supplies `phasesweep-mcp`, update the absolute executable path in the client entry or SSH command.
 
-- `MCP support is not installed`: install the MCP extra in the environment that supplies `phasesweep-mcp`.
+- `the MCP package is not installed`: install the MCP extra in the environment that supplies `phasesweep-mcp`.
 - The client cannot start the server: verify the paths in its [stdio entry](#3-configure-your-client) or [SSH command](#over-ssh), then run [the catalog check](#2-create-and-review-the-catalog).
 - Permission refusals and catalog path or storage errors point to the [catalog rules](mcp.md#the-catalog). For `catalog_status.stale: true`, or a `catalog_status.remediation` naming an entry that failed to load, run the catalog check and read the server's stderr.
 - For a missing trainer program, check the [client](#3-configure-your-client) or [SSH](#over-ssh) environment. For a changed cohort, see [the environment remedy](runtime.md#resolve-a-changed-study-or-trainer-environment).

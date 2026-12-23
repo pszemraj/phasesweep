@@ -301,7 +301,7 @@ with patch.object(PathFinder, "find_spec", side_effect=without_mcp):
         timeout=15,
     )
     assert result.returncode == 2, result.stderr
-    assert "MCP support is not installed" in result.stderr
+    assert "the MCP package is not installed" in result.stderr
     assert "pip install" in result.stderr and "[mcp]" in result.stderr
     assert "Traceback" not in result.stderr
     assert result.stdout == ""

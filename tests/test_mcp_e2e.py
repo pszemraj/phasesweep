@@ -506,8 +506,7 @@ def test_fastmcp_unexpected_errors_do_not_leak_internal_details(
 
     assert leaked.isError is True
     message = (
-        f"internal server error in {TOOL_INSPECT_EXPERIMENT}; "
-        "report it to the operator and do not retry immediately"
+        f"internal server error in {TOOL_INSPECT_EXPERIMENT}; the server's own output has the cause"
     )
     assert message in leaked.content[0].text
     with pytest.raises(ValueError, match=f"^{message}$"):

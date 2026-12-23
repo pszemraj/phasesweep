@@ -110,7 +110,7 @@ def test_mcp_call_requires_mcp_extra(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     assert result.exit_code == 2
     assert result.stdout == ""
-    assert "MCP support is not installed" in result.stderr
+    assert "the MCP package is not installed" in result.stderr
     assert MCP_EXTRA_INSTALL_COMMAND in result.stderr
     assert not (tmp_path / "state").exists()
 
