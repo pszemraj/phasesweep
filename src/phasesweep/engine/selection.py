@@ -642,9 +642,8 @@ def _search_further(phase: Phase, grow: Sequence[str], *, persistent: bool, beyo
             return f"raise n_trials and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
         target = " and raise n_trials to the new grid size" if grid else ""
         return f"extend search_space{where}{target} and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
-    kept = "; the study keeps its finished trials"
     if not grow:
-        return f"raise n_trials to search further{kept}"
+        return "raise n_trials to search further"
     standalone = STANDALONE_PHASE.format(phase=phase.name)
     if phase.sampler.type == "cmaes":
         return f"add a seeded random or TPE phase over the wider range, {standalone}"
@@ -661,9 +660,9 @@ def _search_further(phase: Phase, grow: Sequence[str], *, persistent: bool, beyo
     if in_place:
         keys = f" of {', '.join(in_place)}" if split else ""
         remedies.append(
-            f"add values{keys}{where} to search_space and raise n_trials to cover the enlarged grid{kept}"
+            f"add values{keys}{where} to search_space and raise n_trials to cover the enlarged grid"
             if grid
-            else f"widen the range in search_space and raise n_trials{kept}"
+            else "widen the range in search_space and raise n_trials"
         )
     if choices:
         keys = f" of {', '.join(choices)}" if split else ""
@@ -747,12 +746,9 @@ def _inherited_advisory(
     else:
         opening = "no trial beat the configuration it inherited"
         further = _search_further(phase, grow, persistent=experiment.persistent, beyond=False)
-    keep = f"or use `{parent}`'s measured winner"
-    if experiment.phases_inheriting(phase.name):
-        keep += (
-            f" by pointing dependents' `inherits` at `{parent}` instead of `{phase.name}`"
-            " and checking `run --dry-run` for new work"
-        )
+    remedies = [further]
+    if not same and experiment.phases_inheriting(phase.name):
+        remedies.append(f"or point later phases' `inherits` at `{parent}`")
     where = [
         *([f"at {' '.join(param_facts(baselines))}"] if baselines else []),
         *([f"with {', '.join(defaults)} left to the trainer's defaults"] if defaults else []),
@@ -763,14 +759,14 @@ def _inherited_advisory(
             f"{opening}: the winner, {name} "
             f"{objective_text(metric)}, is {parent} winner trial {measured.trial_number}, "
             + " ".join(["taken", *where, "instead of training it again"]),
-            (further,) if same else (further, keep),
+            tuple(remedies),
         )
     return Advisory(
         f"{opening}: winner {name} {objective_text(metric)}"
         f"{' is that configuration measured again' if same else ''}, "
         f"{parent} winner trial {measured.trial_number} measured "
         f"{objective_text(measured.metric)} {', '.join(where)}",
-        (further,) if same else (further, keep),
+        tuple(remedies),
     )
 
 

@@ -223,27 +223,27 @@ def test_remediation_prefix_restores_values_and_unsets_added_names(
     assert changed.remediation is not None
     assert changed.remediation.startswith(
         "Run with the recorded `TZ` to continue this study (prefix the command with "
-        "`env TZ=Europe/Berlin`), move `TZ` to execution.passthrough_env if its value does not "
-        "change results, give the phase a new `name`"
+        "`env TZ=Europe/Berlin`). If its value cannot change results, move `TZ` to "
+        "execution.passthrough_env; otherwise give the phase a new `name`."
     )
     assert "PATH: only recorded: /opt/first/bin." in str(path)
     assert path.remediation is not None
     assert path.remediation.startswith(
         "Run with the recorded `PATH` to continue this study (prefix the command with "
-        f"`env PATH={_AMBIENT['PATH']}`), move `PATH` to execution.passthrough_env"
+        f"`env PATH={_AMBIENT['PATH']}`). If its value cannot change results, move `PATH` to"
     )
     assert added.remediation is not None
     assert added.remediation.startswith(
         "Run without `PS_COHORT_ADDED` to continue this study (prefix the command with "
-        "`env -u PS_COHORT_ADDED`), move `PS_COHORT_ADDED` to execution.passthrough_env if its "
-        "value does not change results, give the phase a new `name`"
+        "`env -u PS_COHORT_ADDED`). If its value cannot change results, move `PS_COHORT_ADDED` "
+        "to execution.passthrough_env; otherwise give the phase a new `name`."
     )
     assert mixed.remediation is not None
     assert mixed.remediation.startswith(
         "Run with the recorded `TZ` and without `PS_COHORT_ADDED` to continue this study "
-        "(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`), move `TZ`, "
-        "`PS_COHORT_ADDED` to execution.passthrough_env if their values do not change results, "
-        "give the phase a new `name`"
+        "(prefix the command with `env -u PS_COHORT_ADDED TZ=Europe/Berlin`). If their values "
+        "cannot change results, move `TZ`, `PS_COHORT_ADDED` to execution.passthrough_env; "
+        "otherwise give the phase a new `name`."
     )
 
 
@@ -262,10 +262,9 @@ def test_a_listing_change_is_undone_in_the_config(monkeypatch: pytest.MonkeyPatc
     assert refused.remediation == (
         "List `HF_HOME` in execution.inherit_env again, stop listing `TZ` in "
         "execution.inherit_env and run with the recorded `HF_HOME` to continue this study "
-        "(prefix the command with `env HF_HOME=/data/hf-cache`), move `HF_HOME` to "
-        "execution.passthrough_env if its value does not change results, give the phase a new "
-        "`name` to run only it again from scratch, or set a new `experiment` name to start a "
-        "fresh study."
+        "(prefix the command with `env HF_HOME=/data/hf-cache`). If its value cannot change "
+        "results, move `HF_HOME` to execution.passthrough_env; otherwise give the phase a new "
+        "`name`."
     )
 
 
@@ -492,9 +491,8 @@ def test_a_rotated_listed_credential_is_named_without_either_value(
     log = run_log_text(experiment)
     assert text.count("Compared with trial 1: PS_SERVICE_TOKEN changed.") == 2
     assert caught.value.remediation == (
-        "Move `PS_SERVICE_TOKEN` to execution.passthrough_env to continue this study, give the "
-        "phase a new `name` to run only it again from scratch, or set a new `experiment` name to "
-        "start a fresh study."
+        "Move `PS_SERVICE_TOKEN` to execution.passthrough_env to continue this study, or give "
+        "the phase a new `name`."
     )
     assert "PS_SERVICE_TOKEN changed" in log
     for secret in ("first-made-up-secret", "second-made-up-secret"):
@@ -761,7 +759,7 @@ def test_a_failed_trials_checkpoint_continues_only_under_the_values_it_trained_w
     assert refused.value.remediation is not None
     assert refused.value.remediation.startswith(
         "Run with the recorded `DATASET` to continue this study (prefix the command with "
-        "`env DATASET=a`), move `DATASET` to execution.passthrough_env if its value does not"
+        "`env DATASET=a`). If its value cannot change results, move `DATASET` to"
     )
     monkeypatch.setenv("DATASET", "a")
     winner = run_experiment(listed(2))["p"]

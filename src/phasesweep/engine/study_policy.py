@@ -96,7 +96,6 @@ from phasesweep.engine.trial import (
     unset_listed_sentence,
 )
 from phasesweep.errors import (
-    FRESH_STUDY,
     REJUDGE_BOUNDS_STEP,
     RERUN_CLEANUP_RECOVERY,
     OperatorAction,
@@ -1361,33 +1360,35 @@ def _recorded_environment_step(change: _EnvironmentChange, purpose: str) -> str:
     return f"{step} (prefix the command with `{' '.join(prefix)}`)"
 
 
-#: Keeps the results of every other phase, where a new experiment name trains them all again. It
-#: names no phase, so phases refused for one change still share one fix.
-_RERUN_PHASE = "give the phase a new `name` to run only it again from scratch"
+def _hand_over_step(names: Sequence[str]) -> str:
+    """Say what to do about variables whose recorded values the study cannot get back to.
+
+    :param Sequence[str] names: The variables.
+    :return str: The choice between passing them through and training the phase again.
+    """
+    one = len(names) == 1
+    return (
+        f"If {'its value' if one else 'their values'} cannot change results, move "
+        f"{_listed_names(names)} to execution.passthrough_env; otherwise give the phase a new "
+        "`name`."
+    )
 
 
 def _environment_cohort_remediation(change: _EnvironmentChange) -> str:
     """Name the way back to a study's recorded environment, or the way out of it.
 
     :param _EnvironmentChange change: The difference from the recorded environment.
-    :return str: The step that continues the study and the one that starts a fresh study.
+    :return str: The step that continues the study and the one that starts the phase over.
     """
     way_back = (
         _recorded_environment_step(change, "to continue this study")
         if change.named
         else "Run in the environment that created this study to continue it"
     )
-    # The trainer may need the value it has now, as when inherit_env newly lists a name or an
-    # environment was repaired; pass-through hands it over without comparing it.
     names = [*change.restore, *change.unset]
-    hand_over = (
-        f"move {_listed_names(names)} to execution.passthrough_env if "
-        f"{'its value does' if len(names) == 1 else 'their values do'} not change "
-        "results, "
-        if names
-        else ""
-    )
-    return f"{way_back}, {hand_over}{_RERUN_PHASE}, or {FRESH_STUDY}."
+    if not names:
+        return f"{way_back}, or give the phase a new `name`."
+    return f"{way_back}. {_hand_over_step(names)}"
 
 
 def _environment_mappings(
@@ -1548,11 +1549,7 @@ def _validate_environment_cohort(
                     f"Study {study.study_name!r} has trials with different recorded trainer "
                     f"environments for {names}.",
                     action=OperatorAction.FIX_CONFIG,
-                    remediation=(
-                        f"Move {names} to execution.passthrough_env if "
-                        f"{'its value does' if len(mixed) == 1 else 'their values do'} not "
-                        f"change results, {_RERUN_PHASE}, or {FRESH_STUDY}."
-                    ),
+                    remediation=_hand_over_step(mixed),
                 )
         change = _environment_difference(current, elsewhere)
         cohorts = (

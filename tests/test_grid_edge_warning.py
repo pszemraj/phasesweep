@@ -61,8 +61,7 @@ Row = tuple[dict[str, JsonValue], float | str]
 """One trial: its params, and its metric or the state ``fail``, ``infeasible`` or ``interrupted``."""
 
 _GROW_GRID = (
-    "; add values beyond the bound to search_space and raise n_trials to cover the enlarged grid; "
-    "the study keeps its finished trials"
+    "; add values beyond the bound to search_space and raise n_trials to cover the enlarged grid"
 )
 _STANDALONE = "with no `inherits` and `p`'s other values set in `fixed_overrides`"
 _INHERIT_CHOICES = f"; add a phase over values beyond the bound, {_STANDALONE}"
@@ -434,23 +433,16 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     # A winner at the inherited lr=3 is the parent's configuration again, which leaves the
     # parent's winner no alternative to name. The child's draw of that cell is the parent's own
     # measurement, taken instead of trained again, so the advisory says the winner is that row.
-    fact, keep = (
-        (
-            f"the winner, objective {lr.metric:g}, is depth winner trial {depth.trial_number}, "
-            "taken at lr=3 instead of training it again",
-            "",
-        )
+    fact = (
+        f"the winner, objective {lr.metric:g}, is depth winner trial {depth.trial_number}, "
+        "taken at lr=3 instead of training it again"
         if 3 in choices
-        else (
-            f"winner objective {lr.metric:g}, depth winner trial {depth.trial_number} measured "
-            f"{depth.metric:g} at lr=3",
-            "; or use `depth`'s measured winner",
-        )
+        else f"winner objective {lr.metric:g}, depth winner trial {depth.trial_number} measured "
+        f"{depth.metric:g} at lr=3"
     )
     expected = (
         f"no trial beat the configuration it inherited: {fact}; add values "
-        "to search_space and raise n_trials to cover the enlarged grid; the study keeps its "
-        f"finished trials{keep}"
+        "to search_space and raise n_trials to cover the enlarged grid"
         if advises
         else None
     )
@@ -667,10 +659,7 @@ def test_a_dependent_can_follow_the_measured_parent_winner_directly(tmp_path: Pa
     assert original["dependent"].metric == 2.0
     view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
     assert view.inherited_advisory is not None
-    assert (
-        "use `parent`'s measured winner by pointing dependents' `inherits` at `parent` "
-        "instead of `lr` and checking `run --dry-run` for new work" in view.inherited_advisory
-    )
+    assert view.inherited_advisory.endswith("; or point later phases' `inherits` at `parent`")
 
     follow = Phase(name="dependent", n_trials=1, gpu_policy="none", inherits=["parent"])
     updated = make_experiment(
@@ -722,21 +711,21 @@ def _inherited_text(
 
 
 def test_a_winner_at_1_is_not_the_boolean_configuration_it_inherited() -> None:
-    """A winner trained with the integer 1 where the phase inherited ``true`` is another configuration, so the parent's winner stays on offer; the inherited value itself is that configuration again."""
+    """A winner trained with the integer 1 where the phase inherited ``true`` is another configuration; the inherited value itself is that configuration again."""
     child = _save_grid(resume=[True, False])
     other = _inherited_text(child, params={"resume": 1})
     again = _inherited_text(child, params={"resume": True})
     assert other is not None and again is not None
-    assert "measured again" not in other and "or use `lr`'s measured winner" in other
-    assert "measured again" in again and "or use" not in again
+    assert "measured again" not in other
+    assert "measured again" in again
 
 
 def test_a_parent_at_the_trainers_own_default_is_the_inherited_configuration() -> None:
-    """A searched key no config layer sets ran at the trainer's default in the parent, so a winner no better than the parent's is reported with the key named and the parent's winner on offer."""
+    """A searched key no config layer sets ran at the trainer's default in the parent, so a winner no better than the parent's is reported with the key named."""
     text = _inherited_text(_save_grid(warmup=[10, 20]), params={"warmup": 10})
     assert text is not None
     assert "measured 0.5 with warmup left to the trainer's defaults" in text
-    assert "measured again" not in text and "or use `lr`'s measured winner" in text
+    assert "measured again" not in text
 
 
 def _save_grid(**space: list[JsonValue]) -> dict[str, object]:
@@ -801,7 +790,7 @@ def test_a_parent_trained_on_other_devices_measured_nothing_for_the_child(
 
 
 _STANDALONE_SAVE = "with no `inherits` and `save`'s other values set in `fixed_overrides`"
-_MORE_TRIALS = "raise n_trials to search further; the study keeps its finished trials"
+_MORE_TRIALS = "raise n_trials to search further"
 
 
 @pytest.mark.parametrize(
@@ -809,14 +798,13 @@ _MORE_TRIALS = "raise n_trials to search further; the study keeps its finished t
     [
         (
             _save_grid(save_steps=[10, 20]),
-            "add values to search_space and raise n_trials to cover the enlarged grid; "
-            "the study keeps its finished trials",
+            "add values to search_space and raise n_trials to cover the enlarged grid",
         ),
         (_save_grid(tag=["a", "b"]), f"add a phase over other values, {_STANDALONE_SAVE}"),
         (
             {**_save_grid(save_steps=[10, 20], tag=["a", "b"]), "n_trials": 4},
             "add values of save_steps to search_space and raise n_trials to cover the enlarged "
-            "grid; the study keeps its finished trials; or add a phase over other values of tag, "
+            "grid; or add a phase over other values of tag, "
             f"{_STANDALONE_SAVE}",
         ),
         (
@@ -841,7 +829,7 @@ def test_the_inherited_advisory_names_only_extensions_optuna_accepts(
     start = " ".join(f"{key}={20 if key == 'save_steps' else 'a'}" for key in space)
     assert _inherited_text(child) == (
         "no trial beat the configuration it inherited: winner objective 0.6, lr winner trial 0 "
-        f"measured 0.5 at {start}; {remedy}; or use `lr`'s measured winner"
+        f"measured 0.5 at {start}; {remedy}"
     )
 
 
