@@ -47,25 +47,18 @@ class PhaseSweepError(RuntimeError):
 
     @classmethod
     def rewrap(
-        cls,
-        cause: BaseException,
-        *args: object,
-        action: OperatorAction | None = None,
-        remediation: str | None = None,
+        cls, cause: BaseException, *args: object, action: OperatorAction | None = None
     ) -> Self:
         """Build a translated failure that keeps a PhaseSweepError cause's action and step.
 
         :param BaseException cause: Failure being translated.
         :param object args: Arguments for the new error; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the cause's.
-        :param str | None remediation: Concrete step, defaults to the cause's.
         :return Self: The new error, for the caller to raise ``from cause``.
         """
-        if action is None and isinstance(cause, PhaseSweepError):
-            action = cause.action
-        if remediation is None and isinstance(cause, PhaseSweepError):
-            remediation = cause.remediation
-        return cls(*args, action=action, remediation=remediation)
+        if not isinstance(cause, PhaseSweepError):
+            return cls(*args, action=action)
+        return cls(*args, action=action or cause.action, remediation=cause.remediation)
 
 
 class PathFreeStep(str):
