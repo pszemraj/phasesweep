@@ -1015,7 +1015,8 @@ def new_study_note(
 ) -> str | None:
     """Say why a phase starts a new study beside the ones it already has, and that they stay.
 
-    The old values come from the phase's last published winner; without one, only new values show.
+    With one earlier study, the old values come from the phase's last published winner. Without
+    such a winner, or with several earlier studies, only the new values show.
 
     :param Experiment experiment: The experiment whose publication holds the old values.
     :param Phase phase: The phase whose addressed study holds no trials yet.
@@ -1031,9 +1032,13 @@ def new_study_note(
     from phasesweep.engine.read import _latest_parent_overrides
 
     current = _inherited_values(phase, inherited)
-    recorded = _latest_parent_overrides(
-        experiment, _resolve_publication_pointer(experiment), None
-    ).get(phase.name)
+    recorded = (
+        _latest_parent_overrides(experiment, _resolve_publication_pointer(experiment), None).get(
+            phase.name
+        )
+        if len(populated) == 1
+        else None
+    )
     published = (
         {}
         if recorded is None
@@ -1044,10 +1049,12 @@ def new_study_note(
         change = format_changed_keys(changes) or "different values"
     else:
         change = capped_listing([f"{path}: {_render_value(new)}" for path, _old, new in changes])
-    return (
-        f"inherits {change}, so it starts a new study; "
-        f"the earlier study keeps its {plural(len(populated[-1]), 'trial')}."
+    kept = (
+        f"the earlier study keeps its {plural(len(populated[0]), 'trial')}"
+        if len(populated) == 1
+        else "the earlier studies keep their trials"
     )
+    return f"inherits {change}, so it starts a new study; {kept}."
 
 
 def _identity_record(
