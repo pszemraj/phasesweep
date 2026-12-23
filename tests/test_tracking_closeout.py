@@ -419,7 +419,10 @@ def test_a_different_target_sends_nothing_and_the_original_config_delivers(
 
     assert "MLflow at 'http://moved:5000' does not hold run " in str(refused.value)
     assert f"recorded at {experiment.mlflow.tracking_uri!r}" in str(refused.value)
-    assert refused.value.remediation == "see --new-store in `phasesweep sync-tracking --help`."
+    assert refused.value.remediation == (
+        "serve the store that holds it, or, if that store is gone for good, see --new-store in "
+        "`phasesweep sync-tracking --help`."
+    )
     assert sweep.uploads == []
     assert publication.sync_tracking(experiment) == {"pending": 0, "delivered": 2}
     assert sweep.summaries() == ["KILLED"]

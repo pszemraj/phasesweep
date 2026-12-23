@@ -721,7 +721,8 @@ def _missing_run(experiment: Experiment, witness: RunBinding) -> TrackingTargetU
     """Refuse a store that lacks the run the tree recorded.
 
     A store served by mistake and one served after the tree's own is gone for good look the
-    same, so only the ``--new-store`` option moves a study to another store.
+    same, so only the ``--new-store`` option moves a study to another store. The step names it
+    second, since it drops what the recorded store was still to receive or to answer.
 
     :param Experiment experiment: The configured target.
     :param RunBinding witness: The recorded run missing from that target.
@@ -734,7 +735,10 @@ def _missing_run(experiment: Experiment, witness: RunBinding) -> TrackingTargetU
     return TrackingTargetUnavailableError(
         f"MLflow at {settings.tracking_uri!r} does not hold run {witness['run_id']}, which "
         f"this sweep recorded {place}.",
-        remediation="see --new-store in `phasesweep sync-tracking --help`.",
+        remediation=(
+            "serve the store that holds it, or, if that store is gone for good, see --new-store in "
+            "`phasesweep sync-tracking --help`."
+        ),
     )
 
 

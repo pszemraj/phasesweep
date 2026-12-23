@@ -37,7 +37,10 @@ _TRAINER_PASSTHROUGH = ["MLFLOW_DISABLE_TELEMETRY"]
 
 #: The refusal of a store that lacks a run recorded at the same address, and its one step.
 _LOST_RUN = r"does not hold run \w+, which this sweep recorded there\."
-_NEW_STORE_STEP = "see --new-store in `phasesweep sync-tracking --help`."
+_NEW_STORE_STEP = (
+    "serve the store that holds it, or, if that store is gone for good, see --new-store in "
+    "`phasesweep sync-tracking --help`."
+)
 
 
 @pytest.fixture(scope="session")
