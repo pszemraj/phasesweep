@@ -440,7 +440,9 @@ def test_resume_refusal_names_the_changed_selection_input(
     assert isinstance(refused.value, ResumeSelectionChangedError)
     remediation = failure["remediation"]
     assert isinstance(remediation, str)
-    assert remediation.startswith(f"A phase this launch skipped was selected under {cause}.")
+    assert remediation == (
+        f"A phase this launch skipped was selected under {cause}. Launch without `from_phase`."
+    )
     assert "bounds" not in remediation
 
 

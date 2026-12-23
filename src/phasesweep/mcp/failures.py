@@ -306,7 +306,8 @@ def _resume_wording(error: PhaseSweepError, _run_id: str) -> str:
         if isinstance(error, ResumeSelectionChangedError)
         else "has no published winner"
     )
-    return _with_users_step(f"A phase this launch skipped {why}.", error)
+    # The agent chose what to skip, so the step is its own, not the command line's.
+    return f"A phase this launch skipped {why}. Launch without `from_phase`."
 
 
 def _storage_wording(error: PhaseSweepError, run_id: str) -> str:
