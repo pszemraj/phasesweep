@@ -23,7 +23,7 @@ class StudyFingerprintMismatchError(PhaseSweepError):
 
 
 class ResumeSelectionChangedError(StudyFingerprintMismatchError):
-    """A resume would skip a phase whose winner was selected under bounds, a ``repeats.reduce`` or reading settings the config has since changed."""
+    """A resume would skip a phase whose winner was selected under a config that has since changed."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 

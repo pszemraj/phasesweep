@@ -424,8 +424,8 @@ def _fingerprint_wording(error: PhaseSweepError, run_id: str) -> str:
 def _resume_wording(error: PhaseSweepError, _run_id: str) -> str:
     """Name the launch that runs a skipped phase whose winner cannot be reused.
 
-    :param PhaseSweepError error: A missing winner, or one selected under bounds, a
-        ``repeats.reduce`` or reading settings the config has since changed.
+    :param PhaseSweepError error: A missing winner, or one selected under a config that has
+        since changed.
     :param str _run_id: Unused.
     :return str: The remediation.
     """

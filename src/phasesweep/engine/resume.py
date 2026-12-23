@@ -25,7 +25,6 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
     ResumeSelectionChangedError,
     ResumeWinnerMissingError,
-    StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     WinnerIntegrityError,
     phase_timeout,
@@ -47,7 +46,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _validate_trial_target,
 )
-from phasesweep.errors import REJUDGE_BOUNDS_STEP, OperatorAction, grown_grid_step, short_digest
+from phasesweep.errors import REJUDGE_BOUNDS_STEP, OperatorAction, grown_grid_step
 from phasesweep.runtime.json import JsonObject, json_map
 
 # The only way past a skipped phase's published winner when no study outlives the run.
@@ -195,9 +194,8 @@ def _load_winner(
     :raises ResumeWinnerMissingError: The publication holds no winner for the phase.
     :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
         partial-result policy, or carries a ``repeats`` block that is not the phase's axis.
-    :raises StudyFingerprintMismatchError: The winner was produced by a different config.
-    :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce`` or reading
-        settings require reselecting the winner.
+    :raises ResumeSelectionChangedError: The current bounds, ``repeats.reduce``, reading
+        settings or any other part of the config require the phase to run or reselect first.
     :raises TrialEvidenceMissingError: The winner's source trial evidence is missing or changed.
     :return Winner: The accepted winner; a copy fingerprinted in the current trainer directory
         when it was accepted in the recorded one that moved.
@@ -279,19 +277,18 @@ def _load_winner(
                 remediation=f"Run with `--from-phase {phase.name}` to re-read the phase's kept trials.",
                 changed=("different reading settings",),
             )
-        # A winner file records only the hash, so the refusal can name no changed key. MCP shows
-        # the step without the message, so the step names the winner it means.
-        produced = f"the config that produced the winner of `{phase.name}`"
-        raise StudyFingerprintMismatchError(
-            f"Winner file {path} was produced by a different config (stored fingerprint "
-            f"{short_digest(stored_fp)} != current {short_digest(current_fp)}).",
-            action=OperatorAction.FIX_CONFIG,
+        # A winner file records only the hash, so the refusal can name no changed key. The run it
+        # asks for compares the study's recorded config and can.
+        raise ResumeSelectionChangedError(
+            f"Skipped phase {phase.name!r} was selected under a different config.",
             remediation=(
                 f"Run with `--from-phase {phase.name}`, which reuses the trials this config still "
                 "matches and names any setting that must change back."
                 if experiment.persistent
-                else f"Restore {produced}, or run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
+                else "Restore the config that produced its winner, or run "
+                f"{_WITHOUT_FROM_PHASE_IN_MEMORY}."
             ),
+            changed=("a different config",),
         )
 
     if winner.completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:

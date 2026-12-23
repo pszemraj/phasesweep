@@ -340,6 +340,7 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
     [
         pytest.param("reducer", "repeats.reduce 'mean', not the configured 'median'", id="reducer"),
         pytest.param("reading", "different reading settings", id="reading"),
+        pytest.param("training", "a different config", id="training"),
     ],
 )
 def test_resume_refusal_names_the_changed_selection_input(
@@ -368,6 +369,10 @@ def test_resume_refusal_names_the_changed_selection_input(
     changed = (
         experiment("median", "minimize") if change == "reducer" else experiment("mean", "maximize")
     )
+    if change == "training":
+        first, last = changed.phases
+        retrained = first.model_copy(update={"fixed_overrides": {"wd": 0.2}})
+        changed = changed.model_copy(update={"phases": [retrained, last]})
     config = write_experiment_config(tmp_path / "srv.yaml", changed)
     app, _registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)

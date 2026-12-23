@@ -17,6 +17,7 @@ from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import FloatParam, IntParam, Sampler
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
+    ResumeSelectionChangedError,
     RunRequestError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
@@ -692,12 +693,11 @@ def test_from_phase_rejects_stale_parent_winner(
     run_experiment(exp_v1)
 
     exp_v2 = _two_phase_experiment(workdir=workdir, trainer=trainer, **after)
-    with pytest.raises(StudyFingerprintMismatchError, match="different config") as excinfo:
+    with pytest.raises(ResumeSelectionChangedError, match="different config") as excinfo:
         run_experiment(exp_v2, from_phase="lr")
-    assert type(excinfo.value) is StudyFingerprintMismatchError
     assert excinfo.value.action is OperatorAction.FIX_CONFIG
     assert operator_step(excinfo.value).startswith(
-        "Restore the config that produced the winner of `arch`, or run "
+        "Restore the config that produced its winner, or run "
     )
     assert "Re-run phase" not in str(excinfo.value)
 

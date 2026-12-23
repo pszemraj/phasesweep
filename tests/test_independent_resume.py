@@ -109,7 +109,7 @@ def test_from_phase_names_the_skipped_phase_to_reread(tmp_path: Path, changed_se
             run_experiment(changed, from_phase="child", dry_run=dry_run)
         message = cli_refusal_text(refused.value)
         if training_changed:
-            assert "was produced by a different config" in message
+            assert "Skipped phase 'parent' was selected under a different config." in message
             assert "Run with `--from-phase parent`, which reuses" in message
         else:
             assert (
