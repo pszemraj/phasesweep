@@ -104,7 +104,7 @@ def _lender_rows(
     trials = lender.get_trials(deepcopy=False)
     standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
     rows = [trials[number] for number in standing]
-    return (lender, rows) if all(same_cohort(environment, lender, row) for row in rows) else None
+    return (lender, rows) if all(same_cohort(environment, row) for row in rows) else None
 
 
 def lent_attempts(

@@ -565,7 +565,7 @@ def _stand_in_lender(
         return None
     launched = _environment_identity(experiment, found.parent, require_wandb_online=False)
     shared = {launched.digest == environment.digest} | {
-        same_cohort(environment, study, row)
+        same_cohort(environment, row)
         for study in studies.get(found.parent, ())
         for row in study.get_trials(deepcopy=False)
         if _trainer_seconds(row) is not None

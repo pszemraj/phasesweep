@@ -49,9 +49,9 @@ from phasesweep.engine.trial import (
     _missing_trainer_cwd,
     _shell_reported_signal,
     _unset_listed_names,
+    environment_digest,
     unset_listed_sentence,
 )
-from phasesweep.engine.trial_dirs import ProducingAttempt
 from phasesweep.errors import CHANGED_VARIABLES_STEP, OperatorAction
 from phasesweep.runtime.json import json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
@@ -133,10 +133,9 @@ def _environment_difference(
     :return str | None: The differences as one sentence, or ``None`` when no trial recorded any.
     """
     for trial in reversed(trials):
-        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
-        if mapping is None:
+        recorded = _recorded_environment(current, trial)
+        if recorded is None:
             continue
-        recorded = current.comparable(mapping)
         composed = current.tracked
         if _trainer_failed(trial):
             composed = {name: value for name, value in composed.items() if name in recorded}
@@ -146,64 +145,37 @@ def _environment_difference(
     return None
 
 
-def _environment_mappings(
-    trials: Sequence[optuna.trial.FrozenTrial],
-) -> dict[str, dict[str, str]]:
-    """Index the tracked mappings trials recorded by their digest.
-
-    A trial that recorded only a digest takes the mapping of another trial with that digest.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: Trials of one study, with any it takes.
-    :return dict[str, dict[str, str]]: Mapping by recorded digest.
-    """
-    mappings: dict[str, dict[str, str]] = {}
-    for trial in trials:
-        digest = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
-        mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
-        if isinstance(digest, str) and mapping is not None:
-            mappings[digest] = mapping
-    return mappings
-
-
-def _trial_cohort(
-    current: EnvironmentIdentity,
-    trial: optuna.trial.FrozenTrial,
-    mappings: Mapping[str, Mapping[str, str]],
-) -> str | None:
-    """Return the environment digest a trial has as the current config compares it.
+def _recorded_environment(
+    current: EnvironmentIdentity, trial: optuna.trial.FrozenTrial
+) -> dict[str, str] | None:
+    """Return the trainer environment a trial recorded, as the current config compares it.
 
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
     :param optuna.trial.FrozenTrial trial: The trial.
-    :param Mapping[str, Mapping[str, str]] mappings: :func:`_environment_mappings` of the trials
-        it is judged among.
-    :return str | None: The digest to set beside ``current.digest``, or ``None`` when the trial
-        has no environment identity.
+    :return dict[str, str] | None: The mapping to set beside ``current.tracked``, or ``None``
+        when the trial has no environment identity.
     """
-    environment = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
-    if not isinstance(environment, str) or not environment:
+    mapping = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
+    if mapping is None or not trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR):
         return None
-    return current.cohort_digest(environment, mappings.get(environment))
+    return current.comparable(mapping)
 
 
-def same_cohort(
-    current: EnvironmentIdentity, study: optuna.Study, trial: optuna.trial.FrozenTrial
-) -> bool:
-    """Say whether a trial of a study belongs to the environment cohort this invocation launches.
+def same_cohort(current: EnvironmentIdentity, trial: optuna.trial.FrozenTrial) -> bool:
+    """Say whether a trial belongs to the environment cohort this invocation launches.
 
     This is the per-trial rule :func:`_validate_environment_cohort` refuses a study by, so a trial
     that passes it never makes a study that takes it refuse itself.
 
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
-    :param optuna.Study study: Study holding the trial.
     :param optuna.trial.FrozenTrial trial: The trial.
     :return bool: Whether its environment, as the current config compares it, is this one.
     """
-    mappings = _environment_mappings([*study.get_trials(deepcopy=False), trial])
-    return _trial_cohort(current, trial, mappings) == current.digest
+    return _recorded_environment(current, trial) == current.tracked
 
 
 def checkpoint_from_elsewhere(
-    current: EnvironmentIdentity, producers: Iterable[ProducingAttempt]
+    current: EnvironmentIdentity, producers: Iterable[optuna.trial.FrozenTrial]
 ) -> str | None:
     """Say that a trainer directory holds training from another environment, which no launch may continue.
 
@@ -211,14 +183,13 @@ def checkpoint_from_elsewhere(
     Continuing that trial's checkpoint would train one result under two environments.
 
     :param EnvironmentIdentity current: Semantic environment this invocation composes.
-    :param Iterable[ProducingAttempt] producers: The attempts that may have trained in the directory.
+    :param Iterable[optuna.trial.FrozenTrial] producers: The producing rows of the attempts that may have trained in the directory.
     :return str | None: What differs, following "because", or ``None`` when all share this environment.
     """
-    for study, trial, _ in producers:
-        if same_cohort(current, study, trial):
+    for trial in producers:
+        if same_cohort(current, trial):
             continue
-        recorded = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {}
-        changes = _environment_entries(current.comparable(recorded), current.tracked)
+        changes = _environment_entries(_recorded_environment(current, trial) or {}, current.tracked)
         named = f" ({capped_listing(list(changes.values()))})" if changes else ""
         return f"trial {trial.number} trained there under another trainer environment{named}"
     return None
@@ -326,18 +297,14 @@ def phase_environment(
         failed = [
             trial
             for trial in held.failed
-            if not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
+            if not current.extends(_recorded_environment(current, trial) or {})
         ]
         if held.failed and not held.exact and any_shell:
             return None
         for trial in (*held.exact, *failed):
-            recorded = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
+            recorded = _recorded_environment(current, trial)
             if recorded is not None:
-                return replace(
-                    current,
-                    digest=current.comparable_digest(recorded),
-                    tracked=current.comparable(recorded),
-                )
+                return replace(current, digest=environment_digest(recorded), tracked=recorded)
         if held.exact or held.failed:
             break
     return None if any_shell else current
@@ -371,42 +338,36 @@ def _validate_environment_cohort(
     exact, failed = _environment_holders(
         study.get_trials(deepcopy=False), phase, root, later, launching=launching
     )
-    mappings = _environment_mappings(exact)
-    recorded: set[str] = set()
+    recorded: list[dict[str, str]] = []
     elsewhere: list[optuna.trial.FrozenTrial] = []
     for trial in exact:
-        environment = _trial_cohort(current, trial, mappings)
+        environment = _recorded_environment(current, trial)
         if environment is None:
             raise StudySchemaMismatchError(
                 f"Study {study.study_name!r} holds records this PhaseSweep cannot use."
             )
-        recorded.add(environment)
-        if environment != current.digest:
+        if environment not in recorded:
+            recorded.append(environment)
+        if environment != current.tracked:
             elsewhere.append(trial)
+    if len(recorded) > 1:
+        first, *others = recorded
+        mixed = {name for other in others for name in _environment_entries(first, other)}
+        names = ", ".join(f"`{name}`" for name in sorted(mixed))
+        raise StudyFingerprintMismatchError(
+            f"The recorded trials of phase {phase.name!r} ran under more than one trainer "
+            f"environment; they differ in {names}.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=CHANGED_VARIABLES_STEP,
+        )
     if not elsewhere:
         elsewhere = [
             trial
             for trial in failed
-            if not current.extends(json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str) or {})
+            if not current.extends(_recorded_environment(current, trial) or {})
         ]
-    if len(recorded) > 1 or (launching and elsewhere):
-        # No environment fits trials that disagree among themselves, so this names only where they
-        # differ.
-        if len(recorded) > 1 and mappings:
-            first, *others = (current.comparable(values) for values in mappings.values())
-            mixed = sorted(
-                {name for other in others for name in _environment_entries(first, other)}
-            )
-            if mixed:
-                names = ", ".join(f"`{name}`" for name in mixed)
-                raise StudyFingerprintMismatchError(
-                    f"The recorded trials of phase {phase.name!r} ran under more than one "
-                    f"trainer environment; they differ in {names}.",
-                    action=OperatorAction.FIX_CONFIG,
-                    remediation=CHANGED_VARIABLES_STEP,
-                )
-        # A launch records a trial's environment beside its digest, so a digest that differs has
-        # a mapping that says where.
+    if launching and elsewhere:
+        # Each of these trials recorded an environment that differs, so there is a change to name.
         change = _environment_difference(current, elsewhere)
         assert change is not None
         raise StudyFingerprintMismatchError(

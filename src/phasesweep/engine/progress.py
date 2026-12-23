@@ -258,7 +258,7 @@ def _log_reruns(
         trials,
         reruns,
         root,
-        continues=lambda source: same_cohort(identity, study, source),
+        continues=lambda source: same_cohort(identity, source),
     )
     if continuing:
         covers = (

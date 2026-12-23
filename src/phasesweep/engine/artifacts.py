@@ -296,13 +296,13 @@ def _warn_environment_drift(
         phase_name,
         require_wandb_online=False,
     )
-    if current.cohort_digest(stored_digest, stored_environment) == current.digest:
+    changes: dict[str, str] = {}
+    if stored_environment is not None:
+        changes = _environment_entries(current.comparable(stored_environment), current.tracked)
+        if not changes:
+            return
+    elif stored_digest == current.digest:
         return
-    changes = (
-        _environment_entries(current.comparable(stored_environment), current.tracked)
-        if stored_environment is not None
-        else {}
-    )
     named = f": {capped_listing(list(changes.values()))}" if changes else ""
     _warn_once(
         log,

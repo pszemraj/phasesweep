@@ -325,20 +325,16 @@ def mark_current_format(experiment: Experiment, *studies: optuna.Study) -> None:
         _write_artifact_root_binding(experiment)
 
 
-def stamped_environment_attrs(
-    identity: EnvironmentIdentity, *, mapping: bool = True
-) -> dict[str, object]:
+def stamped_environment_attrs(identity: EnvironmentIdentity) -> dict[str, object]:
     """Return the trainer-environment attributes a run stamps on an allocated trial.
 
     :param EnvironmentIdentity identity: Environment identity the trial was launched under.
-    :param bool mapping: Whether to include the tracked mapping, which a trial recorded before
-        it existed lacks.
-    :return dict[str, object]: The digest attribute, plus the tracked mapping when requested.
+    :return dict[str, object]: The digest and the tracked mapping.
     """
-    attrs: dict[str, object] = {TRAINER_ENV_DIGEST_ATTR: identity.digest}
-    if mapping:
-        attrs[TRAINER_ENV_ATTR] = dict(identity.tracked)
-    return attrs
+    return {
+        TRAINER_ENV_DIGEST_ATTR: identity.digest,
+        TRAINER_ENV_ATTR: dict(identity.tracked),
+    }
 
 
 def add_synthetic_trial(
@@ -422,19 +418,14 @@ def add_synthetic_trial(
     )
 
 
-def study_with_stamped_environment(
-    identity: EnvironmentIdentity, *, mapping: bool = True
-) -> optuna.Study:
+def study_with_stamped_environment(identity: EnvironmentIdentity) -> optuna.Study:
     """Return an in-memory study ``t::p`` holding one trial stamped as a run stamps it.
 
     :param EnvironmentIdentity identity: Environment identity the trial was launched under.
-    :param bool mapping: Whether the trial records the tracked mapping beside its digest.
     :return optuna.Study: The study with its one completed trial.
     """
     study = optuna.create_study(study_name="t::p")
-    add_synthetic_trial(
-        study, value=1.0, user_attrs=stamped_environment_attrs(identity, mapping=mapping)
-    )
+    add_synthetic_trial(study, value=1.0, user_attrs=stamped_environment_attrs(identity))
     return study
 
 

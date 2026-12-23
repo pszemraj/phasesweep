@@ -670,7 +670,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             elsewhere := checkpoint_from_elsewhere(
                 run.environment_identity,
                 (
-                    attempts[launch.attempt_id]
+                    attempts[launch.attempt_id].trial
                     for launch in started_launches(launches.get(directory.path.name, ()))
                 ),
             )
