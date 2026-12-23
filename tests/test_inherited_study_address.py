@@ -281,7 +281,9 @@ def test_a_phase_inserted_or_removed_at_the_base_value_retrains_nothing_after_it
 
     notice = inspect_status(long, validate_ledger(long)).refusals["last"]
     assert str(notice) == "Phase 'last' has not run since the phases before it changed."
-    with pytest.raises(PruneReadingChangedError, match="moves . finished trials? of phase 'last'"):
+    with pytest.raises(
+        PruneReadingChangedError, match="can move . finished trials? of phase 'last'"
+    ):
         plan_prune(long)
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         run_experiment(long, dry_run=True)
@@ -317,7 +319,7 @@ def test_an_inserted_phase_beside_a_replaced_search_space_trains_only_the_new_va
     edited = _chain(tmp_path, trainer, middle=True, ys=(1, 2), sampler="grid")
     run_experiment(edited.model_copy(update={"phases": edited.phases[:2]}))
 
-    with pytest.raises(PruneReadingChangedError, match="moves 1 finished trial of phase 'last'"):
+    with pytest.raises(PruneReadingChangedError, match="can move 1 finished trial of phase 'last'"):
         plan_prune(edited)
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         winner = run_experiment(edited)

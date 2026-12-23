@@ -806,9 +806,11 @@ def _refuse_unplaced_trials(
             f"{'was' if reused == 1 else 'were'} scored ({changes}), so prune cannot tell which "
             "trial the next run selects."
             if changes
-            else f"The next run moves {trials} of phase {phase.name!r} to a new study, so prune "
+            else f"The next run can move {trials} of phase {phase.name!r} to a new study, so prune "
             "cannot tell which trial it selects.",
-            remediation="Run this config first, which reuses them without retraining, then prune.",
+            remediation="Run this config first, which reuses them without retraining, then prune."
+            if changes
+            else "Run this config first, then prune.",
         )
     return addresses
 
