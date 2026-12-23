@@ -38,6 +38,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.taking import lent_attempts
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import PhaseSweepError
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.redaction import status_payload
 from phasesweep.mcp.snapshots import run_result_snapshot
 from phasesweep.runtime.json import JsonObject
@@ -1318,16 +1319,26 @@ def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(
 
 
 def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> None:
-    """The one new value crashes, so nothing shows whether the trainer still works and the taken result does not stand for the phase: the run stops there, as does the same command again. After the fix, the raised target trains that value alone."""
+    """The one new value crashes, so nothing shows whether the trainer still works and the taken result does not stand for the phase: the run stops there, as does the same command again. ``status`` and the MCP failure both name the failure, and neither says to launch the same config again. After the fix, the raised target trains that value alone."""
     trainer, launches = _trainer(tmp_path, fail_y=1)
     child: JsonObject = {
         "n_trials": 2,
         "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
     }
     for _ in range(2):
-        with pytest.raises(PhaseSweepError, match="Every trial this phase trained failed"):
+        with pytest.raises(PhaseSweepError, match="Every trial this phase trained failed") as stop:
             run_experiment(_experiment(tmp_path, trainer, child=child))
+        payload = terminal_failure_payload(
+            stop.value, run_id="run-1", stage="run", cleanup_confirmed=True
+        )
+        assert "fix the trainer" in str(payload["remediation"])
     assert count_launches(launches) == 4
+    config = write_experiment_config(
+        tmp_path / "exp.yaml", _experiment(tmp_path, trainer, child=child)
+    )
+    shown = " ".join(invoke_cli(["status", str(config)]).output.split())
+    assert "Phase 'c' has no feasible winner." in shown
+    assert "raise phases[c].n_trials from 2 to 3" in shown
     _trainer(tmp_path)
 
     winners = run_experiment(_experiment(tmp_path, trainer, child={**child, "n_trials": 3}))

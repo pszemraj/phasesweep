@@ -237,7 +237,7 @@ def rank_study(
 ) -> StudyRanking:
     """Rank a study's feasible COMPLETE trials, or its complete repeat groups, and pick the best.
 
-    An exact tie in the signed value goes to the lowest draw position. A study with a
+    Nothing ranks while a result taken from a parent is all the study has (:func:`_only_taken_is_left`). An exact tie in the signed value goes to the lowest draw position. A study with a
     recorded identity ranks its own repeat groups, so a sibling's new config cannot regroup it.
 
     :param optuna.Study study: Study of the phase being ranked.
@@ -254,8 +254,8 @@ def rank_study(
         if groups is None
         else [pair for group in groups.groups for pair in groups.members[group.representative]]
     )
-    if not scored:
-        return StudyRanking(trials, groups, scored, [], None)
+    if not scored or _only_taken_is_left(trials, taken_rows(study)):
+        return StudyRanking(trials, groups, [], [], None)
     positions = _draw_positions(trials)
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
     if groups is None:
@@ -343,14 +343,10 @@ def select_winner(
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
     ranking = rank_study(study, experiment, phase)
     trials, ranked, winning = ranking.trials, ranking.groups, ranking.group
-    only_taken = _only_taken_is_left(trials, taken_rows(study))
-    if only_taken or not ranking.members:
+    if not ranking.members:
         message = "No completed trials in phase."
-        if only_taken:
-            message = (
-                "Every trial this phase trained failed. Only the result taken from its parent is "
-                "left, and it cannot show whether the trainer still works."
-            )
+        if _only_taken_is_left(trials, taken_rows(study)):
+            message = "Every trial this phase trained failed; only its parent's result is left."
         elif ranked is not None:
             size, incomplete = len(ranked.axis.values), len(ranked.standing) - len(ranked.groups)
             message = (
@@ -363,13 +359,7 @@ def select_winner(
         answer = None if phase is None else _raise_answer(phase, trials, None)
         raise (PhaseTrialsFailedError if failed else PhaseTrialsInfeasibleError)(
             message + _metric_bounds_note(trials, experiment),
-            remediation=_no_feasible_remedy(experiment, trials, phase)
-            + (
-                " If the values cannot run here, search others, or remove the phase and let later "
-                "phases inherit its parent."
-                if only_taken
-                else ""
-            ),
+            remediation=_no_feasible_remedy(experiment, trials, phase),
             phase=phase_name,
             exhausted_target=None if answer is None else answer.exhausted_target,
             raised_n_trials=(

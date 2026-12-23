@@ -839,7 +839,9 @@ def _no_feasible_wording(error: PhaseSweepError, run_id: str) -> str:
     more = _raise_step(phase, retiring or "n_trials", to)
     rejudge = f"correct {_BOUNDS} to re-judge the trials"
     change_search = _change_search(phase, exhausted)
-    if isinstance(error, ReplayWithoutFeasibleTrialError):
+    if isinstance(error, ReplayWithoutFeasibleTrialError) and not isinstance(
+        error.__cause__, PhaseTrialsFailedError
+    ):
         step = (
             f"{rejudge}, or {change_search}" if exhausted is not None else f"{more}, or {rejudge}"
         )
