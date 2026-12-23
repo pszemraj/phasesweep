@@ -464,7 +464,7 @@ def _preview_phase(
                 f"keeps its {plural(finished, 'finished trial')}."
             )
     if study is not None:
-        reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
+        reruns = _pending_rerun_count(study, phase, _experiment_dir(experiment))
         resumed = _judge_recorded_phase(
             experiment,
             phase,
@@ -761,7 +761,7 @@ def _preview_adoption(
         phase,
         inherited_winners,
         most,
-        min(most, _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))),
+        min(most, _pending_rerun_count(study, phase, _experiment_dir(experiment))),
         own,
         out,
         least=launching if reached and not stops else 0,

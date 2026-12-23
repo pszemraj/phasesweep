@@ -137,6 +137,7 @@ from phasesweep.engine.study_policy import (
     _record_allocation_context,
     _record_recovery_boundary,
     _record_reruns,
+    _rerun_slots,
     _retire_partial_decision,
     _settled_trial_count,
     _streak_outside_bounds,
@@ -1130,7 +1131,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             )
         )
     if incomplete and not timed_out_incomplete:
-        interrupted = _pending_rerun_count(study, None)
+        interrupted = len(_rerun_slots(study.get_trials(deepcopy=False), None))
         if interrupted:
             raise PhaseSweepError(
                 f"Phase {phase.name!r} stopped after {finished_after}/{phase.n_trials} "
@@ -1309,7 +1310,7 @@ def _run_phase(
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     remaining = trials_left(study, experiment, phase)
-    reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
+    reruns = _pending_rerun_count(study, phase, _experiment_dir(experiment))
     taken = Counter(source.phase for source in taken_rows(study).values())
     report.info(
         phase_start(

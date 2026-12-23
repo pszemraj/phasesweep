@@ -873,31 +873,22 @@ def _trials_before_undrawn(trials: Sequence[optuna.trial.FrozenTrial], phase: Ph
     return len(_finished_trials(trials)) + owed
 
 
-def _pending_rerun_count(
-    study: optuna.Study, phase: Phase | None, *, named_in: Path | None = None
-) -> int:
-    """Count the reruns a phase's next run launches, from the slots :func:`_rerun_slots` gives.
+def _pending_rerun_count(study: optuna.Study, phase: Phase, root: Path) -> int:
+    """Count the reruns a phase's next run launches and reports as reruns.
+
+    The slots of trials stopped before launch run as ordinary trials, so they are left out.
 
     :param optuna.Study study: Study holding the trials and grid history.
-    :param Phase | None phase: Phase whose remaining target bounds the count and may retry a
-        failed fixed trial or grid cell, or ``None`` to count every interrupted trial owed a
-        rerun.
-    :param Path | None named_in: The artifact root where the tree is now, to count only the
-        reruns reports name as reruns, leaving out the slots of trials stopped before launch,
-        which run as ordinary trials; defaults to None, every slot the budget holds for a rerun.
+    :param Phase phase: Phase whose slots :func:`_rerun_slots` gives.
+    :param Path root: The artifact root where the tree is now.
     :return int: Reruns the next run that reaches the phase launches.
     """
     trials = study.get_trials(deepcopy=False)
     by_number = {trial.number: trial for trial in trials}
     return sum(
-        1
+        _rerun_source(by_number, row, root) is not None
+        or (row.state != optuna.trial.TrialState.WAITING and not _stopped_before_launch(row, root))
         for row in _rerun_slots(trials, phase)
-        if named_in is None
-        or _rerun_source(by_number, row, named_in) is not None
-        or (
-            row.state != optuna.trial.TrialState.WAITING
-            and not _stopped_before_launch(row, named_in)
-        )
     )
 
 
