@@ -1038,9 +1038,10 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             raise
         except BaseException as exc:
             run.record_fatal(exc)
+            failed = exc.__cause__ if isinstance(exc, ActiveAttemptPersistenceError) else exc
             if (
-                isinstance(exc, OSError)
-                and exc.errno == errno.ENOSPC
+                isinstance(failed, OSError)
+                and failed.errno == errno.ENOSPC
                 and _trainer_never_started(
                     run.study._storage.get_trial(trial._trial_id), _experiment_dir(run.experiment)
                 )

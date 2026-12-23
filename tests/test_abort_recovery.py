@@ -15,6 +15,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.config.search import Repeats
 from phasesweep.engine.errors import (
+    ActiveAttemptPersistenceError,
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
     TrialTargetRefusedError,
@@ -371,8 +372,9 @@ def _abort_fatally(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("write", ["write_attempt_lifecycle", "prepare_trainer_input"])
 def test_a_disk_full_at_a_launch_costs_the_phase_no_trial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: str
 ) -> None:
     """The disk fills while a trial's files are written, before its trainer starts. The same command then trains every configuration the phase would have, with ``n_trials`` unchanged."""
     import phasesweep.engine.phase as phase_module
@@ -389,8 +391,8 @@ def test_a_disk_full_at_a_launch_costs_the_phase_no_trial(
         raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
 
     with monkeypatch.context() as full:
-        full.setattr(phase_module, "prepare_trainer_input", disk_full)
-        with pytest.raises(OSError, match="No space left"):
+        full.setattr(phase_module, write, disk_full)
+        with pytest.raises((OSError, ActiveAttemptPersistenceError), match="No space left"):
             run_experiment(experiment)
     [unlaunched] = phase_trials(experiment)
 
