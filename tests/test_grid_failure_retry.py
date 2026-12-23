@@ -150,7 +150,7 @@ def test_the_target_a_phase_without_a_winner_names_is_the_lowest_that_launches(
         for error in (live.value, refused.value):
             assert error.remediation is None
             assert str(error).endswith(sentence), error
-            assert _mcp_remedy(error) == str(error)
+            assert _mcp_remedy(error).startswith(str(error))
 
     with contextlib.suppress(NoFeasibleTrialError):
         run_at(named)

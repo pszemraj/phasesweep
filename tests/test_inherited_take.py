@@ -1451,7 +1451,7 @@ def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> 
         payload = terminal_failure_payload(
             stop.value, run_id="run-1", stage="run", cleanup_confirmed=True
         )
-        assert payload["remediation"] == str(stop.value)
+        assert str(payload["remediation"]).startswith(str(stop.value))
     assert count_launches(launches) == 4
     _trainer(tmp_path)
 

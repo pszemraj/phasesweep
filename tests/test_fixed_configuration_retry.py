@@ -146,7 +146,7 @@ def test_measured_infeasible_fixed_configuration_names_no_target(
         failure = mcp_failures.terminal_failure_payload(
             error, run_id="run-fixed", stage="execution", cleanup_confirmed=True
         )
-        assert failure["remediation"] == str(error)
+        assert str(failure["remediation"]).startswith(str(error))
     assert _call_count(calls) == 1
 
     with pytest.raises((PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError)):

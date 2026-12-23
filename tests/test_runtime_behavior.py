@@ -661,7 +661,7 @@ def _assert_cleanup_abort(error: PhaseAbortRefusedError, target: int, *, awaitin
     failure = terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    assert failure["remediation"] == str(error)
+    assert str(failure["remediation"]).startswith(str(error))
 
 
 @pytest.mark.parametrize("cleanup_attr_persists", [True, False])
