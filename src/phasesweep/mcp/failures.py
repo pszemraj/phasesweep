@@ -92,8 +92,14 @@ FailureCode: TypeAlias = Literal[
 
 FailureStage: TypeAlias = Literal["preflight", "execution", "cleanup"]
 #: Where a sweep no MCP run describes stands: running, published, or stopped by a shutdown
-#: signal, by a recorded error, or with no outcome recorded.
-OutsideSweepOutcome: TypeAlias = Literal["running", "published", "signal", "error", "no_outcome"]
+#: signal, by its time limit, by another recorded error, or with no outcome recorded.
+OutsideSweepOutcome: TypeAlias = Literal[
+    "running", "published", "signal", "timeout", "error", "no_outcome"
+]
+
+#: Said wherever a killed sweep can leave trainers behind and the next step stops them. A trainer
+#: whose guardian died too leaves no record that it finished, so the sentence says "can".
+_WAITING_KEEPS = "Waiting for a trainer to finish can keep its result."
 
 
 class FailureCausePayload(BaseModel):
@@ -629,16 +635,30 @@ def outside_sweep_failure(
         return failure_payload(
             "cancelled",
             "execution",
-            "The sweep was stopped by a signal; its finished trials are kept.",
+            f"The sweep was stopped by a signal; {NEW_RUN_RESUMES}.",
+            retryable=True,
         )
-    if outcome != "published":
-        how = (
-            "stopped on an error"
-            if outcome == "error"
-            else "ended without recording an outcome, as when its process is killed"
-        )
+    if outcome == "timeout":
         return failure_payload(
-            "run_stopped", "execution", f"The sweep {how}; its finished trials are kept."
+            "timeout",
+            "execution",
+            f"The sweep reached its time limit; {NEW_RUN_RESUMES}.",
+            retryable=True,
+        )
+    if outcome == "no_outcome":
+        return failure_payload(
+            "run_stopped",
+            "execution",
+            "The sweep ended without recording an outcome, as when its process is killed; "
+            f"{NEW_RUN_RESUMES} and stops a trainer still running. {_WAITING_KEEPS}",
+            retryable=True,
+        )
+    if outcome == "error":
+        return failure_payload(
+            "run_stopped",
+            "execution",
+            "The sweep stopped on an error; its finished trials are kept. `run.log` in the "
+            "experiment's artifact tree says why.",
         )
     return (
         None if publication_integrity is None else _PUBLICATION_FAILURES.get(publication_integrity)
@@ -785,8 +805,8 @@ def diagnose(
         runner_failure = failure_payload(
             "cleanup_uncertain" if observation.recovery_required else "result_snapshot_unavailable",
             "cleanup",
-            "The runner ended without recording how; its trial processes may still be running. "
-            f"{stop_for_recovery(handle.run_id)}"
+            "The runner ended without recording how; its trial processes may still be running, and "
+            f"recovery stops them. {_WAITING_KEEPS} {stop_for_recovery(handle.run_id)}"
             if recovery_required
             else unrecorded,
             retryable=not recovery_required,

@@ -48,6 +48,7 @@ from phasesweep.formats import MCP_STATE_FORMAT_VERSION
 from phasesweep.mcp.errors import (
     ExperimentBusyError,
     RunLaunchUnsettledError,
+    recover_run_step,
 )
 from phasesweep.mcp.failures import cleanup_uncertain_payload
 from phasesweep.mcp.runs import (
@@ -362,8 +363,11 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
 
     before = app.status(run_id=run_id)
     assert before["run"]["failure"]["code"] == "cleanup_uncertain"
-    assert "The runner ended without recording how" in before["run"]["failure"]["remediation"]
-    assert "phasesweep mcp recover-run" in before["run"]["failure"]["remediation"]
+    assert before["run"]["failure"]["remediation"] == (
+        "The runner ended without recording how; its trial processes may still be running, and "
+        "recovery stops them. Waiting for a trainer to finish can keep its result. Ask the user "
+        f"to {recover_run_step(run_id)}."
+    )
 
     with pytest.raises(ExperimentBusyError, match="has a run that needs recovery"):
         app.launch("srv")

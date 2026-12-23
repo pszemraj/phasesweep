@@ -44,6 +44,7 @@ from phasesweep.engine.state import (
 from phasesweep.errors import PhaseSweepError
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
+    NEW_RUN_RESUMES,
     CatalogEntryInvalidError,
     CatalogError,
     NeverRunError,
@@ -1491,27 +1492,51 @@ def test_committed_cli_sweep_survives_a_stale_running_pointer(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize(
-    ("error_class", "run_state", "code", "how"),
+    ("error_class", "run_state", "code", "retryable", "remediation"),
     [
-        ("PhaseSweepShutdown", "cancelled", "cancelled", "was stopped by a signal"),
-        ("PhaseTrialsFailedError", "failed", "run_stopped", "stopped on an error"),
+        (
+            "PhaseSweepShutdown",
+            "cancelled",
+            "cancelled",
+            True,
+            f"The sweep was stopped by a signal; {NEW_RUN_RESUMES}.",
+        ),
+        (
+            "PhaseTimeoutError",
+            "failed",
+            "timeout",
+            True,
+            f"The sweep reached its time limit; {NEW_RUN_RESUMES}.",
+        ),
+        (
+            "PhaseTrialsFailedError",
+            "failed",
+            "run_stopped",
+            False,
+            "The sweep stopped on an error; its finished trials are kept. `run.log` in the "
+            "experiment's artifact tree says why.",
+        ),
         (
             None,
             "failed",
             "run_stopped",
-            "ended without recording an outcome, as when its process is killed",
+            True,
+            "The sweep ended without recording an outcome, as when its process is killed; "
+            f"{NEW_RUN_RESUMES} and stops a trainer still running. Waiting for a trainer to "
+            "finish can keep its result.",
         ),
     ],
-    ids=["signal", "error", "killed"],
+    ids=["signal", "timeout", "error", "killed"],
 )
 def test_a_stopped_cli_sweep_says_how_it_ended(
     tmp_path: Path,
     error_class: str | None,
     run_state: str,
     code: str,
-    how: str,
+    retryable: bool,
+    remediation: str,
 ) -> None:
-    """A signal reads cancelled, and any other stop or a kill reads failed."""
+    """A signal, a time limit and a kill each say that the same launch continues the sweep; any other error names the log that explains it."""
     app, experiment = _cli_sweep(tmp_path)
     generation = InvocationGeneration(
         experiment, requested_id=None, from_phase=None, config_file=None
@@ -1523,8 +1548,8 @@ def test_a_stopped_cli_sweep_says_how_it_ended(
     run = GetRunStatusResult.model_validate(app.status(run_id="srv")).run
 
     assert run.state == run_state and run.failure is not None
-    assert (run.failure.code, run.failure.retryable) == (code, False)
-    assert run.failure.remediation == f"The sweep {how}; its finished trials are kept."
+    assert (run.failure.code, run.failure.retryable) == (code, retryable)
+    assert run.failure.remediation == remediation
 
 
 def test_a_cli_sweep_with_overrides_reports_its_own_results_as_historical(tmp_path: Path) -> None:

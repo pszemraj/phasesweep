@@ -20,6 +20,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import _read_artifact_root_binding
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
+    PhaseTimeoutError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     WinnerIntegrityError,
@@ -77,6 +78,7 @@ _OUTCOME_STATES: dict[OutsideSweepOutcome, RunState] = {
     "running": "running",
     "published": "succeeded",
     "signal": "cancelled",
+    "timeout": "failed",
     "error": "failed",
     "no_outcome": "failed",
 }
@@ -125,6 +127,8 @@ class OutsideSweep:
         if state in ("failed", "publication_failed"):
             if self.selection.current_error_class in _SIGNAL_ERROR_CLASSES:
                 return "signal"
+            if self.selection.current_error_class == PhaseTimeoutError.__name__:
+                return "timeout"
             return "error"
         # A pointer still ``running`` under a free lock: its process ended without a word.
         return "no_outcome"
