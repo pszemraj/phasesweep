@@ -19,7 +19,7 @@ from phasesweep.engine.errors import (
     TrialTargetRefusedError,
 )
 from phasesweep.engine.evidence import _selection_evidence
-from phasesweep.engine.fingerprints import _verify_recorded_identity
+from phasesweep.engine.fingerprints import StudyAddress, _verify_recorded_identity
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import _trial_target, study_named
 from phasesweep.engine.selection import (
@@ -118,22 +118,22 @@ def _study_diagnostics(
 def _pending_study_notices(
     experiment: Experiment,
     every: Mapping[str, Sequence[optuna.Study]],
-    study_names: Mapping[str, str],
+    addresses: Mapping[str, StudyAddress],
     unresolved: Mapping[str, tuple[str, ...]],
 ) -> dict[str, PhaseRefusal]:
     """Describe pending evidence reads and child studies that depend on a parent's next result.
 
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] every: Every study of each phase, oldest first.
-    :param Mapping[str, str] study_names: The study each phase addresses.
+    :param Mapping[str, StudyAddress] addresses: The study each phase addresses.
     :param Mapping[str, tuple[str, ...]] unresolved: Parents that may change the address.
     :return dict[str, PhaseRefusal]: The notice or study refusal, by phase name.
     """
     pending: dict[str, PhaseRefusal] = {}
     for phase in experiment.phases:
         parents = unresolved.get(phase.name, ())
-        name = study_names.get(phase.name)
-        if name is None:
+        address = addresses.get(phase.name)
+        if address is None:
             continue
         if parents:
             names = ", ".join(repr(parent) for parent in parents)
@@ -145,13 +145,13 @@ def _pending_study_notices(
             )
         try:
             studies = every.get(phase.name, [])
-            study = study_named(studies, name)
+            study = study_named(studies, address.name)
             if study is not None and study.get_trials(deepcopy=False):
                 continue
             recovery = project_stale_trials(experiment, phase.name, studies)
             if recovery.evidence_pending:
                 continue
-            notice = pending_reread(experiment, phase, name, recovery.studies, unsettled=parents)
+            notice = pending_reread(experiment, phase, address, recovery.studies, unsettled=parents)
         except (
             ProcessCleanupUncertainError,
             StudyFingerprintMismatchError,

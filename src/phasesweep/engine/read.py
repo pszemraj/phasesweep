@@ -37,6 +37,7 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import (
+    StudyAddress,
     _execution_identity,
     _experiment_semantic_fingerprint,
     _recorded_config_matches,
@@ -74,7 +75,7 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _generation_winner_path,
 )
-from phasesweep.engine.preview import replay_study_names
+from phasesweep.engine.preview import replay_addresses
 from phasesweep.engine.provenance import (
     GenerationConfig,
     _load_generation_experiment,
@@ -1078,20 +1079,20 @@ def read_winners(experiment: Experiment) -> WinnersRead:
     )
 
 
-def addressed_study_names(
+def study_addresses(
     experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    """Name the study each phase's next run addresses, from the latest winners' parent values.
+) -> tuple[dict[str, StudyAddress], dict[str, tuple[str, ...]]]:
+    """Address the study each phase's next run reads, from the latest winners' parent values.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] studies: Phase studies from one journal capture.
-    :return tuple[dict[str, str], dict[str, tuple[str, ...]]]: Study names by phase, for the
+    :return tuple[dict[str, StudyAddress], dict[str, tuple[str, ...]]]: Addresses by phase, for the
         phases whose address resolves, and the parents whose next winner could change each one
-        (:func:`replay_study_names`).
+        (:func:`replay_addresses`).
     """
     selection = _read_generation_selection(experiment)
     latest = _latest_parent_overrides(experiment, selection.publication, selection.latest_id)
-    return replay_study_names(experiment, studies, latest)
+    return replay_addresses(experiment, studies, latest)
 
 
 def _addressed_phase_studies(
@@ -1106,13 +1107,13 @@ def _addressed_phase_studies(
     :param Mapping[str, JsonObject] overrides: Fallback parent values captured before the studies.
     :return tuple[dict[str, optuna.Study], dict[str, PhaseRefusal]]: Addressed studies and notices.
     """
-    names, unresolved = replay_study_names(experiment, studies, overrides)
+    addresses, unresolved = replay_addresses(experiment, studies, overrides)
     addressed = {
         phase: study
-        for phase, name in names.items()
-        if (study := study_named(studies.get(phase, ()), name)) is not None
+        for phase, address in addresses.items()
+        if (study := study_named(studies.get(phase, ()), address.name)) is not None
     }
-    return addressed, _pending_study_notices(experiment, studies, names, unresolved)
+    return addressed, _pending_study_notices(experiment, studies, addresses, unresolved)
 
 
 def _read_status(

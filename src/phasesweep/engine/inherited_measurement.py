@@ -23,7 +23,7 @@ from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256
 _IDENTITY_VARIABLE = re.compile(r"\bPHASESWEEP_(?:PHASE|TRIAL_ID)\b")
 _TRIAL_NUMBER = "__phasesweep_trial_id__"
 #: What each trial's own values in the base config compare as. An override that spells one of the placeholders reaches the trainer as that text, so it compares as another input.
-_PER_TRIAL = {
+PER_TRIAL_STAND_INS = {
     "{trial_id}": _TRIAL_NUMBER,
     "{trial_dir}": "__phasesweep_trial_dir__",
     "{run_name}": "__phasesweep_run_name__",
@@ -97,7 +97,7 @@ def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject)
         experiment.trainer_config,
         overrides,
         experiment.override_format,
-        substitutions={**_PER_TRIAL, "{phase}": phase},
+        substitutions={**PER_TRIAL_STAND_INS, "{phase}": phase},
     )
     wire = json.dumps(composed, sort_keys=True)
     return None if _TRIAL_NUMBER in wire or _IDENTITY_VARIABLE.search(wire) else wire

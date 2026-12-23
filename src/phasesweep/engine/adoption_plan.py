@@ -17,10 +17,9 @@ from phasesweep.config.search import conditional_member_retries
 from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialEvidenceMissingError
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
+    StudyAddress,
     _judge_record,
-    _recorded_inheritance,
     format_changed_keys,
-    phase_study_name,
     reading_settings,
     study_recorded_root,
 )
@@ -51,6 +50,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _standing_abort,
+    reusable_studies,
     validate_adopted_environment,
 )
 from phasesweep.engine.taking import Lending, take_winner
@@ -169,8 +169,8 @@ def plan_adoption(
     if study is None or not study.get_trials(deepcopy=False):
         stamped = record
         record = adoption_identity(experiment, phase, inherited, others)
-        if record is None and lending is not None:
-            # A lent row fills a study no other study of the phase shapes, under its own identity.
+        if record is None:
+            # Lent and kept rows fill a study no other study of the phase shapes, under its own identity.
             record = (
                 stamped
                 or _judge_record(
@@ -363,9 +363,14 @@ def _pending_notice(
     :param Sequence[str] unsettled: Parents whose winner the next run selects again first.
     :return PendingRereadNotice: The notice, with its :attr:`PendingRereadNotice.statement`.
     """
-    opening = f"Phase {phase!r} has not started under the current reading settings"
     trials = plural(rereads, "finished trial")
-    settings = ", ".join(dict.fromkeys(path for path, _, _ in changes)) or "reading settings"
+    if changes:
+        opening = f"Phase {phase!r} has not started under the current reading settings"
+        settings = f" ({', '.join(dict.fromkeys(path for path, _, _ in changes))} changed)"
+        detail = f" ({format_changed_keys(changes)})"
+    else:
+        opening = f"Phase {phase!r} has not run since the phases before it changed"
+        settings = detail = ""
     if unsettled:
         names = " and ".join(repr(name) for name in unsettled)
         keeps = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
@@ -374,18 +379,16 @@ def _pending_notice(
             "without retraining them. Different inherited values select a different study."
         )
         statement = (
-            f"{opening} ({settings} changed); the next run reuses {trials} "
+            f"{opening}{settings}; the next run reuses {trials} "
             f"if {names} {keeps}. Different inherited values select a different study."
         )
     else:
         remediation = (
             f"Run the same configuration to reuse {trials} without retraining those trials."
         )
-        statement = (
-            f"{opening} ({settings} changed); the next run reuses {trials} without retraining them."
-        )
+        statement = f"{opening}{settings}; the next run reuses {trials} without retraining them."
     return PendingRereadNotice(
-        message=f"{opening} ({format_changed_keys(changes) or 'reading settings'}).",
+        message=f"{opening}{detail}.",
         remediation=remediation,
         statement=statement,
         finished_trials=rereads,
@@ -396,7 +399,7 @@ def _pending_notice(
 def pending_reread(
     experiment: Experiment,
     phase: Phase,
-    study_name: str,
+    address: StudyAddress,
     studies: Sequence[optuna.Study],
     *,
     unsettled: Sequence[str] = (),
@@ -405,7 +408,7 @@ def pending_reread(
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
-    :param str study_name: The study it addresses (:func:`phase_study_name`).
+    :param StudyAddress address: The study it addresses.
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
     :param Sequence[str] unsettled: Parents whose winner the next run selects again first,
         defaults to none.
@@ -416,10 +419,11 @@ def pending_reread(
         when the recorded winner's evidence is gone or changed, or ``None`` when the next run
         has no finished trial to reuse.
     """
-    addressed = study_named(studies, study_name)
+    addressed = study_named(studies, address.name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
         return None
-    projected = addressed_adoption(experiment, phase, study_name, studies)
+    reusable = reusable_studies(experiment, phase, address.inherited, studies)
+    projected = addressed_adoption(experiment, phase, address, reusable)
     if projected is None:
         return None
     validate_adopted_environment(experiment, phase, projected.plan)
@@ -450,34 +454,30 @@ class AddressedAdoption(NamedTuple):
 
 
 def addressed_adoption(
-    experiment: Experiment, phase: Phase, study_name: str, studies: Sequence[optuna.Study]
+    experiment: Experiment, phase: Phase, address: StudyAddress, studies: Sequence[optuna.Study]
 ) -> AddressedAdoption | None:
     """Project what the next run adopts into the study it addresses, whether or not that study holds rows.
 
-    A populated sibling supplies the inherited values. The attempts actually adopted
-    supply the reading settings the changes are named against.
+    The attempts actually adopted supply the reading settings the changes are named against.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
-    :param str study_name: The study the run addresses (:func:`phase_study_name`).
+    :param StudyAddress address: The study the run addresses.
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
     :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
-    :return AddressedAdoption | None: The projection, or ``None`` when no other study holds
-        those inherited values or none is compatible.
+    :return AddressedAdoption | None: The projection, or ``None`` when no other study is
+        compatible.
     """
-    addressed = study_named(studies, study_name)
-    for study in reversed(studies):
-        record = _recorded_identity(study)
-        if study is addressed or record is None or not study.get_trials(deepcopy=False):
-            continue
-        inherited = _recorded_inheritance(record)
-        if phase_study_name(experiment, phase, inherited) != study_name:
-            continue
-        plan = plan_adoption(
-            experiment, phase, inherited, addressed, studies, study_name=study_name
-        )
-        if plan is None:
-            return None
-        changes = plan.whole_run.reading_changes(reading_settings(experiment, phase))
-        return AddressedAdoption(plan, changes)
-    return None
+    plan = plan_adoption(
+        experiment,
+        phase,
+        address.inherited,
+        study_named(studies, address.name),
+        studies,
+        study_name=address.name,
+    )
+    if plan is None:
+        return None
+    return AddressedAdoption(
+        plan, plan.whole_run.reading_changes(reading_settings(experiment, phase))
+    )

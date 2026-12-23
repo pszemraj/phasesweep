@@ -8,7 +8,7 @@ import platform
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import optuna
 from pydantic import TypeAdapter
@@ -759,6 +759,13 @@ def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[st
         }
     )
     return f"{namespace}::{digest[:_ADDRESS_DIGEST_CHARS]}"
+
+
+class StudyAddress(NamedTuple):
+    """The study a phase's next run reads, and the parent layer that chooses it."""
+
+    name: str
+    inherited: JsonObject
 
 
 def recorded_reading(study: optuna.Study) -> JsonObject | None:

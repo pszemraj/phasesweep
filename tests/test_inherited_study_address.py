@@ -10,18 +10,22 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.composition import effective_inherited
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _phase_fingerprint,
     phase_study_name,
 )
-from phasesweep.engine.ledger import _resolve_storage
+from phasesweep.engine.ledger import _resolve_storage, validate_ledger
+from phasesweep.engine.prune import PruneReadingChangedError, plan_prune
+from phasesweep.engine.read import inspect_status
+from phasesweep.engine.reread import _as_trained
 from phasesweep.engine.state import Winner
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import make_experiment, write_trainer
+from tests.plan_helpers import plan_lines
 from tests.recovery_helpers import fabricate_stale_trial
 
 
@@ -189,6 +193,228 @@ def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_on
     assert run_experiment(reverted)["child"].effective_overrides["x"] == 3
     assert sorted(_calls(calls)[before:]) == ["3,0", "5,0"]
     assert sorted(len(trials) for trials in _child_studies(reverted).values()) == [2, 2]
+
+
+def _chain(
+    tmp_path: Path,
+    trainer: Path,
+    *,
+    middle: bool,
+    sampler: str,
+    ys: tuple[int, ...] = (0, 1),
+    zs: tuple[int, ...] = (0, 1),
+) -> Experiment:
+    """Build a sweep of ``x`` then ``y``, optionally with a sweep of ``z`` between them. The base ``z`` is 0.
+
+    :param Path tmp_path: Directory holding the ledger and workdir.
+    :param Path trainer: A trainer that adds up ``x``, ``y`` and ``z``.
+    :param bool middle: Whether the middle phase is there.
+    :param str sampler: The last phase's sampler.
+    :param tuple[int, ...] ys: The last phase's choices.
+    :param tuple[int, ...] zs: The middle phase's choices; the lowest one wins.
+    :return Experiment: The experiment.
+    """
+
+    def phase(name: str, key: str, choices: tuple[int, ...], after: str | None, kind: str) -> Phase:
+        return Phase(
+            name=name,
+            n_trials=len(choices),
+            gpu_policy="none",
+            inherits=[after] if after else [],
+            sampler=Sampler.model_validate({"type": kind, "seed": 0}),
+            search_space={key: CategoricalParam(type="categorical", choices=list(choices))},
+        )
+
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"x": 5, "y": 7, "z": 0},
+        phases=[
+            phase("first", "x", (3, 4), None, "grid"),
+            *([phase("middle", "z", zs, "first", "grid")] if middle else []),
+            phase("last", "y", ys, "middle" if middle else "first", sampler),
+        ],
+    )
+
+
+def _sum_trainer(tmp_path: Path) -> tuple[Path, Path]:
+    """Write a trainer that reports ``x + y + z`` and logs each call's phase.
+
+    :param Path tmp_path: Directory holding the trainer and its call log.
+    :return tuple[Path, Path]: The trainer and its call log.
+    """
+    calls = tmp_path / "calls.log"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, os
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out")
+        for key in "xyz":
+            ap.add_argument(f"--{{key}}", type=int, required=True)
+        args = ap.parse_args()
+        with Path({str(calls)!r}).open("a") as log:
+            log.write(f"{{os.environ['PHASESWEEP_PHASE']}}\\n")
+        print(f"x={{args.x + args.y + args.z}}")
+        """,
+    )
+    return trainer, calls
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["grid", "random", "tpe"])
+def test_a_phase_inserted_or_removed_at_the_base_value_retrains_nothing_after_it(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str
+) -> None:
+    """The trainer cannot tell an inherited value from the same value in ``trainer_config``, so the dry run, ``status`` and ``prune`` expect the last phase's trials to be reused, and the run launches none, in both directions."""
+    trainer, calls = _sum_trainer(tmp_path)
+    short = _chain(tmp_path, trainer, middle=False, sampler=sampler)
+    long = _chain(tmp_path, trainer, middle=True, sampler=sampler)
+    before = run_experiment(short)["last"]
+    trained = len(_calls(calls))
+
+    with pytest.raises(PruneReadingChangedError, match="first, and that decides"):
+        plan_prune(long)
+    run_experiment(long.model_copy(update={"phases": long.phases[:2]}))
+    assert _calls(calls)[trained:] == ["middle"]
+
+    notice = inspect_status(long, validate_ledger(long)).refusals["last"]
+    assert str(notice) == "Phase 'last' has not run since the phases before it changed."
+    with pytest.raises(PruneReadingChangedError, match="moves . finished trials? of phase 'last'"):
+        plan_prune(long)
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(long, dry_run=True)
+    (verdict, *_) = [line for line in plan_lines(caplog) if line.startswith("last  ")]
+    assert "launch none" in verdict or "target met" in verdict
+
+    after = run_experiment(long)["last"]
+    assert _calls(calls)[trained:] == ["middle"]
+    assert (after.params, after.metric) == (before.params, before.metric)
+    assert after.effective_overrides == {**before.effective_overrides, "z": 0}
+    (kept,) = [
+        entry.kept
+        for phase in plan_prune(long).phases
+        if phase.phase.name == "last"
+        for entry in phase.entries
+        if entry.kept
+    ]
+    assert kept == "current winner"
+
+    run_experiment(short)
+    assert _calls(calls)[trained:] == ["middle"]
+
+
+@pytest.mark.integration
+def test_an_inserted_phase_beside_a_replaced_search_space_trains_only_the_new_values(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Values dropped from the space the last phase had are no reason to refuse its new study, which still reuses the values both spaces hold. ``prune`` waits for that run, and nothing announces a study without earlier trials."""
+    trainer, calls = _sum_trainer(tmp_path)
+    run_experiment(_chain(tmp_path, trainer, middle=False, ys=(0, 1), sampler="grid"))
+    trained = len(_calls(calls))
+
+    edited = _chain(tmp_path, trainer, middle=True, ys=(1, 2), sampler="grid")
+    run_experiment(edited.model_copy(update={"phases": edited.phases[:2]}))
+
+    with pytest.raises(PruneReadingChangedError, match="moves 1 finished trial of phase 'last'"):
+        plan_prune(edited)
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        winner = run_experiment(edited)
+
+    assert _calls(calls)[trained:] == ["middle", "last"]
+    assert winner["last"].params == {"y": 1}
+    assert "starts a new study" not in caplog.text
+
+
+@pytest.mark.integration
+def test_a_winner_copied_into_fixed_overrides_retrains_nothing_after_its_phase(
+    tmp_path: Path,
+) -> None:
+    """Dropping a finished phase and fixing its winner's value instead gives the last phase the input it already trained."""
+    trainer, calls = _sum_trainer(tmp_path)
+    swept = _chain(tmp_path, trainer, middle=True, sampler="grid", zs=(1, 2))
+    before = run_experiment(swept)["last"]
+    trained = len(_calls(calls))
+    pinned = _chain(tmp_path, trainer, middle=False, sampler="grid")
+    last = pinned.phases[1].model_copy(update={"fixed_overrides": {"z": 1}})
+
+    after = run_experiment(pinned.model_copy(update={"phases": [pinned.phases[0], last]}))["last"]
+
+    assert _calls(calls)[trained:] == []
+    assert (after.params, after.metric) == (before.params, before.metric)
+    assert after.effective_overrides == before.effective_overrides
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("inserted", [True, False])
+def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_the_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inserted: bool
+) -> None:
+    """Trials another chain trained only save work, so ones from another environment are left alone, and the dry run counts what the run trains."""
+    trainer, calls = _sum_trainer(tmp_path)
+
+    def chain(middle: bool, ys: tuple[int, ...]) -> Experiment:
+        spec = _chain(tmp_path, trainer, middle=middle, ys=ys, sampler="grid")
+        return spec.model_copy(update={"execution": ExecutionContext(inherit_env=["DATA_TAG"])})
+
+    monkeypatch.setenv("DATA_TAG", "a")
+    run_experiment(chain(not inserted, (0, 1)))
+    monkeypatch.setenv("DATA_TAG", "b")
+    edited = chain(inserted, (0, 1, 2))
+    if inserted:
+        run_experiment(edited.model_copy(update={"phases": edited.phases[:2]}))
+    before = len(_calls(calls))
+    assert "last" not in inspect_status(edited, validate_ledger(edited)).refusals
+
+    run_experiment(edited)
+
+    assert _calls(calls)[before:] == ["last"] * 3
+
+
+@pytest.mark.parametrize(
+    ("base", "inherited", "alike"),
+    [
+        ({"optimizer": {"lr": 0.0, "name": "sgd"}}, {}, True),
+        ({"optimizer": {"name": "sgd"}}, {"optimizer.lr": 0.0}, True),
+        ({"optimizer": {"name": "sgd"}, "optimizer.lr": 0.0}, {}, False),
+        ({"optimizer": {"lr": 0, "name": "sgd"}}, {}, False),
+        ({"optimizer": {"name": "sgd"}}, {"optimizer.lr": 0}, False),
+        ({"optimizer": "sgd"}, {"optimizer.lr": 0.0}, False),
+    ],
+)
+def test_only_the_same_composed_input_counts_as_trained_alike(
+    base: JsonObject, inherited: JsonObject, alike: bool
+) -> None:
+    """A literal dotted key, another number type or an override that cannot be applied is another input."""
+    reference: JsonObject = {
+        "override_format": "yaml_file",
+        "trainer_config": {"optimizer": {"name": "sgd", "lr": 0.0}},
+        "inherited_effective_overrides": {},
+        "phase": {"name": "p", "fixed_overrides": {}},
+    }
+    payload = {**reference, "trainer_config": base, "inherited_effective_overrides": inherited}
+    assert (_as_trained(payload) == _as_trained(reference)) is alike
+    fixed: JsonObject = {"name": "p", "fixed_overrides": inherited}
+    pinned = {**reference, "trainer_config": base, "phase": fixed}
+    assert (_as_trained(pinned) == _as_trained(reference)) is alike
+
+
+@pytest.mark.parametrize("name", ["{trial_dir}", "{trial_id}", "{run_name}", "{phase}"])
+def test_a_placeholder_that_only_the_base_config_expands_is_another_input(name: str) -> None:
+    """A placeholder in ``trainer_config`` becomes a value and in an override stays text, so correcting one into the other retrains."""
+    payload: JsonObject = {
+        "override_format": "json_file",
+        "trainer_config": {"tag": f"run-{name}"},
+        "inherited_effective_overrides": {},
+        "phase": {"name": "p", "fixed_overrides": {}},
+    }
+    literal = {
+        **payload,
+        "trainer_config": {},
+        "inherited_effective_overrides": {"tag": f"run-{name}"},
+    }
+    assert _as_trained(payload) != _as_trained(literal)
 
 
 @pytest.mark.integration

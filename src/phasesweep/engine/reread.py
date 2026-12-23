@@ -60,6 +60,7 @@ from phasesweep.engine.fingerprints import (
     spelled_today,
     study_recorded_root,
 )
+from phasesweep.engine.inherited_measurement import PER_TRIAL_STAND_INS
 from phasesweep.engine.optuna import (
     _counted_outcome,
     _distribution,
@@ -127,6 +128,7 @@ from phasesweep.engine.trial_dirs import (
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import artifact_path, read_evidence_baseline
 from phasesweep.evidence.models import Gate
+from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import (
     JsonObject,
     JsonValue,
@@ -141,6 +143,8 @@ report = logging.getLogger(REPORT_LOGGER)
 #: Outcomes of attempts another study can take: a fatal outcome is no training result.
 _ADOPTED_OUTCOMES = _REREAD_OUTCOMES | {"interrupted"}
 _ADAPTIVE_SAMPLERS = frozenset({"tpe", "cmaes"})
+#: The identity payload's sources of the trainer's input beside the phase's own ``fixed_overrides``.
+_TRAINER_INPUT_KEYS = ("trainer_config", "inherited_effective_overrides")
 _COMPLETE = optuna.trial.TrialState.COMPLETE
 
 
@@ -181,7 +185,8 @@ def adoption_identity(
     """Choose the identity an empty study takes so its draws line up with kept attempts.
 
     A seeded draw depends on the search-space history at its position, so the empty study takes
-    the identity of the newest study holding trials under the same inherited values. A whole grid
+    the identity of the newest study holding trials under the same inherited values, or under
+    others that gave the trainer the same input (:func:`_trained_alike`). A whole grid
     that gained the configuration it inherits after its first draws starts over with that
     configuration, so the parent's winner fills it: every cell is drawn in either order, and a
     kept attempt fills its cell wherever that is.
@@ -193,21 +198,25 @@ def adoption_identity(
     :raises StudyFingerprintMismatchError: Every study with these inherited values has another
         training identity.
     :return PhaseIdentityRecord | None: The record under the current reading settings, or ``None``
-        when no study holds these values.
+        when no study holds these values or trained their input.
     """
     reading = reading_settings(experiment, phase)
     values = _inherited_values(phase, inherited)
+    current = _identity_payload(experiment, phase, inherited)
     refusal: StudyFingerprintMismatchError | None = None
     for study in reversed(others):
         record = _recorded_identity(study)
         trials = study.get_trials(deepcopy=False)
-        if (
-            record is None
-            or not trials
-            or not _same_value(record["payload"].get("inherited_effective_overrides"), values)
-        ):
+        if record is None or not trials:
             continue
         payload = {**record["payload"], READING_KEY: reading}
+        elsewhere = not _same_value(_recorded_inheritance(record), values)
+        if elsewhere:
+            if not _trained_alike(experiment, phase, inherited, study):
+                continue
+            payload.update({key: current[key] for key in _TRAINER_INPUT_KEYS})
+            fixed = json_object(current["phase"])["fixed_overrides"]
+            payload["phase"] = {**json_object(payload["phase"]), "fixed_overrides": fixed}
         candidate = _identity_record(
             canonical_json_sha256(payload), payload, list(record["search_spaces"])
         )
@@ -222,7 +231,8 @@ def adoption_identity(
                 recorded_root=study_recorded_root(study),
             )
         except StudyFingerprintMismatchError as exc:
-            refusal = refusal or exc
+            # Other inherited values already mean a new study, whatever else changed.
+            refusal = refusal or (None if elsewhere else exc)
             continue
         chosen = verdict.record or candidate
         first, last = chosen["search_spaces"][0], chosen["search_spaces"][-1]
@@ -282,16 +292,68 @@ class _Candidate(NamedTuple):
         return self.measured and self.recorded is None
 
 
+def _as_trained(payload: JsonObject) -> JsonObject:
+    """Return an identity payload with its inherited and fixed values composed into the trainer's input.
+
+    The trainer cannot tell an inherited or fixed value from the same value in
+    ``trainer_config``. A base value's placeholders are expanded and an override's are not, so
+    those stay apart.
+
+    :param JsonObject payload: A canonical phase fingerprint payload.
+    :return JsonObject: The new payload, or ``payload`` itself when its input cannot be composed.
+    """
+    phase = json_object(payload["phase"])
+    inherited = json_object(payload["inherited_effective_overrides"])
+    try:
+        composed = compose_trainer_input(
+            json_object(payload["trainer_config"]),
+            {**inherited, **json_object(phase["fixed_overrides"])},
+            str(payload["override_format"]),
+            substitutions={**PER_TRIAL_STAND_INS, "{phase}": str(phase["name"])},
+        )
+    except ValueError:
+        return payload
+    rest = {key: value for key, value in payload.items() if key not in _TRAINER_INPUT_KEYS}
+    searched = {key: value for key, value in phase.items() if key != "fixed_overrides"}
+    return {**rest, "phase": searched, "trainer_config": composed}
+
+
+def _trained_alike(
+    experiment: Experiment, phase: Phase, inherited: Mapping[str, JsonValue], study: optuna.Study
+) -> bool:
+    """Say whether a study's attempts trained what the phase's draws train under these parent values.
+
+    A draw trained under another parent value is never adopted, since its score would describe
+    other training. Where the value came from does not matter: a parent whose winner equals the
+    ``trainer_config`` value, or a winner copied into ``fixed_overrides``, gives the trainer
+    what it already had (:func:`_as_trained`). A study is judged as :func:`_judge_record` judges a record: named as today's layout names its
+    trainer directory (:func:`spelled_today`), in its own trainer directory when that moved and
+    no run has recorded the move yet, and without the names the config now passes through,
+    which its ``env`` may still hold from before. The search space is left to the draws.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param Mapping[str, JsonValue] inherited: The parent layer.
+    :param optuna.Study study: One of the phase's studies.
+    :return bool: Whether its attempts can fill draws under these values.
+    """
+    identity = _recorded_identity(study)
+    if identity is None:
+        return False
+    identity, root = spelled_today(identity, experiment, study_recorded_root(study))
+    judged = judged_as_recorded(experiment, _recorded_trainer_directory(identity), root)
+    payload = _identity_payload(judged, phase, inherited)
+    source = _with_search_space(
+        {**identity["payload"], READING_KEY: payload[READING_KEY]}, _payload_search_space(payload)
+    )
+    passthrough = frozenset(experiment.execution.effective_passthrough_env())
+    return _same_value(_as_trained(_without_names(source, passthrough)), _as_trained(payload))
+
+
 def _compatible_studies(
     experiment: Experiment, phase: Phase, study: optuna.Study, others: Sequence[optuna.Study]
 ) -> list[optuna.Study]:
-    """Return the other studies whose attempts trained what this study's would.
-
-    A draw trained under another parent value is never adopted, since its score would describe
-    other training. A study is judged as :func:`_judge_record` judges a record: named as
-    today's layout names its trainer directory (:func:`spelled_today`), in its own trainer
-    directory when that moved and no run has recorded the move yet, and without the names the
-    config now passes through, which its ``env`` may still hold from before.
+    """Return the other studies whose attempts trained what this study's would (:func:`_trained_alike`).
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -303,21 +365,12 @@ def _compatible_studies(
     if record is None:
         return []
     inherited = _recorded_inheritance(record)
-    passthrough = frozenset(experiment.execution.effective_passthrough_env())
-    compatible = []
-    for other in others:
-        if other.study_name == study.study_name or (identity := _recorded_identity(other)) is None:
-            continue
-        identity, root = spelled_today(identity, experiment, study_recorded_root(other))
-        judged = judged_as_recorded(experiment, _recorded_trainer_directory(identity), root)
-        payload = _identity_payload(judged, phase, inherited)
-        source = _with_search_space(
-            {**identity["payload"], READING_KEY: payload[READING_KEY]},
-            _payload_search_space(payload),
-        )
-        if _same_value(_without_names(source, passthrough), payload):
-            compatible.append(other)
-    return compatible
+    return [
+        other
+        for other in others
+        if other.study_name != study.study_name
+        and _trained_alike(experiment, phase, inherited, other)
+    ]
 
 
 def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:

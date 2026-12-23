@@ -141,6 +141,7 @@ from phasesweep.engine.study_policy import (
     _validate_recorded_adoption_target,
     _validate_study_direction,
     _validate_study_schema,
+    reusable_studies,
     warn_unset_listed,
 )
 from phasesweep.engine.taking import lent_attempts, log_takes, take_winner
@@ -1257,9 +1258,10 @@ def _run_phase(
     deadline = _phase_deadline(phase, run_deadline)
     inherited = _inherited_override_payload(phase, inherited_winners)
     study_name = phase_study_name(experiment, phase, inherited)
-    others = [
+    siblings = [
         other for other in ledger.studies.get(phase.name, ()) if other.study_name != study_name
     ]
+    others = reusable_studies(experiment, phase, inherited, siblings)
     study = open_phase_study(ledger, phase, study_name)
     _validate_study_direction(study, experiment.metric.goal)
     _validate_study_schema(study)
@@ -1310,15 +1312,16 @@ def _run_phase(
         verify_evidence=True,
     )
     # A study that holds only the rows just taken is as new as an empty one, unless it continues
-    # the trials of a study under the same inherited values.
-    if chosen is None and len(study.get_trials(deepcopy=False)) == len(takes):
-        note = new_study_note(experiment, phase, inherited, others)
+    # the trials of a study that trained the same input, now or between launches.
+    adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
+    if chosen is None and not adopts and len(study.get_trials(deepcopy=False)) == len(takes):
+        note = new_study_note(experiment, phase, inherited, siblings)
         if note is not None:
             report.info("%s  %s", phase.name, note)
     # Every phase checks the study it selects from once adoption has added its candidates; the
     # run's preflight checked root studies before that, so only this check notes pruned trials.
     _validate_selection_evidence(experiment, {phase.name: study}, note_pruned=True)
-    if others or takes:
+    if siblings or takes:
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
     if isinstance(resumed, Winner):
@@ -1400,7 +1403,7 @@ def _run_phase(
         gpu_pool=gpu_pool,
         optimize_deadline=optimize_deadline,
         timeout_source=None if deadline is None else deadline.scope,
-        other_studies=others,
+        other_studies=siblings,
         finished_trials=finished,
     )
     run.resume_from(resume.policy_state)

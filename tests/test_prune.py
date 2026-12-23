@@ -335,11 +335,10 @@ def _added(
     return study.get_trials(deepcopy=False)[-1]
 
 
-def test_two_measured_studies_of_one_reading_name_their_winners_by_study(tmp_path: Path) -> None:
+def test_only_the_study_the_next_run_reads_names_the_current_winner(tmp_path: Path) -> None:
     """A phase whose inherited value changed holds two studies of the current reading.
 
-    Only one of them is the current one, so the report names each winner's study, which the
-    dry run's ``study:`` line tells apart, instead of calling both the current winner.
+    The next run reads one of them. The report names the other's winner by its study.
     """
     experiment = _experiment(tmp_path)
     winner = run_experiment(experiment)["p"].trial_number
@@ -355,14 +354,18 @@ def test_two_measured_studies_of_one_reading_name_their_winners_by_study(tmp_pat
         experiment,
         experiment.phases[0],
         prune_ops._shared_measurements(both := [current, earlier]),
-        {"p": prune_ops._read_rows(experiment, experiment.phases[0], both, both, [])},
+        {
+            "p": prune_ops._read_rows(
+                experiment, experiment.phases[0], both, both, [], addressed="t::p::current"
+            )
+        },
         prune_ops._recorded_winner_directories(experiment, []),
         set(),
         [],
     )
 
     kept = {entry.path.name: entry.kept for entry in plan.entries}
-    assert kept[_directory(real[winner]).name] == "winner of study t::p::current"
+    assert kept[_directory(real[winner]).name] == "current winner"
     assert kept[_directory(loser).name] == "winner of study t::p::earlier"
 
 
@@ -420,7 +423,11 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
         experiment,
         experiment.phases[0],
         prune_ops._shared_measurements(both := [study, sibling]),
-        {"p": prune_ops._read_rows(experiment, experiment.phases[0], both, both, [])},
+        {
+            "p": prune_ops._read_rows(
+                experiment, experiment.phases[0], both, both, [], addressed=study.study_name
+            )
+        },
         prune_ops._recorded_winner_directories(experiment, []),
         set(),
         [],

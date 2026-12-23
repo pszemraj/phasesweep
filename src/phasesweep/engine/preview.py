@@ -41,6 +41,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
+    StudyAddress,
     _inherited_override_payload,
     _judge_record,
     _phase_fingerprint,
@@ -83,6 +84,7 @@ from phasesweep.engine.study_policy import (
     _reached_study_refusals,
     _trial_target_floor,
     _validate_study_direction,
+    reusable_studies,
     same_cohort,
     validate_adopted_environment,
     warn_unset_listed,
@@ -326,8 +328,9 @@ def _addressed_study(
             if phase.inherits and (study is None or next_slot(study, experiment, phase) is not None)
             else None
         )
+        reusable = reusable_studies(experiment, phase, inherited, siblings)
         plan = plan_adoption(
-            experiment, phase, inherited, study, siblings, study_name=name, lending=lending
+            experiment, phase, inherited, study, reusable, study_name=name, lending=lending
         )
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if not trials and not adopts:
@@ -927,22 +930,22 @@ def _warn_possible_launches(phase: Phase, most: int, *, conditional: bool) -> No
     )
 
 
-def replay_study_names(
+def replay_addresses(
     experiment: Experiment,
     every: Mapping[str, Sequence[optuna.Study]],
     latest: Mapping[str, JsonObject],
-) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+) -> tuple[dict[str, StudyAddress], dict[str, tuple[str, ...]]]:
     """Resolve the study each phase addresses when its parents can already replay.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
     :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
-    :return tuple[dict[str, str], dict[str, tuple[str, ...]]]: Study names by phase, and the
-        parents whose next choices could change them.
+    :return tuple[dict[str, StudyAddress], dict[str, tuple[str, ...]]]: Addresses by phase, and
+        the parents whose next choices could change them.
     """
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
     winners: dict[str, Winner] = {}
-    names: dict[str, str] = {}
+    addresses: dict[str, StudyAddress] = {}
     unresolved: dict[str, tuple[str, ...]] = {}
     missing: dict[str, set[str]] = {}
     for phase in experiment.phases:
@@ -965,7 +968,7 @@ def replay_study_names(
             continue
         inherited = _inherited_override_payload(phase, inherited_winners)
         name = phase_study_name(experiment, phase, inherited)
-        names[phase.name] = name
+        addresses[phase.name] = StudyAddress(name, inherited)
         if stand_ins or phase.name not in needed:
             continue
         study = study_named(every.get(phase.name, ()), name)
@@ -1000,7 +1003,7 @@ def replay_study_names(
                 )
         except PhaseSweepError:
             continue
-    return names, unresolved
+    return addresses, unresolved
 
 
 def _preview_launches(

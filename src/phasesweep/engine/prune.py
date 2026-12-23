@@ -49,6 +49,7 @@ from phasesweep.engine.evidence import (
     _SharedMeasurement,
 )
 from phasesweep.engine.fingerprints import (
+    StudyAddress,
     _recorded_inheritance,
     format_changed_keys,
     phase_study_name,
@@ -88,7 +89,7 @@ from phasesweep.engine.publication import (
 from phasesweep.engine.read import (
     _identity_judge,
     _read_generation_selection,
-    addressed_study_names,
+    study_addresses,
 )
 from phasesweep.engine.selection import StudyRanking, rank_study
 from phasesweep.engine.state import (
@@ -452,6 +453,8 @@ def _read_rows(
     studies: Sequence[optuna.Study],
     recovered: Sequence[optuna.Study],
     configs: Sequence[Experiment],
+    *,
+    addressed: str | None,
 ) -> _PhaseRows:
     """Collect which directories each study's rows name, owe work in, or select.
 
@@ -461,6 +464,8 @@ def _read_rows(
     :param Sequence[optuna.Study] recovered: The same studies, in the same order, as the next
         run's recovery leaves them, which its selection reads.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
+    :param str | None addressed: The study the next run reads, or ``None`` when no parent value
+        settles it.
     :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
     """
@@ -484,23 +489,10 @@ def _read_rows(
             reducer = None if saved_phase.repeats is None else saved_phase.repeats.reduce
             siblings.setdefault(settings, {})[json_text((bounds, reducer))] = config
     readings = [recorded_reading(study) for study in studies]
-    # Several measured studies share the current reading once an inherited value has changed,
-    # and only one of them is the current one, so each winner is named by its study instead.
-    one_current = (
-        sum(
-            (reading is None or json_text(reading) == current)
-            and any(
-                trial.state == optuna.trial.TrialState.COMPLETE
-                for trial in study.get_trials(deepcopy=False)
-            )
-            for study, reading in zip(studies, readings, strict=True)
-        )
-        <= 1
-    )
-    # The first reason recorded for a directory stands, so the current reading speaks first.
+    # The first reason recorded for a directory stands, so the study the next run reads speaks first.
     for study, settled, reading in sorted(
         zip(studies, recovered, readings, strict=True),
-        key=lambda each: each[2] is not None and json_text(each[2]) != current,
+        key=lambda each: each[0].study_name != addressed,
     ):
         key = current if reading is None else json_text(reading)
         # An interrupted re-read can commit rows before claiming a generation.
@@ -529,7 +521,9 @@ def _read_rows(
         for config in rank_with:
             ranking = rank_study(settled, config, config.phase(phase.name))
             if key == current:
-                label = "current winner" if one_current else f"winner of study {study.study_name}"
+                # Studies under other inherited values share the current reading.
+                current_study = study.study_name == addressed
+                label = "current winner" if current_study else f"winner of study {study.study_name}"
             elif config is experiment:
                 label = "winner under the current config"
             else:
@@ -748,11 +742,12 @@ def _recovered_studies(
 
 def _refuse_unplaced_trials(
     experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> None:
+) -> dict[str, StudyAddress]:
     """Refuse while the next run still has finished trials to bring into the study it reads.
 
-    A changed reading starts a new study, and the run's own walk decides which draw each finished
-    trial fills there, beside the results a child takes from its parent's next winner. The
+    A changed reading starts a new study, as does another parent whose winner gives the trainer
+    the input it already had, and the run's own walk decides which draw each finished trial
+    fills there, beside the results a child takes from its parent's next winner. The
     directories the winner needs follow from that placement, so prune waits for the run to make it.
 
     :param Experiment experiment: Current config.
@@ -763,16 +758,17 @@ def _refuse_unplaced_trials(
     :raises PruneReadingChangedError: A phase would re-read finished trials or carry their scores,
         before or after a launch, or its study depends on a parent winner the next run selects
         first while another study of the phase holds finished trials.
+    :return dict[str, StudyAddress]: The study the next run reads, by phase.
     """
-    names, unresolved = addressed_study_names(experiment, studies)
+    addresses, unresolved = study_addresses(experiment, studies)
     for phase in experiment.phases:
-        name = names.get(phase.name)
+        address = addresses.get(phase.name)
         phase_studies = studies.get(phase.name, ())
         projected = None
-        if name is not None:
+        if address is not None:
             # The run refuses a mismatched training identity, so it reuses nothing.
             with contextlib.suppress(StudyFingerprintMismatchError):
-                projected = addressed_adoption(experiment, phase, name, phase_studies)
+                projected = addressed_adoption(experiment, phase, address, phase_studies)
         # The run also adopts between launches, so a trial it reuses anywhere counts. The changed
         # settings name what needs a re-read when anything does.
         adopted = None if projected is None else projected.plan.whole_run
@@ -785,7 +781,9 @@ def _refuse_unplaced_trials(
                 _finished_trials(study.get_trials(deepcopy=False))
                 and (
                     (record := _recorded_identity(study)) is None
-                    or phase_study_name(experiment, phase, _recorded_inheritance(record)) != name
+                    or address is None
+                    or phase_study_name(experiment, phase, _recorded_inheritance(record))
+                    != address.name
                 )
                 for study in phase_studies
             )
@@ -801,13 +799,18 @@ def _refuse_unplaced_trials(
             continue
         # Only a prune that needs a run first depends on that run's environment checks.
         validate_adopted_environment(experiment, phase, projected.plan)
-        changes = format_changed_keys(projected.changes) or "reading settings"
+        trials = plural(reused, "finished trial")
+        changes = format_changed_keys(projected.changes)
         raise PruneReadingChangedError(
-            f"The reading settings of phase {phase.name!r} changed since "
-            f"{plural(reused, 'finished trial')} {'was' if reused == 1 else 'were'} scored "
-            f"({changes}), so prune cannot tell which trial the next run selects.",
+            f"The reading settings of phase {phase.name!r} changed since {trials} "
+            f"{'was' if reused == 1 else 'were'} scored ({changes}), so prune cannot tell which "
+            "trial the next run selects."
+            if changes
+            else f"The next run moves {trials} of phase {phase.name!r} to a new study, so prune "
+            "cannot tell which trial it selects.",
             remediation="Run this config first, which reuses them without retraining, then prune.",
         )
+    return addresses
 
 
 def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
@@ -870,7 +873,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     # owe work in is read from the rows as recorded.
     recovered = _recovered_studies(experiment, studies, active=active)
     try:
-        _refuse_unplaced_trials(judge, recovered)
+        addresses = _refuse_unplaced_trials(judge, recovered)
     except (PruneReadingChangedError, StudyFingerprintMismatchError) as exc:
         if not active:
             raise
@@ -896,6 +899,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             studies[phase.name],
             recovered[phase.name],
             by_phase[phase.name],
+            addressed=address.name if (address := addresses.get(phase.name)) else None,
         )
         for phase in experiment.phases
     }
