@@ -20,7 +20,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import phase_draws, sampler_search_space
+from phasesweep.config.search import grid_cardinality, phase_draws, sampler_search_space
 from phasesweep.engine.attempts import (
     GateMeasurement,
     _pending_evidence_refusal,
@@ -71,7 +71,6 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_run_state,
     _trial_target,
-    next_draw_position,
     taken_from,
     tpe_feasibility,
 )
@@ -81,7 +80,6 @@ from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
     _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
-    DRAW_POSITION_ATTR,
     FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
     OVERRIDES_ATTR,
@@ -129,7 +127,12 @@ from phasesweep.engine.trial_dirs import (
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import artifact_path, read_evidence_baseline
 from phasesweep.evidence.models import Gate
-from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
+from phasesweep.runtime.json import (
+    JsonObject,
+    JsonValue,
+    canonical_json_sha256,
+    json_object,
+)
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
 
 log = logging.getLogger(__name__)
@@ -172,17 +175,20 @@ def _require_reread_time(
 def adoption_identity(
     experiment: Experiment,
     phase: Phase,
-    inherited: Mapping[str, object],
+    inherited: Mapping[str, JsonValue],
     others: Sequence[optuna.Study],
 ) -> PhaseIdentityRecord | None:
     """Choose the identity an empty study takes so its draws line up with kept attempts.
 
     A seeded draw depends on the search-space history at its position, so the empty study takes
-    the identity of the newest study holding trials under the same inherited values.
+    the identity of the newest study holding trials under the same inherited values. A whole grid
+    that gained the configuration it inherits after its first draws starts over with that
+    configuration, so the parent's winner fills it: every cell is drawn in either order, and a
+    kept attempt fills its cell wherever that is.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase whose addressed study holds no trials.
-    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
+    :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
     :raises StudyFingerprintMismatchError: Every study with these inherited values has another
         training identity.
@@ -218,7 +224,13 @@ def adoption_identity(
         except StudyFingerprintMismatchError as exc:
             refusal = refusal or exc
             continue
-        return verdict.record or candidate
+        chosen = verdict.record or candidate
+        first, last = chosen["search_spaces"][0], chosen["search_spaces"][-1]
+        if last["start"] not in (None, first["start"]) and phase.n_trials >= grid_cardinality(
+            phase
+        ):
+            chosen["search_spaces"] = [{**last, "first_position": 0}]
+        return chosen
     if refusal is not None:
         raise refusal
     return None
@@ -638,19 +650,14 @@ def _finish_asked(
     study._storage.set_trial_state_values(trial_id, state, None if value is None else [value])
 
 
-def ask_draw(
-    mirror: optuna.Study, phase: Phase, position: int | None = None
-) -> optuna.trial.FrozenTrial:
+def ask_draw(mirror: optuna.Study, phase: Phase) -> optuna.trial.FrozenTrial:
     """Ask an in-memory study for a new draw, never a queued rerun, which ``Study.ask()`` could return.
 
     :param optuna.Study mirror: An in-memory copy, which keeps the asked trial.
     :param Phase phase: The phase whose search space is drawn.
-    :param int | None position: The draw position to ask, defaults to the study's next one.
     :return optuna.trial.FrozenTrial: The trial with its parameters and sampling state.
     """
     trial_id = mirror._storage.create_new_trial(mirror._study_id)
-    if position is not None:
-        mirror._storage.set_trial_user_attr(trial_id, DRAW_POSITION_ATTR, position)
     _suggest_all(optuna.Trial(mirror, trial_id), phase)
     return mirror._storage.get_trial(trial_id)
 
@@ -666,7 +673,7 @@ def _adopted_row(
     """Build the row a slot takes from an attempt's content as read under this study.
 
     A rerun keeps the sampling state of the row it reruns. A new draw keeps the proposal's
-    exact parameters and position even when an inherited value matches by roundoff. An
+    exact parameters even when an inherited value matches by roundoff. An
     adaptive sampler keeps the attempt's own state. The outcome takes this study's next
     completion sequence.
 
@@ -686,7 +693,6 @@ def _adopted_row(
         policy=measured.policy,
     )
     attrs = {**content.user_attrs, TRIAL_OUTCOME_ATTR: outcome}
-    attrs.pop(DRAW_POSITION_ATTR, None)
     if slot.rerun is not None:
         source = slot.waiting or slot.rerun
         attrs[RERUN_OF_ATTR] = source.number
@@ -695,7 +701,6 @@ def _adopted_row(
         attrs.pop(RERUN_OF_ATTR, None)
         if proposal is not None:
             distributions, system_attrs = proposal.distributions, dict(proposal.system_attrs)
-            attrs.update(proposal.user_attrs)
         else:
             sampled = _sampling_trial_for_reread(content, study.sampler)
             distributions = _domain(phase)
@@ -853,7 +858,7 @@ def walk(
             draw = draws.get(attempt_id) if isinstance(attempt_id, str) else None
             match = _best_fit(eligible, at, draw)
         else:
-            at = next_draw_position(positions)
+            at = max(positions.values(), default=-1) + 1
             if cells is not None and at >= cells:
                 return
             if adaptive:

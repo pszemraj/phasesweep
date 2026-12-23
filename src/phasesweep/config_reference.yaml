@@ -90,7 +90,7 @@ phases: list[object] (required)
     # Earlier phases whose winners' effective overrides, their inherited, fixed and sampled keys, become fixed inputs here. Nothing is inherited unless listed.
     # Only phases declared before this one can be listed. trainer_config is not inherited, and an inherited value keeps the phase that produced it as its origin.
     # Warning: only override values are inherited, never weights or checkpoints. Load a checkpoint explicitly through trainer_config or fixed_overrides.
-    # Reuse requires a nonempty search_space and grid or seeded random over discrete values. The plan warns if the space excludes the inherited value.
+    # Only a grid with a nonempty search_space reuses a parent's result. The plan warns if the space excludes the inherited value.
     inherits: list[string] = []
 
     # Fixed trainer-defined values for every trial of the phase, keyed by dotted paths of nonempty A-Z a-z 0-9 _ - segments, for example optimizer.lr.
@@ -175,7 +175,7 @@ phases: list[object] (required)
       # Sampler seed, an integer from 0 to 4294967295, independent of any trainer seed.
       # Requires: set when the phase draws with random, tpe or cmaes on persistent storage.
       # Seeded random, tpe and cmaes draws also use the phase namespace <experiment>::<phase>, so renaming either changes them.
-      # For grid, the seed and the history of search-space changes determine the order, independently of the experiment and phase names.
+      # A grid draws an inherited configuration first. The seed and search-space history order the rest, independently of experiment and phase names.
       # Unset: random, tpe and cmaes draw unseeded, and grid orders as seed 0 does, apart from cells a grown grid appends.
       seed: int | null = null
 
@@ -184,7 +184,7 @@ phases: list[object] (required)
       # Only used when: sampler.type is tpe. Any other type must leave it at 10, or config load fails.
       n_startup_trials: int = 10
 
-    # Allow n_trials below the grid size. The sampler seed then decides which points run.
+    # Allow n_trials below the grid size. An inherited configuration runs first, and the sampler seed picks the other points.
     # Only used when: sampler.type is grid. true with any other type fails config load.
     allow_partial_grid: bool = false
 

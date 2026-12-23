@@ -20,8 +20,6 @@ from phasesweep.config.search import (
     _placeholder_values_for,
     conditional_member_retries,
     draws_whole_groups,
-    grid_cardinality,
-    inheritance_cell,
     retry_target_ceiling,
     trial_target_refusal,
 )
@@ -652,7 +650,7 @@ def _stand_in_takes(
 ) -> tuple[int, str | None]:
     """Count the draws a fresh phase takes from a parent's winner that has not run yet.
 
-    The take is certain when nothing else decides it (:func:`_stand_in_lender`) and the phase draws every cell of a whole grid. When the grid is partial or the sampler random, whether a draw lands on the configuration is not known before the run. A note then says what happens if it does.
+    The take is certain when nothing else decides it (:func:`_stand_in_lender`). A note otherwise says what it depends on.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
@@ -668,9 +666,8 @@ def _stand_in_takes(
     if lender is None:
         return 0, None
     found, conditions = lender
-    whole_grid = phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase)
-    if whole_grid and not conditions and found.cells is not None:
-        return len(found.cells), found.parent
+    if not conditions and found.cells is not None:
+        return min(len(found.cells), phase.n_trials), found.parent
     out.notes.append(_possible_take_note(found, conditions))
     return 0, None
 
@@ -886,10 +883,8 @@ def _preview_adoption(
         check_gpus(experiment, phase, out)
     # The plan counts the takes from a recorded winner, and this parent has yet to re-read its own.
     lender = _stand_in_lender(experiment, phase, inherited_winners, studies)
-    if lender is not None and lender[0].cells is not None:
-        held = [inheritance_cell(phase, row.params) for row in trials]
-        if not all(cell in held for cell in lender[0].cells):
-            out.notes.append(_possible_take_note(*lender))
+    if not trials and lender is not None and lender[0].cells is not None:
+        out.notes.append(_possible_take_note(*lender))
     if low == high_or_unknown:
         out.study = study_name
         reruns = min(low, _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment)))

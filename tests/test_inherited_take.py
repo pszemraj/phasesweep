@@ -165,11 +165,11 @@ def _stop_at_take(number: int) -> AbstractContextManager[object]:
     return patch.object(taking_ops, "_adopted_row", stop)
 
 
-@pytest.mark.parametrize(("seed", "position"), [(1, 0), (None, 1)], ids=["first", "second"])
-def test_the_take_fills_its_own_grid_position_before_anything_launches(
-    tmp_path: Path, seed: int | None, position: int
+@pytest.mark.parametrize("seed", [1, None])
+def test_the_take_fills_the_first_grid_position_before_anything_launches(
+    tmp_path: Path, seed: int | None
 ) -> None:
-    """Wherever the child's grid order puts the starting cell, its take is the study's first row and holds that cell's draw position, so only the other cell trains; the phase's opening line and its count of this run's attempts name that one launch."""
+    """Whatever the seed, a grid draws the starting cell first and its take is the study's first row, so only the other cell trains; the phase's opening line and its count of this run's attempts name that one launch."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child={"sampler": {"type": "grid", "seed": seed}})
 
@@ -182,7 +182,7 @@ def test_the_take_fills_its_own_grid_position_before_anything_launches(
     assert taken.user_attrs[ATTEMPT_ID_ATTR] == winners["p"].attempt_id
     rows = study.get_trials(deepcopy=False)
     assert [row.params for row in rows] == [{"y": 0}, {"y": 1}]
-    assert _draw_positions(rows) == {0: position, 1: 1 - position}
+    assert _draw_positions(rows) == {0: 0, 1: 1}
     assert "c  1 trial to run" in run_log_text(experiment)
     payload = inspect_status(experiment, validate_ledger(experiment)).payload["phases"]
     assert isinstance(payload, list)
@@ -192,8 +192,8 @@ def test_the_take_fills_its_own_grid_position_before_anything_launches(
     assert generation_trials == {"COMPLETE": 1}
 
 
-def test_a_take_drawn_later_never_holds_back_a_parallel_launch(tmp_path: Path) -> None:
-    """The child's trainers each wait for the other to start, and the starting cell sits between them in the grid order, so the phase completes only when no launch waits for the take's turn."""
+def test_a_take_never_holds_back_a_parallel_launch(tmp_path: Path) -> None:
+    """The child's trainers each wait for the other to start, so the phase completes only when both launch side by side after the take."""
     trainer, launches = _trainer(tmp_path, meet_y=2)
     child: JsonObject = {
         "n_trials": 3,
@@ -208,20 +208,20 @@ def test_a_take_drawn_later_never_holds_back_a_parallel_launch(tmp_path: Path) -
 
     (study,) = _studies(experiment)
     rows = study.get_trials(deepcopy=False)
-    assert _draw_positions(rows)[_taken(study)[0].number] == 1
+    assert _draw_positions(rows)[_taken(study)[0].number] == 0
     assert [row.state for row in rows] == [optuna.trial.TrialState.COMPLETE] * 3
     assert count_launches(launches) == 3 + 2
 
 
 @pytest.mark.parametrize(
-    ("seed", "before", "after", "position"),
-    [(1, (0, 1), (0, 1), 0), (2, (0, 1, 2), (0, 1, 2, 3), 2)],
+    ("seed", "before", "after"),
+    [(1, (0, 1), (0, 1)), (2, (0, 1, 2), (0, 1, 2, 3))],
     ids=["same-grid", "grown-grid"],
 )
 def test_a_stop_right_after_a_take_keeps_it_and_trains_every_other_cell_once(
-    tmp_path: Path, seed: int, before: tuple[int, ...], after: tuple[int, ...], position: int
+    tmp_path: Path, seed: int, before: tuple[int, ...], after: tuple[int, ...]
 ) -> None:
-    """The taken row survives a stop before the first launch, wherever the grid draws it. The next run trains each remaining cell once, those a grown grid adds included."""
+    """The taken row survives a stop before the first launch. The next run trains each remaining cell once, those a grown grid adds included."""
     trainer, launches = _trainer(tmp_path)
 
     def grid(choices: tuple[int, ...]) -> Experiment:
@@ -234,7 +234,7 @@ def test_a_stop_right_after_a_take_keeps_it_and_trains_every_other_cell_once(
 
     _interrupt_after_take(grid(before))
     (stopped,) = _studies(grid(before))
-    assert _draw_positions(stopped.get_trials(deepcopy=False)) == {0: position}
+    assert _draw_positions(stopped.get_trials(deepcopy=False)) == {0: 0}
     assert count_launches(launches) == 3
 
     winners = run_experiment(grid(after))
@@ -508,14 +508,9 @@ def test_a_child_whose_gates_are_among_its_parents_takes_publishes_and_carries(
     assert count_launches(launches) == 4
 
 
-@pytest.mark.parametrize(
-    "child_sampler",
-    [{"type": "grid"}, {"type": "random", "seed": 3}],
-    ids=["grid", "seeded-random"],
-)
 @pytest.mark.parametrize("child_values", [[1, 2], [2, 1]], ids=["same-order", "reordered"])
 def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
-    tmp_path: Path, child_sampler: JsonObject, child_values: list[int]
+    tmp_path: Path, child_values: list[int]
 ) -> None:
     """Every member of the parent's winning group is taken by the child draw at its own repeat value, whatever order the child lists the values in, so the taken group is complete and no member sits in another value's slot."""
     trainer, launches = _trainer(tmp_path)
@@ -527,7 +522,6 @@ def test_each_repeat_member_fills_the_slot_its_own_repeat_value_owns(
         child={
             "repeats": {"key": "seed", "values": child_values},
             "n_trials": 4,
-            "sampler": child_sampler,
         },
     )
 
@@ -568,8 +562,8 @@ _IF_SELECTED = (
                 "allow_partial_grid": True,
                 "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2]}},
             },
-            "c  would launch 2 trials",
-            "c  a draw at y=0 would take p's winner instead of training it",
+            "c  would launch 1 trial and take 1 from p's winner",
+            None,
         ),
         (
             {"search_space": {"y": {"type": "categorical", "choices": [1, 2]}}},
@@ -590,7 +584,7 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
     verdict: str,
     note: str | None,
 ) -> None:
-    """Before a parent with gates the child lacks runs, a whole grid's take is certain and counted. A partial grid keeps its count and says which draw would take the parent's winner, and a phase that cannot draw the parent's configuration, or whose sampler never takes, says nothing. One that fixes the key the parent searches keeps its count at any value, since which one the parent selects is unknown, and says what the take depends on."""
+    """Before a parent with gates the child lacks runs, a grid's take is certain and counted, also when the grid is partial. A phase that cannot draw the parent's configuration, or whose sampler never takes, says nothing. One that fixes the key the parent searches keeps its count at any value, since which one the parent selects is unknown, and says what the take depends on."""
     trainer, _ = _trainer(tmp_path)
     caplog.set_level(logging.INFO)
 
@@ -603,21 +597,18 @@ def test_a_dry_run_before_the_parent_runs_counts_a_certain_take(
 
 
 @pytest.mark.parametrize(
-    ("sampler", "baseline", "draw"),
+    ("baseline", "draw"),
     [
-        ("grid", 0.3, 0.3),
-        ("grid", 0.1 + 0.2, 0.3),
-        ("grid", math.nextafter(0.4, 1), 0.4),
-        ("grid", 0.3001, None),
-        ("random", 0.3, 0.1 + 0.2),
-        ("random", 0.3001, None),
+        (0.3, 0.3),
+        (0.1 + 0.2, 0.3),
+        (math.nextafter(0.4, 1), 0.4),
+        (0.3001, None),
     ],
-    ids=["exact", "arithmetic", "endpoint", "off-grid", "random-draw", "off-step-random"],
+    ids=["exact", "arithmetic", "endpoint", "off-grid"],
 )
 def test_an_inherited_float_matches_its_stepped_draw(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
-    sampler: str,
     baseline: float,
     draw: float | None,
 ) -> None:
@@ -632,16 +623,13 @@ def test_an_inherited_float_matches_its_stepped_draw(
             parent={"n_trials": 1, "search_space": {"x": {"type": "categorical", "choices": [2]}}},
             child={
                 "n_trials": 3,
-                "sampler": {"type": sampler, "seed": 0},
+                "sampler": {"type": "grid", "seed": 0},
                 "search_space": {"y": {"type": "float", "low": 0.2, "high": 0.4, "step": 0.1}},
             },
             key=key,
         )
 
     experiment = config()
-    # A seeded random draw is certain only after the parent has run.
-    if sampler == "random" and draw is not None:
-        run_experiment(experiment.model_copy(update={"phases": experiment.phases[:1]}))
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
     total = plan_total(caplog)
@@ -777,10 +765,11 @@ def test_a_dry_run_says_what_a_take_beside_a_second_unrun_parent_depends_on(
     assert winners["c"].attempt_id == winners["p"].attempt_id
 
 
-def test_a_dry_run_notes_the_take_of_a_grown_child_whose_fixed_parent_must_re_read(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("together", [True, False])
+def test_a_grid_grown_to_its_start_takes_that_cell_under_a_changed_metric(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, together: bool
 ) -> None:
-    """One edit changes the metric and adds the inherited start value to the child's grid. The parent has yet to re-read its only trial, so the dry run counts the new cell beside the kept ones and notes that it would be taken, as the run then does."""
+    """The inherited start value joins a child's grid whose other cells are trained, and the metric changes in the same edit or a later one. The new reading's study starts with that cell, so nothing trains, and the dry run names the cell that a parent still to be re-read could save."""
     trainer, launches = _trainer(tmp_path)
     parent: JsonObject = {"search_space": {}, "fixed_overrides": {"x": 2}, "n_trials": 1}
 
@@ -790,17 +779,15 @@ def test_a_dry_run_notes_the_take_of_a_grown_child_whose_fixed_parent_must_re_re
         return _experiment(tmp_path, trainer, key=key, parent=parent, child=child)
 
     run_experiment(experiment("loss", [1, 2]))
-    before = count_launches(launches)
+    if not together:
+        run_experiment(experiment("loss", [1, 2, 0]))
     caplog.set_level(logging.INFO)
 
     run_experiment(experiment("loss2", [1, 2, 0]), dry_run=True)
 
-    lines = plan_lines(caplog)
-    assert "c  would launch 1 trial (2 already finished)" in lines
-    assert "c  a draw at y=0 would take p's winner instead of training it" in lines
-    winners = run_experiment(experiment("loss2", [1, 2, 0]))
-    assert count_launches(launches) == before
-    assert winners["c"].attempt_id == winners["p"].attempt_id
+    assert "c  a draw at y=0 would take p's winner instead of training it" in plan_lines(caplog)
+    run_experiment(experiment("loss2", [1, 2, 0]))
+    assert count_launches(launches) == 3
 
 
 def test_a_dry_run_promises_no_take_from_a_parent_measured_in_another_environment(
@@ -857,7 +844,7 @@ def test_a_dry_run_refuses_a_changed_sampler_seed_as_the_run_does(tmp_path: Path
         refusals.append(str(refused.value))
 
     assert refusals[0] == refusals[1]
-    assert count_launches(launches) == 4
+    assert count_launches(launches) == 3
 
 
 @pytest.mark.parametrize("inherits", [["c"], ["p", "c"]], ids=["child", "parent-and-child"])
@@ -950,13 +937,8 @@ def test_pruning_without_an_interrupted_child_keeps_the_directory_it_took(tmp_pa
     assert count_launches(launches) == 4
 
 
-@pytest.mark.parametrize(
-    "child_sampler",
-    [{"type": "grid"}, {"type": "random", "seed": 3}],
-    ids=["grid", "seeded-random"],
-)
 def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
-    tmp_path: Path, child_sampler: JsonObject
+    tmp_path: Path,
 ) -> None:
     """A shutdown right after the first member of the parent's winning group is taken leaves that row; the next run takes the second member in its own slot and trains neither, and the whole group then lends nothing more."""
     trainer, launches = _trainer(tmp_path)
@@ -964,7 +946,7 @@ def test_a_shutdown_between_two_repeat_members_takes_the_other_on_the_next_run(
         tmp_path,
         trainer,
         parent={**_REPEATS, "n_trials": 6},
-        child={**_REPEATS, "n_trials": 4, "sampler": child_sampler},
+        child={**_REPEATS, "n_trials": 4},
     )
     with _stop_at_take(2), pytest.raises(PhaseSweepShutdown):
         run_experiment(experiment)
@@ -1151,8 +1133,8 @@ def test_a_changed_environment_between_stages_trains_the_cell_without_refusing(
 
 @pytest.mark.parametrize(
     "sampler",
-    [{"type": "grid", "seed": 1}, {"type": "random", "seed": 0}],
-    ids=["partial-grid", "seeded-random"],
+    [{"type": "grid", "seed": 1}],
+    ids=["partial-grid"],
 )
 def test_a_dry_run_carries_a_known_take_into_the_next_phase(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: JsonObject
@@ -1191,10 +1173,10 @@ def test_a_dry_run_carries_a_known_take_into_the_next_phase(
     assert count_launches(launches) == 3
 
 
-def test_a_partial_grid_whose_draws_miss_the_starting_cell_launches_its_target(
+def test_a_partial_grid_starts_with_the_cell_it_inherits(
     tmp_path: Path,
 ) -> None:
-    """A partial grid that never draws the starting cell takes nothing and launches its whole target."""
+    """However few cells a partial grid draws, the starting cell is among them."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(
         tmp_path,
@@ -1209,9 +1191,8 @@ def test_a_partial_grid_whose_draws_miss_the_starting_cell_launches_its_target(
     run_experiment(experiment)
 
     (study,) = _studies(experiment)
-    assert not _taken(study)
-    assert [row.params for row in study.get_trials(deepcopy=False)] == [{"y": 2}]
-    assert count_launches(launches) == 3 + 1
+    assert [row.params for row in _taken(study)] == [{"y": 0}]
+    assert count_launches(launches) == 3
 
 
 def test_a_parent_lends_only_its_winner_not_its_failed_or_interrupted_attempts(
@@ -1295,10 +1276,8 @@ def test_no_take_when_the_child_differs_or_its_sampler_cannot_lend(
     assert count_launches(launches) == 3 + experiment.phase("c").n_trials
 
 
-def test_seeded_random_draws_the_same_sequence_with_one_launch_fewer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Under seeded random on a discrete axis, the child draws the same configuration at every draw position as a run that cannot take, with one launch fewer."""
+def test_seeded_random_never_takes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under seeded random on a discrete axis, the child draws the same configuration at every draw position as a run that cannot take, and trains each."""
     child: JsonObject = {
         "n_trials": 3,
         "sampler": {"type": "random", "seed": 0},
@@ -1327,7 +1306,7 @@ def test_seeded_random_draws_the_same_sequence_with_one_launch_fewer(
 
     assert {"y": 0} in sequences[0]
     assert sequences[0] == sequences[1]
-    assert counts == [(1, 2), (0, 3)]
+    assert counts == [(0, 3), (0, 3)]
 
 
 def test_a_changed_metric_takes_the_parents_winner_as_the_parent_re_read_it(tmp_path: Path) -> None:

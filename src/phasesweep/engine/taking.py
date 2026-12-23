@@ -1,6 +1,6 @@
-"""Take an inherited parent's measured winner for the child draw that would train it again.
+"""Take an inherited parent's measured winner for the grid cell that would train it again.
 
-A child phase inherits its parent's winner and sweeps another field. The child's draw whose searched keys sit at the values the parent ran at is the exact trainer configuration the parent's winner trained, so the draw takes the winner's measurement instead of launching the trainer. :func:`lent_attempts` matches the winner, and :func:`take_winner` adds its rows before the phase launches anything, each at the draw position whose turn it fills (:data:`phasesweep.engine.state.DRAW_POSITION_ATTR`).
+A child phase inherits its parent's winner and sweeps another field. The child's cell whose searched keys sit at the values the parent ran at is the exact trainer configuration the parent's winner trained, so the cell takes the winner's measurement instead of launching the trainer. A child grid draws that cell first (:func:`phasesweep.engine.grid_order.grid_start`). :func:`lent_attempts` matches the winner, and :func:`take_winner` adds its rows before the phase launches anything.
 
 A taken row belongs to the study that took it alone. No other study adopts it and nothing reads it again: a study under changed reading settings takes the parent's winner as the parent then reads it. The parent alone re-reads, retains and retries what the trial left on disk, so the two never disagree.
 """
@@ -16,16 +16,13 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import drawn_cells, draws_discrete_cells, inheritance_cell
 from phasesweep.engine.errors import StudyFingerprintMismatchError, StudySchemaMismatchError
 from phasesweep.engine.fingerprints import _same_value, reading_settings, recorded_reading
 from phasesweep.engine.inherited_measurement import InheritedMeasurement, measured_inheritance
 from phasesweep.engine.optuna import (
     TakenFrom,
-    _draw_positions,
     _study_phase,
     _trial_target,
-    next_draw_position,
     study_named,
     taken_from,
 )
@@ -45,6 +42,7 @@ from phasesweep.engine.state import (
     Winner,
     _finished_trials,
     _parsed_trial_outcome,
+    _trial_interrupted,
     _winning_trials,
 )
 from phasesweep.engine.study_policy import (
@@ -53,12 +51,12 @@ from phasesweep.engine.study_policy import (
     _rerun_slots,
     _retire_partial_decision,
     _standing_abort,
+    _trainer_finished,
     _undrawn_cells,
     _validate_environment_cohort,
-    same_cohort,
 )
 from phasesweep.engine.trial import EnvironmentIdentity
-from phasesweep.runtime.json import JsonObject, strict_json_loads
+from phasesweep.runtime.json import JsonObject, canonical_json_sha256, strict_json_loads
 
 #: Loads every study of a phase by name.
 PhaseStudies = Callable[[str], Sequence[optuna.Study]]
@@ -73,7 +71,7 @@ class Lending:
     #: The parent's rows under the taking phase's params and gates: one per repeat member in the
     #: parent's order, or the winner alone.
     members: tuple[optuna.trial.FrozenTrial, ...]
-    #: The trainer environment the members ran under, as the phase launches now.
+    #: The trainer environment the phase launches under.
     identity: EnvironmentIdentity
 
 
@@ -100,7 +98,7 @@ def drawable_inheritance(
     :param Callable[[Winner], bool] | None environment: Check the lending rows, or judge the configuration alone for stand-ins, defaults to None.
     :return InheritedMeasurement | None: The parent and the cells a draw would take, or ``None``.
     """
-    if not phase.inherits or not draws_discrete_cells(phase):
+    if not (phase.inherits and phase.search_space and phase.sampler.type == "grid"):
         return None
     found = measured_inheritance(experiment, phase, inherited, environment=environment)
     if found is None or found.cells is None or not found.baselines_in_space(phase):
@@ -112,16 +110,14 @@ def _lender_rows(
     experiment: Experiment,
     winner: Winner,
     phase_studies: PhaseStudies,
-    identity: EnvironmentIdentity,
 ) -> list[optuna.trial.FrozenTrial] | None:
     """Find the measured rows a parent's winner stands on, as the child can take them now.
 
-    The rows are in the study the winner names, which must still read results as the parent's config does, so the recorded values are current, and each row trained under the child's launch environment. A member the child's study already holds stays among them: :func:`take_winner` leaves it out, so a stop between two members' takes still lets the next run take the rest.
+    The rows are in the study the winner names, which must still read results as the parent's config does, so the recorded values are current. A member the child's study already holds stays among them: :func:`take_winner` leaves it out, so a stop between two members' takes still lets the next run take the rest.
 
     :param Experiment experiment: The config.
     :param Winner winner: A parent's winner.
     :param PhaseStudies phase_studies: Loads a phase's studies.
-    :param EnvironmentIdentity identity: The environment the child's trials launch under.
     :return list[optuna.trial.FrozenTrial] | None: The rows in member order, or ``None`` when the
         winner lends nothing.
     """
@@ -135,8 +131,7 @@ def _lender_rows(
         return None
     trials = lender.get_trials(deepcopy=False)
     standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
-    rows = [trials[number] for number in standing]
-    return rows if all(same_cohort(identity, lender, row) for row in rows) else None
+    return [trials[number] for number in standing]
 
 
 def lent_attempts(
@@ -146,9 +141,9 @@ def lent_attempts(
     phase_studies: PhaseStudies,
     identity: EnvironmentIdentity,
 ) -> Lending | None:
-    """Match an inherited parent's winner to the draws of a phase that would train its configuration again.
+    """Match an inherited parent's winner to the cells of a grid that would train its configuration again.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds, with :func:`_lender_rows` as its environment check. A phase that does not draw discrete cells (:func:`phasesweep.config.search.draws_discrete_cells`) takes nothing: ``tpe`` and ``cmaes`` draw from the results so far, so the draw a preview shows need not be the draw a run makes. Nor does one with a searched key left to the trainer's default or a cell outside its search space; each trains as it would without a parent.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds, with :func:`_lender_rows` as its check on the rows. A sampler that is no grid takes nothing, since it may never draw the configuration. Nor does a grid with a searched key left to the trainer's default or a cell outside its search space. Each trains as it would without a parent.
 
     :param Experiment experiment: The config.
     :param Phase phase: The inheriting phase.
@@ -165,7 +160,7 @@ def lent_attempts(
         :param Winner winner: A parent's winner.
         :return bool: Whether :func:`_lender_rows` finds its rows.
         """
-        rows = _lender_rows(experiment, winner, phase_studies, identity)
+        rows = _lender_rows(experiment, winner, phase_studies)
         if rows is not None:
             accepted.append(rows)
         return rows is not None
@@ -215,17 +210,14 @@ def _read_under(
 
 
 def _draws_left(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the new draws the phase's target still makes, beside the reruns and retries it owes.
+    """Count the new cells a grid's target still draws, beside the reruns it owes.
 
-    :param Phase phase: A phase that draws discrete cells.
+    :param Phase phase: A grid phase.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
     :return int: The new draws.
     """
     owed = len(_finished_trials(trials)) + len(_rerun_slots(trials, None))
-    left = max(0, _trial_target(phase, trials) - owed)
-    return (
-        left if drawn_cells(phase, retried=0) is None else min(left, _undrawn_cells(phase, trials))
-    )
+    return min(max(0, _trial_target(phase, trials) - owed), _undrawn_cells(phase, trials))
 
 
 def take_winner(
@@ -235,9 +227,9 @@ def take_winner(
     others: Sequence[optuna.Study],
     lending: Lending | None,
 ) -> list[Take]:
-    """Fill the draws at a parent's winning configuration with its measurement, before the phase launches anything.
+    """Fill a grid's next draws with its parent's winner, before the phase launches anything.
 
-    Each row records the draw position it fills, so the launches that follow run side by side past it. Only a draw the target reaches is filled, and none that a trial the phase trained under another reading is about to fill: a parent's winner never stands for a retry, nor for a result that is about to be re-read. A phase whose own trials, in this study or kept from another reading, ran under another trainer environment takes nothing: its launch is refused, and the row would put two environments in one ranking. Each row is one storage write, so a stop between two members keeps the first and the next run takes the rest.
+    A grid draws the configuration it inherits first (:func:`phasesweep.engine.grid_order.grid_start`), so a take is always the study's next draw and never lies ahead of an open one. A cell the phase trained itself under another reading is re-read instead. The members must share one trainer environment with every result of the phase's own, in this study or kept from another reading, or run under the launch environment when it has none: the ranking never mixes two, and a finished phase replays under any. Each row is one storage write, so a stop between two members keeps the first and the next run takes the rest.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -253,44 +245,36 @@ def take_winner(
         return []
     trials = study.get_trials(deepcopy=False)
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in trials}
-    pool = kept_attempts(experiment, phase, study, others)[0]
+    kept = [
+        candidate.owner.trial for candidate in kept_attempts(experiment, phase, study, others)[0]
+    ]
     try:
         _validate_environment_cohort(
-            study, lending.identity, [candidate.owner.trial for candidate in pool]
+            study,
+            lending.identity,
+            [*kept, *lending.members],
+            launching=not any(map(_trainer_finished, (*trials, *kept))),
         )
     except (StudyFingerprintMismatchError, StudySchemaMismatchError):
         return []
-    kept = [candidate for candidate in pool if candidate.terminal]
-    wanted = [
-        member for member in lending.members if member.user_attrs[ATTEMPT_ID_ATTR] not in present
-    ]
+    held = [row.params for row in kept if not _trial_interrupted(row)]
+    wanted = {
+        canonical_json_sha256(member.params): member
+        for member in lending.members
+        if member.user_attrs[ATTEMPT_ID_ATTR] not in present
+    }
     probe = mirror_study(experiment, phase, study, study_name=study.study_name)
-    positions = _draw_positions(trials)
-    filled: list[tuple[optuna.trial.FrozenTrial, optuna.trial.FrozenTrial]] = []
-    for _ in range(_draws_left(phase, trials)):
-        if not wanted:
+    takes: list[Take] = []
+    for _ in range(min(len(wanted), _draws_left(phase, trials))):
+        proposal = ask_draw(probe, phase)
+        member = wanted.get(canonical_json_sha256(proposal.params))
+        if member is None or any(_same_value(proposal.params, params) for params in held):
             break
-        position = next_draw_position(positions)
-        proposal = ask_draw(probe, phase, position)
-        positions[proposal.number] = position
-        own = next(
-            (item for item in kept if item.fills_draw(phase, proposal.params, position)), None
-        )
-        if own is not None:
-            kept.remove(own)
-            continue
-        cell = inheritance_cell(phase, proposal.params)
-        for index, member in enumerate(wanted):
-            if _same_value(member.params, cell):
-                filled.append((wanted.pop(index), proposal))
-                break
-    if filled and abort is not None:
-        # The recovery boundary comes before the first row past a retired abort.
-        _record_recovery_boundary(study, phase)
-    if filled:
-        _retire_partial_decision(study)
-    takes = []
-    for member, proposal in filled:
+        if not takes:
+            if abort is not None:
+                # The recovery boundary comes before the first row past a retired abort.
+                _record_recovery_boundary(study, phase)
+            _retire_partial_decision(study)
         measured = _parsed_trial_outcome(member.user_attrs[TRIAL_OUTCOME_ATTR])
         assert measured is not None  # Selection requires it of a winner.
         study.add_trial(_adopted_row(phase, study, Slot(None), member, proposal, measured))

@@ -198,7 +198,6 @@ def test_a_refused_target_leaves_no_take_behind(tmp_path: Path) -> None:
     trainer, launches = write_xy_trainer(tmp_path)
 
     def experiment(n_trials: int) -> Experiment:
-        # This seed draws y=1 first, so the first trial leaves the parent's cell for a take.
         child: JsonObject = {
             "n_trials": n_trials,
             "allow_partial_grid": True,
@@ -209,13 +208,13 @@ def test_a_refused_target_leaves_no_take_behind(tmp_path: Path) -> None:
         )
 
     first = run_experiment(experiment(1))
-    assert first["c"].params == {"y": 1}
+    assert first["c"].params == {"y": 0}
     with pytest.raises(PhaseSweepError, match="n_trials"):
         run_experiment(experiment(3))
 
-    assert [row.params for row in phase_trials(experiment(1), "c")] == [{"y": 1}]
+    assert [row.params for row in phase_trials(experiment(1), "c")] == [{"y": 0}]
     assert run_experiment(experiment(1))["c"].attempt_id == first["c"].attempt_id
-    assert count_launches(launches) == 2
+    assert count_launches(launches) == 1
 
 
 def test_a_child_says_when_its_parent_retrained_in_the_directory_it_took(
@@ -265,72 +264,6 @@ def _launch_scores(
             (out.parent / "model.bin").write_text(str(launch))
         """,
     )
-
-
-@pytest.mark.parametrize("together", [False, True], ids=["one-edit-at-a-time", "both-edits"])
-def test_two_edits_give_the_same_cohort_together_as_one_at_a_time(
-    tmp_path: Path, together: bool
-) -> None:
-    """A seeded random child draws y=0, 1, 0. It trained the first two under a gate its parent lacks. Dropping the gate and raising the target gives the third draw the parent's measurement either way, and keeps both of the child's own."""
-    trainer, launches = _launch_scores(tmp_path, [0.25, 5.0, 1.0])
-
-    def experiment(n_trials: int, *gates: JsonObject, parent_only: bool = False) -> Experiment:
-        child: JsonObject = {
-            "n_trials": n_trials,
-            "sampler": {"type": "random", "seed": 0},
-            "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
-            "gates": list(gates),
-        }
-        return parent_child_experiment(
-            tmp_path,
-            trainer,
-            parent={**_ONE_CELL, "n_trials": 1},
-            child=child,
-            parent_only=parent_only,
-        )
-
-    run_experiment(experiment(2, parent_only=True))
-    (tmp_path / "saves").touch()
-    run_experiment(experiment(2, _MODEL))
-    if not together:
-        run_experiment(experiment(2))
-    winners = run_experiment(experiment(3))
-
-    assert count_launches(launches) == 3
-    assert sorted(str(row.value) for row in _newest_rows(experiment(3), "c")) == [
-        "0.25",
-        "1.0",
-        "5.0",
-    ]
-    assert winners["c"].attempt_id == winners["p"].attempt_id
-
-
-def test_a_new_parent_winner_leaves_the_childs_own_attempt_at_its_draw(tmp_path: Path) -> None:
-    """The child took the parent's first attempt and trained the same configuration again for a later draw. A new metric key makes the parent's second attempt its winner, which takes the first draw. The child's own attempt, now its best, keeps the draw it was trained for, and nothing launches."""
-    trainer, launches = _launch_scores(
-        tmp_path, [1.0, 2.0, 3.0, 3.0, 3.0], [2.0, 1.0, 0.5, 0.1, 0.6]
-    )
-
-    def experiment(key: str) -> Experiment:
-        sampler: JsonObject = {"type": "random", "seed": 0}
-        child: JsonObject = {
-            "n_trials": 4,
-            "sampler": sampler,
-            "search_space": {"y": {"type": "categorical", "choices": [0, 1]}},
-        }
-        parent = {**_ONE_CELL, "n_trials": 2, "sampler": sampler}
-        return parent_child_experiment(tmp_path, trainer, parent=parent, child=child, key=key)
-
-    first = run_experiment(experiment("loss"))
-    launched = count_launches(launches)
-
-    winners = run_experiment(experiment("loss2"))
-
-    assert winners["c"].metric == 0.1
-    assert count_launches(launches) == launched
-    held = {row.user_attrs[ATTEMPT_ID_ATTR] for row in _newest_rows(experiment("loss2"), "c")}
-    assert winners["p"].attempt_id in held
-    assert first["p"].attempt_id not in held
 
 
 def test_prune_keeps_the_trial_that_wins_once_the_parent_replaces_a_taken_one(

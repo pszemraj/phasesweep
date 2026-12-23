@@ -199,7 +199,7 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 | Paths, state records, and fingerprints | `paths`, `state`, `fingerprints` |
 | Trial directory reuse, physical attempt lineage and the next launch that attributes shared evidence | `trial_dirs` |
 | Re-reading the kept attempts of other reading studies into the addressed study, and projecting that for the checks and previews that write nothing | `reread`, `adoption_plan` |
-| Taking an inherited parent's measured winner for the child draw that would train it again, and judging whether the parent measured that configuration | `taking`, `inherited_measurement` |
+| Taking an inherited parent's measured winner for the grid cell that would train it again, and judging whether the parent measured that configuration | `taking`, `inherited_measurement` |
 | Growing a search space in place, and the grid cell order across its recorded spaces | `growth`, `grid_order` |
 | Advisory confound verdicts on the ranked population, frozen at selection | `confound` |
 | Publication and read-only views | `generation`, `publication`, `read` |

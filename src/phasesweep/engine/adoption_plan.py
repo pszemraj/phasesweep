@@ -54,6 +54,7 @@ from phasesweep.engine.study_policy import (
     validate_adopted_environment,
 )
 from phasesweep.engine.taking import Lending, take_winner
+from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import plural
 
 
@@ -136,7 +137,7 @@ def _left_for_launch(
 def plan_adoption(
     experiment: Experiment,
     phase: Phase,
-    inherited: Mapping[str, object],
+    inherited: Mapping[str, JsonValue],
     study: optuna.Study | None,
     others: Sequence[optuna.Study],
     *,
@@ -151,7 +152,7 @@ def plan_adoption(
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
-    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
+    :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study | None study: The addressed study as captured, or ``None`` if absent.
     :param Sequence[optuna.Study] others: The phase's studies.
     :param str study_name: The addressed study's name.

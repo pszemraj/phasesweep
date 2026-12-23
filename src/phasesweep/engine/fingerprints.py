@@ -17,6 +17,7 @@ from pydantic.main import IncEx
 from phasesweep.config.common import TRACKER_READ_CONTROLS
 from phasesweep.config.composition import (
     effective_inherited,
+    inherited_baselines,
     parent_layer,
     plan_replaced_keys,
     replaced_keys,
@@ -25,6 +26,7 @@ from phasesweep.config.composition import (
 from phasesweep.config.models import Experiment, Phase, looks_like_credential
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
+from phasesweep.engine.grid_order import grid_start
 from phasesweep.engine.growth import _GrowthVerdict, _search_space_growth, describe_gains
 from phasesweep.engine.optuna import _draw_positions, _phase_namespace
 from phasesweep.engine.paths import _artifact_root_identity
@@ -50,7 +52,7 @@ from phasesweep.formats import (
     FINGERPRINT_SCHEMA_VERSION,
     PHASE_IDENTITY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
+from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256, json_object
 from phasesweep.runtime.terminal import PhaseWarning, plural
 from phasesweep.tracking.models import MLFLOW_TARGET_ENV
 
@@ -1194,7 +1196,7 @@ def _judge_record(
     study_name: str,
     experiment: Experiment,
     phase: Phase,
-    inherited: Mapping[str, object],
+    inherited: Mapping[str, JsonValue],
     *,
     recorded_root: object,
 ) -> _IdentityVerdict:
@@ -1208,7 +1210,7 @@ def _judge_record(
     :param str study_name: The study the refusal names.
     :param Experiment experiment: Current experiment config.
     :param Phase phase: Phase the record belongs to.
-    :param Mapping[str, object] inherited: The parent layer.
+    :param Mapping[str, JsonValue] inherited: The parent layer.
     :param object recorded_root: The artifact root the record's study records
         (:func:`study_recorded_root`), which anchors a relative trainer-directory name.
     :raises StudyFingerprintMismatchError: Trials without a record, or a change they cannot
@@ -1225,7 +1227,10 @@ def _judge_record(
     payload = _identity_payload(experiment, phase, inherited)
     fingerprint = canonical_json_sha256(payload)
     space = _payload_search_space(payload)
-    fresh = _identity_record(fingerprint, payload, [{"search_space": space, "first_position": 0}])
+    start = grid_start(phase, inherited_baselines(experiment, phase, inherited))
+    fresh = _identity_record(
+        fingerprint, payload, [{"search_space": space, "first_position": 0, "start": start}]
+    )
     if record is None:
         if trials:
             raise StudyFingerprintMismatchError(
@@ -1238,9 +1243,8 @@ def _judge_record(
     if not trials:
         return _IdentityVerdict(fingerprint, fresh, rebound_from=record["fingerprint"])
     entries = record["search_spaces"]
-    # The new space starts at the next whole repeat group past every position held, so a position
-    # still open before a row placed ahead keeps the draw its own space gives it.
-    drawn = max(_draw_positions(trials).values()) + 1
+    # The new space starts at the next whole repeat group.
+    drawn = len(set(_draw_positions(trials).values()))
     count = 1 if phase.repeats is None else len(phase.repeats.values)
     first = -(-drawn // count) * count
     base = entries[:-1] if len(entries) > 1 and first <= entries[-1]["first_position"] else entries
@@ -1257,7 +1261,7 @@ def _judge_record(
         )
     growth = _growth_verdicts(base_payload, payload, phase)
     if growth is not None and all(verdict.grows for verdict in growth.values()):
-        entry: SearchSpaceEntry = {"search_space": space, "first_position": first}
+        entry: SearchSpaceEntry = {"search_space": space, "first_position": first, "start": start}
         grown = [*base, entry]
         return _IdentityVerdict(
             fingerprint,

@@ -15,10 +15,12 @@ from optuna.samplers._lazy_random_state import LazyRandomState
 from pydantic import TypeAdapter
 
 from phasesweep.config.common import StrictJsonScalar
+from phasesweep.config.models import Phase
 from phasesweep.config.search import (
     Repeats,
     SearchParam,
     grid_search_space,
+    inheritance_cell,
     sampler_search_space,
 )
 from phasesweep.engine.state import SearchSpaceEntry
@@ -73,6 +75,23 @@ def _grid_cells(space: JsonObject, repeats: Repeats | None, phase_name: str) -> 
     return list(itertools.product(*(axes[name] for name in grid_axis_names(list(space), repeats))))
 
 
+def grid_start(phase: Phase, baselines: JsonObject) -> JsonObject | None:
+    """Find the configuration of a phase's grid that it inherits, which the grid draws first.
+
+    :param Phase phase: The phase.
+    :param JsonObject baselines: The values its parents ran at, by searched key.
+    :return JsonObject | None: The configuration, or ``None`` without a grid that holds every baseline.
+    """
+    if phase.sampler.type != "grid" or not baselines:
+        return None
+    start = inheritance_cell(phase, baselines)
+    held = all(
+        key in start and _json_text(start[key]) in map(_json_text, values)
+        for key, values in grid_search_space(phase.search_space, phase_name=phase.name).items()
+    )
+    return start if held else None
+
+
 def _shuffled(cells: list[GridCell], seed: int) -> list[GridCell]:
     """Shuffle cells as Optuna's grid sampler shuffles its grid for the same seed.
 
@@ -117,7 +136,8 @@ def grid_cell_order(
     """Return the cell each draw position of a grid study is assigned, across its history.
 
     Each later space keeps the first ``first_position`` cells and appends a seeded shuffle of
-    its grid's other configurations, each followed by its repeat values in configured order.
+    its grid's other configurations, each followed by its repeat values in configured order. The
+    configuration the phase inherits (:func:`grid_start`) comes first among those a space adds.
 
     :param Sequence[SearchSpaceEntry] search_spaces: The study's search-space history.
     :param int | None seed: The phase's ``sampler.seed``; None shuffles the first space as
@@ -143,10 +163,14 @@ def grid_cell_order(
         kept = order[:first]
         cells = _grid_cells(entry["search_space"], repeats, phase_name)
         shuffle_seed = (seed or 0) if layer == 0 else _derived_seed(seed, layer)
+        start = entry["start"]
+        first_drawn = None if start is None else _json_text([start[n] for n in names if n in start])
         if repeats is None or repeat_index is None:
             drawn = {_json_text(cell) for cell in kept}
             fresh = [cell for cell in cells if _json_text(cell) not in drawn]
-            order = kept + _shuffled(fresh, shuffle_seed)
+            order = kept + sorted(
+                _shuffled(fresh, shuffle_seed), key=lambda cell: _json_text(cell) != first_drawn
+            )
             continue
         if layer == 0:
             # Optuna shuffles whole cells; configurations follow their first appearance.
@@ -163,7 +187,9 @@ def grid_cell_order(
             )
         order = kept + [
             configuration[:repeat_index] + (value,) + configuration[repeat_index:]
-            for configuration in configurations
+            for configuration in sorted(
+                configurations, key=lambda item: _json_text(item) != first_drawn
+            )
             for value in repeats.values
         ]
     return order

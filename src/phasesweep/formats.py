@@ -9,7 +9,7 @@ from typing import Literal, TypeAlias
 
 # Optuna ledger: study and trial attrs, guarded by STUDY_SCHEMA_VERSION.
 STUDY_SCHEMA_VERSION = 31
-PHASE_IDENTITY_SCHEMA_VERSION = 4
+PHASE_IDENTITY_SCHEMA_VERSION = 5
 # Increment the schema versions when their fingerprint payloads change. The execution identity
 # holds the trainer cwd and whether inherit_env is all, never the listed or pass-through names.
 FINGERPRINT_SCHEMA_VERSION = 15

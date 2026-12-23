@@ -45,7 +45,6 @@ from phasesweep.config.search import (
     _numeric_spellings,
     _placeholder_values_for,
     _validate_sampler_search_space,
-    draws_discrete_cells,
     phase_draws,
     respelled_number,
     sampler_search_space,
@@ -343,7 +342,7 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             f"{key} draws {drawn} where its inherited phases ran at {value}"
             for key, value in ran_at.items()
             if (drawn := respelled_number(phase.search_space[key], value)) is not None
-            and (draws_discrete_cells(phase) or not space_contains(phase.search_space[key], value))
+            and (phase.sampler.type == "grid" or not space_contains(phase.search_space[key], value))
         ]
         if respelled:
             yield (
@@ -459,8 +458,13 @@ def phase_notes(phase: Phase) -> list[str]:
         shuffler = (
             "sampler.seed" if phase.sampler.seed is not None else "seed 0 (sampler.seed unset)"
         )
+        order = (
+            "the inherited configuration first, if the grid has it, then the others shuffled"
+            if phase.inherits
+            else "configurations are shuffled"
+        )
         notes.append(
-            f"grid order: configurations are shuffled by {shuffler}, not listed choice order."
+            f"grid order: {order} by {shuffler}, not listed choice order."
             + (" Repeat values stay consecutive in their listed order." if repeats else "")
         )
     return notes

@@ -251,10 +251,6 @@ _TRIAL_OUTCOMES = frozenset({"success", "failure", "interrupted", "fatal"})
 # adopted from another study of the phase it names the row of this study the adopted attempt
 # reruns, never a row of the study that launched it.
 RERUN_OF_ATTR = "phasesweep_rerun_of"
-# On a row added ahead of its turn: the draw position it fills, which later draws skip. A child takes
-# its parent's winner before its first launch, wherever its own order draws that configuration, so
-# parallel launches never wait for the draw to come up.
-DRAW_POSITION_ATTR = "phasesweep_draw_position"
 # On a row a parent's winner filled: the phase and trial that trained it, as ``phase`` and
 # ``trial``. The row belongs to the study that took it alone: no other study adopts it, and
 # nothing reads it again.
@@ -335,6 +331,8 @@ class SearchSpaceEntry(TypedDict):
     search_space: JsonObject
     #: The first draw position drawn under this space; zero for the study's first entry.
     first_position: int
+    #: The configuration a grid draws first under this space: the one its phase inherits, or ``None``.
+    start: JsonObject | None
 
 
 class PhaseIdentityRecord(TypedDict):
@@ -387,17 +385,22 @@ def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
         parsed: list[SearchSpaceEntry] = []
         for entry in entries:
             previous = parsed[-1]["first_position"] if parsed else None
-            if not isinstance(entry, dict) or set(entry) != {"search_space", "first_position"}:
+            if not isinstance(entry, dict) or set(entry) != SearchSpaceEntry.__required_keys__:
                 raise ValueError(
-                    "a search-space entry needs exactly search_space and first_position"
+                    "a search-space entry needs exactly search_space, first_position and start"
                 )
             position = entry["first_position"]
             if type(position) is not int or (
                 position != 0 if previous is None else position < previous
             ):
                 raise ValueError(f"first_position {position!r} does not follow {previous!r}")
+            start = entry["start"]
             parsed.append(
-                {"search_space": json_object(entry["search_space"]), "first_position": position}
+                {
+                    "search_space": json_object(entry["search_space"]),
+                    "first_position": position,
+                    "start": None if start is None else json_object(start),
+                }
             )
         return {
             "schema_version": PHASE_IDENTITY_SCHEMA_VERSION,

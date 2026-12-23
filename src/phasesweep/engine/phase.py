@@ -1266,6 +1266,7 @@ def _run_phase(
     if study.user_attrs.get(STUDY_SCHEMA_ATTR) is None:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
     # A stopped first read can leave a stamped identity without rows.
+    chosen = None
     if not study.get_trials(deepcopy=False):
         chosen = adoption_identity(experiment, phase, inherited, others)
         if chosen is not None and chosen != _recorded_identity(study):
@@ -1308,8 +1309,9 @@ def _run_phase(
         phase_fingerprint=phase_fingerprint,
         verify_evidence=True,
     )
-    # A study that holds only the rows just taken is as new as an empty one.
-    if len(study.get_trials(deepcopy=False)) == len(takes):
+    # A study that holds only the rows just taken is as new as an empty one, unless it continues
+    # the trials of a study under the same inherited values.
+    if chosen is None and len(study.get_trials(deepcopy=False)) == len(takes):
         note = new_study_note(experiment, phase, inherited, others)
         if note is not None:
             report.info("%s  %s", phase.name, note)
@@ -1329,12 +1331,14 @@ def _run_phase(
     remaining = max(0, _trial_target(phase, trials) - finished)
     reruns = _pending_rerun_count(study, phase, named_in=_experiment_dir(experiment))
     taken = Counter(source.phase for source in taken_rows(study).values())
+    # Kept trials the run reads only after its first launch fill slots without training.
+    later = 0 if plan is None else len(_finished_trials(plan.later))
     report.info(
         phase_start(
             experiment,
             phase,
             finished=finished - sum(taken.values()),
-            remaining=remaining,
+            remaining=remaining - later,
             reruns=reruns,
             taken=taken,
             taking=bool(takes),
