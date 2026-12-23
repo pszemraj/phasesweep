@@ -31,6 +31,7 @@ trial_command: string (required)
 
 # ---------- Objective ----------
 # Invalid or non-finite results fail the trial. For pending reads and retries with no result, see ../../docs/config.md#objective-evidence-constraints-and-gates
+# With storage set, a changed metric, constraint or gate re-reads finished trials instead of retraining them: ../../docs/runtime.md#correct-a-reading-setting
 
 # Primary objective: the scalar each trial reports and how trials rank. PhaseSweep does no pruning, evaluation scheduling or checkpoint selection.
 # Selection records advisory confound verdicts on the winner: ../../docs/runtime.md#confound-verdicts
@@ -39,8 +40,7 @@ metric: object (required)
   # Requires: distinct from every constraints[].name and observe[].name, which are distinct from each other too.
   name: string = "objective"
 
-  # Direction in which trials rank and the sampler optimizes: minimize prefers the smallest value.
-  # It never changes select on a log_regex or mlflow extractor, which chooses within one trial.
+  # Direction in which trials rank and the sampler optimizes. It never changes an extractor's select, which chooses within one trial.
   goal: "minimize" | "maximize" = "minimize"
 
   # Where the objective value is read from, selected by type.
