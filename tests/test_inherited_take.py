@@ -1292,6 +1292,21 @@ def test_a_child_keeps_its_own_result_at_the_cell_its_parent_measured(tmp_path: 
     assert count_launches(launches) == 3 + 2
 
 
+def test_a_childs_own_crash_does_not_keep_it_from_its_parents_result(tmp_path: Path) -> None:
+    """The child's gate made it train its starting cell itself, and that trial crashed. A crash measured nothing, so without the gate the child takes the parent's result there instead of publishing a worse one."""
+    trainer, launches = _trainer(tmp_path)
+    parent = run_experiment(_experiment(tmp_path, trainer, parent_only=True))["p"]
+    _trainer(tmp_path, fail_y=0)
+    gated = run_experiment(_experiment(tmp_path, trainer, child={"gates": [_FILE]}))["c"]
+    assert gated.params != {"y": 0}
+    _trainer(tmp_path)
+
+    winner = run_experiment(_experiment(tmp_path, trainer))["c"]
+
+    assert winner.attempt_id == parent.attempt_id
+    assert count_launches(launches) == 3 + 2
+
+
 @pytest.mark.parametrize("accepts", [True, False], ids=["opted-in", "default"])
 def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(
     tmp_path: Path, accepts: bool

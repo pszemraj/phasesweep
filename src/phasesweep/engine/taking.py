@@ -44,7 +44,6 @@ from phasesweep.engine.state import (
     Winner,
     _finished_trials,
     _parsed_trial_outcome,
-    _trial_interrupted,
     _winning_trials,
 )
 from phasesweep.engine.study_policy import (
@@ -260,7 +259,7 @@ def take_winner(
         )
     except (StudyFingerprintMismatchError, StudySchemaMismatchError):
         return []
-    held = [row.params for row in kept if not _trial_interrupted(row)]
+    held = [row.params for row in kept if _trainer_finished(row)]
     wanted = {
         canonical_json_sha256(member.params): member
         for member in lending.members
