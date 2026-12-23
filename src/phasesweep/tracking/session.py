@@ -921,23 +921,23 @@ def absent_runs(
         ).absent
 
 
-def gone_earlier_runs(
+def gone_runs(
     experiment: Experiment,
-    earlier_attempts: Sequence[tuple[str, str]],
+    attempts: Sequence[tuple[str, str]],
     *,
     generation_id: str,
     environment: Mapping[str, str],
     deadline: float | None,
 ) -> list[str]:
-    """Name the MLflow runs of earlier attempts in a trial directory that are gone for good.
+    """Name the MLflow runs of a trial directory's attempts that are gone for good.
 
     These are the runs a capture in that directory merges; asking costs one request, and none
-    when no earlier attempt bound a run.
+    when no attempt bound a run.
 
     :param Experiment experiment: MLflow-backed experiment.
-    :param Sequence[tuple[str, str]] earlier_attempts: ``(generation_id, attempt_id)`` of the
-        earlier attempts that trained in the directory, oldest first.
-    :param str generation_id: The launching generation, whose workers register under it.
+    :param Sequence[tuple[str, str]] attempts: ``(generation_id, attempt_id)`` of the attempts
+        that trained in the directory, oldest first.
+    :param str generation_id: Generation the worker registers under.
     :param Mapping[str, str] environment: Composed trainer environment.
     :param float | None deadline: Existing phase/run deadline.
     :raises OSError: A binding could not be read, or the request was cut at ``deadline``.
@@ -951,8 +951,7 @@ def gone_earlier_runs(
     runs = [
         read_binding(directory)
         for directory in (
-            attempt_tracking_dir(root, generation, attempt)
-            for generation, attempt in earlier_attempts
+            attempt_tracking_dir(root, generation, attempt) for generation, attempt in attempts
         )
         if (directory / BINDING_FILE).is_file()
     ]
@@ -973,10 +972,10 @@ def give_up_store(experiment: Experiment, environment: Mapping[str, str]) -> str
     """Take the operator's word that the store holding the tree's newest summary run is gone.
 
     This is the target check allowed to give the missing run up: the store the config reaches
-    now, at whatever address, takes the experiment's new runs, and finished trials keep their
-    recorded results. A store that still holds the run gives nothing up and withdraws an earlier
-    give-up. PhaseSweep never creates an MLflow experiment, so the configured one must already
-    resolve there.
+    now, at whatever address, takes the experiment's new runs, and scored trials keep their
+    recorded results; recovery interrupts a finished one whose result no run had read. A store
+    that still holds the run gives nothing up and withdraws an earlier give-up. PhaseSweep never
+    creates an MLflow experiment, so the configured one must already resolve there.
 
     :param Experiment experiment: MLflow-backed experiment whose lock the caller holds.
     :param Mapping[str, str] environment: Composed trainer environment.
@@ -1005,7 +1004,7 @@ def give_up_store(experiment: Experiment, environment: Mapping[str, str]) -> str
         )
     return (
         f"MLflow: new runs go to MLflow experiment {experiment_id} at {settings.tracking_uri!r}; "
-        "finished trials are kept."
+        "scored trials are kept."
     )
 
 

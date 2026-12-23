@@ -706,10 +706,10 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         run.record_fatal(exc)
         raise _TrialLeftRunning(exc) from exc
     if earlier_attempts and experiment.mlflow is not None:
-        from phasesweep.tracking.session import gone_earlier_runs
+        from phasesweep.tracking.session import gone_runs
 
         with _tracker_preparation(run, trial):
-            gone = gone_earlier_runs(
+            gone = gone_runs(
                 experiment,
                 earlier_attempts,
                 generation_id=run.generation_id,

@@ -1042,7 +1042,7 @@ def test_a_lost_store_takes_a_top_up_only_after_sync_tracking_gives_it_up(
         with caplog.at_level("INFO", logger="phasesweep"):
             sync_tracking(first, new_store=True)
         assert (
-            f"MLflow: new runs go to MLflow experiment {recreated} at {uri!r}; finished trials "
+            f"MLflow: new runs go to MLflow experiment {recreated} at {uri!r}; scored trials "
             "are kept." in caplog.text
         )
         for n_trials in (3, 4):

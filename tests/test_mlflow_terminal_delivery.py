@@ -39,6 +39,7 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     STUDY_SCHEMA_ATTR,
+    TRIAL_DIR_ATTR,
     _trial_attempt_dir,
     _trial_interrupted,
 )
@@ -57,7 +58,11 @@ from phasesweep.runtime.remote_worker import WorkerPreparationError
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
-from phasesweep.tracking.mlflow import OperationUnavailableError, _publish
+from phasesweep.tracking.mlflow import (
+    OperationRejectedError,
+    OperationUnavailableError,
+    _publish,
+)
 from phasesweep.tracking.session import (
     BINDING_FILE,
     INHERITS_FILE,
@@ -221,6 +226,64 @@ def test_an_outage_between_two_trials_stops_the_phase_and_spends_no_value(
     assert sorted(measured) == [1, 2, 3, 4]
     assert [t.number for t in trials if t.state != TrialState.COMPLETE] == [unlaunched.number]
     assert len(created) == len(set(created))
+
+
+@pytest.mark.integration
+def test_a_result_that_went_with_a_store_given_up_is_trained_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished trial no run had read keeps every run waiting while a store without its runs is served; once ``--new-store`` gives its own up, the next run records the trial as interrupted, trains its value again in a fresh directory and keeps the scored trial."""
+    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+    config["storage"] = "auto"
+    config["phases"] = config["phases"][:1]
+    experiment = Experiment.model_validate(config)
+    respond = session.request_operation
+    held: set[str] = set()
+    lost: set[str] = set()
+    captures: list[str] = []
+
+    def tracker(request: JsonObject, **kwargs: object) -> JsonObject:
+        action, run_id = request["action"], request.get("binding", {}).get("run_id")
+        if action == "resolve":
+            witness, probe = request.get("witness"), request.get("probe", [])
+            return {
+                "experiment_id": "1",
+                **({} if witness is None else {"witness_found": witness["run_id"] not in lost}),
+                "absent": [run["run_id"] for run in probe if run["run_id"] in lost],
+            }
+        if action == "capture":
+            captures.append(run_id)
+            if len(captures) == 2 or run_id in lost:
+                raise OperationUnavailableError("MLflow capture failed (ConnectionError).")
+        if action == "publish" and run_id in lost:
+            raise OperationRejectedError("the experiment or run does not exist")
+        answer = respond(request, **kwargs)
+        if action == "create":
+            held.add(answer["run_id"])
+        return answer
+
+    monkeypatch.setattr(session, "request_operation", tracker)
+    monkeypatch.setattr(worker, "request_operation", tracker)
+    with pytest.raises(TrackingTargetUnavailableError, match="finished training, but"):
+        run_experiment(experiment)
+    lost.update(held)
+    with pytest.raises(TrackingTargetUnavailableError, match="does not hold run") as refused:
+        run_experiment(experiment)
+    assert refused.value.remediation is not None
+    assert refused.value.remediation.startswith("serve the store that holds it")
+    scored, unread = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert scored.state == TrialState.COMPLETE and unread.state == TrialState.RUNNING
+
+    publication.sync_tracking(experiment, new_store=True)
+    run_experiment(experiment)
+
+    kept, interrupted, rerun = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
+    assert (kept.number, kept.state, kept.value) == (scored.number, scored.state, scored.value)
+    assert _trial_interrupted(interrupted) and interrupted.number == unread.number
+    assert rerun.state == TrialState.COMPLETE and rerun.params == unread.params
+    assert rerun.user_attrs[RERUN_OF_ATTR] == unread.number
+    assert rerun.user_attrs[TRIAL_DIR_ATTR] != unread.user_attrs[TRIAL_DIR_ATTR]
+    assert publication.delivery_counts(experiment).pending == 0
 
 
 @pytest.mark.parametrize("requested", ["FINISHED", "FAILED", "KILLED"])

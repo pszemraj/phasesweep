@@ -1225,7 +1225,8 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
     is_flag=True,
     help=(
         "Give up the MLflow store that held this experiment's runs and use the one the config "
-        "reaches now. Finished trials keep their results but can no longer be re-read from MLflow."
+        "reaches now. Scored trials keep their results but can no longer be re-read from MLflow; "
+        "a trial that finished but was not read yet trains again."
     ),
 )
 def sync_tracking(

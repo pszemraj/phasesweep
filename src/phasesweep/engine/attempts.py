@@ -104,6 +104,8 @@ class _PreflightCleanupReport:
     unreadable_evidence: dict[str, str] = field(default_factory=dict)
     """Completed attempts left RUNNING because their tracker gave no answer, each with its
     failure."""
+    target_refusal: TrackingTargetUnavailableError | None = None
+    """The MLflow target check's refusal that left such an attempt pending, with its step."""
     unreadable_tracker: str | None = None
     """First reason a tracker cannot be read in this pass: an extraction's failure, or the run
     that just stopped on an unreadable tracker or a spent wallclock budget. Once set, later
@@ -164,13 +166,20 @@ def pending_evidence_text(pending: Mapping[str, str]) -> str:
     )
 
 
-def _pending_evidence_refusal(pending: Mapping[str, str]) -> TrackingTargetUnavailableError:
+def _pending_evidence_refusal(
+    pending: Mapping[str, str], refusal: TrackingTargetUnavailableError | None = None
+) -> TrackingTargetUnavailableError:
     """Refuse new work while completed training waits for its tracker to answer.
 
     :param Mapping[str, str] pending: Pending attempts mapped to their tracker failure.
+    :param TrackingTargetUnavailableError | None refusal: The target check's refusal behind the
+        failure, whose action and step the refusal keeps, defaults to None.
     :return TrackingTargetUnavailableError: Refusal naming the count and the first failure.
     """
-    return tracker_unreadable(pending_evidence_text(pending))
+    text = pending_evidence_text(pending)
+    if refusal is None:
+        return tracker_unreadable(text)
+    return TrackingTargetUnavailableError.rewrap(refusal, text)
 
 
 def _active_attempt_persistence_error(path: Path, exc: Exception) -> ActiveAttemptPersistenceError:
@@ -1330,6 +1339,52 @@ def _stale_trial_settlement(
     )
 
 
+def _lost_mlflow_run(
+    history: DirectoryHistory,
+    record: _AttemptRecord,
+    finished: _FinishedTraining,
+    *,
+    producing: Experiment,
+    current: Experiment,
+) -> str | None:
+    """Name an MLflow run a finished attempt's result needs and the study's own store lacks.
+
+    No later read can find that run: its store was given up with ``sync-tracking --new-store``, or
+    the run was removed from it for good. A store served by mistake is refused by the check.
+
+    :param DirectoryHistory history: Physical launches of the directory the attempt trained in.
+    :param _AttemptRecord record: The attempt.
+    :param _FinishedTraining finished: Its finished training.
+    :param Experiment producing: The configuration that launched the attempt.
+    :param Experiment current: The recovering invocation's configuration.
+    :raises TrackingTargetUnavailableError: The target check refused the store or got no answer.
+    :return str | None: The run ID, or ``None`` when the result can still be read, needs no MLflow
+        run, or ``current`` names no MLflow target to ask.
+    """
+    from phasesweep.engine.trial import _environment_identity
+    from phasesweep.evidence.mlflow import compile_query
+    from phasesweep.tracking.session import gone_runs
+
+    phase = producing.phase(record.phase_name)
+    if current.mlflow is None or compile_query(producing, phase.gates) is None:
+        return None
+    environment = _environment_identity(
+        current, current.phases[0].name, require_wandb_online=False
+    ).values
+    try:
+        gone = gone_runs(
+            current,
+            [*history.earlier, (finished.generation_id, record.attempt_id)],
+            generation_id=finished.generation_id,
+            environment=environment,
+            deadline=None,
+        )
+    except (OSError, ValueError):
+        # A damaged local binding is for the read to judge.
+        return None
+    return gone[0] if gone else None
+
+
 def _recover_completed_trial(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
@@ -1340,6 +1395,8 @@ def _recover_completed_trial(
     report: _PreflightCleanupReport,
 ) -> bool:
     """Settle a stale trial whose trainer finished, from its evidence read under its producing config.
+
+    A result that went with its MLflow run is interrupted, so its configuration trains again.
 
     :param optuna.Study study: Owning study whose trial is still RUNNING.
     :param optuna.trial.FrozenTrial trial: Stale trial with retained trainer evidence.
@@ -1360,7 +1417,12 @@ def _recover_completed_trial(
         a malformed directory.
     """
     from phasesweep.engine.ledger import phase_studies_for
-    from phasesweep.engine.trial import record_trial_result, result_verdict
+    from phasesweep.engine.trial import (
+        ResultVerdict,
+        TrialResult,
+        record_trial_result,
+        result_verdict,
+    )
     from phasesweep.engine.trial_dirs import (
         DirectoryHistory,
         directory_history,
@@ -1406,25 +1468,35 @@ def _recover_completed_trial(
             attempt_id=record.attempt_id,
             baseline=finished.baseline,
         )
+    result = TrialResult(None, {}, 0, finished.trainer_duration)
+    verdict: ResultVerdict | None = None
     try:
-        result = read_finished_attempt(
-            history,
-            trial,
-            record,
-            producing=experiment,
-            reading=experiment,
-            gates=phase.gates,
-            current=current,
-            trainer_duration=finished.trainer_duration,
-            baseline=finished.baseline,
-        )
+        lost = _lost_mlflow_run(history, record, finished, producing=experiment, current=current)
+        if lost is None:
+            result = read_finished_attempt(
+                history,
+                trial,
+                record,
+                producing=experiment,
+                reading=experiment,
+                gates=phase.gates,
+                current=current,
+                trainer_duration=finished.trainer_duration,
+                baseline=finished.baseline,
+            )
+            verdict = result_verdict(result)
+        else:
+            result.failure_reason = f"MLflow run {lost}, which held its result, no longer exists"
+            verdict = ResultVerdict("interrupted", None, result.failure_reason)
+    except TrackingTargetUnavailableError as exc:
+        report.target_refusal = exc
+        result.failure_reason = str(exc)
     except PhaseSweepShutdown:
         warn_deferred()
         raise
     if servicing_shutdown_signal() is not None:
         warn_deferred()
         return False
-    verdict = result_verdict(result)
     if verdict is None:
         assert result.failure_reason is not None
         # No answer says nothing about the training; the pass refuses new work once it is done.
