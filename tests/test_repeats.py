@@ -115,10 +115,10 @@ def test_t_critical_falls_smoothly_past_the_table_toward_the_normal_value() -> N
 
 def test_repeats_block_and_confound_groups_agree_on_the_winning_group() -> None:
     """The members must be one of the groups the winner's confound block ranked."""
-    with pytest.raises(ValueError, match="null though the confound block ranked repeat groups"):
+    with pytest.raises(ValueError, match="the repeats block is damaged"):
         _validate_repeats_block({"repeats": None}, metric_value=0.5, ranked_groups=_GROUPS)
     for groups in (None, [[0, 2, 4], [6, 7, 8]], [[1, 3], [5, 6]]):
-        with pytest.raises(ValueError, match="not one of the confound block's ranked groups"):
+        with pytest.raises(ValueError, match="the repeats block is damaged"):
             _validate_repeats_block(
                 _payload(), metric_value=_metric(_payload()), ranked_groups=groups
             )

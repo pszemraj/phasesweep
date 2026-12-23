@@ -574,7 +574,7 @@ def _repeats_run_read_live_then_frozen(
 
 @pytest.mark.integration
 def test_catalog_edit_leaves_a_live_read_describing_the_run_as_frozen(tmp_path: Path) -> None:
-    """After launch, adding a phase that inherits the winner's changes no remedy, live or frozen."""
+    """After launch, adding a phase that inherits the winner's changes no check, live or frozen."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """

@@ -718,9 +718,6 @@ def phase_winner_view(
         if config_matches and phase is not None
         else None
     )
-    provenance = winner.objective_provenance
-    extractor = provenance.get("extractor") if provenance is not None else None
-    kind = extractor.get("kind") if isinstance(extractor, Mapping) else None
     return PhaseWinnerView(
         phase=phase_name,
         trial_number=winner.trial_number,
@@ -734,13 +731,7 @@ def phase_winner_view(
         trial_dir=winner.trial_dir,
         source=winner.source,
         study_name=winner.study_name,
-        confound=_confound_summary(
-            winner.confound,
-            winner_trial=winner.trial_number,
-            extractor_kind=kind if isinstance(kind, str) else "unknown",
-            persistent=experiment.persistent,
-            dependents=experiment.phases_inheriting(phase_name),
-        ),
+        confound=_confound_summary(winner.confound, winner_trial=winner.trial_number),
         code_state=_winner_code_state(winner, () if trials is None else trials),
         observed=dict(winner.observed),
         repeats=(

@@ -48,10 +48,7 @@ McpPublicationState = PublicationState | Literal["unknown"]  # "unknown": snapsh
 
 #: What MCP carries for an inherited-configuration advisory under every ``visible_params``: the
 #: values it compares at are a parent's fixed value or ``trainer_config``'s, never sampled ones.
-INHERITED_ADVISORY_NOTE = (
-    "No trial beat the configuration the phase inherited, as a parent's winner measured it; "
-    "the operator can inspect show-winners for the values."
-)
+INHERITED_ADVISORY_NOTE = "No trial beat the configuration the phase inherited."
 
 
 class _SnapshotModel(BaseModel):
@@ -72,10 +69,7 @@ class MetricSnapshot(_SnapshotModel):
     name: str = Field(description="Metric key extracted from trial output.")
     goal: Literal["minimize", "maximize"] = Field(description="Optimization direction.")
     objective_evidence: ObjectiveEvidenceSnapshot = Field(
-        description=(
-            "kind names the extractor that produced the objective. Only json_envelope, wandb "
-            "and mlflow bind an evaluation position."
-        )
+        description="Kind of extractor that produced the objective."
     )
 
 
@@ -140,10 +134,8 @@ class WinnerSourceSnapshot(_SnapshotModel):
     attempt_id: str
 
 
-_VERDICT_DESCRIPTION = (
-    "ok: checked, nothing found. heterogeneous: a potential confound in the population "
-    "this winner was chosen from. n/a: not checked."
-)
+#: What a check's verdict means, stated once where a result returns the four checks.
+_VERDICT_DESCRIPTION = "ok: checked, nothing found. heterogeneous: flagged. n/a: not checked."
 
 
 class EvaluationPointSummary(_SnapshotModel):
@@ -155,22 +147,16 @@ class EvaluationPointSummary(_SnapshotModel):
 
     verdict: ConfoundVerdict = Field(
         description=(
-            f"{_VERDICT_DESCRIPTION} Always n/a for json and log_regex objectives, which "
-            "record no evaluation position, and for mlflow select: min or max, whose step is "
-            "where the best value fell; json_envelope, wandb and other mlflow selectors bind one."
+            "Always n/a for json and log_regex objectives and for mlflow select: min or max."
         )
     )
     distinct_values: NonNegativeInt | None = Field(
         description=(
-            "Distinct positions on the configured evaluation axis the ranked objectives "
-            "were measured at; null when not checked."
+            "Distinct positions the ranked objectives were measured at; null when not checked."
         )
     )
     axis: str | None = Field(
         description="Declared axis compared across ranked objectives; null when not checked."
-    )
-    remedy: str | None = Field(
-        description="Reporting remedy for a training-length comparison; null when no mismatch was found."
     )
     winner_value: NonNegativeInt | NonNegativeFloat | None = Field(
         description=(
@@ -188,15 +174,7 @@ class SurvivorshipSummary(_SnapshotModel):
 
     verdict: ConfoundVerdict = Field(
         description=(
-            f"{_VERDICT_DESCRIPTION} Heterogeneous when any configuration failed, so the winner was chosen without "
-            "it; infeasible configurations never flag, and a configuration with no trial "
-            "is not counted."
-        )
-    )
-    remedy: str | None = Field(
-        description=(
-            "How to give the configurations without a result one when the check flagged: a "
-            "raised n_trials with persistent storage, a rerun with storage: null; otherwise null."
+            "heterogeneous when a configuration failed, so the winner was chosen without it."
         )
     )
     ranked: NonNegativeInt = Field(description="Configurations selection ranked.")
@@ -223,47 +201,28 @@ class TieSummary(_SnapshotModel):
     """
 
     verdict: ConfoundVerdict = Field(
-        description=(
-            f"{_VERDICT_DESCRIPTION} With reduce: median, n/a unless a group matched the "
-            "winner's median exactly, since medians have no noise band."
-        )
-    )
-    remedy: str | None = Field(
-        description=(
-            "For a flagged exact tie between single trials, what draw order decided and how to "
-            "separate the configurations, distinct values first. For a lead within the spread "
-            "of repeated runs, or mean groups within noise, when the order among the leaders "
-            "matters and what rerunning only those finalists costs. Otherwise null."
-        )
+        description="n/a with reduce: median unless another group has exactly the winner's median."
     )
     tied_trials: NonNegativeInt | None = Field(
         description=(
-            "Units tying the winner's metric exactly with other params; null when not checked."
+            "Configurations that match the winner's metric exactly; draw order chose the winner "
+            "among them. Null when not checked."
         )
     )
     within_noise: NonNegativeInt | None = Field(
-        description=(
-            "Repeat groups whose mean differs from the winning group's by at most the "
-            "two-sided 5% Student-t value at df times pooled_sd * sqrt(1/n_winner + 1/n_other), "
-            "exact ties included. Null without repeats, with reduce: median, or when not checked."
-        )
+        description=("Repeat groups within the winner's noise band; null without mean repeats.")
     )
     pooled_sd: NonNegativeFloat | None = Field(
         description=(
-            "Run-to-run standard deviation pooled over every ranked configuration, assuming the "
-            "noise is about the same size at each configuration. Null when within_noise is."
+            "Run-to-run standard deviation pooled over the ranked configurations; null when "
+            "within_noise is."
         )
     )
-    df: PositiveInt | None = Field(
-        description=(
-            "Degrees of freedom of pooled_sd: the sum of n - 1 over the ranked configurations, "
-            "counting a configuration that several slots drew once."
-        )
-    )
+    df: PositiveInt | None = Field(description="Degrees of freedom of pooled_sd.")
     repeated_configurations: NonNegativeInt | None = Field(
         description=(
-            "Without repeats, configurations more than one ranked trial measured. Null in a "
-            "repeats phase or when not checked."
+            "Without repeats, configurations that more than one ranked trial measured; null "
+            "otherwise."
         )
     )
     widest_difference: NonNegativeFloat | None = Field(
@@ -287,20 +246,13 @@ class CodeRevisionSummary(_SnapshotModel):
     directory and digests of its files and of its uncommitted changes to tracked files, all
     without the sweep config, so a commit or edit that only touches that config is the same
     state. An attempt that may have trained in a ranked rerun's directory contributes its state.
-    The patches themselves stay on the operator's machine.
+    The patches themselves stay on the user's machine.
     """
 
     verdict: ConfoundVerdict = Field(
         description=(
-            f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials and their earlier "
-            "attempts recorded more than one code state. Otherwise n/a if fewer than two trials "
-            "were ranked, no state was recorded, or a ranked trial recorded no launch state."
-        )
-    )
-    remedy: str | None = Field(
-        description=(
-            "Each code state by short commit and uncommitted-change digest with the ranked "
-            "trials under it, and what to weigh; null unless flagged."
+            "heterogeneous when ranked trials ran under more than one code state; n/a when fewer "
+            "than two were ranked or one recorded none."
         )
     )
     states: NonNegativeInt | None = Field(
@@ -318,8 +270,8 @@ class ConfoundSummary(_SnapshotModel):
     """Advisory verdicts on the population the winner was selected from.
 
     Frozen when the winner was selected. The evidence behind each verdict
-    stays in the operator-facing winner file; this summary carries verdicts,
-    counts, the evaluation axis and reporting guidance.
+    stays in the user's winner file; this summary carries verdicts, counts
+    and the evaluation axis.
     """
 
     flagged: list[ConfoundCheck] = Field(

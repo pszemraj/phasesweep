@@ -124,15 +124,8 @@ def test_training_length_recipe_preserves_evaluation_and_mcp_verdicts(
     )
 
     assert block["checks"]["evaluation_point"]["verdict"] == expected_verdict
-    summary = _confound_summary(
-        block, winner_trial=1, extractor_kind="json_envelope", persistent=True
-    )
+    summary = _confound_summary(block, winner_trial=1)
     assert summary["evaluation_point"]["verdict"] == expected_verdict
     assert summary["flagged"] == (
         ["evaluation_point"] if expected_verdict == "heterogeneous" else []
     )
-    if axis == "schedule_fraction" and expected_verdict == "heterogeneous":
-        assert summary["evaluation_point"]["remedy"] == (
-            "A schedule_fraction below 1 is a trial that stopped before its planned steps; its "
-            "trial log says why."
-        )

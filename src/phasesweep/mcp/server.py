@@ -32,6 +32,7 @@ from phasesweep.mcp.redaction import ResultSource
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunState, RunStore
 from phasesweep.mcp.snapshots import (
+    _VERDICT_DESCRIPTION,
     ConfoundSummary,
     McpPublicationState,
     MetricSnapshot,
@@ -577,8 +578,8 @@ class WinnerPhasePayload(_ToolPayload):
     )
     confound: ConfoundSummary = Field(
         description=(
-            "Checks on the trials this winner was chosen from, made at selection. ok: checked, "
-            "nothing found. heterogeneous: flagged. n/a: not checked."
+            "Checks on the trials this winner was chosen from, made at selection. "
+            f"{_VERDICT_DESCRIPTION}"
         )
     )
     observed: dict[str, float] = Field(

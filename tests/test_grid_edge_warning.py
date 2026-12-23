@@ -1072,10 +1072,10 @@ def test_repeat_advisories_keep_the_selected_population_after_failed_top_up(tmp_
 
 
 @pytest.mark.integration
-def test_overlap_warning_keeps_threshold_with_groups_and_leaves_the_remedy_to_show_winners(
+def test_overlap_warning_states_the_threshold_beside_the_gap(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The pooled threshold stays beside the group's gap, and the evaluation guidance is in show-winners.
+    """The pooled threshold stands beside the group's gap, and show-winners lists the group.
 
     Both groups have sd 0.02 over three seeds, so the band is sd 0.02 on 4 df and the threshold
     2.776445 * 0.02 * sqrt(2/3) = 0.0453392 holds the 0.03 gap.
@@ -1130,7 +1130,6 @@ def test_overlap_warning_keeps_threshold_with_groups_and_leaves_the_remedy_to_sh
         r"over 2 configurations, df 4\): group \d+ at gap 0\.03$",
         warning,
     )
-    assert "report progress=" not in warning
     _, views = read_result(experiment)
     assert views[0].cost_advisory_status == "no_cheaper_configuration"
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
@@ -1138,6 +1137,4 @@ def test_overlap_warning_keeps_threshold_with_groups_and_leaves_the_remedy_to_sh
     payload = yaml.safe_load(result.output.split("=== epochs ===", 1)[1])
     assert payload["repeats"]["sd"] == 0.02
     assert payload["tie_groups"][0]["gap"] == 0.03
-    assert payload["confound"]["evaluation_point"]["remedy"].startswith(
-        "For a phase that searches training length, report progress="
-    )
+    assert payload["confound"]["evaluation_point"]["verdict"] == "heterogeneous"

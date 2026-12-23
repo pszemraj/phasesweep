@@ -37,6 +37,9 @@ REDUCERS: tuple[ReduceName, ...] = get_args(ReduceName)
 RepeatValue: TypeAlias = str | int | float | bool | None
 """One value of the repeat axis, such as a seed."""
 
+#: Every diagnosis of a recorded block that only a disk error or a hand edit can have changed.
+_DAMAGED = "the repeats block is damaged"
+
 # Two-sided 5% critical values of Student's t for 1 to 30 degrees of freedom. Past the table,
 # t_critical adds the first term of the expansion of t about the normal value, which stays
 # within 0.15% of t from 31 degrees of freedom on and meets the table without a step.
@@ -493,45 +496,34 @@ def _validate_member(data: object) -> RepeatMember:
     :return RepeatMember: The member, rebuilt from plain values.
     """
     if not isinstance(data, Mapping) or set(data) != set(_MEMBER_KEYS):
-        raise ValueError(f"repeats member must have exactly {', '.join(_MEMBER_KEYS)}")
-    number = data["trial_number"]
-    if type(number) is not int or number < 0:
-        raise ValueError("repeats member trial_number is not a trial number")
-    constraints = data["constraints"]
-    if not isinstance(constraints, Mapping):
-        raise ValueError("repeats member constraints is not a mapping")
-    repeat = data["repeat"]
+        raise ValueError(_DAMAGED)
+    number, repeat, constraints = data["trial_number"], data["repeat"], data["constraints"]
+    if type(number) is not int or number < 0 or not isinstance(constraints, Mapping):
+        raise ValueError(_DAMAGED)
     if not (
         repeat is None
         or isinstance(repeat, str | bool | int)
         or (isinstance(repeat, float) and math.isfinite(repeat))
     ):
-        raise ValueError("repeats member repeat value is not a finite JSON scalar")
+        raise ValueError(_DAMAGED)
     try:
-        provenance = json_object(data["objective_provenance"])
-        trainer_input = json_object(data["trainer_input"])
-        observed = _validate_observed_block(data["observed"])
+        return {
+            "trial_number": number,
+            "repeat": repeat,
+            "metric": json_float(data["metric"], label="metric", finite=True),
+            "generation_id": nonempty_text(data["generation_id"], label="generation_id"),
+            "attempt_id": nonempty_text(data["attempt_id"], label="attempt_id"),
+            "trial_dir": _parse_trial_dir_reference(data["trial_dir"], label="trial_dir"),
+            "objective_provenance": json_object(data["objective_provenance"]),
+            "trainer_input": json_object(data["trainer_input"]),
+            "constraints": {
+                nonempty_text(name, label="constraint"): json_float(value, label=name, finite=True)
+                for name, value in constraints.items()
+            },
+            "observed": _validate_observed_block(data["observed"]),
+        }
     except ValueError as exc:
-        raise ValueError(f"repeats member {number} is malformed: {exc}") from exc
-    return {
-        "trial_number": number,
-        "repeat": repeat,
-        "metric": json_float(data["metric"], label="repeats member metric", finite=True),
-        "generation_id": nonempty_text(data["generation_id"], label="repeats member generation_id"),
-        "attempt_id": nonempty_text(data["attempt_id"], label="repeats member attempt_id"),
-        "trial_dir": _parse_trial_dir_reference(
-            data["trial_dir"], label="repeats member trial_dir"
-        ),
-        "objective_provenance": provenance,
-        "trainer_input": trainer_input,
-        "constraints": {
-            nonempty_text(name, label="repeats member constraint name"): json_float(
-                value, label="repeats member constraint value", finite=True
-            )
-            for name, value in constraints.items()
-        },
-        "observed": observed,
-    }
+        raise ValueError(_DAMAGED) from exc
 
 
 def _validate_repeats_block(
@@ -549,46 +541,46 @@ def _validate_repeats_block(
     :return RepeatsRecord | None: The validated block, or ``None`` without repeats.
     """
     if "repeats" not in payload:
-        raise ValueError("repeats block is missing")
+        raise ValueError(_DAMAGED)
     data = payload["repeats"]
     if data is None:
         if ranked_groups is not None:
-            raise ValueError("repeats block is null though the confound block ranked repeat groups")
+            raise ValueError(_DAMAGED)
         return None
     if not isinstance(data, Mapping) or set(data) != _REPEATS_KEYS:
-        raise ValueError("repeats block must have exactly key, reduce, spread and members")
-    key = nonempty_text(data["key"], label="repeats key")
-    reduce = data["reduce"]
-    if reduce not in REDUCERS:
-        raise ValueError(f"repeats reduce is not one of {', '.join(REDUCERS)}")
-    raw_members = data["members"]
+        raise ValueError(_DAMAGED)
+    key, reduce, raw_members = data["key"], data["reduce"], data["members"]
+    if not isinstance(key, str) or not key or reduce not in REDUCERS:
+        raise ValueError(_DAMAGED)
     if not isinstance(raw_members, list) or len(raw_members) < 2:
-        raise ValueError("repeats members is not a list of at least two trials")
+        raise ValueError(_DAMAGED)
     members = [_validate_member(member) for member in raw_members]
     numbers = [member["trial_number"] for member in members]
-    if numbers != sorted(set(numbers)):
-        raise ValueError("repeats members are not ascending and distinct")
-    if ranked_groups is None or numbers not in [list(group) for group in ranked_groups]:
-        raise ValueError("repeats members are not one of the confound block's ranked groups")
+    if (
+        numbers != sorted(set(numbers))
+        or ranked_groups is None
+        or numbers not in [list(group) for group in ranked_groups]
+    ):
+        raise ValueError(_DAMAGED)
     for index, member in enumerate(members):
         if any(member["repeat"] == earlier["repeat"] for earlier in members[:index]):
-            raise ValueError("repeats members repeat a repeat value")
+            raise ValueError(_DAMAGED)
     last: Mapping[str, object] = members[-1]
     for field in _MEMBER_KEYS:
         if field not in ("repeat", "metric", "observed") and payload.get(field) != last[field]:
-            raise ValueError(f"repeats last member disagrees with the winner's {field}")
+            raise ValueError(_DAMAGED)
     values = [member["metric"] for member in members]
-    if reduce_values(values, reduce) != metric_value:
-        raise ValueError(f"repeats {reduce} of the member metrics differs from the winner's metric")
     recomputed = spread(values)
-    if data["spread"] != recomputed:
-        raise ValueError("repeats spread differs from what its members recompute to")
-    if payload.get("observed") != observed_means([member["observed"] for member in members]):
-        raise ValueError("repeats observed means differ from the winner's observed values")
+    if (
+        reduce_values(values, reduce) != metric_value
+        or data["spread"] != recomputed
+        or payload.get("observed") != observed_means([member["observed"] for member in members])
+    ):
+        raise ValueError(_DAMAGED)
     for field in ("params", "effective_overrides"):
         block = payload.get(field)
         if isinstance(block, Mapping) and key in block:
-            raise ValueError(f"repeats key {key!r} appears in the winner's {field}")
+            raise ValueError(_DAMAGED)
     return {"key": key, "reduce": reduce, "spread": recomputed, "members": members}
 
 
