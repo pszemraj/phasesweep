@@ -1303,15 +1303,12 @@ def _verify_recorded_identity(study: optuna.Study, experiment: Experiment, phase
     :raises StudyFingerprintMismatchError: The config changed in a way the study cannot continue.
     """
     record = _recorded_identity(study)
-    if (
-        record is None
-        or "inherited_effective_overrides" not in record["payload"]
-        or not study.get_trials(deepcopy=False)
-    ):
+    trials = study.get_trials(deepcopy=False)
+    if record is None or not trials:
         return
     _judge_record(
         record,
-        study.get_trials(deepcopy=False),
+        trials,
         study.study_name,
         experiment,
         phase,
