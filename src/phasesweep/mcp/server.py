@@ -349,8 +349,10 @@ class InspectExperimentResult(_ToolPayload):
     phases: list[PhaseValidationPayload]
     warnings: list[str] = Field(
         description=(
-            "Advice on the plan that does not block a launch: each phase's sampler and trial-budget "
-            "warnings in phase order, then any environment variable the config lists in "
+            "Advice on the plan that does not block a launch: each grid phase that would train its "
+            "parent's result again because a searched key is left to the trainer's default, each "
+            "phase's sampler and trial-budget warnings, then any environment variable the config "
+            "lists in "
             "execution.inherit_env or execution.passthrough_env that is not set in the "
             "environment the MCP server runs trials with. Names only, never values or paths. "
             "Empty when there is nothing to relay."

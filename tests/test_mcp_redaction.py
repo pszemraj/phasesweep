@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.config.models import ExecutionContext, Metric
+from phasesweep.config.models import ExecutionContext, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _experiment_dir
@@ -34,6 +34,7 @@ from tests.conftest import (
     write_experiment_config,
     write_trainer,
 )
+from tests.experiments import phase_payload
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     assert_no_sensitive,
@@ -223,7 +224,7 @@ _UNSET = "PS_TEST_MCP_UNSET_TOKEN"
 
 
 def _inspected_warnings(tmp_path: Path, **fields: object) -> list[str]:
-    """Inspect a one-phase catalog experiment built from ``fields`` and return its warnings."""
+    """Inspect a catalog experiment built from ``fields`` and return its warnings."""
     config = write_experiment_config(
         tmp_path / "exp.yaml", make_experiment(persistent=tmp_path / "tree", **fields)
     )
@@ -250,6 +251,34 @@ def test_inspection_returns_the_sampler_warning_of_a_phase_inside_its_startup_tr
         "set sampler.n_startup_trials below n_trials so TPE adapts, or, before the first trial, "
         "use sampler type random with a seed."
     ]
+
+
+def test_inspection_names_a_grid_that_trains_its_parents_result_again_and_no_value(
+    tmp_path: Path,
+) -> None:
+    """A grid child whose searched key only the trainer sets gets the plan's sentence, which holds key names and no choice."""
+    phases = [
+        Phase.model_validate(phase_payload(name="a", gpu_policy="none")),
+        Phase.model_validate(
+            phase_payload(
+                name="b",
+                inherits=["a"],
+                n_trials=2,
+                sampler={"type": "grid"},
+                search_space={"lr": {"type": "categorical", "choices": [0.0625, 0.4375]}},
+                gpu_policy="none",
+            )
+        ),
+    ]
+
+    warnings = _inspected_warnings(tmp_path, phases=phases)
+
+    assert warnings == [
+        "Phase 'b': search_space lr has no value in trainer_config or an inherited phase, so a "
+        "grid cell at the trainer's default trains again what its parent measured; set lr in "
+        "trainer_config before the first trial."
+    ]
+    assert_no_sensitive(warnings, ["0.0625", "0.4375", str(tmp_path)])
 
 
 def test_inspection_without_anything_to_relay_returns_no_warnings(tmp_path: Path) -> None:

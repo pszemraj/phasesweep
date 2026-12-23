@@ -147,7 +147,7 @@ class PublicationHook(Protocol):
         ...
 
 
-def _trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
+def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
     """Warn per grid phase whose only obstacle to taking its parent's winner is a searched key left to the trainer's default.
 
     The one judge of a take (:func:`phasesweep.engine.inherited_measurement.measured_inheritance`) decides it from the config alone, with stand-in winners and no environment, as a dry run does before the parent runs: it finds a parent whose winner trained the phase's start, and a key no config layer sets leaves no cell to take it with. A grid that leaves out the value of another searched key draws no such cell. Only a grid is named: it draws every cell, so one at the trainer's default is certain to train again, while a random draw lands there by chance and the sentence would mostly be noise.
@@ -185,7 +185,7 @@ def plan_warnings(experiment: Experiment) -> list[str]:
     """
     return [
         *experiment_warnings(experiment),
-        *_trainer_default_warnings(experiment),
+        *trainer_default_warnings(experiment),
         *(
             warning
             for phase in experiment.phases
