@@ -203,7 +203,7 @@ def test_an_unbound_rerun_is_not_scored_past_a_newer_run_that_trained_without_th
     client.get_run("empty").data.metrics["train/loss"] = 0.4
 
     expected = (
-        "This attempt bound no MLflow run, and the trial's earlier run has no metric "
+        "This attempt bound no MLflow run, and the trial's earlier run empty has no metric "
         r"'eval/loss'; its trainer logged train/loss\."
     )
     with pytest.raises(NothingToScoreError, match=expected):

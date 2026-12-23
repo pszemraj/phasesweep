@@ -632,30 +632,28 @@ def _find(client: _SdkClient, request: FindRequest) -> FindResult:
         time.sleep(min(request["settings"]["poll_seconds"], max(0, stop - time.monotonic())))
 
 
-#: How a capture error opens: for the attempt's own run, and for a rerun read from an earlier one.
-_RUN_FINISHED = "MLflow run finished"
+#: How a capture error opens for a rerun read from its trial's earlier runs.
 _NO_RUN_BOUND = "This attempt bound no MLflow run"
 
 
 def _finished_without(
     data: _SdkRunData,
     *,
+    subject: str,
     metrics: Iterable[str],
     params: Iterable[str],
     tags: Iterable[str],
     earlier: tuple[Iterable[str], Iterable[str], Iterable[str]],
-    borrowed: bool = False,
 ) -> str | None:
     """Name the required metrics, params and tags a finished run lacks, and the keys it has.
 
     :param _SdkRunData data: Logged data of the finished run.
+    :param str subject: How the text opens, up to the names that are missing.
     :param Iterable[str] metrics: Required metric names.
     :param Iterable[str] params: Required param names.
     :param Iterable[str] tags: Required tag names.
     :param tuple[Iterable[str], Iterable[str], Iterable[str]] earlier: Metric, param and tag
         keys the trial's earlier runs logged, which count as present.
-    :param bool borrowed: Whether ``data`` is an earlier run standing in for a rerun that bound
-        none, defaults to False.
     :return str | None: The failure text, or ``None`` when the run has everything required.
     """
     lacking: list[str] = []
@@ -671,11 +669,6 @@ def _finished_without(
             available.append(f"{kind} keys: {sorted(present)!r}")
     if not lacking:
         return None
-    subject = (
-        f"{_NO_RUN_BOUND}, and the trial's earlier runs have no"
-        if borrowed
-        else f"{_RUN_FINISHED} without"
-    )
     return f"{subject} {', '.join(lacking)}; available {'; '.join(available)}."
 
 
@@ -786,13 +779,19 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 earlier_metrics.update(prior_run.data.metrics)
                 params.update((k, v) for k, v in prior_run.data.params.items() if k in gate_params)
                 tags.update((k, v) for k, v in prior_run.data.tags.items() if k in gate_tags)
+            # The run's ID shows a trainer that logged to another run that this one was read.
+            finished = f"MLflow run {binding['run_id']} finished"
             lacking = _finished_without(
                 run.data,
+                subject=(
+                    f"{_NO_RUN_BOUND}, and the trial's earlier runs have no"
+                    if borrowed
+                    else f"{finished} without"
+                ),
                 metrics=keys,
                 params=gate_params,
                 tags=gate_tags,
                 earlier=(earlier_metrics, params, tags),
-                borrowed=borrowed,
             )
             if lacking is not None:
                 if objective_key not in earlier_metrics.union(run.data.metrics):
@@ -807,9 +806,9 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 # newer run that trained, or a mid-training value would publish as the
                 # trial's final score (docs/invariants.md, invariant 39).
                 subject = (
-                    f"{_NO_RUN_BOUND}, and the trial's earlier run has no"
+                    f"{_NO_RUN_BOUND}, and the trial's earlier run {binding['run_id']} has no"
                     if borrowed
-                    else f"{_RUN_FINISHED} without"
+                    else f"{finished} without"
                 )
                 raise ObjectiveMissingError(
                     f"{subject} metric {objective_key!r}; its trainer logged {', '.join(logged)}."
@@ -820,9 +819,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 if key in run.data.metrics:
                     history = _metric_records(client, binding["run_id"], key)
                     if not history:
-                        raise ValueError(
-                            f"MLflow run finished with metric {key!r} but no history for it."
-                        )
+                        raise ValueError(f"{finished} with metric {key!r} but no history for it.")
                 attempts = [*(_metric_records(client, p["run_id"], key) for p in earlier), history]
                 records = merge_attempt_histories(
                     [[(history_position(r)[0], r) for r in attempt] for attempt in attempts]
@@ -844,9 +841,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                         )
                         if (borrowed or not history) and missing:
                             rerun = (
-                                _NO_RUN_BOUND
-                                if borrowed
-                                else f"{_RUN_FINISHED} without metric {key!r}"
+                                _NO_RUN_BOUND if borrowed else f"{finished} without metric {key!r}"
                             )
                             raise ObjectiveMissingError(
                                 f"{rerun}; in the trial's earlier runs, {exc}"

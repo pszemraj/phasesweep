@@ -593,7 +593,7 @@ def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_e
         _capture_mlflow(ctx, deadline=None)
     assert type(failure.value) is expected
     assert str(failure.value) == (
-        "MLflow run finished without metric 'eval/loss'; "
+        f"MLflow run {binding['run_id']} finished without metric 'eval/loss'; "
         "available metric keys: ['accuracy', 'cost']."
     )
 
