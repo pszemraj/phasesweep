@@ -10,7 +10,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -36,13 +36,11 @@ from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
     count_launches,
-    json_key_metric,
     make_experiment,
     parent_child_experiment,
     phase_study,
     phase_trials,
     write_flaky_trainer,
-    write_trainer,
     write_xy_trainer,
 )
 from tests.ledger_fixtures import tree_changes, tree_snapshot
@@ -185,7 +183,7 @@ def test_a_changed_shared_value_is_answered_by_renaming_the_one_phase_that_reads
 def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, highest: float, launched: int
 ) -> None:
-    """A child gains its parent's gate, so it takes the parent's winner and re-reads its own five trials. The dry run reads none of them, so its bound holds whether they all pass, two fail and spend the two spare trials on retries, or all fail and reach the failure limit."""
+    """A child gains its parent's gate and a higher target, so it takes the parent's winner and re-reads its own five trials. The dry run reads none of them, so its bound holds whether they all pass, two fail and are retried once, or all fail and reach the failure limit."""
     trainer, launches = write_xy_trainer(tmp_path)
     gate: JsonObject = {
         "type": "json_scalar_bound",
@@ -198,7 +196,8 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
     gated: JsonObject = {"gates": [gate]}
     run_experiment(parent_child_experiment(tmp_path, trainer, parent=gated, child=child))
     before = count_launches(launches)
-    edited = parent_child_experiment(tmp_path, trainer, parent=gated, child={**child, **gated})
+    raised: JsonObject = {**child, **gated, "n_trials": 9}
+    edited = parent_child_experiment(tmp_path, trainer, parent=gated, child=raised)
 
     with caplog.at_level(logging.INFO):
         run_experiment(edited, dry_run=True)
@@ -208,50 +207,7 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
 
     assert count_launches(launches) - before == launched
     assert most is not None
-    assert launched <= most <= 2
-
-
-@pytest.mark.integration
-def test_the_dry_run_bound_covers_retries_that_fail_between_passes(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A new gate fails two of three kept trials, and their retries fail and pass in turn, so no two failures in a row stop the phase and it spends its whole target. The dry run's bound allows for that."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import json, sys
-        from pathlib import Path
-        out, log = Path(sys.argv[1]), Path(__file__).with_name("launches")
-        launch = len(log.read_text().splitlines()) if log.exists() else 0
-        with log.open("a") as handle:
-            handle.write("launch\\n")
-        out.write_text(json.dumps({"loss": launch, "ok": int(launch in (2, 4, 6))}))
-        """,
-    )
-
-    def experiment(*gates: JsonObject) -> Experiment:
-        cells = CategoricalParam(type="categorical", choices=[1, 2, 3])
-        return make_experiment(
-            persistent=tmp_path,
-            trial_command=f"python {trainer} {{trial_dir}}/r.json {{overrides}}",
-            metric=json_key_metric("loss"),
-            n_trials=7,
-            max_consecutive_failures=2,
-            sampler=Sampler(type="grid"),
-            search_space={"x": cells},
-            gates=list(gates),
-        )
-
-    run_experiment(experiment())
-    launches = tmp_path / "launches"
-    assert count_launches(launches) == 3
-    gated = experiment({"type": "json_scalar_bound", "path": "r.json", "key": "ok", "min": 1})
-
-    with caplog.at_level(logging.INFO):
-        run_experiment(gated, dry_run=True)
-    run_experiment(gated)
-
-    assert count_launches(launches) - 3 == most_launches(caplog, "p") == 4
+    assert launched <= most <= 3
 
 
 def _add_pending_evidence(experiment: Experiment, phase: str) -> None:

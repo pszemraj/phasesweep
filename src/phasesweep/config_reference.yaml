@@ -63,7 +63,7 @@ metric: object (required)
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
 # grid takes no log parameter: list log-spaced values as categorical choices. A float needs a step. The grid size is at most 4096, even with allow_partial_grid.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
-# A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a grid's size or whole repeat groups only retry failures.
+# A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a grid's size or whole repeat groups only retry trainers that fail.
 # See: ../../docs/config.md#phase-composition
 
 # Ordered list of phase objects, at least one. Preview the plan and its warnings with run --dry-run. See ../../docs/runtime.md#validate-and-preview

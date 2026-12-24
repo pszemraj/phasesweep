@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import logging
 import typing
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +45,7 @@ from phasesweep.engine.optuna import (
     _draw_positions,
     _held_retries,
     _measured_draw_positions,
+    _settled_draw_positions,
     _trial_count_state,
     _trial_run_state,
     _trial_target,
@@ -802,7 +804,7 @@ def _scheduled_reruns(
     """Return the trials a run reruns before any new draw and has not yet queued.
 
     Interrupted trials whose draw nothing measured come first, those of a draw no trial finished
-    before a failure's retries, then retried failures, each in trial-number order. A failure is retried in its draw position, so under seeded random with
+    before a failure's retries, in trial-number order, then retried failures (:func:`_failed_draws`). A failure is retried in its draw position, so under seeded random with
     ``repeats`` the retry takes the failed member's place in its incomplete group.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
@@ -835,7 +837,7 @@ def _scheduled_reruns(
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
     finished = len(_finished_trials(trials))
     slots = max(0, phase.n_trials - finished - len(sources) - waiting - undrawn)
-    return [*sources, *_failed_draws(trials)[:slots]]
+    return [*sources, *_failed_draws(phase, trials)[:slots]]
 
 
 def _rerun_slots(
@@ -914,19 +916,31 @@ def _settled_trial_count(study: optuna.Study) -> int:
 
 
 def _failed_draws(
-    trials: Sequence[optuna.trial.FrozenTrial],
+    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
 ) -> list[optuna.trial.FrozenTrial]:
     """Return each draw position's standing attempt when it failed, the retries a target owes.
 
-    A grid cell's position is its ``grid_id``; a seeded random repeat member's position fixes
-    its configuration slot and repeat value.
+    A settled draw (:func:`phasesweep.engine.optuna._settled_draw_positions`) is owed none.
 
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, by trial number.
+    A grid cell's position is its ``grid_id``; a seeded random repeat member's position fixes
+    its configuration slot and repeat value. The draw tried least goes first, so one that always
+    fails cannot take every slot. Among equals a trainer that finished waits for those that did
+    not: its result is on disk, where corrected settings read it.
+
+    :param Phase phase: Phase whose ``n_trials`` pays for the retries.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, in retry order.
     """
+    positions = _draw_positions(trials)
+    settled = _settled_draw_positions(phase, trials)
+    tries = Counter(positions[trial.number] for trial in _finished_trials(trials))
     return sorted(
-        (t for t in standing_repeat_attempts(trials) if _trial_run_state(t) == "FAIL"),
-        key=lambda trial: trial.number,
+        (
+            trial
+            for trial in standing_repeat_attempts(trials)
+            if _trial_run_state(trial) == "FAIL" and positions[trial.number] not in settled
+        ),
+        key=lambda trial: (tries[positions[trial.number]], _trainer_finished(trial), trial.number),
     )
 
 
@@ -1001,6 +1015,18 @@ def _covering_target(
     return len(_finished_trials(trials)) + missing if missing > 0 else None
 
 
+def _lowest_raise(phase: Phase, abort: Mapping[str, object] | None) -> int:
+    """Return the lowest ``n_trials`` above the config's and the one an abort stopped at (:func:`_target_raised`).
+
+    :param Phase phase: The phase.
+    :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
+    :return int: The target.
+    """
+    stopped_at = 0 if abort is None else abort["trial_target"]
+    assert isinstance(stopped_at, int)  # an abort, recorded or replayed, names its target
+    return max(phase.n_trials, stopped_at) + 1
+
+
 def _raised_target(
     phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object] | None
 ) -> _RaisedTarget | None:
@@ -1019,9 +1045,7 @@ def _raised_target(
     :return _RaisedTarget | None: The target, or ``None`` when every configuration was measured, so
         no raise launches a trial.
     """
-    stopped_at = 0 if abort is None else abort["trial_target"]
-    assert isinstance(stopped_at, int)  # an abort, recorded or replayed, names its target
-    lowest = max(phase.n_trials, stopped_at) + 1
+    lowest = _lowest_raise(phase, abort)
     finished = len(_finished_trials(trials))
     if phase.search_space and phase.sampler.type != "grid":
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
@@ -1135,14 +1159,18 @@ def with_next_launch(
             if not raised.covers:
                 return text
             # Corrected settings supply the result of every trainer that finished, so a raise is
-            # named only when the other configurations do not fit the target. It covers the finished
-            # ones too, because retries go to the oldest failure of either kind.
+            # named only for the other configurations: when they do not fit the target, and when
+            # their retries come before one that would train a finished configuration again.
             positions = _draw_positions(trials)
             finished = _finished_trials(trials)
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
             left = _covering_target(phase, trials, read)
             if left is None or left <= phase.n_trials:
                 return text
+            named = max(left, _lowest_raise(phase, abort))
+            owed = _failed_draws(phase.model_copy(update={"n_trials": named}), trials)
+            again = [positions[trial.number] in read for trial in owed]
+            return f"{text} {key}={named} runs the rest." if again == sorted(again) else text
         elif failed and all(
             _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
         ):

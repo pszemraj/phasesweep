@@ -219,6 +219,7 @@ ATTEMPT_ID_ATTR = "phasesweep_attempt_id"
 # crash cannot leave a fingerprint beside a payload or history it does not describe.
 PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
+# On a study, the ``n_trials`` of its latest run; on a trial, the one it launched under.
 TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 # Ordered terminal outcome used to reconstruct the failure circuit breaker
 # after a restart. Every terminal trial in a current-schema study has one. The

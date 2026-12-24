@@ -15,7 +15,6 @@ import phasesweep.engine.phase as phase_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import (
-    NoFeasibleTrialError,
     PhaseTimeoutError,
     PhaseTrialsFailedError,
     TrialTargetRefusedError,
@@ -36,7 +35,7 @@ from tests.conftest import (
     write_experiment_config,
     write_trainer,
 )
-from tests.plan_helpers import most_launches, plan_lines, plan_text, plan_total
+from tests.plan_helpers import most_launches, plan_text, plan_total
 
 pytestmark = pytest.mark.integration
 
@@ -155,8 +154,8 @@ def test_a_high_target_measures_each_draw_once_and_retries_only_a_failure(
 
     run_experiment(experiment, dry_run=True)
     assert plan_total(caplog).startswith(f"would launch {len(cells)} trial")
-    assert most_launches(caplog, "p") == len(cells) + min(12 - len(cells), 4 * len(cells))
-    assert plan_text(caplog).count("the extra trials only retry failures.") == 1
+    assert most_launches(caplog, "p") == len(cells) + min(12 - len(cells), len(cells))
+    assert plan_text(caplog).count("the extra trials only retry trainers that fail.") == 1
 
     winner = run_experiment(experiment)["p"]
 
@@ -170,10 +169,10 @@ def test_a_high_target_measures_each_draw_once_and_retries_only_a_failure(
     assert len(_launched(launches)) == len(cells) + 1
 
 
-def test_a_repeated_failure_stops_at_the_failure_limit_under_a_high_target(
+def test_a_trainer_that_always_fails_is_tried_twice_under_a_high_target(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A trainer that always fails ends the phase at ``max_consecutive_failures``, and the dry run bounds its launches by that limit, not by ``n_trials``."""
+    """A second failure of the same input shows a lasting cause, so no more of the 50 trials are spent on it, and the dry run bounds the launches by that."""
     trainer, launches = _trainer(tmp_path, *_CELLS["fixed"], always=True)
     experiment = _experiment(tmp_path, trainer, "fixed", 50)
     caplog.set_level(logging.INFO)
@@ -182,7 +181,7 @@ def test_a_repeated_failure_stops_at_the_failure_limit_under_a_high_target(
     with pytest.raises(PhaseTrialsFailedError):
         run_experiment(experiment)
 
-    assert len(_launched(launches)) == most_launches(caplog, "p") == 5
+    assert len(_launched(launches)) == most_launches(caplog, "p") == 2
 
 
 def test_a_child_runs_on_under_a_new_parent_winner_after_its_target_was_raised_for_a_retry(
@@ -249,34 +248,31 @@ def test_a_dry_run_counts_launches_between_kept_trials_apart_from_possible_retri
 
     run_experiment(experiment, dry_run=True)
     assert plan_total(caplog) == "would launch 2 trials across 1 phase"
-    assert most_launches(caplog, "p") == 2 + 5
+    assert most_launches(caplog, "p") == 2 + 2
     run_experiment(experiment)
 
     assert sorted(_launched(launches)) == ["1 0 0", "2 0 0", "3 0 0", "4 0 0"]
 
 
 @pytest.mark.parametrize(("shape", "persistent"), [("grid", True), ("parallel-grid", False)])
-def test_a_value_that_always_fails_ends_its_retries_and_keeps_the_phases_winner(
+def test_a_value_that_always_fails_is_retried_once_and_keeps_the_phases_winner(
     tmp_path: Path, shape: str, persistent: bool
 ) -> None:
-    """With every value tried and a winner in hand, the failure limit saves only retries, so it never withholds the results."""
+    """Forty trials for three values retry the failing one once, and the phase publishes the best of the others."""
     cells = _CELLS[shape]
     trainer, launches = _trainer(tmp_path, cells[0], always=True)
     experiment = _experiment(tmp_path, trainer, shape, 40, persistent=persistent)
 
     winner = run_experiment(experiment)["p"]
 
-    counts = Counter(_launched(launches))
     assert winner.metric == min((float(cell.split()[0]) - 3) ** 2 for cell in cells[1:])
-    assert {cell: counts[cell] for cell in cells[1:]} == dict.fromkeys(cells[1:], 1)
-    # Other running retries finish, so a parallel phase can pass the limit by one per other job.
-    assert 4 <= counts[cells[0]] <= 5 + experiment.phases[0].n_jobs
+    assert Counter(_launched(launches)) == Counter([*cells, cells[0]])
 
 
-def test_an_ended_phase_replays_and_a_raise_starts_another_round_of_retries(
+def test_a_raised_target_tries_a_value_that_failed_twice_once_more(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The dry run and a replay read the phase as complete, and a raise of either key retries the failure again."""
+    """The dry run and a replay read the phase as complete, also at a target lowered to the finished trials or under a higher failure limit."""
     trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
     caplog.set_level(logging.INFO)
 
@@ -294,7 +290,7 @@ def test_an_ended_phase_replays_and_a_raise_starts_another_round_of_retries(
     run_experiment(ended, dry_run=True)
     assert most_launches(caplog, "p") == 0
 
-    assert [run(20, 3), run(first, 3), run(21, 3), run(21, 5)] == [0, 0, 3, 5]
+    assert [run(20, 3), run(first, 3), run(21, 3), run(21, 5)] == [0, 0, 1, 0]
 
 
 def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
@@ -327,7 +323,7 @@ def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
 
 
 def test_kept_failures_read_after_a_launch_still_end_the_phase(tmp_path: Path) -> None:
-    """A gate only the child has makes it train the cell it had taken. The failures it keeps are read after that launch and stand at the limit, so the failing cell is not trained again."""
+    """A gate only the child has makes it train the cell it had taken. The failures it keeps are read after that launch, so the failing cell is not trained again."""
     trainer, launches = _trainer(tmp_path, "3 1 0", always=True)
     parent = _experiment(tmp_path, trainer, "grid", 3, fixed_overrides={"y": 0})
     child: JsonObject = {
@@ -345,7 +341,7 @@ def test_kept_failures_read_after_a_launch_still_end_the_phase(tmp_path: Path) -
         run_experiment(parent.model_copy(update={"phases": [*parent.phases, phase]}))
         return _launched(launches)[before:]
 
-    assert run().count("3 1 0") == 5
+    assert run().count("3 1 0") == 2
     assert run({"type": "required_file", "path": "stdout.log"}) == ["3 0 0"]
 
 
@@ -420,7 +416,7 @@ def test_a_value_added_after_an_accepted_timeout_trains(
 def test_a_grid_grown_past_its_retries_names_the_one_target_that_covers_it(
     tmp_path: Path,
 ) -> None:
-    """The limit ended the retries below the old ``n_trials``, so only the finished trials and the new value count."""
+    """The retry of the failing value left the rest of the old ``n_trials`` unspent, so only the finished trials and the new value count."""
     trainer, _ = _trainer(tmp_path, "1 0 0", always=True)
     run_experiment(_experiment(tmp_path, trainer, "grid", 20, max_consecutive_failures=4))
     space = {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}}
@@ -432,7 +428,7 @@ def test_a_grid_grown_past_its_retries_names_the_one_target_that_covers_it(
 
     finished = len(_finished_trials(addressed_phase_study(grown(20)).trials))
     with pytest.raises(TrialTargetRefusedError, match=f"it needs at least {finished + 1}\\.$"):
-        run_experiment(grown(5))
+        run_experiment(grown(finished))
     run_experiment(grown(finished + 1))
 
 
@@ -540,48 +536,15 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
     assert winner.params["x"] in {trial.params["x"] for trial in kept}
 
 
-def test_a_dry_run_leaves_open_a_launch_that_a_kept_retry_can_replace(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The spare trial retried x=2, whose result failed the gate, and never x=1, which crashed. When x=2 alone fails the changed gate too, its kept retry spends that trial again, so nothing launches although x=1 would be retried if every re-read passed and x=3 if none did."""
-    trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
-
-    def experiment(limit: float) -> Experiment:
-        gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss"}
-        return _experiment(tmp_path, trainer, "grid", 4, gates=[{**gate, "max": limit}])
-
-    first = experiment(0.5)
-    assert run_experiment(first)["p"].params == {"x": 3}
-    before = _launched(launches)
-    assert before == ["3 0 0", "2 0 0", "1 0 0", "2 0 0"]
-    changed = experiment(0.6)
-    after = Phase(name="q", n_trials=1, gpu_policy="none", fixed_overrides={"y": 1})
-    bounded = changed.model_copy(
-        update={
-            "metric": changed.metric.model_copy(update={"max": -1.0}),
-            "phases": [*changed.phases, after],
-        }
-    )
-    caplog.set_level(logging.INFO)
-
-    run_experiment(bounded, dry_run=True)
-
-    lines = plan_lines(caplog)
-    assert any(line.startswith("p  would launch 0 to 1 trial,") for line in lines)
-    assert any(line.startswith("q  would launch 0 to 1 trial,") for line in lines)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(bounded)
-    assert _launched(launches) == before
-
-
 def test_a_kept_retry_with_a_result_takes_a_slot_beside_a_value_that_always_crashes(
     tmp_path: Path,
 ) -> None:
-    """The gate failed x=3 twice, and the retry rewrote the file of the first try, so only the retry's result is left once the gate goes. x=1 crashed both times, and its second crash takes no slot that x=3 needs."""
+    """The gate failed x=3 twice, and the retry rewrote the file of the first try, so only the retry's result is left once the gate goes. It is read although x=1, which crashed both times, was retried too."""
     trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
     gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "min": 0.5}
-    gated = _experiment(tmp_path, trainer, "grid", 5, gates=[gate])
-    assert run_experiment(gated)["p"].params == {"x": 2}
+    for target in (3, 5):
+        gated = _experiment(tmp_path, trainer, "grid", target, gates=[gate])
+        assert run_experiment(gated)["p"].params == {"x": 2}
     before = _launched(launches)
     assert sorted(before) == ["1 0 0", "1 0 0", "2 0 0", "3 0 0", "3 0 0"]
 

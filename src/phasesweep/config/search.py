@@ -290,7 +290,7 @@ def sampler_warnings(phase: Phase) -> list[str]:
         if distinct is not None and phase.n_trials > distinct:
             warnings.append(
                 f"phases[{phase.name}].n_trials={phase.n_trials} is above its "
-                f"{plural(distinct, 'distinct trial')}; the extra trials only retry failures."
+                f"{plural(distinct, 'distinct trial')}; the extra trials only retry trainers that fail."
             )
     if sampler.type == "tpe" and draws and phase.n_trials <= sampler.n_startup_trials:
         warnings.append(
@@ -386,19 +386,16 @@ def retries_failures(phase: Phase) -> bool:
 
 
 def conditional_retries(phase: Phase, target: int, remaining: int) -> int:
-    """Bound the retries that failures could add by the unspent budget and the failure streak limit.
+    """Bound the retries that failures could add: one per launch, within the unspent budget.
 
     :param Phase phase: Phase with more trials to launch under its effective target.
     :param int target: The effective target if those launches measure.
     :param int remaining: Planned slots from the next launch onward, including later adoption.
     :return int: Extra retry slots a later failure could use.
     """
-    if remaining == 0 or phase.max_consecutive_failures == 1:
+    if phase.max_consecutive_failures == 1:
         return 0
-    # Each planned measurement can end a streak, and the last can instead end in an abort that
-    # the other running jobs outlast.
-    streaks = remaining * (phase.max_consecutive_failures - 1) + phase.n_jobs - 1
-    return min(max(0, phase.n_trials - target), streaks)
+    return min(max(0, phase.n_trials - target), remaining)
 
 
 def drawn_cells(phase: Phase, *, retried: int) -> int | None:
@@ -423,24 +420,24 @@ def drawn_cells(phase: Phase, *, retried: int) -> int | None:
     return max(0, phase.n_trials - retried) // count * count
 
 
-def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried: int) -> int | None:
+def retry_target_ceiling(phase: Phase, *, finished: int, settled: int, retried: int) -> int | None:
     """Return the most finished trials a phase can use when it holds a bounded number of draws, one more per unmeasured draw.
 
     A lowered target that buys fewer draws than the study has measured leaves zero unmeasured draws. Seeded random repeats also stop below the next whole group, since a target that reaches it draws that group instead of retrying.
 
     :param Phase phase: Phase whose ceiling is computed.
     :param int finished: Finished attempts its study holds, interrupted ones left out.
-    :param int measured: Draws that have a COMPLETE attempt, feasible or not.
+    :param int settled: Draws no further attempt is owed.
     :param int retried: Attempts beyond the first at their draw position, finished or still owed.
     :return int | None: The ceiling, or ``None`` when the phase is unrestricted.
     """
     cells = drawn_cells(phase, retried=retried)
     if cells is None:
         return None
-    unmeasured = max(0, cells - measured)
+    unsettled = max(0, cells - settled)
     if phase.repeats is not None and draws_whole_groups(phase) and phase.search_space:
-        return min(finished + unmeasured, retried + cells + len(phase.repeats.values) - 1)
-    return finished + unmeasured
+        return min(finished + unsettled, retried + cells + len(phase.repeats.values) - 1)
+    return finished + unsettled
 
 
 def grid_cardinality(phase: Phase) -> int:

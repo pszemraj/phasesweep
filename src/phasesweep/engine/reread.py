@@ -1,7 +1,7 @@
 """Re-read a phase's kept attempts into the study its current reading settings address.
 
 :func:`walk` gives each of the study's next slots, in the order a run fills them, the best
-compatible attempt that trained it (:func:`_best_fit`); an interrupted attempt is copied as interrupted so the
+compatible attempt that trained it (:func:`_by_fit`, :func:`_read_one`); an interrupted attempt is copied as interrupted so the
 ordinary rerun continues it. Each adopted row is one storage write, so an interruption keeps
 every row written.
 """
@@ -976,10 +976,10 @@ def _assumed_verdict(
     return value, attrs
 
 
-def _best_fit(
+def _by_fit(
     candidates: Iterable[_Candidate], at: int, draw: str | None = None, *, by_result: bool
-) -> _Candidate | None:
-    """Pick the attempt that fills a slot out of those that can.
+) -> list[_Candidate]:
+    """Order the attempts that can fill a slot, the one that fits best first.
 
     One of the same physical draw goes first, then one that trained at the slot's position, so an attempt that fits several draws leaves each to the attempt made for it. The oldest goes first among equals.
 
@@ -989,9 +989,9 @@ def _best_fit(
     :param int at: The slot's draw position.
     :param str | None draw: The physical draw a rerun repeats, if known.
     :param bool by_result: Whether an attempt whose trainer finished goes first.
-    :return _Candidate | None: The attempt, or ``None`` without one.
+    :return list[_Candidate]: The attempts.
     """
-    return min(
+    return sorted(
         candidates,
         key=lambda candidate: (
             by_result and not candidate.measured,
@@ -1000,8 +1000,26 @@ def _best_fit(
             draw is not None and candidate.draw != draw,
             candidate.position != at,
         ),
-        default=None,
     )
+
+
+def _read_one(
+    fits: Sequence[_Candidate], read: Reader
+) -> tuple[_Candidate, optuna.trial.FrozenTrial]:
+    """Read the attempt that takes a slot: the first finished one that scores now, else the best fit.
+
+    One attempt speaks for the draw whatever the others read as, so no reading can change how many
+    trials the study holds or launches.
+
+    :param Sequence[_Candidate] fits: The attempts that can fill the slot, in order.
+    :param Reader read: Gives an attempt's content under the current settings.
+    :return tuple[_Candidate, optuna.trial.FrozenTrial]: The attempt and its content.
+    """
+    best = (fits[0], read(fits[0]))
+    if fits[0].measured and best[1].state != _COMPLETE:
+        others = ((other, read(other)) for other in fits[1:] if other.measured)
+        return next((pair for pair in others if pair[1].state == _COMPLETE), best)
+    return best
 
 
 def walk(
@@ -1015,7 +1033,7 @@ def walk(
     through_launches: bool = False,
     replay: _PartialReplay | None = None,
 ) -> Iterator[Adopt | Launch]:
-    """Walk a study's next slots, filling each with the best kept attempt that trained it (:func:`_best_fit`).
+    """Walk a study's next slots, filling each with the best kept attempt that trained it (:func:`_by_fit`, :func:`_read_one`).
 
     An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
     So does a measurement a parent lends.
@@ -1074,7 +1092,7 @@ def walk(
             else:
                 retried = (
                     Slot(failed)
-                    for failed in _failed_draws(trials)
+                    for failed in _failed_draws(phase, trials)
                     if any(
                         kept.terminal
                         and kept.fills_draw(phase, failed.params, positions[failed.number])
@@ -1099,20 +1117,18 @@ def walk(
             )
             attempt_id = slot.rerun.user_attrs.get(ATTEMPT_ID_ATTR)
             draw = draws.get(attempt_id) if isinstance(attempt_id, str) else None
-            match = _best_fit(eligible, at, draw, by_result=by_result)
+            fits = _by_fit(eligible, at, draw, by_result=by_result)
         else:
             at = max(positions.values(), default=-1) + 1
             if cells is not None and at >= cells:
                 return
             if adaptive:
-                match = next(
-                    (candidate for candidate in candidates if candidate.draw not in held), None
-                )
+                fits = [candidate for candidate in candidates if candidate.draw not in held][:1]
             else:
                 # A queued retry can already be counted in launching or be deferred until after
                 # a partial replay.
                 asked = ask_draw(mirror, phase)
-                match = _best_fit(
+                fits = _by_fit(
                     (
                         candidate
                         for candidate in candidates
@@ -1121,7 +1137,7 @@ def walk(
                     at,
                     by_result=by_result,
                 )
-        if match is None:
+        if not fits:
             if replay is not None:
                 return
             yield Launch(slot, None if asked is None else asked.number)
@@ -1153,7 +1169,7 @@ def walk(
                     )
                 )
             continue
-        content = read(match)
+        match, content = _read_one(fits, read)
         if slot.waiting is not None:
             _settle_waiting(mirror, slot.waiting.number, _FILLED)
         state = _load_phase_policy_state(mirror, experiment)
@@ -1183,7 +1199,10 @@ def walk(
             _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
             mirror.add_trial(row)
-        pool.remove(match)
+        # A finished attempt speaks for its draw, so the draw's others neither spend a trial nor
+        # stand in for a retry.
+        for taken in fits if match.measured else (match,):
+            pool.remove(taken)
         if match.draw is not None:
             held.add(match.draw)
         if continued:
@@ -1658,7 +1677,7 @@ def _partial_replay(
             if RERUN_OF_ATTR not in trial.user_attrs
         }
         # The sibling's take stays with it, and so does its failure at a configuration the parent
-        # lends (:func:`_best_fit`): this study takes what the parent lends now.
+        # lends (:func:`_by_fit`): this study takes what the parent lends now.
         cells = {key: canonical_json_sha256(trial.params) for key, trial in admitted.items()}
         trained = {
             cells[key]

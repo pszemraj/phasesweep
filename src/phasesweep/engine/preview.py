@@ -710,7 +710,6 @@ def _preview_adoption(
         raise refusals[0]
     study = standing[0][0]
     launching = min(launches for _, launches, _ in standing)
-    least = max(0, launching - plan.spare)
     most, retries = plan.most_launches
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
@@ -765,20 +764,19 @@ def _preview_adoption(
         min(most, _pending_rerun_count(study, phase, _experiment_dir(experiment))),
         own,
         out,
-        least=least if reached and not stops else 0,
+        least=launching if reached and not stops else 0,
         conditional_reruns=retries,
-        failures_add=plan.failures_add,
         taken=plan.taken,
         lender=plan.lender,
     )
     # Fewer launches when every re-read fails are those the failure limit stops part way. A phase
-    # that can launch none then has no winner but a re-read one, and nothing retries a trial
+    # that launches none then has no winner but a re-read one, and nothing retries a trial
     # re-read outside the bounds.
     stops = (
         stops
         or 0 < plan.launches[1] < plan.launches[0]
         or (
-            least == 0
+            launching == 0
             and not plan.partial
             and not rank_study(plan.failed, experiment, phase).members
         )
@@ -895,7 +893,6 @@ def _preview_launches(
     *,
     least: int,
     conditional_reruns: int,
-    failures_add: bool = False,
     taken: int = 0,
     lender: str | None = None,
 ) -> PhasePreview:
@@ -911,15 +908,13 @@ def _preview_launches(
     :param int least: The fewest launches the re-reads leave, 0 when one of their outcomes stops the
         run before the phase launches.
     :param int conditional_reruns: Additional budget for retries of failures.
-    :param bool failures_add: Whether a failure can add a launch below that budget, defaults to
-        False.
     :param int taken: Trials taken from ``lender``'s winner instead of launched, defaults to zero.
     :param str | None lender: The inherited phase whose winner they are, defaults to None.
     :return PhasePreview: Projected winner and the reported counts.
     """
     if least < launches:
         most = plural(launches + conditional_reruns, "trial")
-        failures = " and any trial failures" if conditional_reruns or failures_add else ""
+        failures = " and any trial failures" if conditional_reruns else ""
         out.verdict = (
             f"would launch {least} to {most}{_take_clause(taken, lender)}, "
             f"depending on the re-read results{failures}"

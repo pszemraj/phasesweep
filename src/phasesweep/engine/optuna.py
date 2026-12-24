@@ -7,6 +7,7 @@ import functools
 import json
 import threading
 import warnings
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ from phasesweep.engine.state import (
     TAKEN_FROM_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_STATE_NAMES,
+    TRIAL_TARGET_ATTR,
     InterruptedReruns,
     RecoveredTrialState,
     SearchSpaceEntry,
@@ -55,6 +57,7 @@ from phasesweep.engine.state import (
     _parsed_trial_outcome,
     _recorded_identity,
     _stands_under_winner,
+    _trainer_seconds,
     _trial_interrupted,
 )
 from phasesweep.runtime.json import JsonObject, dump_json
@@ -211,6 +214,34 @@ def _measured_draw_positions(trials: Sequence[optuna.trial.FrozenTrial]) -> set[
     }
 
 
+def _settled_draw_positions(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> set[int]:
+    """Return the draw positions that spare trials leave alone.
+
+    A trainer that finished gives the same result again, such as a NaN, and corrected settings read
+    a result that is on disk. One that failed is tried once more, which tells a passing cause from
+    a lasting one. ``n_trials`` raised since is how the user asks for another try of either, such as
+    after a fix in the trainer.
+
+    :param Phase phase: Phase whose ``n_trials`` is judged.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :return set[int]: The measured positions, and those a failure settled under this ``n_trials``.
+    """
+    positions = _draw_positions(trials)
+    settled = _measured_draw_positions(trials)
+    tries: Counter[int] = Counter()
+    for trial in _finished_trials(trials):
+        position = positions[trial.number]
+        tries[position] += 1
+        target = trial.user_attrs.get(TRIAL_TARGET_ATTR)
+        if (
+            isinstance(target, int)
+            and phase.n_trials <= target
+            and (tries[position] > 1 or _trainer_seconds(trial) is not None)
+        ):
+            settled.add(position)
+    return settled
+
+
 def _held_retries(trials: Sequence[optuna.trial.FrozenTrial], phase: Phase) -> set[int]:
     """Return a grid's queued and interrupted retries while it has a cell no trial drew.
 
@@ -295,7 +326,7 @@ def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> i
 
     A fixed configuration, a grid and seeded random with ``repeats`` hold a bounded number of
     draws, so ``n_trials`` beyond them counts while a failed draw owes a retry and lapses once
-    none does. Every other target is ``n_trials``.
+    every draw is settled (:func:`_settled_draw_positions`). Every other target is ``n_trials``.
 
     :param Phase phase: Phase whose ``n_trials`` is judged.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
@@ -304,7 +335,7 @@ def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> i
     ceiling = retry_target_ceiling(
         phase,
         finished=len(_finished_trials(trials)),
-        measured=len(_measured_draw_positions(trials)),
+        settled=len(_settled_draw_positions(phase, trials)),
         retried=_retried_attempts(trials),
     )
     return phase.n_trials if ceiling is None else min(phase.n_trials, ceiling)

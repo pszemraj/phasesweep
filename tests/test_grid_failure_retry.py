@@ -182,17 +182,64 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
 
 
 @pytest.mark.integration
-def test_the_named_target_retries_a_diverged_value_beside_the_crashed_ones(tmp_path: Path) -> None:
-    """Retries go to the oldest failure of either kind, so a target that counted only the crashed values would leave one of them untrained, and it may be the best."""
+def test_the_named_target_trains_the_crashed_values_and_not_the_diverged_one(
+    tmp_path: Path,
+) -> None:
+    """The first value ended with NaN, which training it again would repeat. The named target has a slot for each of the two that crashed, and they get it."""
     trainer, _ = _scripted_trainer(tmp_path, "NFF")
-    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials=6 runs every missing"):
+    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials=5 runs the rest"):
         run_experiment(_shaped(tmp_path, trainer, 3, limit=9, high=3))
 
-    raised = _shaped(tmp_path, trainer, 6, limit=9, high=3)
+    raised = _shaped(tmp_path, trainer, 5, limit=9, high=3)
     run_experiment(raised)
 
     params = [trial.params for trial in phase_trials(raised)]
-    assert params[3:] == params[:3]
+    assert params[3:] == params[1:3]
+
+
+@pytest.mark.integration
+def test_spare_trials_do_not_train_a_diverged_value_again_until_the_target_is_raised(
+    tmp_path: Path,
+) -> None:
+    """Six trials for two values, of which the first ends with NaN, train two. A higher target, as after a fix in the trainer, runs the diverged value once more."""
+    trainer, calls = _scripted_trainer(tmp_path, "N.")
+    for _ in range(2):
+        run_experiment(_shaped(tmp_path, trainer, 6, limit=9, high=2))
+        assert len(calls.read_text().splitlines()) == 2
+
+    raised = _shaped(tmp_path, trainer, 7, limit=9, high=2)
+    for _ in range(2):
+        run_experiment(raised)
+        assert len(calls.read_text().splitlines()) == 3
+    trials = phase_trials(raised)
+    assert trials[2].params == trials[0].params
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("corrected", [True, False], ids=["corrected", "raised-alone"])
+def test_a_value_that_always_crashes_beside_misread_ones_is_retried_once(
+    tmp_path: Path, corrected: bool
+) -> None:
+    """The text offers corrected settings and an ``n_trials`` for the crashed value. Both edits together, or the raise alone, launch that value once and train no finished one again; after the raise alone the text names no further number, because the next retry would go to a finished value."""
+    trainer, calls = _scripted_trainer(tmp_path, "F..FFFF")
+    extractor = LogRegexExtractor(type="log_regex", pattern=r"lsos=(?P<value>\S+)")
+
+    def shaped(target: int, *, mistyped: bool) -> Experiment:
+        experiment = _shaped(tmp_path, trainer, target, limit=9, high=3)
+        metric = Metric(extractor=extractor, max=1.0)
+        return experiment.model_copy(update={"metric": metric}) if mistyped else experiment
+
+    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials=4 runs the rest"):
+        run_experiment(shaped(3, mistyped=True))
+    if corrected:
+        run_experiment(shaped(4, mistyped=False))
+    else:
+        with pytest.raises(NoFeasibleTrialError, match=r"again without retraining\.$"):
+            run_experiment(shaped(4, mistyped=True))
+
+        trials = phase_trials(shaped(4, mistyped=True))
+        assert trials[3].params == trials[0].params
+    assert len(calls.read_text().splitlines()) == 4
 
 
 @pytest.mark.integration
@@ -216,7 +263,7 @@ def test_a_target_raised_one_at_a_time_takes_turns_between_the_failures(tmp_path
     [
         ({}, "..", 9, 2, "All 2 trainers", "their results", None, 0),
         ({"high": 3}, "..", 2, 3, "All 2 trainers", "their results", None, 1),
-        ({}, "F.", 9, 2, "1 of 2 trainers", "its result", 4, 1),
+        ({}, "F.", 9, 2, "1 of 2 trainers", "its result", 3, 1),
         ({"space": False}, ".", 9, 1, "The trainer", "its result", None, 0),
     ],
     ids=["target-met", "streak", "beside-a-crash", "fixed-configuration"],
@@ -248,7 +295,7 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
         "again without retraining."
     )
     if raised is not None:
-        closing += f" phases[p].n_trials={raised} runs every missing result."
+        closing += f" phases[p].n_trials={raised} runs the rest."
     for error in (live.value, refused.value):
         assert str(error).endswith(closing), error
         assert (raised is None) == ("n_trials" not in str(error))
@@ -434,7 +481,7 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
 
 
 @pytest.mark.parametrize(
-    ("repeat_count", "target", "finished", "measured", "retried", "cells", "ceiling"),
+    ("repeat_count", "target", "finished", "settled", "retried", "cells", "ceiling"),
     [
         pytest.param(4, 4, 9, 4, 5, 0, 8, id="below-spent-retries"),
         pytest.param(2, 2, 5, 4, 1, 0, 2, id="buys-no-group"),
@@ -445,7 +492,7 @@ def test_lowered_target_counts_only_unmeasured_draws(
     repeat_count: int,
     target: int,
     finished: int,
-    measured: int,
+    settled: int,
     retried: int,
     cells: int,
     ceiling: int,
@@ -460,8 +507,7 @@ def test_lowered_target_counts_only_unmeasured_draws(
     )
     assert drawn_cells(phase, retried=retried) == cells
     assert (
-        retry_target_ceiling(phase, finished=finished, measured=measured, retried=retried)
-        == ceiling
+        retry_target_ceiling(phase, finished=finished, settled=settled, retried=retried) == ceiling
     )
 
 

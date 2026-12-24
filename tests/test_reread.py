@@ -16,7 +16,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
+from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
 from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
@@ -33,7 +33,6 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
-    RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
     _trial_attempt_dir,
 )
@@ -169,17 +168,18 @@ def test_a_retry_that_scored_keeps_its_cell_from_the_nan_it_replaced(tmp_path: P
         """,
     )
 
-    def experiment(*gates: Gate) -> Experiment:
+    def experiment(*gates: Gate, n_trials: int = 4) -> Experiment:
         cells = CategoricalParam(type="categorical", choices=[1, 2, 3])
         phase = Phase(
             name="p",
-            n_trials=4,
+            n_trials=n_trials,
             sampler=Sampler(type="grid"),
             search_space={"x": cells},
             gates=list(gates),
         )
         return _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
 
+    run_experiment(experiment(n_trials=3))
     first = run_experiment(experiment())["p"]
     bound = JsonScalarBoundGate(type="json_scalar_bound", path="r.json", key="size", max=2)
 
@@ -347,7 +347,7 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
 def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
     tmp_path: Path, private: bool
 ) -> None:
-    """A retry in its trial's directory keeps its own result, and the first attempt fails, since the shared file may be the retry's. A stream each attempt keeps for itself still scores the first attempt."""
+    """A retry in its trial's directory rewrote the shared file, so the value reads as the retry's. A stream each attempt keeps for itself still scores the first attempt. Either way the value is one trial and trains no more."""
     trainer, launches = _counting_trainer(tmp_path)
     phase = _phases()[0]
     target = phase.n_trials + 1
@@ -365,17 +365,12 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
     run_experiment(corrected)
     trials = addressed_phase_study(corrected).get_trials()
     first = trials[0]
-    retries = [trial for trial in trials if RERUN_OF_ATTR in trial.user_attrs]
-    if private:
-        assert first.state == optuna.trial.TrialState.COMPLETE
-        assert not retries
-    else:
-        [retry] = retries
-        assert retry.user_attrs[RERUN_OF_ATTR] == first.number
-        assert retry.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
-        assert retry.state == optuna.trial.TrialState.COMPLETE
-        assert first.state == optuna.trial.TrialState.FAIL
-        assert "may come from a later attempt" in first.user_attrs[FAILURE_REASON_ATTR]
+    mistyped = _experiment(tmp_path, trainer, _metric("typo"), phases=[retried])
+    attempts = addressed_phase_study(mistyped).get_trials()
+    used = attempts[0] if private else attempts[-1]
+    assert first.user_attrs[ATTEMPT_ID_ATTR] == used.user_attrs[ATTEMPT_ID_ATTR]
+    assert {trial.state for trial in trials} == {optuna.trial.TrialState.COMPLETE}
+    assert len(trials) == phase.n_trials
 
     more = retried.model_copy(update={"n_trials": target + 1})
     for planned in (retried, more):
@@ -531,49 +526,6 @@ def test_a_changed_reader_beside_a_passthrough_change_re_reads_without_retrainin
     run("acc", tmp_path / "runs", "second", ["PS_PROXY"])
 
     assert _launches(launches) == 3
-
-
-@pytest.mark.integration
-def test_a_dry_run_counts_the_member_retry_a_failing_re_read_would_owe(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A re-read that may fail a seeded random repeat member owes it a retry from the target's remainder, so the preview gives that launch as conditional rather than promising none."""
-    launches = tmp_path / "launches"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import argparse, json
-        from pathlib import Path
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", required=True)
-        ap.add_argument("--seed", type=int)
-        args, _ = ap.parse_known_args()
-        with open({str(launches)!r}, "a") as handle:
-            handle.write("launch\\n")
-        result = {{"loss": 1.0}}
-        if args.seed == 1:
-            result["acc"] = 1.0
-        Path(args.out).write_text(json.dumps(result))
-        """,
-    )
-    phase = Phase(
-        name="p",
-        n_trials=3,
-        gpu_policy="none",
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": IntParam(type="int", low=1, high=9)},
-        repeats=Repeats(key="seed", values=[1, 2]),
-    )
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
-    assert _launches(launches) == 2
-    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[phase])
-    caplog.set_level(logging.INFO)
-
-    run_experiment(changed, dry_run=True)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(changed)
-
-    assert _launches(launches) - 2 == most_launches(caplog, "p") == 1
 
 
 @pytest.mark.integration
