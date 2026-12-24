@@ -54,6 +54,7 @@ from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
     LEFT_NOTHING_TO_SCORE_ATTR,
+    LOST_RUN_REASON_PREFIX,
     PHASE_DECISION_ATTR,
     PHASE_RECOVERY_ATTR,
     RERUN_OF_ATTR,
@@ -1124,7 +1125,8 @@ def with_next_launch(
         ended = _ending_trials(experiment, study, abort)
         failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
         key = f"phases[{phase.name}].n_trials"
-        if any(map(_trainer_finished, failed)):
+        lost = any(_failure_reason_starts(trial, LOST_RUN_REASON_PREFIX) for trial in failed)
+        if any(map(_trainer_finished, failed)) and not lost:
             text = f"{text} {_unread_results(ended)}"
             if not raised.covers:
                 return text

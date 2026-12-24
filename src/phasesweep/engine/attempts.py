@@ -41,6 +41,7 @@ from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     GATES_ATTR,
     GENERATION_ID_ATTR,
+    LOST_RUN_REASON_PREFIX,
     OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
     TRAINER_INPUT_ATTR,
@@ -1384,7 +1385,7 @@ def lost_mlflow_run(
     except (OSError, ValueError):
         # A damaged local binding is for the read to judge.
         return None
-    return f"MLflow run {gone[0]}, which held its result, no longer exists" if gone else None
+    return f"{LOST_RUN_REASON_PREFIX}{gone[0]}, which no longer exists" if gone else None
 
 
 def _names_tracker_of(current: Experiment, producing: Experiment, gates: list[Gate]) -> bool:

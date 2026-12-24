@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import errno
 import json
 import os
@@ -20,7 +19,11 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine import guards
 from phasesweep.engine import phase as phase_module
 from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
-from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    TrackingSyncRefusedError,
+    TrackingTargetUnavailableError,
+)
 from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import claim_ledger, open_phase_study, validate_ledger
 from phasesweep.engine.paths import (
@@ -38,6 +41,7 @@ from phasesweep.engine.state import (
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
+    LOST_RUN_REASON_PREFIX,
     OVERRIDES_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
@@ -48,7 +52,6 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import (
     OperatorAction,
-    PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
 )
@@ -291,7 +294,7 @@ def test_a_config_without_mlflow_reads_a_trial_its_server_never_answered_for(
 def test_a_result_that_went_with_a_store_given_up_is_trained_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A finished trial no run had read keeps every run waiting while a store without its runs is served; once ``--new-store`` gives its own up, the next run records the trial as interrupted, trains its value again in a fresh directory and keeps the scored trial. A changed reading setting then fails the scored trial for its missing run and never waits for it."""
+    """A finished trial no run had read keeps every run waiting while a store without its runs is served; once ``--new-store`` gives its own up, the next run records the trial as interrupted, trains its value again in a fresh directory and keeps the scored trial. A changed reading setting then fails the scored trial for its missing run, never waits for it, and names the target that trains the missing results."""
     config, _ = remote_mlflow_example(tmp_path, monkeypatch)
     config["storage"] = "auto"
     config["phases"] = config["phases"][:1]
@@ -346,12 +349,10 @@ def test_a_result_that_went_with_a_store_given_up_is_trained_again(
 
     config["metric"]["extractor"]["metric_key"] = "alt"
     edited = Experiment.model_validate(config)
-    with contextlib.suppress(PhaseSweepError):
+    with pytest.raises(NoFeasibleTrialError, match=r"phases\[depth\]\.n_trials=4 runs"):
         run_experiment(edited)
     reread = addressed_phase_study(edited, "depth").get_trials(deepcopy=False)[0]
-    assert reread.user_attrs[FAILURE_REASON_ATTR].endswith(
-        "which held its result, no longer exists"
-    )
+    assert reread.user_attrs[FAILURE_REASON_ATTR].startswith(LOST_RUN_REASON_PREFIX)
 
 
 @pytest.mark.parametrize("requested", ["FINISHED", "FAILED", "KILLED"])

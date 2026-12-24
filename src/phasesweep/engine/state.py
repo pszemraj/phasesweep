@@ -561,6 +561,10 @@ def _unique_trial_outcomes(
     return outcomes
 
 
+#: How the reason of a trial begins whose result went with its MLflow run, so no setting reads it.
+LOST_RUN_REASON_PREFIX = "its result was in MLflow run "
+
+
 def _failure_reason_starts(trial: FrozenTrial | Trial, prefix: str) -> bool:
     """Say whether a trial's recorded failure reason starts with a prefix.
 
