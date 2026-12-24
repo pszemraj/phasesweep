@@ -47,8 +47,7 @@ from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
     _write_artifact_root_binding,
 )
-from phasesweep.engine.errors import StudyFingerprintMismatchError
-from phasesweep.engine.fingerprints import _judge_record, _verify_fingerprint, phase_study_name
+from phasesweep.engine.fingerprints import _judge_record, phase_study_name
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
@@ -440,20 +439,6 @@ def phase_trials(experiment: Experiment, phase_name: str = "p") -> list[optuna.t
     :return list[optuna.trial.FrozenTrial]: Its trials in number order.
     """
     return phase_study(experiment, phase_name).get_trials(deepcopy=False)
-
-
-def fingerprint_refusal(
-    study: optuna.Study, experiment: Experiment
-) -> StudyFingerprintMismatchError:
-    """Return the fingerprint refusal for the experiment's first phase.
-
-    :param optuna.Study study: Study already bound to a phase.
-    :param Experiment experiment: Offered configuration for that phase.
-    :return StudyFingerprintMismatchError: The refusal for the offered fingerprint.
-    """
-    with pytest.raises(StudyFingerprintMismatchError) as caught:
-        _verify_fingerprint(study, experiment, experiment.phases[0], {})
-    return caught.value
 
 
 def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
