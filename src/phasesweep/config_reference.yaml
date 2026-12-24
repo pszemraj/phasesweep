@@ -6,7 +6,7 @@
 # No environment variable sets a key. Those PhaseSweep reads: ../../docs/runtime.md#environment-variables
 # The file is one UTF-8 YAML mapping. An unknown or duplicate key, or a value that breaks a constraint stated here, fails config load with an error naming it.
 # Paths: a relative workdir, journal path or execution.cwd resolves against the config file's directory, after symlinks. A leading ~ expands from HOME.
-# Local extractor and gate paths are relative to the trial directory, nonempty and free of NUL and .. segments. Links out fail only value and digest reads.
+# Local evidence paths are relative to the trial directory, nonempty and free of NUL and .. segments. Scalar and digest reads must stay in that directory.
 # stdout.log and stderr.log are instead the captured streams of the trial's attempts, kept in <phase>/attempts/<attempt-id>/.
 # JSON evidence is parsed strictly: duplicate names or NaN and Infinity tokens invalidate the file. A JSON key is a dotted path of nonempty object keys.
 # YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats.
@@ -26,7 +26,7 @@ experiment: string (required)
 # {config_path}, {overrides} or {overrides_path} carries the trainer input, as override_format says, for example python train.py --config {config_path}.
 # Use {trial_dir} (absolute path), {phase}, {trial_id} (the trial number that opened the directory) and {run_name}. Write {{ and }} for literal braces.
 # Recommended: save checkpoints under {trial_dir} and load the latest at startup, because a rerun reuses the directory when it can.
-# Warning: a rerun that exits 0 without writing a result is scored from what an earlier one wrote. Quoting and reruns: ../../docs/config.md#trainer-contract
+# Warning: a successful retry can score from an earlier attempt's evidence. See ../../docs/runtime.md#interrupted-trials-rerun
 trial_command: string (required)
 
 # ---------- Objective ----------
@@ -59,12 +59,12 @@ metric: object (required)
 # Phases run in declared order, and a failed phase ends the run before later phases start.
 # Which value a trainer key gets, lowest to highest: trainer_config, an inherited value, then the phase's own fixed_overrides, search_space or repeats.key.
 # A key may appear in one of fixed_overrides, search_space and repeats.key only, and no key across them and inherited keys may be a dotted prefix of another.
-# A key two parents each set must be set by the phase itself, in fixed_overrides or repeats.key. A key inherited as a sampled value cannot be searched again.
+# Distinct origins for an inherited key require fixed_overrides or repeats.key. A child cannot search a key it inherits as sampled.
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
 # grid takes no log parameter: list log-spaced values as categorical choices. A float needs a step. The grid size is at most 4096, even with allow_partial_grid.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
-# A search_space of categorical, int and stepped float keys is finite: no sampler draws a configuration twice, and an inherited one comes first.
-# A finite search or fixed configuration takes the result of a trial that any phase of the experiment trained with the same trainer input.
+# A search_space of categorical, int, stepped float and equal-bound float keys is finite. Each configuration is drawn at most once.
+# Finite searches draw an inherited configuration first when it fits. Reuse rules: ../../docs/runtime.md#reuse-the-parents-result
 # Warning: {phase} or {trial_id} in trial_command or trainer_config keeps results within their phase. Name runs by {run_name}, which does not.
 # A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a finite space's size or whole repeat groups only retry failed trainers.
 # See: ../../docs/config.md#phase-composition
@@ -128,7 +128,7 @@ phases: list[object] (required)
         # Sample on a logarithmic scale. It needs low above 0 and no step.
         log: bool = false
 
-        # Positive spacing. high - low must be a whole number of steps in Python's shortest decimal spelling. Unset for continuous sampling.
+        # Positive spacing. high - low must be a whole number of steps in Python's shortest decimal spelling. Unset for a continuous range or one value.
         # grid rounds points to 12 decimals and rejects any that collapse, leave the range or drift off low + i * step.
         step: float | null = null
 
@@ -211,7 +211,7 @@ phases: list[object] (required)
     # Recommended: list one index for a predictable single-GPU experiment, because leases rotate across a larger pool. Avoid devices another workload uses.
     gpu_ids: list[int] | null = null
 
-    # Let a phase run without GPU locks where PhaseSweep would refuse: n_jobs above 1 with no GPU found, or a GPU the driver reports and nvidia-smi does not list.
+    # Allow parallel CPU trials with no GPU found, or unlocked trials when the driver sees GPUs and nvidia-smi discovers none.
     # A CUDA_VISIBLE_DEVICES of "" or -1, from env or the ambient environment, disables CUDA for single_per_trial trainers and needs no opt-in.
     # Warning: true can let trainers see every GPU without host locks.
     allow_no_gpu_isolation: bool = false
@@ -240,7 +240,7 @@ phases: list[object] (required)
     # A phase with no work left is never stopped by it.
     timeout_seconds_per_phase: float | null = null
 
-    # Accept a feasible winner from fewer than n_trials attempts when a phase or run deadline leaves the phase incomplete, and persist that decision.
+    # Save a partial winner at a phase or run deadline. A single configuration borrowed from another phase cannot qualify on its own.
     # false fails the run as a timeout. Replaying a stored partial result also needs it true.
     allow_incomplete_on_timeout: bool = false
 
@@ -423,7 +423,7 @@ observe: list[object] = []
 # See: ../../docs/mlflow.md for run ownership, result delivery and sync-tracking.
 mlflow: object | null = null
   # MLflow tracking server: an http or https URL, databricks, or databricks://profile. Local file and sqlite URIs are rejected.
-  # An http URL is checked and normalized as metric.extractor.base_url (wandb) is. A databricks profile with whitespace or a path is rejected.
+  # HTTP(S) URLs normalize as metric.extractor.base_url (wandb) does. A Databricks profile rejects whitespace, a path, credentials, a query or a fragment.
   # The normalized value goes to the MLflow client and to the trainer as MLFLOW_TRACKING_URI. Put credentials in environment variables, not the URI.
   tracking_uri: string (required)
 
@@ -458,7 +458,7 @@ mlflow: object | null = null
 # Explicit trainer environment values, as YAML strings. A name must be nonempty and free of = and NUL, and a value free of NUL.
 # The per-attempt PHASESWEEP_* names, listed in ../../docs/config.md#trainer-contract, fail config load.
 # See: mlflow and metric.extractor.entity (wandb) for the tracking variables it may set.
-# Warning: config.snapshot.yaml and the ledger store env in plain text. Export secrets and list their names in execution.passthrough_env.
+# Warning: config.snapshot.yaml stores env in plain text. So does the ledger for tracked values. Export secrets via execution.passthrough_env.
 # Recommended: set cache variables such as HF_HOME and TORCH_HOME here when the trainer needs them. PhaseSweep does not provision trainer caches.
 env: map[string, string] = {}
 
@@ -566,7 +566,7 @@ LogRegexExtractor:
 
   # Select by position (first or last) or value (min or max, first match on ties).
   # min and max fail the read on any non-finite match, selected or not, unless a later attempt printed others.
-  # In stdout.log and stderr.log it selects over all attempts of a resumed trial, oldest first.
+  # Captured streams are read oldest attempt first, skipping any unterminated final line of an earlier stream.
   # Warning: that includes attempts from before you corrected the trainer's metric. A new experiment name trains everything again.
   select: "last" | "first" | "min" | "max" = "last"
 
