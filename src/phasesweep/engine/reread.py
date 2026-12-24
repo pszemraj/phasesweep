@@ -1004,6 +1004,30 @@ def _best_fit(
     )
 
 
+def _kept_retry(
+    phase: Phase,
+    trials: Sequence[optuna.trial.FrozenTrial],
+    positions: Mapping[int, int],
+    pool: Sequence[_Candidate],
+) -> Slot | None:
+    """Return the slot of the first failed draw that a kept attempt can retry.
+
+    :param Phase phase: The phase.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :param Mapping[int, int] positions: Their draw positions, by trial number.
+    :param Sequence[_Candidate] pool: The kept attempts to choose from.
+    :return Slot | None: The slot, or ``None`` when no attempt stands for a failed draw.
+    """
+    return next(
+        (
+            Slot(failed)
+            for failed in _failed_draws(trials)
+            if any(kept.fills_draw(phase, failed.params, positions[failed.number]) for kept in pool)
+        ),
+        None,
+    )
+
+
 def walk(
     experiment: Experiment,
     phase: Phase,
@@ -1063,25 +1087,28 @@ def walk(
         if (
             replay is None
             and slot.waiting is None
-            and draws_whole_groups(phase)
             and (slot.rerun is None or not _trial_interrupted(slot.rerun))
         ):
             # Kept draws come before kept retries, as they were first tried, and both before a
-            # launch, which would end the walk or give a kept retry's slot to a new group.
+            # launch, which would end the walk or give a kept retry's slot to a new group. A value
+            # that crashed in every attempt is retried first, so it would take each slot from
+            # another value's retry that holds a result.
+            groups = draws_whole_groups(phase)
             drawn = max(positions.values(), default=-1)
-            if _undrawn_cells(phase, trials) and any(kept.position > drawn for kept in pool):
+            if (
+                groups
+                and _undrawn_cells(phase, trials)
+                and any(kept.position > drawn for kept in pool)
+            ):
                 slot = Slot(None)
-            else:
-                retried = (
-                    Slot(failed)
-                    for failed in _failed_draws(trials)
-                    if any(
-                        kept.terminal
-                        and kept.fills_draw(phase, failed.params, positions[failed.number])
-                        for kept in pool
-                    )
+            elif groups or slot.rerun is not None:
+                finished = [kept for kept in pool if kept.measured]
+                ended = [kept for kept in pool if kept.terminal] if groups else []
+                slot = (
+                    _kept_retry(phase, trials, positions, finished)
+                    or _kept_retry(phase, trials, positions, ended)
+                    or slot
                 )
-                slot = next(retried, slot)
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
             at = positions[slot.rerun.number]

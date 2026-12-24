@@ -546,3 +546,19 @@ def test_a_dry_run_leaves_open_a_launch_that_a_kept_retry_can_replace(
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(bounded)
     assert _launched(launches) == before
+
+
+def test_a_kept_retry_with_a_result_takes_its_slot_before_a_value_that_always_crashes(
+    tmp_path: Path,
+) -> None:
+    """The gate failed x=3 twice, and the retry rewrote the file of the first try, so only the retry's result is left once the gate goes. x=1 crashed both times and is retried first, so counting slots by that order alone gave it both and published x=2."""
+    trainer, launches = _trainer(tmp_path, "1 0 0", always=True)
+    gate: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "min": 0.5}
+    gated = _experiment(tmp_path, trainer, "grid", 5, gates=[gate])
+    assert run_experiment(gated)["p"].params == {"x": 2}
+    before = _launched(launches)
+    assert sorted(before) == ["1 0 0", "1 0 0", "2 0 0", "3 0 0", "3 0 0"]
+
+    assert run_experiment(_experiment(tmp_path, trainer, "grid", 5))["p"].params == {"x": 3}
+
+    assert _launched(launches) == before
