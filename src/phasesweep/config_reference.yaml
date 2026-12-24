@@ -63,7 +63,8 @@ metric: object (required)
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
 # grid takes no log parameter: list log-spaced values as categorical choices. A float needs a step. The grid size is at most 4096, even with allow_partial_grid.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
-# A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a grid's size or whole repeat groups only retry trainers that fail.
+# A search_space of categorical, int and stepped float keys is finite: no sampler draws a configuration twice, and an inherited one comes first.
+# A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a finite space's size or whole repeat groups only retry failed trainers.
 # See: ../../docs/config.md#phase-composition
 
 # Ordered list of phase objects, at least one. Preview the plan and its warnings with run --dry-run. See ../../docs/runtime.md#validate-and-preview
@@ -90,7 +91,7 @@ phases: list[object] (required)
     # Earlier phases whose winners' effective overrides, their inherited, fixed and sampled keys, become fixed inputs here. Nothing is inherited unless listed.
     # Only phases declared before this one can be listed. trainer_config is not inherited, and an inherited value keeps the phase that produced it as its origin.
     # Warning: only override values are inherited, never weights or checkpoints. Load a checkpoint explicitly through trainer_config or fixed_overrides.
-    # Only a grid reuses a parent's result, never with {phase} or {trial_id} in trial_command or trainer_config.
+    # Only a finite search_space reuses a parent's result, never with {phase} or {trial_id} in trial_command or trainer_config.
     inherits: list[string] = []
 
     # Fixed trainer-defined values for every trial of the phase, keyed by dotted paths of nonempty A-Z a-z 0-9 _ - segments, for example optimizer.lr.
@@ -166,7 +167,6 @@ phases: list[object] (required)
       # Optuna strategy. tpe fits a surrogate model after its random startup trials, random samples independently, grid shuffles configurations, and cmaes runs CMA-ES.
       # Requires: cmaes only with float and int parameters, and the cmaes package.
       # Warning: cmaes ignores feasibility, so it can keep sampling where metric bounds or constraints fail.
-      # Warning: random draws are independent and with replacement, seeded or not, so a value can repeat or never be drawn. Use grid to cover every value.
       # See: ../../docs/runtime.md#interrupted-trials-rerun for draw positions and reproducibility.
       type: "tpe" | "random" | "grid" | "cmaes" = "tpe"
 
@@ -179,7 +179,7 @@ phases: list[object] (required)
       # Only used when: sampler.type is tpe. Any other type must leave it at 10, or config load fails.
       n_startup_trials: int = 10
 
-    # Allow n_trials below the grid size. An inherited configuration runs first, and the sampler seed picks the other points.
+    # Allow n_trials below the grid size. The sampler seed picks the points after an inherited one.
     # Only used when: sampler.type is grid. true with any other type fails config load.
     allow_partial_grid: bool = false
 
