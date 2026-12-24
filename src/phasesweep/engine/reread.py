@@ -1959,12 +1959,6 @@ def launch_batch(
     pool = kept_attempts(experiment, phase, study, others, lending)
     if not pool:
         return remaining
-    if draws_adaptively(phase):
-        # A worker can sample before its peer records its parameters, or after it finishes.
-        # Neither draw is predictable. Check each one while it could take a saved result.
-        held = {configuration_id(phase.search_space, row.params) for row in trials}
-        if any(not kept.unasked and kept.draw not in held for kept in pool):
-            return min(1, remaining)
     mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
     launches = 0
     for step in walk(
@@ -1979,4 +1973,15 @@ def launch_batch(
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    return remaining
+    if not draws_adaptively(phase) or all(kept.unasked for kept in pool):
+        return remaining
+    # The draws that start together see each other running, and which ones follow depends on their
+    # results. One that a kept attempt or another phase's result fills waits for the next batch.
+    mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
+    held = {kept.draw for kept in pool}
+    for launches in range(min(phase.n_jobs, remaining)):
+        trial = mirror.ask()
+        _suggest_all(trial, phase)
+        if configuration_id(phase.search_space, trial.params) in held:
+            return max(1, launches)
+    return min(phase.n_jobs, remaining)

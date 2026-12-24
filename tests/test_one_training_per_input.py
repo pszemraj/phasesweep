@@ -653,27 +653,38 @@ def test_tpe_uses_the_same_draw_after_taking_finished_trials(tmp_path: Path) -> 
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("persistent", [True, False], ids=["seeded-journal", "unseeded-memory"])
-def test_parallel_tpe_checks_for_a_take_after_a_trial_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
+def test_a_parallel_tpe_keeps_its_workers_while_a_saved_result_stays_undrawn(
+    tmp_path: Path,
 ) -> None:
-    """A parallel adaptive phase can take a saved result once a new measurement points to it."""
-    if not persistent:
-        monkeypatch.setattr(optuna_ops, "getrandbits", lambda _: 0)
-    # With seed 0, q draws 28 first, then 13 while 28 is running or 35 after it measures.
-    search = _part(
-        40,
-        2,
-        sampler={"type": "tpe", "seed": 0 if persistent else None, "n_startup_trials": 1},
-        n_jobs=2,
-        allow_no_gpu_isolation=True,
+    """A phase that may still draw what another trained launches as many trials at once as ``n_jobs`` allows."""
+    # Each of the search's trainers waits for a second one, so one at a time never meets.
+    write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, os, time
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        for name in ("x", "y", "z", "seed"):
+            ap.add_argument("--" + name, type=float)
+        args = ap.parse_args()
+        here = Path({str(tmp_path)!r})
+        if args.x != 35:
+            (here / f"alive-{{os.getpid()}}").touch()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (here / "met").exists():
+                if len(list(here.glob("alive-*"))) > 1:
+                    (here / "met").touch()
+                time.sleep(0.01)
+            (here / f"alive-{{os.getpid()}}").unlink()
+        Path(args.out).write_text(json.dumps({{"loss": args.x}}))
+        """,
     )
-    _trainer(tmp_path)
-    experiment = _experiment(tmp_path, Step([_p(35), search], 2), persistent=persistent)
+    search = _part(40, 4, n_jobs=2, allow_no_gpu_isolation=True)
 
-    run_experiment(experiment)
+    run_experiment(_experiment(tmp_path, Step([_p(35), search], 5)))
 
-    assert [json.loads(line)[0] for line in _launched(tmp_path)] == [35.0, 28.0]
+    assert (tmp_path / "met").exists()
 
 
 @pytest.mark.integration
