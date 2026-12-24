@@ -949,6 +949,18 @@ def walk(
     retrying = {kept.draw for kept in pool if not kept.terminal}
     replayed = cells is not None and len(ran) + cells - len(set(ran) - retrying) <= phase.n_trials
     keep_crashes = replayed or draws_whole_groups(phase)
+    # Whole groups are sized after charging the retries the same search already spent.
+    # A corrected metric can score the first attempt as well as its replacement.
+    grouped_retries = {
+        kept.draw
+        for kept in pool
+        if draws_whole_groups(phase)
+        and len(ran) <= phase.n_trials
+        and not kept.lent
+        and kept.terminal
+        and RERUN_OF_ATTR in kept.owner.trial.user_attrs
+        and _same_search(mirror, kept.owner.study)
+    }
     by_result = retries_failures(phase)
     launching: set[int] = set()
     while pool:
@@ -961,15 +973,20 @@ def walk(
             # A retry from another search takes only a trial that the draws to come leave, so that
             # values added since then are tried.
             undrawn = _undrawn_cells(phase, trials)
-            failed = {
+            prior = {
                 configuration_id(phase.search_space, row.params): row
                 for row in standing_repeat_attempts(trials)
-                if _trial_run_state(row) == "FAIL"
             }
             for kept in candidates:
+                source = prior.get(kept.draw)
+                if source is None or not kept.terminal:
+                    continue
                 fits_now = left > undrawn or _same_search(mirror, kept.owner.study)
-                if kept.terminal and kept.draw in failed and fits_now:
-                    retry = Slot(failed[kept.draw])
+                if fits_now and (
+                    _trial_run_state(source) == "FAIL"
+                    or (not kept.lent and kept.draw in grouped_retries)
+                ):
+                    retry = Slot(source)
                     break
             # Kept draws come before kept retries, as they were first tried, and both before a
             # launch, which would end the walk or give a kept retry's slot to a new group.
@@ -1037,9 +1054,12 @@ def walk(
                     )
                 )
             continue
-        # A crash can spend its own trial before a retry. Finished measurements compete for
-        # one slot even when the target could hold every attempt.
-        if not keep_crashes or fits[0].measured or any(kept.lent for kept in fits):
+        # Place the original member before its kept retries. Each has its own budget slot
+        # but only the last one that measures counts toward the group.
+        own = [kept for kept in fits if not kept.lent]
+        if fits[0].draw in grouped_retries and len(own) > 1:
+            fits = own[:1]
+        elif not keep_crashes or fits[0].measured or len(own) != len(fits):
             fits = _by_fit(fits, by_result=by_result)
         match, content = _read_one(fits, read)
         if slot.waiting is not None:
@@ -1077,8 +1097,7 @@ def walk(
             _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
             mirror.add_trial(row)
-        # A finished attempt speaks for its draw, so the draw's others neither spend a trial nor
-        # stand in for a retry.
+        # Remove the other measurements competing for this slot.
         for taken in fits if match.measured else (match,):
             pool.remove(taken)
         held.add(match.draw)

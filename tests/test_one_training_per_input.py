@@ -759,6 +759,35 @@ def test_a_metric_change_keeps_the_successful_retry(tmp_path: Path, search: str)
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("continuous", [False, True])
+def test_changing_the_metric_preserves_spent_repeat_slots(
+    tmp_path: Path, continuous: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two successful retries spend a whole group's budget even when the first attempts also have the new metric."""
+    caplog.set_level(logging.INFO)
+    _, log = write_launching_trainer(
+        tmp_path,
+        """
+        metrics = {"loss2": 0} if launch <= 2 else {"loss": launch, "loss2": launch}
+        out.write_text(json.dumps(metrics))
+        """,
+    )
+    phase = _grid("p", "x", 1, 2, 3, 4, seeds=[1, 2], sampler={"type": "random", "seed": 0})
+    if continuous:
+        phase["search_space"] = {"x": {"type": "float", "low": 0.0, "high": 1.0}}
+    for target, launches in ((4, 4), (5, 1), (6, 1)):
+        phase["n_trials"] = target
+        run_experiment(_experiment(tmp_path, Step([phase], launches)))
+    assert len(log.read_text().splitlines()) == 6
+
+    edited = _experiment(tmp_path, Step([phase], 0, key="loss2"))
+    assert _counted(edited, caplog) == (0, 0)
+    assert run_experiment(edited)["p"].metric == 3.5
+    assert run_experiment(edited)["p"].metric == 3.5
+    assert len(log.read_text().splitlines()) == 6
+
+
+@pytest.mark.integration
 def test_values_added_to_a_phase_stopped_at_a_refused_result_leave_it_alone(
     tmp_path: Path,
 ) -> None:
