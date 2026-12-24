@@ -190,6 +190,29 @@ def test_terminal_cleanup_failure_precedes_the_cancellation_marker(tmp_path: Pat
     assert app.status(handle.run_id)["run"]["failure"] == specific
 
 
+def test_cancel_requires_a_live_runner_to_exit_before_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recovery refuses a live runner, so a failed cancellation identifies it first."""
+    config, app, registry, store = side_effect_app(tmp_path)
+    handle = make_run_handle(
+        run_id="srv-still-live",
+        experiment_id="srv",
+        config_sha256=registry.get("srv").config_sha256,
+        config_path=str(config),
+        allow_cancel=True,
+    )
+    store.create(handle)
+    monkeypatch.setattr("phasesweep.mcp.tools.kill_stale_group", lambda *args, **kwargs: False)
+
+    cancelled = call_mcp_tool(app, "cancel_run", {"run_id": handle.run_id})
+
+    assert cancelled.isError
+    message = cancelled.content[0].text
+    assert f"runner PID {handle.pid}" in message
+    assert message.index("after it exits") < message.index("recover-run")
+
+
 def test_a_cancel_that_leaves_recovery_names_the_operators_step(tmp_path: Path) -> None:
     """A run with confirmed cleanup and unfinished results gives a usable recovery step."""
     config, app, _registry, store = side_effect_app(tmp_path)

@@ -1276,8 +1276,9 @@ class PhaseSweepMCP:
                         failure = cleanup_uncertain_payload(handle.run_id)
                         if observation.runner_awaiting_terminal_status:
                             failure["remediation"] = (
-                                "Cancellation could not stop the runner. Ask the user to "
-                                f"{recover_run_step(handle.run_id)}."
+                                f"Cancellation could not stop runner PID {identity.pid}. "
+                                "Ask the user to check the runner where it started and, "
+                                f"after it exits, {recover_run_step(handle.run_id)}."
                             )
                     if observation.terminal_status is None:
                         self._runs.mark_cleanup_uncertain(handle, failure=failure)
