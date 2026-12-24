@@ -136,7 +136,13 @@ When an MCP run writes a generation, both use the same ID. A replay of a matchin
 
 A runner stopped by a shutdown signal reads `state: cancelled` with code `cancelled`. Its remediation names the signal. A SIGTERM can come from `cancel_run`, a logout, a host shutdown or a kill, and none of them leaves a record of its own.
 
-A phase that ends without a trial inside every metric bound and constraint, or whose only such trial was [taken from another phase](runtime.md#reuse-the-parents-result) while no trainer it launched finished, fails with one of three codes, read from its recorded trials. `trials_failed` means a trial counted `FAIL`, because its trainer exited nonzero, its objective could not be extracted, its metric was not finite or it failed a gate, or a failure streak that included one aborted the phase. `trials_infeasible` means the trainer ran but only `INFEASIBLE` trials kept the phase from a winner, either at the end of the phase or in the streak that aborted it. `replay_without_feasible_trial` means the phase's recorded trials already met `n_trials`, so the run launched no trial, and the phase trained no feasible one. No payload carries a trial's own failure reason. The log of the run that launched the trials gives them, and `phasesweep status CONFIG --trials` shows them all, which a run that launched no trial names instead. A deadline that leaves no feasible trial reports `timeout` instead.
+If a phase cannot select a [winner from its own or reused trials](runtime.md#reuse-the-parents-result), check the failure code.
+
+- `trials_failed` means a failed trial contributed to the refusal or the streak that stopped the phase. Causes include a trainer crash, a missing or non-finite metric and a failed gate.
+- `trials_infeasible` means bound violations alone prevented selection or tripped the failure limit.
+- `replay_without_feasible_trial` means recorded trials already met the target and replay found no winner.
+
+A deadline that leaves no eligible result reports `timeout`. For individual trial reasons, read the launching run's log or use `phasesweep status CONFIG --trials` on the host.
 
 The path-free `remediation` says what happened. It gives a step to relay only when one step is right in every case; other failures often name the run's log. `retryable` is true only when launching again with the same arguments can succeed, which includes a phase or run timeout in which a trial finished, since every run starts with a fresh one. For details such as the affected trainer program, tracked environment values or file paths, read the runner log as the operator; a refusal ends it with the message the CLI prints for the same error, and with its `fix:` line if the error has one. The [failure types](../src/phasesweep/mcp/failures.py) also define the complete set of codes in the tool output schemas.
 
