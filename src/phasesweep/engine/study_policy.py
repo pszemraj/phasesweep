@@ -33,7 +33,11 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
 )
 from phasesweep.engine.grid_order import recorded_search_space
-from phasesweep.engine.launch_environment import _launch_preflight, _validate_environment_cohort
+from phasesweep.engine.launch_environment import (
+    _launch_preflight,
+    _trainer_finished,
+    _validate_environment_cohort,
+)
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
     _counted_outcome,
@@ -1017,6 +1021,49 @@ def _corrected_bound(one: bool) -> str:
     return f"corrected bound judges {'it' if one else 'them'} again without retraining."
 
 
+def _ending_trials(
+    experiment: Experiment, study: optuna.Study, abort: Mapping[str, object] | None
+) -> list[optuna.trial.FrozenTrial]:
+    """Return the trials whose outcomes stopped a phase or left it without a winner.
+
+    :param Experiment experiment: Config whose bounds the streak is replayed under.
+    :param optuna.Study study: The phase's study.
+    :param Mapping[str, object] | None abort: The standing abort, or ``None`` when the phase
+        reached its target.
+    :return list[optuna.trial.FrozenTrial]: The failure streak, or every finished trial at the
+        target; none for a phase stopped on an error, which no trial's outcome explains.
+    """
+    finished = _finished_trials(study.get_trials(deepcopy=False))
+    if abort is None:
+        return finished
+    if _tripped_streak(abort) is None:
+        return []
+    streak = _load_phase_policy_state(study, experiment).streak
+    return [trial for trial in finished if trial.number in streak]
+
+
+def _unread_results(ended: Sequence[optuna.trial.FrozenTrial]) -> str:
+    """Say that trainers finished whose results the settings may have misread.
+
+    The recorded failure does not say whether the settings are wrong (a mistyped key) or the result
+    is (a gate it misses, a NaN). Reading again costs no training in either case, while a raised
+    ``n_trials`` trains trials that wrong settings fail too.
+
+    :param Sequence[optuna.trial.FrozenTrial] ended: The trials that ended the phase
+        (:func:`_ending_trials`), one of which failed after its trainer finished.
+    :return str: The sentence.
+    """
+    finished = sum(map(_trainer_finished, ended))
+    if finished < len(ended):
+        trainers = f"{finished} of {len(ended)} trainers"
+    else:
+        trainers = "The trainer" if finished == 1 else f"All {finished} trainers"
+    return (
+        f"{trainers} finished; corrected metric, constraint or gate settings read "
+        f"{'its result' if finished == 1 else 'their results'} again without retraining."
+    )
+
+
 def with_next_launch(
     text: str,
     experiment: Experiment,
@@ -1050,6 +1097,13 @@ def with_next_launch(
     trials = study.get_trials(deepcopy=False)
     raised = _raised_target(phase, trials, abort)
     if raised is not None:
+        ended = _ending_trials(experiment, study, abort)
+        failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
+        if any(map(_trainer_finished, failed)):
+            text = f"{text} {_unread_results(ended)}"
+            # A trainer that crashed left no result to read, so its configuration needs the raise.
+            if not raised.covers or all(map(_trainer_finished, ended)):
+                return text
         key = f"phases[{phase.name}].n_trials"
         if raised.covers:
             return f"{text} {key}={raised.n_trials} runs every missing result."

@@ -40,7 +40,7 @@ def _write_result_trainer(directory: Path, *, keys: list[str]) -> Path:
 def test_a_phase_stopped_on_unreadable_objectives_runs_again_after_either_correction(
     tmp_path: Path,
 ) -> None:
-    """A corrected extractor key reads the finished trials again at the same target, and a trainer that now writes the key runs at the target the text names."""
+    """A corrected extractor key reads the finished trials again at the same target, and a trainer that now writes the key runs at a raised one."""
     trainer = _write_result_trainer(tmp_path, keys=["loss"])
 
     def experiment(name: str, key: str, n_trials: int) -> Experiment:
@@ -61,7 +61,7 @@ def test_a_phase_stopped_on_unreadable_objectives_runs_again_after_either_correc
         )
 
     wrong = experiment("t", "lossz", 4)
-    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials is at least 5\.$"):
+    with pytest.raises(NoFeasibleTrialError, match=r"All 2 trainers finished; corrected metric"):
         run_experiment(wrong)
 
     def states_of(config: Experiment) -> list[str]:
