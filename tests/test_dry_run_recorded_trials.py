@@ -10,7 +10,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -36,10 +36,14 @@ from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
     count_launches,
+    invoke_cli,
+    invoke_cli_boundary,
+    json_key_metric,
     make_experiment,
     parent_child_experiment,
     phase_study,
     phase_trials,
+    write_experiment_config,
     write_flaky_trainer,
     write_xy_trainer,
 )
@@ -207,6 +211,56 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
     assert count_launches(launches) - before == launched
     assert most is not None
     assert launched <= most <= 3
+
+
+@pytest.mark.integration
+def test_the_dry_run_plans_the_launches_ahead_of_a_phase_that_ended_without_a_winner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every trial of ``y`` failed. With a value added to ``x``, the dry run plans the launch that adds it, then ends in the error and status of the run. With none added, it gives the error alone. A phase that inherits ``x`` may get another study, so its recorded failure ends no plan."""
+    trainer, launches = write_xy_trainer(tmp_path, fail_y=5)
+
+    def command(*xs: int, inherits: tuple[str, ...] = ()) -> list[str]:
+        """Write the config with a grid over ``xs`` before the failing phase."""
+        x, y = (
+            Phase(
+                name=name,
+                n_trials=len(values),
+                gpu_policy="none",
+                inherits=list(parents),
+                sampler=Sampler(type="grid"),
+                search_space={name: CategoricalParam(type="categorical", choices=values)},
+            )
+            for name, values, parents in (("x", list(xs), ()), ("y", [5], inherits))
+        )
+        experiment = make_experiment(
+            persistent=tmp_path / "-".join(inherits or ("root",)),
+            trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
+            metric=json_key_metric("loss"),
+            phases=[x, y],
+        )
+        return ["run", str(write_experiment_config(tmp_path / "e.yaml", experiment))]
+
+    def error(argv: list[str]) -> tuple[str, str]:
+        """Run a command that exits 1 and return its stdout and the error that ends its stderr."""
+        assert invoke_cli_boundary(argv, monkeypatch) == 1
+        out, err = capsys.readouterr()
+        return out, err[err.index("phasesweep: ") :].split("\nlog:")[0].strip()
+
+    _, refusal = error(command(1, 2))
+    assert error([*command(1, 2), "--dry-run"]) == ("", refusal)
+
+    planned, dry = error([*command(1, 2, 3), "--dry-run"])
+    assert "    x  would launch 1 trial (2 already finished)" in planned
+    assert "  total  would launch 1 trial across 1 phase\n" in planned
+    before = count_launches(launches)
+    _, live = error(command(1, 2, 3))
+    assert dry == live == refusal
+    assert count_launches(launches) == before + 1
+
+    error(command(1, 2, inherits=("x",)))
+    planned = invoke_cli([*command(1, 2, 3, inherits=("x",)), "--dry-run"]).output
+    assert "    y  launch count unresolved until 'x' selects x" in planned
 
 
 def _add_pending_evidence(experiment: Experiment, phase: str) -> None:

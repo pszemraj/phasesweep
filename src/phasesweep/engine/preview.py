@@ -199,23 +199,26 @@ def check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None:
 def place_held_warnings(
     hold: WarningHold, outlooks: Sequence[PhaseOutlook], unplaced: list[str]
 ) -> None:
-    """Put each warning the preview logged in the plan once, under its phase when it has one.
+    """Move each warning the preview logged into the plan once, under its phase when it has one.
 
-    A phase warning goes under its own phase, any other to the plan's warnings.
+    A phase warning goes under its own phase, any other to the plan's warnings. One of a phase that a refusal keeps out of the plan stays held, to be printed with the refusal.
 
     :param WarningHold hold: The WARNING records the preview logged.
     :param Sequence[PhaseOutlook] outlooks: The plan's entries, one per phase.
     :param list[str] unplaced: Receives the warnings that belong to no phase.
     """
     entries = {item.name: item.warnings for item in outlooks}
-    for record in hold.held:
+    for record in hold.held[:]:
         message = record.msg
         if isinstance(message, PhaseWarning):
-            warnings, text = entries.get(message.phase, unplaced), message.body
+            if message.phase not in entries:
+                continue
+            warnings, text = entries[message.phase], message.body
         else:
             warnings, text = unplaced, record.getMessage()
         if text not in warnings:
             warnings.append(text)
+        hold.held.remove(record)
 
 
 def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:

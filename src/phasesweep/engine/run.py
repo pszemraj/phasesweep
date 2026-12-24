@@ -641,6 +641,7 @@ def _run_experiment_inner(
     recorded: RecordedStudies | None = None
     previews: list[PhasePreview] = []
     outlooks: list[PhaseOutlook] = []
+    refusal: PhaseSweepError | None = None
 
     if dry_run:
         busy = locking_ops.preview_busy(experiment, counts=True)
@@ -692,16 +693,24 @@ def _run_experiment_inner(
         if ledger is None:
             assert recorded is not None
             outlooks.append(PhaseOutlook(phase.name))
-            previews.append(
-                _preview_phase(
-                    experiment,
-                    phase,
-                    inherited,
-                    recorded,
-                    outlooks[-1],
-                    reached=not any(preview.stops for preview in previews),
+            try:
+                previews.append(
+                    _preview_phase(
+                        experiment,
+                        phase,
+                        inherited,
+                        recorded,
+                        outlooks[-1],
+                        reached=not any(preview.stops for preview in previews),
+                    )
                 )
-            )
+            except PhaseSweepError as exc:
+                if all(preview.launches == 0 for preview in previews):
+                    raise
+                # The run launches the phases above, so the plan shows them before this error.
+                refusal = exc
+                outlooks.pop()
+                break
             winner = previews[-1].winner
         else:
             assert generation is not None
@@ -733,6 +742,8 @@ def _run_experiment_inner(
             place_held_warnings(hold, outlooks, dry_warnings)
         outlook = DryRunOutlook(outlooks, dry_warnings, _dry_run_total_line(previews))
         report.info(PlanReport(experiment, "run --dry-run", outlook))
+        if refusal is not None:
+            raise refusal
         return winners
 
     if not generation.claimed:
