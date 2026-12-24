@@ -32,6 +32,7 @@ from phasesweep.engine.attempts import (
     _settle_waiting,
     _trial_attempt,
     artifact_gate_verdicts,
+    lost_mlflow_run,
     read_finished_attempt,
     uncopied_value_files,
 )
@@ -1287,16 +1288,27 @@ def _evidence_reader(
             launched = producing[record.generation_id]
             if isinstance(launched, WinnerIntegrityError):
                 raise ValueError(str(launched))
+            history = directory_history(
+                launches,
+                record.trial_dir,
+                candidate.owner.rows,
+                trial,
+                attempts,
+                attempt_id=record.attempt_id,
+                baseline=baseline,
+            )
+            lost = lost_mlflow_run(
+                history,
+                record,
+                record.generation_id,
+                reading=experiment,
+                gates=phase.gates,
+                current=experiment,
+            )
+            if lost is not None:
+                raise ValueError(f"MLflow run {lost}, which held its result, no longer exists")
             result = read_finished_attempt(
-                directory_history(
-                    launches,
-                    record.trial_dir,
-                    candidate.owner.rows,
-                    trial,
-                    attempts,
-                    attempt_id=record.attempt_id,
-                    baseline=baseline,
-                ),
+                history,
                 physical,
                 record,
                 producing=launched,

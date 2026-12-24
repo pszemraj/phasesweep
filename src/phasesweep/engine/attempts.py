@@ -1339,12 +1339,13 @@ def _stale_trial_settlement(
     )
 
 
-def _lost_mlflow_run(
+def lost_mlflow_run(
     history: DirectoryHistory,
     record: _AttemptRecord,
-    finished: _FinishedTraining,
+    generation_id: str,
     *,
-    producing: Experiment,
+    reading: Experiment,
+    gates: list[Gate],
     current: Experiment,
 ) -> str | None:
     """Name an MLflow run a finished attempt's result needs and the study's own store lacks.
@@ -1354,9 +1355,10 @@ def _lost_mlflow_run(
 
     :param DirectoryHistory history: Physical launches of the directory the attempt trained in.
     :param _AttemptRecord record: The attempt.
-    :param _FinishedTraining finished: Its finished training.
-    :param Experiment producing: The configuration that launched the attempt.
-    :param Experiment current: The recovering invocation's configuration.
+    :param str generation_id: The generation that launched it.
+    :param Experiment reading: The configuration whose evidence is wanted.
+    :param list[Gate] gates: The gates that evidence has to pass.
+    :param Experiment current: This invocation's configuration.
     :raises TrackingTargetUnavailableError: The target check refused the store or got no answer.
     :return str | None: The run ID, or ``None`` when the result can still be read, needs no MLflow
         run, or ``current`` names no MLflow target to ask.
@@ -1365,8 +1367,7 @@ def _lost_mlflow_run(
     from phasesweep.evidence.mlflow import compile_query
     from phasesweep.tracking.session import gone_runs
 
-    phase = producing.phase(record.phase_name)
-    if current.mlflow is None or compile_query(producing, phase.gates) is None:
+    if current.mlflow is None or compile_query(reading, gates) is None:
         return None
     environment = _environment_identity(
         current, current.phases[0].name, require_wandb_online=False
@@ -1374,8 +1375,8 @@ def _lost_mlflow_run(
     try:
         gone = gone_runs(
             current,
-            [*history.earlier, (finished.generation_id, record.attempt_id)],
-            generation_id=finished.generation_id,
+            [*history.earlier, (generation_id, record.attempt_id)],
+            generation_id=generation_id,
             environment=environment,
             deadline=None,
         )
@@ -1471,7 +1472,14 @@ def _recover_completed_trial(
     result = TrialResult(None, {}, 0, finished.trainer_duration)
     verdict: ResultVerdict | None = None
     try:
-        lost = _lost_mlflow_run(history, record, finished, producing=experiment, current=current)
+        lost = lost_mlflow_run(
+            history,
+            record,
+            finished.generation_id,
+            reading=experiment,
+            gates=phase.gates,
+            current=current,
+        )
         if lost is None:
             result = read_finished_attempt(
                 history,

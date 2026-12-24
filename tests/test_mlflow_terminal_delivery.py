@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -34,6 +35,7 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
     DURATION_ATTR,
+    FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
     OVERRIDES_ATTR,
     RERUN_OF_ATTR,
@@ -45,6 +47,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import (
     OperatorAction,
+    PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
 )
@@ -232,7 +235,7 @@ def test_an_outage_between_two_trials_stops_the_phase_and_spends_no_value(
 def test_a_result_that_went_with_a_store_given_up_is_trained_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A finished trial no run had read keeps every run waiting while a store without its runs is served; once ``--new-store`` gives its own up, the next run records the trial as interrupted, trains its value again in a fresh directory and keeps the scored trial."""
+    """A finished trial no run had read keeps every run waiting while a store without its runs is served; once ``--new-store`` gives its own up, the next run records the trial as interrupted, trains its value again in a fresh directory and keeps the scored trial. A changed reading setting then fails the scored trial for its missing run and never waits for it."""
     config, _ = remote_mlflow_example(tmp_path, monkeypatch)
     config["storage"] = "auto"
     config["phases"] = config["phases"][:1]
@@ -284,6 +287,17 @@ def test_a_result_that_went_with_a_store_given_up_is_trained_again(
     assert rerun.user_attrs[RERUN_OF_ATTR] == unread.number
     assert rerun.user_attrs[TRIAL_DIR_ATTR] != unread.user_attrs[TRIAL_DIR_ATTR]
     assert publication.delivery_counts(experiment).pending == 0
+
+    config["metric"]["extractor"]["metric_key"] = "alt"
+    captures.clear()
+    edited = Experiment.model_validate(config)
+    with contextlib.suppress(PhaseSweepError):
+        run_experiment(edited)
+    reread = addressed_phase_study(edited, "depth").get_trials(deepcopy=False)[0]
+    assert reread.user_attrs[FAILURE_REASON_ATTR].endswith(
+        "which held its result, no longer exists"
+    )
+    assert not lost.intersection(captures)
 
 
 @pytest.mark.parametrize("requested", ["FINISHED", "FAILED", "KILLED"])

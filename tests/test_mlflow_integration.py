@@ -984,10 +984,9 @@ def test_a_restart_on_the_same_port_with_another_store_preserves_finished_trials
                 run_experiment(topup)
             assert refused.value.remediation == _NEW_STORE_STEP
         assert empty.create_experiment(name) == experiment_id
-        with pytest.raises(
-            TrackingTargetUnavailableError, match="does not hold a run this trial logged to"
-        ):
+        with pytest.raises(TrackingTargetUnavailableError, match=_LOST_RUN) as refused:
             run_experiment(reread)
+        assert refused.value.remediation == _NEW_STORE_STEP
         assert empty.search_runs([experiment_id]) == []
 
     restored = tmp_path / "restored"
