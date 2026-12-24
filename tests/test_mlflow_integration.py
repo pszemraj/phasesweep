@@ -712,8 +712,7 @@ def test_corrected_key_reads_the_managed_run_after_failed_delivery(local_server,
 def test_a_config_without_mlflow_settles_a_killed_runs_finished_trial_from_its_tracker(
     local_server, harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
 ) -> None:
-    """A run whose config names no MLflow tracker reads a killed run's finished MLflow trial where it was recorded: an answer settles it with its logged metric and the original config selects it, and no answer leaves it RUNNING behind the tracker-unreadable refusal, so a missing ``mlflow`` block never fails finished training."""
-    from phasesweep.engine.errors import TrackingTargetUnavailableError
+    """A run whose config names no MLflow tracker reads a killed run's finished MLflow trial where it was recorded: an answer settles it with its logged metric and the original config selects it. No answer never blocks that config, which scores the trial from its own file; back under the original one, a retry finds the finished trainer's MLflow result."""
     from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.state import TRIAL_OUTCOME_ATTR, _trial_lifecycle
     from phasesweep.tracking import mlflow as worker
@@ -819,17 +818,14 @@ sys.exit(trained)
                 raise OperationUnavailableError("tracking server unreachable")
 
             patch.setattr(worker, "request_operation", silent)
-            with pytest.raises(TrackingTargetUnavailableError) as refused:
-                run_experiment(no_tracker)
-        assert str(refused.value).startswith(
-            "1 trial finished training, but its result could not be read: "
-        )
-        assert refused.value.remediation is None
-        [pending] = held()
-        assert pending.state.name == "RUNNING" and TRIAL_OUTCOME_ATTR not in pending.user_attrs
+            assert run_experiment(no_tracker)["depth"].params == {"model.depth": 2}
+        [unread] = held()
+        assert unread.state.name == "FAIL"
+        config["phases"][0]["n_trials"] = 3
+        original = Experiment.model_validate(config)
 
     winner = run_experiment(original)["depth"]
-    assert (winner.trial_number, winner.metric) == (orphan.number, 9.0)
+    assert (winner.params, winner.metric) == ({"model.depth": 2}, 9.0)
 
 
 def _addressed_experiment(tmp_path: Path, n_trials: int, **mlflow: object) -> Experiment:
