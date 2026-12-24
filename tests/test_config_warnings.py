@@ -35,6 +35,7 @@ def test_preview_renders_config_warnings(
         phases=[
             phase_payload(
                 n_trials=4,
+                n_jobs=2,
                 fixed_overrides={"out": "{trial_dir}/out"},
                 sampler={"type": "tpe", "seed": 0},
                 search_space={"lr": {"type": "categorical", "choices": ["1e-4", "1e-3"]}},
@@ -48,6 +49,7 @@ def test_preview_renders_config_warnings(
         "'out' in phases[p].fixed_overrides holds {trial_dir}, which is expanded only in "
         "trainer_config and trial_command.",
         "phases[p]: all 4 tpe trials are random, because n_startup_trials is 10.",
+        "phases[p]: parallel tpe draws depend on completion order, so they are not reproducible.",
         "phases[p].search_space.lr holds strings: '1e-4', '1e-3'; YAML reads 1.0e-4 as a number.",
     )
 

@@ -11,11 +11,7 @@ from phasesweep.runtime.terminal import REPORT_LOGGER
 
 
 def logged_plan(caplog: pytest.LogCaptureFixture) -> PlanReport:
-    """Return the one dry-run plan the engine logged.
-
-    :param pytest.LogCaptureFixture caplog: The capture the dry run logged into.
-    :return PlanReport: The block, which holds the dry run's outlook.
-    """
+    """Return the one dry-run plan the engine logged."""
     (plan,) = [
         record.msg
         for record in caplog.records
@@ -26,11 +22,7 @@ def logged_plan(caplog: pytest.LogCaptureFixture) -> PlanReport:
 
 
 def plan_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
-    """Flatten what the dry run says of each phase into ``name  text`` lines.
-
-    :param pytest.LogCaptureFixture caplog: The capture the dry run logged into.
-    :return list[str]: Per phase its verdict, its study, its notes and its warnings, in order.
-    """
+    """Flatten each phase's verdict, study, notes and warnings into ``name  text`` lines."""
     outlook = logged_plan(caplog).outlook
     assert outlook is not None
     lines: list[str] = []
@@ -44,12 +36,7 @@ def plan_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 def most_launches(caplog: pytest.LogCaptureFixture, phase: str) -> int | None:
-    """Return the most launches the dry run says a phase can make.
-
-    :param pytest.LogCaptureFixture caplog: The capture the dry run logged into.
-    :param str phase: The phase's name.
-    :return int | None: The bound, or ``None`` when the plan leaves the count open without one.
-    """
+    """Return the most launches the dry run says a phase can make, or ``None`` when it gives no bound."""
     lines = [line for line in plan_lines(caplog) if line.startswith(f"{phase}  ")]
     if found := re.search(r"would launch \d+ to (\d+) trial", lines[0]):
         return int(found[1])
@@ -61,33 +48,21 @@ def most_launches(caplog: pytest.LogCaptureFixture, phase: str) -> int | None:
 
 
 def plan_total(caplog: pytest.LogCaptureFixture) -> str:
-    """Return the dry run's total as the plan prints it.
-
-    :param pytest.LogCaptureFixture caplog: The capture the dry run logged into.
-    :return str: For example ``would launch 2 trials across 1 phase``.
-    """
+    """Return the dry run's total as printed, such as ``would launch 2 trials across 1 phase``."""
     outlook = logged_plan(caplog).outlook
     assert outlook is not None
     return outlook.total
 
 
 def plan_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
-    """Return the dry run's warnings that name no phase.
-
-    :param pytest.LogCaptureFixture caplog: The capture the dry run logged into.
-    :return list[str]: The warnings, in order.
-    """
+    """Return the dry run's warnings that name no phase."""
     outlook = logged_plan(caplog).outlook
     assert outlook is not None
     return list(outlook.warnings)
 
 
 def example_commands(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str | None, str]]:
-    """Return each phase's example command with the stand-ins it holds.
-
-    :param pytest.LogCaptureFixture caplog: The capture the dry run logged into.
-    :return list[tuple[str, str | None, str]]: The phase, its placeholder note or ``None``, and the command.
-    """
+    """Return each phase's name, the note on the stand-ins its example command holds, and the command."""
     outlook = logged_plan(caplog).outlook
     assert outlook is not None
     return [
@@ -98,9 +73,5 @@ def example_commands(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str | 
 
 
 def plan_text(caplog: pytest.LogCaptureFixture) -> str:
-    """Return the dry run's whole report as plain text, unwrapped.
-
-    :param pytest.LogCaptureFixture caplog: The capture the dry run logged into.
-    :return str: The lines joined by line breaks.
-    """
+    """Return the dry run's whole report as plain text, unwrapped."""
     return str(logged_plan(caplog))
