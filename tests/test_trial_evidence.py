@@ -103,11 +103,14 @@ def _trial_dir(experiment: Experiment, number: int) -> Path:
     return directory
 
 
-def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(tmp_path: Path) -> None:
-    """A loser whose directory the user deleted keeps its value and rank, and a top-up launches only its one new trial."""
+@pytest.mark.parametrize("number", [0, 1], ids=["winner", "loser"])
+def test_a_trial_without_its_directory_keeps_its_rank_in_every_command(
+    tmp_path: Path, number: int
+) -> None:
+    """A winner or loser whose directory the user deleted keeps its value and rank, and a top-up launches only its one new trial."""
     experiment, launches = _experiment(tmp_path)
     run_experiment(experiment)
-    shutil.rmtree(_trial_dir(experiment, 1))
+    shutil.rmtree(_trial_dir(experiment, number))
     topup, _ = _experiment(tmp_path, n_trials=3)
 
     run_experiment(topup, dry_run=True)
@@ -118,29 +121,17 @@ def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(tmp_path: Path) -
     assert [trial.value for trial in phase_trials(topup)] == [1.0, 1.0, 1.0]
 
 
-@pytest.mark.parametrize("damage", ["deleted", "changed"])
-def test_a_winner_whose_files_are_gone_or_changed_is_never_published_again(
-    tmp_path: Path, damage: str
-) -> None:
-    """A winner whose directory was deleted, or whose captured log no longer holds the bytes that were scored, is never published again; the preview and status name a deleted one before a run does."""
+def test_a_winner_whose_log_changed_is_never_published_again(tmp_path: Path) -> None:
+    """A winner whose captured log no longer holds the bytes that were scored is never published again."""
     experiment, launches = _experiment(tmp_path)
     run_experiment(experiment)
     pointer = _last_successful_generation_path(experiment).read_bytes()
-    if damage == "deleted":
-        shutil.rmtree(_trial_dir(experiment, 0))
-    else:
-        attempt_dir = _trial_attempt_dir(phase_trials(experiment)[0], _experiment_dir(experiment))
-        assert attempt_dir is not None
-        log = attempt_dir / "stdout.log"
-        log.write_bytes(log.read_bytes().replace(b"1.0", b"0.1"))
+    attempt_dir = _trial_attempt_dir(phase_trials(experiment)[0], _experiment_dir(experiment))
+    assert attempt_dir is not None
+    log = attempt_dir / "stdout.log"
+    log.write_bytes(log.read_bytes().replace(b"1.0", b"0.1"))
 
     with pytest.raises(TrialEvidenceMissingError):
         run_experiment(experiment)
-    if damage == "deleted":
-        with pytest.raises(TrialEvidenceMissingError) as previewed:
-            run_experiment(experiment, dry_run=True)
-        assert previewed.value.remediation is not None
-        shown = inspect_status(experiment, validate_ledger(experiment)).refusals["p"]
-        assert str(shown) == str(previewed.value)
     assert count_launches(launches) == 2
     assert _last_successful_generation_path(experiment).read_bytes() == pointer

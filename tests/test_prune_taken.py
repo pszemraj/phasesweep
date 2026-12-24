@@ -10,17 +10,23 @@ import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import PhaseTrialsFailedError
-from phasesweep.engine.paths import _experiment_dir, _trial_dir_reference
+from phasesweep.engine.paths import (
+    _experiment_dir,
+    _generation_winner_path,
+    _trial_dir_reference,
+)
 from phasesweep.engine.state import TRIAL_DIR_ATTR
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     count_launches,
     invoke_cli,
+    json_key_metric,
     parent_child_experiment,
     phase_trials,
     write_experiment_config,
     write_xy_trainer,
 )
+from tests.ledger_fixtures import published_generation_id
 
 pytestmark = pytest.mark.integration
 
@@ -84,6 +90,41 @@ def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(
     assert (root / str(after["p"].trial_dir)).is_dir()
     assert (root / taken).is_dir()
     assert not any((root / reference).exists() for reference in deleted)
+
+
+def test_a_corrected_goal_publishes_a_pruned_parent_trial_and_its_child_takes_it(
+    tmp_path: Path,
+) -> None:
+    """Under the wrong goal x=1 won and prune deleted x=2's directory; the corrected goal publishes x=2 from its recorded score, the child takes its result, no input trains twice, and every place that names the directory says it is gone."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    corrected = parent_child_experiment(tmp_path, trainer, parent=_TWO_CELLS)
+    wrong = corrected.model_copy(update={"metric": json_key_metric("loss", "maximize")})
+    assert run_experiment(wrong)["p"].params == {"x": 1.0}
+    pruned = _parent_reference(wrong, 2.0)
+    config = write_experiment_config(tmp_path / "wrong.yaml", wrong)
+    invoke_cli(["prune", str(config), "--confirm"])
+    root = _experiment_dir(corrected)
+    assert not (root / pruned).exists()
+    config = write_experiment_config(tmp_path / "exp.yaml", corrected)
+
+    ran = invoke_cli(["run", str(config)], env={"COLUMNS": "300"})
+
+    trained = launches.read_text().splitlines()
+    assert len(trained) == len(set(trained)) == 2 + 1 + 1
+    assert ran.output.count(f"{pruned}  (pruned or removed)") == 2
+    winners = run_experiment(corrected)
+    assert (winners["p"].trial_dir, winners["c"].trial_dir) == (pruned, pruned)
+    gone = f"directory {Path(pruned).name} was pruned or removed, so its checkpoint is gone."
+    for args in (["show-winners", str(config)], ["status", str(config), "--trials"]):
+        assert invoke_cli(args, env={"COLUMNS": "300"}).output.count(gone) == 2
+    published = published_generation_id(corrected)
+    assert published is not None
+    for phase in ("p", "c"):
+        record = _generation_winner_path(corrected, published, phase).read_text()
+        assert record.splitlines()[0].endswith(gone)
+    invoke_cli(["prune", str(config), "--confirm"])
+    run_experiment(corrected)
+    assert count_launches(launches) == len(trained)
 
 
 def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> None:

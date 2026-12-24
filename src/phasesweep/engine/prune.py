@@ -432,8 +432,7 @@ def _awaits_corrected_bound(
 ) -> bool:
     """Say whether a phase has no winner that a corrected bound could give it from its measured trials.
 
-    Selection then needs their directories, as
-    :func:`phasesweep.engine.study_policy.with_next_launch` promises. A phase stopped by its
+    Prune then keeps their directories, so that the winner has its checkpoint. A phase stopped by its
     failure limit publishes no winner either, even if one of its trials ranks. An interrupted
     phase, or one stopped on an error, goes on whatever the bounds, so it keeps its best trial only.
 

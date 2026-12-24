@@ -584,7 +584,10 @@ def summary(
             lines.extend(note("note:", fact))
         if counted is not None:
             lines.extend(
-                pad + paint(display_path(path), "path", color=color) for path in counted.winner_dirs
+                pad
+                + paint(display_path(path), "path", color=color)
+                + ("" if path.exists() else f"{GAP}(pruned or removed)")
+                for path in counted.winner_dirs
             )
     if written:
         # Each path is a line of its own, never wrapped, so a person or agent can copy it.

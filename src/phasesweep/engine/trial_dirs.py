@@ -25,12 +25,14 @@ from phasesweep.engine.paths import (
     _trial_dir_name,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
+from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
+    Winner,
     _recorded_identity,
     _recorded_trial_dir,
     _required_trial_dir,
@@ -224,22 +226,40 @@ def started_launches(launches: Iterable[DirectoryLaunch]) -> list[DirectoryLaunc
     return sorted((item for item in launches if item.may_have_started), key=lambda i: i.order)
 
 
-def reused_checkpoint_warnings(
-    attempts: Mapping[str, ProducingAttempt],
-    winning_trials: Mapping[int, str | None],
-    root: Path,
+def removed_directory_notes(winner: Winner, root: Path) -> dict[int, str]:
+    """Say which of the trials a winner stands on have no directory any more.
+
+    Prune deletes the directories of trials that had not won, and a corrected goal or bound can
+    make one of them the winner. Its score is recorded, so only its checkpoint is lost.
+
+    :param Winner winner: A selected or published winner.
+    :param Path root: The artifact root where the tree is now.
+    :raises PhaseSweepError: A trial directory's path could not be inspected.
+    :return dict[int, str]: One sentence per such trial, by trial number.
+    """
+    return {
+        member.trial_number: (
+            f"Trial {member.trial_number}'s directory {Path(member.trial_dir).name} was pruned or "
+            "removed, so its checkpoint is gone."
+        )
+        for member in evidence_members(winner)
+        if _unavailable_trial_directory(root / member.trial_dir) is not None
+    }
+
+
+def checkpoint_warnings(
+    attempts: Mapping[str, ProducingAttempt], winner: Winner, root: Path
 ) -> tuple[str, ...]:
-    """Name winning attempts whose trainer directory a later physical launch could have changed.
+    """Name the trials a winner stands on whose checkpoint is gone or may be a later launch's.
 
     :param Mapping[str, ProducingAttempt] attempts: Producers across the phase's studies from
         one ledger capture, from :func:`producing_attempts`.
-    :param Mapping[int, str | None] winning_trials: Selected trial numbers and physical attempt IDs, including repeat members.
+    :param Winner winner: A selected or published winner.
     :param Path root: The artifact root where the tree is now.
+    :raises PhaseSweepError: A trial directory's path could not be inspected.
     :return tuple[str, ...]: One checkpoint warning per affected member, in trial order.
     """
-    numbers = {attempt: number for number, attempt in winning_trials.items() if attempt is not None}
-    if not numbers:
-        return ()
+    numbers = {member.attempt_id: member.trial_number for member in evidence_members(winner)}
     warnings: dict[int, str] = {}
     for directory, launches in directory_launches(attempts, root).items():
         for item in started_launches(launches)[:-1]:
@@ -250,6 +270,7 @@ def reused_checkpoint_warnings(
                 f"Trial {number}'s directory {directory} was used again by a later attempt, so its "
                 "checkpoint may hold a later model."
             )
+    warnings.update(removed_directory_notes(winner, root))
     return tuple(warnings[number] for number in sorted(warnings))
 
 

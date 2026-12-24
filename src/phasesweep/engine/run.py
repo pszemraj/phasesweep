@@ -61,7 +61,7 @@ from phasesweep.engine.state import (
     _unreplaced_attempts,
     _winning_trials,
 )
-from phasesweep.engine.trial_dirs import producing_attempts, reused_checkpoint_warnings
+from phasesweep.engine.trial_dirs import checkpoint_warnings, producing_attempts
 from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
@@ -552,7 +552,7 @@ def _phase_counts(
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         root = path_ops._experiment_dir(experiment)
         producers = producing_attempts(ledger_ops.producer_studies_for(studies), root=root)
-        for warning in reused_checkpoint_warnings(producers, standing, root):
+        for warning in checkpoint_warnings(producers, winner, root):
             log.warning(PhaseWarning(phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
         log.warning(

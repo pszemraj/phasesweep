@@ -30,6 +30,7 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
 )
 from phasesweep.engine.trial import _environment_identity
+from phasesweep.engine.trial_dirs import removed_directory_notes
 from phasesweep.errors import PhaseSweepError, with_fix
 from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.files import atomic_text_writer
@@ -51,13 +52,15 @@ def read_yaml_or_none(path: Path) -> object:
         return None
 
 
-def _write_yaml_atomic(path: Path, payload: object) -> None:
+def _write_yaml_atomic(path: Path, payload: object, *, comments: Iterable[str] = ()) -> None:
     """Atomically write a YAML document to ``path``.
 
     :param Path path: Destination YAML path to replace.
     :param object payload: YAML-serializable value to write.
+    :param Iterable[str] comments: Comment lines above the document, defaults to none.
     """
-    text = yaml.safe_dump(payload, sort_keys=False)
+    text = "".join(f"# {comment}\n" for comment in comments)
+    text += yaml.safe_dump(payload, sort_keys=False)
     with atomic_text_writer(path, newline="") as handle:
         handle.write(text)
 
@@ -233,7 +236,8 @@ def _save_winner(
     """
     path = path_ops._generation_winner_path(experiment, generation_id, phase_name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _write_yaml_atomic(path, _winner_payload(experiment, phase_name, winner))
+    notes = removed_directory_notes(winner, path_ops._experiment_dir(experiment)).values()
+    _write_yaml_atomic(path, _winner_payload(experiment, phase_name, winner), comments=notes)
 
 
 def _winner_payload(experiment: Experiment, phase_name: str, winner: Winner) -> dict[str, object]:

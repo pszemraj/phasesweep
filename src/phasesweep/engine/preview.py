@@ -91,7 +91,6 @@ from phasesweep.engine.state import (
     Winner,
     _finished_trials,
     _recorded_identity,
-    _recorded_trial_dir,
     _trainer_seconds,
 )
 from phasesweep.engine.study_policy import (
@@ -103,7 +102,6 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.engine.taking import Lending, drawable_inheritance, lent_attempts
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
-from phasesweep.engine.trial_dirs import _unavailable_trial_directory
 from phasesweep.errors import PhaseSweepError
 from phasesweep.plan_report import PhaseOutlook
 from phasesweep.run_report import nothing_to_run_clauses, rerun_clause
@@ -715,7 +713,7 @@ def _preview_adoption(
     finished = len(_finished_trials(trials))
     own = finished - len(plan.adoption.taken)
     if pending:
-        pass  # Which trial needs its directory waits for the parent.
+        pass  # Which trials the run selects from waits for the parent.
     elif plan.adoption.carried or plan.taken:
         try:
             _validate_selection_evidence(
@@ -730,7 +728,7 @@ def _preview_adoption(
             refusals.append(exc)
     elif source is not None and source.get_trials(deepcopy=False):
         _validate_selection_evidence(experiment, {phase.name: source})
-    stops = bool(refusals) or _rereads_a_pruned_trial(experiment, plan)
+    stops = bool(refusals)
     if most == 0:
         # A result made entirely of recorded measurements can itself lend to a later
         # phase. Give that phase the exact winner and the projection its rows live in.
@@ -782,28 +780,6 @@ def _preview_adoption(
         )
     )
     return replace(preview, stops=stops)
-
-
-def _rereads_a_pruned_trial(experiment: Experiment, plan: AdoptionPlan) -> bool:
-    """Say whether a re-read can score a trial whose directory is gone, which the run refuses to select.
-
-    :param Experiment experiment: Parsed experiment naming the artifact tree.
-    :param AdoptionPlan plan: The phase's projections.
-    :return bool: Whether a trial that only a re-read measures has no directory.
-    """
-    root = _experiment_dir(experiment)
-    complete = (optuna.trial.TrialState.COMPLETE,)
-    recorded = {
-        row.user_attrs.get(ATTEMPT_ID_ATTR)
-        for row in plan.failed.get_trials(deepcopy=False, states=complete)
-    }
-    # The stand-in for a winner to come records no directory.
-    return any(
-        (directory := _recorded_trial_dir(row, root)) is not None
-        and _unavailable_trial_directory(directory) is not None
-        for row in plan.complete.get_trials(deepcopy=False, states=complete)
-        if row.user_attrs.get(ATTEMPT_ID_ATTR) not in recorded
-    )
 
 
 def replay_addresses(

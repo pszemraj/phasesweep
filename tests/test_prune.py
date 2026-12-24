@@ -32,7 +32,6 @@ from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     PhaseTrialsFailedError,
-    TrialEvidenceMissingError,
 )
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import validate_ledger
@@ -709,7 +708,7 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
     ``required_file`` gate they were measured with keeps its verdict, so a raised ``n_trials``
     retrains no measured cell. A changed artifact gate has no artifact left to test: the dry run
     says how many trials it fails, and the run fails them with the reader's reason. A bound that
-    selects a pruned trial refuses with its path.
+    selects a pruned trial publishes it with no launch.
     """
     ckpt = RequiredFileGate(type="required_file", path="ckpt.bin")
     grid = {
@@ -762,11 +761,8 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
     bounded = experiment.model_copy(
         update={"metric": experiment.metric.model_copy(update={"min": float(loser.value or 0)})}
     )
-    expected = (
-        f"would select trial {loser.number}, whose directory {_directory(loser)} no longer exists"
-    )
-    with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)):
-        run_experiment(bounded)
+    assert run_experiment(bounded)["p"].trial_number == loser.number
+    assert len(_rows(bounded)) == 4
 
 
 def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
@@ -799,8 +795,7 @@ def test_pruned_trial_keeps_a_gate_pass_from_a_later_reading(
         update={"metric": rekeyed.metric.model_copy(update={"goal": "maximize"})}
     )
     best = max(losers, key=lambda row: row.params["x"])
-    with pytest.raises(TrialEvidenceMissingError, match=re.escape(str(_directory(best)))):
-        run_experiment(maximize)
+    assert run_experiment(maximize)["p"].attempt_id == best.user_attrs[ATTEMPT_ID_ATTR]
     stricter = checkpoint.model_copy(update={"min_bytes": 2})
     changed = _experiment(tmp_path, key="aux.double", gates=[stricter], **grid)
     run_experiment(changed)
@@ -997,10 +992,8 @@ def test_prune_keeps_changed_files_measured_only_by_a_sibling(tmp_path: Path) ->
             )
         }
     )
-    with pytest.raises(
-        TrialEvidenceMissingError, match="would select trial .*whose directory .* no longer exists"
-    ):
-        run_experiment(corrected)
+    winner = run_experiment(corrected)["p"]
+    assert (winner.params, winner.metric) == ({"x": 2}, -2)
 
 
 def test_prune_keeps_an_interrupted_extension_beyond_the_saved_target(tmp_path: Path) -> None:
@@ -1732,8 +1725,7 @@ def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: 
     assert not _directory(loser).exists()
 
     corrected = _experiment(tmp_path, key="corrected", n_trials=3, gates=[gate], **grid)
-    with pytest.raises(TrialEvidenceMissingError, match=re.escape(str(_directory(loser)))):
-        run_experiment(corrected)
+    assert run_experiment(corrected)["p"].params == {"x": 3}
     assert {row.params["x"]: row.value for row in _rows(corrected)} == {1: -1.0, 2: None, 3: -3.0}
 
 

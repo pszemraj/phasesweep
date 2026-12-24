@@ -37,14 +37,7 @@ from phasesweep.engine.trial_dirs import (
     _unavailable_trial_directory,
     producing_attempts,
 )
-from phasesweep.errors import (
-    NEW_PHASE_STEP,
-    OTHER_FORMAT_STEP,
-    OperatorAction,
-    PathFreeStep,
-    as_sentence,
-    short_digest,
-)
+from phasesweep.errors import OTHER_FORMAT_STEP, OperatorAction, as_sentence, short_digest
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline, trial_read_paths
 from phasesweep.evidence.evaluation import (
     EARLIER_FILE_SUFFIX,
@@ -870,18 +863,16 @@ def _selection_evidence(
 ) -> None:
     """Verify the evidence of every trial that could win a phase's selection.
 
-    A candidate whose directory is gone keeps its recorded value and rank; only the trial
-    the ranking selects must still have its directory.
+    A candidate whose directory is gone keeps its recorded value and rank and can win, since
+    later phases take only its values.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The phase study a run would select from.
     :param Sequence[optuna.Study] | None siblings: The phase's other studies, given for a projection held in memory apart from them, so a trial it carried under a new number resolves to the attempt that opened its directory; defaults to the studies stored beside ``study`` (:func:`~phasesweep.engine.ledger.phase_studies_for`).
     :raises TrialEvidenceMissingError: A selection-eligible trial records an unusable trial
-        directory name; its directory exists but its attempt records, audit artifacts,
-        generated trainer input, or recorded objective source are no longer in this tree; or
-        the trial the ranking selects (any member of its group, with ``repeats``) has no
-        directory.
+        directory name, or its directory exists but its attempt records, audit artifacts,
+        generated trainer input, or recorded objective source are no longer in this tree.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
     from phasesweep.engine.ledger import phase_studies_for
@@ -889,7 +880,6 @@ def _selection_evidence(
     root = _experiment_dir(experiment)
     verification = _EvidenceVerification(experiment, phase)
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
-    pruned: dict[int, Path] = {}
     attempts: dict[str, ProducingAttempt] | None = None
     for trial in trials.values():
         identity = _selection_candidate_identity(trial)
@@ -917,7 +907,6 @@ def _selection_evidence(
         # A taken row's directory is under the parent phase that trained it.
         trial_dir = _phase_dir(experiment, recorded_dir.parent.name) / expected_name
         if _unavailable_trial_directory(trial_dir) is not None:
-            pruned[trial.number] = trial_dir
             continue
         verification.verify_trial(
             trial,
@@ -928,22 +917,6 @@ def _selection_evidence(
             subject=subject,
             verify_digest=False,
         )
-    if not pruned:
-        return
-    from phasesweep.engine.selection import rank_study
-
-    # Only the trial the ranking selects needs its directory.
-    for member, _ in rank_study(study, experiment, phase).members:
-        gone = pruned.get(member.number)
-        if gone is not None:
-            raise TrialEvidenceMissingError(
-                f"Phase {phase.name!r} would select trial {member.number}, whose directory "
-                f"{gone} no longer exists.",
-                remediation=PathFreeStep(
-                    "Undo the config edit if one made it the best trial, or give the phase a new "
-                    "`name` and only that trial's values."
-                ),
-            )
 
 
 def _validate_selection_evidence(
@@ -959,7 +932,7 @@ def _validate_selection_evidence(
         phase name.
     :param Mapping[str, Sequence[optuna.Study]] | None siblings: Each projected phase's other studies, keyed by phase name (:func:`_selection_evidence`), defaults to none.
     :raises TrialEvidenceMissingError: A candidate's evidence is present but no longer the
-        recorded evidence, or the trial a phase would select has no directory.
+        recorded evidence.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
     for phase_name, study in studies.items():
@@ -978,12 +951,15 @@ def _verify_winner_evidence(
 ) -> None:
     """Digest-verify a selected or carried winner against each member's own evidence.
 
+    A member whose directory is gone has only its recorded score left, which stands.
+
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: Phase whose winner is selected or carried into the publication.
     :param Winner winner: Fresh selection or authenticated carried winner.
-    :raises TrialEvidenceMissingError: The evidence directory, audit artifacts,
-        generated trainer input, or objective source of the winner or of any
-        member of its group are missing, foreign, or altered.
+    :raises TrialEvidenceMissingError: The directory of the winner or of any member of its
+        group exists, but its audit artifacts, generated trainer input, or objective source
+        are missing, foreign, or altered.
+    :raises PhaseSweepError: A trial directory's path could not be inspected.
     """
     phase_name = phase.name if winner.source is None else winner.source.phase
     verification = _EvidenceVerification(experiment, phase)
@@ -991,11 +967,9 @@ def _verify_winner_evidence(
         subject = f"Phase {phase_name!r} trial {member.trial_number}"
         _validate_objective_provenance(member.objective_provenance, subject=subject)
         trial_dir = _experiment_dir(experiment) / member.trial_dir
-        if not trial_dir.is_dir():
-            raise TrialEvidenceMissingError(
-                f"{subject}: its directory {trial_dir} no longer exists.",
-                remediation=NEW_PHASE_STEP,
-            )
+        if _unavailable_trial_directory(trial_dir) is not None:
+            # Pruned or removed: the record above holds the score, and nothing reads the files.
+            continue
         _verify_trial_evidence_dir(
             trial_dir,
             subject=subject,

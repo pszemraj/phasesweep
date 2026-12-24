@@ -18,7 +18,7 @@ import textwrap
 import threading
 import time
 import tty
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -180,10 +180,10 @@ def fail_pointer_commit(monkeypatch: pytest.MonkeyPatch, experiment: Experiment)
     pointer_path = _last_successful_generation_path(experiment)
     original_write = artifact_io._write_yaml_atomic
 
-    def flaky_write(path: Path, payload: object) -> None:
+    def flaky_write(path: Path, payload: object, *, comments: Iterable[str] = ()) -> None:
         if path == pointer_path:
             raise OSError("simulated pointer commit failure")
-        original_write(path, payload)
+        original_write(path, payload, comments=comments)
 
     monkeypatch.setattr(artifact_io, "_write_yaml_atomic", flaky_write)
 

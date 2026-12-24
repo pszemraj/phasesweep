@@ -133,10 +133,7 @@ from phasesweep.engine.status_refusals import (
     _pending_study_notices,
     _phase_refusals,
 )
-from phasesweep.engine.trial_dirs import (
-    producing_attempts,
-    reused_checkpoint_warnings,
-)
+from phasesweep.engine.trial_dirs import checkpoint_warnings, producing_attempts
 from phasesweep.errors import (
     OperatorAction,
 )
@@ -712,7 +709,7 @@ def phase_winner_view(
         edge_advisory=edge,
         edge_advisory_status=edge_status,
         inherited_advisory=start,
-        checkpoint_warnings=reused_checkpoint_warnings(producers, standing, root),
+        checkpoint_warnings=checkpoint_warnings(producers, winner, root),
         reruns=_interrupted_reruns(trials or (), standing, producers=producers, root=root),
     )
 

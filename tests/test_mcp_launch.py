@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -19,7 +18,7 @@ from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine.locking import _experiment_lock, sweep_marker
-from phasesweep.engine.paths import _artifact_root_identity, _phase_dir
+from phasesweep.engine.paths import _artifact_root_identity, _experiment_dir
 from phasesweep.engine.run import run_experiment
 from phasesweep.mcp.errors import (
     ExperimentBusyError,
@@ -145,8 +144,8 @@ def test_launch_result_warns_that_a_sandboxed_run_ends_with_the_sandbox(
 
 
 @pytest.mark.integration
-def test_resume_gate_refuses_a_skipped_winner_whose_evidence_is_gone(tmp_path: Path) -> None:
-    """A phase appended after the winner's trial directories were deleted cannot start from that winner."""
+def test_resume_gate_refuses_a_skipped_winner_whose_directory_lost_a_record(tmp_path: Path) -> None:
+    """A phase appended after a record went missing from the winner's trial directory cannot start from that winner."""
     trainer = write_constant_trainer(tmp_path)
     p = Phase(
         name="p",
@@ -162,7 +161,7 @@ def test_resume_gate_refuses_a_skipped_winner_whose_evidence_is_gone(tmp_path: P
         search_space={"wd": FloatParam(type="float", low=0.0, high=0.1)},
     )
     published = drift_experiment(tmp_path, trainer, phases=[p, q])
-    run_experiment(published)
+    winner = run_experiment(published)["q"]
     r = Phase(
         name="r",
         inherits=["q"],
@@ -172,7 +171,7 @@ def test_resume_gate_refuses_a_skipped_winner_whose_evidence_is_gone(tmp_path: P
     )
     config = tmp_path / "srv.yaml"
     write_experiment_config(config, drift_experiment(tmp_path, trainer, phases=[p, q, r]))
-    shutil.rmtree(_phase_dir(published, "q"))
+    (_experiment_dir(published) / str(winner.trial_dir) / "overrides_resolved.json").unlink()
     app, _registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )

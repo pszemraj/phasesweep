@@ -22,12 +22,10 @@ from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
     StudyFingerprintMismatchError,
-    TrialEvidenceMissingError,
 )
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _PositionCmaEsSampler
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -546,29 +544,6 @@ def test_a_dry_run_leaves_open_every_launch_a_failing_re_read_can_stop(
     assert "p  would launch 0 to 2 trials, depending on the re-read results" in lines
     assert "q  would launch 0 to 2 trials, depending on the re-read results" in lines
     with pytest.raises(PhaseAbortRefusedError):
-        run_experiment(changed)
-    assert _launches(launches) == 3
-
-
-@pytest.mark.integration
-def test_a_dry_run_leaves_open_a_count_whose_re_read_can_select_a_pruned_trial(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The run refuses to select a trial without its directory, and only the re-read says which trial wins."""
-    trainer, launches = write_launching_trainer(
-        tmp_path, 'out.write_text(json.dumps({"loss": 1 / launch, "acc": launch}))'
-    )
-    phase = _random_phase("p", 3)
-    recorded = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-    run_experiment(recorded)
-    raised = phase.model_copy(update={"n_trials": 5})
-    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[raised])
-    prune_trial_directories(recorded, planned=lambda plan: None, deleted=lambda path, size: None)
-
-    caplog.set_level(logging.INFO)
-    run_experiment(changed, dry_run=True)
-    assert "p  would launch 0 to 2 trials, depending on the re-read results" in plan_lines(caplog)
-    with pytest.raises(TrialEvidenceMissingError, match="would select trial 0, whose directory"):
         run_experiment(changed)
     assert _launches(launches) == 3
 

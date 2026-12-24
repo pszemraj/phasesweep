@@ -11,7 +11,6 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Metric, Observation
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.evidence.models import (
     Gate,
@@ -127,7 +126,7 @@ def test_a_copy_keeps_the_files_a_reading_measured_in_a_reused_directory(tmp_pat
 def test_prune_keeps_the_gate_file_another_reading_read_for_an_earlier_attempt(
     tmp_path: Path,
 ) -> None:
-    """A reading that measured a trial's first attempt before a rerun continued its directory selects that trial after a prune too, and refuses it as a winner whose directory is gone rather than publish another."""
+    """A reading that measured a trial's first attempt before a rerun continued its directory selects that trial after a prune too."""
 
     def corrected(root: Path, *, prune: bool) -> Experiment:
         both = [_COMMON, _score(0.5)]
@@ -142,13 +141,10 @@ def test_prune_keeps_the_gate_file_another_reading_read_for_an_earlier_attempt(
             assert [entry.params for entry in plan.deletions] == [{"x": 0}]
         return _experiment(root, [_COMMON], key="corrected")
 
-    kept = run_experiment(corrected(tmp_path / "kept", prune=False))["p"]
-    assert kept.params == {"x": 0}
-    with pytest.raises(
-        TrialEvidenceMissingError,
-        match=f"would select trial {kept.trial_number}, whose directory .* no longer exists",
-    ):
-        run_experiment(corrected(tmp_path / "pruned", prune=True))
+    for prune in (False, True):
+        root = tmp_path / ("pruned" if prune else "kept")
+        winner = run_experiment(corrected(root, prune=prune))["p"]
+        assert (winner.params, winner.metric) == ({"x": 0}, 0)
 
 
 def test_a_rerun_keeps_the_gate_file_another_reading_read_for_the_attempt_it_continues(
