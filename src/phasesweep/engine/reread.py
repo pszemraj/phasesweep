@@ -971,7 +971,8 @@ def walk(
     # spends its trial again, so a changed reading launches nothing.
     ran = [configuration_id(phase.search_space, row.params) for row in _finished_trials(rows)]
     ran += [kept.draw for kept in pool if kept.terminal and not kept.lent]
-    retrying = {kept.draw for kept in pool if not kept.terminal}
+    newest = {kept.draw: kept for kept in pool}
+    retrying = {draw for draw, kept in newest.items() if not kept.terminal}
     replayed = cells is not None and len(ran) + cells - len(set(ran) - retrying) <= phase.n_trials
     keep_crashes = replayed or draws_whole_groups(phase)
     # Whole groups are sized by the retries already spent, so the same search's keep their slots,

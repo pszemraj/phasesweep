@@ -818,6 +818,37 @@ def test_an_unseeded_finite_search_takes_the_draw_its_mirrors_project(
 
 
 @pytest.mark.integration
+def test_an_interrupted_trial_that_finished_leaves_no_trial_for_a_changed_metric(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The spare trial went to one of two crashed values, so reading another key launches nothing for the other."""
+    caplog.set_level(logging.INFO)
+    _, log = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch == 1:
+            {announce_start(tmp_path / "started")}
+            time.sleep(60)
+        if launch in (3, 4):
+            raise SystemExit(1)
+        out.write_text(json.dumps({{"loss": launch, "loss2": launch}}))
+        """,
+    )
+    phase = _p(n_trials=4)
+    experiment = _experiment(tmp_path, Step([phase], 5))
+    with held_run(tmp_path, write_experiment_config(tmp_path / "exp.yaml", experiment)):
+        pass
+    run_experiment(experiment)
+    launched = log.read_text()
+    assert len(launched.splitlines()) == 5
+
+    edited = _experiment(tmp_path, Step([phase], 0, key="loss2"))
+    assert _counted(edited, caplog) == (0, 0)
+    run_experiment(edited)
+    assert log.read_text() == launched
+
+
+@pytest.mark.integration
 def test_values_dropped_after_an_interruption_are_not_trained(tmp_path: Path) -> None:
     """After Ctrl-C at one value, a list without it trains only the values left that no trial finished."""
     _trainer(tmp_path, hold_x=4)
