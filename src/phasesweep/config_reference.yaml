@@ -164,7 +164,7 @@ phases: list[object] (required)
 
     # Sampling strategy and its parameters.
     sampler: object = {}
-      # Optuna strategy. tpe fits a surrogate model after its random startup trials, random samples independently, grid shuffles configurations, and cmaes runs CMA-ES.
+      # Optuna strategy. tpe fits a surrogate model after its random startup trials, random ignores past results, grid shuffles configurations, and cmaes runs CMA-ES.
       # Requires: cmaes only with float and int parameters, and the cmaes package.
       # Warning: cmaes ignores feasibility, so it can keep sampling where metric bounds or constraints fail.
       # See: ../../docs/runtime.md#interrupted-trials-rerun for draw positions and reproducibility.
