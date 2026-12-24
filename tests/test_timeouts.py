@@ -17,17 +17,20 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     WinnerIntegrityError,
 )
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,
     PHASE_DECISION_ATTR,
     TRIAL_OUTCOME_ATTR,
+    _trial_attempt_dir,
 )
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import ObjectiveExtractor, compile_wandb_query
 from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.process import ProcessResult
+from phasesweep.runtime.process import ProcessResult, read_attempt_lifecycle
 from tests.conftest import (
     ClockFactory,
     announce_start,
@@ -613,6 +616,14 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(tmp_p
         run_experiment(short)
     reasons = {trial.user_attrs[FAILURE_REASON_ATTR] for trial in phase_trials(short)}
     assert reasons == {"timeout after 0.5s"}
+    for trial in phase_trials(short):
+        attempt_dir = _trial_attempt_dir(trial, _experiment_dir(short))
+        assert attempt_dir is not None
+        lifecycle = read_attempt_lifecycle(
+            attempt_dir, expected_attempt_id=trial.user_attrs[ATTEMPT_ID_ATTR]
+        )
+        # Recovery has only this record when the runner dies too, and reruns a cancelled attempt.
+        assert lifecycle is not None and lifecycle.ended_by == "timed_out"
 
     # The trainer now fits the raised timeout.
     release.touch()
