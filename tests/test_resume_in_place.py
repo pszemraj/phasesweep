@@ -164,9 +164,9 @@ def test_a_resumed_log_is_scored_from_every_line(tmp_path: Path) -> None:
         ("first", ["", "x=0.6\n", "x=0.7\n"], 0.6, "a1"),
         # The attempt after a divergence trained on past it.
         ("min", ["x=0.1\nx=nan\n", "", "x=0.3\n"], 0.3, None),
-        # A stopped attempt's last line can hold half of 0.05, and its end can be missing.
+        # A stopped attempt's last line can hold half of 0.05; the scores before it stand.
         ("min", ["x=0.5\nx=0.0", "", "x=0.3\n"], 0.3, None),
-        ("last", ["x=0.5\nx=0.0", "", ""], None, None),
+        ("last", ["x=0.5\nx=0.0", "", ""], 0.5, "a0"),
         ("last", ["", "", ""], None, None),
     ],
 )
@@ -197,22 +197,13 @@ def test_json_and_size_readers_take_the_stream_an_earlier_attempt_printed(tmp_pa
     assert [result.passed for result in evaluate_gates(ctx, [gate])] == [True]
 
 
-def test_an_open_progress_bar_on_stderr_keeps_the_scores_logged_before_it(tmp_path: Path) -> None:
-    """A stopped attempt's stderr that ends within a line lost nothing, so its scores stand."""
-    ctx = _attempts_context(tmp_path, ["x=0.4\n\rupload:  40%|", ""], stream="stderr.log")
-    extractor = LogRegexExtractor(type="log_regex", file="stderr.log", pattern=r"x=(?P<value>\S+)")
-    assert run_extractor(ctx, extractor) == 0.4
-
-
-def _attempts_context(
-    tmp_path: Path, logs: list[str], *, stream: str = "stdout.log"
-) -> TrialContext:
+def _attempts_context(tmp_path: Path, logs: list[str]) -> TrialContext:
     """Return the context of the last of the attempts ``a0``, ``a1`` and so on, which trained in one directory and printed ``logs``."""
     (tmp_path / "trial").mkdir()
     for number, text in enumerate(logs):
         directory = tmp_path / "attempts" / f"a{number}"
         directory.mkdir(parents=True)
-        (directory / stream).write_text(text, encoding="utf-8", newline="")
+        (directory / "stdout.log").write_text(text, encoding="utf-8")
     return dataclasses.replace(
         make_trial_context(tmp_path),
         attempt_id=directory.name,
@@ -348,6 +339,23 @@ def test_a_rerun_that_only_evaluated_reads_what_the_stopped_loop_printed(tmp_pat
     (log,) = winner.objective_provenance["local_constraint_files"]
     assert log["attempt_id"] == first.user_attrs[ATTEMPT_ID_ATTR]
     assert run_experiment(experiment)["p"].trial_number == winner.trial_number
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("env", [{}, {"PYTHONUNBUFFERED": ""}], ids=["default", "configured"])
+def test_a_score_a_stopped_trainer_printed_without_flushing_is_read(
+    tmp_path: Path, env: dict[str, str]
+) -> None:
+    """A trainer stopped after a plain ``print`` of its score is not trained again, because its output is unbuffered unless the config's own ``PYTHONUNBUFFERED`` says otherwise."""
+    metric = Metric(extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)"))
+    body = _trainer(tmp_path, _CHECKPOINTING + '    print("x=0.1")', _SKIPS_WHEN_DONE)
+    experiment = _interrupt_first_attempt(tmp_path, body, metric, env=env)
+    if env:
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(experiment)
+        return
+    assert run_experiment(experiment)["p"].metric == 0.1
+    assert (tmp_path / "launches.txt").read_text() == "launch\n"
 
 
 @pytest.mark.integration

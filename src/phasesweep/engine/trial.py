@@ -340,6 +340,7 @@ def _unset_listed_names(
         *BASE_INHERITED_ENV,
         *BUILTIN_PASSTHROUGH_ENV,
         *TRIAL_BOUND_ENV,
+        "PYTHONUNBUFFERED",
         "CUDA_VISIBLE_DEVICES",
     }
 
@@ -856,6 +857,9 @@ def launch_trial(
         # This is a reserved, extractor-dependent value. Do not let an ambient
         # variable direct a log-backed trial to an unrelated path.
         env.pop("PHASESWEEP_OBJECTIVE_PATH", None)
+    # Python drops buffered output when it is stopped, and with it the scores a rerun of a
+    # finished training is read from. Set here, it never joins the study's compared environment.
+    env.setdefault("PYTHONUNBUFFERED", "1")
 
     if gpu_id is not None:
         env["CUDA_VISIBLE_DEVICES"] = gpu_id

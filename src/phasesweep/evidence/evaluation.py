@@ -833,8 +833,6 @@ class _LogScan(NamedTuple):
     matches: int
     #: The first capture that is no number, described for a message.
     unparseable: str | None
-    #: Whether the log of a stopped trainer ends within a line, so buffered output after it was lost.
-    cut: bool
     digest: JsonObject
 
 
@@ -877,14 +875,12 @@ def _scan_log(path: Path, pattern: re.Pattern[str], select: str, *, finished: bo
     result_line = 0
     count = 0
     unparseable: str | None = None
-    cut = False
     with path.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
         for line_no, raw_text in enumerate(fh, 1):
             raw_line = raw_text.encode("utf-8", errors="surrogateescape")
             hasher.update(raw_line)
             size_bytes += len(raw_line)
             if not finished and not raw_text.endswith(("\n", "\r")):
-                cut = True
                 continue
             if select == "first" and result is not None:
                 # Value already selected; keep reading only to finish the
@@ -911,9 +907,9 @@ def _scan_log(path: Path, pattern: re.Pattern[str], select: str, *, finished: bo
                 if select != "last" and not math.isfinite(v):
                     # Float ordering puts nan and inf anywhere, so a diverged run would be
                     # scored on whichever side of them it landed.
-                    return _LogScan(path, v, line_no, count, unparseable, cut, {})
+                    return _LogScan(path, v, line_no, count, unparseable, {})
     digest: JsonObject = {"sha256": hasher.hexdigest(), "size_bytes": size_bytes}
-    return _LogScan(path, result, result_line, count, unparseable, cut, digest)
+    return _LogScan(path, result, result_line, count, unparseable, digest)
 
 
 def _extract_log_regex(
@@ -929,8 +925,7 @@ def _extract_log_regex(
         the selected 1-based line, its numeric match count and any earlier attempt that wrote it.
     :raises ExtractorError: The log is missing, outside the attempt, unreadable, stale, has
         no numeric match, or has a non-finite match under ``min`` or ``max``; in a reused
-        directory a :class:`NothingToScoreError` for a missing log, one without a match, or one
-        whose newest matches a stopped attempt may not have written out.
+        directory a :class:`NothingToScoreError` for a missing log or one without a match.
     :return float: Selected match value.
     """
     captured = is_captured_stream(cfg.file)
@@ -961,7 +956,6 @@ def _extract_log_regex(
             skipped = scan
         if scan.value is None:
             continue
-        newest = scan
         if value is None or _replaces(cfg.select, scan.value, value):
             value, source = scan.value, scan
     if skipped is not None:
@@ -987,12 +981,6 @@ def _extract_log_regex(
         raise ExtractorError(
             f"Log file {source.path} has a non-finite match on line {source.line}, "
             f"so select: {cfg.select} cannot score this trial."
-        )
-    # Nothing holds stderr back until a buffer fills, so a cut there is an open progress bar.
-    if newest.cut and cfg.file != "stderr.log":
-        raise NothingToScoreError(
-            f"Log file {newest.path} of a stopped attempt ends within a line, so its last matches "
-            f"for {cfg.pattern!r} may be missing"
         )
     credit = _credit_stream(ctx, cfg.file, source.path)
     if provenance is not None:

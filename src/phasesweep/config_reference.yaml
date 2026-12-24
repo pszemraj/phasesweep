@@ -451,7 +451,7 @@ mlflow: object | null = null
   timeout_seconds: float = 120.0
 
 # ---------- Execution environment ----------
-# Trainer environment, lowest to highest precedence: what execution.inherit_env selects, execution.passthrough_env, env, then per-attempt variables.
+# Trainer environment, lowest precedence first: PYTHONUNBUFFERED=1, execution.inherit_env, execution.passthrough_env, env, then per-attempt variables.
 # New trials must match the study's compared environment.
 # See: ../../docs/config.md#trainer-contract
 
@@ -566,7 +566,7 @@ LogRegexExtractor:
 
   # Select by position (first or last) or value (min or max, first match on ties).
   # min and max fail the read on any non-finite match, selected or not, unless a later attempt printed others.
-  # In stdout.log and stderr.log it selects over all attempts of a resumed trial, oldest first. Print scores flushed and before the step's checkpoint.
+  # In stdout.log and stderr.log it selects over all attempts of a resumed trial, oldest first.
   select: "last" | "first" | "min" | "max" = "last"
 
 # Requires: the top-level mlflow block.
