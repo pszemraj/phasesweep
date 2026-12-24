@@ -37,8 +37,8 @@ def sweeps_running_text(
         for run_id, experiment in blockers
     )
     return (
-        f"Another sweep is running on this machine{f' ({named})' if named else ''}, and this "
-        "config's allow_concurrent_sweeps is false."
+        f"Another sweep or its trainer is running on this machine{f' ({named})' if named else ''}, "
+        "and this config's allow_concurrent_sweeps is false."
     ) + "".join(
         f" Run {run_id!r} needs recovery: its runner died and a trainer it started still runs. "
         f"Ask the user to {recover_run_step(run_id)}."

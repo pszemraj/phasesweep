@@ -397,7 +397,7 @@ def _spawn_blocked_supervisor(
     :param IO[str] stdout: Already-open file handle that receives the subprocess stdout.
     :param IO[str] stderr: Already-open file handle that receives the subprocess stderr.
     :param float | None deadline: Absolute ``time.monotonic()`` launch deadline, or ``None``.
-    :param Collection[int] held_lock_fds: Lock descriptors inherited only by the guardian.
+    :param Collection[int] held_lock_fds: Lock descriptors the guardian and the trainer inherit.
     :param tuple[str, str, str] lifecycle_args: Attempt directory, identity, and start time.
     :param str label: What the interrupt line calls the registered group.
     :raises _LaunchDeadlineExpired: When readiness exceeds the deadline; the group is aborted.
@@ -508,7 +508,7 @@ def run_supervised(
     :param str attempt_id: Attempt identity already persisted in Optuna.
     :param float | None wallclock_deadline: Absolute ``time.monotonic()`` phase/run deadline.
     :param str | None cwd: Trainer working directory; ``None`` retains invocation cwd.
-    :param Collection[int] held_lock_fds: Lock descriptors inherited by the guardian alone, which holds them until the trainer's process group is gone: a trial's GPU leases and its sweep's marker.
+    :param Collection[int] held_lock_fds: Lock descriptors, a trial's GPU leases and its sweep's marker. The guardian holds them until the trainer's process group is gone, and the trainer itself holds them if the guardian is killed first.
     :param str label: What the interrupt line calls this process while it runs.
     :raises PhaseSweepError: When the PID namespace is unreadable; nothing is launched.
     :raises ShutdownLaunchRefusedError: When shutdown blocks launch; the attempt is recorded exited.

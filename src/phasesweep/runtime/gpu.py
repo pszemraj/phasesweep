@@ -53,7 +53,7 @@ class GpuLeaseCancelledError(RuntimeError):
 
 @dataclass(frozen=True)
 class GpuAssignment:
-    """Trainer visibility plus descriptors transferred to its trusted guardian."""
+    """Trainer visibility plus the lease descriptors its guardian and the trainer inherit."""
 
     visible_devices: str | None
     lease_fds: tuple[int, ...]
@@ -85,9 +85,9 @@ def _try_host_gpu_lease(device: str) -> IO[str] | None:
 
 
 def _release_host_gpu_lease(lease: IO[str]) -> None:
-    """Close this process's lease copy without unlocking guardian copies.
+    """Close this process's lease copy without unlocking the guardian's and trainer's copies.
 
-    ``flock(LOCK_UN)`` acts on the shared open-file description and would release the guardian's
+    ``flock(LOCK_UN)`` acts on the shared open-file description and would release their
     inherited lock too; the lock stays held until the last descriptor closes.
 
     :param IO[str] lease: This process's lease handle.

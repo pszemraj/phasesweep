@@ -17,6 +17,11 @@ from phasesweep.engine.errors import ConcurrentSweepError
 from phasesweep.engine.locking import held_sweep_marker_fds, running_sweeps, sweep_marker
 from phasesweep.engine.state import GENERATION_ID_ATTR
 from phasesweep.runtime import files as runtime_files
+from phasesweep.runtime.reaper import (
+    PROCESS_IDENTITY_FILE,
+    is_same_live_process,
+    read_stale_process_identity,
+)
 from tests.conftest import (
     addressed_phase_study,
     invoke_cli,
@@ -52,8 +57,8 @@ def test_a_second_sweep_is_refused_by_default_and_names_the_running_experiment(
         assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 75
 
     assert str(refused.value) == (
-        "Another sweep is running on this machine (experiment 'running'), and this config's "
-        "allow_concurrent_sweeps is false."
+        "Another sweep or its trainer is running on this machine (experiment 'running'), and this "
+        "config's allow_concurrent_sweeps is false."
     )
     assert refused.value.remediation is None
     assert str(refused.value) in " ".join(capsys.readouterr().err.split())
@@ -99,7 +104,7 @@ def test_reads_and_previews_are_never_refused_and_previews_name_the_refusal(
             result = invoke_cli(argv)
             assert result.exit_code == 0, result.output
             text = " ".join(result.output.split())
-            assert "a launch would be refused: Another sweep is running on this machine" in text
+            assert "a launch would be refused: Another sweep or its trainer is running" in text
             assert "this config's allow_concurrent_sweeps is false" in text
         opted_in = write_experiment_config(
             tmp_path / "opted.yaml", finished.model_copy(update={"allow_concurrent_sweeps": True})
@@ -173,7 +178,7 @@ def test_a_marker_remains_held_after_the_controller_closes_its_copy(tmp_path: Pa
 
 @pytest.mark.integration
 def test_a_killed_sweeps_trainer_holds_the_marker_until_it_ends(harness: RerunHarness) -> None:
-    """A trainer that outlives its killed sweep refuses another experiment, and never its own experiment's rerun."""
+    """A trainer that outlives its killed sweep and guardian, as after ``pkill -9 -f phasesweep``, refuses another experiment until it ends, and never its own experiment's rerun."""
     phase = Phase(
         name="p",
         n_trials=1,
@@ -182,20 +187,33 @@ def test_a_killed_sweeps_trainer_holds_the_marker_until_it_ends(harness: RerunHa
         search_space={"model.n_layers": CategoricalParam(type="categorical", choices=[4])},
     )
     killed = harness.experiment("killed", phase)
-    other = make_experiment(experiment="other", workdir=str(harness.root / "other"))
+    other = make_experiment(
+        experiment="other",
+        persistent=harness.root / "other",
+        trainer=write_constant_trainer(harness.root),
+        n_trials=1,
+    )
 
     harness.interrupt(harness.config(killed), 0, signal.SIGKILL)
+    (record,) = (harness.root / "killed").rglob(PROCESS_IDENTITY_FILE)
+    identity = read_stale_process_identity(record.parent, expected_attempt_id=record.parent.name)
+    os.kill(identity.guardian_pid, signal.SIGKILL)
+    deadline = time.monotonic() + 30.0
+    while is_same_live_process(identity.guardian_pid, identity.guardian_starttime):
+        assert time.monotonic() < deadline, "the killed guardian is still running"
+        time.sleep(0.05)
 
-    assert [sweep.experiment for sweep in running_sweeps(other)] == [killed.experiment]
+    with pytest.raises(ConcurrentSweepError) as refused:
+        run_experiment(other)
+    assert refused.value.experiments == (killed.experiment,)
     assert running_sweeps(killed) == []
-    with pytest.raises(ConcurrentSweepError), sweep_marker(other, generation_id=None):
-        pass
 
     harness.release()
-    deadline = time.monotonic() + 30.0
     while running_sweeps(other):
         assert time.monotonic() < deadline, "the finished trainer's marker is still held"
         time.sleep(0.05)
+    assert run_experiment(other)["p"].trial_number == 0
+    assert _markers() == []
 
 
 def test_a_relocated_lock_directory_is_named_with_what_it_hides(

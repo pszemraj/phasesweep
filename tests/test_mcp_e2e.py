@@ -221,8 +221,8 @@ def test_sweep_guard_serializes_mcp_sweeps(tmp_path: Path) -> None:
         with pytest.raises(SweepsRunningError) as exc_info:
             app.launch("slowb")
         assert str(exc_info.value) == (
-            f"Another sweep is running on this machine (experiment 'slowa', run_id {run_a!r}), and "
-            "this config's allow_concurrent_sweeps is false."
+            "Another sweep or its trainer is running on this machine (experiment 'slowa', run_id "
+            f"{run_a!r}), and this config's allow_concurrent_sweeps is false."
         )
         # Once the first sweep ends, the other experiment launches.
         assert app.cancel(run_a)["state"] == "cancelled"

@@ -228,8 +228,8 @@ def test_launch_refuses_beside_another_sweep_before_spawn(
         app.launch("srv")
 
     assert str(refusal.value) == (
-        "Another sweep is running on this machine (experiment 'other'), and this config's "
-        "allow_concurrent_sweeps is false."
+        "Another sweep or its trainer is running on this machine (experiment 'other'), and this "
+        "config's allow_concurrent_sweeps is false."
     )
     assert store.launch_inventory()[0] == []
 
@@ -267,8 +267,8 @@ def test_a_run_of_another_experiment_blocks_a_launch_only_while_its_processes_ru
         f"Ask the user to {recover_run_step(run_id)}."
     )
     assert str(refusal.value) == (
-        f"Another sweep is running on this machine (experiment 'other', run_id {run_id!r}), and "
-        "this config's allow_concurrent_sweeps is false."
+        "Another sweep or its trainer is running on this machine (experiment 'other', run_id "
+        f"{run_id!r}), and this config's allow_concurrent_sweeps is false."
         f"{recovery if left == 'trainer' else ''}"
     )
 

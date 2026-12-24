@@ -426,39 +426,6 @@ def _reap_remaining_group(pgid: int, *, adopts: bool) -> str | None:
     return survivors
 
 
-def _close_trainer_fds(exec_fd: int) -> None:
-    """Close every non-stdio descriptor but the exec pipe before executing trainer code.
-
-    Only open descriptors are closed, because ``os.closerange`` without ``close_range`` costs one
-    ``close`` per possible descriptor, minutes at a 2**30 ``RLIMIT_NOFILE``.
-
-    :param int exec_fd: Close-on-exec write end of the exec pipe, kept open to report a failure.
-    """
-    open_fds: list[int] | None = None
-    for directory in ("/proc/self/fd", "/dev/fd"):
-        try:
-            fds = [int(name) for name in os.listdir(directory) if name.isdigit()]
-        except OSError:
-            continue
-        # A listing without exec_fd is not this process's (``/dev/fd`` without fdescfs).
-        if exec_fd in fds:
-            open_fds = fds
-            break
-    if open_fds is None:
-        try:
-            max_fd = int(os.sysconf("SC_OPEN_MAX"))
-        except (OSError, TypeError, ValueError):
-            max_fd = 1_048_576
-        os.closerange(3, exec_fd)
-        os.closerange(exec_fd + 1, max_fd)
-        return
-    for fd in open_fds:
-        if fd > 2 and fd != exec_fd:
-            # The listing's own descriptor is already closed.
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-
 def _run_trainer(ready_fd: int, ack_fd: int, exec_fd: int) -> int:
     """Create the trainer session, cross the launch barrier, and exec it.
 
@@ -498,7 +465,9 @@ def _run_trainer(ready_fd: int, ack_fd: int, exec_fd: int) -> int:
     # started from a shell has, so a pipeline in its command ends when its reader does.
     for interpreter_ignored in (signal.SIGPIPE, signal.SIGXFSZ):
         signal.signal(interpreter_ignored, signal.SIG_DFL)
-    _close_trainer_fds(exec_fd)
+    # The lock descriptors the controller passed stay open in the trainer, so a trainer that
+    # outlives a killed controller and guardian still holds its GPU leases and its sweep's
+    # marker. No other descriptor reaches it: the pipes are closed above or on exec.
     try:
         os.execve("/bin/sh", ["/bin/sh", "-c", cmd], env)
     except OSError:

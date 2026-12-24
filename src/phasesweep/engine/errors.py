@@ -259,7 +259,7 @@ class ConcurrentSweepError(PhaseSweepError):
         """
         named = ", ".join(repr(name) for name in experiments)
         return cls(
-            "Another sweep is running on this machine "
+            "Another sweep or its trainer is running on this machine "
             f"({'experiment' if len(experiments) == 1 else 'experiments'} {named}), and this "
             "config's allow_concurrent_sweeps is false.",
             experiments=experiments,

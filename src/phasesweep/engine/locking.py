@@ -392,7 +392,7 @@ def _read_marker(handle: IO[str]) -> RunningSweep:
 
 
 def _probe_sweep_marker(path: Path, *, remove_stale: bool) -> RunningSweep | None:
-    """Read a held marker, or optionally remove it once no sweep or guardian holds it.
+    """Read a held marker, or optionally remove it once no process holds it.
 
     :param Path path: Marker to probe through a separate open file description.
     :param bool remove_stale: Whether to remove a marker whose exclusive lock has cleared.
@@ -417,8 +417,7 @@ def _held_sweep_markers(*, own: Path | None, remove_stale: bool) -> Iterator[Run
     so two probers never take each other for a sweep.
 
     :param Path | None own: The caller's own marker, left out.
-    :param bool remove_stale: Remove markers no sweep or guardian holds; reads leave them for
-        the next sweep.
+    :param bool remove_stale: Remove markers no process holds; reads leave them for the next sweep.
     :raises UnsafeLockPathError: The lock directory is unusable.
     :raises OSError: The lock directory or a marker cannot be read.
     :return Iterator[RunningSweep]: The sweeps holding their markers, in marker-name order.
@@ -439,13 +438,12 @@ def running_sweeps(
 
     A held marker of the launching experiment's own artifact root is left out. A live sweep
     there holds the experiment lock, which refuses the launch before the guard; with that lock
-    free, the marker is held by the guardian of a trainer that outlived the run, and the
+    free, the marker is held by a trainer that outlived the run, or by its guardian, and the
     launch's own recovery stops that trainer.
 
     :param Experiment launching: The experiment to launch.
     :param Path | None own: The caller's own marker, left out.
-    :param bool remove_stale: Remove markers no sweep or guardian holds; reads leave them for
-        the next sweep.
+    :param bool remove_stale: Remove markers no process holds; reads leave them for the next sweep.
     :raises UnsafeLockPathError: The lock directory is unusable.
     :raises OSError: The lock directory or a marker cannot be read.
     :return list[RunningSweep]: The running sweeps, in marker-name order.
@@ -501,8 +499,9 @@ _held_marker_fds: dict[str, int] = {}
 def held_sweep_marker_fds(experiment: Experiment) -> tuple[int, ...]:
     """Return the descriptor of this sweep's marker, if held by the controller.
 
-    A trainer's guardian inherits its own sweep's marker with its GPU leases, so another
-    sweep is still refused if this controller exits before the trainer ends.
+    A trainer and its guardian inherit their own sweep's marker with the trial's GPU leases, so
+    another sweep is still refused while the trainer runs, whichever of this controller and the
+    guardian is killed.
 
     :param Experiment experiment: The sweep launching the trainer.
     :return tuple[int, ...]: The marker descriptor, empty outside that sweep.
@@ -560,7 +559,7 @@ def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterat
         finally:
             del _held_marker_fds[root]
     finally:
-        # Close only our copy: LOCK_UN would release the guardian's lock too.
+        # Close only our copy: LOCK_UN would release the guardian's and the trainer's lock too.
         with contextlib.suppress(OSError):
             handle.close()
         staged.unlink(missing_ok=True)
