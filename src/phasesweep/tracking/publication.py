@@ -887,7 +887,7 @@ def _save_reading(
             reading=_load_generation_experiment(_experiment_dir(experiment), generation_id),
         )
     _save_former_winners(
-        experiment, generation_id, bindings, read=trials.keys() | winners, timestamp=timestamp
+        experiment, generation_id, read=trials.keys() | winners, timestamp=timestamp
     )
     # A rebuilt winner reference leaves the winner tag to a newer reading its run shows.
     superseded = {
@@ -901,12 +901,11 @@ def _save_reading(
 def _save_former_winners(
     experiment: Experiment,
     generation_id: str,
-    phases: Collection[str],
     *,
     read: Collection[str],
     timestamp: int | None,
 ) -> None:
-    """Save a record without the winner tag for each run a published phase's former study selected.
+    """Clear the winner tag on runs that the current publication no longer reads or selects.
 
     A parent's new winner gives its child another study, as every in-memory run gives each phase.
     That study's reading never reaches the runs of the former one, so the newest record of the
@@ -915,7 +914,6 @@ def _save_former_winners(
 
     :param Experiment experiment: Configured experiment.
     :param str generation_id: Published generation.
-    :param Collection[str] phases: Phases the generation published a winner for.
     :param Collection[str] read: Attempt IDs the generation read or selected.
     :param int | None timestamp: Metric timestamp of a rebuilt generation, whose records leave a
         newer reading alone, or ``None`` for now.
@@ -925,12 +923,11 @@ def _save_former_winners(
     if delivery_record_path(experiment, generation_id, SUMMARY_RECORD).exists():
         return
     former: set[str] = set()
-    for phase in phases:
-        for path in tracking_root(experiment).glob(f"*/{DELIVERY_DIR}/winner-{phase}.json"):
-            # The record name identifies the selecting phase, which may have taken this run.
-            binding = validate_binding(_read_delivery(path).binding)
-            if binding["attempt_id"] not in read:
-                former.add(binding["attempt_id"])
+    # A phase can disappear or change names in the same edit that changes its winner.
+    for path in tracking_root(experiment).glob(f"*/{DELIVERY_DIR}/winner-*.json"):
+        binding = validate_binding(_read_delivery(path).binding)
+        if binding["attempt_id"] not in read:
+            former.add(binding["attempt_id"])
     for attempt_id, shown in _shown_attempts(experiment, former).items():
         if not shown.winner or (timestamp is not None and shown.timestamp > timestamp):
             continue

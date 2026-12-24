@@ -387,8 +387,9 @@ def test_a_renamed_parents_run_names_the_phases_that_select_it(
     assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == won
 
 
+@pytest.mark.parametrize("together", [False, True], ids=["separate", "one-edit"])
 def test_the_winner_tag_moves_off_the_run_a_renamed_phase_stops_selecting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, together: bool
 ) -> None:
     """Narrowing a renamed phase's search moves both current winners and keeps their history."""
     chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
@@ -399,11 +400,12 @@ def test_the_winner_tag_moves_off_the_run_a_renamed_phase_stops_selecting(
     parent, child = config["phases"]
     parent["name"] = "layers"
     child["inherits"] = ["layers"]
-
-    renamed, second = _published(Experiment.model_validate(config))
-    assert renamed["layers"].attempt_id == renamed["rate"].attempt_id == taken
+    child["name"] = "learning_rate"
     old_run = f"run-{taken}"
-    assert _shown(uploads)[old_run].tags["phasesweep.winner"] == "true"
+    if not together:
+        renamed, second = _published(Experiment.model_validate(config))
+        assert renamed["layers"].attempt_id == renamed["learning_rate"].attempt_id == taken
+        assert _shown(uploads)[old_run].tags["phasesweep.winner"] == "true"
 
     axis = parent["search_space"]["model.depth"]
     selected_depth = earlier["depth"].params["model.depth"]
@@ -414,13 +416,16 @@ def test_the_winner_tag_moves_off_the_run_a_renamed_phase_stops_selecting(
     winners, third = _published(experiment)
 
     assert publication.sync_tracking(experiment)["pending"] == 0
-    assert winners["layers"].attempt_id == winners["rate"].attempt_id != taken
+    assert winners["layers"].attempt_id == winners["learning_rate"].attempt_id != taken
     new_run = f"run-{winners['layers'].attempt_id}"
     runs = _shown(uploads)
     assert {run_id for run_id, run in runs.items() if "phasesweep.winner" in run.tags} == {new_run}
     assert runs[old_run].tags[f"{WINNER_GENERATION_TAG_PREFIX}{first}"] == "depth,rate"
-    assert runs[old_run].tags[f"{WINNER_GENERATION_TAG_PREFIX}{second}"] == "layers,rate"
-    assert runs[new_run].tags[f"{WINNER_GENERATION_TAG_PREFIX}{third}"] == "layers,rate"
+    if not together:
+        assert (
+            runs[old_run].tags[f"{WINNER_GENERATION_TAG_PREFIX}{second}"] == "layers,learning_rate"
+        )
+    assert runs[new_run].tags[f"{WINNER_GENERATION_TAG_PREFIX}{third}"] == "layers,learning_rate"
 
 
 def test_a_run_its_parent_rejected_finishes_again_once_a_child_selects_it(
