@@ -988,7 +988,10 @@ def extract_trial_result(
                 ),
                 "",
             )
-            listed = " List any other variable it needs in execution.inherit_env."
+            listed = (
+                " List any other variable it needs in execution.inherit_env, or in "
+                "execution.passthrough_env if it cannot change results."
+            )
             _warn_once(
                 log,
                 ("narrowed-environment-exit", experiment.experiment, ctx.phase),
