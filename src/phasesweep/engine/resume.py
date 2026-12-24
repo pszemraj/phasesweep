@@ -359,12 +359,11 @@ def _preflight_resume(
         phase that will actually execute.
     :param float | None run_deadline: Whole-run monotonic deadline, when configured.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study by phase name.
-    :param bool before_recovery: Check settled parents before touching surviving trainers.
+    :param bool before_recovery: Check settled phases before touching surviving trainers.
     :raises StudyFingerprintMismatchError: The reached study's stored
         fingerprint does not match the current config.
-    :raises TrialTargetRefusedError: A reached study already requires a higher target.
-    :raises ReplayWithoutFeasibleTrialError: A settled parent cannot select a winner.
-    :return dict[str, Winner]: The skipped winners and, before recovery, replayable parents.
+    :raises ReplayWithoutFeasibleTrialError: A settled phase cannot select a winner.
+    :return dict[str, Winner]: The skipped winners and, before recovery, replayable winners.
     """
     from phasesweep.engine.preview import replay_addresses
 
@@ -375,15 +374,9 @@ def _preflight_resume(
         # Only a settled parent fixes its child's study before the run reaches it.
         required = {phase.name for _, phase in experiment.phases_from(from_phase)}
         replay = replay_addresses(experiment, studies, {}, skipped=winners, required=required)
-        winners = {
-            name: winner for name, winner in replay.winners.items() if winner.trial_number >= 0
-        }
-    reached = _verify_reached_identities(
-        experiment, studies, from_phase=from_phase, winners=winners
-    )
-    if before_recovery:
-        for phase, study in reached:
-            _validate_trial_target(study, phase, experiment)
+        # The caller checks identities, targets and launches together with these winners.
+        return {name: winner for name, winner in replay.winners.items() if winner.trial_number >= 0}
+    _verify_reached_identities(experiment, studies, from_phase=from_phase, winners=winners)
     return winners
 
 

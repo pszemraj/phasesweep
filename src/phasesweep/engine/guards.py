@@ -161,14 +161,13 @@ def _preflight_existing_studies(
 
 def check_recorded_studies(
     ledger: ClaimedLedger, *, from_phase: str | None, winners: Mapping[str, Winner]
-) -> dict[str, tuple[optuna.Study, ...]]:
+) -> None:
     """Refuse what the recorded studies already rule out, before anything recovers them.
 
     :param ClaimedLedger ledger: The claimed ledger, whose studies can hold RUNNING trials.
     :param str | None from_phase: Optional first phase the run executes.
     :param Mapping[str, Winner] winners: Settled parents and verified skipped winners.
     :raises Exception: The refusals :func:`_preflight_existing_studies` raises for them.
-    :return dict[str, tuple[optuna.Study, ...]]: The studies, by phase name.
     """
     errors: list[Exception] = []
     studies = _checked_studies(ledger.experiment, ledger.studies, errors)
@@ -176,7 +175,6 @@ def check_recorded_studies(
         _study_refusals(ledger.experiment, studies, from_phase=from_phase, winners=winners)
     )
     _raise_collected_errors(errors)
-    return studies
 
 
 def _study_refusals(

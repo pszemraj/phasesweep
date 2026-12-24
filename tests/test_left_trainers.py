@@ -200,16 +200,16 @@ def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None
     assert _launches(harness) == 2
 
 
-@pytest.mark.parametrize("refusal", ["target", "parent", "environment"])
+@pytest.mark.parametrize("refusal", ["target", "parent", "environment", "earlier", "removed"])
 def test_a_refused_chain_leaves_its_child_trainer_running(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
-    """The settled parent and its child's known launch conditions are checked before recovery."""
+    """A settled refusal leaves a later trainer alone even if the edit removed its phase."""
     monkeypatch.setenv("MODE", "a")
     parent = _PHASE.model_copy(update={"n_trials": 1})
     child = Phase(
         name="q",
-        inherits=["p"],
+        inherits=[] if refusal in ("earlier", "removed") else ["p"],
         n_trials=3,
         gpu_policy="none",
         sampler=_PHASE.sampler,
@@ -221,21 +221,29 @@ def test_a_refused_chain_leaves_its_child_trainer_running(
     config = harness.config(experiment)
     harness.interrupt(config, 2, signal.SIGKILL)
 
-    if refusal == "parent":
+    if refusal in ("parent", "earlier"):
         metric = experiment.metric.model_copy(update={"max": 0.0})
-        lowered = child.model_copy(update={"n_trials": 2})
+        later = child.model_copy(update={"n_trials": 2}) if refusal == "parent" else child
         with pytest.raises(ReplayWithoutFeasibleTrialError):
             run_experiment(
-                experiment.model_copy(update={"phases": [parent, lowered], "metric": metric})
+                experiment.model_copy(
+                    update={
+                        "phases": [parent, later],
+                        "metric": metric,
+                        "timeout_seconds_per_run": 5.0,
+                    }
+                )
             )
-    elif refusal == "environment":
+    elif refusal in ("environment", "removed"):
         monkeypatch.setenv("MODE", "b")
-        raised = child.model_copy(update={"n_trials": 4})
+        phases = (
+            [parent.model_copy(update={"n_trials": 2})]
+            if refusal == "removed"
+            else [parent, child.model_copy(update={"n_trials": 4})]
+        )
         with pytest.raises(StudyFingerprintMismatchError, match='MODE "a" -> "b"'):
             run_experiment(
-                experiment.model_copy(
-                    update={"phases": [parent, raised], "timeout_seconds_per_run": 5.0}
-                )
+                experiment.model_copy(update={"phases": phases, "timeout_seconds_per_run": 5.0})
             )
         monkeypatch.setenv("MODE", "a")
     else:

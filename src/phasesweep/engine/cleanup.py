@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from operator import itemgetter
 from typing import NamedTuple
@@ -413,7 +413,6 @@ def await_left_trainers(
     studies: Mapping[str, Sequence[optuna.Study]],
     cleanup_report: _PreflightCleanupReport,
     *,
-    refuse: Callable[[], object],
     run_deadline: float | None,
 ) -> None:
     """Wait for the trainers a killed run left running, so that recovery reads their results.
@@ -424,7 +423,6 @@ def await_left_trainers(
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each phase.
     :param _PreflightCleanupReport cleanup_report: The run's cleanup evidence.
-    :param Callable[[], object] refuse: Raises whatever refuses this run however the trainers end.
     :param float | None run_deadline: Deadline of the whole run, if configured.
     :raises PhaseSweepShutdown: A shutdown signal ended the wait, and the trainers were stopped.
     """
@@ -436,9 +434,6 @@ def await_left_trainers(
             for study in studies.get(phase.name, ()):
                 training, _, slots = _awaited(experiment, phase, study)
                 left = _live(experiment, phase, training)
-                if left:
-                    # A refused run neither waits for a trainer nor stops one.
-                    refuse()
                 # Stopped before the wait, during which it could finish and exceed the target.
                 for _, attempt, _, _ in left[slots:]:
                     _resolve_attempt(attempt, confirm=True)

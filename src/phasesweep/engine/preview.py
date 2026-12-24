@@ -718,7 +718,7 @@ def replay_addresses(
     :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
     :param Mapping[str, Winner] skipped: Verified winners carried by a run from a later phase.
     :param Collection[str] required: Phases that must select a winner before recovery can proceed.
-    :raises ReplayWithoutFeasibleTrialError: A required parent is settled without a winner.
+    :raises ReplayWithoutFeasibleTrialError: A required phase is settled without a winner.
     :return StudyAddresses: Addresses and the known and pending parent selections behind them.
     """
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
@@ -750,7 +750,7 @@ def replay_addresses(
         inherited = _inherited_override_payload(phase, inherited_winners)
         name = phase_study_name(experiment, phase, inherited)
         addresses[phase.name] = StudyAddress(name, inherited)
-        if stand_ins or phase.name not in needed:
+        if stand_ins or (phase.name not in needed and phase.name not in required):
             continue
         study = study_named(every.get(phase.name, ()), name)
         if study is None:

@@ -357,18 +357,13 @@ def run_experiment(
             )
             # Registry recovery can stop a live trainer even when the edited search drops its
             # value or phase and the wait sees nothing. Check stable refusals before either.
-            known = (
-                check_resume(studies=claimed.studies, before_recovery=True)
-                if attempt_ops._attempt_registry_entries(experiment)
-                else {}
-            )
+            if attempt_ops._attempt_registry_entries(experiment):
+                known = check_resume(studies=claimed.studies, before_recovery=True)
+                guard_ops.check_recorded_studies(claimed, from_phase=from_phase, winners=known)
             await_left_trainers(
                 experiment,
                 claimed.studies,
                 cleanup,
-                refuse=lambda: guard_ops.check_recorded_studies(
-                    claimed, from_phase=from_phase, winners=known
-                ),
                 run_deadline=run_deadline,
             )
             existing_studies = guard_ops._preflight_existing_studies(
