@@ -25,9 +25,9 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.ledger import open_registry_study
 from phasesweep.engine.optuna import (
+    DrawHistory,
     _counted_outcome,
     _study_phase,
-    _trial_target,
     tpe_feasibility,
 )
 from phasesweep.engine.paths import _attempt_dir, _attempts_dir, _experiment_dir, _phase_dir
@@ -49,7 +49,6 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     RecoveredTrialState,
     _completed_trainer_duration,
-    _finished_trials,
     _parsed_trial_outcome,
     _ParsedTrialOutcome,
     _recorded_trial_dir,
@@ -1593,14 +1592,15 @@ def _tell_recovered_trial(
     except Exception:
         # The settlement is committed; a line that cannot be read never undoes it.
         return
+    draws = DrawHistory(trials)
     log_trial_line(
         producing,
         phase,
         settled,
         trials,
-        len(_finished_trials(trials)),
+        len(draws.finished),
         recovered=True,
-        target=_trial_target(phase, trials),
+        target=draws.target(phase),
     )
 
 

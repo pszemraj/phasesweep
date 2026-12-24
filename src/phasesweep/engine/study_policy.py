@@ -42,7 +42,6 @@ from phasesweep.engine.optuna import (
     _counted_outcome,
     _trial_count_state,
     _trial_run_state,
-    _trial_target,
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir
@@ -242,8 +241,9 @@ def _standing_abort(
         new work may follow it.
     """
     trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    target = _trial_target(phase, trials)
+    draws = DrawHistory(trials)
+    finished = len(draws.finished)
+    target = draws.target(phase)
     abort = policy_state.abort
     if abort is None:
         if finished >= target or (
@@ -801,10 +801,11 @@ def _rerun_slots(
         for trial in trials
         if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
     ]
-    slots = [*queued, *_scheduled_reruns(DrawHistory(trials), phase, after_undrawn=True)]
+    draws = DrawHistory(trials)
+    slots = [*queued, *_scheduled_reruns(draws, phase, after_undrawn=True)]
     if phase is None:
         return slots
-    return slots[: max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))]
+    return slots[: max(0, draws.target(phase) - len(draws.finished))]
 
 
 def _pending_reruns(
@@ -921,27 +922,25 @@ class _RaisedTarget(NamedTuple):
     missing: int
 
 
-def _covering_target(
-    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], done: Collection[int]
-) -> int | None:
+def _covering_target(phase: Phase, draws: DrawHistory, done: Collection[int]) -> int | None:
     """Return the ``n_trials`` with a slot for each result a finite search space or fixed configuration lacks.
 
     It lacks what its target asked for: every cell, or as many of them as its ``n_trials``.
 
     :param Phase phase: A phase with a finite number of distinct trials.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :param DrawHistory draws: Draws of the stopped study.
     :param Collection[int] done: The draw positions that have a result.
     :return int | None: The target, or ``None`` when no result is missing.
     """
     cells = drawn_cells(phase, retried=0)
     assert cells is not None  # The caller names a finite phase.
     missing = min(cells, phase.n_trials) - len(done)
-    return len(_finished_trials(trials)) + missing if missing > 0 else None
+    return len(draws.finished) + missing if missing > 0 else None
 
 
 def _retrying_target(
     phase: Phase,
-    trials: Sequence[optuna.trial.FrozenTrial],
+    draws: DrawHistory,
     abort: Mapping[str, object] | None,
     done: AbstractSet[int],
     covering: int,
@@ -951,13 +950,12 @@ def _retrying_target(
     New draws use up a raise before it opens a failed one again (:meth:`phasesweep.engine.optuna.DrawHistory.settled`), so a slot for each missing result can be too few.
 
     :param Phase phase: A phase with a finite number of distinct trials.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :param DrawHistory draws: Draws of the stopped study.
     :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
     :param AbstractSet[int] done: The draw positions that have a result, every measured one among them.
     :param int covering: The target with a slot for each missing result (:func:`_covering_target`).
     :return int: The target.
     """
-    draws = DrawHistory(trials)
     missing = covering - len(draws.finished)
     target = max(covering, _lowest_raise(phase, abort))
     while True:
@@ -982,7 +980,7 @@ def _lowest_raise(phase: Phase, abort: Mapping[str, object] | None) -> int:
 
 
 def _raised_target(
-    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object] | None
+    phase: Phase, draws: DrawHistory, abort: Mapping[str, object] | None
 ) -> _RaisedTarget | None:
     """Return the raised ``n_trials`` that a stopped or finished phase without a winner needs.
 
@@ -995,22 +993,22 @@ def _raised_target(
     target an abort stopped at (:func:`_target_raised`).
 
     :param Phase phase: The phase.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :param DrawHistory draws: Draws of the stopped study.
     :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
     :return _RaisedTarget | None: The target, or ``None`` when every configuration was measured, so
         no raise launches a trial.
     """
     lowest = _lowest_raise(phase, abort)
-    finished = len(_finished_trials(trials))
+    finished = len(draws.finished)
     distinct = distinct_trials(phase)
     if distinct is None or (draws_whole_groups(phase) and phase.n_trials < distinct):
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
-        launching = next(raised for raised in raises if _trial_target(raised, trials) > finished)
+        launching = next(raised for raised in raises if draws.target(raised) > finished)
         return _RaisedTarget(launching.n_trials, 0)
-    measured = DrawHistory(trials).measured
-    covering = _covering_target(phase, trials, measured)
+    measured = draws.measured
+    covering = _covering_target(phase, draws, measured)
     if covering is not None:
-        named = _retrying_target(phase, trials, abort, measured, covering)
+        named = _retrying_target(phase, draws, abort, measured, covering)
         return _RaisedTarget(named, covering - finished)
     cells = drawn_cells(phase, retried=0)
     if cells is not None and len(measured) >= cells:
@@ -1028,26 +1026,28 @@ def _corrected_bound(one: bool) -> str:
 
 
 def _ending_trials(
-    experiment: Experiment, study: optuna.Study, abort: Mapping[str, object] | None
+    experiment: Experiment,
+    study: optuna.Study,
+    draws: DrawHistory,
+    abort: Mapping[str, object] | None,
 ) -> list[optuna.trial.FrozenTrial]:
     """Return the trials whose outcomes stopped a phase or left it without a winner.
 
     :param Experiment experiment: Config whose bounds the streak is replayed under.
     :param optuna.Study study: The phase's study.
+    :param DrawHistory draws: Draws of the stopped study.
     :param Mapping[str, object] | None abort: The standing abort, or ``None`` when the phase
         reached its target.
     :return list[optuna.trial.FrozenTrial]: The failure streak and the results refused before it,
         which corrected settings read too, or every finished trial at the target; none for a phase
         stopped on an error, which no trial's outcome explains.
     """
-    trials = study.get_trials(deepcopy=False)
-    finished = _finished_trials(trials)
+    finished = draws.finished
     if abort is None:
         return finished
     if _tripped_streak(abort) is None:
         return []
     streak = _load_phase_policy_state(study, experiment).streak
-    draws = DrawHistory(trials)
     return [
         trial
         for trial in finished
@@ -1107,15 +1107,15 @@ def with_next_launch(
             f"{text} {'It was' if one else 'All of them were'} outside the bounds; "
             f"a {_corrected_bound(one)}"
         )
-    trials = study.get_trials(deepcopy=False)
-    finished = _finished_trials(trials)
-    raised = _raised_target(phase, trials, abort)
+    draws = DrawHistory(study.get_trials(deepcopy=False))
+    finished = draws.finished
+    raised = _raised_target(phase, draws, abort)
     if raised is not None:
-        ended = _ending_trials(experiment, study, abort)
+        ended = _ending_trials(experiment, study, draws, abort)
         failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
         key = f"phases[{phase.name}].n_trials"
         # A higher limit runs what the target has left, to which a raised n_trials adds a trial.
-        open_target = len(finished) < _trial_target(phase, trials)
+        open_target = len(finished) < draws.target(phase)
         streak = _tripped_streak(abort or {}) if open_target else None
         limit = f"phases[{phase.name}].max_consecutive_failures above {streak} runs the rest."
         if any(_failure_reason_starts(trial, LOST_RUN_REASON_PREFIX) for trial in failed):
@@ -1127,15 +1127,14 @@ def with_next_launch(
             text = f"{text} {_unread_results(ended)}"
             # Corrected settings read what finished, so a raise is named only for configurations
             # that do not fit the target, and only if it trains no finished one again.
-            draws = DrawHistory(trials)
             positions = draws.positions
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
-            covering = _covering_target(phase, trials, read) if raised.missing else None
+            covering = _covering_target(phase, draws, read) if raised.missing else None
             if covering is not None and covering > phase.n_trials:
-                named = _retrying_target(phase, trials, abort, read, covering)
+                named = _retrying_target(phase, draws, abort, read, covering)
                 rest = phase.model_copy(update={"n_trials": named})
                 again = [positions[each.number] in read for each in _failed_draws(rest, draws)]
-                if again == sorted(again) and _trial_target(rest, trials) == covering:
+                if again == sorted(again) and draws.target(rest) == covering:
                     return f"{text} {key}={named} runs the rest."
             if streak is not None:
                 return f"{text} If the settings are right, {limit}"

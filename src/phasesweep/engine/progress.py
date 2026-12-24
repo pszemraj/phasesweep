@@ -108,7 +108,7 @@ def log_trial_line(
         trial it reruns.
     :param int finished: Trials of the phase's study that count toward its target now.
     :param bool recovered: Whether a later run's recovery settled the trial.
-    :param int target: The study's ``_trial_target``, the finished trials that complete the phase.
+    :param int target: The number of finished trials that complete the phase.
     :param str | None taken_from: The trial of another phase that trained this one's result, as
         :func:`phasesweep.engine.read.source_labels` spells it; the line then carries no
         duration, which is that trial's, defaults to None.

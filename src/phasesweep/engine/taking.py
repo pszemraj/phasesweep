@@ -34,7 +34,7 @@ from phasesweep.engine.fingerprints import (
     same_extraction,
 )
 from phasesweep.engine.launch_environment import environment_changes, same_cohort
-from phasesweep.engine.optuna import TakenFrom, _study_phase, _trial_target, taken_from
+from phasesweep.engine.optuna import DrawHistory, TakenFrom, _study_phase, taken_from
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.state import (
@@ -420,8 +420,11 @@ def log_takes(
     """
     from phasesweep.engine.read import source_labels
 
+    if not takes:
+        return
     trials = study.get_trials(deepcopy=False)
-    labels = source_labels(experiment, study) if takes else {}
+    labels = source_labels(experiment, study)
+    target = DrawHistory(trials).target(phase)
     for number in takes:
         log_trial_line(
             experiment,
@@ -430,6 +433,6 @@ def log_takes(
             trials,
             len(_finished_trials(trials[: number + 1])),
             recovered=False,
-            target=_trial_target(phase, trials),
+            target=target,
             taken_from=labels[number],
         )

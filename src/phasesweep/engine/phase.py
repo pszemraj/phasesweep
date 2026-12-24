@@ -60,9 +60,9 @@ from phasesweep.engine.ledger import (
     open_phase_study,
 )
 from phasesweep.engine.optuna import (
+    DrawHistory,
     _measured_trial_count,
     _suggest_all,
-    _trial_target,
     taken_rows,
 )
 from phasesweep.engine.paths import (
@@ -998,8 +998,9 @@ def _after_trial(
             with contextlib.suppress(Exception):
                 study.stop()
         trials = study.get_trials(deepcopy=False)
-        finished = len(_finished_trials(trials))
-        target = _trial_target(phase, trials)
+        draws = DrawHistory(trials)
+        finished = len(draws.finished)
+        target = draws.target(phase)
         # A first measurement can release an earlier failure this ordinal still counts.
         ordinal = min(run.finished_ordinals.get(trial.number, finished), target)
         log_trial_line(experiment, phase, trial, trials, ordinal, recovered=False, target=target)
@@ -1040,10 +1041,11 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     phase = run.phase
     study = run.study
     trials_after = study.get_trials(deepcopy=False)
-    finished_after = len(_finished_trials(trials_after))
+    draws = DrawHistory(trials_after)
+    finished_after = len(draws.finished)
     measured_after = _measured_trial_count(trials_after)
     ended = run.aborted and retries_ended(study, experiment, phase)
-    unspent = finished_after < _trial_target(phase, trials_after)
+    unspent = finished_after < draws.target(phase)
     incomplete = unspent and not ended
     if incomplete and run.optimize_deadline is not None:
         run.deadline_exhausted |= time.monotonic() >= run.optimize_deadline
@@ -1367,9 +1369,9 @@ def _run_phase(
                             callbacks=[functools.partial(_after_trial, run)],
                             catch=(TrialExecutionError,),
                         )
-                    trials_after = study.get_trials(deepcopy=False)
-                    run.finished_trials = len(_finished_trials(trials_after))
-                    remaining = _trial_target(phase, trials_after) - run.finished_trials
+                    draws = DrawHistory(study.get_trials(deepcopy=False))
+                    run.finished_trials = len(draws.finished)
+                    remaining = draws.target(phase) - run.finished_trials
                     if (
                         remaining <= 0
                         or _settled_trial_count(study) == settled_before
@@ -1398,13 +1400,13 @@ def _run_phase(
                             _validate_selection_evidence(experiment, {phase.name: study})
                             state = _load_phase_policy_state(study, experiment)
                             run.resume_from(state)
-                            adopted_trials = study.get_trials(deepcopy=False)
-                            run.finished_trials = len(_finished_trials(adopted_trials))
+                            draws = DrawHistory(study.get_trials(deepcopy=False))
+                            run.finished_trials = len(draws.finished)
                             if state.abort is not None:
                                 run.abort_recorded = True
                                 run.stop_launches()
                                 break
-                            remaining = _trial_target(phase, adopted_trials) - run.finished_trials
+                            remaining = draws.target(phase) - run.finished_trials
                             if remaining <= 0:
                                 break
                         if optimize_deadline is not None:

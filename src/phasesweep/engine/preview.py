@@ -63,9 +63,9 @@ from phasesweep.engine.launch_environment import (
 )
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
 from phasesweep.engine.optuna import (
+    DrawHistory,
     _phase_namespace,
     _suggest_all,
-    _trial_target,
     study_named,
     taken_rows,
 )
@@ -317,11 +317,12 @@ def _addressed_study(
         # The projection walks a refused config under its recorded identity, and the ledger
         # preflight checks only a phase that inherits nothing.
         _verify_recorded_identity(study, experiment, phase)
-    remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
+    draws = DrawHistory(trials)
+    remaining = max(0, draws.target(phase) - len(draws.finished))
     _, environment = reusable_studies(experiment, phase, inherited, study, siblings)
     assert environment is not None  # This shell's launch decides where no trial does.
     lending, open_takes = NOTHING_LENT, 0
-    if study is None or next_slot(study, experiment, phase) is not None:
+    if study is None or next_slot(study, experiment, phase, draws=draws) is not None:
         lending, open_takes = recorded.trainings.lend_to(
             experiment, phase, inherited_winners, environment
         )

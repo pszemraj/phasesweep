@@ -78,7 +78,6 @@ from phasesweep.engine.optuna import (
     _suggest_all,
     _trial_count_state,
     _trial_run_state,
-    _trial_target,
     taken_from,
     tpe_feasibility,
 )
@@ -592,7 +591,12 @@ _FILLED = "a kept attempt of the phase finished this rerun"
 
 
 def next_slot(
-    study: optuna.Study, experiment: Experiment, phase: Phase, launching: Collection[int] = ()
+    study: optuna.Study,
+    experiment: Experiment,
+    phase: Phase,
+    launching: Collection[int] = (),
+    *,
+    draws: DrawHistory | None = None,
 ) -> Slot | None:
     """Return the trial a run of the study allocates next: the one budget rule.
 
@@ -605,12 +609,15 @@ def next_slot(
     :param Phase phase: The phase whose target applies.
     :param Collection[int] launching: Rows whose rerun the run launches, each holding one trial
         of the target, defaults to none.
+    :param DrawHistory | None draws: History of the current study snapshot, read from the study if omitted.
     :return Slot | None: The slot, or ``None`` when the target is met or an accepted partial
         result holds it.
     """
-    trials = study.get_trials(deepcopy=False)
+    if draws is None:
+        draws = DrawHistory(study.get_trials(deepcopy=False))
+    trials = draws.trials
     if (
-        len(_finished_trials(trials)) + len(launching) >= _trial_target(phase, trials)
+        len(draws.finished) + len(launching) >= draws.target(phase)
         or accepted_partial(study, experiment, phase) is not None
     ):
         return None
@@ -622,9 +629,7 @@ def next_slot(
             if source not in launching:
                 return Slot(by_number[source], trial)
     scheduled = [
-        trial
-        for trial in _scheduled_reruns(DrawHistory(trials), phase)
-        if trial.number not in launching
+        trial for trial in _scheduled_reruns(draws, phase) if trial.number not in launching
     ]
     return Slot(scheduled[0]) if scheduled else Slot(None)
 
@@ -888,7 +893,7 @@ def _next_kept(
         if kept.unasked and kept.draw not in held and (kept.position is None or kept.position <= at)
     ]
     axis = repeat_axis(phase.repeats, phase.search_space)
-    if axis is not None and draws_whole_groups(phase):
+    if fresh and axis is not None and draws_whole_groups(phase):
         opened = {group_key(row.params, axis) for row in history.trials if axis.key in row.params}
         cells = drawn_cells(phase, retried=history.retried) or 0
         if len(opened) * len(axis.values) >= cells:
@@ -1071,7 +1076,7 @@ def walk(
             if undrawn and fresh:
                 retry = Slot(None)
         if replay is None:
-            slot = next_slot(mirror, experiment, phase, launching)
+            slot = next_slot(mirror, experiment, phase, launching, draws=draws)
             # Settled draws let the target lapse, but their kept retries still fill it.
             if slot is None and accepted_partial(mirror, experiment, phase) is None:
                 slot = retry
@@ -1609,8 +1614,9 @@ def _partial_replay(
     :return _PartialReplay | None: Proof the accepted cohort fits the study, or none.
     """
     trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    if finished >= _trial_target(phase, trials):
+    draws = DrawHistory(trials)
+    finished = len(draws.finished)
+    if finished >= draws.target(phase):
         return None
     own = accepted_partial(study, experiment, phase)
     if own is not None:
@@ -1734,8 +1740,9 @@ def carry_partial_decision(
     :return bool: Whether the combined cohort is partial and has such a result, so its boundary was written.
     """
     trials = study.get_trials(deepcopy=False)
-    finished = len(_finished_trials(trials))
-    if finished >= _trial_target(phase, trials) or not has_partial_result(study, experiment, phase):
+    draws = DrawHistory(trials)
+    finished = len(draws.finished)
+    if finished >= draws.target(phase) or not has_partial_result(study, experiment, phase):
         return False
     _record_accepted_partial_decision(
         study,
@@ -1926,8 +1933,9 @@ def launch_batch(
     :return int: Maximum launches before checking kept attempts again.
     """
     trials = study.get_trials(deepcopy=False)
-    remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-    if undrawn := DrawHistory(trials).undrawn(phase):
+    draws = DrawHistory(trials)
+    remaining = max(0, draws.target(phase) - len(draws.finished))
+    if undrawn := draws.undrawn(phase):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
         remaining = min(remaining, waiting + undrawn)
     pool = kept_attempts(experiment, phase, study, others, lending)

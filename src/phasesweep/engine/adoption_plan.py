@@ -23,7 +23,7 @@ from phasesweep.engine.fingerprints import (
     refuse_changed_training,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
-from phasesweep.engine.optuna import DrawHistory, _trial_target, study_named
+from phasesweep.engine.optuna import DrawHistory, study_named
 from phasesweep.engine.reread import (
     _COMPLETE,
     Adopt,
@@ -273,8 +273,9 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     if complete.partial and not failed.partial and phase.repeats is not None:
         # The accepted result ends once no group ranks. One failed member in each does that without
         # the streak that aborts when every re-read fails.
-        target = _trial_target(phase, kept)
-        most = max(0, target - len(_finished_trials(kept)))
+        draws = DrawHistory(kept)
+        target = draws.target(phase)
+        most = max(0, target - len(draws.finished))
         return most, conditional_retries(phase, target, most)
     adds = max(complete.conditional, failed.conditional)
     rereads = failed.whole_run.rereads + failed.whole_run.taken_rereads
@@ -331,10 +332,10 @@ def _project(
                 adoption.count(step, experiment, phase)
         left = mirror_study(experiment, phase, mirror, study_name=mirror.study_name, upto=asked)
         partial = carry_partial_decision(left, experiment, phase, replay)
-        trials = left.get_trials(deepcopy=False)
-        target = _trial_target(phase, trials)
+        draws = DrawHistory(left.get_trials(deepcopy=False))
+        target = draws.target(phase)
         # Without a trial that ranks no boundary carries, and the phase trains on.
-        launches = 0 if partial else max(0, target - len(_finished_trials(trials)))
+        launches = 0 if partial else max(0, target - len(draws.finished))
         if launches and _tripped(tail):
             left = _left_for_launch(experiment, phase, mirror, tail, asked)
             launches = 0
@@ -389,7 +390,8 @@ def _project(
             open_draws = True
         unknown_result = adaptive
         launches += 1
-    launch_follows = next_slot(mirror, experiment, phase) is not None
+    draws = DrawHistory(mirror.get_trials(deepcopy=False))
+    launch_follows = next_slot(mirror, experiment, phase, draws=draws) is not None
     stopped = stopped or (launch_follows and _tripped(tail))
     if first is None:
         first = (
@@ -401,9 +403,8 @@ def _project(
     if not stopped:
         # The walked target less the rows finished before the walk or adopted in it counts
         # the launches the walk projected as finished rows and every slot left after them.
-        trials = mirror.get_trials(deepcopy=False)
-        target = _trial_target(phase, trials)
-        launches = max(0, target - sum(t.number in kept for t in _finished_trials(trials)))
+        target = draws.target(phase)
+        launches = max(0, target - sum(t.number in kept for t in draws.finished))
         conditional = conditional_retries(phase, target, launches)
     return (
         _Projection(

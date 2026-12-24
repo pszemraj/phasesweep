@@ -40,11 +40,10 @@ from phasesweep.engine.evidence import (
 from phasesweep.engine.launch_environment import _trainer_finished
 from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
 from phasesweep.engine.optuna import (
+    DrawHistory,
     _draw_positions,
     _trial_count_state,
     _trial_run_state,
-    _trial_target,
-    _untried_draws,
     taken_rows,
 )
 from phasesweep.engine.paths import (
@@ -319,7 +318,7 @@ def retries_ended(study: optuna.Study, experiment: Experiment, phase: Phase) -> 
         abort is not None
         and not retired
         and _tripped_streak(abort) is not None
-        and not _untried_draws(phase, study.get_trials(deepcopy=False))
+        and not DrawHistory(study.get_trials(deepcopy=False)).untried(phase)
         and bool(rank_study(study, experiment, phase).members)
     )
 
@@ -333,15 +332,15 @@ def effective_target(study: optuna.Study | None, experiment: Experiment, phase: 
         before it has one.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
-    :return int: The finished count once the retries ended, else :func:`_trial_target`.
+    :return int: The finished count once the retries ended, else :meth:`DrawHistory.target`.
     """
     if study is None:
-        return _trial_target(phase, ())
+        return DrawHistory(()).target(phase)
     trials = study.get_trials(deepcopy=False)
     with contextlib.suppress(StudySchemaMismatchError):
         if retries_ended(study, experiment, phase):
             return len(_finished_trials(trials))
-    return _trial_target(phase, trials)
+    return DrawHistory(trials).target(phase)
 
 
 def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> int:

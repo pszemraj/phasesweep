@@ -36,7 +36,6 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.optuna import (
     DrawHistory,
     _trial_run_state,
-    _trial_target,
 )
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.state import (
@@ -550,7 +549,7 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
         )
     )
     # The raise since a failed retry owes its member one more, which the target's remainder pays for.
-    assert _trial_target(phase, study.get_trials()) == (4 if retry == "FAIL" else 3)
+    assert DrawHistory(study.get_trials()).target(phase) == (4 if retry == "FAIL" else 3)
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,7 @@ import itertools
 import json
 import threading
 import warnings
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
@@ -271,10 +272,12 @@ class DrawHistory:
             under = recorded if isinstance(recorded, int) else _launch_target(phase, trial)
             position = self.positions[trial.number]
             tried_under[position] = max(under, tried_under.get(position, 0))
+        # Count draws first tried after each attempt without rescanning every draw per position.
+        first_targets = sorted(drawn_under.values())
         return {
             position
             for position, last in tried_under.items()
-            if raised - sum(first > last for first in drawn_under.values()) > last
+            if raised - (len(first_targets) - bisect_right(first_targets, last)) > last
         }
 
     def settled(self, phase: Phase) -> set[int]:
@@ -296,42 +299,36 @@ class DrawHistory:
             return self.measured
         return self.measured | (failed - self.reopened(phase))
 
+    def untried(self, phase: Phase) -> int:
+        """Count the draws the phase's ``n_trials`` still pays for that no finished attempt tried.
 
-def _untried_draws(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the draws the phase's ``n_trials`` still pays for that no finished attempt tried.
+        :param Phase phase: Phase whose ``n_trials`` is judged.
+        :return int: The draws whose trainer never ran to an end, failed or not.
+        """
+        left = phase.n_trials - len(self.finished)
+        cells = drawn_cells(phase, retried=self.retried)
+        if cells is not None:
+            left = min(left, cells - len(self.tries))
+        return max(0, left)
 
-    :param Phase phase: Phase whose ``n_trials`` is judged.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
-    :return int: The draws whose trainer never ran to an end, failed or not.
-    """
-    draws = DrawHistory(trials)
-    left = phase.n_trials - len(draws.finished)
-    cells = drawn_cells(phase, retried=draws.retried)
-    if cells is not None:
-        left = min(left, cells - len(draws.tries))
-    return max(0, left)
+    def target(self, phase: Phase) -> int:
+        """Return the finished trials that meet the phase's target: the one completion rule.
 
+        A finite search space, a fixed configuration and seeded random with ``repeats`` hold a
+        bounded number of draws, so ``n_trials`` beyond them counts while a failed draw owes a retry
+        and lapses once every draw is settled (:meth:`DrawHistory.settled`). Every other target
+        is ``n_trials``.
 
-def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Return the finished trials that meet the phase's target: the one completion rule.
-
-    A finite search space, a fixed configuration and seeded random with ``repeats`` hold a
-    bounded number of draws, so ``n_trials`` beyond them counts while a failed draw owes a retry
-    and lapses once every draw is settled (:meth:`DrawHistory.settled`). Every other target
-    is ``n_trials``.
-
-    :param Phase phase: Phase whose ``n_trials`` is judged.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
-    :return int: Finished trials at which the phase is complete.
-    """
-    draws = DrawHistory(trials)
-    ceiling = retry_target_ceiling(
-        phase,
-        finished=len(draws.finished),
-        settled=len(draws.settled(phase)),
-        retried=draws.retried,
-    )
-    return phase.n_trials if ceiling is None else min(phase.n_trials, ceiling)
+        :param Phase phase: Phase whose ``n_trials`` is judged.
+        :return int: Finished trials at which the phase is complete.
+        """
+        ceiling = retry_target_ceiling(
+            phase,
+            finished=len(self.finished),
+            settled=len(self.settled(phase)),
+            retried=self.retried,
+        )
+        return phase.n_trials if ceiling is None else min(phase.n_trials, ceiling)
 
 
 def holds_published_history(studies: Sequence[optuna.Study], expected: _TrialRef | None) -> bool:
