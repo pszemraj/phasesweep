@@ -509,25 +509,26 @@ def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     assert _launches(launches) == 3
 
 
+@pytest.mark.parametrize("listed", [["PS_PROXY"], []], ids=["passed-through", "moved-from-env"])
 def test_a_changed_reader_beside_a_passthrough_change_re_reads_without_retraining(
-    tmp_path: Path,
+    tmp_path: Path, listed: list[str]
 ) -> None:
-    """Pass-through values say nothing about what a trial trained, so a changed reading re-reads every kept trial when ``env`` changes ``TMPDIR`` or a listed pass-through value."""
+    """Pass-through values say nothing about what a trial trained, so a changed reading re-reads every kept trial when ``env`` changes ``TMPDIR`` or a pass-through value, also one listed only after the trials ran."""
     trainer, launches = _counting_trainer(tmp_path)
 
-    def run(key: str, tmpdir: Path, proxy: str) -> None:
+    def run(key: str, tmpdir: Path, proxy: str, passthrough: list[str]) -> None:
         run_experiment(
             _experiment(
                 tmp_path,
                 trainer,
                 _metric(key),
                 env={"TMPDIR": str(tmpdir), "PS_PROXY": proxy},
-                execution=ExecutionContext(passthrough_env=["PS_PROXY"]),
+                execution=ExecutionContext(passthrough_env=passthrough),
             )
         )
 
-    run("loss", tmp_path, "first")
-    run("acc", tmp_path / "runs", "second")
+    run("loss", tmp_path, "first", listed)
+    run("acc", tmp_path / "runs", "second", ["PS_PROXY"])
 
     assert _launches(launches) == 3
 
