@@ -30,6 +30,7 @@ from phasesweep.engine.reread import (
     Adoption,
     Launch,
     ReadingChanges,
+    _Candidate,
     _partial_replay,
     _PartialReplay,
     _replay_walk,
@@ -120,7 +121,6 @@ def _left_for_launch(
     phase: Phase,
     mirror: optuna.Study,
     tail: Sequence[Adopt],
-    study_name: str,
     upto: int | None,
 ) -> optuna.Study:
     """Copy a walked mirror as a run leaves the study before its first launch.
@@ -132,13 +132,14 @@ def _left_for_launch(
     :param optuna.Study mirror: The walked in-memory study.
     :param Sequence[Adopt] tail: The last finished row adopted before the launch, if any, and
         the interrupted ones after it.
-    :param str study_name: The study's address.
     :param int | None upto: Number of the trial the launch was asked on, or ``None`` for all.
     :return optuna.Study: The projected study.
     """
     if not _tripped(tail):
-        return mirror_study(experiment, phase, mirror, study_name=study_name, upto=upto)
-    left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=tail[0].row.number)
+        return mirror_study(experiment, phase, mirror, study_name=mirror.study_name, upto=upto)
+    left = mirror_study(
+        experiment, phase, mirror, study_name=mirror.study_name, upto=tail[0].row.number
+    )
     for step in tail:
         left.add_trial(_with_abort(step))
     return left
@@ -184,20 +185,21 @@ def plan_adoption(
             None, (), study_name, experiment, phase, inherited, recorded_root=None
         ).record
     mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
-    if not kept_attempts(experiment, phase, mirror, others, lending):
+    pool = kept_attempts(experiment, phase, mirror, others, lending)
+    if not pool:
         return None
+    # Both walks start with the same attempts, but each consumes its own list.
     complete, replay = _project(
-        experiment, phase, mirror, others, lending, _COMPLETE, replay=None, study_name=study_name
+        experiment, phase, mirror, others, pool.copy(), _COMPLETE, replay=None
     )
     failed, _ = _project(
         experiment,
         phase,
         mirror_study(experiment, phase, study, study_name=study_name, record=record),
         others,
-        lending,
+        pool,
         optuna.trial.TrialState.FAIL,
         replay=replay,
-        study_name=study_name,
     )
     open_draws = complete.open_draws or failed.open_draws
     if open_draws:
@@ -289,11 +291,10 @@ def _project(
     phase: Phase,
     mirror: optuna.Study,
     others: Sequence[optuna.Study],
-    lending: Lending,
+    pool: list[_Candidate],
     assumed: optuna.trial.TrialState,
     *,
     replay: _PartialReplay | None,
-    study_name: str,
 ) -> tuple[_Projection, _PartialReplay | None]:
     """Walk a phase's kept and lent attempts once, giving every re-read the same outcome.
 
@@ -301,14 +302,12 @@ def _project(
     :param Phase phase: The phase.
     :param optuna.Study mirror: In-memory copy of the addressed study, which the walk advances.
     :param Sequence[optuna.Study] others: The phase's other studies the run can adopt from.
-    :param Lending lending: What other phases trained for the phase.
+    :param list[_Candidate] pool: Kept and lent attempts this projection can consume.
     :param optuna.trial.TrialState assumed: COMPLETE, or FAIL.
     :param _PartialReplay | None replay: The accepted partial cohort the measuring projection
         found, or ``None`` in that projection itself, which looks for one.
-    :param str study_name: The study's address.
     :return tuple[_Projection, _PartialReplay | None]: The projection, and the replay it used.
     """
-    pool = kept_attempts(experiment, phase, mirror, others, lending)
     abort, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
     if not retired:
         # The run adopts nothing past an abort the config does not retire.
@@ -330,14 +329,14 @@ def _project(
             else:
                 _extend_tail(tail, step)
                 adoption.count(step, experiment, phase)
-        left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
+        left = mirror_study(experiment, phase, mirror, study_name=mirror.study_name, upto=asked)
         partial = carry_partial_decision(left, experiment, phase, replay)
         trials = left.get_trials(deepcopy=False)
         target = _trial_target(phase, trials)
         # Without a trial that ranks no boundary carries, and the phase trains on.
         launches = 0 if partial else max(0, target - len(_finished_trials(trials)))
         if launches and _tripped(tail):
-            left = _left_for_launch(experiment, phase, mirror, tail, study_name, asked)
+            left = _left_for_launch(experiment, phase, mirror, tail, asked)
             launches = 0
         conditional = conditional_retries(phase, target, launches)
         return _Projection(left, adoption, adoption, (), launches, conditional, partial), replay
@@ -382,7 +381,7 @@ def _project(
             launches += 1
             continue
         if first is None:
-            first = _left_for_launch(experiment, phase, mirror, tail, study_name, step.asked)
+            first = _left_for_launch(experiment, phase, mirror, tail, step.asked)
         if _tripped(tail):
             stopped = True
             break
@@ -394,9 +393,9 @@ def _project(
     stopped = stopped or (launch_follows and _tripped(tail))
     if first is None:
         first = (
-            _left_for_launch(experiment, phase, mirror, tail, study_name, None)
+            _left_for_launch(experiment, phase, mirror, tail, None)
             if launch_follows
-            else mirror_study(experiment, phase, mirror, study_name=study_name)
+            else mirror_study(experiment, phase, mirror, study_name=mirror.study_name)
         )
     conditional = 0
     if not stopped:

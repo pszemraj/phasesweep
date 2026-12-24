@@ -491,6 +491,7 @@ def kept_attempts(
         other.study_name: redrawn_params(experiment, other, payload, phase) for other in others
     }
     same_search = {other.study_name: _same_search(study, other) for other in others}
+    positions: dict[str, dict[int, int]] = {}
     for attempt_id, owner in owners.items():
         name = owner.study.study_name
         outcome = _parsed_trial_outcome(owner.trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
@@ -508,6 +509,8 @@ def kept_attempts(
             # read again, so a directory restored since then is scored.
             kept = None
         same = same_search[name]
+        if same and repeats_draws and name not in positions:
+            positions[name] = _draw_positions(owner.rows.values())
         read = readings.get(attempt_id, [])
         pool.append(
             _Candidate(
@@ -516,11 +519,7 @@ def kept_attempts(
                 draw=configuration_id(phase.search_space, params),
                 recorded=kept and (kept[0], _as_drawn(kept[1], params, same_search=same)),
                 measurements=measurements.get(attempt_id, ()),
-                position=(
-                    _draw_positions(owner.rows.values())[owner.trial.number]
-                    if same and repeats_draws
-                    else None
-                ),
+                position=positions[name][owner.trial.number] if name in positions else None,
                 readings=[each for each in read if same_extraction(each, current)] or read,
             )
         )
