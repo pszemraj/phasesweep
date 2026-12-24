@@ -731,19 +731,6 @@ def _released_trials(trials: Iterable[FrozenTrial]) -> set[int]:
     }
 
 
-def _finished_trial_floor(trials: Iterable[FrozenTrial]) -> int:
-    """Count the finished slots a pending result cannot release.
-
-    :param Iterable[FrozenTrial] trials: All rows of the study before recovery.
-    :return int: Trials spent even if a running trainer supplies the first measurement.
-    """
-    rows = list(trials)
-    finished = _finished_trials(rows)
-    if any(row.state.name == "RUNNING" for row in rows):
-        return sum(row.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True for row in finished)
-    return len(finished)
-
-
 def _finished_trials(trials: Iterable[FrozenTrial]) -> list[FrozenTrial]:
     """Return the trials that count toward ``n_trials`` whatever the bounds, in input order.
 

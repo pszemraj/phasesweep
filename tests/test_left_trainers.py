@@ -26,13 +26,7 @@ from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
-from tests.conftest import (
-    addressed_phase_study,
-    json_key_metric,
-    make_experiment,
-    phase_trials,
-    write_trainer,
-)
+from tests.conftest import addressed_phase_study, phase_trials
 from tests.plan_helpers import plan_lines, plan_warnings
 from tests.recovery_helpers import RerunHarness
 
@@ -83,55 +77,6 @@ def test_two_live_trainers_are_waited_for_and_scored(harness: RerunHarness) -> N
 
     assert [_trial_run_state(trial) for trial in phase_trials(experiment)] == ["COMPLETE"] * 3
     assert _launches(harness) == 3
-
-
-def test_a_pending_winner_can_end_a_failure_streak_at_a_lower_target(
-    harness: RerunHarness, tmp_path: Path
-) -> None:
-    """A survivor that finishes the grid can turn a stop into a limit on retries only."""
-    trainer = write_trainer(
-        tmp_path / "training.py",
-        f"""
-        import os, time
-        from pathlib import Path
-        gate = Path({str(harness.gate)!r})
-        if os.environ["PHASESWEEP_TRIAL_ID"] == "0":
-            while not (gate / "started").exists():
-                time.sleep(0.05)
-            raise SystemExit(1)
-        (gate / "started").touch()
-        while (gate / "hold-1").exists():
-            time.sleep(0.05)
-        (Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json").write_text('{{"loss": 0.5}}')
-        """,
-    )
-    phase = Phase.model_validate(
-        {
-            "name": "p",
-            "n_trials": 3,
-            "n_jobs": 2,
-            "max_consecutive_failures": 1,
-            "gpu_policy": "none",
-            "allow_no_gpu_isolation": True,
-            "sampler": {"type": "grid"},
-            "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
-        }
-    )
-    experiment = make_experiment(
-        persistent=tmp_path, trainer=trainer, metric=json_key_metric("loss"), phases=[phase]
-    )
-    (harness.gate / "hold-1").touch()
-    harness.interrupt_when(
-        harness.config(experiment),
-        lambda: "  FAIL  " in harness.log.read_text(),
-        signal.SIGKILL,
-        waiting_for="the failure limit",
-    )
-
-    lowered = experiment.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 2})]})
-    _finish_during_the_wait(harness, harness.config(lowered), waiting=1)
-    assert run_experiment(lowered)["p"].trial_number == 1
-    assert len(phase_trials(experiment)) == 2
 
 
 def test_a_ctrl_c_during_the_wait_stops_the_trainer_and_the_trial_reruns(

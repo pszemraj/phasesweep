@@ -616,7 +616,7 @@ If the trainer root already exited, its guardian finishes checking for helpers a
 
 If SIGKILL or the out-of-memory killer stops only the controller, its trainer can keep running. The next run checks skipped winners, settings and trial targets before waiting for or stopping trainers. A missing required winner, incompatible `trainer_config`, conflicting tracked environment or missing program needed for new work leaves the trainers alone, even for a removed phase.
 
-A child with settled parent winners keeps its trainer running if the requested target is below the trials already spent. The run settles pending results before refusing a target that a first score or a winner at the failure limit could still satisfy. After a search edit, a restored study or carried trials may already fill the target.
+A child with settled parent winners keeps its trainer running if the requested target is below the trials already spent. After a search edit, a restored study or carried trials may already fill the target.
 
 - For a trial that still fits, PhaseSweep reports the wait, waits before new launches and reads the result. The trial timeout still runs from the original launch. Reaching it fails the trial. Ctrl-C or the run deadline interrupts the trial for a rerun. The phase budget starts after the wait.
 - PhaseSweep stops a trainer if its phase was removed or renamed, its value left the phase's search, or the lowered target has no room for its trial. Another phase searching that value does not take over the running trainer.

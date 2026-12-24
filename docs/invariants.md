@@ -320,7 +320,7 @@ The run, guardian and trainer hold the same marker by descriptor inheritance ([i
 
 A trainer outlives a killed run under its guardian, and recovery's first act on a live guardian is to stop it, so a run first waits for the trainers of its configured phases, as many as `n_trials` still needs. It stops the others before the wait, in which they could finish and exceed the target.
 
-Before the wait or registry cleanup, the run verifies skipped winners and the training identities it can already resolve, even when an edit dropped the running value or opened a new study. It checks trial targets on those studies, including a child's when its parents can already replay their winners. Until the pending results settle, the first measurement can release empty checkpoint retries and a winner can turn a recorded failure stop into a limit on retries only. A settled phase without a winner refuses the run before any trainer is stopped or awaited, even if the later phases are independent.
+Before the wait or registry cleanup, the run verifies skipped winners and the training identities it can already resolve, even when an edit dropped the running value or opened a new study. It checks trial targets on those studies, including a child's when its parents can already replay their winners. A settled phase without a winner refuses the run before any trainer is stopped or awaited, even if the later phases are independent.
 
 A settled parent with a winner supplies its actual overrides for the child's launch and environment checks. A launch counts as certain only beyond the slots the RUNNING trials can fill. After a search edit the launch check and wait count what the addressed study already holds and what it can adopt from the phase's other studies.
 

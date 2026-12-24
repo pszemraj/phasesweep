@@ -71,7 +71,6 @@ from phasesweep.engine.state import (
     TRAINER_ENV_DIGEST_ATTR,
     TRAINER_INPUT_ATTR,
     Winner,
-    _finished_trial_floor,
     _finished_trials,
     _recorded_trial_dir,
     _required_trial_dir,
@@ -364,7 +363,7 @@ def trials_left(study: optuna.Study, experiment: Experiment, phase: Phase) -> in
     """
     if accepted_partial(study, experiment, phase) is not None:
         return 0
-    finished = _finished_trial_floor(study.get_trials(deepcopy=False))
+    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     return max(0, effective_target(study, experiment, phase) - finished)
 
 
