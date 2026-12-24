@@ -104,14 +104,23 @@ def test_grid_reruns_points_interrupted_by_sigint_and_sigkill(harness: RerunHarn
     experiment = harness.experiment("interrupted", phase)
     config = harness.config(experiment)
 
-    harness.interrupt(config, 1, signal.SIGINT)
-    # The second run's first trial is the rerun of trial 1, which finishes after its run is killed.
-    rerun = len(phase_trials(experiment))
-    harness.interrupt(config, rerun, signal.SIGKILL)
+    # The gate counts launches. One trial finishes before the first signal, which stops two others.
+    # Their reruns hold both slots at the second and finish after their run is killed.
+    for launches, sig in ((1, 2), signal.SIGINT), ((3, 4), signal.SIGKILL):
+        for launch in launches:
+            (harness.gate / f"hold-{launch}").touch()
+        reached = [harness.gate / f"reached-{launch}" for launch in launches]
+        harness.interrupt_when(
+            config,
+            lambda paths=reached: all(path.exists() for path in paths),
+            sig,
+            waiting_for=f"launches {launches} started",
+        )
     harness.release()
     harness.complete(config)
 
-    assert rerun not in _assert_matches_control(harness, experiment, phase)
+    interrupted = _assert_matches_control(harness, experiment, phase)
+    assert len(interrupted) == 2 and max(interrupted) == 2
     done = [t.params for t in phase_trials(experiment) if t.state.name == "COMPLETE"]
     assert len(done) == len({tuple(sorted(params.items())) for params in done}) == 6
 
