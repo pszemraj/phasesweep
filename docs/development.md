@@ -2,23 +2,31 @@
 
 ## Source checkout
 
+Use Python 3.11 or later.
+
 ```bash
 git clone https://github.com/pszemraj/phasesweep.git
 cd phasesweep
 pip install -e ".[dev,wandb,mlflow]"
 ```
 
-The development extra includes MCP and Hydra for integration checks, pytest-xdist for local parallel tests, and setuptools-scm for the release-version regression. The optional W&B and MLflow extras exercise the installed SDKs. The MLflow extra installs the client package `mlflow-skinny`. Add `pip install "mlflow>=3.17,<4"` for tests that start a local tracking server, which skip without the full package. Run Python-dependent commands in the environment where you installed the project. See the [MLflow example](mlflow.md#run-the-cpu-example-locally) for server setup.
+The development extra includes MCP and Hydra for integration checks, pytest-xdist for local parallel tests, and setuptools-scm for the release-version regression. The optional W&B and MLflow extras exercise the installed SDKs. The MLflow extra installs the client package `mlflow-skinny`. Add `pip install "mlflow>=3.17,<4"` for tests that start a local tracking server, which skip without the full package. See the [MLflow example](mlflow.md#run-the-cpu-example-locally) for server setup.
+
+Run Python-dependent commands in the environment where you installed the project. From the checkout root, verify that the printed module path is this checkout's `src/phasesweep/__init__.py` before relying on test results.
+
+```bash
+python -c 'import inspect, phasesweep; print(inspect.getfile(phasesweep))'
+```
 
 To install unreleased `main` without an editable checkout:
 
 ```bash
-pip install git+https://github.com/pszemraj/phasesweep.git
+pip install git+https://github.com/pszemraj/phasesweep.git@main
 ```
 
 ## Quality gates
 
-During iteration, run the mandatory checks and tests for the changed subsystem. Complete qualification uses [both non-live lanes](#test-tiers). Run the repository checks sequentially:
+Exercise changed runnable code with minimal input first. After changing storage, publication or recovery, check the resulting state after a restart or interruption. During iteration, run the mandatory checks below and tests for the changed subsystem. Complete qualification uses [both non-live lanes](#test-tiers). Run the repository checks sequentially.
 
 ```bash
 pytest -m "contract and not live"
@@ -45,7 +53,7 @@ pre-commit install
 | `ruff check --fix`, `ruff format` | pre-commit | changed Python files |
 | `pathlint check` | pre-commit | changed `src/` and `tests/` Python files |
 | module size | pre-commit | changed `src/` and `tests/` Python files |
-| typing escapes | pre-commit | changed `src/` and `tests/` Python files, each checked whole |
+| typing escapes | pre-commit | changed `src/` and `tests/` Python files, each checked in full |
 | review-provenance tags | pre-commit | changed `src/` and `tests/` Python files |
 | contract tests | pre-commit | every commit, collecting the whole suite and running the tests marked `contract` |
 | `mypy src` | pre-push | the whole package |
@@ -56,7 +64,7 @@ Ruff checks public docstrings and function annotations. The development extra an
 
 The [module-size hook](../scripts/check_module_size.sh) limits each touched source or test module to 2000 lines. The [typing-escapes hook](../scripts/check_typing_escapes.py) rejects `Any`, `typing.cast`, and `# type: ignore` anywhere in a `src/` or `tests/` Python file, including docstring type fields; the word in prose or inside a string is not an escape. Narrow values with `isinstance`, use `TypedDict` for known shapes and `Protocol` for external APIs, or use `phasesweep.runtime.json.JsonValue` / `JsonObject` for open JSON. The review-provenance hook rejects `review vN`, `PR #N`, `reviewer N`, `blocker N`, `gap hunt`, `pre-vN` and `finding X1` anywhere in a `src/` or `tests/` Python file; state the reason in place and leave provenance to git history.
 
-`pre-commit run --all-files` runs the commit hooks over the whole tree. `pre-commit run --all-files --hook-stage pre-push` runs the push hooks.
+`pre-commit run --all-files` runs the commit hooks over the whole tree. Before handing off a `src/` change, run `pre-commit run --all-files --hook-stage pre-push` to check types.
 
 ### Source prose review
 
@@ -69,7 +77,7 @@ The audit scans every source docstring (including attribute documentation) and c
 
 ### Test tiers
 
-Start complete non-live qualification with the parallel lane, including integration tests. This command uses two workers and reports slow tests.
+Start complete non-live qualification with the parallel lane, including integration tests. This example uses two workers and reports slow tests.
 
 ```bash
 pytest -n 2 --dist worksteal -m "not live and not reference_trainers and not signals_own_pid" \
@@ -78,7 +86,7 @@ pytest -n 2 --dist worksteal -m "not live and not reference_trainers and not sig
 
 `worksteal` balances tests across a bounded number of workers. `-n auto` can overload process-launch and deadline checks. For fast iteration, add `and not integration` to the parallel marker expression. The non-live lanes isolate their files in temporary directories and make no outbound calls. Test servers, workers and command-line runs inherit `MLFLOW_DISABLE_TELEMETRY` from [`conftest.py`](../tests/conftest.py). Tests that launch a trainer importing MLflow pass it through `execution.passthrough_env`.
 
-For a manual CPU smoke test, use a scratch experiment directory, a fresh mode-0700 `PHASESWEEP_LOCK_DIR`, and scratch `XDG_STATE_HOME` and `XDG_CACHE_HOME` directories. Tracker workers write their request files under the cache.
+For a manual CPU smoke test, use a scratch checkout and artifact root, a fresh mode-0700 `PHASESWEEP_LOCK_DIR`, and scratch `XDG_STATE_HOME` and `XDG_CACHE_HOME` directories. Tracker workers write their request files under the cache. When checking for files left in the trainer checkout, set `git config core.excludesFile /dev/null` there so global ignore rules cannot hide them.
 
 Run only the complementary self-signalling lane serially, after this checkout's parallel lane exits:
 
@@ -86,21 +94,25 @@ Run only the complementary self-signalling lane serially, after this checkout's 
 pytest -m "not live and signals_own_pid"
 ```
 
-Both lanes run on Linux and macOS. Tests that require real Linux procfs or PID namespaces skip on macOS. Simulated macOS discovery exercises MPS host leases in `tests/test_gpu_macos.py`. The native identity test in `tests/test_darwin_process.py` requires a Mac. Together these lanes cover the same cases as plain `pytest`.
+Both lanes run on Linux and macOS. Tests that require real Linux procfs or PID namespaces skip on macOS. Simulated macOS discovery exercises MPS host leases in `tests/test_gpu_macos.py`. The native identity test in `tests/test_darwin_process.py` requires a Mac. Together these lanes cover the same cases as plain `pytest`. The reference trainers run separately.
 
-If tests fail under contention, wait for an idle machine and rerun only the failing node IDs serially. The duration-report options work in both lanes.
+Rerun only failing node IDs serially before diagnosing them. If contention could have caused a failure, wait for an idle machine for the rerun. The duration-report options work in both lanes. Default `addopts` already include `-q`.
 
 > [!NOTE]
 > A command-line `-m` replaces the `-m 'not live and not reference_trainers'` in `addopts`. Include both exclusions when using a broad marker expression for ordinary testing.
 
-`@pytest.mark.live` tests use real host hardware or a live external service, so the default lanes exclude them. The W&B round trip in `tests/test_wandb_live.py` runs a two-phase W&B-only sweep with a pure-Python trainer. It checks the per-attempt W&B run IDs and captured objectives, publication, inherited parameters, and a replay that reads no W&B state. Its resume test kills a trial's runner after the first attempt's rows reach W&B and checks that each attempt logs its own run, named by its attempt ID, and that the rerun's `eval/loss.min` objective with `merge_attempts: true` is scored from the retained history of both runs. A failure prints the runs' URLs, states, summaries and histories. W&B can serve a finished run's summary minutes late, so each read may wait up to its 600-second budget and a test can take tens of minutes. It needs the W&B SDK installed and credentials that may write to the project you name, and skips when `PHASESWEEP_WANDB_ENTITY` or `PHASESWEEP_WANDB_PROJECT` is unset; `PHASESWEEP_WANDB_BASE_URL` selects another W&B server:
+`@pytest.mark.live` tests use real host hardware or a live external service. The [GPU discovery test](../tests/test_gpu_pool.py) checks index 0 against `nvidia-smi` and skips if the utility or CUDA devices are absent.
+
+The W&B round trip in `tests/test_wandb_live.py` runs a two-phase W&B-only sweep with a pure-Python trainer. It checks the per-attempt W&B run IDs and captured objectives, publication, inherited parameters, and a replay that reads no W&B state. Its resume test kills a trial's runner after the first attempt's rows reach W&B and checks that each attempt logs its own run, named by its attempt ID, and that the rerun's `eval/loss.min` objective with `merge_attempts: true` is scored from the retained history of both runs. A failure prints the runs' URLs, states, summaries and histories. W&B can serve a finished run's summary minutes late, so each read may wait up to its 600-second budget and a test can take tens of minutes.
+
+Install the W&B SDK and use credentials with write access to the named project. The tests skip if `PHASESWEEP_WANDB_ENTITY` or `PHASESWEEP_WANDB_PROJECT` is unset. Set `PHASESWEEP_WANDB_BASE_URL` to test another W&B server.
 
 ```bash
 PHASESWEEP_WANDB_ENTITY=YOUR_ENTITY PHASESWEEP_WANDB_PROJECT=YOUR_PROJECT \
   pytest -m live tests/test_wandb_live.py
 ```
 
-`@pytest.mark.reference_trainers` tests run the [reference trainers](#reference-trainers) through `phasesweep run`. They also carry `integration` and skip when their trainers' libraries are missing. Torchtitan also skips when CUDA device 0 is unavailable or lacks enough free memory.
+`@pytest.mark.reference_trainers` tests run the [reference trainers](#reference-trainers) through `phasesweep run`. They also carry `integration`, so `pytest -m integration` selects them. They skip when their trainers' libraries are missing. Torchtitan also skips when CUDA device 0 is unavailable or lacks enough free memory.
 
 A test is `@pytest.mark.integration` when it manages real processes, waits on wall-clock time, drives a multi-step durable recovery workflow, or is otherwise slow: its call phase takes at least one second. Everything else stays in the fast tier, including engine runs with quick trainers, such as `run_experiment` over an `echo` trainer, which spawn their subprocess inside the package.
 
@@ -108,7 +120,7 @@ Mark tests explicitly according to the rules above, including tests that call sh
 
 Mark a cross-module contract test with `@pytest.mark.contract`, or set `pytestmark = pytest.mark.contract` when it applies to the whole module. The commit hook and CI select `contract and not live`.
 
-An autouse fixture, `guard_runner_signals` in `tests/conftest.py`, fails any test whose code would send a real signal to pytest, its parent, or either one's process group; a signal-0 liveness probe passes. A test that signals its own PID on purpose, to drive a shutdown handler, carries `@pytest.mark.signals_own_pid`, which lifts only that one target.
+The autouse `guard_runner_signals` fixture in `tests/conftest.py` intercepts in-process `os.kill` and `os.killpg` calls. It fails a test that would signal pytest, its parent or either process group, and allows signal-0 liveness probes. Mark a test that deliberately signals its own PID to drive a shutdown handler with `@pytest.mark.signals_own_pid`. That mark lifts protection only for its own PID.
 
 [GitHub Actions](../.github/workflows/ci.yml) runs the quality gates on pull requests in one Linux job on one Python version. The test step imports from `src/` without a package build and has a budget of about 20 seconds. Run the full suite locally.
 
@@ -128,9 +140,9 @@ For a persisted format change, follow the [ledger fixture regeneration procedure
 
 ## PyPI releases
 
-Use relative links for repository files in Markdown, with one exception. The root [README](../README.md) also supplies the package description on PyPI, which resolves no relative path, so its links to repository files and its phase diagram use absolute GitHub URLs. The [public metadata tests](../tests/test_public_metadata.py) require README link targets that do not depend on a checkout and keep the diagram directly below the introduction.
+PyPI uses the root [README](../README.md) as the package description. The [metadata tests](../tests/test_public_metadata.py) check the [link policy](../AGENTS.md#writing-docs-prs-messages) and the position of the phase diagram below the introduction.
 
-Versions come from Git tags through setuptools-scm. The [`publish.yml` workflow](../.github/workflows/publish.yml) builds one wheel and one source distribution from the commit recorded by a published GitHub Release. The build restricts setuptools-scm's Git tag selection to that release's tag, so other tags on the same commit cannot determine the package version. It requires a stable `v`-prefixed PEP 440 tag whose commit is contained in `main`, then checks that both distributions contain the tag's normalized version and the project name `phasesweep`. GitHub prereleases are skipped, and prerelease version tags are rejected even for normal GitHub Releases.
+Versions come from Git tags through setuptools-scm. The [`publish.yml` workflow](../.github/workflows/publish.yml) builds one wheel and one source distribution from the commit recorded by a published GitHub Release. The build restricts setuptools-scm's Git tag selection to that release's tag, so other tags on the same commit cannot determine the package version. It requires a stable `v`-prefixed PEP 440 tag whose commit is contained in `main`, then checks that both distributions contain the tag's normalized version and the project name `phasesweep`. GitHub prereleases are skipped. A normal GitHub Release still rejects prerelease, development and local version tags.
 
 PyPI trusts this publisher for the `phasesweep` project, configured in [PyPI account publishing](https://pypi.org/manage/account/publishing/):
 
@@ -214,7 +226,8 @@ The ordinary control flow is:
 ```mermaid
 flowchart TD
     cli["CLI or detached MCP runner"] --> run["run.run_experiment"]
-    run --> preflight["take experiment lock, check and bind artifact root and ledger, preflight attempts"]
+    run --> locks["take experiment lock and check the host sweep guard"]
+    locks --> preflight["check and bind the artifact root and ledger, recover interrupted attempts and check continuation"]
     preflight --> phase["phase._run_phase"]
     phase --> retained["re-read kept attempts of the phase's other studies when available"]
     retained --> work{"trials to launch?"}
@@ -228,7 +241,7 @@ flowchart TD
     next -->|yes| phase
     next -->|no| changed{"claimed, or no matching publication?"}
     changed -->|yes| generation["write immutable generation"]
-    changed -->|no| unchanged["make the matching publication current"]
+    changed -->|no| replay["reuse the matching publication and restore it as current if needed"]
     generation --> prepare["prepare an MCP snapshot when applicable"]
     prepare --> pointer["commit last-successful pointer"]
     pointer --> snapshot["record the MCP publication receipt when applicable"]
@@ -409,7 +422,7 @@ A finding on a hand-made state is declined as a class and needs no entry of its 
 - **A refusal for a regular file where the default lock directory belongs.** Nothing on one machine puts a file at `~/.cache/phasesweep/locks`. A symlink on that path that leads nowhere, as when a disk is not mounted, is named by every preview and by the run.
 - **Checking the sweep guard before the experiment lock creates the experiment directory.** A run refused with exit status 75 because another sweep is running leaves a `<workdir>/<experiment>` it created holding its `.gitignore`, `.ignore` and lock files, and adds only the lock files to one that already existed. The experiment lock comes first so that a second run of the same experiment is refused as busy rather than named as the sweep it competes with; the directory is the one the rerun uses, and every reader treats it as an experiment that never ran.
 - **A `prune` warning for tracker data inside a trial directory.** The trainer receives `MLFLOW_TRACKING_URI`, which names the configured HTTP(S) or Databricks store. PhaseSweep's records stay under `<experiment>/tracking/` so reads, delivery, top-ups and changed tracker readings can continue. Only an extra store the trainer placed in `PHASESWEEP_TRIAL_DIR` goes with the pruned directory.
-- **Telling a publication-only rerun apart from no rerun in MCP `get_latest_run`.** A `phasesweep run` that launches nothing and whose winners the current publication already holds claims no generation and leaves the pointer byte for byte as it was. If an MCP launch of that experiment failed before it claimed a generation, `get_latest_run` keeps reporting that launch after such a rerun. Nothing on disk records the rerun, and reads by the experiment ID return the published result either way.
+- **Telling an unchanged replay apart from no rerun in MCP `get_latest_run`.** If the current publication already matches the configuration and winners, a launch-free rerun claims no generation and leaves the pointer byte for byte as it was. The replay appears in `run.log`. An MCP launch that failed before claiming a generation can still be the latest run.
 - **A refusal for a lock directory that can be written but not listed, a lock file that can be read but not written, or a runner lease that cannot be read.** PhaseSweep creates the default lock directory `0700` and its lock and lease files `0600` and never changes a mode afterwards, so each state takes a `chmod` by hand. The run's own refusal names a lock file the OS will not open.
 - **Tolerating a sweep marker file whose removal fails.** Its lock is released first, so no later sweep is refused as competing. The removal fails only if the lock directory loses write access while the sweep runs, which no sequence on one machine produces without a `chmod` during the run.
 - **Separate locks for journals whose names differ only by letter case.** The journal lock's name is case-folded so that two spellings of one journal share a lock on a case-insensitive macOS volume. Two such journals in one directory cannot exist there, and one config must work on both platforms.
@@ -432,7 +445,7 @@ A finding on a hand-made state is declined as a class and needs no entry of its 
 - **Settling an unregistered `RUNNING` trial of a phase that was renamed away.** A run interrupted between allocating a trial and registering its attempt leaves no registry entry, and the study scan covers only the configured phases, so the trial stays `RUNNING` and out of reads and rankings. Restoring the phase name and rerunning settles it.
 - **Keeping a confirmed prune from recording a trainer-directory move in a tree that never claimed its ledger.** Reaching this case requires a second project sharing the first project's journal, an absolute trainer directory outside both, a refused run in the second project and a confirmed prune there.
 - **Finding or recovering an MCP run killed before its claim after its project was renamed.** Such a run leaves no generation of its own, and the generation current at its launch is also in every copy of the project taken before the run, so nothing proves a renamed project the run's. `mcp recover-run` through a catalog naming the renamed project refuses, naming the directory the run was launched in; moved back there, the project can be recovered. After the rename, reading the run by ID still gives its recover-run step, with no winners and an unknown config match, as in place; `get_latest_run` names the newest run that wrote a generation, or, when none did, says the experiment's runs stay readable by ID.
-- **Reading a moved explicit journal by experiment ID over MCP.** Re-rooting the journal in a generation's recorded config would change what every reader compares. See [the refusal and how to read the moved project](mcp.md#sweeps-started-outside-mcp). A rerun with nothing left to run records no generation. With `storage: auto` the journal is in the artifact root, so reads follow the move.
+- **Reading a moved explicit journal by experiment ID over MCP.** Re-rooting the journal in a generation's recorded config would change what every reader compares. See [the refusal and how to read the moved project](mcp.md#sweeps-started-outside-mcp). Replaying the matching publication leaves its recorded config in place. A launch-free run that needs a new publication writes a generation with the new config. With `storage: auto` the journal is in the artifact root, so reads follow the move.
 - **Naming a moved-away artifact tree in MCP reads and launches.** With an explicit journal outside the tree and the tree moved away from the `workdir` the catalog's config names, the CLI refuses by naming the missing tree (`engine.ledger.refuse_missing_tree`). Over MCP the reads report the experiment as never run at that place, `launch_run` with `from_phase` says the earlier phase has no winner, and a launch creates nothing and fails saying that the tree cannot be read, with the CLI's message in the run's log. Nothing is trained or lost. The state needs an explicit journal, a tree moved without its config and a catalog left naming the old place, and the operator's first CLI command there names the missing tree.
 - **Keeping a first run whose journal's drive goes away before anything is published from recreating the journal's directory at closeout.** The after-run claim (`engine/guards.py`, through `engine.ledger.claim_ledger` and `ensure_ledger_directory`) makes the directory again at the journal's place. The run has already failed, the directory is empty, and every read and the next run still refuse the missing journal by name. A desktop automount's parent directory is not writable by the user, so the drive's own mount point is not taken.
 - **Reconciling pending MLflow summary creation after switching to another server with the same experiment ID.** The cost is one orphaned summary run on the old server.
