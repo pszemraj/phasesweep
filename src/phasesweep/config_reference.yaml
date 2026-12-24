@@ -106,7 +106,7 @@ phases: list[object] (required)
     # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
-    # With storage set, an edited search keeps the finished trials it still holds and trains only what is new. See ../../docs/config.md#search-spaces-and-samplers
+    # With storage set, an edited search keeps finished trials that still fit, up to n_trials. Raise it for more. See ../../docs/config.md#search-spaces-and-samplers
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)
