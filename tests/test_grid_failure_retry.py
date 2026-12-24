@@ -251,6 +251,20 @@ def test_the_target_beside_misread_results_leaves_out_what_corrected_settings_re
 
 
 @pytest.mark.integration
+def test_results_outside_the_bounds_of_a_random_search_are_offered_a_corrected_bound(
+    tmp_path: Path,
+) -> None:
+    """A raised ``n_trials`` would launch another draw, and the text also names the bound, which publishes one of the measured trials without training."""
+    trainer, calls = _scripted_trainer(tmp_path, "II")
+    with pytest.raises(NoFeasibleTrialError, match="corrected bound .*n_trials"):
+        run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe"))
+
+    run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe", metric_max=1000.0))
+
+    assert len(calls.read_text().splitlines()) == 2
+
+
+@pytest.mark.integration
 def test_repeat_groups_the_bounds_leave_incomplete_name_the_bound(tmp_path: Path) -> None:
     """With every member measured and one of each group outside the bounds, a raised ``n_trials`` launches nothing, so the live text and the next run's refusal say that a corrected bound judges the trials again, and it then publishes without training."""
     trainer, calls = _scripted_trainer(tmp_path, "IOOI")

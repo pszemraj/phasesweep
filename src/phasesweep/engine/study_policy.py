@@ -44,6 +44,7 @@ from phasesweep.engine.optuna import (
     _draw_positions,
     _held_retries,
     _measured_draw_positions,
+    _trial_count_state,
     _trial_run_state,
     _trial_target,
     _undrawn_cells,
@@ -1138,6 +1139,10 @@ def with_next_launch(
             return f"{text} {key}={left} runs every missing result."
         if failed and all(_failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed):
             text = f"{text} Every failed trial was stopped by timeout_seconds_per_trial."
+        elif not failed and any(
+            _trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended
+        ):
+            text = f"{text} A {_corrected_bound(len(ended) == 1)}"
         if raised.covers:
             return f"{text} {key}={raised.n_trials} runs every missing result."
         return f"{text} It runs again once {key} is at least {raised.n_trials}."
