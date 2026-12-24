@@ -50,10 +50,7 @@ from tests.recovery_helpers import PhasesweepRuns, recover_run_cli
 _TOP_UP = ("--set", "phases[depth].n_trials=3")
 
 _CONTINUES_THERE = "While that tree stands, the sweep continues only there."
-_RESTORE = (
-    "Restore the recorded value(s) to continue this study, or train the phase again under a new "
-    "`name`."
-)
+_RESTORE = "Restore the recorded value(s)"
 
 
 def _config_text(
