@@ -1642,7 +1642,15 @@ def _partial_replay(
         ):
             continue
         missing = required | ((roots - present) & available.keys())
-        represented = present | missing
+        fills = {**{attempt_id: available[attempt_id] for attempt_id in missing}, **taken}
+        # A retry of a borrowed result follows the attempt that fills that slot here,
+        # even when the lender has since measured the same input again.
+        represented = {key: key for key in present if isinstance(key, str)}
+        represented.update(
+            (key, fill.owner.trial.user_attrs[ATTEMPT_ID_ATTR])
+            for key, fill in fills.items()
+            if fill is not None
+        )
         retry_sources: dict[str, str] = {}
         for attempt_id in missing:
             ancestors = _rerun_chain(donor_trials, admitted[attempt_id])
@@ -1652,9 +1660,8 @@ def _partial_replay(
             for parent in ancestors:
                 predecessor = parent.user_attrs.get(ATTEMPT_ID_ATTR)
                 if isinstance(predecessor, str) and predecessor in represented:
-                    retry_sources[attempt_id] = predecessor
+                    retry_sources[attempt_id] = represented[predecessor]
                     break
-        fills = {**{attempt_id: available[attempt_id] for attempt_id in missing}, **taken}
         attempts = [fill for attempt_id in admitted if (fill := fills.get(attempt_id)) is not None]
         replay = _PartialReplay(decision, attempts, retry_sources)
         probe = mirror_study(experiment, phase, study, study_name=study.study_name)

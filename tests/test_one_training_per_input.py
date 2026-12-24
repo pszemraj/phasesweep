@@ -28,6 +28,7 @@ from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupRepor
 from tests.conftest import (
     addressed_phase_study,
     announce_start,
+    cut_trial_at_phase_deadline,
     held_run,
     json_key_metric,
     make_experiment,
@@ -888,15 +889,22 @@ def test_changing_the_metric_preserves_spent_repeat_slots(
 
 
 @pytest.mark.integration
-def test_a_repeat_retry_keeps_its_borrowed_predecessor(tmp_path: Path) -> None:
-    """A child retries two borrowed members that lack its checkpoint, spending both slots."""
+@pytest.mark.parametrize("partial", [False, True])
+def test_a_repeat_retry_keeps_its_borrowed_predecessor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    """Re-reading a child's retries of borrowed members keeps the slots and any accepted cutoff."""
+    started = tmp_path / "started"
     _, log = write_launching_trainer(
         tmp_path,
-        """
+        f"""
+        if launch == 6 and {partial}:
+            {announce_start(started)}
+            time.sleep(60)
         if launch > 2:
             (out.parent / "ok.txt").touch()
         loss = launch if launch <= 6 else -100
-        out.write_text(json.dumps({"loss": loss, "loss2": loss}))
+        out.write_text(json.dumps({{"loss": loss, "loss2": loss}}))
         """,
     )
     parent = _p(1, seeds=[1, 2], search_space={})
@@ -912,21 +920,26 @@ def test_a_repeat_retry_keeps_its_borrowed_predecessor(tmp_path: Path) -> None:
         inherits=["p"],
         gates=[{"type": "required_file", "path": "ok.txt"}],
     )
+    if partial:
+        child.update(timeout_seconds_per_phase=600.0, allow_incomplete_on_timeout=True)
+        cut_trial_at_phase_deadline(monkeypatch, started=started, trial_id=5)
     for target in (4, 5, 6):
         child["n_trials"] = target
         original = _experiment(tmp_path, Step([parent, child], 4 if target == 4 else 1))
         assert run_experiment(original)["q"].metric == 3.5
 
     edited = _experiment(tmp_path, Step([parent, child], 0, key="loss2"))
-    assert run_experiment(edited)["q"].metric == 3.5
+    winner = run_experiment(edited)["q"]
+    assert winner.metric == 3.5
+    assert winner.completion["incomplete"] is partial
     assert len(log.read_text().splitlines()) == 6
     rows = addressed_phase_study(edited, "q").trials
-    assert len(rows) == 6
+    assert len(rows) == (5 if partial else 6)
     borrowed = {row.number for row in rows if optuna_ops.taken_from(row) is not None}
     assert len(borrowed) == 2
-    assert {
-        row.user_attrs[RERUN_OF_ATTR] for row in rows if RERUN_OF_ATTR in row.user_attrs
-    } == borrowed
+    sources = {row.user_attrs[RERUN_OF_ATTR] for row in rows if RERUN_OF_ATTR in row.user_attrs}
+    assert sources <= borrowed
+    assert len(sources) == (1 if partial else 2)
 
 
 @pytest.mark.integration
