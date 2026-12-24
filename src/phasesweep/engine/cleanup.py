@@ -34,6 +34,7 @@ from phasesweep.engine.attempts import (
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
 from phasesweep.engine.ledger import copy_studies_for_recovery
+from phasesweep.engine.optuna import study_named
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
 from phasesweep.engine.progress import _configuration_tail
 from phasesweep.engine.selection import trials_left
@@ -105,7 +106,7 @@ def left_trials(
         recorded = held = len(study.get_trials(deepcopy=False, states=(_RUNNING,)))
         # A damaged study has a refusal of its own.
         with contextlib.suppress(PhaseSweepError):
-            training, ended, slots = _awaited(experiment, phase, study)
+            training, ended, slots = _awaited(experiment, phase, study, studies)
             held = min(len(training), slots) + ended
         running += recorded
         wanted += held
@@ -431,8 +432,9 @@ def await_left_trainers(
     try:
         for phase in experiment.phases:
             timeout = phase.timeout_seconds_per_trial
-            for study in studies.get(phase.name, ()):
-                training, _, slots = _awaited(experiment, phase, study)
+            siblings = studies.get(phase.name, ())
+            for study in siblings:
+                training, _, slots = _awaited(experiment, phase, study, siblings)
                 left = _live(experiment, phase, training)
                 # Stopped before the wait, during which it could finish and exceed the target.
                 for _, attempt, _, _ in left[slots:]:
@@ -459,13 +461,14 @@ def await_left_trainers(
 
 
 def _awaited(
-    experiment: Experiment, phase: Phase, study: optuna.Study
+    experiment: Experiment, phase: Phase, study: optuna.Study, siblings: Sequence[optuna.Study]
 ) -> tuple[list[optuna.trial.FrozenTrial], int, int]:
     """Find the RUNNING trials of one study that the next run waits for if their trainers still run.
 
     :param Experiment experiment: Experiment supplying the artifact root.
     :param Phase phase: Phase that owns ``study``.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
+    :param Sequence[optuna.Study] siblings: All studies of the phase, including the one the edit addresses.
     :return tuple[list[optuna.trial.FrozenTrial], int, int]: Those on values the phase still searches
         whose trainers are not known to have ended by themselves, how many did end, and for how many of
         the first the phase has a trial left.
@@ -501,8 +504,16 @@ def _awaited(
             # Leave room for every launch that a changed reading might still need.
             from phasesweep.engine.adoption_plan import plan_adoption
 
-            plan = plan_adoption(experiment, phase, inherited, None, (study,), study_name=name)
-            remaining = phase.n_trials if plan is None else sum(plan.most_launches)
+            addressed = study_named(siblings, name)
+            remaining = (
+                phase.n_trials if addressed is None else trials_left(addressed, experiment, phase)
+            )
+            if remaining:
+                plan = plan_adoption(
+                    experiment, phase, inherited, addressed, siblings, study_name=name
+                )
+                if plan is not None:
+                    remaining = sum(plan.most_launches)
             slots = max(0, remaining - ended)
     return training, ended, slots
 

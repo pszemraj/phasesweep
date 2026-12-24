@@ -346,16 +346,24 @@ def test_the_last_result_is_read_from_another_shell(
     assert _launches(harness) == 2
 
 
-def test_a_wider_search_does_not_wait_past_its_lower_target(harness: RerunHarness) -> None:
+@pytest.mark.parametrize("restore", [False, True], ids=["new", "restored"])
+def test_a_wider_search_does_not_wait_past_its_lower_target(
+    harness: RerunHarness, restore: bool
+) -> None:
     """The earlier finished draw can fill the new target before the live trial ends."""
-    experiment = harness.experiment("killed", _PHASE)
-    harness.interrupt(harness.config(experiment), 1, signal.SIGKILL)
-    first = phase_trials(experiment)[0]
     space = {"optimizer.lr": FloatParam(type="float", low=1e-5, high=1.0, log=True)}
-    edited = _PHASE.model_copy(update={"search_space": space, "n_trials": 1})
-    result = run_experiment(
-        experiment.model_copy(update={"phases": [edited], "timeout_seconds_per_run": 5.0})
-    )
+    wider = _PHASE.model_copy(update={"search_space": space, "n_trials": 1})
+    experiment = harness.experiment("killed", wider)
+    if restore:
+        run_experiment(experiment)
+        narrow = {"optimizer.lr": FloatParam(type="float", low=1e-5, high=1.1e-5, log=True)}
+        interrupted = _PHASE.model_copy(update={"search_space": narrow})
+    else:
+        interrupted = _PHASE
+    prior = harness.experiment("killed", interrupted)
+    harness.interrupt(harness.config(prior), 1, signal.SIGKILL)
+    first = addressed_phase_study(experiment if restore else prior).trials[0]
+    result = run_experiment(experiment.model_copy(update={"timeout_seconds_per_run": 5.0}))
     assert result["p"].attempt_id == first.user_attrs[ATTEMPT_ID_ATTR]
     assert _launches(harness) == 2
 
