@@ -462,6 +462,28 @@ def test_an_edit_trains_only_what_no_trial_trained(
 
 
 @pytest.mark.integration
+def test_a_retained_crash_does_not_supply_a_result_to_a_later_phase(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A grid expansion spends the raised target on its new cell, leaving its old crash for the later phase to train."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    crash = tmp_path / "crash"
+    crash.write_text("[1]", encoding="utf-8")
+    run_experiment(_experiment(tmp_path, Step([_p(1, 2)], 2)))
+    crash.unlink()
+    expanded = _experiment(tmp_path, Step([_p(1, 2, 3), _grid("q", "x", 1, 2)], 2))
+
+    assert _counted(expanded, caplog) == (2, 2)
+    assert "q  would launch 1 trial and take 1 from p" in plan_lines(caplog)
+    assert len(_launched(tmp_path)) == 2
+
+    run_experiment(expanded)
+
+    assert [json.loads(row)[0] for row in _launched(tmp_path)[2:]] == [3, 1]
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["tpe", "cmaes", "random"])
 def test_a_search_of_part_of_its_values_takes_those_another_phase_trained(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str

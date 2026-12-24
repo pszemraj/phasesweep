@@ -431,6 +431,10 @@ def _preview_phase(
         )
     if preview.launches != 0 and addressed.left_out is not None:
         out.notes.append(addressed.left_out)
+    before_launch = addressed.study if addressed.plan is None else addressed.plan.complete
+    trials = [] if before_launch is None else before_launch.get_trials(deepcopy=False)
+    if addressed.plan is not None:
+        trials = [*trials, *addressed.plan.later]
     recorded.trainings.add(
         experiment,
         phase,
@@ -438,6 +442,7 @@ def _preview_phase(
         preview.winner,
         addressed.environment,
         preview.launches,
+        trials,
     )
     return preview
 
@@ -571,7 +576,7 @@ def _preview_adoption(
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
     source = addressed.study
-    validate_adopted_environment(experiment, phase, plan, launching=min(plan.launches) > 0)
+    validate_adopted_environment(experiment, phase, plan, launching=plan.least_launches > 0)
     if reuses := plan.whole_run.describe(planned=True):
         # The note names every kept row the run adopts, between launches too; the verdict counts
         # the rows taken from other phases.
@@ -620,7 +625,7 @@ def _preview_adoption(
     if not standing:
         raise refusals[0]
     study = standing[0][0]
-    launching = min(launches for _, launches, _ in standing)
+    launching = 0 if plan.open_draws else min(launches for _, launches, _ in standing)
     most, retries = plan.most_launches
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
@@ -671,7 +676,8 @@ def _preview_adoption(
         least=launching if reached and not stops else 0,
         open_takes=addressed.open_takes,
         conditional_reruns=retries,
-        taken=plan.taken,
+        taken={} if plan.open_draws else plan.taken,
+        open_draws=plan.open_draws,
     )
     # Fewer launches when every re-read fails are those the failure limit stops part way. A phase
     # that launches none then has no winner but a re-read one, and nothing retries a trial
@@ -777,6 +783,7 @@ def _preview_launches(
     open_takes: int,
     conditional_reruns: int,
     taken: Mapping[str, int] = MappingProxyType({}),
+    open_draws: bool = False,
 ) -> PhasePreview:
     """Record the phase's launch count and an example command.
 
@@ -792,15 +799,16 @@ def _preview_launches(
     :param int open_takes: The most launches that a value yet to be selected or drawn can make needless.
     :param int conditional_reruns: Additional budget for retries of failures.
     :param Mapping[str, int] taken: Trials taken instead of launched, by the phase that trains them, defaults to none.
+    :param bool open_draws: Whether a sampler draw depends on a result the preview cannot know.
     :return PhasePreview: Projected winner and the reported counts.
     """
     if least < launches or open_takes:
         most = plural(launches + conditional_reruns, "trial")
-        searches = draws_adaptively(phase) and not draws_whole_space(phase)
-        chosen = "the values its sampler draws" if searches else "the values earlier phases select"
+        searches = open_draws or (draws_adaptively(phase) and not draws_whole_space(phase))
+        chosen = "the values its sampler draws" if searches else "the trials earlier phases finish"
         reasons = [
-            *(["the re-read results"] if least < launches else []),
-            *([chosen] if open_takes else []),
+            *(["the re-read results"] if least < launches and not open_draws else []),
+            *([chosen] if open_takes or open_draws else []),
             *(["any trial failures"] if conditional_reruns else []),
         ]
         out.verdict = (

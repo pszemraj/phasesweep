@@ -6,7 +6,7 @@ A run matches a phase's draws to everything the experiment trained before it (:f
 from __future__ import annotations
 
 import itertools
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import optuna
@@ -14,6 +14,7 @@ import optuna
 from phasesweep.config.composition import inherited_baselines, parent_layer, winner_overrides
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
+    configuration_id,
     distinct_trials,
     drawn_cells,
     draws_adaptively,
@@ -21,7 +22,7 @@ from phasesweep.config.search import (
     sampler_search_space,
 )
 from phasesweep.engine.fingerprints import _identity_payload, _judge_record
-from phasesweep.engine.launch_environment import same_cohort
+from phasesweep.engine.launch_environment import _trainer_finished, same_cohort
 from phasesweep.engine.optuna import _phase_namespace
 from phasesweep.engine.reread import _assumed_verdict, _finish_asked, ask_draw, mirror_study
 from phasesweep.engine.state import (
@@ -31,6 +32,7 @@ from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     Winner,
+    _finished_trials,
 )
 from phasesweep.engine.taking import Lending, draws_whole_space, lend, winning_attempts
 from phasesweep.engine.trainings import (
@@ -57,7 +59,7 @@ class PlannedTrainings:
     certain: list[ExperimentAttempt] = field(default_factory=list)
     #: The trials each phase's winner will stand on, which are among the phase's own under other values.
     selected: list[ExperimentAttempt] = field(default_factory=list)
-    #: Trials of a search that ends before it drew every configuration, which its results choose.
+    #: Trials a phase may finish, depending on its results and the slots it spends.
     chosen: list[ExperimentAttempt] = field(default_factory=list)
     #: The values each previewed phase without a winner hands its children, a mark for each open one.
     exports: dict[str, JsonObject] = field(default_factory=dict)
@@ -88,7 +90,7 @@ class PlannedTrainings:
             environment,
             first=winning_attempts(winners.values()),
         )
-        if not self.marks or distinct_trials(phase) is None:
+        if not (self.marks or self.chosen) or distinct_trials(phase) is None:
             return lending, 0
         if not draws_whole_space(phase) and self._open_start(experiment, phase, inherited):
             # Which configurations the search draws depends on the one it starts from.
@@ -127,6 +129,7 @@ class PlannedTrainings:
         winner: Winner,
         environment: EnvironmentIdentity,
         launches: int | None,
+        trials: Sequence[optuna.trial.FrozenTrial],
     ) -> None:
         """Record what a previewed phase will have trained and selected once it ends.
 
@@ -136,6 +139,7 @@ class PlannedTrainings:
         :param Winner winner: Its winner, or the stand-in for one to come.
         :param EnvironmentIdentity environment: The environment of its trials.
         :param int | None launches: The trials it would launch, or ``None`` when the count is open.
+        :param Sequence[optuna.trial.FrozenTrial] trials: The phase's recorded and projected kept rows.
         """
         inherited = self._inherited(phase, winners)
         payload = _identity_payload(experiment, phase, inherited)
@@ -184,8 +188,28 @@ class PlannedTrainings:
         if draws_whole_space(phase):
             space = sampler_search_space(phase.search_space, phase.repeats)
             grid = grid_search_space(space, phase_name=phase.name)
+            finished = {
+                configuration_id(phase.search_space, row.params): row
+                for row in _finished_trials(trials)
+            }
+            fresh: list[JsonObject] = []
             for cell in itertools.product(*grid.values()):
-                self.certain.extend(attempts(dict(zip(grid, cell, strict=True))))
+                params = dict(zip(grid, cell, strict=True))
+                if configuration_id(phase.search_space, params) not in finished:
+                    fresh.append(params)
+            # A retained crash still spends a slot. New cells take priority over failed draws,
+            # so a crashed cell can supply a result only if the target has room for its retry.
+            future = (
+                self.certain if launches is not None and launches >= len(fresh) else self.chosen
+            )
+            for params in fresh:
+                future.extend(attempts(params))
+            if phase.n_trials > len(finished) + len(fresh) and (
+                launches is None or launches > len(fresh)
+            ):
+                for row in finished.values():
+                    if not _trainer_finished(row):
+                        self.chosen.extend(attempts(json_object(row.params)))
         elif (
             draws_adaptively(phase)
             or (phase.sampler.type == "random" and phase.sampler.seed is None)

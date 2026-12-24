@@ -45,6 +45,7 @@ from tests.conftest import (
     phase_trials,
     write_experiment_config,
     write_flaky_trainer,
+    write_trainer,
     write_xy_trainer,
 )
 from tests.ledger_fixtures import tree_changes, tree_snapshot
@@ -211,6 +212,66 @@ def test_the_dry_run_bounds_the_launches_of_every_outcome_of_the_re_reads(
     assert count_launches(launches) - before == launched
     assert most is not None
     assert launched <= most <= 3
+
+
+@pytest.mark.integration
+def test_mixed_re_reads_can_change_which_adaptive_draws_need_launches(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed gate in a re-read changes TPE's next draws and sends it outside the inputs previously trained."""
+    launches = tmp_path / "launches"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json
+        from pathlib import Path
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path, required=True)
+        parser.add_argument("--x", type=int, required=True)
+        args = parser.parse_args()
+        with open({str(launches)!r}, "a", encoding="utf-8") as log:
+            log.write(f"{{args.x}}\\n")
+        args.out.write_text(json.dumps({{"loss": -args.x}}), encoding="utf-8")
+        if args.x != 20:
+            (args.out.parent / "ok").touch()
+        """,
+    )
+    recorded = [1, 8, 9, 11, 20, 24, 29]
+    source = Phase(
+        name="p",
+        gpu_policy="none",
+        n_trials=len(recorded),
+        search_space={"x": CategoricalParam(type="categorical", choices=[*recorded])},
+        sampler=Sampler(type="grid"),
+    )
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=json_key_metric("loss"), phases=[source]
+    )
+    run_experiment(experiment)
+
+    adaptive = Phase.model_validate(
+        {
+            "name": "q",
+            "gpu_policy": "none",
+            "n_trials": 5,
+            "sampler": {"type": "tpe", "seed": 0, "n_startup_trials": 1},
+            "max_consecutive_failures": 2,
+            "search_space": {"x": {"type": "int", "low": 0, "high": 30}},
+            "gates": [{"type": "required_file", "path": "ok"}],
+        }
+    )
+    expanded = experiment.model_copy(update={"phases": [source, adaptive]})
+    lines = _preview(expanded, tmp_path, caplog)
+    verdict = next(line for line in lines if line.startswith("q  would launch "))
+    assert "the values its sampler draws" in verdict
+    most = most_launches(caplog, "q")
+    before = count_launches(launches)
+    assert before == len(recorded)
+
+    run_experiment(expanded)
+
+    assert count_launches(launches) - before == 2
+    assert most is not None and 2 <= most <= adaptive.n_trials
 
 
 @pytest.mark.integration

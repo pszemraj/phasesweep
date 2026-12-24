@@ -674,7 +674,7 @@ def _validate_recorded_adoption_target(
     )
     _validate_trial_target(study if plan is None else plan.failed, phase, experiment)
     if plan is not None:
-        validate_adopted_environment(experiment, phase, plan, launching=min(plan.launches) > 0)
+        validate_adopted_environment(experiment, phase, plan, launching=plan.least_launches > 0)
     return plan
 
 
@@ -1236,7 +1236,7 @@ def _reached_study_refusals(
                 for sibling in siblings[phase.name]
             )
             needs_new_trials = trials_left(judged, experiment, phase) > running and (
-                plan is None or min(plan.launches) > running
+                plan is None or plan.least_launches > running
             )
             if needs_new_trials:
                 _launch_preflight(

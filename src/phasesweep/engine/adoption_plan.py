@@ -13,7 +13,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import conditional_retries, retries_failures
+from phasesweep.config.search import conditional_retries, draws_adaptively, retries_failures
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -44,6 +44,7 @@ from phasesweep.engine.reread import (
 )
 from phasesweep.engine.state import (
     LEFT_NOTHING_TO_SCORE_ATTR,
+    RERUN_OF_ATTR,
     _finished_trials,
     _released_trials,
 )
@@ -79,13 +80,19 @@ class AdoptionPlan:
     failed: optuna.Study
     #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
-    #: Launches that no mix of re-read outcomes exceeds, if every launch measures, and the retries
-    #: that failing launches can add to them.
+    #: Upper limits on launches and additional retries. An open adaptive draw's limit covers both.
     most_launches: tuple[int, int]
+    #: Whether a sampler draw depends on a result that the walk substituted.
+    open_draws: bool
     #: Whether a compatible study's accepted partial boundary carries over if every re-read measures.
     partial: bool
     #: The phase's other studies, which own the attempts the projections adopt.
     siblings: tuple[optuna.Study, ...]
+
+    @property
+    def least_launches(self) -> int:
+        """Return the launch floor for preflight, allowing an adaptive draw to find a match."""
+        return 0 if self.open_draws else min(self.launches)
 
 
 def _extend_tail(tail: list[Adopt], step: Adopt) -> None:
@@ -150,8 +157,9 @@ def plan_adoption(
 ) -> AdoptionPlan | None:
     """Project adoption for a read that writes nothing: dry run, preflight, status.
 
-    Only re-read verdicts are unknown, so the walk runs once assuming each measures and once
-    assuming each fails (:func:`_project`), and :func:`_most_launches` bounds what lies between.
+    The walk runs once assuming each re-read measures and once assuming each fails.
+    A draw that depends on an unknown score can leave both paths, so its upper bound
+    allows a launch for every remaining slot.
     The failure policy applies to adopted rows only.
 
     :param Experiment experiment: Current config.
@@ -191,6 +199,18 @@ def plan_adoption(
         replay=replay,
         study_name=study_name,
     )
+    open_draws = complete.open_draws or failed.open_draws
+    if open_draws:
+        rows = () if study is None else study.get_trials(deepcopy=False)
+        spent = sum(
+            row.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True
+            for row in _finished_trials(rows)
+        )
+        # A different draw can miss every kept attempt after the unknown result. Leave room
+        # within the target for retries as well, and for recorded failures a measurement releases.
+        most_launches = (max(0, phase.n_trials - spent), 0)
+    else:
+        most_launches = _most_launches(phase, complete, failed)
     return AdoptionPlan(
         taken=Counter(source.phase for source in complete.whole_run.taken.values()),
         takes_to_come=any(source.trial < 0 for source in complete.whole_run.taken.values()),
@@ -201,7 +221,8 @@ def plan_adoption(
         complete=complete.study,
         failed=failed.study,
         launches=(complete.launches, failed.launches),
-        most_launches=_most_launches(phase, complete, failed),
+        most_launches=most_launches,
+        open_draws=open_draws,
         partial=complete.partial,
         siblings=tuple(others),
     )
@@ -222,6 +243,8 @@ class _Projection(NamedTuple):
     conditional: int
     #: Whether an accepted partial result ends the phase.
     partial: bool
+    #: Whether a later sampled slot can change with a result the walk does not know.
+    open_draws: bool = False
 
 
 def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> tuple[int, int]:
@@ -328,8 +351,18 @@ def _project(
     launches = 0
     kept = {trial.number for trial in mirror.get_trials(deepcopy=False)}
     stopped = False
+    adaptive = draws_adaptively(phase)
+    unknown_result = open_draws = False
     for step in walk(experiment, phase, mirror, pool, read, through_launches=True):
         if isinstance(step, Adopt):
+            if (
+                unknown_result
+                and not step.candidate.unasked
+                and RERUN_OF_ATTR not in step.row.user_attrs
+            ):
+                open_draws = True
+            if adaptive and (step.candidate.rereads or step.candidate.owner.trial.number < 0):
+                unknown_result = True
             whole_run.count(step, experiment, phase)
             _extend_tail(tail, step)
             if first is None:
@@ -353,6 +386,9 @@ def _project(
         if _tripped(tail):
             stopped = True
             break
+        if unknown_result and step.slot.rerun is None:
+            open_draws = True
+        unknown_result = adaptive
         launches += 1
     launch_follows = next_slot(mirror, experiment, phase) is not None
     stopped = stopped or (launch_follows and _tripped(tail))
@@ -371,7 +407,9 @@ def _project(
         launches = max(0, target - sum(t.number in kept for t in _finished_trials(trials)))
         conditional = conditional_retries(phase, target, launches)
     return (
-        _Projection(first, adoption, whole_run, tuple(later), launches, conditional, False),
+        _Projection(
+            first, adoption, whole_run, tuple(later), launches, conditional, False, open_draws
+        ),
         replay,
     )
 
