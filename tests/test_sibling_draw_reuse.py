@@ -12,13 +12,14 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import (
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
 )
 from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -333,6 +334,63 @@ def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
     assert rows[2].user_attrs[ATTEMPT_ID_ATTR] == interrupted.user_attrs[ATTEMPT_ID_ATTR]
     assert rows[3].user_attrs[RERUN_OF_ATTR] == 2
     assert rows[3].user_attrs[TRIAL_DIR_ATTR] == interrupted.user_attrs[TRIAL_DIR_ATTR]
+
+
+@pytest.mark.integration
+def test_rereading_an_interrupted_stepped_float_completes_its_repeat_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Select the repeat group whose local and re-read members spell the same step differently."""
+    launches, started = tmp_path / "launches", tmp_path / "started"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, signal
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path)
+        parser.add_argument("--x", type=float)
+        parser.add_argument("--seed", type=int)
+        args = parser.parse_args()
+        with Path({str(launches)!r}).open("a") as handle:
+            print(args.x, args.seed, file=handle)
+        if args.seed == 1 and not Path({str(started)!r}).exists():
+            {announce_start(started)}
+            signal.pause()
+        loss = abs(args.x - 0.3)
+        args.out.write_text(json.dumps({{"loss": loss, "alt": 1 + loss}}))
+        """,
+    )
+    phase = Phase(
+        name="p",
+        n_trials=4,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=12),
+        search_space={"x": FloatParam(type="float", low=0.0, high=0.6, step=0.1)},
+        repeats=Repeats(key="seed", values=[0, 1]),
+    )
+    timed = phase.model_copy(update={"timeout_seconds_per_phase": 30})
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+    with pytest.raises(PhaseTimeoutError):
+        run_experiment(_config(tmp_path, trainer, timed))
+    assert killed_while_training(cut)
+
+    run_experiment(_config(tmp_path, trainer, phase, "alt"))
+    original = _config(tmp_path, trainer, phase)
+    before = _launches(launches)
+    winner = run_experiment(original)["p"]
+
+    assert _launches(launches) == before == 5
+    assert winner.params["x"] == pytest.approx(0.3)
+    assert winner.metric == pytest.approx(0.0)
+    assert winner.repeats is not None
+    rows = addressed_phase_study(original).trials
+    members = winner.repeats["members"]
+    assert [member["repeat"] for member in members] == [0, 1]
+    assert [rows[member["trial_number"]].params["x"] for member in members] == [0.1 * 3, 0.3]
+    (table,) = read_trial_tables(original).phases
+    assert [(group.n, group.eligible) for group in table.groups] == [(2, True), (2, True)]
 
 
 @pytest.mark.integration

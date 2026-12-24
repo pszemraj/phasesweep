@@ -336,7 +336,7 @@ def _assess_groups(
         by_number[best.representative],
         provenance={trial.number: log_regex_provenance() for trial in ranked},
         code_sources={},
-        axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce),
+        axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce, search_space={}),
         groups=ranked_groups,
         incomplete_group=incomplete,
     )

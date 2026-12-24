@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, get_args
 
 from optuna.trial import TrialState
+from pydantic import TypeAdapter
 
+from phasesweep.config.search import Repeats, SearchParam, configuration_id
 from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _parse_trial_dir_reference
 from phasesweep.engine.state import (
@@ -26,7 +28,6 @@ if TYPE_CHECKING:
     from optuna.trial import FrozenTrial
 
     from phasesweep.config.models import Phase
-    from phasesweep.config.search import Repeats
     from phasesweep.engine.state import Winner
 
 ReduceName = Literal["mean", "median"]
@@ -39,6 +40,7 @@ RepeatValue: TypeAlias = str | int | float | bool | None
 
 #: Every diagnosis of a recorded block that only a disk error or a hand edit can have changed.
 _DAMAGED = "the repeats block is damaged"
+_SEARCH_SPACE: TypeAdapter[dict[str, SearchParam]] = TypeAdapter(dict[str, SearchParam])
 
 # Two-sided 5% critical values of Student's t for 1 to 30 degrees of freedom. Past the table,
 # t_critical adds the first term of the expansion of t about the normal value, which stays
@@ -142,11 +144,12 @@ class RepeatsSummary(TypedDict):
 
 @dataclass(frozen=True)
 class RepeatAxis:
-    """The repeat axis of one phase."""
+    """The repeat axis and configuration space of one study."""
 
     key: str
     values: tuple[RepeatValue, ...]
     reduce: ReduceName
+    search_space: Mapping[str, SearchParam]
 
 
 @dataclass(frozen=True)
@@ -220,41 +223,42 @@ class EvidenceMember:
 
 
 def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | None:
-    """Return the repeat axis that groups a study's trials: the one it recorded, else the configured one.
+    """Read the axis and search space that group a study's trials from its recorded identity.
 
-    A study from before an edit to ``repeats`` keeps its own groups. The reducer only ranks
-    complete groups, so a study's identity leaves it out and the configured one applies; a study
-    no phase addresses ranks by the default.
+    The configured phase supplies the axis and search space before a study records its identity.
+    The reducer only ranks complete groups, so a study's identity leaves it out and the configured
+    one applies. A study no phase addresses ranks by the default.
 
     :param Study | None study: The phase's study, or ``None`` when it has none yet.
     :param Phase | None phase: The configured phase, or ``None`` for a study no phase addresses.
     :raises StudySchemaMismatchError: The study's identity record is malformed.
-    :raises pydantic.ValidationError: The record holds an invalid repeats block.
+    :raises pydantic.ValidationError: The record holds an invalid repeats block or search space.
     :return RepeatAxis | None: The axis, or ``None`` without repeats.
     """
-    from phasesweep.config.search import Repeats
-
     record = None if study is None else _recorded_identity(study)
     if record is None:
-        return None if phase is None else repeat_axis(phase.repeats)
+        return None if phase is None else repeat_axis(phase.repeats, phase.search_space)
     recorded = record["payload"].get("phase")
     if not isinstance(recorded, dict) or recorded.get("repeats") is None:
         return None
     repeats = Repeats.model_validate(recorded["repeats"])
     if phase is not None and phase.repeats is not None:
         repeats = repeats.model_copy(update={"reduce": phase.repeats.reduce})
-    return repeat_axis(repeats)
+    return repeat_axis(repeats, _SEARCH_SPACE.validate_python(recorded["search_space"]))
 
 
-def repeat_axis(repeats: Repeats | None) -> RepeatAxis | None:
+def repeat_axis(
+    repeats: Repeats | None, search_space: Mapping[str, SearchParam]
+) -> RepeatAxis | None:
     """Build a phase's repeat axis from its repeats block.
 
     :param Repeats | None repeats: The repeats block, or ``None`` without repeats.
+    :param Mapping[str, SearchParam] search_space: The phase's search space without the repeat key.
     :return RepeatAxis | None: The axis.
     """
     if repeats is None:
         return None
-    return RepeatAxis(key=repeats.key, values=tuple(repeats.values), reduce=repeats.reduce)
+    return RepeatAxis(repeats.key, tuple(repeats.values), repeats.reduce, search_space)
 
 
 def group_key(params: Mapping[str, object], axis: RepeatAxis) -> str:
@@ -262,10 +266,10 @@ def group_key(params: Mapping[str, object], axis: RepeatAxis) -> str:
 
     :param Mapping[str, object] params: The trial's recorded params.
     :param RepeatAxis axis: The phase's repeat axis.
-    :return str: Canonical JSON of the params without the repeat value.
+    :return str: Configuration identity of the params without the repeat value.
     """
     rest = {name: value for name, value in params.items() if name != axis.key}
-    return json.dumps(rest, sort_keys=True, separators=(",", ":"))
+    return configuration_id(axis.search_space, json_object(rest))
 
 
 def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> dict[int, int]:

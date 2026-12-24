@@ -870,7 +870,7 @@ def _next_kept(
         for kept in candidates
         if kept.unasked and kept.draw not in held and (kept.position is None or kept.position <= at)
     ]
-    axis = repeat_axis(phase.repeats)
+    axis = repeat_axis(phase.repeats, phase.search_space)
     if axis is not None and draws_whole_groups(phase):
         opened = {group_key(row.params, axis) for row in trials if axis.key in row.params}
         cells = drawn_cells(phase, retried=_retried_attempts(trials)) or 0
