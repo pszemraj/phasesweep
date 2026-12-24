@@ -22,6 +22,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
     conditional_retries,
+    distinct_trials,
     draws_adaptively,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
@@ -810,8 +811,10 @@ def _preview_launches(
     """
     if least < launches or open_takes:
         most = plural(launches + conditional_reruns, "trial")
+        # Its own draws meet another phase's result only in a finite search.
         searches = open_draws or (
-            not draws_whole_space(phase)
+            distinct_trials(phase) is not None
+            and not draws_whole_space(phase)
             and (
                 draws_adaptively(phase)
                 or (phase.sampler.type == "random" and phase.sampler.seed is None)

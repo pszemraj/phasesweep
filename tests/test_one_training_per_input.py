@@ -565,6 +565,32 @@ def test_a_renamed_phase_continues_its_own_search_beside_another_over_the_same_r
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["random", "tpe"])
+def test_a_preview_expects_the_trials_of_a_renamed_child_under_an_open_parent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str
+) -> None:
+    """The child searches a continuous range and keeps its trials if the grown parent selects the same value again."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    child: JsonObject = {
+        **_drawn(sampler, 0.0, 3),
+        "name": "c",
+        "inherits": ["p"],
+        "search_space": {"y": {"type": "float", "low": 0.0, "high": 0.5}},
+    }
+    run_experiment(_experiment(tmp_path, Step([_p(1, 2, 4), child], 6)))
+    edited = _experiment(tmp_path, Step([_p(1, 2, 4, 5), {**child, "name": "decays"}], 1))
+
+    assert _counted(edited, caplog) == (1, 4)
+    assert (
+        "decays  would launch 0 to 3 trials, depending on the values earlier phases draw or select"
+        in plan_lines(caplog)
+    )
+    run_experiment(edited)
+    assert len(_launched(tmp_path)) == 7
+
+
+@pytest.mark.integration
 def test_results_a_phase_took_leave_room_for_its_own(tmp_path: Path) -> None:
     """More trials fit the widened range than the target holds, so those the phase trained itself, its best among them, go first."""
     _trainer(tmp_path)

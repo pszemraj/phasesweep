@@ -98,8 +98,6 @@ class PlannedTrainings:
             environment,
             first=winning_attempts(winners.values()),
         )
-        if distinct_trials(phase) is None:
-            return lending, 0
         open_draws: set[str] = set()
         if (
             not draws_whole_space(phase)
@@ -131,9 +129,12 @@ class PlannedTrainings:
         }
         settled = open_draws - filled
         unsettled = 0
+        # An endless search takes only the trials of a dropped name that it continues.
+        endless = distinct_trials(phase) is None
+        skipped = {each.name for each in experiment.phases} if endless else {phase.name}
         for attempt in (*trained, *self.chosen):
             if (
-                attempt.phase == phase.name
+                attempt.phase in skipped
                 or not attempt.finished
                 or not same_cohort(environment, attempt.owner.trial)
             ):
