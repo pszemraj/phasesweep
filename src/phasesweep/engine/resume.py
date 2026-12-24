@@ -350,6 +350,7 @@ def _preflight_resume(
     from_phase: str | None,
     run_deadline: float | None,
     studies: Mapping[str, Sequence[optuna.Study]],
+    before_recovery: bool = False,
 ) -> dict[str, Winner]:
     """Check skipped winners and the studies already addressed without writing the ledger.
 
@@ -358,23 +359,31 @@ def _preflight_resume(
         phase that will actually execute.
     :param float | None run_deadline: Whole-run monotonic deadline, when configured.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study by phase name.
+    :param bool before_recovery: Check settled parents before touching surviving trainers.
     :raises StudyFingerprintMismatchError: The reached study's stored
         fingerprint does not match the current config.
     :raises TrialTargetRefusedError: A reached study already requires a higher target.
-    :return dict[str, Winner]: The skipped phases' winners.
+    :raises ReplayWithoutFeasibleTrialError: A settled parent cannot select a winner.
+    :return dict[str, Winner]: The skipped winners and, before recovery, replayable parents.
     """
     from phasesweep.engine.preview import replay_addresses
 
     winners = _preflight_skipped_winners(
         experiment, from_phase=from_phase, run_deadline=run_deadline, studies=studies
     )
-    # A settled parent fixes its child's study even when this run starts at the parent.
-    # A parent still choosing a winner cannot justify stopping the child's trainer.
-    replay = replay_addresses(experiment, studies, {}, skipped=winners)
-    known = {name: winner for name, winner in replay.winners.items() if winner.trial_number >= 0}
-    reached = _verify_reached_identities(experiment, studies, from_phase=from_phase, winners=known)
-    for phase, study in reached:
-        _validate_trial_target(study, phase, experiment)
+    if before_recovery:
+        # Only a settled parent fixes its child's study before the run reaches it.
+        required = {phase.name for _, phase in experiment.phases_from(from_phase)}
+        replay = replay_addresses(experiment, studies, {}, skipped=winners, required=required)
+        winners = {
+            name: winner for name, winner in replay.winners.items() if winner.trial_number >= 0
+        }
+    reached = _verify_reached_identities(
+        experiment, studies, from_phase=from_phase, winners=winners
+    )
+    if before_recovery:
+        for phase, study in reached:
+            _validate_trial_target(study, phase, experiment)
     return winners
 
 

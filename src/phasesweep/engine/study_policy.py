@@ -1230,6 +1230,7 @@ def _reached_study_refusals(
     pool: TrainingPool,
     siblings: Mapping[str, Sequence[optuna.Study]] | None = None,
     from_phase: str | None,
+    winners: Mapping[str, Winner] | None = None,
 ) -> list[Exception]:
     """Check each reached study before any phase runs: identity, target, launch, then evidence.
 
@@ -1237,11 +1238,12 @@ def _reached_study_refusals(
 
     :param Experiment experiment: Current experiment config.
     :param Mapping[str, Sequence[optuna.Study]] checked: Every study of each phase that passed the
-        direction and schema checks; only phases that inherit nothing have a study known up front.
+        direction and schema checks.
     :param TrainingPool pool: What the experiment trained, for adoption.
     :param Mapping[str, Sequence[optuna.Study]] | None siblings: Every study each phase holds, for
         adoption, defaults to ``checked``.
     :param str | None from_phase: Optional first phase a launch would execute.
+    :param Mapping[str, Winner] | None winners: Known parents before recovery, if resolved.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
     from phasesweep.engine.reread import reusable_studies
@@ -1250,16 +1252,21 @@ def _reached_study_refusals(
 
     siblings = checked if siblings is None else siblings
     try:
-        reached = _verify_reached_identities(experiment, checked, from_phase=from_phase, winners={})
+        reached = _verify_reached_identities(
+            experiment, checked, from_phase=from_phase, winners=winners or {}
+        )
     except StudyFingerprintMismatchError as exc:
         return [exc]
     errors: list[Exception] = []
     for phase, study in reached:
         try:
             found = siblings[phase.name]
-            environment = reusable_studies(experiment, phase, {}, study, found).environment
-            lending = lend(experiment, phase, {}, pool, environment)
-            plan = _validate_recorded_adoption_target(experiment, phase, {}, study, found, lending)
+            inherited = _inherited_override_payload(phase, winners or {})
+            environment = reusable_studies(experiment, phase, inherited, study, found).environment
+            lending = lend(experiment, phase, inherited, pool, environment)
+            plan = _validate_recorded_adoption_target(
+                experiment, phase, inherited, study, found, lending
+            )
             judged = study if plan is None else plan.failed
             # Before recovery, a RUNNING trial can still fill its slot without a launch.
             running = sum(

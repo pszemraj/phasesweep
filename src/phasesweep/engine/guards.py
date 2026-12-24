@@ -25,6 +25,7 @@ from phasesweep.engine.ledger import (
     read_every_phase_study,
     validate_ledger,
 )
+from phasesweep.engine.state import Winner
 from phasesweep.engine.study_policy import (
     _reached_study_refusals,
     _validate_study_direction,
@@ -159,18 +160,21 @@ def _preflight_existing_studies(
 
 
 def check_recorded_studies(
-    ledger: ClaimedLedger, *, from_phase: str | None
+    ledger: ClaimedLedger, *, from_phase: str | None, winners: Mapping[str, Winner]
 ) -> dict[str, tuple[optuna.Study, ...]]:
     """Refuse what the recorded studies already rule out, before anything recovers them.
 
     :param ClaimedLedger ledger: The claimed ledger, whose studies can hold RUNNING trials.
     :param str | None from_phase: Optional first phase the run executes.
+    :param Mapping[str, Winner] winners: Settled parents and verified skipped winners.
     :raises Exception: The refusals :func:`_preflight_existing_studies` raises for them.
     :return dict[str, tuple[optuna.Study, ...]]: The studies, by phase name.
     """
     errors: list[Exception] = []
     studies = _checked_studies(ledger.experiment, ledger.studies, errors)
-    errors.extend(_study_refusals(ledger.experiment, studies, from_phase=from_phase))
+    errors.extend(
+        _study_refusals(ledger.experiment, studies, from_phase=from_phase, winners=winners)
+    )
     _raise_collected_errors(errors)
     return studies
 
@@ -180,19 +184,23 @@ def _study_refusals(
     studies: Mapping[str, Sequence[optuna.Study]],
     *,
     from_phase: str | None,
+    winners: Mapping[str, Winner] | None = None,
 ) -> list[Exception]:
     """Collect what refuses the reached studies, given what the whole experiment trained.
 
     :param Experiment experiment: Current experiment config.
     :param Mapping[str, Sequence[optuna.Study]] studies: The checked studies of each phase.
     :param str | None from_phase: Optional first phase the run executes.
+    :param Mapping[str, Winner] | None winners: Known parents before recovery, if resolved.
     :return list[Exception]: The refusals in phase order.
     """
     recorded = next((study for found in studies.values() for study in found), None)
     if recorded is None:
         return []
     pool = training_pool(experiment, experiment_studies_for(recorded))
-    return _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
+    return _reached_study_refusals(
+        experiment, studies, pool=pool, from_phase=from_phase, winners=winners
+    )
 
 
 def _checked_studies(

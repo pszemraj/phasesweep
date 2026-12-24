@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import NamedTuple
@@ -39,6 +39,7 @@ from phasesweep.engine.cleanup import (
     unread_result_refusal,
 )
 from phasesweep.engine.errors import (
+    ReplayWithoutFeasibleTrialError,
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
@@ -708,6 +709,7 @@ def replay_addresses(
     latest: Mapping[str, JsonObject],
     *,
     skipped: Mapping[str, Winner] = MappingProxyType({}),
+    required: Collection[str] = (),
 ) -> StudyAddresses:
     """Resolve the study each phase addresses when its parents can already replay.
 
@@ -715,6 +717,8 @@ def replay_addresses(
     :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
     :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
     :param Mapping[str, Winner] skipped: Verified winners carried by a run from a later phase.
+    :param Collection[str] required: Phases that must select a winner before recovery can proceed.
+    :raises ReplayWithoutFeasibleTrialError: A required parent is settled without a winner.
     :return StudyAddresses: Addresses and the known and pending parent selections behind them.
     """
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
@@ -778,7 +782,9 @@ def replay_addresses(
                 winners[phase.name] = _replay_met_target(
                     experiment, phase, inherited_winners, study, resumed, verify_evidence=False
                 )
-        except PhaseSweepError:
+        except PhaseSweepError as exc:
+            if phase.name in required and isinstance(exc, ReplayWithoutFeasibleTrialError):
+                raise
             continue
     return StudyAddresses(addresses, unresolved, winners)
 

@@ -15,6 +15,7 @@ from phasesweep.config.search import FloatParam, Sampler
 from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.errors import (
     PhaseTimeoutError,
+    ReplayWithoutFeasibleTrialError,
     ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
     TrialTargetRefusedError,
@@ -199,8 +200,12 @@ def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None
     assert _launches(harness) == 2
 
 
-def test_a_refused_child_target_leaves_its_trainer_running(harness: RerunHarness) -> None:
-    """A settled parent identifies the child's study before recovery can stop its trainer."""
+@pytest.mark.parametrize("refusal", ["target", "parent", "environment"])
+def test_a_refused_chain_leaves_its_child_trainer_running(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, refusal: str
+) -> None:
+    """The settled parent and its child's known launch conditions are checked before recovery."""
+    monkeypatch.setenv("MODE", "a")
     parent = _PHASE.model_copy(update={"n_trials": 1})
     child = Phase(
         name="q",
@@ -210,13 +215,35 @@ def test_a_refused_child_target_leaves_its_trainer_running(harness: RerunHarness
         sampler=_PHASE.sampler,
         search_space={"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
     )
-    experiment = harness.experiment("killed", parent).model_copy(update={"phases": [parent, child]})
+    experiment = harness.experiment("killed", parent).model_copy(
+        update={"phases": [parent, child], "execution": ExecutionContext(inherit_env=["MODE"])}
+    )
     config = harness.config(experiment)
     harness.interrupt(config, 2, signal.SIGKILL)
 
-    lowered = child.model_copy(update={"n_trials": 1})
-    with pytest.raises(TrialTargetRefusedError, match="Phase 'q' already has 2 finished trials"):
-        run_experiment(experiment.model_copy(update={"phases": [parent, lowered]}))
+    if refusal == "parent":
+        metric = experiment.metric.model_copy(update={"max": 0.0})
+        lowered = child.model_copy(update={"n_trials": 2})
+        with pytest.raises(ReplayWithoutFeasibleTrialError):
+            run_experiment(
+                experiment.model_copy(update={"phases": [parent, lowered], "metric": metric})
+            )
+    elif refusal == "environment":
+        monkeypatch.setenv("MODE", "b")
+        raised = child.model_copy(update={"n_trials": 4})
+        with pytest.raises(StudyFingerprintMismatchError, match='MODE "a" -> "b"'):
+            run_experiment(
+                experiment.model_copy(
+                    update={"phases": [parent, raised], "timeout_seconds_per_run": 5.0}
+                )
+            )
+        monkeypatch.setenv("MODE", "a")
+    else:
+        lowered = child.model_copy(update={"n_trials": 1})
+        with pytest.raises(
+            TrialTargetRefusedError, match="Phase 'q' already has 2 finished trials"
+        ):
+            run_experiment(experiment.model_copy(update={"phases": [parent, lowered]}))
 
     assert _trial_run_state(phase_trials(experiment, "q")[2]) == "RUNNING"
     _finish_during_the_wait(harness, config, waiting=1)
