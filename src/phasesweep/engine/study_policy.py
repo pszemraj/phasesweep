@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import logging
 import typing
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -980,18 +980,36 @@ class _RaisedTarget(NamedTuple):
     covers: bool
 
 
+def _covering_target(
+    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], done: Collection[int]
+) -> int | None:
+    """Return the ``n_trials`` with a slot for each result a grid or fixed configuration lacks.
+
+    It lacks what its target asked for: every cell of a full grid, and as many cells of a partial
+    one as its ``n_trials``.
+
+    :param Phase phase: A phase that draws a fixed set of cells.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :param Collection[int] done: The draw positions that have a result.
+    :return int | None: The target, or ``None`` when no result is missing.
+    """
+    cells = drawn_cells(phase, retried=0)
+    assert cells is not None  # Only a sampler that draws at random has no fixed cells.
+    missing = min(cells, phase.n_trials) - len(done)
+    return len(_finished_trials(trials)) + missing if missing > 0 else None
+
+
 def _raised_target(
     phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object] | None
 ) -> _RaisedTarget | None:
     """Return the raised ``n_trials`` that a stopped or finished phase without a winner needs.
 
-    A grid or fixed configuration that lacks results its target asked for, every cell of a full
-    grid and as many cells of a partial one as its ``n_trials``, needs a slot for each. A smaller
-    raise launches too, and can then publish a winner chosen without the values it left out, which
-    later phases train on. A random draw is replaceable, so elsewhere, and with no result missing,
-    it is the lowest raise that launches a trial. Under seeded random with ``repeats`` a raise too
-    small for a whole group lapses once no draw is left to retry. Every raise passes the target
-    an abort stopped at (:func:`_target_raised`).
+    A grid or fixed configuration that lacks results needs a slot for each
+    (:func:`_covering_target`). A smaller raise launches too, and can then publish a winner chosen
+    without the values it left out, which later phases train on. A random draw is replaceable, so
+    elsewhere, and with no result missing, it is the lowest raise that launches a trial. Under
+    seeded random with ``repeats`` a raise too small for a whole group lapses once no draw is left
+    to retry. Every raise passes the target an abort stopped at (:func:`_target_raised`).
 
     :param Phase phase: The phase.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
@@ -1007,14 +1025,14 @@ def _raised_target(
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
         launching = next(raised for raised in raises if _trial_target(raised, trials) > finished)
         return _RaisedTarget(launching.n_trials, False)
+    measured = _measured_draw_positions(trials)
+    covering = _covering_target(phase, trials, measured)
+    if covering is not None:
+        return _RaisedTarget(max(lowest, covering), True)
     cells = drawn_cells(phase, retried=0)
-    assert cells is not None  # Only a sampler that draws at random has no fixed cells.
-    measured = len(_measured_draw_positions(trials))
-    if measured >= cells:
+    if cells is not None and len(measured) >= cells:
         return None
-    asked = min(cells, phase.n_trials)
-    missing = max(asked, measured + 1) - measured
-    return _RaisedTarget(max(lowest, finished + missing), measured < asked)
+    return _RaisedTarget(max(lowest, finished + 1), False)
 
 
 def _corrected_bound(one: bool) -> str:
@@ -1104,16 +1122,22 @@ def with_next_launch(
     if raised is not None:
         ended = _ending_trials(experiment, study, abort)
         failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
+        key = f"phases[{phase.name}].n_trials"
         if any(map(_trainer_finished, failed)):
             text = f"{text} {_unread_results(ended)}"
-            # A trainer that crashed left no result to read, so its configuration needs the raise.
-            if not raised.covers or all(map(_trainer_finished, ended)):
+            if not raised.covers:
                 return text
-        elif failed and all(
-            _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
-        ):
+            # The corrected settings supply the result of every trainer that finished, at the same
+            # n_trials. Only the configurations still without one can need a raise.
+            positions = _draw_positions(trials)
+            finished = _finished_trials(trials)
+            read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
+            left = _covering_target(phase, trials, read)
+            if left is None or left <= phase.n_trials:
+                return text
+            return f"{text} {key}={left} runs every missing result."
+        if failed and all(_failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed):
             text = f"{text} Every failed trial was stopped by timeout_seconds_per_trial."
-        key = f"phases[{phase.name}].n_trials"
         if raised.covers:
             return f"{text} {key}={raised.n_trials} runs every missing result."
         return f"{text} It runs again once {key} is at least {raised.n_trials}."

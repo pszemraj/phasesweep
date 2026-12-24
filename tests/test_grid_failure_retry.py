@@ -7,6 +7,7 @@ winner chosen while some cell failed says so through its survivorship check.
 from __future__ import annotations
 
 import logging
+import re
 import signal
 from pathlib import Path
 from typing import Literal
@@ -187,7 +188,7 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
     [
         ({}, "..", 9, 2, "All 2 trainers", "their results", None, 0),
         ({"high": 3}, "..", 2, 3, "All 2 trainers", "their results", None, 1),
-        ({}, "F.", 9, 2, "1 of 2 trainers", "its result", 4, 1),
+        ({}, "F.", 9, 2, "1 of 2 trainers", "its result", 3, 1),
         ({"space": False}, ".", 9, 1, "The trainer", "its result", None, 0),
     ],
     ids=["target-met", "streak", "beside-a-crash", "fixed-configuration"],
@@ -228,6 +229,25 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
     followed = _shaped(tmp_path, trainer, raised or configured, limit=limit, **shape)
     assert run_experiment(followed)["p"].metric == 0.5
     assert len(calls.read_text().splitlines()) == len(script) + left
+
+
+@pytest.mark.integration
+def test_the_target_beside_misread_results_leaves_out_what_corrected_settings_read(
+    tmp_path: Path,
+) -> None:
+    """One value always crashes and a mistyped pattern reads none of the others, so corrected settings at the target the text names retry the dead value once instead of once per result they read."""
+    trainer, calls = _scripted_trainer(tmp_path, "F..FFF")
+    corrected = _shaped(tmp_path, trainer, 3, limit=9, high=3)
+    extractor = LogRegexExtractor(type="log_regex", pattern=r"lsos=(?P<value>\S+)")
+    mistyped = corrected.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
+    with pytest.raises(NoFeasibleTrialError) as stopped:
+        run_experiment(mistyped)
+
+    named = re.search(r"n_trials=(\d+)", str(stopped.value))
+    assert named is not None
+    run_experiment(_shaped(tmp_path, trainer, int(named[1]), limit=9, high=3))
+
+    assert len(calls.read_text().splitlines()) == 4
 
 
 @pytest.mark.integration
