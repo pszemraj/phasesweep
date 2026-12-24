@@ -7,7 +7,6 @@ winner chosen while some cell failed says so through its survivorship check.
 from __future__ import annotations
 
 import logging
-import re
 import signal
 from pathlib import Path
 from typing import Literal
@@ -183,12 +182,41 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
 
 
 @pytest.mark.integration
+def test_the_named_target_retries_a_diverged_value_beside_the_crashed_ones(tmp_path: Path) -> None:
+    """Retries go to the oldest failure of either kind, so a target that counted only the crashed values would leave one of them untrained, and it may be the best."""
+    trainer, _ = _scripted_trainer(tmp_path, "NFF")
+    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials=6 runs every missing"):
+        run_experiment(_shaped(tmp_path, trainer, 3, limit=9, high=3))
+
+    raised = _shaped(tmp_path, trainer, 6, limit=9, high=3)
+    run_experiment(raised)
+
+    params = [trial.params for trial in phase_trials(raised)]
+    assert params[3:] == params[:3]
+
+
+@pytest.mark.integration
+def test_a_target_raised_one_at_a_time_takes_turns_between_the_failures(tmp_path: Path) -> None:
+    """The first value crashes again when it is retried. The next raise goes to the value that finished without a score, whose trainer may be fixed by now, and not to the crash once more."""
+    trainer, _ = _scripted_trainer(tmp_path, "FNF")
+    for target in (2, 3):
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(_shaped(tmp_path, trainer, target, limit=9, high=2))
+
+    raised = _shaped(tmp_path, trainer, 4, limit=9, high=2)
+    run_experiment(raised)
+
+    params = [trial.params for trial in phase_trials(raised)]
+    assert params[2:] == params[:2]
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("shape", "script", "limit", "configured", "trainers", "results", "raised", "left"),
     [
         ({}, "..", 9, 2, "All 2 trainers", "their results", None, 0),
         ({"high": 3}, "..", 2, 3, "All 2 trainers", "their results", None, 1),
-        ({}, "F.", 9, 2, "1 of 2 trainers", "its result", 3, 1),
+        ({}, "F.", 9, 2, "1 of 2 trainers", "its result", 4, 1),
         ({"space": False}, ".", 9, 1, "The trainer", "its result", None, 0),
     ],
     ids=["target-met", "streak", "beside-a-crash", "fixed-configuration"],
@@ -229,42 +257,6 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
     followed = _shaped(tmp_path, trainer, raised or configured, limit=limit, **shape)
     assert run_experiment(followed)["p"].metric == 0.5
     assert len(calls.read_text().splitlines()) == len(script) + left
-
-
-@pytest.mark.integration
-def test_the_target_beside_misread_results_leaves_out_what_corrected_settings_read(
-    tmp_path: Path,
-) -> None:
-    """One value always crashes and a mistyped pattern reads none of the others, so corrected settings at the target the text names retry the dead value once instead of once per result they read."""
-    trainer, calls = _scripted_trainer(tmp_path, "F..FFF")
-    corrected = _shaped(tmp_path, trainer, 3, limit=9, high=3)
-    extractor = LogRegexExtractor(type="log_regex", pattern=r"lsos=(?P<value>\S+)")
-    mistyped = corrected.model_copy(update={"metric": Metric(extractor=extractor, max=1.0)})
-    with pytest.raises(NoFeasibleTrialError) as stopped:
-        run_experiment(mistyped)
-
-    named = re.search(r"n_trials=(\d+)", str(stopped.value))
-    assert named is not None
-    run_experiment(_shaped(tmp_path, trainer, int(named[1]), limit=9, high=3))
-
-    assert len(calls.read_text().splitlines()) == 4
-
-
-@pytest.mark.integration
-def test_the_retries_a_target_buys_go_to_the_crashed_values_before_a_diverged_one(
-    tmp_path: Path,
-) -> None:
-    """The named target has a slot for each value whose trainer never finished. The value tried first ended with NaN, and a retry of it in one of those slots would leave a value untrained that may be the best."""
-    trainer, calls = _scripted_trainer(tmp_path, "NFF")
-    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials=5 runs every missing"):
-        run_experiment(_shaped(tmp_path, trainer, 3, limit=9, high=3))
-
-    raised = _shaped(tmp_path, trainer, 5, limit=9, high=3)
-    run_experiment(raised)
-
-    trials = phase_trials(raised)
-    assert [trial.params for trial in trials[3:]] == [trials[1].params, trials[2].params]
-    assert len(calls.read_text().splitlines()) == 5
 
 
 @pytest.mark.integration

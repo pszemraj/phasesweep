@@ -802,7 +802,7 @@ def _scheduled_reruns(
     """Return the trials a run reruns before any new draw and has not yet queued.
 
     Interrupted trials whose draw nothing measured come first, those of a draw no trial finished
-    before a failure's retries, then retried failures (:func:`_failed_draws`), each in trial-number order. A failure is retried in its draw position, so under seeded random with
+    before a failure's retries, then retried failures, each in trial-number order. A failure is retried in its draw position, so under seeded random with
     ``repeats`` the retry takes the failed member's place in its incomplete group.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
@@ -919,16 +919,14 @@ def _failed_draws(
     """Return each draw position's standing attempt when it failed, the retries a target owes.
 
     A grid cell's position is its ``grid_id``; a seeded random repeat member's position fixes
-    its configuration slot and repeat value. A trainer that finished has shown what its
-    configuration gives, such as a NaN, so its retry waits for those that never got that far.
+    its configuration slot and repeat value.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, those whose trainer did
-        not finish first, each kind by trial number.
+    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, by trial number.
     """
     return sorted(
         (t for t in standing_repeat_attempts(trials) if _trial_run_state(t) == "FAIL"),
-        key=lambda trial: (_trainer_finished(trial), trial.number),
+        key=lambda trial: trial.number,
     )
 
 
@@ -1136,15 +1134,15 @@ def with_next_launch(
             text = f"{text} {_unread_results(ended)}"
             if not raised.covers:
                 return text
-            # The corrected settings supply the result of every trainer that finished, at the same
-            # n_trials. Only the configurations still without one can need a raise.
+            # Corrected settings supply the result of every trainer that finished, so a raise is
+            # named only when the other configurations do not fit the target. It covers the finished
+            # ones too, because retries go to the oldest failure of either kind.
             positions = _draw_positions(trials)
             finished = _finished_trials(trials)
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
             left = _covering_target(phase, trials, read)
             if left is None or left <= phase.n_trials:
                 return text
-            return f"{text} {key}={left} runs every missing result."
         elif failed and all(
             _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
         ):
