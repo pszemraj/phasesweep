@@ -216,10 +216,7 @@ def _moved_here(
         if named is None or record is None:
             continue
         searched = draw_settings(json_object(record["payload"]["phase"]))
-        if (
-            searches.get(named[1]) != searched
-            and searched["search_space"] == searches[phase.name]["search_space"]
-        ):
+        if searches.get(named[1]) != searched == searches[phase.name]:
             rows = study.get_trials(deepcopy=False)
             moved.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in rows)
     return moved

@@ -416,6 +416,23 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
         ),
         pytest.param(
             [
+                Step([_drawn("random", 3.0, 2)], 2),
+                Step(
+                    [
+                        {
+                            **_drawn("random", 3.0, 2),
+                            "name": "q",
+                            "sampler": {"type": "random", "seed": 1},
+                        },
+                        {**_drawn("random", 3.0, 2), "sampler": {"type": "random", "seed": 2}},
+                    ],
+                    2,
+                ),
+            ],
+            id="same-range-with-two-new-samplers-is-not-a-rename",
+        ),
+        pytest.param(
+            [
                 Step(
                     [_p(1, 2, 3, 4, 5, 6), _part(8, 5, n_jobs=2, allow_no_gpu_isolation=True)],
                     6 + 1,
