@@ -957,8 +957,12 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(tmp_p
         )
 
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(2, 0.5)])
-    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials is at least 3\.$"):
+    with pytest.raises(NoFeasibleTrialError) as refused:
         run_experiment(short)
+    assert str(refused.value).endswith(
+        " Every failed trial was stopped by timeout_seconds_per_trial. "
+        "It runs again once phases[p].n_trials is at least 3."
+    )
     reasons = {trial.user_attrs[FAILURE_REASON_ATTR] for trial in phase_trials(short)}
     assert reasons == {"timeout after 0.5s"}
 

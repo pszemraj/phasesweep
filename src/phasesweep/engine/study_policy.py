@@ -59,6 +59,7 @@ from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
+    _failure_reason_starts,
     _finished_trials,
     _malformed_record,
     _ParsedTrialOutcome,
@@ -79,6 +80,7 @@ from phasesweep.formats import (
     PHASE_RECOVERY_SCHEMA_VERSION,
 )
 from phasesweep.runtime.json import JsonObject, JsonValue, versioned_object
+from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import plural
 
 if typing.TYPE_CHECKING:
@@ -1104,6 +1106,10 @@ def with_next_launch(
             # A trainer that crashed left no result to read, so its configuration needs the raise.
             if not raised.covers or all(map(_trainer_finished, ended)):
                 return text
+        elif failed and all(
+            _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
+        ):
+            text = f"{text} Every failed trial was stopped by timeout_seconds_per_trial."
         key = f"phases[{phase.name}].n_trials"
         if raised.covers:
             return f"{text} {key}={raised.n_trials} runs every missing result."
