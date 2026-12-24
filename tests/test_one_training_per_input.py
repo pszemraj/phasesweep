@@ -529,6 +529,38 @@ def test_tpe_uses_the_same_draw_after_taking_finished_trials(tmp_path: Path) -> 
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("persistent", [True, False], ids=["seeded-journal", "unseeded-memory"])
+def test_parallel_tpe_checks_for_a_take_after_a_trial_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, persistent: bool
+) -> None:
+    """A parallel adaptive phase can take a saved result once a new measurement points to it."""
+    if not persistent:
+        monkeypatch.setattr(optuna_ops, "getrandbits", lambda _: 0)
+    # With seed 0, q draws 28 first, then 13 while 28 is running or 35 after it measures.
+    search = _part(
+        40,
+        2,
+        sampler={"type": "tpe", "seed": 0 if persistent else None, "n_startup_trials": 1},
+        n_jobs=2,
+        allow_no_gpu_isolation=True,
+    )
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        persistent=tmp_path if persistent else None,
+        trainer=_trainer(tmp_path),
+        trainer_config=_BASE,
+        metric=json_key_metric("loss"),
+        phases=[
+            Phase.model_validate({"gpu_policy": "none", **phase}) for phase in (_p(35), search)
+        ],
+    )
+
+    run_experiment(experiment)
+
+    assert [json.loads(line)[0] for line in _launched(tmp_path)] == [35.0, 28.0]
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("repeated", [False, True])
 def test_a_kept_draw_takes_another_phases_measurement_after_a_crash(
     tmp_path: Path, repeated: bool
