@@ -31,6 +31,7 @@ from tests.conftest import (
     make_experiment,
     phase_trials,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
 )
 from tests.plan_helpers import plan_lines
@@ -485,6 +486,39 @@ def test_a_search_of_part_of_its_values_takes_those_another_phase_trained(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("repeated", [False, True])
+def test_a_kept_draw_takes_another_phases_measurement_after_a_crash(
+    tmp_path: Path, repeated: bool
+) -> None:
+    """A partial search keeps its draws, including the one only a later grid measured."""
+    _, log = write_launching_trainer(
+        tmp_path,
+        """
+        if launch == 1:
+            raise SystemExit(1)
+        out.write_text(json.dumps({"loss": -args.y, "loss2": -2 * args.y}))
+        """,
+    )
+    grid = _grid("q", "y", 1, 2, seeds=[1, 2]) if repeated else _grid("q", "y", 1, 2, 3)
+    search: JsonObject = {
+        **grid,
+        "name": "p",
+        "sampler": {"type": "random", "seed": 0},
+        "n_trials": 4 if repeated else 2,
+    }
+    phases = [search, grid]
+    original = run_experiment(_experiment(tmp_path, Step(phases, 5 if repeated else 4)))
+    assert original["p"].params != original["q"].params
+    before = log.read_text()
+
+    reread = run_experiment(_experiment(tmp_path, Step(phases, 0, key="loss2")))
+
+    assert reread["p"].params == original["q"].params
+    assert reread["p"].metric == 2 * original["q"].metric
+    assert log.read_text() == before
+
+
+@pytest.mark.integration
 def test_values_dropped_after_an_interruption_are_not_trained(tmp_path: Path) -> None:
     """After Ctrl-C at one value, a list without it trains only the values left that no trial finished."""
     _trainer(tmp_path, hold_x=4)
@@ -585,6 +619,36 @@ def test_a_corrected_metric_reads_the_retries_of_a_fixed_script(
     assert winner.params == {"x": 2}
     assert winner.metric == pytest.approx(0.04)
     assert len(_launched(tmp_path)) == 4
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("repeated", [False, True])
+def test_a_metric_change_keeps_the_successful_retry(tmp_path: Path, repeated: bool) -> None:
+    """A failed script wrote a plausible second metric. Changing keys keeps its replacement."""
+    _, log = write_launching_trainer(
+        tmp_path,
+        """
+        if args.y == 1 and not saves:
+            Path(__file__).with_name("saves").touch()
+            out.write_text(json.dumps({"loss2": 99}))
+        else:
+            out.write_text(json.dumps({"loss": args.y, "loss2": 2 * args.y}))
+        """,
+    )
+    phase = _grid("p", "y", 1, 2)
+    if repeated:
+        phase = _grid("p", "y", 1, 2, seeds=[1, 2], sampler={"type": "random", "seed": 0})
+    total = 4 if repeated else 2
+    assert run_experiment(_experiment(tmp_path, Step([phase], total)))["p"].params == {"y": 2}
+    phase["n_trials"] = total + 1
+    retried = run_experiment(_experiment(tmp_path, Step([phase], 1)))["p"]
+    assert retried.params == {"y": 1}
+
+    winner = run_experiment(_experiment(tmp_path, Step([phase], 0, key="loss2")))["p"]
+
+    assert winner.params == retried.params
+    assert winner.metric == pytest.approx(2 * retried.metric)
+    assert len(log.read_text().splitlines()) == total + 1
 
 
 @pytest.mark.integration

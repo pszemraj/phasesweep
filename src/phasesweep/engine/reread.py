@@ -13,7 +13,7 @@ import copy
 import heapq
 import logging
 import time
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
@@ -806,23 +806,22 @@ def _assumed_verdict(
     return value, attrs
 
 
-def _by_fit(candidates: Iterable[_Candidate], *, by_result: bool) -> list[_Candidate]:
+def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate]:
     """Order the attempts that trained one draw, the one that fits best first.
 
-    The phase's own goes before another phase's, and the oldest first among equals. Before that, a draw from a finite search space takes an attempt whose trainer finished, one with a score first, so neither a crash nor a NaN holds the slot of the retry that replaced it or of the other phase's result. Under seeded random with ``repeats`` a retry is placed after the crash instead (:func:`walk`), since the crash spends a trial the groups are sized by.
+    Rank finished measurements by score availability, then prefer the phase's own, newest first.
+    Keep the lender's order and the allocation order of attempts that never finished training.
 
-    :param Iterable[_Candidate] candidates: Kept attempts that can fill the slot, oldest first.
+    :param list[_Candidate] candidates: Lent attempts followed by the phase's own in allocation order.
     :param bool by_result: Whether an attempt whose trainer finished goes first.
     :return list[_Candidate]: The attempts.
     """
-    return sorted(
-        candidates,
-        key=lambda candidate: (
-            by_result and not candidate.measured,
-            by_result and not candidate.scored,
-            candidate.lent,
-        ),
-    )
+    if not by_result:
+        return sorted(candidates, key=lambda candidate: candidate.lent)
+    own = [kept for kept in reversed(candidates) if kept.measured and not kept.lent]
+    lent = [kept for kept in candidates if kept.measured and kept.lent]
+    finished = sorted([*own, *lent], key=lambda kept: not kept.scored)
+    return finished + [kept for kept in candidates if not kept.measured]
 
 
 def _still_fitting(
@@ -850,7 +849,7 @@ def _still_fitting(
 
 def _next_kept(
     phase: Phase,
-    candidates: Iterable[_Candidate],
+    candidates: Sequence[_Candidate],
     trials: Sequence[optuna.trial.FrozenTrial],
     held: Collection[str],
     at: int,
@@ -860,7 +859,7 @@ def _next_kept(
     A seeded random draw from an endless search space goes to its own position, so that the draws after it come out as they did. Under seeded random with ``repeats`` they open no more groups than the target holds.
 
     :param Phase phase: The phase.
-    :param Iterable[_Candidate] candidates: The kept attempts.
+    :param Sequence[_Candidate] candidates: The kept attempts.
     :param Sequence[optuna.trial.FrozenTrial] trials: The study's rows.
     :param Collection[str] held: The draws the study holds.
     :param int at: The draw's position.
@@ -880,7 +879,8 @@ def _next_kept(
     if not fresh:
         return []
     first = next((kept for kept in fresh if kept.position == at), fresh[0])
-    return [kept for kept in fresh if kept.draw == first.draw]
+    # A loan may fill a draw the phase made even when it cannot choose the next draw.
+    return [kept for kept in candidates if kept.draw == first.draw]
 
 
 def _read_one(
@@ -939,7 +939,7 @@ def walk(
     ran += [kept.draw for kept in pool if kept.terminal and not kept.lent]
     retrying = {kept.draw for kept in pool if not kept.terminal}
     replayed = cells is not None and len(ran) + cells - len(set(ran) - retrying) <= phase.n_trials
-    by_result = cells is not None and not draws_whole_groups(phase)
+    keep_crashes = replayed or draws_whole_groups(phase)
     launching: set[int] = set()
     while pool:
         trials = mirror.get_trials(deepcopy=False)
@@ -947,7 +947,7 @@ def walk(
         positions = _draw_positions(trials)
         left = phase.n_trials - len(_finished_trials(trials)) - len(launching)
         retry = None
-        if replay is None and left > 0 and (replayed or draws_whole_groups(phase)):
+        if replay is None and left > 0 and keep_crashes:
             # A retry from another search takes only a trial that the draws to come leave, so that
             # values added since then are tried.
             undrawn = _undrawn_cells(phase, trials)
@@ -994,18 +994,6 @@ def walk(
                 asked = ask_draw(mirror, phase)
                 draw = configuration_id(phase.search_space, asked.params)
                 fits = [kept for kept in candidates if kept.draw == draw]
-        # Another phase's result still goes before the phase's own failure.
-        in_order = replayed and not any(kept.lent for kept in fits)
-        fits = _by_fit(fits, by_result=by_result and not in_order)
-        if by_result and fits and fits[0].measured and not fits[0].lent:
-            # A finished trainer runs again only when a raised ``n_trials`` asks for it, as after a
-            # fix in the script, so its newest result goes first.
-            alike = [
-                kept
-                for kept in fits
-                if kept.measured and not kept.lent and kept.scored == fits[0].scored
-            ]
-            fits = [alike[-1], *(kept for kept in fits if kept is not alike[-1])]
         if not fits:
             if replay is not None:
                 return
@@ -1039,8 +1027,10 @@ def walk(
                     )
                 )
             continue
-        if in_order:
-            fits = fits[:1]
+        # A crash can spend its own trial before a retry. Finished measurements compete for
+        # one slot even when the target could hold every attempt.
+        if not keep_crashes or fits[0].measured or any(kept.lent for kept in fits):
+            fits = _by_fit(fits, by_result=cells is not None)
         match, content = _read_one(fits, read)
         if slot.waiting is not None:
             _settle_waiting(mirror, slot.waiting.number, _FILLED)
