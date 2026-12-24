@@ -710,7 +710,6 @@ def _preview_adoption(
         raise refusals[0]
     study = standing[0][0]
     launching = min(launches for _, launches, _ in standing)
-    least = max(0, launching - plan.spare)
     most, retries = plan.most_launches
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
@@ -765,20 +764,20 @@ def _preview_adoption(
         min(most, _pending_rerun_count(study, phase, _experiment_dir(experiment))),
         own,
         out,
-        least=least if reached and not stops else 0,
+        least=launching if reached and not stops else 0,
         conditional_reruns=retries,
         failures_add=plan.failures_add,
         taken=plan.taken,
         lender=plan.lender,
     )
     # Fewer launches when every re-read fails are those the failure limit stops part way. A phase
-    # that can launch none then has no winner but a re-read one, and nothing retries a trial
+    # that launches only then has no winner but a re-read one, and nothing retries a trial
     # re-read outside the bounds.
     stops = (
         stops
         or 0 < plan.launches[1] < plan.launches[0]
         or (
-            least == 0
+            launching == 0
             and not plan.partial
             and not rank_study(plan.failed, experiment, phase).members
         )

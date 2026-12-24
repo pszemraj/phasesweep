@@ -85,9 +85,6 @@ class AdoptionPlan:
     #: retries that no failure exists for when all measure, and that the failure limit stops when
     #: all fail.
     most_launches: tuple[int, int]
-    #: How many fewer than either of :attr:`launches` a mix can launch: a failed re-read can owe a
-    #: retry that a kept attempt fills, which spends the trial another draw's retry would launch in.
-    spare: int
     #: Whether a failing launch can add one, in either projection or between them.
     failures_add: bool
     #: Whether a compatible study's accepted partial boundary carries over if every re-read measures.
@@ -236,7 +233,6 @@ def plan_adoption(
         failed=failed.study,
         launches=(complete.launches, failed.launches),
         most_launches=most_launches,
-        spare=complete.spare if complete.whole_run.rereads and retries_failures(phase) else 0,
         failures_add=max(complete.conditional, failed.conditional, most_launches[1]) > 0,
         partial=complete.partial,
         siblings=tuple(others),
@@ -258,8 +254,6 @@ class _Projection(NamedTuple):
     conditional: int
     #: Whether an accepted partial result ends the phase.
     partial: bool
-    #: Launched retries that a finished attempt no slot took could stand in for.
-    spare: int
 
 
 def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> tuple[int, int]:
@@ -379,7 +373,7 @@ def _project(
             left = _left_for_launch(experiment, phase, mirror, tail, study_name, asked)
             launches = 0
         conditional = conditional_retries(phase, target, launches)
-        return _Projection(left, adoption, adoption, (), launches, conditional, partial, 0), replay
+        return _Projection(left, adoption, adoption, (), launches, conditional, partial), replay
     whole_run = Adoption()
     later: list[optuna.trial.FrozenTrial] = []
     first: optuna.Study | None = None
@@ -389,7 +383,6 @@ def _project(
     # target's remainder pays for.
     launches = 0
     unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
-    retries = 0
     stopped = False
     for step in walk(experiment, phase, mirror, pool, read, draws=draws, through_launches=True):
         if isinstance(step, Adopt):
@@ -417,7 +410,6 @@ def _project(
             stopped = True
             break
         launches += 1
-        retries += step.slot.rerun is not None
     launch_follows = next_slot(mirror, experiment, phase) is not None
     stopped = stopped or (launch_follows and _tripped(tail))
     if first is None:
@@ -435,9 +427,8 @@ def _project(
         if launches:
             before_launch = len(_finished_trials(first.get_trials(deepcopy=False)))
             conditional = conditional_retries(phase, target, max(0, target - before_launch))
-    spare = min(retries, sum(kept.terminal and not kept.lent for kept in pool))
     return (
-        _Projection(first, adoption, whole_run, tuple(later), launches, conditional, False, spare),
+        _Projection(first, adoption, whole_run, tuple(later), launches, conditional, False),
         replay,
     )
 
