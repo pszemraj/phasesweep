@@ -449,7 +449,7 @@ A winner the run selects for a phase logs its advisories and records their facts
 
 #### 27. A repeat group is fixed once complete and its last member names it
 
-A complete group contains one trial per repeat value. After removing the repeat key, members share the sampler’s configuration identity, so equivalent spellings of a stepped float stay together. Selection, pruning, `trials.csv` and `status` use the recorded repeat key, values and search space, falling back to the configured phase until the study records its identity. Editing `repeats` cannot regroup earlier trials. [Invariant 35](#35-bounds-are-judged-when-results-are-read-never-stored) governs reducer changes. A study no phase addresses ranks by the default.
+A complete group contains one trial per repeat value. After removing the repeat key, members share the sampler's configuration identity, so equivalent spellings of a stepped float stay together. Selection, pruning, `trials.csv` and `status` use the recorded repeat key, values and search space, falling back to the configured phase until the study records its identity. Editing `repeats` cannot regroup earlier trials. [Invariant 35](#35-bounds-are-judged-when-results-are-read-never-stored) governs reducer changes. A study no phase addresses ranks by the default.
 
 An interrupted trial belongs to no group. Its rerun fills the [same draw position](#29-a-seeded-phase-draws-by-position-so-an-interruption-never-repeats-or-skips-a-draw). The [retry rules](runtime.md#retry-fixed-configurations-and-grids) preserve membership and the effective target from queuing through settlement. A dry run projects re-reads before counting retries, including any owed for members that would fail.
 
