@@ -117,11 +117,6 @@ def _wandb(value: float | None = 1000, axis: str = "eval/step") -> JsonObject:
     }
 
 
-def _json() -> JsonObject:
-    """Return a current-format ``json`` objective provenance record."""
-    return {**log_regex_provenance(), "extractor": {"kind": "json", "config_sha256": "0" * 64}}
-
-
 def _trials(
     *specs: tuple[optuna.trial.TrialState, float | None, int]
     | tuple[optuna.trial.TrialState, float | None, int, int],
