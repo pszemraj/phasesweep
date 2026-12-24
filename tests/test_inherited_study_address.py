@@ -751,7 +751,7 @@ def test_an_accepted_timeout_past_a_retired_abort_is_replayed_where_the_phase_re
 def test_the_dry_run_counts_kept_failures_from_the_raise_that_retired_an_abort(
     tmp_path: Path,
 ) -> None:
-    """Both refuse a study whose other failures reach the limit again with one target, which is the lowest that launches a trial."""
+    """Both refuse a study whose other failures reach the limit again with one target, which has a slot for each of the ten values and launches."""
     trainer, calls = _sum_trainer(tmp_path)
 
     def chain(middle: bool, n_trials: int) -> Experiment:
@@ -764,13 +764,13 @@ def test_the_dry_run_counts_kept_failures_from_the_raise_that_retired_an_abort(
             run_experiment(chain(middle, n_trials))
     before = _calls(calls)
 
-    named = r"phases\[last\]\.n_trials is at least 14\.$"
+    named = r"phases\[last\]\.n_trials=16 runs every missing result\.$"
     for dry_run in (True, False):
         with pytest.raises(PhaseSweepError, match=named):
             run_experiment(chain(False, 13), dry_run=dry_run)
     assert _calls(calls) == before
     with pytest.raises(PhaseSweepError, match="has no winner|stopped after"):
-        run_experiment(chain(False, 14))
+        run_experiment(chain(False, 16))
     assert len(_calls(calls)) > len(before)
 
 

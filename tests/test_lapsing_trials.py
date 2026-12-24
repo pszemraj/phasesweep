@@ -627,7 +627,7 @@ def test_a_crash_beside_results_outside_a_bound_names_the_target_that_retries_it
         run_experiment(bounded)
 
     assert "1 of 3 trials failed and 2 were outside the metric bounds" in str(refused.value)
-    assert str(refused.value).endswith("It runs again once phases[p].n_trials is at least 4.")
+    assert str(refused.value).endswith("phases[p].n_trials=4 runs every missing result.")
     raised = bounded.phases[0].model_copy(update={"n_trials": 4})
     assert run_experiment(bounded.model_copy(update={"phases": [raised]}))["p"].params == {"x": 3}
 
@@ -666,7 +666,7 @@ def test_bounds_tightened_past_every_result_leave_the_failed_value_to_the_named_
         phase = experiment.phases[0].model_copy(update={"n_trials": n_trials})
         return experiment.model_copy(update={"metric": metric, "phases": [phase]})
 
-    with pytest.raises(PhaseAbortRefusedError, match=r"phases\[p\]\.n_trials is at least 21\.$"):
+    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=21 runs every missing result\.$"):
         run_experiment(bounded(20))
     assert _launched(launches) == before
 

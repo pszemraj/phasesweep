@@ -1445,7 +1445,7 @@ def test_a_child_whose_every_trainer_crashed_stops_the_sweep(tmp_path: Path) -> 
             run_experiment(_experiment(tmp_path, trainer, child=child))
         assert str(stop.value) == (
             "Phase 'c' has no winner: every trial it trained failed. "
-            "It runs again once phases[c].n_trials is at least 3."
+            "phases[c].n_trials=3 runs every missing result."
         )
     assert count_launches(launches) == 4
     _trainer(tmp_path)

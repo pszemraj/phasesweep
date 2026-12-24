@@ -17,7 +17,7 @@ from phasesweep.config.models import (
     Phase,
 )
 from phasesweep.config.search import (
-    draws_whole_groups,
+    drawn_cells,
     grid_cardinality,
     retries_failures,
 )
@@ -964,40 +964,49 @@ def _awaits_cleanup_recovery(study: optuna.Study, abort: Mapping[str, object]) -
     )
 
 
-def _relaunching_target(
-    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object] | None
-) -> int | None:
-    """Return the lowest raised ``n_trials`` at which a stopped or finished phase launches trials again.
+class _RaisedTarget(NamedTuple):
+    """The raised ``n_trials`` that a text about a stopped or finished phase names."""
 
-    A raise has to pass the target an abort stopped at (:func:`_target_raised`) and to leave a
-    trial under the completion rule. Under seeded random with ``repeats`` a raise too small for a
-    whole group lapses once no draw is left to retry; the next group's target always launches.
+    n_trials: int
+    #: Whether the phase lacks results its target asked for, all of which a run at it launches.
+    covers: bool
+
+
+def _raised_target(
+    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object] | None
+) -> _RaisedTarget | None:
+    """Return the raised ``n_trials`` that a stopped or finished phase without a winner needs.
+
+    A grid or fixed configuration that lacks results its target asked for, every cell of a full
+    grid and as many cells of a partial one as its ``n_trials``, needs a slot for each. A smaller
+    raise launches too, and can then publish a winner chosen without the values it left out, which
+    later phases train on. A random draw is replaceable, so elsewhere, and with no result missing,
+    it is the lowest raise that launches a trial. Under seeded random with ``repeats`` a raise too
+    small for a whole group lapses once no draw is left to retry. Every raise passes the target
+    an abort stopped at (:func:`_target_raised`).
 
     :param Phase phase: The phase.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
     :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
-    :return int | None: The target, or ``None`` when every configuration was measured, so no
-        raise launches a trial.
+    :return _RaisedTarget | None: The target, or ``None`` when every configuration was measured, so
+        no raise launches a trial.
     """
     stopped_at = 0 if abort is None else abort["trial_target"]
     assert isinstance(stopped_at, int)  # an abort, recorded or replayed, names its target
-    finished = len(_finished_trials(trials))
-
-    def launches(target: int) -> bool:
-        """Say whether a raised target leaves a trial to launch.
-
-        :param int target: The raised ``n_trials``.
-        :return bool: Whether the phase is not complete at it.
-        """
-        raised = phase.model_copy(update={"n_trials": target})
-        return _trial_target(raised, trials) > finished
-
     lowest = max(phase.n_trials, stopped_at) + 1
-    if launches(lowest):
-        return lowest
-    if not (draws_whole_groups(phase) and phase.search_space):
+    finished = len(_finished_trials(trials))
+    if phase.search_space and phase.sampler.type != "grid":
+        raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
+        launching = next(raised for raised in raises if _trial_target(raised, trials) > finished)
+        return _RaisedTarget(launching.n_trials, False)
+    cells = drawn_cells(phase, retried=0)
+    assert cells is not None  # Only a sampler that draws at random has no fixed cells.
+    measured = len(_measured_draw_positions(trials))
+    if measured >= cells:
         return None
-    return next(target for target in itertools.count(lowest + 1) if launches(target))
+    asked = min(cells, phase.n_trials)
+    missing = max(asked, measured + 1) - measured
+    return _RaisedTarget(max(lowest, finished + missing), measured < asked)
 
 
 def _corrected_bound(one: bool) -> str:
@@ -1016,10 +1025,10 @@ def with_next_launch(
     study: optuna.Study,
     abort: Mapping[str, object] | None,
 ) -> str:
-    """Close a text about a phase that stopped, or has no winner, with what launches it again.
+    """Close a text about a phase that stopped, or has no winner, with what lets it continue.
 
-    The live stop, the refusal of a later run, the dry run, ``status`` and MCP all give this one
-    sentence, or none when the reader has to do nothing or the phase has no trial left to launch.
+    The live stop, the refusal of a later run, the dry run, ``status`` and MCP all give the same
+    text, and add nothing when the reader has to do nothing or the phase has no trial left to launch.
 
     :param str text: The sentences that say what happened to the phase.
     :param Experiment experiment: Config whose storage and bounds judge the recorded trials.
@@ -1040,9 +1049,12 @@ def with_next_launch(
             f"a {_corrected_bound(one)}"
         )
     trials = study.get_trials(deepcopy=False)
-    target = _relaunching_target(phase, trials, abort)
-    if target is not None:
-        return f"{text} It runs again once phases[{phase.name}].n_trials is at least {target}."
+    raised = _raised_target(phase, trials, abort)
+    if raised is not None:
+        key = f"phases[{phase.name}].n_trials"
+        if raised.covers:
+            return f"{text} {key}={raised.n_trials} runs every missing result."
+        return f"{text} It runs again once {key} is at least {raised.n_trials}."
     # Only a streak is judged again under other bounds: any other abort stands under them.
     streak = abort is not None and _tripped_streak(abort) is not None
     if (abort is not None and not streak) or any(

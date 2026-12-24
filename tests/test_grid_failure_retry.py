@@ -6,7 +6,6 @@ winner chosen while some cell failed says so through its survivorship check.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import signal
 from pathlib import Path
@@ -31,7 +30,11 @@ from phasesweep.engine.errors import (
     PhaseTrialsInfeasibleError,
     ReplayWithoutFeasibleTrialError,
 )
-from phasesweep.engine.optuna import _trial_run_state, _trial_target
+from phasesweep.engine.optuna import (
+    _measured_draw_positions,
+    _trial_run_state,
+    _trial_target,
+)
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
@@ -88,7 +91,7 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
             run_experiment(original)
         assert str(refused.value) == (
             "Phase 'p' has no winner: no repeat group is complete; each needs all 2 trials inside "
-            "the bounds. It runs again once phases[p].n_trials is at least 3."
+            "the bounds. phases[p].n_trials=3 runs every missing result."
         )
     else:
         assert run_experiment(original)["p"].metric == 1.0
@@ -107,54 +110,75 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("shape", "script", "limit", "configured", "named"),
+    ("shape", "script", "limit", "configured", "named", "covers", "launches"),
     [
-        pytest.param({}, "FF", 9, 2, 3, id="failed-grid"),
-        pytest.param({"high": 3}, "FF", 2, 3, 4, id="failed-grid-streak"),
-        pytest.param({}, "FI", 9, 2, 3, id="grid-one-cell-failed"),
-        pytest.param({}, "IF", 2, 2, 3, id="mixed-streak"),
-        pytest.param({"high": 3, "allow_partial_grid": True}, "II", 9, 2, 3, id="cell-never-drawn"),
-        pytest.param({"space": False}, "F", 9, 1, 2, id="fixed-configuration"),
-        pytest.param({"sampler": "tpe"}, "II", 9, 2, 3, id="tpe"),
-        pytest.param({"sampler": "tpe"}, "FF", 2, 5, 6, id="tpe-streak"),
-        pytest.param({"sampler": "random", "repeats": 3}, "F", 1, 6, 7, id="failed-member"),
+        pytest.param({}, "FF", 9, 2, 4, True, 2, id="failed-grid"),
+        pytest.param({"high": 8}, "FFFFF", 5, 8, 13, True, 8, id="failed-grid-streak"),
+        pytest.param({"high": 3}, "FF", 2, 9, 10, True, 3, id="streak-under-a-spare-target"),
+        # A raise to 5 would launch one member and complete no group.
+        pytest.param({"repeats": 2}, "FFFF", 9, 4, 8, True, 4, id="failed-grid-groups"),
+        pytest.param({}, "FI", 9, 2, 3, True, 1, id="grid-one-cell-failed"),
+        pytest.param({}, "IF", 2, 2, 3, True, 1, id="mixed-streak"),
+        # The target asked for two of the five cells, which the three never drawn and the failed ones can be.
+        pytest.param(
+            {"high": 5, "allow_partial_grid": True}, "FF", 9, 2, 4, True, 2, id="partial-grid"
+        ),
+        pytest.param(
+            {"high": 3, "allow_partial_grid": True}, "II", 9, 2, 3, False, 1, id="cell-never-drawn"
+        ),
+        pytest.param({"space": False}, "F", 9, 1, 2, True, 1, id="fixed-configuration"),
+        pytest.param({"sampler": "tpe"}, "II", 9, 2, 3, False, 1, id="tpe"),
+        pytest.param({"sampler": "tpe"}, "FF", 2, 5, 6, False, 4, id="tpe-streak"),
+        pytest.param(
+            {"sampler": "random", "repeats": 3}, "F", 1, 6, 7, False, 6, id="failed-member"
+        ),
         # Nothing is left to retry, so 7 and 8 fill no new group of three and launch nothing.
-        pytest.param({"sampler": "random", "repeats": 3}, "IIIIII", 9, 6, 9, id="next-group"),
+        pytest.param(
+            {"sampler": "random", "repeats": 3}, "IIIIII", 9, 6, 9, False, 3, id="next-group"
+        ),
     ],
 )
-def test_the_target_a_phase_without_a_winner_names_is_the_lowest_that_launches(
+def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
     tmp_path: Path,
     shape: dict[str, object],
     script: str,
     limit: int,
     configured: int,
     named: int,
+    covers: bool,
+    launches: int,
 ) -> None:
-    """The live text, the refusal of the next run and MCP all name one ``n_trials``: a run at it launches trials, and a run at any lower target launches none and names it again."""
+    """The live text, the refusal of the next run and MCP name one ``n_trials``. With a trainer that works, a run at it launches one trial for each result the phase was asked for and lacks, so no value of a grid is left out of the winner's choice; with none lacking, or with draws at random, it is the lowest that launches."""
     trainer, calls = _scripted_trainer(tmp_path, script)
 
-    def run_at(target: int) -> None:
-        run_experiment(_shaped(tmp_path, trainer, target, limit=limit, **shape))
+    def shaped(target: int) -> Experiment:
+        return _shaped(tmp_path, trainer, target, limit=limit, **shape)
 
-    sentence = f" It runs again once phases[p].n_trials is at least {named}."
+    sentence = (
+        f" phases[p].n_trials={named} runs every missing result."
+        if covers
+        else f" It runs again once phases[p].n_trials is at least {named}."
+    )
     with pytest.raises(NoFeasibleTrialError) as live:
-        run_at(configured)
-    assert str(live.value).endswith(sentence), live.value
-    launched = len(calls.read_text().splitlines())
-    assert launched == len(script)
+        run_experiment(shaped(configured))
+    with pytest.raises((PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError)) as refused:
+        run_experiment(shaped(configured))
+    for error in (live.value, refused.value):
+        assert error.remediation is None
+        assert str(error).endswith(sentence), error
+    assert len(calls.read_text().splitlines()) == len(script)
+    if not covers:
+        for target in range(configured + 1, named):
+            with pytest.raises((PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError)):
+                run_experiment(shaped(target))
 
-    for target in range(configured, named):
-        with pytest.raises((PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError)) as refused:
-            run_at(target)
-        assert len(calls.read_text().splitlines()) == launched, target
-        for error in (live.value, refused.value):
-            assert error.remediation is None
-            assert str(error).endswith(sentence), error
-            assert _mcp_remedy(error).startswith(str(error))
+    run_experiment(shaped(named))
 
-    with contextlib.suppress(NoFeasibleTrialError):
-        run_at(named)
-    assert len(calls.read_text().splitlines()) > launched
+    assert len(calls.read_text().splitlines()) == len(script) + launches
+    if covers:
+        trials = phase_trials(shaped(named))
+        measured = [trial for trial in trials if trial.state.name == "COMPLETE"]
+        assert len(_measured_draw_positions(trials)) == len(measured)
 
 
 @pytest.mark.integration
