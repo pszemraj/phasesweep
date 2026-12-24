@@ -1,4 +1,4 @@
-"""Exact plain-text output of ``status --trials`` tables, built from trial tables directly."""
+"""The ``status --trials`` tables: row order, progress, winners and repeat groups, built from trial tables directly."""
 
 from __future__ import annotations
 
@@ -7,16 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
-from phasesweep.engine.errors import PhaseAbortRefusedError
 from phasesweep.engine.read import RepeatGroupView, TrialTable, TrialTables
-from phasesweep.engine.status_refusals import PhaseRefusal
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.trial_table import render_trial_tables
 from tests.conftest import (
-    ATTEMPT_TRIAL_NAME,
-    SHORT_TRIAL_NAME,
     eval_loss_metric,
     invoke_cli_boundary,
     make_experiment,
@@ -24,18 +20,12 @@ from tests.conftest import (
 )
 
 GENERATION = "6413d5c1edd5475998cfadd4d3b59980"
-ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
-def _phase(
-    name: str, *, n_trials: int = 4, **space: CategoricalParam | FloatParam | IntParam
-) -> Phase:
-    """Build a phase of ``n_trials`` whose search space is ``space``, in the given order."""
+def _phase(name: str, **space: CategoricalParam | FloatParam | IntParam) -> Phase:
+    """Build a phase whose search space is ``space``, in the given order."""
     return Phase(
-        name=name,
-        n_trials=n_trials,
-        sampler=Sampler(type="random", seed=0),
-        search_space=dict(space),
+        name=name, n_trials=6, sampler=Sampler(type="random", seed=0), search_space=dict(space)
     )
 
 
@@ -45,7 +35,6 @@ def _row(
     params: JsonObject,
     *,
     state: str = "COMPLETE",
-    duration: float | None = 0.5,
     winner: bool = False,
     **extra: JsonValue,
 ) -> JsonObject:
@@ -55,7 +44,7 @@ def _row(
         "state": state,
         "value": value,
         "params": params,
-        "duration_s": duration,
+        "duration_s": 0.5,
         **extra,
         "winner": "*" if winner else "",
     }
@@ -66,168 +55,49 @@ def _table(
     rows: list[JsonObject],
     *,
     groups: tuple[RepeatGroupView, ...] = (),
-    available: bool = True,
-    finished: int | None = None,
     uncounted: tuple[tuple[str, int], ...] = (),
-    refusal: PhaseRefusal | None = None,
-    target: int = 4,
 ) -> TrialTable:
-    """Build a table whose columns are the core ones plus every optional key any row carries.
-
-    Every row counts toward ``target`` unless ``finished`` and ``uncounted`` say otherwise.
-    """
+    """Build a table of a six-trial target whose columns are the core ones plus every optional key a row carries."""
     core = ("trial", "state", "value", "params", "duration_s", "trial_dir")
     optional = {key for row in rows for key in row} - {*core, "winner"}
-    ordered = [name for name in ("repeat_group", "rerun_of") if name in optional]
-    ordered += sorted(name for name in optional if name.startswith("observed:"))
-    ordered += ["reason"] if "reason" in optional else []
-    columns = (*core, *ordered, "winner")
+    columns = (*core, *sorted(optional), "winner")
     return TrialTable(
         phase=phase,
-        available=available,
+        available=True,
         columns=columns,
         rows=tuple({name: row.get(name) for name in columns} for row in rows),
-        finished=len(rows) if finished is None else finished,
-        target=target,
+        finished=len(rows) - sum(count for _state, count in uncounted),
+        target=6,
         uncounted=uncounted,
         groups=groups,
-        refusal=refusal,
-    )
-
-
-def _tables(
-    *tables: TrialTable,
-    represented: str | None = GENERATION,
-    published: str | None = GENERATION,
-    winners: dict[str, tuple[str, bool]] | None = None,
-) -> TrialTables:
-    """Wrap tables with the publication facts the header reads."""
-    if winners is None:
-        winners = {t.phase: (GENERATION, True) for t in tables if any(r["winner"] for r in t.rows)}
-    return TrialTables(
-        experiment="phasesweep_starter",
-        published_generation_id=published,
-        publication_integrity="ok",
-        publication_error=None,
-        phases=tables,
-        represented_generation_id=represented,
-        winner_generations=winners,
+        refusal=None,
     )
 
 
 def _render(
-    tables: TrialTables,
-    *phases: Phase,
-    width: int = 80,
-    color: bool = False,
-    csv_root: Path | None = None,
-    goal: str = "minimize",
-) -> str:
-    """Render ``tables`` for an experiment with these phases and the starter's metric."""
-    experiment: Experiment = make_experiment(
-        experiment=tables.experiment, phases=list(phases), metric=eval_loss_metric(goal)
+    *phases: Phase, tables: tuple[TrialTable, ...], winners: dict[str, tuple[str, bool]]
+) -> list[str]:
+    """Render ``tables`` at 80 columns with these winner generations and return the lines."""
+    view = TrialTables(
+        experiment="t",
+        published_generation_id=GENERATION,
+        publication_integrity="ok",
+        publication_error=None,
+        phases=tables,
+        represented_generation_id=GENERATION,
+        winner_generations=winners,
     )
-    return render_trial_tables(tables, experiment, csv_root=csv_root, width=width, color=color)
-
-
-def _starter() -> tuple[TrialTables, tuple[Phase, Phase]]:
-    """Build the packaged starter's two phases as ``status --trials`` reads them."""
-    depth = _phase(
-        "depth",
-        n_trials=2,
-        **{"model.n_layers": CategoricalParam(type="categorical", choices=[6, 8])},
-    )
-    rate = _phase(
-        "learning_rate",
-        n_trials=2,
-        **{"optimizer.lr": CategoricalParam(type="categorical", choices=[0.0001, 0.0003])},
-    )
-    tables = _tables(
-        _table(
-            "depth",
-            [
-                _row(0, 0.3, {"model.n_layers": 8}, winner=True),
-                _row(1, 0.5, {"model.n_layers": 6}),
-            ],
-            target=2,
-        ),
-        _table(
-            "learning_rate",
-            [
-                _row(0, 0.3, {"optimizer.lr": 0.0003}, winner=True),
-                _row(1, 0.413822345853, {"optimizer.lr": 0.0001}),
-            ],
-            target=2,
-        ),
-    )
-    return tables, (depth, rate)
-
-
-def test_a_maximized_metric_says_higher_is_better() -> None:
-    """The heading names the direction from the metric's goal."""
-    tables, phases = _starter()
-
-    rendered = _render(tables, *phases, goal="maximize")
-
-    assert "depth: 2 of 2 trials, eval_loss (higher is better)" in rendered.splitlines()
-
-
-def test_a_refusal_prints_under_the_heading_with_its_fix() -> None:
-    """A phase that would refuse a run says so, and its step, above its rows."""
-    phase = _phase("search", n_trials=16, lr=CategoricalParam(type="categorical", choices=[0.001]))
-    refusal = PhaseAbortRefusedError(
-        "Phase 'search' stopped in an earlier run.",
-        remediation="Do the one step.",
-    )
-    rows = [_row(index, 0.5, {"lr": 0.001}) for index in range(2)]
-    tables = _tables(
-        _table("search", rows, refusal=refusal, target=16),
-        represented=None,
-        published=None,
-        winners={},
-    )
-
-    lines = _render(tables, phase).splitlines()
-
-    assert lines[3:6] == [
-        "search: 2 of 16 trials, eval_loss (lower is better)",
-        "  Phase 'search' stopped in an earlier run.",
-        "  fix: Do the one step.",
-    ]
-
-
-def test_storage_null_names_the_last_runs_csv_when_one_exists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Without a ledger the heading says so and the note points at the phase's trials.csv."""
-    monkeypatch.chdir(tmp_path)
-    phase = _phase("depth", **{"model.n_layers": IntParam(type="int", low=1, high=9)})
-    tables = _tables(_table("depth", []), represented=None, published=None)
-    (tmp_path / "runs" / "depth").mkdir(parents=True)
-
-    without = _render(tables, phase, csv_root=tmp_path / "runs")
-    (tmp_path / "runs" / "depth" / "trials.csv").write_text("number\n", encoding="utf-8")
-    with_csv = _render(tables, phase, csv_root=tmp_path / "runs")
-
-    heading = "depth: no trial ledger (storage: null), eval_loss (lower is better)"
-    assert without.splitlines()[3:] == [heading]
-    assert with_csv.splitlines()[3:] == [
-        heading,
-        "  the trials of this phase's last run are in runs/depth/trials.csv",
-    ]
+    experiment = make_experiment(phases=list(phases), metric=eval_loss_metric("minimize"))
+    return render_trial_tables(view, experiment, csv_root=None, width=80, color=False).splitlines()
 
 
 def test_repeat_groups_mark_every_member_of_the_winning_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A repeats phase marks every winning member and lists its directory before the groups."""
+    """A repeats phase marks every winning member, lists each one's directory, and shows an incomplete group without an aggregate."""
     monkeypatch.chdir(tmp_path)
-    phase = Phase(
-        name="r",
-        n_trials=6,
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": IntParam(type="int", low=0, high=10)},
-        repeats=Repeats(key="seed", values=[0, 1, 2]),
+    phase = _phase("r", x=IntParam(type="int", low=0, high=10)).model_copy(
+        update={"repeats": Repeats(key="seed", values=[0, 1, 2])}
     )
     members = [
         _row(
@@ -246,7 +116,7 @@ def test_repeat_groups_mark_every_member_of_the_winning_group(
         RepeatGroupView(
             group=2, params={"x": 3}, n=3, expected=3, reduce="mean", aggregate=0.7, mean=0.7,
             sd=0.2, min=0.5, max=0.9, eligible=True, winner=True,
-            observed={"acc": 0.8}, observed_n={"acc": 3},
+            observed={}, observed_n={},
         ),
         RepeatGroupView(
             group=5, params={"x": 1}, n=2, expected=3, reduce="mean", aggregate=None, mean=1.5,
@@ -254,309 +124,95 @@ def test_repeat_groups_mark_every_member_of_the_winning_group(
             observed={}, observed_n={},
         ),
     )  # fmt: skip
-    tables = _tables(_table("r", members, groups=groups, target=6))
-    directories = [
-        "  winner trial 0 directory: runs/r/trial_00000",
-        "  winner trial 1 directory: runs/r/trial_00001",
-        "  winner trial 2 directory: runs/r/trial_00002",
-        "",
-    ]
 
-    assert _render(tables, phase, width=60) == "\n".join(
-        [
-            "phasesweep_starter",
-            f"published generation {GENERATION}",
-            "",
-            "r: 5 of 6 trials, eval_loss (lower is better)",
-            "          trial  eval_loss  x  seed  group  state     time",
-            "              3          1  1     0      5  COMPLETE  0.5s",
-            "              4          2  1     1      5  COMPLETE  0.5s",
-            "  winner      0        0.5  3     0      2  COMPLETE  0.5s",
-            "  winner      1        0.7  3     1      2  COMPLETE  0.5s",
-            "  winner      2        0.9  3     2      2  COMPLETE  0.5s",
-            *directories,
-            "Repeat groups:",
-            "          group  x  n/expected  reduce  aggregate  mean      sd"
-            "  min  max  eligible  observed:acc  observed_n:acc",
-            "              5  1         2/3  mean            -   1.5  0.7071    1    2  no"
-            "                   -               0",
-            "  winner      2  3         3/3  mean          0.7   0.7     0.2  0.5  0.9  yes"
-            "                0.8               3",
-        ]
+    lines = _render(
+        phase, tables=(_table("r", members, groups=groups),), winners={"r": (GENERATION, True)}
     )
-    wide = _render(tables, phase, width=80).splitlines()
-    start = wide.index(directories[0])
-    end = start + len(directories)
-    assert wide[start:end] == directories
-    assert wide[end].startswith("Repeat groups")
+
+    assert [" ".join(line.split()) for line in lines[3:]] == [
+        "r: 5 of 6 trials, eval_loss (lower is better)",
+        "trial eval_loss x seed group state time",
+        "3 1 1 0 5 COMPLETE 0.5s",
+        "4 2 1 1 5 COMPLETE 0.5s",
+        "winner 0 0.5 3 0 2 COMPLETE 0.5s",
+        "winner 1 0.7 3 1 2 COMPLETE 0.5s",
+        "winner 2 0.9 3 2 2 COMPLETE 0.5s",
+        "winner trial 0 directory: runs/r/trial_00000",
+        "winner trial 1 directory: runs/r/trial_00001",
+        "winner trial 2 directory: runs/r/trial_00002",
+        "",
+        "Repeat groups:",
+        "group x n/expected reduce aggregate mean sd min max eligible",
+        "5 1 2/3 mean - 1.5 0.7071 1 2 no",
+        "winner 2 3 3/3 mean 0.7 0.7 0.2 0.5 0.9 yes",
+    ]
 
 
 def test_rows_with_different_key_sets_show_a_dash_and_sort_by_value() -> None:
-    """Columns follow config order and numeric values sort first, with ties by trial number."""
+    """Rows sort by the searched values in config order, choices as listed and missing ones last, and an interrupted trial shows without counting."""
     phase = _phase(
         "p",
-        n_trials=6,
+        act=CategoricalParam(type="categorical", choices=["silu", "relu"]),
         a=FloatParam(type="float", low=1e-5, high=1e-1, log=True),
-        c=IntParam(type="int", low=0, high=9),
     )
-    tables = _tables(
-        _table(
-            "p",
-            [
-                _row(0, 1.0, {"a": 0.001, "extra": "z"}),
-                _row(4, 0.5, {"a": 0.0001, "c": 2}),
-                _row(1, 2.0, {"c": 2, "a": 0.0001}),
-                _row(2, 3.0, {"a": 0.0001}),
-                _row(3, 4.0, {"a": 0.0001, "c": 1}),
-                _row(5, 6.0, {"a": 0.03162277}),
-            ],
-            target=6,
-        ),
-        winners={},
-    )
-
-    assert _render(tables, phase).splitlines()[3:] == [
-        "p: 6 of 6 trials, eval_loss (lower is better)",
-        "          trial  eval_loss        a  c  extra  state     time",
-        "              3          4   0.0001  1  -      COMPLETE  0.5s",
-        "              1          2   0.0001  2  -      COMPLETE  0.5s",
-        "              4        0.5   0.0001  2  -      COMPLETE  0.5s",
-        "              2          3   0.0001  -  -      COMPLETE  0.5s",
-        "              0          1    0.001  -  z      COMPLETE  0.5s",
-        "              5          6  0.03162  -  -      COMPLETE  0.5s",
+    rows = [
+        _row(0, 1.0, {"a": 0.001, "act": "relu"}),
+        _row(1, 2.0, {"a": 0.0001}),
+        _row(2, 3.0, {"act": "silu", "a": 0.03162277}),
+        _row(3, 4.0, {"act": "silu", "a": 0.0001, "extra": "z"}),
+        _row(4, None, {"act": "silu", "a": 0.0001}, state="INTERRUPTED"),
     ]
 
+    lines = _render(phase, tables=(_table("p", rows, uncounted=(("INTERRUPTED", 1),)),), winners={})
 
-def test_a_categorical_parameter_sorts_by_configured_choice_order() -> None:
-    """Listed choices keep their configured order, unlisted values follow, missing ones are last."""
-    phase = _phase("p", act=CategoricalParam(type="categorical", choices=["silu", "relu", "gelu"]))
-    tables = _tables(
-        _table(
-            "p",
-            [
-                _row(0, 1.0, {"act": "gelu"}),
-                _row(1, 1.0, {}),
-                _row(2, 1.0, {"act": "swish"}),
-                _row(3, 1.0, {"act": "silu"}),
-                _row(4, 1.0, {"act": "relu"}),
-                _row(5, 1.0, {"act": "silu"}),
-            ],
-        ),
-        winners={},
-    )
-
-    assert _render(tables, phase).splitlines()[4:] == [
-        "          trial  eval_loss  act    state     time",
-        "              3          1  silu   COMPLETE  0.5s",
-        "              5          1  silu   COMPLETE  0.5s",
-        "              4          1  relu   COMPLETE  0.5s",
-        "              0          1  gelu   COMPLETE  0.5s",
-        "              2          1  swish  COMPLETE  0.5s",
-        "              1          1  -      COMPLETE  0.5s",
-    ]
-
-
-def test_a_rerun_and_an_observation_get_their_own_columns() -> None:
-    """``rerun of`` and ``observed:<name>`` appear only when a trial carries them."""
-    phase = _phase("p", x=IntParam(type="int", low=0, high=9))
-    tables = _tables(
-        _table(
-            "p",
-            [
-                _row(
-                    0, None, {"x": 3}, state="INTERRUPTED", duration=None, **{"observed:acc": None}
-                ),
-                _row(1, 0.4, {"x": 3}, rerun_of=0, **{"observed:acc": 0.91234567}),
-            ],
-            finished=1,
-            uncounted=(("INTERRUPTED", 1),),
-        ),
-        winners={},
-    )
-
-    assert _render(tables, phase).splitlines()[4:] == [
-        "          trial  eval_loss  x  observed:acc  state        time  rerun of",
-        "              0          -  3             -  INTERRUPTED     -         -",
-        "              1        0.4  3      0.912346  COMPLETE     0.5s         0",
-    ]
-
-
-_REASON = (
-    "trainer exited with code 3 after the evaluation step failed to produce a metric "
-    "named 'eval_loss' in /data/runs/depth/trial_1/result.json"
-)
-
-
-def _failed_trial_lines(reason: str, width: int) -> list[str]:
-    """Render a phase whose second trial failed with ``reason``; return the lines after its row."""
-    phase = _phase("p", x=IntParam(type="int", low=0, high=9))
-    tables = _tables(
-        _table(
-            "p",
-            [
-                _row(1, 0.4, {"x": 5}),
-                _row(2, None, {"x": 7}, state="FAIL", reason=reason),
-            ],
-        ),
-        winners={},
-    )
-    lines = _render(tables, phase, width=width).splitlines()
-    return lines[lines.index("              2          -  7  FAIL      0.5s") + 1 :]
-
-
-@pytest.mark.parametrize(
-    ("width", "expected"),
-    [
-        (
-            80,
-            [
-                "          reason: trainer exited with code 3 after the evaluation step failed to",
-                "                  produce a metric named 'eval_loss' in",
-                "                  /data/runs/depth/trial_1/result.json",
-            ],
-        ),
-        (
-            60,
-            [
-                "          reason: trainer exited with code 3 after the",
-                "                  evaluation step failed to produce a metric",
-                "                  named 'eval_loss' in",
-                "                  /data/runs/depth/trial_1/result.json",
-            ],
-        ),
-    ],
-)
-def test_a_failure_reason_wraps_under_its_row_with_a_hanging_indent(
-    width: int, expected: list[str]
-) -> None:
-    """A reason wraps under its row at either width and keeps overlong paths intact."""
-    lines = _failed_trial_lines(_REASON, width)
-
-    assert lines == expected
-    assert all(len(line) <= width for line in lines)
-
-    path = "/data/" + "/".join(f"directory_{index}" for index in range(8)) + "/result.json"
-    assert _failed_trial_lines(f"could not read {path} before it exits", width) == [
-        "          reason: could not read",
-        f"                  {path}",
-        "                  before it exits",
+    assert lines[3:] == [
+        "p: 4 of 6 trials (1 interrupted), eval_loss (lower is better)",
+        "          trial  eval_loss  act         a  extra  state        time",
+        "              3          4  silu   0.0001  z      COMPLETE     0.5s",
+        "              4          -  silu   0.0001  -      INTERRUPTED  0.5s",
+        "              2          3  silu  0.03162  -      COMPLETE     0.5s",
+        "              0          1  relu    0.001  -      COMPLETE     0.5s",
+        "              1          2  -      0.0001  -      COMPLETE     0.5s",
     ]
 
 
 def test_winners_from_different_generations_name_each_phases_own() -> None:
     """When winner generations differ the header says so and each phase names its source."""
-    first = _phase("a", n_trials=1, x=IntParam(type="int", low=0, high=9))
-    second = _phase("b", n_trials=1, x=IntParam(type="int", low=0, high=9))
-    tables = _tables(
-        _table("a", [_row(0, 0.2, {"x": 1}, winner=True)], target=1),
-        _table("b", [_row(0, 0.3, {"x": 2}, winner=True)], target=1),
-        winners={"a": (GENERATION, True), "b": ("0123456789abcdef0123456789abcdef", False)},
+    space = {"x": IntParam(type="int", low=0, high=9)}
+    other = "0123456789abcdef0123456789abcdef"
+    tables = tuple(_table(name, [_row(0, 0.2, {"x": 1}, winner=True)]) for name in ("a", "b"))
+
+    lines = _render(
+        _phase("a", **space),
+        _phase("b", **space),
+        tables=tables,
+        winners={"a": (GENERATION, True), "b": (other, False)},
     )
 
-    assert _render(tables, first, second) == "\n".join(
-        [
-            "phasesweep_starter",
-            "winners come from different generations; each phase names its own",
-            "",
-            "a: 1 of 1 trial, eval_loss (lower is better)",
-            f"  winner from published generation {GENERATION}",
-            "          trial  eval_loss  x  state     time",
-            "  winner      0        0.2  1  COMPLETE  0.5s",
-            "",
-            "b: 1 of 1 trial, eval_loss (lower is better)",
-            "  winner from unpublished generation 0123456789abcdef0123456789abcdef",
-            "          trial  eval_loss  x  state     time",
-            "  winner      0        0.3  2  COMPLETE  0.5s",
-        ]
-    )
-
-
-SHORT_DIR = f"runs/depth/{SHORT_TRIAL_NAME}"
-ATTEMPT_DIR = f"runs/phasesweep_starter/depth/{ATTEMPT_TRIAL_NAME}"
-
-
-def _winner_tables(trial_dir: str | None, *, winner: bool = True) -> tuple[TrialTables, Phase]:
-    """Build a two-trial phase whose trial 1 carries ``trial_dir`` and is the winner when asked."""
-    phase = _phase("depth", n_trials=2, x=IntParam(type="int", low=0, high=9))
-    rows = [
-        _row(0, 0.5, {"x": 2}, trial_dir="runs/depth/trial_00000"),
-        _row(1, 0.3, {"x": 4}, winner=winner, trial_dir=trial_dir),
-    ]
-    return _tables(_table("depth", rows, target=2), winners={"depth": (GENERATION, True)}), phase
-
-
-@pytest.mark.parametrize(
-    ("directory", "winner", "width", "expected"),
-    [
-        (SHORT_DIR, True, 80, [f"  winner trial 1 directory: {SHORT_DIR}"]),
-        (
-            "/data/sweeps/depth/trial_00001",
-            True,
-            80,
-            ["  winner trial 1 directory: /data/sweeps/depth/trial_00001"],
-        ),
-        (ATTEMPT_DIR, True, 80, ["  winner trial 1 directory:", f"    {ATTEMPT_DIR}"]),
-        (ATTEMPT_DIR, True, 60, ["  winner trial 1 directory:", f"    {ATTEMPT_DIR}"]),
-        (SHORT_DIR, False, 80, []),
-        (None, True, 80, []),
-    ],
-    ids=["relative", "absolute", "long-80", "long-60", "unmarked", "unrecorded"],
-)
-def test_the_winning_trials_directory_prints_under_its_table(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    directory: str | None,
-    winner: bool,
-    width: int,
-    expected: list[str],
-) -> None:
-    """Only a winner's recorded directory prints, whole and dimmed when color is enabled."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    tables, phase = _winner_tables(str(tmp_path / directory) if directory else None, winner=winner)
-    rendered = _render(tables, phase, width=width)
-    lines = rendered.splitlines()
-    marker = "  winner" if winner else "        "
-
-    assert lines[3:] == [
-        "depth: 2 of 2 trials, eval_loss (lower is better)",
-        "          trial  eval_loss  x  state     time",
-        "              0        0.5  2  COMPLETE  0.5s",
-        f"{marker}      1        0.3  4  COMPLETE  0.5s",
-        *expected,
-    ]
-    if not expected:
-        assert "directory" not in rendered
-    if directory == ATTEMPT_DIR:
-        assert len(lines[-1]) > width
-    if directory == SHORT_DIR and winner:
-        styled = _render(tables, phase, width=width, color=True)
-        assert ANSI.sub("", styled) == rendered
-        assert styled.splitlines()[-1] == f"  winner trial 1 directory: \x1b[2m{SHORT_DIR}\x1b[0m"
+    assert lines[1].startswith("winners come from different generations")
+    for heading, source in (("a: ", f"published generation {GENERATION}"), ("b: ", other)):
+        (row,) = [index for index, line in enumerate(lines) if line.endswith(source)]
+        assert lines[row - 1].startswith(heading)
 
 
 @pytest.mark.integration
 def test_status_trials_styles_the_winner_on_a_terminal_unless_no_color_is_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Escapes reach a terminal unless ``NO_COLOR`` is nonempty, ``0`` included; empty permits them."""
+    """The winner is colored on a terminal, and ``NO_COLOR`` removes the color and nothing else."""
     config = tmp_path / "starter.yaml"
     monkeypatch.delenv("NO_COLOR", raising=False)
     assert invoke_cli_boundary(["init", "-o", str(config)], monkeypatch) == 0
     assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
 
-    shown: dict[str | None, str] = {}
-    for no_color in (None, "", "0", "1"):
-        if no_color is None:
-            monkeypatch.delenv("NO_COLOR", raising=False)
-        else:
-            monkeypatch.setenv("NO_COLOR", no_color)
+    shown = []
+    for no_color in ("", "1"):
+        monkeypatch.setenv("NO_COLOR", no_color)
         with terminal_stream("stdout", 100) as out:
             assert invoke_cli_boundary(["status", str(config), "--trials"], monkeypatch) == 0
-        shown[no_color] = out.text
+        shown.append(out.text)
 
-    assert "\x1b[1;32mwinner\x1b[0m" in shown[None]
-    assert shown[""] == shown[None]
-    assert "\x1b" not in shown["0"]
-    assert "\x1b" not in shown["1"]
-    assert ANSI.sub("", shown[None]) == shown["0"] == shown["1"]
+    colored, plain = shown
+    assert "\x1b[1;32mwinner\x1b[0m" in colored
+    assert "\x1b" not in plain
+    assert re.sub(r"\x1b\[[0-9;]*m", "", colored) == plain

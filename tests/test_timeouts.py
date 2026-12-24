@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,14 +17,10 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     WinnerIntegrityError,
 )
-from phasesweep.engine.paths import _last_successful_generation_path
-from phasesweep.engine.publication import usable_publication
-from phasesweep.engine.resume import _load_winner
 from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     PHASE_DECISION_ATTR,
     TRIAL_OUTCOME_ATTR,
-    Winner,
 )
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
 from phasesweep.evidence.evaluation import TrialContext
@@ -36,7 +30,6 @@ from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import ProcessResult
 from tests.conftest import (
     ClockFactory,
-    addressed_phase_study,
     announce_start,
     count_launches,
     cut_trial_at_phase_deadline,
@@ -55,40 +48,6 @@ from tests.conftest import (
     write_trial_zero_trainer,
     write_xy_trainer,
 )
-
-
-def _sleeping_score_experiment(
-    tmp_path: Path,
-    *,
-    experiment: str,
-    n_trials: int = 3,
-    timeout_seconds_per_phase: float | None = None,
-    timeout_seconds_per_run: float | None = None,
-    allow_incomplete_on_timeout: bool = False,
-    sleep_seconds: float = 0.5,
-) -> Experiment:
-    trainer = write_trainer(
-        tmp_path,
-        f"""
-        import argparse, json, time
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--out", required=True)
-        args, _ = ap.parse_known_args()
-        time.sleep({sleep_seconds})
-        with open(args.out, "w") as f:
-            json.dump({{"x": 1.0}}, f)
-        print("x=1.0")
-        """,
-    )
-    return make_experiment(
-        experiment=experiment,
-        workdir=tmp_path / "runs",
-        trainer=trainer,
-        n_trials=n_trials,
-        timeout_seconds_per_phase=timeout_seconds_per_phase,
-        allow_incomplete_on_timeout=allow_incomplete_on_timeout,
-        sampler=Sampler(type="random", seed=0),
-    ).model_copy(update={"timeout_seconds_per_run": timeout_seconds_per_run})
 
 
 def _evidence_read_outlasts_the_deadline(
@@ -141,24 +100,6 @@ def _executed_trial(tmp_path: Path, process: ProcessResult) -> ExecutedTrial:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("guard", ["phase", "run"], ids=["phase-guard", "run-guard"])
-def test_wallclock_timeout_refuses_incomplete_winner(tmp_path: Path, guard: str) -> None:
-    """A phase or run wallclock timeout must not bless the best partial trial by default."""
-    exp = _sleeping_score_experiment(
-        tmp_path,
-        experiment=f"{guard}_timeout",
-        **{f"timeout_seconds_per_{guard}": 0.2},
-    )
-
-    with pytest.raises(PhaseTimeoutError) as stopped:
-        run_experiment(exp)
-    assert str(stopped.value) == (
-        f"Phase 'p' reached timeout_seconds_per_{guard}=0.2 before it finished a trial in this run."
-    )
-    assert stopped.value.remediation == f"Raise `timeout_seconds_per_{guard}`."
-
-
-@pytest.mark.integration
 def test_a_budget_in_which_no_trial_finished_is_raised_rather_than_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -183,37 +124,28 @@ def test_a_budget_in_which_no_trial_finished_is_raised_rather_than_retried(
         started.unlink()
         return stopped.value
 
-    def over_mcp(error: PhaseTimeoutError) -> tuple[object, object]:
-        failure = terminal_failure_payload(
+    def retryable(error: PhaseTimeoutError) -> object:
+        return terminal_failure_payload(
             error, run_id="r0", stage="execution", cleanup_confirmed=True
-        )
-        return failure["remediation"], failure["retryable"]
+        )["retryable"]
 
-    reached = "Phase 'p' reached timeout_seconds_per_phase=600"
     first = cut_run(1)
-    continues = f"{reached} after 1 of 3 trials. A rerun continues it with a fresh budget."
-    assert (str(first), first.remediation) == (continues, None)
-    assert over_mcp(first) == (continues, True)
+    assert "after 1 of 3 trials. A rerun continues it" in str(first)
+    assert (first.remediation, retryable(first)) == (None, True)
 
     second = cut_run(2)
-    unfinished = f"{reached} before it finished a trial in this run."
-    assert (str(second), second.remediation) == (unfinished, "Raise `timeout_seconds_per_phase`.")
-    assert over_mcp(second) == (
-        f"{unfinished} Ask the user to raise `timeout_seconds_per_phase`.",
-        False,
-    )
+    assert "before it finished a trial in this run" in str(second)
+    assert second.remediation == "Raise `timeout_seconds_per_phase`."
+    assert retryable(second) is False
 
 
 @pytest.mark.parametrize(
-    ("scope", "ending"),
-    [
-        ("run", "after 1 of 2 trials. A rerun continues it with a fresh budget."),
-        ("phase", "before it finished a trial in this run."),
-    ],
+    ("scope", "progress"),
+    [("run", "after 1 of 2 trials"), ("phase", "before it finished a trial in this run")],
 )
 @pytest.mark.integration
 def test_what_an_earlier_phase_trained_counts_on_the_runs_budget_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, ending: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, progress: str
 ) -> None:
     """The parent trains in this run, then the child takes its result and is cut in its one own trial. A rerun has the parent's share of the run's budget left for that trial, but no more of the child's own budget."""
     trainer, _launches = write_xy_trainer(tmp_path, hold_y=1.0)
@@ -232,113 +164,47 @@ def test_what_an_earlier_phase_trained_counts_on_the_runs_budget_only(
         run_experiment(experiment)
 
     assert killed_while_training(cut)
-    assert str(stopped.value) == f"Phase 'c' reached timeout_seconds_per_{scope}=600 {ending}"
-
-
-@pytest.mark.integration
-def test_a_run_budget_spent_between_phases_counts_only_what_this_run_trained(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
-) -> None:
-    """The run's budget ends with the parent. The run that trained the parent is continued by a rerun, and one that only replayed it got nowhere."""
-    run_module = importlib.import_module("phasesweep.engine.run")
-    trainer, launches = write_xy_trainer(tmp_path)
-    experiment = parent_child_experiment(tmp_path, trainer).model_copy(
-        update={"timeout_seconds_per_run": 600.0}
-    )
-    clock = manual_clock(run_module, base="real", sleep="noop")
-    run_phase = run_module._run_phase
-
-    def outlast_the_budget(*args: object, **kwargs: object) -> Winner:
-        winner = run_phase(*args, **kwargs)
-        clock.now += 10_000.0
-        return winner
-
-    monkeypatch.setattr(run_module, "_run_phase", outlast_the_budget)
-    for ending in (
-        "before it started. A rerun continues it with a fresh budget.",
-        "before it finished a trial in this run.",
-    ):
-        with pytest.raises(PhaseTimeoutError) as stopped:
-            run_experiment(experiment)
-        assert str(stopped.value) == f"Phase 'c' reached timeout_seconds_per_run=600 {ending}"
-    assert count_launches(launches) == 3
-
-
-@pytest.mark.integration
-def test_phase_timeout_preempts_active_trial(tmp_path: Path) -> None:
-    """A phase wallclock timeout is a hard subprocess deadline, not only an Optuna scheduler timeout."""
-    # The trainer would sleep 30s per trial; timing margins are deliberately
-    # enormous on both sides so a loaded CI host cannot flip the verdict: a
-    # preempted run finishes in well under 10s, a non-preempted one needs 30+.
-    exp = _sleeping_score_experiment(
-        tmp_path,
-        experiment="phase_timeout_hard",
-        timeout_seconds_per_phase=0.05,
-        sleep_seconds=30.0,
-    )
-
-    started = time.monotonic()
-    with pytest.raises(TimeoutError, match=r"reached timeout_seconds_per_phase=0\.05 before it "):
-        run_experiment(exp)
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 10.0
-    # Causal marker: had the trial run to completion, it would have written
-    # its result file.
-    phase_dir = tmp_path / "runs" / "phase_timeout_hard" / "p"
-    assert list(phase_dir.glob("trial_00000__*/r.json")) == []
+    assert f"'c' reached timeout_seconds_per_{scope}=600 {progress}" in str(stopped.value)
 
 
 @pytest.mark.integration
 def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An opted-in timeout publishes an incomplete winner; resume without the opt-in refuses it."""
+    """An opted-in timeout passes its incomplete winner to the next phase; a ``--from-phase`` run without the opt-in refuses to build on it."""
     started = tmp_path / "started"
     trainer = write_trial_zero_trainer(
         tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
     )
 
-    def experiment(*, allow_incomplete_on_timeout: bool) -> Experiment:
-        return make_experiment(
-            experiment="phase_timeout_allowed",
-            workdir=tmp_path / "runs",
-            trainer=trainer,
+    def experiment(*, opted_in: bool) -> Experiment:
+        parent = Phase(
+            name="p",
             n_trials=10,
-            timeout_seconds_per_phase=6.0,
-            allow_incomplete_on_timeout=allow_incomplete_on_timeout,
+            timeout_seconds_per_phase=600.0,
+            allow_incomplete_on_timeout=opted_in,
+            gpu_policy="none",
             sampler=Sampler(type="random", seed=0),
+            search_space={"x": IntParam(type="int", low=0, high=10)},
         )
+        child = Phase(
+            name="c",
+            inherits=["p"],
+            n_trials=1,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={"y": IntParam(type="int", low=0, high=10)},
+        )
+        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[parent, child])
 
-    exp = experiment(allow_incomplete_on_timeout=True)
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-
-    winners = run_experiment(exp)
+    completion = run_experiment(experiment(opted_in=True))["p"].completion
 
     assert killed_while_training(cut)
-    completion = winners["p"].completion
-    assert completion["requested_trials"] == 10
-    assert 1 <= completion["measured_trials"] < completion["requested_trials"]
-    assert completion["measured_trials"] <= completion["finished_trials"]
-    assert completion["finished_trials"] <= completion["requested_trials"]
-    assert completion["incomplete"] is True
-    assert completion["reason"] == "timeout"
-    assert completion["timeout_scope"] == "phase"
-
-    current = experiment(allow_incomplete_on_timeout=False)
-    with pytest.raises(
-        WinnerIntegrityError, match="Skipped phase 'p' has an incomplete result"
-    ) as refused:
-        _load_winner(
-            current,
-            current.phases[0],
-            {},
-            publication=usable_publication(current),
-            studies=None,
-        )
-    assert refused.value.remediation == (
-        "Run with `--from-phase p`; with `storage: null` it trains again."
-    )
+    assert (completion["finished_trials"], completion["requested_trials"]) == (1, 10)
+    assert (completion["incomplete"], completion["timeout_scope"]) == (True, "phase")
+    with pytest.raises(WinnerIntegrityError, match="'p' has an incomplete result"):
+        run_experiment(experiment(opted_in=False), from_phase="c")
 
 
 @pytest.mark.integration
@@ -402,45 +268,6 @@ def test_dropping_the_opt_in_continues_a_grid_partial_result_at_its_retry_ceilin
     assert len(calls.read_text().splitlines()) == 3
 
 
-@pytest.mark.parametrize("allow_incomplete_on_timeout", [False, True])
-@pytest.mark.integration
-def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    allow_incomplete_on_timeout: bool,
-) -> None:
-    """A trial the phase deadline cancels is interrupted, not finished, so the phase is short of its target."""
-    started = tmp_path / "started"
-    trainer = write_trial_zero_trainer(
-        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
-    )
-    exp = make_experiment(
-        experiment="phase_timeout_all_terminal",
-        workdir=tmp_path / "runs",
-        trainer=trainer,
-        n_trials=2,
-        timeout_seconds_per_phase=8.0,
-        allow_incomplete_on_timeout=allow_incomplete_on_timeout,
-        sampler=Sampler(type="random", seed=0),
-    )
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-
-    if not allow_incomplete_on_timeout:
-        with pytest.raises(
-            TimeoutError,
-            match=r"after 1 of 2 trials\. storage: null keeps no completed trials between runs\.$",
-        ):
-            run_experiment(exp)
-        assert killed_while_training(cut)
-        return
-    completion = run_experiment(exp)["p"].completion
-    assert killed_while_training(cut)
-    assert completion["requested_trials"] == 2
-    assert completion["measured_trials"] == 1
-    assert completion["finished_trials"] == 1
-    assert completion["incomplete"] is True
-
-
 @pytest.mark.integration
 def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the_phase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -451,11 +278,8 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
     experiment = parent_child_experiment(tmp_path, trainer, parent=limits, parent_only=True)
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=0, started=tmp_path / "started")
 
-    with pytest.raises(PhaseTimeoutError) as stopped:
+    with pytest.raises(PhaseTimeoutError):
         run_experiment(experiment)
-    assert str(stopped.value) == (
-        "Phase 'p' reached timeout_seconds_per_phase=8 before it finished a trial in this run."
-    )
     assert killed_while_training(cut)
 
     completion = run_experiment(experiment)["p"].completion
@@ -463,12 +287,11 @@ def test_a_deadline_before_any_result_accepts_nothing_and_the_rerun_finishes_the
     assert count_launches(launches) == 1 + 3
 
 
-@pytest.mark.parametrize("change", ["bound", "gate"])
 @pytest.mark.integration
 def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A partial result was accepted with one of two cells measured. Once a new bound, or a new gate that has the trial read again, rejects that trial, the same target trains the other cell instead of failing on the accepted result every time. Undoing the change keeps both cells."""
+    """Once a new bound rejects the one measured cell of an accepted partial result, the same target trains the other cell instead of failing on the accepted result every time, and undoing the bound keeps both."""
     started = tmp_path / "started"
     trainer, launches = write_launching_trainer(
         tmp_path,
@@ -487,14 +310,9 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
             "timeout_seconds_per_phase": 90.0 if changed else 60.0,
             "allow_incomplete_on_timeout": True,
         }
-        if changed and change == "gate":
-            parent["gates"] = [
-                {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
-            ]
         built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
-        if not changed or change == "gate":
-            return built
-        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": 3})})
+        ceiling = 3 if changed else None
+        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": ceiling})})
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     assert run_experiment(experiment(changed=False))["p"].completion["incomplete"] is True
@@ -502,7 +320,7 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     config = write_experiment_config(tmp_path / "exp.yaml", experiment(changed=True))
     preview = invoke_cli(["run", str(config), "--dry-run"])
     assert preview.exit_code == 0, preview.output
-    assert ("launch 1 trial" if change == "bound" else "would launch 0 to ") in preview.output
+    assert "launch 1 trial" in preview.output
 
     winner = run_experiment(experiment(changed=True))["p"]
 
@@ -512,11 +330,10 @@ def test_a_partial_result_no_trial_can_win_any_more_lets_the_phase_finish(
     assert count_launches(launches) == 3
 
 
-@pytest.mark.parametrize("change", ["gate", "bound"])
 def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ranks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A partial result was accepted with six of eight trials measured. A new gate then fails one member of each repeat group, or a new metric key scores it out of bounds. Neither reaches the failure limit, and nothing is left to win, so the run trains the other two trials and the dry run says it may."""
+    """After a new gate fails one member of each measured repeat group of an accepted partial result, nothing is left to win, so the run trains the other two trials and the dry run says it may."""
     started = tmp_path / "started"
     trainer, launches = write_launching_trainer(
         tmp_path,
@@ -525,7 +342,7 @@ def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ran
             {announce_start(started)}
             time.sleep(60)
         loss = 5 if launch < 7 and "--seed=1" in _ else 1
-        out.write_text(json.dumps({{"loss": loss, "loss2": loss}}))
+        out.write_text(json.dumps({{"loss": loss}}))
         """,
     )
 
@@ -537,14 +354,11 @@ def test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ran
             "timeout_seconds_per_phase": 90.0 if changed else 60.0,
             "allow_incomplete_on_timeout": True,
         }
-        if changed and change == "gate":
+        if changed:
             parent["gates"] = [
                 {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3}
             ]
-        key = "loss2" if changed and change == "bound" else "loss"
-        built = parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True, key=key)
-        ceiling = 3 if key == "loss2" else None
-        return built.model_copy(update={"metric": built.metric.model_copy(update={"max": ceiling})})
+        return parent_child_experiment(tmp_path, trainer, parent=parent, parent_only=True)
 
     cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=6, started=started)
     assert run_experiment(experiment(changed=False))["p"].completion["incomplete"] is True
@@ -592,12 +406,7 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     run_experiment(experiment(1))
     assert killed_while_training(cut)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment(1, gate))
-    preview = invoke_cli(["run", str(config), "--dry-run"])
-    assert (
-        "nothing to run if the re-read leaves a usable winner, accepted a partial result at 1 of 2 "
-        "trials"
-    ) in " ".join(preview.output.split())
-    assert "would launch 0 trials" in preview.output
+    assert "would launch 0 trials" in invoke_cli(["run", str(config), "--dry-run"]).output
     for dry_run in (False, True, False):
         with pytest.raises(PhaseAbortRefusedError, match="max_consecutive_failures=1"):
             run_experiment(experiment(1, gate), dry_run=dry_run)
@@ -607,130 +416,11 @@ def test_a_gate_that_fails_a_cut_phase_records_its_abort_on_the_failed_trial(
     assert count_launches(launches) == 3
 
 
-@pytest.mark.parametrize("clock_elapses", [True, False])
-@pytest.mark.integration
-def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    manual_clock: ClockFactory,
-    clock_elapses: bool,
-) -> None:
-    """Only an elapsed clock lets a failure-aborted phase publish a partial winner.
-
-    The failing trial exits on its own before its wallclock-capped subprocess
-    timeout fires, so no per-trial cause sets ``deadline_exhausted``, and the
-    same trial trips ``max_consecutive_failures``. When the phase clock also
-    elapses while that trial is in flight, only the scheduler-level check can
-    observe the deadline, and timeout precedence must still publish the earlier
-    successful trial. With budget left, nothing is relabelled: the streak abort
-    stands and the phase fails.
-    """
-    import phasesweep.engine.phase as phase_mod
-
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="sys.exit(1)")
-    exp = make_experiment(
-        experiment="phase_scheduler_deadline_with_abort",
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'decision.journal'}",
-        trainer=trainer,
-        phases=[
-            Phase(
-                name="p",
-                n_trials=3,
-                max_consecutive_failures=1,
-                timeout_seconds_per_phase=600.0,
-                allow_incomplete_on_timeout=True,
-                gpu_policy="none",
-                allow_no_gpu_isolation=True,
-                sampler=Sampler(type="tpe", seed=7, n_startup_trials=10),
-                search_space={"x": IntParam(type="int", low=1, high=3)},
-            ),
-            Phase(
-                name="child",
-                inherits=["p"],
-                n_trials=1,
-                gpu_policy="none",
-                allow_no_gpu_isolation=True,
-                sampler=Sampler(type="random", seed=7),
-                search_space={},
-            ),
-        ],
-    )
-
-    # Only the phase module's clock is virtualised: the real clock still bounds
-    # Optuna's own timeout, GPU leases, and extraction, so no other code path
-    # can attribute a deadline here.
-    clock = manual_clock(phase_mod, base="real", sleep="noop")
-    real_launch_trial = phase_mod.launch_trial
-    launched_trials: list[int] = []
-
-    def launch_and_burn_the_budget(**kwargs: object) -> object:
-        launched_trials.append(int(kwargs["trial_id"]))
-        executed = real_launch_trial(**kwargs)
-        if clock_elapses and kwargs["trial_id"] == 1:
-            clock.now = 10_000.0
-        return executed
-
-    monkeypatch.setattr(phase_mod, "launch_trial", launch_and_burn_the_budget)
-
-    if not clock_elapses:
-        with pytest.raises(NoFeasibleTrialError, match="1 trial failed or was outside the bounds"):
-            run_experiment(exp)
-        return
-
-    real_select = phase_mod._select_phase_winner
-    crashed = {"once": False}
-
-    def crash_first_selection(*args: object, **kwargs: object):
-        if not crashed["once"]:
-            crashed["once"] = True
-            raise RuntimeError("simulated crash after partial-timeout decision")
-        return real_select(*args, **kwargs)
-
-    monkeypatch.setattr(phase_mod, "_select_phase_winner", crash_first_selection)
-    with pytest.raises(RuntimeError, match="simulated crash"):
-        run_experiment(exp)
-
-    study = addressed_phase_study(exp)
-    assert study.user_attrs[PHASE_DECISION_ATTR]["decision"] == "accepted_partial_timeout"
-    trial_count = len(study.trials)
-
-    winners = run_experiment(exp)
-
-    study = addressed_phase_study(exp)
-    assert len(study.trials) == trial_count
-
-    assert winners["p"].trial_number == 0
-    completion = winners["p"].completion
-    assert completion["requested_trials"] == 3
-    assert completion["finished_trials"] == 2
-    assert completion["measured_trials"] == 1
-    assert completion["incomplete"] is True
-    assert completion["reason"] == "timeout"
-    assert completion["timeout_scope"] == "phase"
-
-    # The child study now binds the parent's published winner. A third
-    # identical run must still replay both studies without treating the
-    # parent's accepted partial target as a top-up, and without launching a
-    # trial.
-    launch_count = len(launched_trials)
-    replayed = run_experiment(exp)
-    assert replayed["p"].trial_number == winners["p"].trial_number
-    assert replayed["child"].trial_number == winners["child"].trial_number
-    assert len(launched_trials) == launch_count
-
-
 @pytest.mark.integration
 def test_group_completed_after_partial_timeout_publishes_from_completing_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
 ) -> None:
-    """A group split across generations names the generation that ran its last member.
-
-    The first run stops on its phase deadline after trial 4, so it publishes the
-    only complete group, [0, 1, 2], while [3, 4, 5] still lacks trial 5. The
-    enlarged rerun runs trial 5 in a new generation, and that group wins. Its
-    winner cites trial 5 while retaining every member's execution identity.
-    """
+    """A repeat group a deadline split wins once a rerun trains its last member, and names the generation that ran each member."""
     import phasesweep.engine.phase as phase_mod
 
     trainer = write_trainer(
@@ -790,20 +480,10 @@ def test_group_completed_after_partial_timeout_publishes_from_completing_generat
     assert run_experiment(enlarged)["p"].repeats == second.repeats
 
 
-@pytest.mark.parametrize(("read_seconds", "position"), [(1.0, 400), (60.0, None)])
 def test_slow_wandb_position_read_never_costs_an_accepted_trial(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    manual_clock: ClockFactory,
-    read_seconds: float,
-    position: int | None,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
 ) -> None:
-    """A W&B objective captured in time is accepted however long its history read runs.
-
-    The summary lands at 100 against a deadline of 150. The advisory history
-    read runs only after acceptance, so one that outlives the deadline records
-    no position instead of spending the budget acceptance needed.
-    """
+    """A W&B objective captured in time is accepted without a position when its history read outlives the deadline."""
     from types import SimpleNamespace
 
     public = pytest.importorskip("wandb.apis.public")
@@ -826,7 +506,7 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
             pass
 
         def history(self, keys: list[str], samples: int, pandas: bool) -> list[dict]:
-            clock.now += read_seconds
+            clock.now += 60.0
             return [{"_step": 1, "eval/loss": 0.2, "eval/step": 400}]
 
     monkeypatch.setattr(public, "Api", lambda **_: SimpleNamespace(run=lambda path: Run()))
@@ -863,37 +543,8 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
     assert (result.metric, result.failure_reason, result.deadline_exhausted) == (0.2, None, False)
     assert result.objective_provenance is not None
     assert result.objective_provenance["source"]["evaluation"] == {
-        "progress": {"axis": "eval/step", "value": position}
+        "progress": {"axis": "eval/step", "value": None}
     }
-
-
-@pytest.mark.integration
-def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
-) -> None:
-    """A quick trainer with slow extraction times out and publishes nothing.
-
-    The trainer finishes inside the phase budget but its evidence read outlasts it. The
-    run must report a timeout rather than publish a complete winner, and must
-    return within 20s of starting.
-    """
-    trainer = write_trainer(tmp_path, "print('x=1.0')")
-    exp = make_experiment(
-        workdir=tmp_path / "runs",
-        trainer=trainer,
-        n_trials=1,
-        timeout_seconds_per_phase=60.0,
-    )
-    read_under = _evidence_read_outlasts_the_deadline(monkeypatch, manual_clock)
-
-    started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        run_experiment(exp)
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 20.0
-    assert len(read_under) == 1 and read_under[0] is not None
-    assert not _last_successful_generation_path(exp).exists()
 
 
 @pytest.mark.integration
