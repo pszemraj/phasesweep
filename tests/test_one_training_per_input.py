@@ -486,6 +486,26 @@ def test_a_search_of_part_of_its_values_takes_those_another_phase_trained(
 
 
 @pytest.mark.integration
+def test_tpe_uses_the_same_draw_after_taking_finished_trials(tmp_path: Path) -> None:
+    """The first two borrowed measurements steer TPE to the third finished input."""
+    _trainer(tmp_path)
+    grid = _p(20, 24, 29)
+    search: JsonObject = {
+        "name": "q",
+        "sampler": {"type": "tpe", "seed": 0, "n_startup_trials": 1},
+        "search_space": {"x": {"type": "int", "low": 0, "high": 30}},
+        "n_trials": 3,
+    }
+    experiment = _experiment(tmp_path, Step([grid, search], 3))
+    experiment = experiment.model_copy(update={"metric": json_key_metric("loss", "maximize")})
+
+    run_experiment(experiment)
+
+    assert [row.params["x"] for row in phase_trials(experiment, "q")] == [20, 24, 29]
+    assert len(_launched(tmp_path)) == 3
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("repeated", [False, True])
 def test_a_kept_draw_takes_another_phases_measurement_after_a_crash(
     tmp_path: Path, repeated: bool

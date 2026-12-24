@@ -1060,6 +1060,10 @@ def walk(
             if standing is None or retired or not _same_search(mirror, origin):
                 abort, continued = None, True
         if asked is not None:
+            # Completing the proposal directly skips TPE's after_trial hook. Keep the
+            # feasibility information the live study receives with the adopted row.
+            for key, attr in row.system_attrs.items():
+                mirror._storage.set_trial_system_attr(asked._trial_id, key, attr)
             _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
             mirror.add_trial(row)
