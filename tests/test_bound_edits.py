@@ -366,7 +366,9 @@ def test_a_phase_whose_best_trial_only_breaks_a_constraint_names_that_constraint
     tmp_path: Path,
 ) -> None:
     """The best value is inside the metric bound, so naming that bound would send the reader to the wrong one."""
+    experiment = _experiment(tmp_path, memory_max=5, metric_max=2.0)
+    patient = experiment.phases[0].model_copy(update={"max_consecutive_failures": 9})
     with pytest.raises(NoFeasibleTrialError) as refused:
-        run_experiment(_experiment(tmp_path, memory_max=5, limit=4, max=2.0))
+        run_experiment(experiment.model_copy(update={"phases": [patient]}))
 
     assert "(best trial 1: constraint 'memory'=30.0 > max=5.0)" in str(refused.value)

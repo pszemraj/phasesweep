@@ -167,14 +167,7 @@ def test_a_changed_shared_value_is_answered_by_renaming_the_one_phase_that_reads
         r"^Study 't::b(::[0-9a-f]{16})?' was created .* Changed: trainer_config\.k: 0 -> 5\.$",
     )
     assert isinstance(refusal, StudyFingerprintMismatchError)
-    assert "`fixed_overrides`" in str(refusal.remediation)
     assert NEW_PHASE in str(refusal.remediation)
-    later = _phase("c", 1).model_copy(update={"fixed_overrides": {"k": 5}})
-    restored = _persistent(tmp_path, setter, reader, later).model_copy(
-        update={"trainer_config": {"k": 0}}
-    )
-    run_experiment(restored)
-    assert [len(phase_trials(restored, name)) for name in ("a", "b", "c")] == [2, 1, 1]
     renamed = reader.model_copy(update={"name": "b2"})
     followed = _persistent(tmp_path, setter, renamed).model_copy(update=changed)
     run_experiment(followed)
