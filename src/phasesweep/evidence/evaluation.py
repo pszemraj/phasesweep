@@ -1532,8 +1532,13 @@ def _file_gate(
             return GateResult(gate.type, False, f"{gate.path} is not a {kind}")
         walk = walk_directory(path) if directory else None
         size = info.st_size if walk is None else walk.size
-        if is_captured_stream(gate.path):
-            size = sum(log.stat().st_size for log in _captured_logs(ctx, gate.path))
+        # What an attempt that crashed or was stopped printed is output the trial has, and no
+        # fault of the attempt that is read.
+        total = (
+            sum(log.stat().st_size for log in _captured_logs(ctx, gate.path))
+            if is_captured_stream(gate.path)
+            else size
+        )
         if not retained:
             _require_before_next_launch(
                 ctx.next_launch,
@@ -1555,9 +1560,10 @@ def _file_gate(
         if digest == gate.sha256:
             return GateResult(gate.type, True, f"{gate.path} sha256 matched")
         return GateResult(gate.type, False, f"{gate.path} sha256 {digest} != {gate.sha256}")
-    return _bounds_result(
-        gate.type, f"{gate.path} {kind} size", size, gate.min_bytes, gate.max_bytes
-    )
+    label = f"{gate.path} {kind} size"
+    enough = _bounds_result(gate.type, label, total, gate.min_bytes, None)
+    small = _bounds_result(gate.type, label, size, None, gate.max_bytes)
+    return small if enough.passed else enough
 
 
 def _json_gate(

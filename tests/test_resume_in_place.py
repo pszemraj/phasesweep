@@ -208,7 +208,7 @@ def test_log_regex_joins_only_the_logs_of_attempts_that_ran_the_same_code(
 
 
 def test_json_and_size_readers_take_the_stream_an_earlier_attempt_printed(tmp_path: Path) -> None:
-    """The JSON document on stdout is the newest attempt's that printed one, and a size gate measures every attempt's log."""
+    """The JSON document on stdout is the newest attempt's that printed one, and a size gate asks for a minimum over every attempt's log."""
     ctx = _attempts_context(tmp_path, ['{"loss": 0.4}\n', '{"loss": 0.2}\n', ""])
     extractor = JsonExtractor(type="json", path="stdout.log", key="loss")
     provenance: dict = {}
@@ -216,6 +216,23 @@ def test_json_and_size_readers_take_the_stream_an_earlier_attempt_printed(tmp_pa
     assert provenance["source"]["attempt_id"] == "a1"
     gate = ArtifactSizeGate(type="artifact_size", source="file", path="stdout.log", min_bytes=28)
     assert [result.passed for result in evaluate_gates(ctx, [gate])] == [True]
+
+
+@pytest.mark.parametrize(
+    ("own", "bounds", "passed"),
+    [
+        ("", {"max_bytes": 0}, True),
+        ("warning", {"max_bytes": 0}, False),
+        ("warning", {"min_bytes": 10, "max_bytes": 10}, True),
+    ],
+)
+def test_a_size_limit_judges_the_last_attempts_stream_alone(
+    tmp_path: Path, own: str, bounds: dict[str, int], passed: bool
+) -> None:
+    """The traceback of an attempt that crashed counts toward ``min_bytes`` and not against ``max_bytes``, also in one gate."""
+    ctx = _attempts_context(tmp_path, ["Traceback: out of memory", own])
+    gate = ArtifactSizeGate(type="artifact_size", source="file", path="stdout.log", **bounds)
+    assert [result.passed for result in evaluate_gates(ctx, [gate])] == [passed]
 
 
 def _attempts_context(tmp_path: Path, logs: list[str]) -> TrialContext:
