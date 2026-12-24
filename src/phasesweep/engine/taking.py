@@ -187,13 +187,16 @@ def lend(
         )
     if not matches:
         return Lending(left_out=left_out)
-    # A finished trainer runs again only when a raised ``n_trials`` asks for it, so its newest
-    # result goes before the ones it replaced.
-    newest = {attempt.trained.key: attempt for attempt, _, _ in matches}
+    # Keep a moved search's own measurements together, including the ones it took.
+    # Only a retry within that search can replace one of those measurements.
+    newest = {
+        (attempt.trained.key, continued_from): attempt for attempt, _, continued_from in matches
+    }
     matches.sort(
         key=lambda match: (
             _attempt_id(match[0].owner.trial) not in first,
-            match[0] is not newest[match[0].trained.key],
+            match[2] is None,
+            match[0] is not newest[match[0].trained.key, match[2]],
         )
     )
     readings = _readings(pool.studies, {_attempt_id(match[0].owner.trial) for match in matches})

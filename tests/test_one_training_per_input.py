@@ -961,6 +961,39 @@ def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(
 
 
 @pytest.mark.integration
+def test_a_renamed_borrower_keeps_its_measurements_when_another_phase_retries(
+    tmp_path: Path,
+) -> None:
+    """A later search can improve a borrowed input without changing the borrower's winner."""
+    _, log = write_launching_trainer(
+        tmp_path,
+        """
+        if launch > 2:
+            (out.parent / "ok.txt").touch()
+        out.write_text(json.dumps({"loss": 10 if launch <= 2 else 5 if launch <= 4 else -100}))
+        """,
+    )
+    producer = _grid("p", "x", 1, 2, seeds=[1, 2], sampler={"type": "random", "seed": 0})
+    borrower: JsonObject = {**producer, "name": "borrower"}
+    later: JsonObject = {
+        **producer,
+        "name": "later",
+        "gates": [{"type": "required_file", "path": "ok.txt"}],
+    }
+    phases = [producer, borrower, later]
+    for target in (4, 5, 6):
+        later["n_trials"] = target
+        winners = run_experiment(_experiment(tmp_path, Step(phases, 4 if target == 4 else 1)))
+    assert winners["borrower"].metric == 5
+    assert winners["later"].metric == -100
+
+    borrower["name"] = "renamed"
+    after = run_experiment(_experiment(tmp_path, Step(phases, 0)))
+    assert after["renamed"].attempt_id == winners["borrower"].attempt_id
+    assert len(log.read_text().splitlines()) == 6
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("partial", [False, True])
 def test_a_repeat_retry_keeps_its_borrowed_predecessor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
