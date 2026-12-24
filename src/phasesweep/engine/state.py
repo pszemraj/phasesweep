@@ -282,10 +282,6 @@ FAILURE_REASON_ATTR = "phasesweep_failure_reason"
 # (:func:`phasesweep.engine.trial_dirs._rerun_directory_sources`), where nothing predates the
 # attempt, so the same verdict cannot recur.
 LEFT_NOTHING_TO_SCORE_ATTR = "phasesweep_left_nothing_to_score"
-# ``True`` on an interrupted trial whose trainer finished but whose tracker never answered for
-# its result, so a reading that needs no answer scores it. The exit code cannot say so, since a
-# trainer that a signal stopped can save and exit 0 too.
-FINISHED_UNREAD_ATTR = "phasesweep_finished_unread"
 # ``True`` on a measured trial whose value evidence includes a file an earlier attempt of the
 # trial wrote and the measured attempt did not rewrite; its reason line says so.
 EARLIER_ATTEMPT_RESULT_ATTR = "phasesweep_earlier_attempt_result"
@@ -627,10 +623,7 @@ def _trainer_seconds(trial: FrozenTrial) -> float | None:
     if (
         trial.state.name not in {"COMPLETE", "FAIL"}
         or outcome is None
-        or (
-            outcome.outcome not in _REREAD_OUTCOMES
-            and trial.user_attrs.get(FINISHED_UNREAD_ATTR) is not True
-        )
+        or outcome.outcome not in _REREAD_OUTCOMES
     ):
         return None
     return _completed_trainer_duration(trial, None, rechecking_evidence=True)

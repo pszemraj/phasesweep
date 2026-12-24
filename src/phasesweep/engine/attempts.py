@@ -39,7 +39,6 @@ from phasesweep.engine.state import (
     CLEANUP_RECOVERED_TRIALS_ATTR,
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
-    FINISHED_UNREAD_ATTR,
     GATES_ATTR,
     GENERATION_ID_ATTR,
     LOST_RUN_REASON_PREFIX,
@@ -1389,22 +1388,6 @@ def lost_mlflow_run(
     return f"{LOST_RUN_REASON_PREFIX}{gone[0]}, which no longer exists" if gone else None
 
 
-def _names_tracker_of(current: Experiment, producing: Experiment, gates: list[Gate]) -> bool:
-    """Say whether a later run of the current config can get the answer a finished trial's tracker owes.
-
-    :param Experiment current: This invocation's configuration.
-    :param Experiment producing: The configuration that launched the trial.
-    :param list[Gate] gates: Its phase's gates there.
-    :return bool: Whether the current config still names a tracker the producing one reads.
-    """
-    from phasesweep.evidence.models import compile_wandb_query
-
-    wandb = compile_wandb_query(producing, gates) is not None and any(
-        compile_wandb_query(current, phase.gates) is not None for phase in current.phases
-    )
-    return wandb or (producing.mlflow is not None and current.mlflow is not None)
-
-
 def _recover_completed_trial(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
@@ -1416,8 +1399,7 @@ def _recover_completed_trial(
 ) -> bool:
     """Settle a stale trial whose trainer finished, from its evidence read under its producing config.
 
-    A result that went with its MLflow run, or whose tracker neither answered nor is named by the
-    current config, is interrupted, so its configuration trains again where no other reader scores it.
+    A result that went with its MLflow run is interrupted, so its configuration trains again.
 
     :param optuna.Study study: Owning study whose trial is still RUNNING.
     :param optuna.trial.FrozenTrial trial: Stale trial with retained trainer evidence.
@@ -1491,7 +1473,6 @@ def _recover_completed_trial(
         )
     result = TrialResult(None, {}, 0, finished.trainer_duration)
     verdict: ResultVerdict | None = None
-    unread = False
     try:
         result = read_finished_attempt(
             history,
@@ -1514,11 +1495,6 @@ def _recover_completed_trial(
                 gates=phase.gates,
                 current=current,
             )
-            if lost is None and not _names_tracker_of(current, experiment, phase.gates):
-                # Waiting would refuse every run of this config. Its own readers score the finished
-                # training without a launch, and the config that names the tracker runs it again.
-                lost = result.failure_reason
-                unread = True
             if lost is not None:
                 verdict = ResultVerdict("interrupted", None, lost)
     except TrackingTargetUnavailableError as exc:
@@ -1541,8 +1517,6 @@ def _recover_completed_trial(
     try:
         for key, value in record_trial_result(active_trial.user_attrs, result).items():
             active_trial.set_user_attr(key, value)
-        if unread:
-            active_trial.set_user_attr(FINISHED_UNREAD_ATTR, True)
         _record_stale_trial_outcome(
             study,
             trial,

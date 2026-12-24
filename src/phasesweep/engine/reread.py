@@ -272,7 +272,7 @@ class _Candidate(NamedTuple):
     owner: ProducingAttempt
     #: Draw position in the study that launched it.
     position: int
-    #: Whether its trainer ended by itself; otherwise it was interrupted.
+    #: Whether it finished with a success or failure; otherwise it was interrupted.
     terminal: bool
     #: Physical opener of an adaptive draw, shared by its reruns.
     draw: str | None
@@ -691,7 +691,7 @@ def kept_attempts(
             _Candidate(
                 owner,
                 positions[name][owner.trial.number],
-                outcome.outcome != "interrupted" or _trainer_seconds(owner.trial) is not None,
+                outcome.outcome != "interrupted",
                 draws.get(attempt_id),
                 kept,
                 measurements.get(attempt_id, ()),
