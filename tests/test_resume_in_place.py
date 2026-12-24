@@ -524,6 +524,47 @@ run_experiment(load_experiment(sys.argv[1]))
     assert (tmp_path / "launches.txt").read_text() == "launch\n"
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize(("crashed", "start"), [(False, 0), (True, 2)], ids=["refused", "crashed"])
+def test_the_retry_of_a_fixed_trainer_starts_over_only_where_the_trainer_finished(
+    tmp_path: Path, crashed: bool, start: int
+) -> None:
+    """The script is fixed and ``n_trials`` raised. The retry of a trainer that finished with a NaN trains from step 0 in a fresh directory, because its last checkpoint has no steps left; one that crashed continues its checkpoint."""
+    bug = tmp_path / "bug"
+    bug.touch()
+    body = f"""
+import json, os, sys
+from pathlib import Path
+trial, broken = Path(os.environ["PHASESWEEP_TRIAL_DIR"]), Path({str(bug)!r}).exists()
+saved = trial / "ckpt.json"
+start, loss = json.loads(saved.read_text()) if saved.exists() else (0, None)
+for step in range(start, 4):
+    if broken and {crashed} and step == 2:
+        sys.exit(1)
+    loss = float("nan") if broken else float(start)
+    saved.write_text(json.dumps([step + 1, loss]))
+(trial / "r.json").write_text(json.dumps({{"loss": loss}}))
+"""
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_trainer(tmp_path / "trainer.py", body),
+        metric=_JSON_METRIC,
+        n_trials=1,
+        search_space={},
+    )
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment)
+    bug.unlink()
+
+    raised = experiment.phases[0].model_copy(update={"n_trials": 2})
+    winner = run_experiment(experiment.model_copy(update={"phases": [raised]}))["p"]
+
+    assert winner.metric == start
+    first, retry = phase_trials(experiment)
+    same = first.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
+    assert same is crashed
+
+
 _CHECKPOINTING = """
     for step in range(5):
         (trial / "ckpt.txt").write_text(str(step + 1))

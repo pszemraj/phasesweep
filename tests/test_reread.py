@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -26,10 +25,10 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _PositionCmaEsSampler
 from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    FAILURE_REASON_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     TRIAL_DIR_ATTR,
     _trial_attempt_dir,
@@ -39,14 +38,12 @@ from phasesweep.evidence.models import (
     JsonEnvelopeExtractor,
     JsonScalarBoundGate,
     LogRegexExtractor,
-    Sha256Gate,
     WandbExtractor,
 )
 from phasesweep.evidence.wandb import WandbRunMissingError
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     addressed_phase_study,
-    invoke_cli,
     write_experiment_config,
     write_launching_trainer,
     write_trainer,
@@ -341,11 +338,8 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("private", [False, True], ids=["shared-json", "private-stdout"])
-def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
-    tmp_path: Path, private: bool
-) -> None:
-    """A retry in its trial's directory rewrote the shared file, so the value reads as the retry's. A stream each attempt keeps for itself still scores the first attempt. Either way the value is one trial and trains no more."""
+def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path: Path) -> None:
+    """A value whose trainer finished twice under a mistyped key is one trial once the key is corrected, scored from its first attempt, and trains no more."""
     trainer, launches = _counting_trainer(tmp_path)
     phase = _phases()[0]
     target = phase.n_trials + 1
@@ -354,33 +348,26 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(_experiment(tmp_path, trainer, _metric("typo"), phases=[planned]))
 
-    metric = (
-        Metric(extractor=LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>[0-9.]+)"))
-        if private
-        else _metric("loss")
-    )
-    corrected = _experiment(tmp_path, trainer, metric, phases=[retried])
+    corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[retried])
     run_experiment(corrected)
     trials = addressed_phase_study(corrected).get_trials()
-    first = trials[0]
     mistyped = _experiment(tmp_path, trainer, _metric("typo"), phases=[retried])
-    attempts = addressed_phase_study(mistyped).get_trials()
-    used = attempts[0] if private else attempts[-1]
-    assert first.user_attrs[ATTEMPT_ID_ATTR] == used.user_attrs[ATTEMPT_ID_ATTR]
+    first = addressed_phase_study(mistyped).get_trials()[0]
+    assert trials[0].user_attrs[ATTEMPT_ID_ATTR] == first.user_attrs[ATTEMPT_ID_ATTR]
     assert {trial.state for trial in trials} == {optuna.trial.TrialState.COMPLETE}
     assert len(trials) == phase.n_trials
 
     more = retried.model_copy(update={"n_trials": target + 1})
     for planned in (retried, more):
-        run_experiment(_experiment(tmp_path, trainer, metric, phases=[planned]))
+        run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[planned]))
     assert _launches(launches) == target
 
 
 @pytest.mark.integration
-def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
+def test_a_crashed_retry_leaves_the_finished_attempts_result_readable_after_a_prune(
     tmp_path: Path,
 ) -> None:
-    """A later retry's shared file is unavailable to a reread from a sibling study."""
+    """A mistyped key left every trainer's result unread, and the retry of the first value wrote another result before it crashed. The corrected key scores the attempt that finished, also after a prune, and trains nothing."""
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -400,65 +387,19 @@ def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
         """,
     )
     phase = _phases()[0]
-    older = _experiment(tmp_path, trainer, _metric("typo"))
-    sibling = _experiment(tmp_path, trainer, _metric("another-typo"))
     retried = _experiment(
         tmp_path, trainer, _metric("typo"), phases=[phase.model_copy(update={"n_trials": 4})]
     )
-    for planned in (older, sibling, retried):
+    for planned in (_experiment(tmp_path, trainer, _metric("typo")), retried):
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(planned)
+    prune_trial_directories(retried, planned=lambda plan: None, deleted=lambda path, size: None)
 
     corrected = _experiment(tmp_path, trainer, _metric("loss"))
-    assert run_experiment(corrected)["p"].metric == 2
+    assert run_experiment(corrected)["p"].metric == 1
     trials = addressed_phase_study(corrected).get_trials()
-    assert len(trials) == len(addressed_phase_study(sibling).get_trials()) == 3
-    assert trials[0].state == optuna.trial.TrialState.FAIL
-    assert "may come from a later attempt" in trials[0].user_attrs[FAILURE_REASON_ATTR]
+    assert [trial.value for trial in trials] == [1, 2, 3]
     assert _launches(launches) == 4
-
-
-@pytest.mark.integration
-def test_older_winner_warns_about_its_reused_checkpoint_directory(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A replayed winner whose directory a later attempt reused says that its checkpoint may hold a later model, in the run and on read."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import json, os
-        from pathlib import Path
-        directory = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
-        shared = directory / "best.ckpt"
-        value = 2 if shared.exists() else 1
-        shared.write_text(str(value))
-        (directory / "r.json").write_text(json.dumps({"loss": value}))
-        """,
-    )
-
-    def config(value: int) -> Experiment:
-        digest = hashlib.sha256(str(value).encode()).hexdigest()
-        gate = Sha256Gate(type="sha256", path="best.ckpt", sha256=digest)
-        phase = Phase(
-            name="p", gpu_policy="none", n_trials=value, sampler=Sampler(type="grid"), gates=[gate]
-        )
-        return _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-
-    original = config(1)
-    first = run_experiment(original)["p"]
-    later = run_experiment(config(2))["p"]
-    assert first.trial_dir == later.trial_dir and first.attempt_id != later.attempt_id
-    caplog.clear()
-
-    winner = run_experiment(original)["p"]
-
-    assert winner.metric == 1 and winner.attempt_id == first.attempt_id
-    warning = "was used again by a later attempt, so its checkpoint may hold a later model."
-    assert warning in caplog.text
-    path = write_experiment_config(tmp_path / "sweep.yaml", original)
-    for args in (["show-winners", str(path)], ["status", str(path), "--trials"]):
-        shown = invoke_cli(args, env={"COLUMNS": "300"})
-        assert warning in " ".join(shown.output.split())
 
 
 @pytest.mark.integration

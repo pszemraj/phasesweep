@@ -38,6 +38,7 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _required_trial_dir,
     _trainer_never_started,
+    _trainer_seconds,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
@@ -477,7 +478,7 @@ def _rerun_directory_sources(
     *,
     attempts: Mapping[str, ProducingAttempt] | None = None,
 ) -> Iterator[FrozenTrial]:
-    """Yield earlier attempts in the same directory back to its opener, stopping at one that left nothing to score.
+    """Yield earlier attempts in the same directory back to its opener, stopping at one whose trainer finished.
 
     :param Mapping[int, FrozenTrial] trials: The study's trials by number.
     :param FrozenTrial trial: A trial about to launch or one that recorded its directory.
@@ -486,7 +487,7 @@ def _rerun_directory_sources(
     :return Iterator[FrozenTrial]: Directory sources, from the most recent to the opener.
     """
     for index, current in enumerate(_rerun_chain(trials, trial, attempts=attempts)):
-        if index and current.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True:
+        if index and _finished_there(current):
             return
         try:
             recorded = _recorded_trial_dir(current)
@@ -497,6 +498,21 @@ def _rerun_directory_sources(
                 yield current
             if recorded.name == _own_directory_name(current):
                 return
+
+
+def _finished_there(source: FrozenTrial) -> bool:
+    """Say whether a rerun's source trained to the end in its directory, so its rerun opens a fresh one.
+
+    Its last checkpoint has no steps left, so a trainer that loaded it would repeat the result
+    that was refused, whatever was fixed since.
+
+    :param FrozenTrial source: A trial that a rerun names.
+    :return bool: Whether its trainer finished, interrupted for leaving nothing to score or not.
+    """
+    return (
+        source.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+        or _trainer_seconds(source) is not None
+    )
 
 
 def _own_directory_name(trial: FrozenTrial) -> str | None:
@@ -588,8 +604,8 @@ def _trial_dir_for_attempt(
         number = trial.user_attrs.get(RERUN_OF_ATTR)
         rerun_of = trials.get(number) if type(number) is int else None
         restart = (
-            "its trainer exited 0 there without the evidence the config reads"
-            if rerun_of is not None and rerun_of.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+            "its trainer finished there without a result that counts"
+            if rerun_of is not None and _finished_there(rerun_of)
             else None
         )
         return TrialDirectory(path, trial.number, attempt_id, restart)

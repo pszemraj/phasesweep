@@ -456,7 +456,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     assert kept[_directory(running).name] == "RUNNING"
     assert kept[_directory(owed).name] == "INTERRUPTED: its rerun continues here"
     assert kept[_directory(queued_source).name] == "WAITING: a queued rerun continues it"
-    assert kept[_directory(failed).name] == "FAIL: a retry or a corrected reading continues there"
+    assert kept[_directory(failed).name] == "FAIL: corrected settings can read its result"
     assert kept["trial_00098__orphan"] == "no trial in the ledger names it"
     assert kept["trial_00099__link"] == "a symlink, which prune never deletes"
 

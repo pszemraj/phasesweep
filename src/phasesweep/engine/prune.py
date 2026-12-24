@@ -11,7 +11,7 @@ directories are judged. Every rule here that says a directory is still needed is
 read from the ledger rather than from the current config's schedule, which an edit after the
 prune can change: an interrupted draw no finished row measured
 (:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
-(:func:`phasesweep.engine.state._unreplaced_attempts`), the directory a launch continues (:func:`phasesweep.engine.trial_dirs._rerun_directory_sources`), and
+(:func:`phasesweep.engine.state._unreplaced_attempts`), a refused result whose draw has no score, the directory a launch continues (:func:`phasesweep.engine.trial_dirs._rerun_directory_sources`), and
 the trial selection picks (:func:`phasesweep.engine.selection.rank_study`).
 
 A confirmed prune holds the experiment lock, copies the files a reading reads into the scoring
@@ -68,7 +68,12 @@ from phasesweep.engine.ledger import (
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
+from phasesweep.engine.optuna import (
+    _draw_positions,
+    _measured_draw_positions,
+    _trial_count_state,
+    _trial_run_state,
+)
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_record_path,
@@ -98,6 +103,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _recorded_trial_dir,
     _required_trial_dir,
+    _trainer_seconds,
     _unreplaced_attempts,
 )
 from phasesweep.engine.study_policy import (
@@ -337,11 +343,10 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
     :param optuna.trial.FrozenTrial trial: A row of a study of the phase.
     :param bool unmeasured: Whether it is interrupted and no finished row measured its draw
         (:func:`phasesweep.engine.study_policy._scheduled_reruns`), so its rerun uses that directory.
-    :param bool unreplaced: Whether no rerun names it and the study the next run reads has no score
-        for its attempt. Such a failure is continued in place by a raised target's or a sibling
-        reading's retry, or read there again by a corrected reading setting; a replaced one never
-        is, since only a cell's latest failure is retried and its retry continues in the same
-        directory, and a scored one has been read by the corrected settings already.
+    :param bool unreplaced: Whether the study the next run reads has no score for its attempt and
+        nothing replaced it: no rerun or, once its trainer finished, no score of its draw. A crash
+        is continued in place by the retry of its cell's latest failure. A finished trainer's result
+        is read there again by a corrected setting, also when a retry in a fresh directory failed.
     :return str | None: The reason its directory is kept, or ``None`` when the row is finished.
     """
     state = _trial_run_state(trial)
@@ -350,6 +355,8 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
     if state == "INTERRUPTED":
         return "INTERRUPTED: its rerun continues here" if unmeasured else None
     if state == "FAIL":
+        if unreplaced and _trainer_seconds(trial) is not None:
+            return "FAIL: corrected settings can read its result"
         return "FAIL: a retry or a corrected reading continues there" if unreplaced else None
     return "RUNNING" if state == "RUNNING" else "WAITING: a queued rerun continues it"
 
@@ -552,10 +559,16 @@ def _read_rows(
                 for trial in trials
                 if trial.state == optuna.trial.TrialState.COMPLETE
             }
+        positions, measured = _draw_positions(trials), _measured_draw_positions(trials)
+        standing = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
         unreplaced = {
             trial.number
-            for trial in _unreplaced_attempts(trials, interrupted=False)
-            if trial.user_attrs.get(ATTEMPT_ID_ATTR) not in scored
+            for trial in trials
+            if (
+                trial.number in standing
+                or (_trainer_seconds(trial) is not None and positions[trial.number] not in measured)
+            )
+            and trial.user_attrs.get(ATTEMPT_ID_ATTR) not in scored
         }
         for trial in trials:
             reason = _owed_work(trial, trial.number in unmeasured, trial.number in unreplaced)

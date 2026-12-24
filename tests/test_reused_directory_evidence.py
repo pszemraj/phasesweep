@@ -1,4 +1,4 @@
-"""A finished attempt in a trial directory a later attempt reused reads the same after that launch and after a prune, a copy or a move."""
+"""A finished attempt reads the same after a retry of its trial and after a prune, a copy or a move."""
 
 from __future__ import annotations
 
@@ -24,8 +24,7 @@ from tests.conftest import make_experiment, write_trainer
 
 pytestmark = pytest.mark.integration
 
-#: A first attempt writes the result and ``common.json``; every attempt rewrites
-#: ``strict.json``, whose score only ``x=1`` or a rerun raises above 0.5, and ``model.bin``.
+#: ``strict.json`` holds a score that only ``x=1`` or a rerun raises above 0.5.
 #: ``x=0`` loses on ``loss`` and wins on ``corrected``.
 _TRAINER = """
 import json, sys
@@ -33,12 +32,13 @@ from pathlib import Path
 import yaml
 config = yaml.safe_load(Path(sys.argv[1]).read_text())
 trial, x = Path(config["dir"]), config["x"]
-rerun = (trial / "result.json").exists()
-if not rerun:
-    (trial / "result.json").write_text(json.dumps({"loss": 2 - x, "corrected": x}))
-    (trial / "common.json").write_text(json.dumps({"ok": True}))
-    (trial / "cost.json").write_text(json.dumps({"cost": x + 1}))
-    (trial / "speed.json").write_text(json.dumps({"speed": 10 - x}))
+tried = trial.parent.parent / f"tried-{x}"
+rerun = tried.exists()
+tried.touch()
+(trial / "result.json").write_text(json.dumps({"loss": 2 - x, "corrected": x}))
+(trial / "common.json").write_text(json.dumps({"ok": True}))
+(trial / "cost.json").write_text(json.dumps({"cost": x + 1}))
+(trial / "speed.json").write_text(json.dumps({"speed": 10 - x}))
 (trial / "strict.json").write_text(json.dumps({"score": 0.9 if x == 1 or rerun else 0.45}))
 (trial / "model.bin").write_bytes(b"w" * (200 if rerun else 100))
 """
@@ -126,7 +126,7 @@ def test_a_copy_keeps_the_files_a_reading_measured_in_a_reused_directory(tmp_pat
 def test_prune_keeps_the_gate_file_another_reading_read_for_an_earlier_attempt(
     tmp_path: Path,
 ) -> None:
-    """A reading that measured a trial's first attempt before a rerun continued its directory selects that trial after a prune too."""
+    """A reading that measured a trial's first attempt before its retry selects that trial after a prune too."""
 
     def corrected(root: Path, *, prune: bool) -> Experiment:
         both = [_COMMON, _score(0.5)]
@@ -138,7 +138,7 @@ def test_prune_keeps_the_gate_file_another_reading_read_for_an_earlier_attempt(
             plan = prune_trial_directories(
                 extended, planned=lambda plan: None, deleted=lambda path, size: None
             )
-            assert [entry.params for entry in plan.deletions] == [{"x": 0}]
+            assert [entry.params for entry in plan.deletions] == [{"x": 0}, {"x": 0}]
         return _experiment(root, [_COMMON], key="corrected")
 
     for prune in (False, True):

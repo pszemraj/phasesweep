@@ -527,11 +527,8 @@ def test_a_refused_environment_adds_no_take_to_the_childs_study(
     assert count_launches(launches) == 3 + 2
 
 
-def test_a_child_says_when_its_parent_retrained_in_the_directory_it_took(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """When a new parent gate retries the parent's trial in the directory the child took, the child keeps the result it holds and says its checkpoint was reused. After a metric change it takes the parent's current winner, and nothing trains again."""
-    monkeypatch.setenv("COLUMNS", "500")
+def test_a_parents_retry_leaves_the_directory_its_child_took_alone(tmp_path: Path) -> None:
+    """When a new parent gate retries the parent's trial, the child keeps the result it took and the retry writes its checkpoint elsewhere. After a metric change the child takes the parent's current winner, and nothing trains again."""
     trainer, launches = write_counting_trainer(tmp_path)
     model: JsonObject = {"type": "required_file", "path": "model.bin"}
 
@@ -545,12 +542,12 @@ def test_a_child_says_when_its_parent_retrained_in_the_directory_it_took(
 
     first = run_experiment(experiment())
     (tmp_path / "saves").touch()
-    config = write_experiment_config(tmp_path / "exp.yaml", experiment(model))
-    capsys.readouterr()
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    retried = run_experiment(experiment(model))
 
     assert count_launches(launches) == 2 + 1
-    assert "was used again by a later attempt" in capsys.readouterr().err.partition("  c  ")[2]
+    assert retried["c"].attempt_id == first["p"].attempt_id != retried["p"].attempt_id
+    root = _experiment_dir(experiment())
+    assert not (root / retried["c"].trial_dir / "model.bin").exists()
 
     winners = run_experiment(experiment(model, key="loss2"))
 
