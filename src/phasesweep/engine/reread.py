@@ -1312,7 +1312,7 @@ def _evidence_reader(
             return trial
         record = None
         with contextlib.suppress(ProcessCleanupUncertainError):
-            record = _trial_attempt(physical, phase.name, root)
+            record = _trial_attempt(physical, candidate.owner.phase, root)
         if record is None or record.generation_id is None or record.trial_dir is None:
             _require_reread_time(experiment, phase, deadline)
             return trial
@@ -1504,7 +1504,9 @@ class Adoption:
         :param Phase phase: The phase whose gates apply to this reading.
         """
         try:
-            record = _trial_attempt(candidate.owner.trial, phase.name, _experiment_dir(experiment))
+            record = _trial_attempt(
+                candidate.owner.trial, candidate.owner.phase, _experiment_dir(experiment)
+            )
         except ProcessCleanupUncertainError:
             return
         # Only a gone directory leaves a gate untested, whether or not a later launch reused it.

@@ -61,6 +61,7 @@ from phasesweep.engine.launch_environment import (
 )
 from phasesweep.engine.ledger import (
     ClaimedLedger,
+    experiment_studies_for,
     open_phase_study,
     studies_of_phase,
 )
@@ -598,7 +599,12 @@ def _keep_earlier_attempt_files(
     """
     with run.outcome_lock:
         if run.shared_measurements is None:
-            run.shared_measurements = _shared_measurements(run.other_studies)
+            # Another phase can have taken an attempt this one retries, and read more files of it.
+            run.shared_measurements = _shared_measurements(
+                study
+                for study in experiment_studies_for(run.study)
+                if study.study_name != run.study.study_name
+            )
         shared = run.shared_measurements.get(_trial_dir_reference(trial_dir), _SharedFiles())
     recorded = set(shared.measurements)
     for launch in started_launches(launches.get(trial_dir.name, ()))[-1:]:

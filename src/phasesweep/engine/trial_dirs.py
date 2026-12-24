@@ -17,7 +17,7 @@ from phasesweep.engine.attempts import _attempt_process_resolution
 from phasesweep.engine.code_state import trial_code_identity
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
-from phasesweep.engine.optuna import taken_from
+from phasesweep.engine.optuna import _study_phase, taken_from
 from phasesweep.engine.paths import (
     _attempt_dir,
     _parse_trial_dir_name,
@@ -53,6 +53,13 @@ class ProducingAttempt(NamedTuple):
     trial: FrozenTrial
     #: Numbered rows of the producing study, shared by all its attempts.
     rows: Mapping[int, FrozenTrial]
+
+    @property
+    def phase(self) -> str:
+        """Return the phase that launched the attempt, whose directory and frozen gates are its own."""
+        named = _study_phase(self.study.study_name)
+        assert named is not None  # Only a phase study holds attempts.
+        return named[1]
 
 
 def producing_attempts(
@@ -437,6 +444,8 @@ def _rerun_chain(
 ) -> Iterator[FrozenTrial]:
     """Walk a draw from its latest trial to its first, including directory restarts.
 
+    A result taken from another phase stands in the chain as this study's row, so the attempts before it there are none of this draw's. Only a walk that starts at the taken row follows them.
+
     :param Mapping[int, FrozenTrial] trials: The study's trials by number.
     :param FrozenTrial trial: The first trial to yield.
     :param Mapping[str, ProducingAttempt] | None attempts: Producers to follow for aliases.
@@ -456,7 +465,7 @@ def _rerun_chain(
                 )
             seen.add(identity)
             owner = attempts.get(identity)
-            if owner is not None:
+            if owner is not None and (current is trial or taken_from(current) is None):
                 trials, current = owner.rows, owner.trial
         source_number = current.user_attrs.get(RERUN_OF_ATTR)
         source = trials.get(source_number) if type(source_number) is int else None

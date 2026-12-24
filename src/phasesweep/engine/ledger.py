@@ -576,6 +576,22 @@ def _phase_studies(
     return tuple(studies)
 
 
+def experiment_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
+    """Load every study of a study's experiment as its storage holds them now, those of phases the config no longer names among them.
+
+    :param optuna.Study study: A phase study, live or captured, reused as is.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :raises StudySchemaMismatchError: A study has another format.
+    :return tuple[optuna.Study, ...]: The studies by phase, each phase's oldest first.
+    """
+    owner = _study_phase(study.study_name)
+    assert owner is not None  # Every live phase study is addressed.
+    names = _study_names_by_phase(study._storage, owner[0]).values()
+    return _phase_studies(
+        study._storage, (name for found in names for name in found), addressed=study
+    )
+
+
 def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     """Load every study of a study's phase from the storage that holds it.
 
