@@ -130,7 +130,7 @@ Set at least one nonempty namespace. PhaseSweep polls an unfinished run every `p
 A checkpoint retry's first step for each metric replaces earlier history at and above that step. With sparse evaluations, the kept prefix can extend beyond the checkpoint. A gate reads the merged metric history, and an omitted param or tag can come from the newest earlier run that logged it. A constraint can also use an earlier metric the retry omits.
 
 - A bound retry with no trainer metrics can use the objective's selected point from earlier runs. Evidence names the run holding that point, and the retry's own run receives the outcome projection.
-- A bound retry that logged other metrics but omitted the objective has nothing to score. An empty retry also has nothing to score if the earlier history lacks the selected point.
+- A bound retry that logged other metrics, MLflow's `system/` ones aside, but omitted the objective has nothing to score. An empty retry also has nothing to score if the earlier history lacks the selected point.
 - A trainer-owned retry that exits successfully without binding uses its earlier runs. The newest one with trainer metrics must have the objective, regardless of its native status. No new run receives that retry's outcome.
 
 See [when an empty retry starts fresh](runtime.md#interrupted-trials-rerun) and [why a run that trained must report its own objective](invariants.md#39-a-run-that-trained-without-reporting-the-objective-is-never-scored-from-an-older-run).

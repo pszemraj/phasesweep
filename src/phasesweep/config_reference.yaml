@@ -382,7 +382,7 @@ provenance: map[string, string] = {}
 # ---------- Constraints ----------
 # A measured value outside a constraint's bounds makes the attempt infeasible: it keeps its real objective value for the sampler but cannot win.
 # Every constraint is read even after one is violated. A failed read or non-finite value stops extraction before later constraints and gates.
-# Reads recover as the objective's do, except that a rerun that wrote its objective fails when a constraint's value is missing.
+# The same recovery rules apply as for the objective.
 
 # Feasibility bounds on additional scalars, separate from metric ranking. Each item is one constraint.
 constraints: list[object] = []

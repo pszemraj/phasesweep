@@ -673,12 +673,14 @@ def _finished_without(
 
 
 def _trainer_metrics(data: _SdkRunData) -> list[str]:
-    """Name the metrics a run's trainer logged, leaving out the ``phasesweep.*`` ones delivered.
+    """Name the metrics a run's trainer logged, not PhaseSweep's or MLflow's system metrics.
+
+    MLflow samples ``system/*`` in any open run, one that trained nothing included.
 
     :param _SdkRunData data: Logged data of the run.
     :return list[str]: The trainer's metric keys, sorted.
     """
-    return sorted(key for key in data.metrics if not key.startswith("phasesweep."))
+    return sorted(key for key in data.metrics if not key.startswith(("phasesweep.", "system/")))
 
 
 def _metric_records(client: _SdkClient, run_id: str, key: str) -> list[Mapping[str, object]]:
@@ -719,7 +721,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
         restarted during capture, or lacks a required metric, param, tag or history.
     :raises TimeoutError: The run is still not finished when ``timeout_seconds`` runs out.
     :return JsonObject: The capture, plus ``objective_run_id`` naming the run whose history
-        supplied the objective and ``objective_logged``, whether the bound run logged it at all.
+        supplied the objective.
     """
     from phasesweep.evidence.history import merge_attempt_histories
     from phasesweep.evidence.mlflow import history_position, observation_id, select_observation
@@ -884,11 +886,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 "params": {key: params[key] for gate in gates for key in gate.params},
                 "tags": {key: tags[key] for key in sorted(tag_keys)},
             }
-            return {
-                **json_object(capture),
-                "objective_run_id": objective_run,
-                "objective_logged": not borrowed and objective_key in run.data.metrics,
-            }
+            return {**json_object(capture), "objective_run_id": objective_run}
         if status in {"FAILED", "KILLED"}:
             raise ValueError(
                 f"MLflow run {binding['run_id']} ended in {status!r}; only finished runs can "

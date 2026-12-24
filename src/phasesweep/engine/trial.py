@@ -151,9 +151,8 @@ class TrialResult:
     # Report-only values read after acceptance, by observation name. A name
     # whose extraction failed or came out non-finite is absent.
     observed: dict[str, float] = field(default_factory=dict)
-    # True only when the attempt wrote no objective of its own and every failure is a
-    # :class:`NothingToScoreError` or a gate marked ``nothing_to_score``: the attempt is
-    # interrupted and reruns in a fresh directory.
+    # True only when every failure is a :class:`NothingToScoreError` or a gate marked
+    # ``nothing_to_score``: the attempt is interrupted and reruns in a fresh directory.
     nothing_to_score: bool = False
     # True on a measured result whose objective, constraints or gates read a file an earlier
     # attempt of the trial wrote and this one did not rewrite.
@@ -1012,7 +1011,6 @@ def extract_trial_result(
         return result
 
     objective_provenance: JsonObject = {}
-    wrote_objective = False
 
     def extract_required(
         extractor: ObjectiveExtractor,
@@ -1044,7 +1042,7 @@ def extract_trial_result(
             result.failure_reason = f"{label}: {exc}"
             result.deadline_exhausted = exhausted
             result.evidence_unreadable = unreadable
-            result.nothing_to_score = isinstance(exc, NothingToScoreError) and not wrote_objective
+            result.nothing_to_score = isinstance(exc, NothingToScoreError)
             return None
         if not math.isfinite(value):
             result.failure_reason = f"{label} returned non-finite value: {value!r}"
@@ -1059,10 +1057,6 @@ def extract_trial_result(
     )
     if metric_value is None:
         return result
-    # A fresh directory is for a trainer that found its training finished and exited. One that
-    # wrote the objective ran to its evaluation, so whatever else is absent is its
-    # configuration's failure, which a fresh training would repeat.
-    wrote_objective = ctx.logged_objective or not ctx.earlier_files
     # Only the objective uses the trainer's managed output path.
     ctx.managed_envelope_path = None
     primary_source = objective_provenance.get("source")
@@ -1110,9 +1104,7 @@ def extract_trial_result(
         result.deadline_exhausted = any(gate.deadline_exhausted for gate in failed_gates)
         # A definite gate failure fails the trial whatever the tracker would answer.
         result.evidence_unreadable = unreadable
-        result.nothing_to_score = not wrote_objective and all(
-            gate.nothing_to_score for gate in failed_gates
-        )
+        result.nothing_to_score = all(gate.nothing_to_score for gate in failed_gates)
         return result
 
     result.gate_results = gate_results
