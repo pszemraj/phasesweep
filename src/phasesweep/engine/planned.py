@@ -18,7 +18,6 @@ from phasesweep.config.search import (
     distinct_trials,
     draws_adaptively,
     inherited_start,
-    retries_failures,
     sampler_search_space,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan
@@ -257,11 +256,6 @@ class PlannedTrainings:
             launches is None
             or draws_adaptively(phase)
             or (phase.sampler.type == "random" and phase.sampler.seed is None)
-            or (
-                retries_failures(phase)
-                and plan is not None
-                and (plan.whole_run.rereads or plan.whole_run.taken_rereads)
-            )
             or (finite and self._open_start(experiment, phase, inherited))
         ):
             if finite:

@@ -817,7 +817,11 @@ def _preview_launches(
                 or (phase.sampler.type == "random" and phase.sampler.seed is None)
             )
         )
-        chosen = "the values its sampler draws" if searches else "the trials earlier phases finish"
+        chosen = (
+            "the values its sampler draws"
+            if searches
+            else "the values earlier phases draw or select"
+        )
         # Once re-reading can stop the run, a possible take cannot lower the minimum further.
         reasons = [
             *(["the re-read results"] if least < launches and not open_draws else []),

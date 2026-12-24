@@ -23,7 +23,7 @@ from phasesweep.engine.fingerprints import (
     refuse_changed_training,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
-from phasesweep.engine.optuna import DrawHistory, study_named
+from phasesweep.engine.optuna import DrawHistory, study_named, taken_from
 from phasesweep.engine.reread import (
     _COMPLETE,
     Adopt,
@@ -208,8 +208,14 @@ def plan_adoption(
             row.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True
             for row in _finished_trials(rows)
         )
-        # A different draw can miss every kept attempt after the unknown result. Leave room
-        # within the target for retries as well, and for recorded failures a measurement releases.
+        # The phase's own results and the takes it is sure of fill their slots before the
+        # sampler is asked. A different draw can miss every other attempt after the unknown result.
+        # Leave room within the target for retries as well, and for recorded failures a
+        # measurement releases.
+        run = complete.whole_run
+        certain = {taken_from(each.owner.trial) for each in lending.attempts if each.unasked}
+        spent += run.rereads + run.carried
+        spent += sum(source in certain for source in run.taken.values())
         most_launches = (max(0, phase.n_trials - spent), 0)
     else:
         most_launches = _most_launches(phase, complete, failed)

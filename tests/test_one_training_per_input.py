@@ -694,6 +694,42 @@ def test_tpe_uses_the_same_draw_after_taking_finished_trials(tmp_path: Path) -> 
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("before", "after", "counted", "launched"),
+    [
+        pytest.param(
+            [_p(), _part(12, 6)], [_p(), _part(12, 8)], (0, 2), 1, id="raised-partial-tpe"
+        ),
+        pytest.param(
+            [_part(6, 3, name="p", **_RANDOM)],
+            [_part(6, 5, name="p", **_RANDOM), _part(6, 4, **_RANDOM)],
+            (3, 3),
+            3,
+            id="raised-parent-and-an-added-phase",
+        ),
+    ],
+)
+def test_a_corrected_metric_leaves_the_planned_launches_as_narrow_as_they_are_known(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    before: list[JsonObject],
+    after: list[JsonObject],
+    counted: tuple[int, int],
+    launched: int,
+) -> None:
+    """Trials that only have to be read again fill their slots in the plan, so its count covers the launches left and no more."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, Step(before, 0, key="loss2")))
+    trained = len(_launched(tmp_path))
+    corrected = _experiment(tmp_path, Step(after, launched))
+
+    assert _counted(corrected, caplog) == counted
+    run_experiment(corrected)
+    assert len(_launched(tmp_path)) - trained == launched
+
+
+@pytest.mark.integration
 def test_a_parallel_tpe_keeps_its_workers_while_a_saved_result_stays_undrawn(
     tmp_path: Path,
 ) -> None:
