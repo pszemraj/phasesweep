@@ -436,10 +436,10 @@ def kept_attempts(
             recorded=recorded,
             measurements=measurements,
             lent=True,
-            unasked=whole or continues,
-            continues=continues,
+            unasked=whole or continued_from is not None,
+            continues=continued_from is not None and continued_from == owner.phase,
         )
-        for owner, recorded, continues, measurements in lending.attempts
+        for owner, recorded, continued_from, measurements in lending.attempts
         if owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present
     ]
     record = _recorded_identity(study)

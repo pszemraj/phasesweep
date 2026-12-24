@@ -331,7 +331,7 @@ def _addressed_study(
     if draws_adaptively(phase) and not draws_whole_space(phase):
         # The search asks for the rest of these only if its results lead it there. What it takes
         # without asking fills none of them.
-        unasked = sum(each.continues for each in lending.attempts)
+        unasked = sum(each.continued_from is not None for each in lending.attempts)
         asked = 0 if plan is None else max(0, sum(plan.taken.values()) - unasked)
         open_takes += max(0, len(lending.attempts) - unasked - asked)
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)

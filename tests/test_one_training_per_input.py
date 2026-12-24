@@ -921,11 +921,11 @@ def test_changing_the_metric_preserves_spent_repeat_slots(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("later_seed", [0, 1])
+@pytest.mark.parametrize(("later_seed", "renamed"), [(0, "p"), (1, "p"), (0, "later")])
 def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(
-    tmp_path: Path, later_seed: int
+    tmp_path: Path, later_seed: int, renamed: str
 ) -> None:
-    """A later lender's measurement cannot replace a paid retry or reorder the tied groups."""
+    """A rename preserves the producer's paid retries and the borrower's own draw order."""
     _, log = write_launching_trainer(
         tmp_path,
         """
@@ -941,20 +941,23 @@ def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(
         **first,
         "name": "later",
         "sampler": {"type": "random", "seed": later_seed},
-        "gates": [{"type": "required_file", "path": "ok.txt"}],
     }
+    if renamed == "p":
+        later["gates"] = [{"type": "required_file", "path": "ok.txt"}]
     for phase, phases in ((first, [first]), (later, [first, later])):
         for target in (4, 5, 6):
             phase["n_trials"] = target
             winners = run_experiment(_experiment(tmp_path, Step(phases, 0)))
     assert winners["p"].metric == 5
-    assert winners["later"].metric == -100
+    assert winners["later"].metric == (-100 if renamed == "p" else 5)
 
-    first["name"] = "renamed"
+    moving = first if renamed == "p" else later
+    moving["name"] = "renamed"
     edited = _experiment(tmp_path, Step([first, later], 0))
     winner = run_experiment(edited)["renamed"]
-    assert winner.attempt_id == winners["p"].attempt_id
-    assert len(log.read_text().splitlines()) == 8
+    assert winner.attempt_id == winners[renamed].attempt_id
+    assert len(addressed_phase_study(edited, "renamed").trials) == (6 if renamed == "p" else 4)
+    assert len(log.read_text().splitlines()) == (8 if renamed == "p" else 6)
 
 
 @pytest.mark.integration
