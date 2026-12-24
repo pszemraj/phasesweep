@@ -712,7 +712,8 @@ def test_corrected_key_reads_the_managed_run_after_failed_delivery(local_server,
 def test_a_config_without_mlflow_settles_a_killed_runs_finished_trial_from_its_tracker(
     local_server, harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracker: str
 ) -> None:
-    """A run whose config names no MLflow tracker reads a killed run's finished MLflow trial where it was recorded: an answer settles it with its logged metric and the original config selects it. No answer never blocks that config, which scores the trial from its own file; back under the original one, a retry finds the finished trainer's MLflow result."""
+    """A run whose config names no MLflow tracker reads a killed run's finished MLflow trial where it was recorded: an answer settles it with its logged metric and the original config selects it. No answer never blocks that config, which scores the trial from its own file; back under the original one, that trial reruns instead of losing its value to a worse winner."""
+    from phasesweep.engine.optuna import _trial_run_state
     from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.state import TRIAL_OUTCOME_ATTR, _trial_lifecycle
     from phasesweep.tracking import mlflow as worker
@@ -820,9 +821,7 @@ sys.exit(trained)
             patch.setattr(worker, "request_operation", silent)
             assert run_experiment(no_tracker)["depth"].params == {"model.depth": 2}
         [unread] = held()
-        assert unread.state.name == "FAIL"
-        config["phases"][0]["n_trials"] = 3
-        original = Experiment.model_validate(config)
+        assert _trial_run_state(unread) == "INTERRUPTED"
 
     winner = run_experiment(original)["depth"]
     assert (winner.params, winner.metric) == ({"model.depth": 2}, 9.0)
