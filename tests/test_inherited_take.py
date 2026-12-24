@@ -246,14 +246,19 @@ def test_an_inherited_float_matches_its_stepped_draw(
     assert taken == ([] if draw is None else [draw])
 
 
-@pytest.mark.parametrize("passthrough", [False, True], ids=["tracked", "passed-through"])
+@pytest.mark.parametrize(
+    ("passthrough", "key"),
+    [(False, "loss"), (True, "loss"), (False, "loss2")],
+    ids=["tracked", "passed-through", "tracked-and-re-read"],
+)
 def test_a_changed_environment_between_stages_trains_the_cell_without_refusing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     passthrough: bool,
+    key: str,
 ) -> None:
-    """A tracked variable that changed since the parent trained makes the child train its starting cell, as the dry run counts, with no refusal; a change to a passed-through variable still takes."""
+    """A tracked variable that changed since the parent trained makes the child train its starting cell, as the dry run counts, also before a changed metric re-reads the parent, with no refusal; a change to a passed-through variable still takes."""
     trainer, launches = _trainer(tmp_path)
     execution = ExecutionContext.model_validate(
         {"passthrough_env" if passthrough else "inherit_env": ["TAKE_PROBE"]}
@@ -261,7 +266,7 @@ def test_a_changed_environment_between_stages_trains_the_cell_without_refusing(
     monkeypatch.setenv("TAKE_PROBE", "a")
     run_experiment(_experiment(tmp_path, trainer, parent_only=True, execution=execution))
     monkeypatch.setenv("TAKE_PROBE", "b")
-    experiment = _experiment(tmp_path, trainer, execution=execution)
+    experiment = _experiment(tmp_path, trainer, key=key, execution=execution)
     caplog.set_level(logging.INFO)
 
     run_experiment(experiment, dry_run=True)
