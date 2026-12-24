@@ -682,9 +682,12 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
             f"the enlarged grid's {plural(undrawn, 'undrawn cell')}; it needs at least {minimum}."
         )
     if phase.n_trials < floor:
-        raise TrialTargetRefusedError(
-            f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}."
-        )
+        text = f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}."
+        abort = _load_phase_policy_state(study, experiment).abort
+        # The target it stopped at is refused as well, so the number that continues is named.
+        if abort is not None and reason.startswith("stopped"):
+            text = with_next_launch(text, experiment, phase, study, abort)
+        raise TrialTargetRefusedError(text)
 
 
 def _validate_recorded_adoption_target(

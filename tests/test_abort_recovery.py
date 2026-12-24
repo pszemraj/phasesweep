@@ -319,7 +319,9 @@ def test_a_target_below_a_standing_abort_names_the_abort(tmp_path: Path) -> None
     )
     with pytest.raises(TrialTargetRefusedError) as refused:
         run_experiment(lowered)
-    assert str(refused.value) == "Phase 'p' stopped at n_trials=4; the config requests n_trials=3."
+    # The target it stopped at is refused as well, so the lowest one that continues is named.
+    assert "stopped at n_trials=4; the config requests n_trials=3." in str(refused.value)
+    assert str(refused.value).endswith("phases[p].n_trials is at least 5.")
     assert refused.value.remediation is None
     assert len(phase_study(aborted).trials) == 2
 
