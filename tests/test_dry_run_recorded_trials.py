@@ -152,7 +152,7 @@ def test_aborted_phase_is_refused_at_its_target_and_previews_a_raised_one(
 def test_a_changed_shared_value_is_answered_by_renaming_the_one_phase_that_reads_it(
     tmp_path: Path,
 ) -> None:
-    """A phase that sets the changed `trainer_config` key itself is not refused. Either step then trains one phase: the value in a later phase's `fixed_overrides`, or the refused phase under a new `name`."""
+    """A phase that sets the changed `trainer_config` key itself is not refused, so the refused phase under a new `name` is the only one that trains again."""
     setter = _phase("a", 2).model_copy(update={"fixed_overrides": {"k": 1}})
     reader = _phase("b", 1)
     run_experiment(
