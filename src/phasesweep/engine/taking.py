@@ -32,7 +32,7 @@ from phasesweep.engine.fingerprints import (
     same_extraction,
 )
 from phasesweep.engine.launch_environment import environment_changes, same_cohort
-from phasesweep.engine.optuna import TakenFrom, _study_phase, _trial_target, taken_from
+from phasesweep.engine.optuna import TakenFrom, _study_phase, _trial_target
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.state import (
@@ -339,19 +339,20 @@ def _gate_ids(gates: JsonValue) -> list[str]:
 
 
 def log_takes(
-    experiment: Experiment, phase: Phase, study: optuna.Study, takes: Iterable[int]
+    experiment: Experiment, phase: Phase, study: optuna.Study, takes: Collection[int]
 ) -> None:
     """Print each take's trial line, naming the trial that trained the measurement.
 
     :param Experiment experiment: The config.
     :param Phase phase: The taking phase.
     :param optuna.Study study: The live study.
-    :param Iterable[int] takes: Numbers of the rows adoption took (:attr:`phasesweep.engine.reread.Adoption.taken`), printed once the phase's start line, which counts them, is out.
+    :param Collection[int] takes: Numbers of the rows adoption took (:attr:`phasesweep.engine.reread.Adoption.taken`), printed once the phase's start line, which counts them, is out.
     """
+    from phasesweep.engine.read import source_labels
+
     trials = study.get_trials(deepcopy=False)
+    labels = source_labels(experiment, study) if takes else {}
     for number in takes:
-        source = taken_from(trials[number])
-        assert source is not None  # A lent row names the trial that trained it.
         log_trial_line(
             experiment,
             phase,
@@ -360,5 +361,5 @@ def log_takes(
             len(_finished_trials(trials[: number + 1])),
             recovered=False,
             target=_trial_target(phase, trials),
-            taken_from=source.label,
+            taken_from=labels[number],
         )

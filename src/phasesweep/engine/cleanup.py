@@ -480,7 +480,7 @@ def _awaited(
     root = _experiment_dir(experiment)
     space = sampler_search_space(phase.search_space, phase.repeats)
     for trial in study.get_trials(deepcopy=False, states=(_RUNNING,)):
-        # The edited search dropped its value, so no draw would take its result.
+        # The edited search dropped its value, so the phase has no draw for its result.
         if any(
             name in space and not space_contains(space[name], value)
             for name, value in trial.params.items()

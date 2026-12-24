@@ -1238,7 +1238,8 @@ def _run_phase(
     # Every phase checks the study it selects from once adoption has added its candidates; the
     # run's preflight checked root studies before that.
     _validate_selection_evidence(experiment, {phase.name: study})
-    if siblings or takes:
+    # An edit of the phase that trained a taken row can have renumbered the trial the table names.
+    if siblings or taken_rows(study):
         with contextlib.suppress(Exception):
             _snapshot_trials_csv(experiment, phase, study)
     if isinstance(resumed, Winner):

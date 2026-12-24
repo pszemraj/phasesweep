@@ -16,7 +16,7 @@ import phasesweep.engine.paths as path_ops
 from phasesweep.config.models import Experiment
 from phasesweep.engine.fingerprints import capped_listing
 from phasesweep.engine.launch_environment import _environment_entries
-from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named, taken_rows
+from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
     RepeatAxis,
@@ -120,6 +120,8 @@ def _write_trials_csv(
     :param Experiment experiment: Config whose bounds judge each measured trial.
     :param RepeatAxis | None repeats: The phase's repeat axis, or ``None`` without repeats.
     """
+    from phasesweep.engine.read import source_labels
+
     trials = study.get_trials(deepcopy=False)
     if not trials:
         return
@@ -130,7 +132,7 @@ def _write_trials_csv(
     )
     # The highest trial number in each trial's repeat group so far, grouped as selection groups.
     labels = group_labels_for(trials, repeats)
-    taken = taken_rows(study)
+    taken = source_labels(experiment, study)
     fieldnames = [
         "number",
         "state",
@@ -161,8 +163,7 @@ def _write_trials_csv(
             if repeats is not None:
                 row["repeat_group"] = labels.get(t.number)
             if taken:
-                source = taken.get(t.number)
-                row["taken_from"] = None if source is None else source.label
+                row["taken_from"] = taken.get(t.number)
             for n in param_names:
                 row[f"param:{n}"] = t.params.get(n)
             for n in attr_names:

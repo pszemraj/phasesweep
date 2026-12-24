@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import itertools
 import json
 import logging
@@ -17,9 +18,11 @@ from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.fingerprints import _identity_payload
+from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import ATTEMPT_ID_ATTR
 from phasesweep.engine.trainings import drawn_params, trained_input
-from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
     announce_start,
@@ -485,6 +488,45 @@ def test_a_taken_result_is_judged_by_the_phase_that_takes_it(tmp_path: Path) -> 
     assert winners["p"].effective_overrides == {"x": 2}
     assert winners["gated"].effective_overrides == {"x": 1}
     assert len(_launched(tmp_path)) == 3
+
+
+@pytest.mark.integration
+def test_a_taken_row_names_the_trial_its_phase_shows_now(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The trial lines, the trial table and ``trials.csv`` name a taken row's source by its number in its own phase's table, which an edit of that phase changes, and name no number once the phase shows no such trial."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    alone = _experiment(tmp_path, Step([_p()], 3))
+    run_experiment(alone)
+    a, b, c = (row.params["x"] for row in phase_trials(alone))
+    q = _grid("q", "x", 1, 2, 4)
+    gone = "p (earlier study)"
+    for phases, sources, printed in (
+        ([_p(), q], {a: "p trial 0", b: "p trial 1", c: "p trial 2"}, {a, b, c}),
+        # The edit drops the first trial's value, which moves the others up.
+        (
+            [_p(b, c, 5), q, _grid("late", "x", b, c)],
+            {a: gone, b: "p trial 0", c: "p trial 1"},
+            {b, c},
+        ),
+        ([q], {a: gone, b: gone, c: gone}, set()),
+    ):
+        experiment = _experiment(tmp_path, Step(phases, 0))
+        caplog.clear()
+        run_experiment(experiment)
+
+        lines = re.findall(r"x=(\d)  taken from (.+)", caplog.text)
+        assert {int(x): source for x, source in lines} == {x: sources[x] for x in printed}
+        for table in read_trial_tables(experiment).phases:
+            if table.phase == "p":
+                continue
+            shown = {json_object(row["params"])["x"]: row["taken_from"] for row in table.rows}
+            assert shown == {x: sources[x] for x in shown}
+            path = _experiment_dir(experiment) / table.phase / "trials.csv"
+            with path.open(encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            assert {int(row["param:x"]): row["taken_from"] for row in rows} == shown
 
 
 @pytest.mark.integration

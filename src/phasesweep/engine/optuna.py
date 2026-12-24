@@ -1030,13 +1030,8 @@ class TakenFrom(NamedTuple):
     """The trial that trained a result another phase took."""
 
     phase: str
-    #: Its number in the study that phase read when the result was taken.
+    #: Its number in the study that launched it, which its directory and MLflow run carry. :func:`phasesweep.engine.read.source_labels` gives the one to show.
     trial: int
-
-    @property
-    def label(self) -> str:
-        """Name the trial as ``<phase> trial <n>``."""
-        return f"{self.phase} trial {self.trial}"
 
 
 def taken_from(trial: optuna.trial.FrozenTrial) -> TakenFrom | None:

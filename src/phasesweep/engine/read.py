@@ -50,6 +50,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.ledger import (
     ValidatedLedger,
+    experiment_studies_for,
     log_storage_read_failure,
     phase_trial_stats,
     producer_studies_for,
@@ -61,6 +62,7 @@ from phasesweep.engine.ledger import (
 from phasesweep.engine.locking import unreachable_launch_path
 from phasesweep.engine.optuna import (
     _PhaseTrialStats,
+    _study_phase,
     _trial_count_state,
     _trial_run_state,
     study_named,
@@ -110,6 +112,7 @@ from phasesweep.engine.selection import (
     effective_target,
 )
 from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
     DURATION_ATTR,
     FINISHED_TRIAL_STATES,
     OBSERVED_PREFIX,
@@ -1017,6 +1020,48 @@ def study_addresses(
     return replay_addresses(experiment, studies, overrides)
 
 
+def source_labels(
+    experiment: Experiment,
+    study: optuna.Study,
+    current: Mapping[str, optuna.Study] | None = None,
+) -> dict[int, str]:
+    """Name the trial that trained each row a phase took, by its number in the study its own phase reads now.
+
+    The row records the number its trainer launched under, but an edit of that phase's search moves the trial to a study that numbers it anew.
+
+    :param Experiment experiment: The current config.
+    :param optuna.Study study: The study holding the rows, live or captured.
+    :param Mapping[str, optuna.Study] | None current: The study each phase addresses, resolved from the storage of ``study`` by default.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :return dict[int, str]: By row number, such as ``depth trial 0``, or ``depth (earlier study)`` when no study the config addresses holds the trial.
+    """
+    taken = taken_rows(study)
+    if not taken:
+        return {}
+    if current is None:
+        studies: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
+        for other in experiment_studies_for(study):
+            if (owner := _study_phase(other.study_name)) is not None and owner[1] in studies:
+                studies[owner[1]].append(other)
+        addresses, _ = study_addresses(experiment, studies)
+        current = {
+            name: addressed
+            for name, address in addresses.items()
+            if (addressed := study_named(studies[name], address.name)) is not None
+        }
+    numbers = {
+        (name, trial.user_attrs.get(ATTEMPT_ID_ATTR)): trial.number
+        for name, addressed in current.items()
+        for trial in addressed.get_trials(deepcopy=False)
+    }
+    rows = study.get_trials(deepcopy=False)
+    labels: dict[int, str] = {}
+    for number, source in taken.items():
+        now = numbers.get((source.phase, rows[number].user_attrs.get(ATTEMPT_ID_ATTR)))
+        labels[number] = f"{source.phase} " + ("(earlier study)" if now is None else f"trial {now}")
+    return labels
+
+
 def _addressed_phase_studies(
     experiment: Experiment,
     studies: Mapping[str, Sequence[optuna.Study]],
@@ -1575,6 +1620,7 @@ def _trial_table(
     study: optuna.Study | None,
     winner: PhaseWinnerView | None,
     *,
+    current: Mapping[str, optuna.Study] | None = None,
     available: bool = True,
     refusal: PhaseRefusal | None = None,
 ) -> TrialTable:
@@ -1587,6 +1633,7 @@ def _trial_table(
     :param optuna.Study | None study: The phase's addressed study, or ``None`` when it has none
         or the trials could not be read.
     :param PhaseWinnerView | None winner: The phase's latest winner, if any.
+    :param Mapping[str, optuna.Study] | None current: The study each phase's table shows, for :func:`source_labels`.
     :param bool available: ``False`` when the trials could not be read, so ``study`` is ``None``.
     :param PhaseRefusal | None refusal: Why the phase refuses a run or waits to re-read.
     :return TrialTable: The rows and the columns they carry.
@@ -1609,6 +1656,7 @@ def _trial_table(
     reasons = {trial.number: _row_reason(trial, experiment, replacements) for trial in trials}
     has_reason = any(reasons.values())
     taken = {} if study is None else taken_rows(study)
+    labels = {} if study is None else source_labels(experiment, study, current)
     columns = (
         *(header for header, _ in _CORE_TRIAL_COLUMNS),
         *([] if axis is None else [_REPEAT_GROUP_COLUMN]),
@@ -1637,8 +1685,7 @@ def _trial_table(
         if reruns:
             row[_RERUN_OF_COLUMN] = sources[trial.number]
         if taken:
-            source = taken.get(trial.number)
-            row[_TAKEN_FROM_COLUMN] = None if source is None else source.label
+            row[_TAKEN_FROM_COLUMN] = labels.get(trial.number)
         for name in observed:
             row[name] = number_or_none(trial.user_attrs.get(name))
         if has_reason:
@@ -1782,7 +1829,14 @@ def read_trial_tables(experiment: Experiment) -> TrialTables:
         if study is not None and winner is not None and winner.study_name != study.study_name:
             winner = None
         tables.append(
-            _trial_table(experiment, phase, study, winner, refusal=refusals.get(phase.name))
+            _trial_table(
+                experiment,
+                phase,
+                study,
+                winner,
+                current=studies,
+                refusal=refusals.get(phase.name),
+            )
         )
     return TrialTables(
         experiment=experiment.experiment,
