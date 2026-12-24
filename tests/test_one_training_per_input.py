@@ -1,0 +1,493 @@
+"""Within one experiment, a trainer input whose training finished is never trained again."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import logging
+import re
+import signal
+from pathlib import Path
+from typing import NamedTuple
+
+import optuna
+import pytest
+
+from phasesweep import run_experiment
+from phasesweep.config.models import ExecutionContext, Experiment, Phase
+from phasesweep.engine.fingerprints import _identity_payload
+from phasesweep.engine.state import ATTEMPT_ID_ATTR
+from phasesweep.engine.trainings import drawn_params, trained_input
+from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
+from tests.conftest import (
+    announce_start,
+    held_run,
+    json_key_metric,
+    make_experiment,
+    phase_trials,
+    write_experiment_config,
+    write_trainer,
+)
+from tests.plan_helpers import plan_lines
+
+#: The trainer's configuration before any phase tunes it.
+_BASE: JsonObject = {"x": 1, "y": 0, "z": 0, "seed": 0}
+
+
+def _grid(name: str, key: str, *choices: JsonValue, **fields: JsonValue) -> JsonObject:
+    """Search a key's values, each once per ``seeds`` value if that is among the fields."""
+    seeds = fields.pop("seeds", None)
+    repeated: JsonObject = {}
+    count = len(choices)
+    if isinstance(seeds, list):
+        repeated = {
+            "repeats": {"key": "seed", "values": seeds, "reduce": fields.pop("reduce", "mean")}
+        }
+        count *= len(seeds)
+    return {
+        "name": name,
+        "n_trials": count,
+        "sampler": {"type": "grid"},
+        "search_space": {key: {"type": "categorical", "choices": [*choices]}},
+        **repeated,
+        **fields,
+    }
+
+
+def _drawn(sampler: str, high: float, n_trials: int) -> JsonObject:
+    """Search ``x`` from 0 to ``high`` with a seeded sampler."""
+    return {
+        "name": "p",
+        "n_trials": n_trials,
+        "sampler": {"type": sampler, "seed": 0},
+        "search_space": {"x": {"type": "float", "low": 0.0, "high": high}},
+    }
+
+
+def _p(*choices: JsonValue, **fields: JsonValue) -> JsonObject:
+    """The first phase, which searches ``x`` and selects 2 of 1, 2 and 4."""
+    return _grid("p", "x", *(choices or (1, 2, 4)), **fields)
+
+
+def _c(*choices: JsonValue, **fields: JsonValue) -> JsonObject:
+    """Its child, which searches ``y`` and selects -1 of 0 and -1."""
+    fields.setdefault("inherits", ["p"])
+    return _grid("c", "y", *(choices or (0, -1)), **fields)
+
+
+class Step(NamedTuple):
+    """One config, run once."""
+
+    phases: list[JsonObject]
+    #: The launches it needs, given the steps before it.
+    needed: int
+    #: Whether a value an earlier phase has yet to select leaves the dry run with an upper bound instead of the count.
+    open: bool = False
+    trainer_config: JsonObject = _BASE
+    key: str = "loss"
+    crash_x: float | None = None
+
+
+def _trainer(tmp_path: Path, *, hold_x: float | None = None) -> Path:
+    """Drop a trainer that logs each launch's input, crashes at the x in ``crash``, and scores best near x=2 and at the lowest y and z."""
+    started = tmp_path / "started"
+    return write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, sys, time
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        for name in ("x", "y", "z", "seed"):
+            ap.add_argument("--" + name, type=float)
+        args = ap.parse_args()
+        with open({str(tmp_path / "launches")!r}, "a") as handle:
+            handle.write(json.dumps([args.x, args.y, args.z, args.seed]) + "\\n")
+        crash = Path({str(tmp_path / "crash")!r})
+        if crash.exists() and float(crash.read_text()) == args.x:
+            sys.exit(1)
+        if args.x == {hold_x!r} and not Path({str(started)!r}).exists():
+            {announce_start(started)}
+            time.sleep(60)
+        loss = (args.x - 2.2) ** 2 + args.y + args.z + 0.01 * args.seed
+        Path(args.out).write_text(json.dumps({{"loss": loss, "loss2": 2 * loss}}))
+        """,
+    )
+
+
+def _launched(tmp_path: Path) -> list[str]:
+    """Return the input of every launch so far, in order."""
+    log = tmp_path / "launches"
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def _experiment(
+    tmp_path: Path, step: Step, execution: ExecutionContext | None = None
+) -> Experiment:
+    """Build a step's experiment, every step of a test in one ledger."""
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=tmp_path / "trainer.py",
+        metric=json_key_metric(step.key),
+        trainer_config=step.trainer_config,
+        phases=[
+            Phase.model_validate({"gpu_policy": "none", "max_consecutive_failures": 5, **phase})
+            for phase in step.phases
+        ],
+        execution=execution,
+    )
+
+
+def _counted(experiment: Experiment, caplog: pytest.LogCaptureFixture) -> tuple[int, int]:
+    """Return the fewest and the most launches a dry run announces, if no trial fails."""
+    caplog.clear()
+    run_experiment(experiment, dry_run=True)
+    least = most = 0
+    for phase in experiment.phases:
+        verdict = next(line for line in plan_lines(caplog) if line.startswith(f"{phase.name}  "))
+        if "launch count unresolved" in verdict:
+            most += phase.n_trials
+            continue
+        counts = re.search(r"would launch (\d+)(?: to (\d+))? trial", verdict)
+        if counts is None:
+            assert re.search(r"launch none|nothing to run", verdict), verdict
+            continue
+        least += int(counts[1])
+        most += int(counts[2] or counts[1])
+    return least, most
+
+
+_TWO_FIELDS: JsonObject = {
+    "x": {"type": "categorical", "choices": [1, 2, 4]},
+    "y": {"type": "categorical", "choices": [0, -1]},
+}
+_AUDIT: JsonObject = {
+    "name": "audit",
+    "inherits": ["p"],
+    "n_trials": 3,
+    "sampler": {"type": "grid"},
+    "search_space": {},
+    "repeats": {"key": "seed", "values": [0, 1, 2]},
+}
+_TPE: JsonObject = {"sampler": {"type": "tpe", "seed": 0}}
+_FAMILY = Step([_p(), _c()], 3 + 1)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "steps",
+    [
+        pytest.param([_FAMILY, Step([_p(2, 4), _c()], 0)], id="value-removed"),
+        pytest.param(
+            [_FAMILY, Step([_p(2, 4), _c()], 0), Step([_p(), _c()], 0)], id="value-removed-and-back"
+        ),
+        pytest.param([_FAMILY, Step([_p(2, 4, 5), _c()], 1)], id="value-swapped"),
+        pytest.param(
+            [_FAMILY, Step([_p(sampler={"type": "grid", "seed": 7}), _c()], 0)], id="grid-seeded"
+        ),
+        pytest.param(
+            [Step([_p(seeds=[0, 1])], 6), Step([_p(seeds=[0, 1, 2])], 3)], id="repeat-added"
+        ),
+        pytest.param(
+            [Step([_p(seeds=[0, 1])], 6), Step([_p(seeds=[1, 0])], 0)], id="repeats-reordered"
+        ),
+        pytest.param([Step([_p()], 3), Step([_p(seeds=[0, 1])], 3)], id="repeats-turned-on"),
+        pytest.param(
+            [_FAMILY, Step([_p(), _c(fixed_overrides={"z": 0})], 0)], id="base-value-fixed"
+        ),
+        pytest.param(
+            [
+                Step([_p(), _c(fixed_overrides={"z": 0})], 3 + 1),
+                Step([_p(), _c(fixed_overrides={"z": 1})], 2),
+                Step([_p(), _c(fixed_overrides={"z": 0})], 0),
+            ],
+            id="fixed-value-changed-and-back",
+        ),
+        pytest.param(
+            [_FAMILY, Step([_grid("q", "x", 1, 2, 4), _c(inherits=["q"])], 0)], id="phase-renamed"
+        ),
+        pytest.param(
+            [Step([_p()], 3), Step([_p(), _grid("q", "x", 1, 2, 4, 5)], 1)],
+            id="phase-copied-with-a-value",
+        ),
+        pytest.param([Step([_p(), _AUDIT], 3 + 2)], id="winner-over-seeds"),
+        pytest.param(
+            [Step([_p(), _grid("finalists", "x", 2, 4, seeds=[0, 1])], 3 + 2)],
+            id="finalists-over-seeds",
+        ),
+        pytest.param([Step([_p(), _grid("fine", "x", 2, 3, 5)], 3 + 2)], id="fine-grid"),
+        pytest.param(
+            [Step([_p(1, 2), _c(inherits=[]), _grid("e", "z", 0, 1)], 2 + 1 + 1)],
+            id="one-factor-at-a-time",
+        ),
+        pytest.param(
+            [
+                Step(
+                    [_p(1, 2), _c(), _grid("again", "x", 1, 2, fixed_overrides={"y": -1})],
+                    2 + 1 + 1,
+                    open=True,
+                )
+            ],
+            id="second-pass",
+        ),
+        pytest.param(
+            [Step([_p(seeds=[0, 1]), _c(seeds=[0, 1], reduce="median")], 6 + 2)],
+            id="child-reduces-differently",
+        ),
+        pytest.param(
+            [
+                _FAMILY,
+                Step([_grid("front", "z", 0, 1), _p(inherits=["front"]), _c()], 1, open=True),
+            ],
+            id="phase-added-at-the-front",
+        ),
+        pytest.param(
+            [
+                Step([_p(), _c(), _grid("e", "z", 0, 1, inherits=["c"])], 3 + 1 + 1),
+                Step([_p(), _grid("e", "z", 0, 1, inherits=["p"])], 1),
+            ],
+            id="middle-phase-removed",
+        ),
+        pytest.param(
+            [_FAMILY, Step([_c(inherits=[], fixed_overrides={"x": 2})], 0)],
+            id="parent-removed-and-winner-fixed",
+        ),
+        pytest.param(
+            [_FAMILY, Step([_c(inherits=[])], 0, trainer_config={**_BASE, "x": 2})],
+            id="parent-removed-and-winner-in-base",
+        ),
+        pytest.param(
+            [Step([_p(), _c(gates=[{"type": "required_file", "path": "r.json"}])], 3 + 1)],
+            id="gate-on-the-child-alone",
+        ),
+        pytest.param([Step([_p(), _c(0.0, -1.0)], 3 + 1)], id="zero-spelled-as-a-float"),
+        pytest.param(
+            [
+                Step([_p()], 3),
+                Step([{**_p(), "n_trials": 6, "search_space": _TWO_FIELDS}], 3),
+                Step([_p()], 0),
+            ],
+            id="second-field-added-and-removed",
+        ),
+        pytest.param(
+            [Step([_p()], 3, crash_x=4), Step([_p(1, 2)], 0)], id="crashing-value-removed"
+        ),
+        pytest.param([Step([_p()], 3, crash_x=4), Step([_p(2, 4)], 0)], id="crashing-value-kept"),
+        pytest.param(
+            [
+                Step([_drawn("random", 4.0, 3)], 3),
+                Step([_drawn("random", 6.0, 3)], 0),
+                Step([_drawn("random", 6.0, 5)], 2),
+            ],
+            id="random-range-widened",
+        ),
+        pytest.param(
+            [
+                Step([_drawn("tpe", 4.0, 3)], 3),
+                Step([_drawn("tpe", 6.0, 3)], 0),
+                Step([_drawn("tpe", 6.0, 5)], 2),
+            ],
+            id="tpe-range-widened",
+        ),
+        pytest.param([Step([_p(**_TPE)], 3), Step([_p()], 0)], id="tpe-changed-to-grid"),
+        pytest.param(
+            [Step([_p()], 3), Step([_p(2, 4, 5)], 1, key="loss2")],
+            id="value-swapped-and-metric-changed",
+        ),
+        pytest.param(
+            [Step([_p()], 3), Step([_grid("q", "x", 1, 2, 4)], 0, key="loss2")],
+            id="phase-renamed-and-metric-changed",
+        ),
+    ],
+)
+def test_an_edit_trains_only_what_no_trial_trained(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, steps: list[Step]
+) -> None:
+    """Each config in turn launches exactly what the ones before it did not train, as its dry run counts, and running it again launches nothing."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    for step in steps:
+        crash = tmp_path / "crash"
+        if step.crash_x is not None:
+            crash.write_text(str(step.crash_x), encoding="utf-8")
+        experiment = _experiment(tmp_path, step)
+        before = len(_launched(tmp_path))
+        least, most = _counted(experiment, caplog)
+
+        run_experiment(experiment)
+
+        assert len(_launched(tmp_path)) - before == step.needed
+        assert least <= step.needed <= most
+        assert step.open or least == most
+        run_experiment(experiment)
+        assert len(_launched(tmp_path)) - before == step.needed
+
+
+@pytest.mark.integration
+def test_values_dropped_after_an_interruption_are_not_trained(tmp_path: Path) -> None:
+    """After Ctrl-C at one value, a list without it trains only the values left that no trial finished."""
+    _trainer(tmp_path, hold_x=4)
+    whole = _experiment(tmp_path, Step([_p(1, 2, 4, 5, 6)], 5))
+    with held_run(tmp_path, write_experiment_config(tmp_path / "exp.yaml", whole)):
+        pass
+    finished = {json.loads(line)[0] for line in _launched(tmp_path)} - {4.0}
+    left = {1.0, 2.0, 6.0} - finished
+    before = len(_launched(tmp_path))
+
+    run_experiment(_experiment(tmp_path, Step([_p(1, 2, 6)], len(left))))
+
+    assert {json.loads(line)[0] for line in _launched(tmp_path)[before:]} == left
+    assert len(_launched(tmp_path)) - before == len(left)
+
+
+@pytest.mark.integration
+def test_a_stop_between_two_takes_keeps_the_first_and_the_next_run_takes_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each take is one write, so a run stopped at the second leaves one whole row and no attempt is held twice."""
+    _trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, _FAMILY))
+    copied = _experiment(tmp_path, Step([_grid("q", "x", 1, 2, 4)], 0))
+    write = optuna.Study.add_trial
+    calls = itertools.count(1)
+
+    def stop_at_the_second(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
+        """Shut the run down before its second row reaches the ledger."""
+        if not isinstance(study._storage, optuna.storages.InMemoryStorage) and next(calls) == 2:
+            raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+        write(study, trial)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(optuna.Study, "add_trial", stop_at_the_second)
+        with pytest.raises(PhaseSweepShutdown):
+            run_experiment(copied)
+    assert [row.state for row in phase_trials(copied, "q")] == [optuna.trial.TrialState.COMPLETE]
+
+    winner = run_experiment(copied)["q"]
+
+    assert len(_launched(tmp_path)) == 3 + 1
+    rows = phase_trials(copied, "q")
+    assert len({row.user_attrs[ATTEMPT_ID_ATTR] for row in rows}) == len(rows) == 3
+    assert winner.effective_overrides == {"x": 2}
+
+
+@pytest.mark.integration
+def test_two_workers_train_only_the_values_no_trial_holds(tmp_path: Path) -> None:
+    """With two trials at a time, a grid that shares two values with another phase launches the others, each once."""
+    _trainer(tmp_path)
+    fine = _grid("fine", "x", 2, 4, 5, 6, n_jobs=2, allow_no_gpu_isolation=True)
+
+    run_experiment(_experiment(tmp_path, Step([_p(), fine], 3 + 2)))
+
+    launched = _launched(tmp_path)
+    assert len(launched) == len(set(launched)) == 3 + 2
+
+
+@pytest.mark.integration
+def test_a_taken_result_is_judged_by_the_phase_that_takes_it(tmp_path: Path) -> None:
+    """The best trial of one phase fails another phase's gate, so that phase selects the next one, and neither trains again."""
+    _trainer(tmp_path)
+    floor: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "min": 1.0}
+    gated = _grid("gated", "x", 1, 2, 4, gates=[floor])
+
+    winners = run_experiment(_experiment(tmp_path, Step([_p(), gated], 3)))
+
+    assert winners["p"].effective_overrides == {"x": 2}
+    assert winners["gated"].effective_overrides == {"x": 1}
+    assert len(_launched(tmp_path)) == 3
+
+
+@pytest.mark.integration
+def test_a_changed_variable_that_makes_finished_trials_train_again_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A phase whose configurations finished under another value of a tracked variable trains them, and the plan and the run both name the variable with both values."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    execution = ExecutionContext.model_validate({"inherit_env": ["TAKE_PROBE"]})
+    monkeypatch.setenv("TAKE_PROBE", "before")
+    run_experiment(_experiment(tmp_path, Step([_p()], 3), execution))
+    monkeypatch.setenv("TAKE_PROBE", "after")
+    copied = _experiment(tmp_path, Step([_grid("q", "x", 1, 2, 4)], 3), execution)
+
+    assert _counted(copied, caplog) == (3, 3)
+    planned = "\n".join(plan_lines(caplog))
+    caplog.clear()
+    run_experiment(copied)
+
+    for text in (planned, caplog.text):
+        assert re.search(r"3 finished trials .*TAKE_PROBE .*before.* -> .*after", text)
+    assert len(_launched(tmp_path)) == 3 + 3
+
+
+@pytest.mark.parametrize(
+    ("base", "choice", "same"),
+    [
+        (0, 0.0, True),
+        (0, -0.0, True),
+        (0, False, False),
+        (1, 1.0, False),
+        (1, True, False),
+        (0.3, 0.1 + 0.2, True),
+        (0.3, 0.3001, False),
+        ("1", 1, False),
+    ],
+)
+@pytest.mark.parametrize("override_format", ["argparse", "json_file"])
+def test_a_searched_value_is_the_base_value_it_equals_for_a_trainer(
+    override_format: str, base: JsonValue, choice: JsonValue, same: bool
+) -> None:
+    """Zeros and float roundoff compare by value; a count, a fraction, a flag and a text stay apart."""
+    placeholder = "{overrides}" if override_format == "argparse" else "{overrides_path}"
+    experiment = make_experiment(
+        trial_command=f"echo {placeholder}",
+        override_format=override_format,
+        trainer_config={"lr": 1, "optim": {"wd": base}},
+        phases=[
+            Phase.model_validate({"gpu_policy": "none", **phase})
+            for phase in (_grid("p", "lr", 1, 3), _grid("c", "optim.wd", choice, "other"))
+        ],
+    )
+    p, c = experiment.phases
+    trained = trained_input(_identity_payload(experiment, p, {}), {"lr": 1})
+    assert trained is not None
+
+    drawn = drawn_params(_identity_payload(experiment, c, {}), c, trained)
+
+    assert drawn == ({"optim.wd": choice} if same else None)
+
+
+@pytest.mark.parametrize(
+    ("command", "tag", "shared"),
+    [
+        ("echo {overrides}", "{trial_dir}/{run_name}", True),
+        ("echo {overrides} --group {phase}", "", False),
+        ("echo {overrides} --group $PHASESWEEP_TRIAL_ID", "", False),
+        ("echo {overrides}", "{phase}", False),
+        ("echo {overrides}", "{trial_id}", False),
+    ],
+)
+def test_an_input_that_names_its_phase_or_trial_number_is_shared_within_the_phase_alone(
+    command: str, tag: str, shared: bool
+) -> None:
+    """A path that only says where a trial writes keeps two phases' inputs equal. A phase name or trial number can choose the training, so only the phase that trained the input draws it again."""
+    experiment = make_experiment(
+        trial_command=command,
+        trainer_config={"tag": tag},
+        phases=[
+            Phase.model_validate({"gpu_policy": "none", **phase})
+            for phase in (_p(), _grid("q", "x", 1, 2, 4))
+        ],
+    )
+    payloads = [_identity_payload(experiment, phase, {}) for phase in experiment.phases]
+    trained = trained_input(payloads[0], {"x": 2})
+    assert trained is not None
+
+    own, other = (
+        drawn_params(payload, phase, trained)
+        for payload, phase in zip(payloads, experiment.phases, strict=True)
+    )
+
+    assert own == {"x": 2}
+    assert other == ({"x": 2} if shared else None)
