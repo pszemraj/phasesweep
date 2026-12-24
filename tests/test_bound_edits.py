@@ -104,6 +104,52 @@ def test_loosening_a_bound_publishes_from_the_recorded_trials_and_clears_the_str
 
 
 @pytest.mark.integration
+def test_prune_keeps_the_members_outside_the_bounds_of_a_group_that_lacks_a_result(
+    tmp_path: Path,
+) -> None:
+    """Beside a winner, a configuration whose first repeat fell outside a bound and whose second crashed keeps the first one's directory, so once the bound is corrected the retry completes a group that can still be selected."""
+    fixed = tmp_path / "fixed"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse
+        from pathlib import Path
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--arm", type=float)
+        parser.add_argument("--seed", type=int)
+        args, _ = parser.parse_known_args()
+        with Path({str(tmp_path / "launches")!r}).open("a") as log:
+            log.write(f"{{args.arm}} {{args.seed}}\\n")
+        if (args.arm, args.seed) == (1.0, 2) and not Path({str(fixed)!r}).exists():
+            raise SystemExit(1)
+        print(f"x={{args.arm}}")
+        """,
+    )
+
+    def experiment(n_trials: int, **bounds: float) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=n_trials,
+            sampler=Sampler(type="grid"),
+            search_space={"arm": CategoricalParam(type="categorical", choices=[1.0, 3.0])},
+            repeats=Repeats(key="seed", values=[1, 2]),
+            gpu_policy="none",
+        )
+        return make_experiment(
+            persistent=tmp_path, trainer=trainer, metric=bounded_metric(**bounds), phases=[phase]
+        )
+
+    assert run_experiment(experiment(4, min=2.0))["p"].params == {"arm": 3.0}
+    prune_trial_directories(
+        experiment(4, min=2.0), planned=lambda plan: None, deleted=lambda path, size: None
+    )
+
+    fixed.touch()
+    assert run_experiment(experiment(5))["p"].params == {"arm": 1.0}
+    assert count_launches(tmp_path / "launches") == 5
+
+
+@pytest.mark.integration
 def test_tightening_a_bound_replaces_a_winner_it_rules_out_without_retraining(
     tmp_path: Path,
 ) -> None:
