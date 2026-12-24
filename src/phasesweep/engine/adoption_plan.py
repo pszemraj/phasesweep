@@ -243,7 +243,8 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     scored = [trial for trial in read if trial.state == _COMPLETE]
     # Only a projected measurement keeps the mark.
     marked = sum(trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True for trial in scored)
-    again = marked if marked < len(scored) else 0
+    # One launch or re-read has to measure, and the projection scores each draw once.
+    again = max(0, min(marked, most + len(scored) - 1))
     if complete.partial and not failed.partial and phase.repeats is not None:
         # The accepted result ends once no group ranks. One failed member in each does that without
         # the streak that aborts when every re-read fails.

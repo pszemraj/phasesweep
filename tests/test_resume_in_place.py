@@ -56,6 +56,7 @@ from phasesweep.runtime.process import (
 from tests.conftest import (
     addressed_phase_study,
     await_later_tick,
+    count_launches,
     invoke_cli,
     make_experiment,
     make_trial_context,
@@ -404,6 +405,61 @@ def test_a_corrected_reading_reruns_only_the_trial_that_left_nothing(
     assert sum(trial.state.name == "COMPLETE" for trial in trials) == n_trials
     assert trials[-1].params == marked.params
     assert trials[-1].user_attrs[TRIAL_DIR_ATTR] != marked.user_attrs[TRIAL_DIR_ATTR]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("before", "after", "plan"),
+    [
+        ([1, 2], [1, 2], "would launch 0 to 1 trial, depending on the re-read results"),
+        ([2], [2, 3], "would launch 1 to 2 trials, depending on the re-read results"),
+    ],
+    ids=["another-retry-measures", "a-new-value-measures"],
+)
+def test_the_dry_run_counts_the_retry_that_another_measurement_starts_over(
+    tmp_path: Path, before: list[int], after: list[int], plan: str
+) -> None:
+    """Under a mistyped result path every trainer fails after its last checkpoint and every retry exits 0 over it. Under the corrected path the first measurement, of the other retry or of an added value, trains the value without a result again, and the dry run counts that launch."""
+    launches, fixed = tmp_path / "launches.txt", tmp_path / "fixed"
+    trainer = write_trainer(
+        tmp_path,
+        f"""
+        import json, os, sys
+        from pathlib import Path
+        trial, fixed = Path(os.environ["PHASESWEEP_TRIAL_DIR"]), Path({str(fixed)!r}).exists()
+        with open({str(launches)!r}, "a") as log:
+            log.write("launch\\n")
+        if (trial / "ckpt.txt").exists():
+            sys.exit(0)
+        (trial / "ckpt.txt").write_text("5")
+        if fixed or "--x=2" not in sys.argv:
+            (trial / "r.json").write_text(json.dumps({{"loss": 0.5}}))
+        sys.exit(0 if fixed else 1)
+        """,
+    )
+
+    def experiment(path: str, xs: list[int]) -> Experiment:
+        """Search ``xs``, with a retry for each value of ``before``, and read ``path``."""
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            metric=Metric(extractor=_EXTRACTOR.model_copy(update={"path": path})),
+            n_trials=len(xs) + len(before),
+            sampler=Sampler(type="grid"),
+            search_space={"x": CategoricalParam(type="categorical", choices=xs)},
+        )
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment("typo.json", before))
+    launched = count_launches(launches)
+    assert launched == 2 * len(before)
+    fixed.touch()
+    corrected = experiment("r.json", after)
+    config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
+    assert plan in invoke_cli(["run", "--dry-run", str(config)]).output
+
+    run_experiment(corrected)
+    assert count_launches(launches) - launched == len(after) - len(before) + 1
 
 
 @pytest.mark.integration
