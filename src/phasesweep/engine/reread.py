@@ -909,6 +909,10 @@ def _next_kept(
             fresh = [kept for kept in fresh if group_key(kept.owner.trial.params, axis) in opened]
     if not fresh:
         return []
+    # What the phase took leaves room for what it trained itself.
+    own = [kept for kept in fresh if not kept.lent]
+    if own and len({kept.draw for kept in own}) >= history.target(phase) - len(history.finished):
+        fresh = own
     first = next((kept for kept in fresh if kept.position == at), fresh[0])
     # A loan may fill a draw the phase made even when it cannot choose the next draw.
     return [kept for kept in candidates if kept.draw == first.draw]

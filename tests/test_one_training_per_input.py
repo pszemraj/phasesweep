@@ -547,6 +547,42 @@ def test_two_phases_renamed_at_once_each_keep_their_own_trials(tmp_path: Path) -
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("both", [False, True])
+def test_a_renamed_phase_continues_its_own_search_beside_another_over_the_same_range(
+    tmp_path: Path, both: bool
+) -> None:
+    """The other phase drew other values of ``x`` under another sampler, whether it was dropped or renamed as well."""
+    _trainer(tmp_path)
+    first, second = _drawn("random", 4.0, 3), {**_drawn("tpe", 4.0, 3), "name": "q"}
+    before = run_experiment(_experiment(tmp_path, Step([first, second], 6)))
+    assert before["p"].params != before["q"].params
+    renamed = [{**first, "name": "one"}] if both else []
+
+    after = run_experiment(_experiment(tmp_path, Step([*renamed, {**second, "name": "two"}], 0)))
+
+    assert len(_launched(tmp_path)) == 6
+    assert after["two"].attempt_id == before["q"].attempt_id
+
+
+@pytest.mark.integration
+def test_results_a_phase_took_leave_room_for_its_own(tmp_path: Path) -> None:
+    """More trials fit the widened range than the target holds, so those the phase trained itself, its best among them, go first."""
+    _trainer(tmp_path)
+
+    def step(low: int, high: int) -> Step:
+        space: JsonObject = {"x": {"type": "int", "low": low, "high": high}}
+        return Step([_p(5, 6, 7, 8, 9, 10), {**_part(10, 5), "search_space": space}], 0)
+
+    run_experiment(_experiment(tmp_path, step(2, 10)))
+    narrow = run_experiment(_experiment(tmp_path, step(3, 7)))
+    assert narrow["q"].params == {"x": 3}
+
+    widened = run_experiment(_experiment(tmp_path, step(1, 11)))
+
+    assert widened["q"].params == {"x": 3}
+
+
+@pytest.mark.integration
 def test_a_retained_crash_does_not_supply_a_result_to_a_later_phase(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

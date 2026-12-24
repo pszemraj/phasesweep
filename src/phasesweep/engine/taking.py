@@ -219,17 +219,21 @@ def _moved_here(
 
     here = searches[phase.name]
     moved: set[object] = set()
+    alike: set[object] = set()
     for study in studies:
         named, record = _study_phase(study.study_name), _recorded_identity(study)
         if named is None or record is None:
             continue
         ran = draw_settings(json_object(record["payload"]["phase"]))
         now = searches.get(named[1])
-        # Another sampler goes on with the same values, unless the old name still searches them.
-        if now != ran == here or values(now) != values(ran) == values(here):
-            rows = study.get_trials(deepcopy=False)
-            moved.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in rows)
-    return moved
+        rows = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in study.get_trials(deepcopy=False)}
+        if now != ran == here:
+            moved |= rows
+        elif values(now) != values(ran) == values(here):
+            alike |= rows
+    # Another sampler goes on with the same values, unless the old name still searches them or
+    # another name ran this very search.
+    return moved or alike
 
 
 def winning_attempts(winners: Iterable[Winner]) -> set[str]:
