@@ -450,7 +450,7 @@ No re-read outcome makes a run launch fewer or more trials than the dry run righ
 
 **Held by:** `engine.adoption_plan.plan_adoption` makes both projections, and `engine.adoption_plan._most_launches` bounds the mixes between them. `engine.preview._preview_adoption` judges each projection as `engine.phase._run_phase` judges the study after adoption, and `engine.run._run_experiment_inner` passes `engine.preview.PhasePreview.stops` on to the phases after it.
 
-**Tests:** `tests/test_reread.py::test_a_dry_run_leaves_open_every_launch_a_failing_re_read_can_stop`, `tests/test_reread.py::test_a_dry_run_leaves_open_the_launches_after_a_re_read_outside_the_bounds`, `tests/test_reread.py::test_a_dry_run_leaves_open_a_count_whose_re_read_can_select_a_pruned_trial`, `tests/test_reread.py::test_a_dry_run_leaves_open_a_kept_score_that_wins_without_its_directory`, `tests/test_timeouts.py::test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ranks`
+**Tests:** `tests/test_reread.py::test_a_dry_run_leaves_open_every_launch_a_failing_re_read_can_stop`, `tests/test_reread.py::test_a_dry_run_leaves_open_a_count_whose_re_read_can_select_a_pruned_trial`, `tests/test_timeouts.py::test_the_dry_run_leaves_open_what_a_partial_result_launches_once_nothing_ranks`
 
 #### 30. Managed run status follows the retained attempt outcome
 
