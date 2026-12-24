@@ -688,3 +688,27 @@ def test_goal_flip_carries_the_scores_from_the_changed_reader(tmp_path: Path) ->
         trials[4].user_attrs[ATTEMPT_ID_ATTR],
     )
     assert _launches(launches) == 3
+
+
+def test_a_goal_flip_names_the_goal_beside_a_trial_it_reads_again(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The key that measured nothing for trial 0 is still the current one, so only the goal changed."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        'out.write_text(json.dumps({"loss": launch} | ({"acc": launch} if launch > 1 else {})))',
+    )
+    for key in ("loss", "acc"):
+        run_experiment(_experiment(tmp_path, trainer, _metric(key)))
+    flipped = _experiment(tmp_path, trainer, _metric("acc", goal="maximize"))
+
+    notice = inspect_status(flipped, validate_ledger(flipped)).refusals["p"]
+    assert isinstance(notice, PendingRereadNotice)
+    assert "(metric.goal changed)" in notice.statement
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    run_experiment(flipped)
+
+    (line,) = (each for each in caplog.messages if "reading settings changed" in each)
+    assert '(metric.goal: "minimize" -> "maximize"): re-read 1 finished trial, kept 2' in line
+    assert _launches(launches) == 3
