@@ -985,8 +985,8 @@ class _RaisedTarget(NamedTuple):
     """The raised ``n_trials`` that a text about a stopped or finished phase names."""
 
     n_trials: int
-    #: Whether the phase lacks results its target asked for, all of which a run at it launches.
-    covers: bool
+    #: The results the phase lacks of those its target asked for, all of which a run at it launches.
+    missing: int
 
 
 def _covering_target(
@@ -1044,15 +1044,15 @@ def _raised_target(
     if distinct is None or (draws_whole_groups(phase) and phase.n_trials < distinct):
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
         launching = next(raised for raised in raises if _trial_target(raised, trials) > finished)
-        return _RaisedTarget(launching.n_trials, False)
+        return _RaisedTarget(launching.n_trials, 0)
     measured = _measured_draw_positions(trials)
     covering = _covering_target(phase, trials, measured)
     if covering is not None:
-        return _RaisedTarget(max(lowest, covering), True)
+        return _RaisedTarget(max(lowest, covering), covering - finished)
     cells = drawn_cells(phase, retried=0)
     if cells is not None and len(measured) >= cells:
         return None
-    return _RaisedTarget(max(lowest, finished + 1), False)
+    return _RaisedTarget(max(lowest, finished + 1), 0)
 
 
 def _corrected_bound(one: bool) -> str:
@@ -1123,8 +1123,7 @@ def with_next_launch(
     :param Experiment experiment: Config whose storage and bounds judge the recorded trials.
     :param Phase phase: The phase.
     :param optuna.Study study: Its study.
-    :param Mapping[str, object] | None abort: The standing abort, or ``None`` when the phase
-        reached its target.
+    :param Mapping[str, object] | None abort: The standing abort, or ``None`` at the target.
     :return str: The text and its closing sentence.
     """
     if not experiment.persistent:
@@ -1138,11 +1137,16 @@ def with_next_launch(
             f"a {_corrected_bound(one)}"
         )
     trials = study.get_trials(deepcopy=False)
+    finished = _finished_trials(trials)
     raised = _raised_target(phase, trials, abort)
     if raised is not None:
         ended = _ending_trials(experiment, study, abort)
         failed = [trial for trial in ended if trial.state == optuna.trial.TrialState.FAIL]
         key = f"phases[{phase.name}].n_trials"
+        # A higher limit runs what the target has left, to which a raised n_trials adds a trial.
+        open_target = len(finished) < _trial_target(phase, trials)
+        streak = _tripped_streak(abort or {}) if open_target else None
+        limit = f"phases[{phase.name}].max_consecutive_failures above {streak} runs the rest."
         if any(_failure_reason_starts(trial, LOST_RUN_REASON_PREFIX) for trial in failed):
             text = (
                 f"{text} Some results went with their MLflow runs; a score read earlier still "
@@ -1150,40 +1154,36 @@ def with_next_launch(
             )
         elif any(map(_trainer_finished, failed)):
             text = f"{text} {_unread_results(ended)}"
-            if not raised.covers:
-                return text
-            # Corrected settings supply the result of every trainer that finished, so a raise is
-            # named only for the other configurations: when they do not fit the target, and when
-            # their retries come before one that would train a finished configuration again.
+            # Corrected settings read what finished, so a raise is named only for configurations
+            # that do not fit the target and are retried before a finished one would be.
             positions = _draw_positions(trials)
-            finished = _finished_trials(trials)
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
-            left = _covering_target(phase, trials, read)
-            if left is None or left <= phase.n_trials:
-                return text
-            named = max(left, _lowest_raise(phase, abort))
-            owed = _failed_draws(phase.model_copy(update={"n_trials": named}), trials)
-            again = [positions[trial.number] in read for trial in owed]
-            return f"{text} {key}={named} runs the rest." if again == sorted(again) else text
+            covering = _covering_target(phase, trials, read) if raised.missing else None
+            if covering is not None and covering > phase.n_trials:
+                named = max(covering, _lowest_raise(phase, abort))
+                owed = _failed_draws(phase.model_copy(update={"n_trials": named}), trials)
+                again = [positions[trial.number] in read for trial in owed]
+                if again == sorted(again):
+                    return f"{text} {key}={named} runs the rest."
+            return text if streak is None else f"{text} If the settings are right, {limit}"
         elif failed and all(
             _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
         ):
-            text = f"{text} Every failed trial was stopped by timeout_seconds_per_trial."
-            if raised.covers:
-                return f"{text} Raise it; {key}={raised.n_trials} then runs every missing result."
-            return f"{text} Raise it; more trials run once {key} is at least {raised.n_trials}."
+            text = f"{text} timeout_seconds_per_trial stopped every failed trial; raise it too."
         elif not failed and any(
             _trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended
         ):
             text = f"{text} A {_corrected_bound(len(ended) == 1)}"
-        if raised.covers:
-            return f"{text} {key}={raised.n_trials} runs every missing result."
+        if raised.missing:
+            return f"{text} {key}={raised.n_trials} runs the {plural(raised.missing, 'missing result')}."
+        if streak is not None:
+            return f"{text} {limit}"
         return f"{text} It runs again once {key} is at least {raised.n_trials}."
     # Every configuration was measured, so the bounds alone withhold a winner. Only a streak is
     # judged again under other ones: any other abort stands under them.
     if abort is not None and _tripped_streak(abort) is None:
         return text
-    return f"{text} A {_corrected_bound(len(_finished_trials(trials)) == 1)}"
+    return f"{text} A {_corrected_bound(len(finished) == 1)}"
 
 
 def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:

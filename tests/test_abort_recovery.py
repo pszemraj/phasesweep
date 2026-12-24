@@ -53,9 +53,9 @@ def test_topup_after_abort_runs_new_work_and_clears_durable_abort(tmp_path: Path
         run_experiment(_experiment(tmp_path))
     (tmp_path / "healthy").touch()
 
-    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=7 runs every missing result\.$"):
+    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=7 runs the 4 missing results\.$"):
         run_experiment(_experiment(tmp_path))
-    with pytest.raises(TrialTargetRefusedError, match=r"n_trials=6 runs every missing result\.$"):
+    with pytest.raises(TrialTargetRefusedError, match=r"n_trials=6 runs the 3 missing results\.$"):
         run_experiment(_experiment(tmp_path, n_trials=4))
     assert count_launches(launches) == 3
     assert not _last_successful_generation_path(_experiment(tmp_path)).exists()
@@ -107,7 +107,7 @@ def test_raised_failure_limit_does_not_retire_a_fatal_abort(
 
     for dry_run in (True, False):
         with pytest.raises(
-            PhaseAbortRefusedError, match=r"n_trials=6 runs every missing result\.$"
+            PhaseAbortRefusedError, match=r"n_trials=6 runs the 5 missing results\.$"
         ):
             run_experiment(_experiment(tmp_path, max_consecutive_failures=5), dry_run=dry_run)
     assert count_launches(tmp_path / "launches") == 0

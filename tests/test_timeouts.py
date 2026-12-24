@@ -587,11 +587,11 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
     [
         (
             FloatParam(type="float", low=0.0, high=10.0),
-            "more trials run once phases[p].n_trials is at least 3.",
+            "It runs again once phases[p].n_trials is at least 3.",
         ),
         (
             IntParam(type="int", low=0, high=1),
-            "phases[p].n_trials=4 then runs every missing result.",
+            "phases[p].n_trials=4 runs the 2 missing results.",
         ),
     ],
     ids=["endless", "finite"],
@@ -628,7 +628,8 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
         )
 
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(2, 0.5)])
-    named = re.escape(f"stopped by timeout_seconds_per_trial. Raise it; {advice}") + "$"
+    timeout = "timeout_seconds_per_trial stopped every failed trial; raise it too."
+    named = re.escape(f"{timeout} {advice}") + "$"
     with pytest.raises(NoFeasibleTrialError, match=named):
         run_experiment(short)
     reasons = {trial.user_attrs[FAILURE_REASON_ATTR] for trial in phase_trials(short)}

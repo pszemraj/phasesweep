@@ -7,6 +7,7 @@ winner chosen while some cell failed says so through its survivorship check.
 from __future__ import annotations
 
 import logging
+import re
 import signal
 from pathlib import Path
 from typing import Literal
@@ -42,6 +43,7 @@ from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR, TRIAL_OU
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import LogRegexExtractor
+from phasesweep.runtime.terminal import plural
 from tests.conftest import (
     bounded_metric,
     invoke_cli_boundary,
@@ -93,7 +95,7 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
             run_experiment(original)
         assert str(refused.value) == (
             "Phase 'p' has no winner: no repeat group is complete; each needs all 2 trials inside "
-            "the bounds. phases[p].n_trials=3 runs every missing result."
+            "the bounds. phases[p].n_trials=3 runs the 1 missing result."
         )
     else:
         assert run_experiment(original)["p"].metric == 1.0
@@ -131,19 +133,6 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
         pytest.param({"space": False}, "F", 9, 1, 2, True, 1, id="fixed-configuration"),
         pytest.param({"sampler": "tpe", "high": 9}, "II", 9, 2, 3, False, 1, id="tpe"),
         pytest.param({"sampler": "tpe", "high": 9}, "FF", 2, 5, 7, True, 5, id="tpe-streak"),
-        pytest.param(
-            {"sampler": "tpe", "high": None}, "FF", 2, 5, 6, False, 4, id="endless-tpe-streak"
-        ),
-        pytest.param(
-            {"sampler": "random", "repeats": 3, "high": 9},
-            "F",
-            1,
-            6,
-            7,
-            False,
-            6,
-            id="failed-member",
-        ),
         # Nothing is left to retry, so 7 and 8 fill no new group of three and launch nothing.
         pytest.param(
             {"sampler": "random", "repeats": 3, "high": 9},
@@ -174,7 +163,7 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
         return _shaped(tmp_path, trainer, target, limit=limit, **shape)
 
     sentence = (
-        f" phases[p].n_trials={named} runs every missing result."
+        f" phases[p].n_trials={named} runs the {plural(launches, 'missing result')}."
         if covers
         else f" It runs again once phases[p].n_trials is at least {named}."
     )
@@ -316,6 +305,10 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
     )
     if raised is not None:
         closing += f" phases[p].n_trials={raised} runs the rest."
+    elif left:
+        closing += (
+            " If the settings are right, phases[p].max_consecutive_failures above 2 runs the rest."
+        )
     for error in (live.value, refused.value):
         assert str(error).endswith(closing), error
         assert (raised is None) == ("n_trials" not in str(error))
@@ -324,6 +317,36 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
     followed = _shaped(tmp_path, trainer, raised or configured, limit=limit, **shape)
     assert run_experiment(followed)["p"].metric == 0.5
     assert len(calls.read_text().splitlines()) == len(script) + left
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("shape", "script", "limit"),
+    [
+        ({"high": 6}, "NN", 2),
+        ({"sampler": "tpe", "high": None}, "NN", 2),
+        ({"sampler": "tpe", "high": None}, "FF", 2),
+        ({"sampler": "random", "repeats": 3, "high": 9}, "F", 1),
+    ],
+    ids=["diverged-grid", "diverged-endless", "crashed-endless", "crashed-member"],
+)
+def test_a_streak_that_left_trials_names_the_limit_that_runs_them(
+    tmp_path: Path, shape: dict[str, object], script: str, limit: int
+) -> None:
+    """A raised ``n_trials`` would add a trial, which trains a diverged value again. The live text and the next run's refusal name ``max_consecutive_failures`` instead, for a diverged value as the step when the settings are right, and a run above it trains only what the target has left."""
+    trainer, calls = _scripted_trainer(tmp_path, script)
+    step = f"phases[p].max_consecutive_failures above {limit} runs the rest."
+    if "N" in script:
+        step = f"without retraining. If the settings are right, {step}"
+    for error in (NoFeasibleTrialError, PhaseAbortRefusedError):
+        with pytest.raises(error, match=re.escape(step) + "$"):
+            run_experiment(_shaped(tmp_path, trainer, 6, limit=limit, **shape))
+
+    above = _shaped(tmp_path, trainer, 6, limit=limit + 1, **shape)
+    run_experiment(above)
+
+    assert len(calls.read_text().splitlines()) == 6
+    assert not any(RERUN_OF_ATTR in trial.user_attrs for trial in phase_trials(above))
 
 
 @pytest.mark.integration
