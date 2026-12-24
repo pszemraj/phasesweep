@@ -6,8 +6,6 @@ You need Python 3.11 or later on the Linux or macOS server, an experiment that p
 
 ### 1. Install the MCP extra
 
-Install PhaseSweep and its optional MCP dependency in the Python environment that provides the server executable:
-
 ```bash
 pip install "phasesweep[mcp]"
 ```
@@ -16,7 +14,7 @@ For tracked experiments, install `phasesweep[mcp,wandb]` for W&B or `phasesweep[
 
 ### 2. Create and review the catalog
 
-If you need an experiment, `phasesweep init` writes `starter.yaml` without overwriting files. See the [configuration guide](config.md) for other templates and reference lookups, including `explain_config`.
+If you need an experiment, `phasesweep init` writes `starter.yaml` without overwriting files. See [templates](config.md#templates) and [reference lookups](config.md#reference-lookups), including `explain_config`.
 
 Before cataloging a source-checkout trainer, follow the [trainer environment preflight](config.md#source-checkout-preflight) to verify its imported library and supported arguments under the configured environment. Then create the catalog:
 
@@ -24,7 +22,7 @@ Before cataloging a source-checkout trainer, follow the [trainer environment pre
 phasesweep mcp init-catalog --from ./starter.yaml
 ```
 
-The scaffold validates and writes `catalog.yaml`, provisions its [private state](mcp.md#fresh-mcp-state), and prints each trainer's working directory. Repeat `--from` to add experiments or pass `-o` for another filename. The command refuses to overwrite an existing catalog. Each config filename supplies an entry ID. The entries are read-only with `visible_params: none` until you edit their [permissions](mcp.md#the-catalog).
+The scaffold validates and writes `catalog.yaml`, provisions [private state](mcp.md#fresh-mcp-state), and prints each trainer's working directory. Repeat `--from` to add experiments or use `-o` for another filename. The catalog must be new. Each config filename supplies an ID. Entries are read-only with `visible_params: none` until you edit their [permissions](mcp.md#the-catalog).
 
 For a config beneath the catalog directory, the scaffold writes a relative path and `cwd: "."`. Other configs get absolute paths and use their own directory as `cwd`. See the [catalog fields](mcp.md#the-catalog) for how `cwd` and `execution.cwd` interact.
 
@@ -40,17 +38,13 @@ The check prints `ok` with permissions and `trainer cwd` for ready entries and t
 
 ### 3. Configure your client
 
-PhaseSweep never reads or writes MCP client configuration files; the operator manages the client-owned server entry.
-
-Configure your client's stdio server with the absolute `phasesweep-mcp` executable and reviewed catalog path, following its documentation for configuration scope and restart behavior:
+Add a stdio server to your client with both paths absolute. The client manages the entry, configuration scope and restart behavior.
 
 ```text
 /absolute/path/to/phasesweep-mcp --catalog /absolute/path/to/catalog.yaml
 ```
 
-For a server on another machine, the client's command is an [SSH command](#over-ssh) instead.
-
-To run the stdio server directly instead:
+Use [SSH](#over-ssh) if the server is on another machine. To start the server directly from a shell, run
 
 ```bash
 phasesweep mcp serve --catalog /absolute/path/to/catalog.yaml
@@ -94,7 +88,7 @@ After disconnecting, use the [reconnection workflow](mcp.md#tool-workflow). Run 
 
 ### 4. Verify the connection
 
-Restart or reconnect the client as required. Ask the agent to use PhaseSweep to list the approved experiments and permitted actions. Name PhaseSweep because the server tells agents to wait for an explicit request to use it. Check the returned catalog entries and any `catalog_status` remedy. A launch needs a separately authorized request. See the [tool workflow](mcp.md#tool-workflow).
+Restart or reconnect the client as required. Ask it to use PhaseSweep to list approved experiments and permitted actions. Check the entries and any `catalog_status` remedy. See the [tool workflow](mcp.md#tool-workflow) for the explicit request to use PhaseSweep and the separate authorization to launch.
 
 To check the same operation without a client, run it from a shell:
 
@@ -110,7 +104,7 @@ Use the [catalog check](#2-create-and-review-the-catalog) after edits. If you re
 
 - `the MCP package is not installed`: install the MCP extra in the environment that supplies `phasesweep-mcp`.
 - The client cannot start the server: verify the paths in its [stdio entry](#3-configure-your-client) or [SSH command](#over-ssh), then run [the catalog check](#2-create-and-review-the-catalog).
-- Permission refusals and catalog path or storage errors point to the [catalog rules](mcp.md#the-catalog). For `catalog_status.stale: true`, or a `catalog_status.remediation` naming an entry that failed to load, run the catalog check and read the server's stderr.
+- For permission refusals or catalog path and storage errors, see [catalog rules](mcp.md#the-catalog). For `catalog_status` failures, run the catalog check and read the server's stderr.
 - For a missing trainer program, check the [client](#3-configure-your-client) or [SSH](#over-ssh) environment. For a changed cohort, see [the environment remedy](runtime.md#resolve-a-changed-study-or-trainer-environment).
 
 For launch and lock refusals, unreadable or orphaned run records, a runner that exited before startup, or any required recovery, use the [operator recovery guide](mcp.md#run-state-and-recovery). [PID namespace guidance](mcp.md#pid-namespaces) applies to a run launched from a sandboxed shell. Follow `failure.remediation` when a [terminal snapshot is unavailable](mcp.md#reading-status-responses).

@@ -20,17 +20,17 @@ experiments:
     visible_params: none
 ```
 
-The server validates the catalog and experiment files at startup. Both reject unknown fields and duplicate keys. An invalid catalog, including one entry with an invalid `id`, `description` or `visible_params`, or an unusable `state_dir` prevents startup and exits 2. If an entry fails on its own, the server reports its ID and the reason on stderr and serves the valid entries in full, launches included; an `id` two entries share fails the second, and neither is served. Only tools called for the failed ID refuse, naming the entry and directing the operator to `mcp check`; `list_experiments` leaves it out and names it in `catalog_status.remediation`. Saved-run reads and lookup still work, and cancellation by a saved run ID follows the permissions below.
+The catalog and experiment YAML reject unknown fields and duplicate keys. Startup exits 2 for an invalid catalog, including any entry with a malformed `id`, `description` or `visible_params`, or for an unusable `state_dir`. A config or path error confined to one entry leaves the other entries available, including for launch. For a repeated ID, the second entry fails and neither is served. Affected experiment tools name the ID and direct the operator to `mcp check`. Saved-run reads and lookup still work, and cancellation follows the table below.
 
-Catalog-backed tools check for edits on every call, including changes to the resolved paths of configs, working directories, artifact roots and journals. A broken entry fails alone as at startup. The server refuses a whole reload if the catalog is invalid, `state_dir` changed or two entries resolve to the same output or study. In the last case, reordering the entries could otherwise move the failure onto a live run.
+Catalog-backed tools check for edits on every call, including changes to resolved config, working-directory, artifact-root and journal paths. A broken entry fails on its own. An invalid catalog, changed `state_dir`, or two entries sharing an output or study cause a catalog-wide refusal. The alias rule prevents reordering entries from moving a failure onto a live run.
 
-A refused reload keeps the previous catalog for reads and cancellation, blocks inspection of changed configs and blocks all launches. Entries whose root or journal changed stay unavailable. Run [the catalog check](mcp_setup.md#2-create-and-review-the-catalog) for the diagnostic. Restart the server if `state_dir` changed.
+A refused reload keeps the previous catalog for reads and cancellation, blocks inspection of changed configs and blocks every launch. An entry whose root or journal changed stays unavailable. Run [the catalog check](mcp_setup.md#2-create-and-review-the-catalog) and read the server's stderr for the diagnostic. Restart the server if `state_dir` changed.
 
 After a [move](runtime.md#moving-a-project-or-its-runs), point the entry at the new config and follow the [recovery instructions](#run-state-and-recovery) for its tree and journal. The run follows the tree holding its generation once the original is gone. Reads keep the entry's `visible_params`. See [sweeps started outside MCP](#sweeps-started-outside-mcp) for a CLI sweep whose explicit journal moved.
 
 While the original stands, a [copy](runtime.md#copies-and-backups) cannot claim its run, even if both catalogs share `state_dir`. The copy's `get_latest_run` reports its own sweep on disk or says it has none. Reads of the original run by ID hide sampled values. `cancel_run` leaves the original alone and `launch_run` names the active run blocking it. Recovery refuses the copy because its records can name the original's trainers.
 
-Catalog-backed reads expose `catalog_status.stale`, `reload_refusal` (`invalid` or `state_dir_changed`) and a path-free `remediation` naming affected IDs. `stale` is true only for a refused reload; while stale, `list_experiments` reports `capabilities.launch: false` for every entry. A failed entry alone leaves `stale` false and sets `remediation` in `list_experiments` and in `get_latest_run` for that ID. A successful reload clears the flag. The server logs accepted and refused reloads on stderr.
+Catalog-backed reads expose `catalog_status.stale` and `reload_refusal` (`invalid` or `state_dir_changed`). A refused reload sets `stale: true` and disables launch in every entry's capabilities until a successful reload. For an isolated failure, `stale` stays false. `list_experiments` omits failed entries, and both it and `get_latest_run` for a failed ID give path-free `catalog_status.remediation`. The server logs failed entries and accepted or refused reloads on stderr.
 
 These are all accepted catalog fields. Entry paths expand `~`; relative `state_dir`, `experiments[].config` and `experiments[].cwd` paths resolve against the directory containing the catalog, independently of the server's launch directory.
 
@@ -50,7 +50,7 @@ These are all accepted catalog fields. Entry paths expand `~`; relative `state_d
 
 MCP experiments need [persistent storage](runtime.md#storage-and-locks). The catalog rejects `storage: null` because an in-memory study cannot be monitored or resumed across processes. Each run records the experiment file's directory at launch and resolves its config snapshot against it. To share the study with the CLI, start from the entry's `cwd` or set [`execution.cwd`](config.md#trainer-contract).
 
-Install PhaseSweep for the interpreter that runs the server or `phasesweep mcp call`. The detached runner uses that interpreter and strips `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` and `PYTHONEXECUTABLE` from the calling process's environment. It records its identity before entering the project directory. See the [launch invariant](invariants.md#9-nothing-runs-before-its-process-identity-is-durable) for interpreter isolation. Use `env.PYTHONPATH` when the trainer needs it, following the [trainer contract](config.md#trainer-contract). Choose the server's `PATH` in [client setup](mcp_setup.md#3-configure-your-client).
+The detached runner uses the server or shell caller's Python interpreter and strips ambient `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` and `PYTHONEXECUTABLE`. It [records its identity](invariants.md#9-nothing-runs-before-its-process-identity-is-durable) before entering the project directory. Set `env.PYTHONPATH` if the trainer needs it and set server `PATH` in [client setup](mcp_setup.md#3-configure-your-client).
 
 ## Fresh MCP state
 
@@ -62,7 +62,7 @@ The server instructs agents to use these tools only when the user asks for Phase
 
 1. Discover approved experiments with `list_experiments`, which returns the whole catalog. Clients that support resources can read the same list from `phasesweep://catalog`.
 2. Read the chosen experiment's phase plan, metric and permissions with `inspect_experiment(experiment_id)`. Its `warnings` list starts with each phase that would [train its parent's result again](runtime.md#reuse-the-parents-result) because a searched key is left to the trainer's default, then each phase's sampler and trial-budget warnings. If the server can compose the first phase's trainer environment, it also reports missing names from `execution.inherit_env` and `execution.passthrough_env`, with the [usual exemptions](config.md#trainer-contract). A name the [runner strips](#the-catalog) counts as missing. A listed name supplied by the config's `env` or by a tracker counts as present. Missing-variable warnings list names only. No warning blocks a launch. Relay them before asking for authorization.
-3. Get explicit authorization to launch the chosen experiment. Then call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`. Relay its `warning` when present. It means the server or the shell running `phasesweep mcp call` is outside the host's initial PID namespace, and the runner ends when that namespace does. Use a host shell or host server for runs that must outlast a sandbox. See [PID namespaces](#pid-namespaces).
+3. Get explicit authorization, then call `launch_run(experiment_id, from_phase?)` and keep its top-level `run_id`. Relay any `warning`: the run ends when the [sandbox PID namespace](#pid-namespaces) ends. Use a host shell or server for runs that must outlast it.
 4. Follow that ID with `await_run`. Use `get_run_status(run_id)` for a single status check and `get_run_results(run_id)` for terminal results. Call `cancel_run(run_id)` only at the user's request and when permitted.
 
 Use `get_latest_run(experiment_id)` when reconnecting without the run ID, or to find a sweep the operator started with `phasesweep run`, whose `run.run_id` is then the experiment ID (see [sweeps started outside MCP](#sweeps-started-outside-mcp)). Resume monitoring with `run.run_id` if found. It returns only the newest run; no tool lists older ones, which stay readable by the IDs a client kept. If it returns `found: false` and `run: null`, stop. A missing handle gives no permission to launch a replacement.
@@ -90,15 +90,15 @@ Use `explain_config(key?)` for [configuration help](config.md#reference-lookups)
 
 ### Calling a tool from a shell
 
-`phasesweep mcp call` runs one catalog tool in the calling process for scripting or debugging. `phasesweep mcp call --help` shows the JSON arguments for each tool without a catalog or a running server. See [connection verification](mcp_setup.md#4-verify-the-connection) for a shell call that lists the catalog. To inspect a specific experiment, pass its ID as a tool argument.
+`phasesweep mcp call` runs one tool in the calling process. Its `--help` lists the tools and JSON arguments without loading a catalog. See [connection verification](mcp_setup.md#4-verify-the-connection) for the list command.
 
 ```bash
 phasesweep mcp call inspect_experiment --catalog /absolute/path/to/catalog.yaml '{"experiment_id": "tiny_lm"}'
 ```
 
-The optional last argument is a JSON object of tool arguments and defaults to `{}`. The call goes through the server's own dispatch, so the strict input schema and redaction apply as for a connected client, and the catalog's permissions are the only authority: `launch_run` here starts a real detached run. Exit code 0 prints the result on stdout: the structured result as JSON, or the text for `get_guide`. Exit code 1 prints the tool error on stderr, the same text a client receives in its `isError` result. Exit code 2 means a tool name `phasesweep mcp call --help` does not list, an argument that is not a JSON object, a missing MCP extra, or a catalog that cannot be loaded as a whole. If entries fail independently, the command reports them on stderr and serves the entries that load. `catalog_status.stale` stays false. Two entries sharing an output or study cause a [catalog-wide refusal](#the-catalog) and set `stale` to true.
+The optional last argument is a JSON object and defaults to `{}`. Server dispatch applies the same input schema and [permissions and redaction](#security-boundary) as a connected client. Exit 0 prints the result as JSON, or text for `get_guide`, to stdout. Exit 1 prints the same tool error a client receives in its `isError` result to stderr. Exit 2 means an unknown tool, invalid JSON object, missing MCP extra or unloadable catalog. Individual entry failures and [catalog-wide reload refusals](#the-catalog) are reported as in a connected session.
 
-This shell loop requires `jq`. It repeats `await_run` with the same `run_id` until the run reaches a terminal state or needs recovery.
+This loop requires `jq` and waits on the same `run_id`. If a call fails, the error is on stderr and `$out` is empty.
 
 ```bash
 catalog=/absolute/path/to/catalog.yaml
@@ -109,8 +109,6 @@ done
 echo "$out" | jq '.run'
 ```
 
-The loop ends when the run reaches a terminal state, requires recovery, or a call fails; in the last case the error is already on stderr and `$out` is empty.
-
 ## Reading status responses
 
 `get_run_status` and `await_run` report process state, phase progress and winner presence. They report failures under `run.failure`. `get_run_results` reports completeness, a top-level `failure` and winner details under the [visibility policy](#security-boundary). The tool output schemas give each field's type and describe most of them.
@@ -119,7 +117,7 @@ The loop ends when the run reaches a terminal state, requires recovery, or a cal
 - Finished counts include `COMPLETE`, `INFEASIBLE` and `FAIL`. Remaining work includes scheduled reruns. `attempts_this_run` includes attempts stopped before their trainer launched. `taken_trials` counts the finished trials that another phase's result filled without training, in this run or an earlier one. They are never in `attempts_this_run` or `finished_trials_before_run`, so `finished_trials_before_run`, `finished_trials_this_run` and `taken_trials` add up to `finished_trials_total`. `target_already_satisfied` means no trial needed training in this run: the trials finished before it, with any taken from another phase, met the target. See the [trial states](runtime.md#inspection-commands) for details.
 - Counts describe the study addressed by the [reading settings](runtime.md#correct-a-reading-setting) and inherited values. When a re-read is pending, `reread_pending.statement` names the changed settings, or says that the phases before this one changed. `reread_pending.finished_trials` counts finished trials the next run can reuse by carrying their outcome or reading their evidence again.
 
-A live `get_run_results` can show winners already recorded for the represented generation before a final publication. `get_run_results` is pinned to the requested run. Use `get_run_status` or `await_run` to check whether the run has finished. A terminal MCP read uses the run's frozen snapshot when available. An absent or unreadable snapshot stays unavailable. If confirmed recovery settles a trial in a snapshot, the verdict comes from the study that launched the attempt. `catalog_status` and the config-match check reflect the current catalog.
+A live `get_run_results` can show winners recorded before final publication. Check completion with `get_run_status` or `await_run`. A terminal MCP read uses that run's frozen snapshot. If confirmed recovery settles a trial in it, the verdict comes from the study that launched the attempt. `catalog_status` and the config-match check reflect the current catalog.
 
 | Field | Interpretation |
 | --- | --- |
@@ -162,9 +160,7 @@ Each winner includes [confound verdicts](runtime.md#confound-verdicts) with coun
 
 Both status and results count `interrupted_reruns`, the finished reruns of interrupted trials whose trainers launched, and `interrupted_reruns_earlier_attempt`, the subset that scored an earlier attempt's result. Confirmed recovery updates those counts in the frozen snapshot. `winner_interrupted_rerun` says whether the winner draws on one of those reruns.
 
-`recovery_required: true` means the operator needs to act. Follow the step in `failure`, if it gives one, and see [run state and recovery](#run-state-and-recovery).
-
-Frozen scientific reads need no tracking SDK, credentials, or remote access.
+When `recovery_required` is true, follow any step in `failure` and see [run state and recovery](#run-state-and-recovery). Frozen scientific reads need no tracking SDK, credentials or remote access.
 
 For MLflow, `get_run_status` and `await_run` report live `tracking_delivery` counts, including after the scientific results freeze. The `pending` total covers uploads and run creations in the scope of [delivery for this run ID](mlflow.md#result-delivery-and-recovery). That scope can include an equivalent older upload the run shares and a bound summary run whose delivery record is still owed after closeout. Pending delivery leaves scores and winners available. `get_run_results` omits delivery counts.
 
@@ -172,7 +168,7 @@ For a terminal run with work pending, `tracking_delivery.remedy` counts the pend
 
 ## Run state and recovery
 
-Each run has a UUID-bearing handle in `state_dir/runs/` and its runner log, saved config, status, lease and recovery files in `state_dir/logs/`. The runner log is separate from the experiment's [trainer and engine logs](runtime.md#following-a-run).
+A run's handle lives in `state_dir/runs/`. Its saved config, status, lease, recovery files and runner log live in `state_dir/logs/`, separate from the [trainer and engine logs](runtime.md#following-a-run).
 
 [CLI inspection](runtime.md#inspection-commands) shows the current study. For the attempts of an earlier run, open a [copy of the ledger](runtime.md#inspect-the-ledger-with-optuna) in `optuna-dashboard` and filter its trials on the `phasesweep_generation_id` user attribute, which holds the run ID. Both can expose catalog-hidden values and require separate authorization for agent access.
 
@@ -186,11 +182,11 @@ An operator can inspect or remove an abandoned launch with `recover-run`. A late
 
 Nothing restarts a detached run. It survives a client disconnect and server restart while its host session remains alive. If the runner dies without a status within one boot, it keeps blocking launches of its experiment until recovery. After a reboot, a run with no status reads `failed` because the boot ID proves the processes are gone. A pending result snapshot or unconfirmed cleanup can still require recovery. Check `run.recovery_required` before launching again. The next launch reruns interrupted trials first.
 
-For automatic restart use a [service-managed CLI run](runtime.md#leaving-a-sweep-unattended) with the entry's config and working directory. Check the [tracked environment](config.md#trainer-contract) before switching launch methods. An authorized MCP launch can replay a CLI publication when the config still matches.
+For automatic restart use a [service-managed CLI run](runtime.md#leaving-a-sweep-unattended) with the entry's config and working directory. Match the [tracked environment](config.md#trainer-contract) before switching launch methods. An authorized MCP launch can replay a matching CLI publication.
 
 `launch_run` checks [copies](runtime.md#copies-and-backups) and [locks and writable directories](runtime.md#journal-access-and-host-locks) before starting a runner. A CLI run and an MCP run cannot hold the same experiment lock. A busy refusal names the running experiment and its MCP run ID if it has one. If that run needs recovery, the refusal gives that step. If another sweep acquires the lock or starts between the probe and the launch, the runner reports `experiment_busy`.
 
-The error `another launch or recovery is in progress on this server` means the launch lock for this `state_dir` is held. A launch, catalog check or recovery can hold it. Retry once that operation finishes. For a lock-directory access failure, point `PHASESWEEP_LOCK_DIR` at a directory the server can write. See [storage and locks](runtime.md#storage-and-locks).
+`another launch or recovery is in progress on this server` means a launch, catalog check or recovery holds the launch lock for this `state_dir`. Retry after it finishes. For a lock-directory access failure, set `PHASESWEEP_LOCK_DIR` to a writable directory. See [storage and locks](runtime.md#storage-and-locks).
 
 If `mcp check` or `launch_run` reports unreadable or orphaned records, the server cannot tell which runs are live and refuses every launch. Run the following on the server host as the server user, substituting the affected run ID.
 
@@ -254,7 +250,7 @@ Run `recover-run` from a host shell outside any sandbox. A free lease proves onl
 
 ## Security boundary
 
-Tools take catalog experiment IDs, run IDs and their documented control arguments. The operator-authored catalog maps experiments to configs. The server enforces the catalog's launch and cancellation permissions. The request for user authorization is an instruction to the agent. A caller with direct tool access, including through `phasesweep mcp call`, can exercise the permissions the catalog grants.
+Tools accept experiment IDs, run IDs and documented control arguments. Anyone with direct tool access can exercise the [catalog permissions](#the-catalog), including via `phasesweep mcp call`. The request for user authorization is an instruction to the agent.
 
 `visible_params` filters sampled parameter values. A withheld value in a winner's `params` appears as `<redacted>` under its parameter name, with `params_redacted: true` on that winner. `inspect_experiment` exposes search-space key names. When a winner is returned, its metric and `observed` measurements stay visible under every parameter policy.
 
