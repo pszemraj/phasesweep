@@ -353,7 +353,8 @@ def test_a_removed_constraint_counts_no_changed_outcomes(
     run_experiment(_experiment(tmp_path, memory_max=15))
     caplog.set_level(logging.INFO)
 
-    assert run_experiment(_experiment(tmp_path))["p"].metric == 0.3
+    unconstrained = _experiment(tmp_path).model_copy(update={"constraints": []})
+    assert run_experiment(unconstrained)["p"].metric == 0.3
 
     (line,) = (each for each in caplog.messages if "re-read 3 finished trials" in each)
     assert "changed outcome" not in line
