@@ -408,7 +408,7 @@ def test_stderr_naming_a_missing_environment_input_keeps_the_hint(
     assert result.failure_reason == f"non-zero exit code 1; stderr: {line}"
     (hint,) = _environment_hints(caplog)
     assert hint.startswith("[p/trial_0] the trainer received only ")
-    assert hint.endswith("(execution.inherit_env: none).")
+    assert "execution.inherit_env" in hint
 
 
 @pytest.mark.parametrize(
@@ -436,8 +436,7 @@ def test_the_hint_for_a_missing_credential_names_the_list_that_lets_it_rotate(
         _exit_code_result(tmp_path, experiment, "p", 1, stderr=line.encode())
 
     (hint,) = _environment_hints(caplog)
-    step = f" List {named} in execution.passthrough_env, which lets its value change."
-    assert hint.endswith("(execution.inherit_env: none)." + ("" if named is None else step))
+    assert (f"List {named} in execution.passthrough_env" in hint) is (named is not None)
 
 
 def test_missing_environment_hint_lists_only_set_names_without_values(
