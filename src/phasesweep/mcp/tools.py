@@ -186,7 +186,7 @@ def _runner_environment() -> dict[str, str]:
 
 
 def _plan_warnings_for_agent(experiment: Experiment) -> list[str]:
-    """Collect the plan warnings an agent can read: a parent's result a grid trains again, sampler advice and unset listed variables.
+    """Collect the plan warnings an agent can read: a parent's result a phase trains again, sampler advice and unset listed variables.
 
     The search-space and experiment-wide warnings quote config values and choices, which invariant 42 keeps out of every MCP response. A trainer-default warning holds only a phase name and its searched keys, and a sampler warning a phase name, its trial budget and sampler settings.
 

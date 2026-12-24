@@ -31,7 +31,7 @@ from phasesweep.config.models import (
     _metric_semantics_payload,
     experiment_warnings,
 )
-from phasesweep.config.search import sampler_warnings, search_space_warnings
+from phasesweep.config.search import distinct_trials, sampler_warnings, search_space_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
     PhaseTimeoutError,
@@ -144,9 +144,9 @@ class PublicationHook(Protocol):
 
 
 def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
-    """Warn per grid phase whose only obstacle to taking its parent's winner is a searched key left to the trainer's default.
+    """Warn per phase whose only obstacle to taking its parent's winner is a searched key left to the trainer's default.
 
-    The one judge of a take (:func:`phasesweep.engine.inherited_measurement.measured_inheritance`) decides it from the config alone, with stand-in winners and no environment, as a dry run does before the parent runs: it finds a parent whose winner trained the phase's start, and a key no config layer sets leaves no cell to take it with. A grid that leaves out the value of another searched key draws no such cell. Only a grid takes, so only a grid is named.
+    The one judge of a take (:func:`phasesweep.engine.inherited_measurement.measured_inheritance`) decides it from the config alone, with stand-in winners and no environment, as a dry run does before the parent runs: it finds a parent whose winner trained the phase's start, and a key no config layer sets leaves no cell to take it with. A phase that leaves out the value of another searched key draws no such cell. Only a phase with a finite search space takes, so only that is named.
 
     :param Experiment experiment: Validated experiment.
     :return Iterator[str]: One sentence per such phase naming every such key.
@@ -155,7 +155,7 @@ def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
     for phase in experiment.phases:
         inherited = {parent: stand_ins[parent] for parent in phase.inherits}
         stand_ins[phase.name] = _placeholder_winner(phase, inherited)
-        if phase.sampler.type != "grid":
+        if distinct_trials(phase) is None:
             continue
         found = measured_inheritance(experiment, phase, inherited, environment=None)
         if found is None or found.cells is not None or not found.baselines_in_space(phase):
@@ -165,7 +165,7 @@ def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
         keys = and_list(unset)
         yield (
             f"phases[{phase.name}]: {keys} {'has' if one else 'have'} no value in trainer_config, "
-            f"so a grid cell at the trainer's {'default' if one else 'defaults'} trains again what "
+            f"so a trial at the trainer's {'default' if one else 'defaults'} trains again what "
             f"its parent measured. {'It' if one else 'They'} can be set only before the first trial."
         )
 
@@ -176,7 +176,7 @@ def plan_warnings(experiment: Experiment) -> list[str]:
     Each is judged from the config alone, so ``validate`` reads no ledger and no environment for them.
 
     :param Experiment experiment: Validated experiment.
-    :return list[str]: The experiment-wide warnings, the grid phases a trainer default alone keeps from taking a parent's winner, then each phase's sampler and search-space warnings.
+    :return list[str]: The experiment-wide warnings, the phases a trainer default alone keeps from taking a parent's winner, then each phase's sampler and search-space warnings.
     """
     return [
         *experiment_warnings(experiment),

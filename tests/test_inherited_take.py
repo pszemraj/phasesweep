@@ -49,6 +49,8 @@ _REPEATS: JsonObject = {"repeats": {"key": "seed", "values": [1, 2]}}
 #: Gates every launch of the xy trainer passes.
 _FILE: JsonObject = {"type": "required_file", "path": "r.json"}
 _BOUND: JsonObject = {"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 100.0}
+#: A range that holds the parent's ``y`` among endless others.
+_ENDLESS: JsonObject = {"y": {"type": "float", "low": 0.0, "high": 1.0}}
 
 
 def _studies(experiment: Experiment, phase: str = "c") -> tuple[optuna.Study, ...]:
@@ -106,12 +108,14 @@ def test_the_starter_trains_three_trials_and_takes_the_depth_winner_at_its_base_
     assert (taken.value, taken.user_attrs[ATTEMPT_ID_ATTR]) == (depth.metric, depth.attempt_id)
 
 
-def test_a_taken_cell_is_the_first_row_and_wins_publishes_and_carries(tmp_path: Path) -> None:
-    """A gated parent lends to a child with only some of its gates: the taken row is the child's first and trains nothing, it wins with the child's own gate verdicts, and a run from the child verifies it."""
+@pytest.mark.parametrize("sampler", ["grid", "tpe", "random"])
+def test_a_taken_cell_is_the_first_row_and_wins_publishes_and_carries(
+    tmp_path: Path, sampler: str
+) -> None:
+    """A gated parent lends to a child with only some of its gates: under every sampler the taken row is the child's first and trains nothing, it wins with the child's own gate verdicts, and a run from the child verifies it."""
     trainer, launches = _trainer(tmp_path)
-    experiment = _experiment(
-        tmp_path, trainer, parent={"gates": [_FILE, _BOUND]}, child={"gates": [_BOUND]}
-    )
+    child: JsonObject = {"gates": [_BOUND], "sampler": {"type": sampler, "seed": 1}}
+    experiment = _experiment(tmp_path, trainer, parent={"gates": [_FILE, _BOUND]}, child=child)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
 
     winners = run_experiment(experiment)
@@ -198,15 +202,16 @@ def test_a_stopped_take_of_a_repeat_group_ends_with_each_member_in_its_own_slot(
     [
         ({}, 1),
         (_grid(0), 0),
-        ({"sampler": {"type": "tpe", "seed": 0}}, 2),
+        ({"sampler": {"type": "tpe", "seed": 0}}, 1),
+        ({"sampler": {"type": "tpe", "seed": 0}, "search_space": _ENDLESS}, 2),
         ({"fixed_overrides": {"x": 2}}, 2),
     ],
-    ids=["grid", "only-the-take", "tpe", "fixes-the-parents-key"],
+    ids=["grid", "only-the-take", "tpe", "endless", "fixes-the-parents-key"],
 )
 def test_a_dry_run_before_the_parent_runs_counts_only_a_certain_take(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, child: JsonObject, counted: int
 ) -> None:
-    """Before the parent runs, a grid's take is certain and counted. A sampler that never takes counts every trial as a launch, and so does a child that fixes the key the parent searches, since which value the parent selects is unknown."""
+    """Before the parent runs, the take of a finite search is certain and counted. An endless one never takes and counts every trial as a launch, and so does a child that fixes the key the parent searches, since which value the parent selects is unknown."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child=child)
     caplog.set_level(logging.INFO)
@@ -368,15 +373,14 @@ def test_a_partial_grid_draws_the_cell_it_inherits_next(tmp_path: Path) -> None:
         ({}, {"fixed_overrides": {"z": 1}}, False),
         ({"gates": [_BOUND]}, {"gates": [{**_BOUND, "max": 50.0}]}, False),
         ({}, {**_REPEATS, "n_trials": 4}, False),
-        # Seed 0 draws y=0 first.
-        ({}, {"sampler": {"type": "random", "seed": 0}}, False),
+        ({}, {"sampler": {"type": "random", "seed": 0}, "search_space": _ENDLESS}, False),
     ],
-    ids=["phase-in-command", "fixed-override", "other-bounds", "repeats", "seeded-random"],
+    ids=["phase-in-command", "fixed-override", "other-bounds", "repeats", "endless"],
 )
-def test_no_take_when_the_child_differs_or_its_sampler_cannot_lend(
+def test_no_take_when_the_child_differs_or_its_search_is_endless(
     tmp_path: Path, parent: JsonObject, child: JsonObject, tag_phase: bool
 ) -> None:
-    """A command reading the phase, a fixed override that changes the input, a gate the parent lacks, repeats of the child's own or a sampler that is no grid each leave the child training its starting cell, with no refusal."""
+    """A command reading the phase, a fixed override that changes the input, a gate the parent lacks, repeats of the child's own or a float range without a step each leave the child training every trial, with no refusal."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, parent=parent, child=child, tag_phase=tag_phase)
 

@@ -1,6 +1,6 @@
-"""Take an inherited parent's measured winner for the grid cell that would train it again.
+"""Take an inherited parent's measured winner for the draw that would train it again.
 
-A child phase inherits its parent's winner and sweeps another field. The child's cell whose searched keys sit at the values the parent ran at is the exact trainer configuration the parent's winner trained, so the cell takes the winner's measurement instead of launching the trainer. A child grid draws that cell first (:func:`phasesweep.engine.grid_order.grid_start`). :func:`lent_attempts` matches the winner, and its members join the phase's own kept attempts as candidates for the cells (:func:`phasesweep.engine.reread.kept_attempts`), so one walk decides every cell: a trial the phase trained to its end goes before the parent's, and the parent's before a crash.
+A child phase inherits its parent's winner and sweeps another field. The child's cell whose searched keys sit at the values the parent ran at is the exact trainer configuration the parent's winner trained, so the cell takes the winner's measurement instead of launching the trainer. A child whose search space is finite draws that cell first (:func:`phasesweep.engine.grid_order.inherited_start`). :func:`lent_attempts` matches the winner, and its members join the phase's own kept attempts as candidates for the cells (:func:`phasesweep.engine.reread.kept_attempts`), so one walk decides every cell: a trial the phase trained to its end goes before the parent's, and the parent's before a crash.
 
 A taken row belongs to the study that took it alone. No other study adopts it and nothing reads it again: a study under changed reading settings takes the parent's winner as the parent then reads it. The parent alone re-reads, retains and retries what the trial left on disk, so the two never disagree.
 """
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import distinct_trials
 from phasesweep.engine.fingerprints import reading_settings, recorded_reading
 from phasesweep.engine.inherited_measurement import InheritedMeasurement, measured_inheritance
 from phasesweep.engine.launch_environment import same_cohort
@@ -60,7 +61,7 @@ def drawable_inheritance(
     *,
     environment: Callable[[Winner], bool] | None = None,
 ) -> InheritedMeasurement | None:
-    """Find an inherited measurement the phase's sampler can draw.
+    """Find an inherited measurement the phase draws: only a finite search space reaches a given configuration for certain.
 
     :param Experiment experiment: The config.
     :param Phase phase: The inheriting phase.
@@ -68,7 +69,7 @@ def drawable_inheritance(
     :param Callable[[Winner], bool] | None environment: Check the lending rows, or judge the configuration alone for stand-ins, defaults to None.
     :return InheritedMeasurement | None: The parent and the cells a draw would take, or ``None``.
     """
-    if not (phase.inherits and phase.search_space and phase.sampler.type == "grid"):
+    if not (phase.inherits and phase.search_space and distinct_trials(phase) is not None):
         return None
     found = measured_inheritance(experiment, phase, inherited, environment=environment)
     if found is None or found.cells is None or not found.baselines_in_space(phase):
@@ -114,9 +115,9 @@ def lent_attempts(
     phase_studies: PhaseStudies,
     environment: EnvironmentIdentity,
 ) -> Lending | None:
-    """Match an inherited parent's winner to the cells of a grid that would train its configuration again.
+    """Match an inherited parent's winner to the draws that would train its configuration again.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds, with :func:`_lender_rows` as its check on the rows. A sampler that is no grid takes nothing, since it may never draw the configuration. Nor does a grid with a searched key left to the trainer's default or a cell outside its search space. Each trains as it would without a parent.
+    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds, with :func:`_lender_rows` as its check on the rows. A phase takes nothing with a search space that is not finite, a searched key left to the trainer's default or a cell outside its search space. Each trains as it would without a parent.
 
     :param Experiment experiment: The config.
     :param Phase phase: The inheriting phase.
