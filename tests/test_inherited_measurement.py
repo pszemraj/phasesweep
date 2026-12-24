@@ -88,3 +88,30 @@ def test_repeats_match_as_a_set_of_values_under_the_same_key_and_reduction(
         phases=parent_child_phases({**_REPEATS, "n_trials": 6}, {"repeats": child, "n_trials": 4}),
     )
     assert _measured(experiment) is measured
+
+
+@pytest.mark.parametrize(
+    ("parent", "child", "measured"),
+    [
+        ([0, 1], None, False),
+        ([0, 1], [0], False),
+        ([0, 1], [2, 3], True),
+    ],
+    ids=["single-gpu-child", "fewer-devices", "other-devices-same-count"],
+)
+def test_a_parent_trained_on_other_devices_measured_nothing(
+    parent: list[int], child: list[int] | None, measured: bool
+) -> None:
+    """A whole-node trainer spread over two GPUs trains differently from one on a single GPU, so only a parent with as many devices measured the child's start."""
+
+    def devices(gpus: list[int] | None) -> JsonObject:
+        if gpus is None:
+            return {"gpu_policy": "single_per_trial"}
+        return {"gpu_policy": "whole_node", "gpu_ids": [*gpus]}
+
+    experiment = make_experiment(
+        storage="auto",
+        trainer_config={"y": 0},
+        phases=parent_child_phases(devices(parent), devices(child)),
+    )
+    assert _measured(experiment) is measured

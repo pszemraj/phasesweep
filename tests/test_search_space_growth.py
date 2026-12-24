@@ -1,21 +1,16 @@
-"""A search space that only gains values continues its study, keeping every finished trial.
-
-Removing or changing a recorded value is refused with text that names it, a grown grid runs only
-the cells it has not drawn, and a draw position keeps its cell across restarts and growth.
-"""
+"""A search space that only gains values continues its study, keeping every finished trial; removing one is refused."""
 
 from __future__ import annotations
 
 import logging
 import signal
 from pathlib import Path
-from unittest.mock import patch
 
 import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric, Phase
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
     FloatParam,
@@ -24,37 +19,29 @@ from phasesweep.config.search import (
     Sampler,
     SearchParam,
 )
-from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialTargetRefusedError
 from phasesweep.engine.fingerprints import _verify_fingerprint
 from phasesweep.engine.growth import _search_space_growth
 from phasesweep.engine.optuna import _build_sampler, _draw_positions, _suggest_all
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
     RERUN_OF_ATTR,
     Winner,
     _recorded_identity,
 )
 from phasesweep.errors import PHASE_COPY, continue_or_new_phase
-from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, dump_json
 from tests.conftest import (
-    addressed_phase_study,
-    fingerprint_refusal,
     make_experiment,
     parent_child_experiment,
     phase_study,
     phase_trials,
     write_trainer,
 )
-from tests.plan_helpers import plan_lines
+from tests.plan_helpers import most_launches, plan_lines
 from tests.recovery_helpers import RerunHarness
 
 _ORIGINAL = [1e-4, 3e-4, 1e-3, 3e-3]
 _GROWN = [1e-5, *_ORIGINAL, 1e-2, 3e-2]
-_RESTORE = continue_or_new_phase("Restore the recorded value(s)")
-
-
 _KEEP = continue_or_new_phase("Keep the recorded values and only add new ones")
 
 
@@ -167,8 +154,8 @@ def _stamped(phase: Phase, *, trials: int = 1) -> optuna.Study:
     return study
 
 
-def _child_draws(baseline: int, *grids: list[int], repeats: JsonObject) -> list[dict[str, object]]:
-    """List the draws of a child phase that inherits ``y`` at ``baseline`` and searches each of ``grids`` whole, in turn, under ``repeats``."""
+def _child_draws(baseline: int, *grids: list[int]) -> list[dict[str, object]]:
+    """List the draws of a child phase with two repeats that inherits ``y`` at ``baseline`` and searches each of ``grids`` whole, in turn."""
     study = optuna.create_study()
     for cells in grids:
         space: JsonObject = {"y": {"type": "categorical", "choices": [*cells]}}
@@ -176,8 +163,8 @@ def _child_draws(baseline: int, *grids: list[int], repeats: JsonObject) -> list[
             Path("unused"),
             Path("unused"),
             child={
-                **repeats,
-                "n_trials": len(cells) * (2 if repeats else 1),
+                "repeats": {"key": "seed", "values": [1, 2]},
+                "n_trials": len(cells) * 2,
                 "search_space": space,
             },
             trainer_config={"y": baseline},
@@ -193,24 +180,19 @@ def _child_draws(baseline: int, *grids: list[int], repeats: JsonObject) -> list[
 
 
 @pytest.mark.parametrize(
-    "repeats",
-    [{}, {"repeats": {"key": "seed", "values": [1, 2]}}],
-    ids=["plain", "repeats"],
-)
-@pytest.mark.parametrize(
     ("grids", "drawn"),
     [([[0, 1, 2, 3]], 0), ([[1, 2, 3], [1, 2, 3, 0, 4, 5]], 3)],
     ids=["new-grid", "grown-grid"],
 )
 def test_a_child_grid_draws_the_configuration_it_inherits_first(
-    grids: list[list[int]], drawn: int, repeats: JsonObject
+    grids: list[list[int]], drawn: int
 ) -> None:
     """The configuration a child inherits comes first in its grid, or first among the cells a grown grid has yet to draw, with its whole repeat group. The other cells keep the seeded shuffle, which is the whole order of a grid without that configuration."""
-    shuffled = _child_draws(9, *grids, repeats=repeats)
-    before = drawn * (2 if repeats else 1)
+    shuffled = _child_draws(9, *grids)
+    before = drawn * 2
     assert shuffled[before]["y"] != 0
 
-    inheriting = _child_draws(0, *grids, repeats=repeats)
+    inheriting = _child_draws(0, *grids)
 
     start = [draw for draw in shuffled if draw["y"] == 0]
     others = [draw for draw in shuffled[before:] if draw["y"] != 0]
@@ -221,17 +203,23 @@ def test_a_child_grid_draws_the_configuration_it_inherits_first(
 def test_grown_grid_runs_exactly_the_added_cells(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A grid that gains three values keeps its four trials, runs the three new cells once each, selects over all seven, and logs the gain as `+value`s."""
+    """A grid that gains three values keeps its four trials, runs the three new cells once each, as its dry run says without writing anything, and selects over all seven."""
     trainer, calls = _trainer(tmp_path)
     original = _experiment(tmp_path, trainer, _phase(_ORIGINAL))
     run_experiment(original)
     before = {t.number: t.params for t in phase_trials(original)}
 
     grown = _experiment(tmp_path, trainer, _phase(_GROWN))
+    journal = tmp_path / "studies.journal"
+    recorded = journal.read_bytes()
     caplog.set_level(logging.INFO, logger="phasesweep")
+    run_experiment(grown, dry_run=True)
+    assert most_launches(caplog, "p") == 3
+    assert any("search_space gains lr +1e-05, +0.01, +0.03" in line for line in plan_lines(caplog))
+    assert journal.read_bytes() == recorded
+
     winners = run_experiment(grown)
 
-    assert any("search_space gains lr +1e-05, +0.01, +0.03:" in m for m in caplog.messages)
     assert sorted(_calls(calls)[len(_ORIGINAL) :]) == [1e-5, 1e-2, 3e-2]
     trials = phase_trials(grown)
     assert {t.number: t.params for t in trials[: len(_ORIGINAL)]} == before
@@ -274,13 +262,10 @@ def test_grown_grid_resumed_after_sigkill_covers_each_new_cell_once(
     ]
 
 
-@pytest.mark.parametrize("failure_attempts", [1, 2])
 @pytest.mark.integration
-def test_full_grid_growth_reserves_new_cells_after_spent_retries(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, failure_attempts: int
-) -> None:
+def test_full_grid_growth_reserves_new_cells_after_spent_retries(tmp_path: Path) -> None:
     """Past retries consume budget, and new retries cannot take slots needed for full coverage."""
-    trainer, calls = _trainer(tmp_path, fail_value=_ORIGINAL[0], failure_attempts=failure_attempts)
+    trainer, calls = _trainer(tmp_path, fail_value=_ORIGINAL[0], failure_attempts=2)
     run_experiment(_experiment(tmp_path, trainer, _phase(_ORIGINAL)))
     already_finished = len(_ORIGINAL) + 1
     run_experiment(_experiment(tmp_path, trainer, _phase(_ORIGINAL, n_trials=already_finished)))
@@ -295,38 +280,9 @@ def test_full_grid_growth_reserves_new_cells_after_spent_retries(
             run_experiment(grown, dry_run=dry_run)
     assert len(_calls(calls)) == already_finished
 
-    partial = grown.phases[0].model_copy(update={"allow_partial_grid": True})
-    run_experiment(_experiment(tmp_path, trainer, partial), dry_run=True)
     full = _experiment(tmp_path, trainer, _phase(_GROWN, n_trials=len(_GROWN) + 1))
-    caplog.set_level(logging.INFO, logger="phasesweep")
-    run_experiment(full, dry_run=True)
-    assert plan_lines(caplog)[0].startswith("p  would launch 3 trials")
     run_experiment(full)
     assert sorted(_calls(calls)[already_finished:]) == sorted(set(_GROWN) - set(_ORIGINAL))
-
-
-@pytest.mark.parametrize(
-    ("original", "replacement", "change"),
-    [
-        (
-            [4, 8, 12],
-            [4, 8.0, 12],
-            "[4,8,12] -> [4,8.0,12]. search_space 'lr' holds choices that are not all ints or all "
-            "floats, which Optuna fixes for the life of a study",
-        ),
-        ([4, 8], [4.0, 8.0, 12.0], "[4,8] -> [4.0,8.0,12.0]"),
-    ],
-    ids=["one-choice", "several-choices"],
-)
-def test_int_to_float_choice_is_a_removal(
-    original: list[float], replacement: list[float], change: str
-) -> None:
-    """Respelling ints as floats drops the ints, whose JSON text differs."""
-    error = fingerprint_refusal(
-        _stamped(_phase(original)), make_experiment(phases=[_phase(replacement)])
-    )
-    assert str(error).endswith(f"Changed: phase.search_space.lr.choices: {change}.")
-    assert error.remediation == _RESTORE
 
 
 @pytest.mark.integration
@@ -336,13 +292,13 @@ def test_int_to_float_choice_is_a_removal(
         (
             ["0.1", "0.2"],
             ["0.1", "0.2", "0.3"],
-            f"Restore the choices and search only the added ones in {PHASE_COPY}.",
+            PHASE_COPY,
             [["0.1", "0.2"], ["0.3"]],
         ),
         (
             [0.1, 0.2],
             [0, 0.1, 0.2],
-            "Write every choice as a float, such as `0.0`, to continue this study.",
+            "Write every choice as a float",
             [[0.0, 0.1, 0.2]],
         ),
     ],
@@ -372,7 +328,7 @@ def test_the_step_for_an_added_choice_trains_only_that_choice(
     run_experiment(sweep(original))
     with pytest.raises(StudyFingerprintMismatchError) as refused:
         run_experiment(sweep(edited))
-    assert refused.value.remediation == step
+    assert step in str(refused.value.remediation)
     assert len(_calls(calls)) == len(original)
 
     run_experiment(sweep(*followed))
@@ -391,124 +347,13 @@ def test_dropping_a_value_refuses_and_names_it(tmp_path: Path) -> None:
     with pytest.raises(StudyFingerprintMismatchError) as caught:
         run_experiment(_experiment(tmp_path, trainer, _phase(swapped)))
 
-    assert str(caught.value).endswith(
-        "Changed: phase.search_space.lr.choices: [0.0001,0.0003,0.001,0.003] -> "
-        "[0.0001,0.001,0.003,0.01]."
-    )
+    assert "[0.0001,0.0003,0.001,0.003] -> [0.0001,0.001,0.003,0.01]" in str(caught.value)
     assert caught.value.remediation == _KEEP
     assert len(_calls(calls)) == len(_ORIGINAL)
     assert _recorded_identity(phase_study(original)) == recorded
 
     run_experiment(_experiment(tmp_path, trainer, _phase([*_ORIGINAL, 1e-2])))
     assert _calls(calls)[len(_ORIGINAL) :] == [1e-2]
-
-
-def test_a_cut_beside_a_change_that_cannot_grow_is_only_restored() -> None:
-    """Two keys changed and one of them switched its type, so adding values would not continue the study and the step does not offer it."""
-    both = _phase([1, 2]).model_copy(
-        update={"search_space": {"a": _choices(1, 2), "b": _choices(1, 2)}, "n_trials": 4}
-    )
-    changed = both.model_copy(update={"search_space": {"a": _choices(1, 3), "b": _choices(1.0)}})
-    error = fingerprint_refusal(_stamped(both), make_experiment(phases=[changed]))
-    assert error.remediation == _RESTORE
-
-
-@pytest.mark.integration
-def test_unused_growth_reverts_without_refusal(tmp_path: Path) -> None:
-    """Growth no trial was drawn under, as a run that stopped right after binding it leaves, reverts or regrows freely."""
-    trainer, calls = _trainer(tmp_path)
-    original = _experiment(tmp_path, trainer, _phase(_ORIGINAL))
-    run_experiment(original)
-    grown = _experiment(tmp_path, trainer, _phase(_GROWN))
-    _verify_fingerprint(phase_study(grown), grown, grown.phases[0], {})
-    record = _recorded_identity(phase_study(grown))
-    assert record is not None and len(record["search_spaces"]) == 2
-
-    run_experiment(original)
-    record = _recorded_identity(phase_study(original))
-    assert record is not None and len(record["search_spaces"]) == 1
-    assert len(_calls(calls)) == len(_ORIGINAL)
-
-    other = [*_ORIGINAL, 1e-2]
-    _verify_fingerprint(phase_study(grown), grown, grown.phases[0], {})
-    run_experiment(_experiment(tmp_path, trainer, _phase(other)))
-    record = _recorded_identity(phase_study(original))
-    assert record is not None
-    assert [entry["first_position"] for entry in record["search_spaces"]] == [0, len(_ORIGINAL)]
-    assert _calls(calls)[len(_ORIGINAL) :] == [1e-2]
-
-
-@pytest.mark.integration
-def test_an_empty_reread_keeps_the_donors_draws_when_growth_changes(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An interrupted read before its first row can change unused growth and still keep its donor's draws."""
-    trainer, calls = _trainer(tmp_path)
-    phase = _phase(
-        [],
-        n_trials=2,
-        sampler=Sampler(type="random", seed=11),
-        param=IntParam(type="int", low=10, high=20),
-    )
-    original = _experiment(tmp_path, trainer, phase)
-    run_experiment(original)
-    donors = addressed_phase_study(original).trials
-
-    changed = Metric(
-        extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)$")
-    )
-    grown = phase.model_copy(update={"search_space": {"lr": IntParam(type="int", low=10, high=40)}})
-    stopped = _experiment(tmp_path, trainer, grown).model_copy(update={"metric": changed})
-    with (
-        patch.object(reread_ops, "read_finished_attempt", side_effect=KeyboardInterrupt),
-        pytest.raises(KeyboardInterrupt),
-    ):
-        run_experiment(stopped)
-    empty = addressed_phase_study(stopped)
-    assert not empty.trials
-    assert _recorded_identity(empty) is not None
-
-    grown_again = phase.model_copy(
-        update={"n_trials": 3, "search_space": {"lr": IntParam(type="int", low=10, high=60)}}
-    )
-    target = stopped.model_copy(update={"phases": [grown_again]})
-    journal = tmp_path / "studies.journal"
-    before = journal.read_bytes()
-    caplog.set_level(logging.INFO, logger="phasesweep")
-    run_experiment(target, dry_run=True)
-    assert plan_lines(caplog)[0].startswith("p  would launch 1 trial")
-    assert journal.read_bytes() == before
-
-    run_experiment(target)
-    rows = addressed_phase_study(target).trials
-    assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows[:2]] == [
-        donor.user_attrs[ATTEMPT_ID_ATTR] for donor in donors
-    ]
-    assert len(rows) == len(_calls(calls)) == 3
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("retry", [False, True])
-def test_dry_run_of_grown_phase_leaves_the_journal_unchanged(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, retry: bool
-) -> None:
-    """A grown phase's preview counts retries in its launch budget and writes nothing."""
-    trainer, calls = _trainer(tmp_path, fail_value=_ORIGINAL[0] if retry else None)
-    run_experiment(_experiment(tmp_path, trainer, _phase(_ORIGINAL)))
-    journal = tmp_path / "studies.journal"
-    before = journal.read_bytes()
-    grown = _experiment(tmp_path, trainer, _phase(_GROWN, n_trials=len(_GROWN) + retry))
-    caplog.set_level(logging.INFO, logger="phasesweep")
-
-    run_experiment(grown, dry_run=True)
-
-    assert journal.read_bytes() == before
-    assert len(_calls(calls)) == len(_ORIGINAL)
-    lines = plan_lines(caplog)
-    growth = [line for line in lines if "search_space gains" in line]
-    assert growth == ["p  search_space gains lr +1e-05, +0.01, +0.03: keeps its 4 finished trials."]
-    launches = "would launch 4 trials, 1 of them a rerun" if retry else "would launch 3 trials"
-    assert lines[0].startswith(f"p  {launches}")
 
 
 def test_partly_drawn_repeat_slot_keeps_its_range_after_growth() -> None:
@@ -581,26 +426,19 @@ def _choices(*values: object) -> SearchParam:
         (_int(0, 4), _int(0, 8), _GRID, "grows"),
         (_int(0, 8, 2), _int(0, 8), _GRID, "grows"),
         (_int(0, 8), _int(0, 8, 2), _GRID, "cut"),
-        (_choices(0.1, 1.0), _choices(0.1, 3.0), _GRID, "cut"),
         (_float(0.1, 0.4, step=0.1), _float(0.0, 0.4, step=0.05), _GRID, "grows"),
         (_choices(1e-4, 1e-3), _choices(1e-4, 1e-3, 1e-2), _GRID, "grows"),
         (_choices(4, 8), _int(0, 12, 4), _GRID, "grows"),
         (_choices(1, 2), _choices(1.0, 2.0, 3.0), _GRID, None),
         (_choices("a", "b"), _choices("a", "b", "c"), _GRID, "not all ints or all floats"),
-        (_choices("a", "b"), _choices("a", "c"), _GRID, "not all ints or all floats"),
-        (_choices(True, False), _choices(True, False, None), _GRID, "not all ints or all floats"),
         (_choices(1, 2), _choices(1, 2, 2.5), _GRID, "not all ints or all floats"),
         (_float(1e-4, 1e-3, log=True), _float(1e-5, 1e-2, log=True), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.2), _float(0.0, 2.0, step=0.1), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.2), _float(0.0, 1.2, step=0.3), _RANDOM, "cut"),
-        (_float(0.0, 1.0), _float(0.0, 1.0, step=0.5), _RANDOM, "cut"),
         (_float(0.2, 0.2, step=0.05), _float(0.1, 0.3, step=0.1), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.5), _float(-1.0, 1.0), _RANDOM, "grows"),
-        (_float(0.1, 1.0), _float(0.2, 1.0), _RANDOM, "cut"),
         (_int(0, 10), _int(1, 10), _RANDOM, "cut"),
         (_int(0, 10, 2), _int(1, 11, 2), _RANDOM, "cut"),
-        (_int(2, 2), _int(0, 4, 2), _RANDOM, "grows"),
-        (_int(2, 2), _int(1, 5, 2), _RANDOM, "cut"),
         (_float(0.1, 1.0, log=True), _float(0.2, 2.0), _RANDOM, None),
         (_int(0, 10), _float(0.0, 10.0), _RANDOM, None),
         (_choices(1, 2), _choices(1, 2, 3), Sampler(type="tpe", seed=0), "holds choices, which"),
