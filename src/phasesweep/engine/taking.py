@@ -47,7 +47,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _winning_trials,
 )
-from phasesweep.engine.trainings import ExperimentAttempt, TrainingPool, drawn_params, may_draw
+from phasesweep.engine.trainings import ExperimentAttempt, TrainingPool, drawn_params
 from phasesweep.engine.trial import EnvironmentIdentity
 from phasesweep.engine.trial_dirs import ProducingAttempt
 from phasesweep.runtime.json import (
@@ -107,7 +107,6 @@ def lend(
     environment: EnvironmentIdentity | None,
     *,
     first: Collection[str] = (),
-    open_values: Collection[str] = (),
 ) -> Lending:
     """Find what the experiment's other phases trained that this phase draws.
 
@@ -119,7 +118,6 @@ def lend(
     :param TrainingPool pool: What the experiment trained.
     :param EnvironmentIdentity | None environment: The environment of the phase's own trials, else the one it launches under (:func:`phasesweep.engine.launch_environment.phase_environment`), or ``None`` to leave the comparison to the run.
     :param Collection[str] first: Attempts to take before another of the same input, which are those the parents' winners stand on, so that a phase starts from the measurement its parent selected; the newest goes first otherwise.
-    :param Collection[str] open_values: Marks for the values parents have yet to select, if this is a read of what the phase might take.
     :return Lending: The attempts, and what a changed variable or the phase's name in the input leaves out.
     """
     payload = _identity_payload(experiment, phase, inherited)
@@ -145,11 +143,7 @@ def lend(
         if attempt.phase == phase.name or not attempt.finished:
             continue
         unnamed = attempt.trained.unnamed
-        params = (
-            may_draw(payload, phase, attempt.trained, open_values)
-            if open_values and unnamed is None
-            else drawn_params(payload, phase, attempt.trained, unnamed=unnamed is not None)
-        )
+        params = drawn_params(payload, phase, attempt.trained, unnamed=unnamed is not None)
         if params is None:
             continue
         continued_from = None

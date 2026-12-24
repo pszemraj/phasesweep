@@ -61,9 +61,8 @@ def _parent_reference(experiment: Experiment, x: float) -> str:
     return _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
 
 
-@pytest.mark.parametrize("unresolved", [False, True])
-def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path, unresolved: bool) -> None:
-    """A new gated phase takes non-winners, including when a new parent's selection determines its input."""
+def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path) -> None:
+    """A new gated phase that searches a finished phase's values takes its losers with their files."""
     launches = tmp_path / "launches.txt"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -108,23 +107,7 @@ def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path, unresolved: b
         phases=[coarse],
     )
     assert run_experiment(experiment)["p"].params == {"x": 4}
-    phases = [coarse, narrow]
-    if unresolved:
-        # The parent's changed input trains at mode=1, while narrow only takes from mode=0.
-        chooser = narrow.model_copy(
-            update={"name": "chooser", "fixed_overrides": {"mode": 1}, "gates": []}
-        )
-        narrow = Phase.model_validate(
-            {
-                **narrow.model_dump(),
-                "inherits": ["chooser"],
-                "fixed_overrides": {"mode": 0},
-                "n_trials": 1,
-                "search_space": {},
-            }
-        )
-        phases = [coarse, chooser, narrow]
-    added = experiment.model_copy(update={"phases": phases})
+    added = experiment.model_copy(update={"phases": [coarse, narrow]})
     root = _experiment_dir(experiment)
     one, two, three = [root / _parent_reference(experiment, x) for x in (1.0, 2.0, 3.0)]
     config = write_experiment_config(tmp_path / "exp.yaml", added)
@@ -133,10 +116,9 @@ def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path, unresolved: b
 
     assert (one / "best.ckpt").read_bytes() == b"\x01"
     assert (two / "best.ckpt").read_bytes() == b"\x02"
-    if not unresolved:
-        assert not three.exists()
+    assert not three.exists()
     winner = run_experiment(added)["narrow"]
-    assert count_launches(launches) == (6 if unresolved else 4)
+    assert count_launches(launches) == 4
     assert root / str(winner.trial_dir) == two
 
     invoke_cli(["prune", str(config), "--confirm"])
@@ -144,6 +126,23 @@ def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path, unresolved: b
     assert not one.exists()
     assert not three.exists()
     assert (two / "best.ckpt").read_bytes() == b"\x02"
+
+
+def test_prune_deletes_the_losers_of_a_parent_with_trials_left(tmp_path: Path) -> None:
+    """A child can take only the trial its parent selects, so a parent with a raised target keeps its winner's directory and not every trial the child's space could hold."""
+    trainer, _ = write_xy_trainer(tmp_path)
+    parent: JsonObject = {
+        "n_trials": 3,
+        "sampler": {"type": "random", "seed": 0},
+        "search_space": {"x": {"type": "float", "low": 0.0, "high": 4.0}},
+    }
+    winners = run_experiment(parent_child_experiment(tmp_path, trainer, parent=parent))
+    raised = parent_child_experiment(tmp_path, trainer, parent={**parent, "n_trials": 4})
+
+    plan = _plan(raised)
+
+    kept = {name for name, reason in plan.items() if name.startswith("p/") and reason is not None}
+    assert kept == {winners["p"].trial_dir}
 
 
 def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(

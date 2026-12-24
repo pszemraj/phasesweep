@@ -34,7 +34,6 @@ from stat import S_ISDIR, S_ISLNK
 import optuna
 from pydantic import ValidationError
 
-from phasesweep.config.composition import parent_layer
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.adoption_plan import addressed_adoption
@@ -845,39 +844,24 @@ def _keep_pending_takes(
     :param Mapping[str, _PhaseRows] rows: The evidence each phase protects.
     """
     pool = training_pool(experiment, [study for every in studies.values() for study in every])
-    marks = {
-        name: {key: f"<{key} selected by {name}>" for key in winner.placeholder_keys}
-        for name, winner in replayed.winners.items()
-    }
-    exports = {
-        name: {**winner.effective_overrides, **marks[name]}
-        for name, winner in replayed.winners.items()
-    }
-    open_values = {value for phase_marks in marks.values() for value in phase_marks.values()}
     for phase in experiment.phases:
         address = replayed.addresses.get(phase.name)
         siblings = studies[phase.name]
         if address is None or phase.name in replayed.unresolved:
-            # No single study can rule a take out until its parents select.
-            study = None
-            lending = lend(
-                experiment, phase, parent_layer(phase, exports), pool, None, open_values=open_values
-            )
-        else:
-            inherited = address.inherited
-            study = study_named(siblings, address.name)
-            if study is not None:
-                if next_slot(study, experiment, phase) is None:
-                    continue
-                _, retired = _standing_abort(
-                    phase, study, _load_phase_policy_state(study, experiment)
-                )
-                if not retired:
-                    continue
-            _, environment = reusable_studies(
-                experiment, phase, inherited, study, siblings, any_shell=True
-            )
-            lending = lend(experiment, phase, inherited, pool, environment)
+            # What it can take depends on the winner a parent has yet to select, which is kept.
+            continue
+        inherited = address.inherited
+        study = study_named(siblings, address.name)
+        if study is not None:
+            if next_slot(study, experiment, phase) is None:
+                continue
+            _, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
+            if not retired:
+                continue
+        _, environment = reusable_studies(
+            experiment, phase, inherited, study, siblings, any_shell=True
+        )
+        lending = lend(experiment, phase, inherited, pool, environment)
         owners = (
             [attempt.owner for attempt in lending.attempts]
             if study is None
