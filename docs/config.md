@@ -160,7 +160,7 @@ A search space is finite if each key is categorical, an integer range or a float
 
 See `phasesweep explain 'phases[].sampler'` for valid settings and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
 
-With persistent storage you can edit a phase's `search_space`, `sampler`, `repeats` and `fixed_overrides`, or rename the phase, between runs. The phase then starts a [new study](runtime.md#resolve-a-changed-study-or-trainer-environment) that keeps every finished trial it would still draw, and only the rest trains:
+With persistent storage you can edit a phase's `search_space`, `sampler`, `repeats` and `fixed_overrides`, or rename the phase, between runs. The phase then starts a [new study](runtime.md#resolve-a-changed-study-or-trainer-environment) that keeps every finished trial it would still draw (after a rename, every one whose trainer finished), and only the rest trains:
 
 - **Finite search space:** added values train, and removed ones leave the ranking. An added key with one choice, equal to the value the trials ran at, trains nothing.
 - **Endless range:** the finished trials inside the new range count toward `n_trials`. Raise it to draw more.
