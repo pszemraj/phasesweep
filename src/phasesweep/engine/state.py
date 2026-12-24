@@ -284,7 +284,8 @@ CLEANUP_RECOVERED_TRIALS_ATTR = "phasesweep_cleanup_recovered_trials"
 FAILURE_REASON_ATTR = "phasesweep_failure_reason"
 # ``True`` on a trial whose trainer exited 0 in a directory an earlier attempt used and left
 # nothing to score there: interrupted once the study has measured a trial, failed before
-# (:func:`phasesweep.engine.trial.result_verdict`). Its rerun or retry opens a fresh directory
+# (:func:`phasesweep.engine.trial.result_verdict`), and owed a rerun either way once it has
+# (:func:`_released_trials`). Its rerun or retry opens a fresh directory
 # (:func:`phasesweep.engine.trial_dirs._rerun_directory_sources`), where nothing predates the
 # attempt, so the same verdict cannot recur.
 LEFT_NOTHING_TO_SCORE_ATTR = "phasesweep_left_nothing_to_score"
@@ -744,34 +745,56 @@ def _rerun_source(trials: Mapping[int, FrozenTrial], trial: FrozenTrial, root: P
     return source if type(source) is int else None
 
 
+def _released_trials(trials: Iterable[FrozenTrial]) -> set[int]:
+    """Return the finished trials that spend no slot of ``n_trials`` and are owed a rerun.
+
+    A rerun that left nothing to score before the study measured a trial failed because the
+    settings might have been the cause. The first measurement shows that they were not.
+
+    :param Iterable[FrozenTrial] trials: Every trial of one study.
+    :return set[int]: The interrupted trials and, in a study with a measurement, those failures.
+    """
+    trials = list(trials)
+    measured = any(trial.state.name == "COMPLETE" for trial in trials)
+    return {
+        trial.number
+        for trial in trials
+        if _trial_interrupted(trial)
+        or (measured and trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True)
+    }
+
+
 def _finished_trials(trials: Iterable[FrozenTrial]) -> list[FrozenTrial]:
     """Return the trials that count toward ``n_trials`` whatever the bounds, in input order.
 
     :param Iterable[FrozenTrial] trials: Trials to filter.
-    :return list[FrozenTrial]: Those in a state of :data:`FINISHED_TRIAL_STATES` and not
-        interrupted.
+    :return list[FrozenTrial]: Those in a state of :data:`FINISHED_TRIAL_STATES` and not in
+        :func:`_released_trials`.
     """
+    trials = list(trials)
+    released = _released_trials(trials)
     return [
         trial
         for trial in trials
-        if trial.state.name in FINISHED_TRIAL_STATES and not _trial_interrupted(trial)
+        if trial.state.name in FINISHED_TRIAL_STATES and trial.number not in released
     ]
 
 
 def _unreplaced_attempts(trials: Iterable[FrozenTrial], *, interrupted: bool) -> list[FrozenTrial]:
-    """Return the attempts no rerun names, either the interrupted ones or all the others.
+    """Return the attempts no rerun names, either the :func:`_released_trials` or all the others.
 
     :param Iterable[FrozenTrial] trials: Every trial of one study.
-    :param bool interrupted: ``True`` for the interrupted attempts that wait for a rerun,
-        ``False`` for the attempts that stand for their cell.
+    :param bool interrupted: ``True`` for the attempts that wait for a rerun, ``False`` for the
+        attempts that stand for their cell.
     :return list[FrozenTrial]: Those attempts, in the order ``trials`` gives them.
     """
     trials = list(trials)
     named = {trial.user_attrs.get(RERUN_OF_ATTR) for trial in trials}
+    released = _released_trials(trials)
     return [
         trial
         for trial in trials
-        if trial.number not in named and _trial_interrupted(trial) is interrupted
+        if trial.number not in named and (trial.number in released) is interrupted
     ]
 
 

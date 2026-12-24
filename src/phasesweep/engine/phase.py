@@ -1446,9 +1446,8 @@ def _run_phase(
                             catch=(TrialExecutionError,),
                         )
                     trials_after = study.get_trials(deepcopy=False)
-                    remaining = _trial_target(phase, trials_after) - len(
-                        _finished_trials(trials_after)
-                    )
+                    run.finished_trials = len(_finished_trials(trials_after))
+                    remaining = _trial_target(phase, trials_after) - run.finished_trials
                     if (
                         remaining <= 0
                         or _settled_trial_count(study) == settled_before

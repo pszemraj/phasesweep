@@ -356,6 +356,30 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
 
 
 @pytest.mark.integration
+def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) -> None:
+    """The first trial's rerun that exits 0 without a result fails while nothing was measured; the next trial's score shows that the settings work, so the failure gives its slot back and its configuration trains from step 0."""
+    body = _MEASURED_FIRST.replace('== "0"', '== "2"') + _trainer(
+        tmp_path, _CHECKPOINTING, _SKIPS_WHEN_DONE
+    )
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, n_trials=2)
+
+    winner = run_experiment(experiment)["p"]
+
+    trials = phase_trials(experiment)
+    outcomes = [_parsed_trial_outcome(trial.user_attrs[TRIAL_OUTCOME_ATTR]) for trial in trials]
+    assert [outcome.outcome for outcome in outcomes if outcome is not None] == [
+        "interrupted",
+        "failure",
+        "success",
+        "success",
+    ]
+    assert trials[3].user_attrs[RERUN_OF_ATTR] == 1
+    assert (winner.trial_number, winner.metric) == (3, 0.5)
+    run_experiment(experiment)
+    assert len(phase_trials(experiment)) == 4
+
+
+@pytest.mark.integration
 def test_a_rerun_that_only_evaluated_reads_what_the_stopped_loop_printed(tmp_path: Path) -> None:
     """A trial stopped in its final evaluation resumes there and writes its objective without entering its loop, so the constraint only the loop prints is read from the stopped attempt's log, which the winner's evidence names and a replay verifies."""
     speed = Constraint(
