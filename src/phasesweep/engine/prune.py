@@ -30,7 +30,6 @@ from dataclasses import dataclass, field, replace
 from functools import cache, partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
-from typing import NamedTuple
 
 import optuna
 from pydantic import ValidationError
@@ -99,6 +98,7 @@ from phasesweep.engine.read import (
 from phasesweep.engine.selection import StudyRanking, rank_study, retries_ended
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    GENERATION_ID_ATTR,
     _finished_trials,
     _recorded_identity,
     _recorded_trial_dir,
@@ -114,17 +114,12 @@ from phasesweep.engine.study_policy import (
     _tripped_streak,
 )
 from phasesweep.engine.trial_dirs import (
-    DirectoryLaunch,
     ProducingAttempt,
     _rerun_directory_sources,
-    directory_launches,
-    next_launch_after,
     producing_attempts,
-    started_launches,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import (
-    EvidenceBaseline,
     ReadPath,
     read_paths,
     trial_read_paths,
@@ -144,18 +139,6 @@ class PruneRefusedError(PhaseSweepError):
     default_action = OperatorAction.RESTORE_TREE
 
 
-class MeasuredLaunch(NamedTuple):
-    """A measured attempt that trained in a directory prune deletes, and what it read there."""
-
-    launch: DirectoryLaunch
-    #: What the next launch in the directory recorded, which decides which files are still the
-    #: attempt's (:func:`phasesweep.engine.trial_dirs.next_launch_after`).
-    next_launch: EvidenceBaseline | str | None
-    #: Value files a reading of the phase reads: those of every saved config, whose observations
-    #: no ledger record names, and those of the JSON gates the attempt passed in recorded studies.
-    read_values: frozenset[str]
-
-
 @dataclass(frozen=True)
 class PruneEntry:
     """One trial directory and whether prune deletes it."""
@@ -172,10 +155,13 @@ class PruneEntry:
     params: Mapping[str, object] = field(default_factory=dict)
     #: That trial's number, which differs from ``trial`` after a rerun in the directory.
     scored: int | None = None
-    #: Measured files the ledger records for attempts that trained here.
+    #: Measured files the ledger records for the attempt that finished here.
     recorded: tuple[_SharedMeasurement, ...] = ()
-    #: The measured launches here in launch order, whose value files are copied.
-    measured: tuple[MeasuredLaunch, ...] = ()
+    #: That attempt's row when it was measured, whose value files are copied.
+    measured: optuna.trial.FrozenTrial | None = None
+    #: Value files a reading of the phase reads: those of every saved config, whose observations
+    #: no ledger record names, and those of the JSON gates the attempt passed in recorded studies.
+    read_values: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -646,7 +632,6 @@ def _phase_plan(
     phase_dir = _phase_dir(experiment, phase.name)
     found = rows[phase.name]
     kept_for = _kept_directories(rows)
-    launches_by_directory = directory_launches(found.attempts, _experiment_dir(experiment))
     saved_values = {
         path.relative
         for config in (experiment, *configs)
@@ -655,7 +640,6 @@ def _phase_plan(
     }
     entries: list[PruneEntry] = []
     for path, opener in _trial_directories(phase_dir):
-        name = path.name
         try:
             mode = path.lstat().st_mode
         except FileNotFoundError:
@@ -684,18 +668,6 @@ def _phase_plan(
         complete = [row for row in named if row.state == optuna.trial.TrialState.COMPLETE]
         shown = complete[-1] if complete else named[-1]
         shared = measurements.get(reference, _SharedFiles())
-        measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
-        # A later launch here may have rewritten an earlier measured attempt's files, so each
-        # attempt keeps those its re-read would still take as its own.
-        retained = tuple(
-            MeasuredLaunch(
-                launch,
-                next_launch_after(launches_by_directory, path, found.attempts, launch.attempt_id),
-                frozenset(saved_values.union(shared.gate_values.get(launch.attempt_id, ()))),
-            )
-            for launch in started_launches(launches_by_directory.get(name, ()))
-            if launch.attempt_id in measured
-        )
         entries.append(
             PruneEntry(
                 path,
@@ -708,7 +680,8 @@ def _phase_plan(
                 recorded=tuple(
                     sorted(shared.measurements, key=lambda item: (item.attempt_id, item.path))
                 ),
-                measured=retained,
+                measured=shown if complete else None,
+                read_values=frozenset(saved_values.union(*shared.gate_values.values())),
             )
         )
     pruning = phase_dir / PRUNING_DIR
@@ -1090,7 +1063,7 @@ def _retain_results(
     entry: PruneEntry,
     producing_config: Callable[[str], Experiment],
 ) -> None:
-    """Copy into the attempts' retained evidence what a later reading reads from a directory.
+    """Copy into the attempt's retained evidence what a later reading reads from a directory.
 
     :param Phase phase: The phase, whose name locates it in the producing config.
     :param PruneEntry entry: A directory to delete, with the value files its phase's readings read.
@@ -1100,27 +1073,23 @@ def _retain_results(
     :raises OSError: A file could not be read or copied.
     """
     _preserve_shared_measurements(entry.path, entry.recorded)
-    for measured in entry.measured:
-        launch = measured.launch
-        producing = producing_config(launch.generation)
-        # Gates that test artifacts without reading a value from them stay with the directory.
-        paths = read_paths(producing, producing.phase(phase.name))
-        values = {path.relative for path in paths if path.kind == "value"}
-        values.update(measured.read_values)
-        values.update(
-            item.path
-            for item in entry.recorded
-            if item.attempt_id == launch.attempt_id and not item.trainer_input
+    if entry.measured is None:
+        return
+    producing = producing_config(entry.measured.user_attrs[GENERATION_ID_ATTR])
+    # Gates that test artifacts without reading a value from them stay with the directory.
+    paths = read_paths(producing, producing.phase(phase.name))
+    values = {path.relative for path in paths if path.kind == "value"}
+    values.update(entry.read_values)
+    values.update(item.path for item in entry.recorded if not item.trainer_input)
+    changed = _preserve_attempt_files(
+        entry.path, entry.measured.user_attrs[ATTEMPT_ID_ATTR], values
+    )
+    if changed:
+        raise PruneRefusedError(
+            f"{changed[0]} changed while prune copied it, so trial {entry.trial}'s directory "
+            "was kept.",
+            action=OperatorAction.RETRY,
         )
-        changed = _preserve_attempt_files(
-            entry.path, launch.attempt_id, values, measured.next_launch
-        )
-        if changed:
-            raise PruneRefusedError(
-                f"{changed[0]} changed while prune copied it, so trial {entry.trial}'s directory "
-                "was kept.",
-                action=OperatorAction.RETRY,
-            )
 
 
 def prune_trial_directories(

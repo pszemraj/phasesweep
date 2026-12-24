@@ -291,9 +291,7 @@ def _as_lent(
         results.sort(key=lambda result: result[1].state == optuna.trial.TrialState.COMPLETE)
         return LentAttempt(owner, results[-1], unasked, measurements)
     record = _trial_attempt(attempt.owner.trial, attempt.phase, _experiment_dir(experiment))
-    verdicts = artifact_gate_verdicts(
-        record, gates=phase.gates, measurements=measurements, reused=False
-    )
+    verdicts = artifact_gate_verdicts(record, gates=phase.gates, measurements=measurements)
     if uncopied_value_files(record, experiment) or (verdicts is not None and verdicts.untested):
         return None
     return LentAttempt(owner, None, unasked, measurements)

@@ -38,12 +38,10 @@ from phasesweep.engine.trial_dirs import (
     producing_attempts,
 )
 from phasesweep.errors import OTHER_FORMAT_STEP, OperatorAction, as_sentence, short_digest
-from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline, trial_read_paths
+from phasesweep.evidence.baseline import read_evidence_baseline, trial_read_paths
 from phasesweep.evidence.evaluation import (
     EARLIER_FILE_SUFFIX,
-    StaleEvidenceError,
     TrialPathError,
-    _require_before_next_launch,
     extractor_config_fingerprint,
     resolve_evidence_file,
     retained_evidence_dir,
@@ -143,7 +141,7 @@ def _file_evidence_fields(source: object) -> tuple[str, str, int]:
 
 @dataclass(frozen=True)
 class _SharedMeasurement:
-    """A file a measured attempt recorded by digest that still refers to a reused trainer directory."""
+    """A file a measured attempt read in its trainer directory and recorded by digest."""
 
     attempt_id: str
     path: str
@@ -168,9 +166,7 @@ class _SharedFiles:
 def _trainer_input_measurement(
     trial: optuna.trial.FrozenTrial, attempt_id: str
 ) -> _SharedMeasurement | None:
-    """Return the generated input an attempt's row records, which a later launch rewrites.
-
-    Its bytes name the tree where it now is, so a launch after a move writes other bytes.
+    """Return the generated input an attempt's row records.
 
     :param optuna.trial.FrozenTrial trial: A row holding the attempt.
     :param str attempt_id: The attempt.
@@ -185,25 +181,19 @@ def _trainer_input_measurement(
     return _SharedMeasurement(attempt_id, path, digest, size, trainer_input=True)
 
 
-def _measured_files(
-    attempt_id: str, provenance: JsonObject | None, observations: Iterable[JsonObject] = ()
-) -> set[_SharedMeasurement]:
-    """Identify the files a measurement read, including any observations still in memory.
+def _measured_files(attempt_id: str, provenance: JsonObject) -> set[_SharedMeasurement]:
+    """Identify the files a measurement read.
 
     :param str attempt_id: Attempt that supplied the measurement.
-    :param JsonObject | None provenance: Objective and constraint evidence, or None to keep only
-        observation sources before the directory's first reuse.
-    :param Iterable[JsonObject] observations: Local observation sources, absent from the ledger.
+    :param JsonObject provenance: Objective and constraint evidence.
     :return set[_SharedMeasurement]: Sources outside the attempt's own captured streams.
     """
-    sources = list(observations)
-    if provenance is not None:
-        files = provenance.get("local_constraint_files", [])
-        objective = provenance["source"]
-        assert isinstance(files, list) and isinstance(objective, dict)
-        sources.extend(item for item in files if isinstance(item, dict))
-        if objective["kind"] == "file":
-            sources.append(objective)
+    files = provenance.get("local_constraint_files", [])
+    objective = provenance["source"]
+    assert isinstance(files, list) and isinstance(objective, dict)
+    sources = [item for item in files if isinstance(item, dict)]
+    if objective["kind"] == "file":
+        sources.append(objective)
     measured = set()
     for source in sources:
         path, digest, size = _file_evidence_fields(source)
@@ -213,7 +203,7 @@ def _measured_files(
 
 
 def _shared_measurements(studies: Iterable[optuna.Study]) -> dict[str, _SharedFiles]:
-    """Index what measured attempts read from directories a later launch or prune may change.
+    """Index what measured attempts read from directories prune may delete.
 
     Once one reading measured an attempt, the gates of every reading of it count: a reading that failed it on one gate still passed it on the files of the others.
 
@@ -257,8 +247,8 @@ def _preserve_shared_measurements(
 ) -> None:
     """Copy measured files that still match their digest into their attempts' retained evidence.
 
-    :param Path trial_dir: Directory the trainer will reuse.
-    :param Collection[_SharedMeasurement] measurements: Measurements at risk from writes here.
+    :param Path trial_dir: Directory prune is about to delete.
+    :param Collection[_SharedMeasurement] measurements: Measurements read from it.
     :raises TrialEvidenceMissingError: The launch baseline needed for attribution is unreadable.
     :raises OSError: A source could not be inspected, or matching bytes could not be retained.
     """
@@ -295,7 +285,7 @@ def _preserve_shared_measurements(
             )
             directory.mkdir(parents=True, exist_ok=True)
             prefix = f".capture-{measurement.digest}-"
-            # Reruns of this directory are serialized. A killed run can leave its stage behind.
+            # The experiment lock serializes prunes. A killed one can leave its stage behind.
             for abandoned in directory.glob(f"{prefix}*"):
                 abandoned.unlink()
             try:
@@ -318,19 +308,14 @@ def _preserve_attempt_files(
     trial_dir: Path,
     attempt_id: str,
     paths: Iterable[str],
-    next_launch: EvidenceBaseline | str | None,
 ) -> list[Path]:
     """Copy into an attempt's retained evidence each value file a re-read of it would read here now.
 
-    No record holds these files' digests, so a file counts as the attempt's by the rule its
-    re-read applies: the next launch in the directory left it as its baseline stamped it, or
-    no launch followed. A file a retained copy already supplies keeps that copy.
+    No record holds these files' digests. A file a retained copy already supplies keeps that copy.
 
     :param Path trial_dir: The trainer directory the attempt trained in.
     :param str attempt_id: The measured attempt.
     :param Iterable[str] paths: Configured value paths a reading of the attempt reads.
-    :param EvidenceBaseline | str | None next_launch: What the first later launch in the
-        directory recorded (:func:`phasesweep.engine.trial_dirs.next_launch_after`).
     :raises TrialPathError: A retained copy of a path is unusable.
     :raises TrialEvidenceMissingError: The launch baseline needed for attribution is unreadable.
     :raises OSError: A file could not be inspected or copied.
@@ -350,10 +335,6 @@ def _preserve_attempt_files(
         if retained_evidence_files(attempt_dir, relative).keys() - {digest}:
             # The retained version is authoritative only while it is readable and intact.
             resolve_evidence_file(trial_dir, attempt_dir, relative)
-            continue
-        try:
-            _require_before_next_launch(next_launch, trial_dir, relative, source)
-        except StaleEvidenceError:
             continue
         measurement = _SharedMeasurement(attempt_id, relative, digest, source.stat().st_size)
         _preserve_shared_measurements(trial_dir, [measurement])
@@ -601,9 +582,6 @@ def _verify_trainer_input_evidence(
     subject: str,
 ) -> None:
     """Verify the generated input a trial recorded, independently of the current config.
-
-    A later launch in a reused directory rewrites the file, so the attempt's retained copy,
-    kept before that launch, is the one verified then.
 
     :param Path trial_dir: The trial directory.
     :param Path attempt_dir: The producing attempt's directory.

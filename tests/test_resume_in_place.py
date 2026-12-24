@@ -328,7 +328,7 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
             attempt_id
             for _, attempt_id in directory_history(
                 launches, Path(trial.user_attrs[TRIAL_DIR_ATTR]), trials, trial, attempts
-            ).earlier
+            )
         ]
         for trial in (in_place, fresh)
     ]

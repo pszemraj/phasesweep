@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import stat
@@ -71,31 +70,16 @@ class FileStamp(NamedTuple):
         )
 
 
-class DirectoryStamp(NamedTuple):
-    """Where a directory a size gate measures resolved before launch, with its tree's digest."""
-
-    path: str
-    tree_sha256: str
-
-
-class DirectoryWalk(NamedTuple):
-    """What a directory size gate measures, and the digest that identifies the tree it measured."""
-
-    size: int
-    sha256: str
-
-
-def walk_directory(directory: Path, file_links: set[Path] | None = None) -> DirectoryWalk:
-    """Sum the sizes of the files under a directory and digest every entry's stamps.
+def walk_directory(directory: Path, file_links: set[Path] | None = None) -> int:
+    """Sum the sizes of the files under a directory.
 
     Directory links are not followed; a link to a file counts its target. No file is opened.
 
     :param Path directory: Directory to measure.
     :param set[Path] | None file_links: Collect file symlinks that contribute to the measured size.
     :raises OSError: A directory could not be listed or an entry inspected; the error names it.
-    :return DirectoryWalk: The total file size and the tree digest.
+    :return int: The total file size.
     """
-    records: list[tuple[str, str, int, int, int]] = []
     size = 0
     pending = [directory]
     while pending:
@@ -106,38 +90,25 @@ def walk_directory(directory: Path, file_links: set[Path] | None = None) -> Dire
             raise OSError(f"{current}: {exc}") from exc
         for entry in entries:
             path = Path(entry.path)
-            relative = path.relative_to(directory).as_posix()
             try:
-                link = str(path.readlink()) if entry.is_symlink() else ""
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(path)
-                    records.append((relative, link, -1, 0, 0))
                 elif entry.is_file():
-                    if link and file_links is not None:
+                    if file_links is not None and entry.is_symlink():
                         file_links.add(path)
-                    info = path.stat()
-                    size += info.st_size
-                    records.append(
-                        (relative, link, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                    )
-                else:
-                    records.append((relative, link, -1, 0, 0))
+                    size += path.stat().st_size
             except OSError as exc:
                 raise OSError(f"{path}: {exc}") from exc
-    digest = hashlib.sha256()
-    for record in sorted(records):
-        digest.update(repr(record).encode("utf-8", "surrogateescape") + b"\n")
-    return DirectoryWalk(size, digest.hexdigest())
+    return size
 
 
 class EvidenceBaseline(NamedTuple):
     """The stamps of a trial directory's read paths, and the time, before one attempt starts."""
 
     reused: bool
-    # A path string records a resolved target with no regular file (or, for a size gate's
-    # directory, no directory) before launch. None records a target whose prior state could not
-    # be inspected.
-    files: Mapping[str, FileStamp | DirectoryStamp | str | None]
+    # A path string records a resolved target with no regular file before launch. None records a
+    # target whose prior state could not be inspected.
+    files: Mapping[str, FileStamp | str | None]
     # Unix time just before a rerun's trainer started, which orders the launches sharing a
     # directory; None in a directory of the attempt's own.
     launched_at: float | None = None
@@ -246,7 +217,7 @@ def write_evidence_baseline(
     reused: bool = False,
     wandb_destination: WandbDestination | None = None,
 ) -> EvidenceBaseline:
-    """Record where each read path resolves and the stamp of any file or measured tree there.
+    """Record where each read path resolves and the stamp of any file there.
 
     A fresh directory records no paths; a reused one also records the launch time.
 
@@ -259,30 +230,21 @@ def write_evidence_baseline(
     :raises OSError: The record could not be written, so no trainer may start.
     :return EvidenceBaseline: The baseline, for the attempt's own extraction.
     """
-    files: dict[str, FileStamp | DirectoryStamp | str | None] = {}
+    files: dict[str, FileStamp | str | None] = {}
     root = trial_dir.resolve()
     paths = read_paths(experiment, phase) if reused else set()
-    trees = {path.relative for path in paths if path.kind == "tree"}
-    link_targets = {path.relative for path in paths if path.kind in ("artifact", "tree")}
     for relative in sorted({path.relative for path in paths}):
         try:
             path = (root / relative).resolve()
-            if path.is_relative_to(root):
-                resolved = path.relative_to(root).as_posix()
-            elif relative in link_targets:
-                resolved = path.as_posix()
-            else:
+            if not path.is_relative_to(root):
                 continue
+            resolved = path.relative_to(root).as_posix()
             files[relative] = resolved
             info = path.stat()
             if stat.S_ISREG(info.st_mode):
                 files[relative] = FileStamp(
                     resolved, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink
                 )
-            elif stat.S_ISDIR(info.st_mode) and relative in trees:
-                # A tree that cannot be walked to the end has an unknown prior state.
-                files[relative] = None
-                files[relative] = DirectoryStamp(resolved, walk_directory(path).sha256)
         except (OSError, RuntimeError) as exc:
             # Python 3.11 and 3.12 raise RuntimeError when resolving a link loop. A missing
             # target or a loop names no prior file; the read after the trainer exits names
@@ -298,7 +260,7 @@ def write_evidence_baseline(
         "schema_version": EVIDENCE_BASELINE_SCHEMA_VERSION,
         "reused": reused,
         "files": {
-            relative: before._asdict() if isinstance(before, FileStamp | DirectoryStamp) else before
+            relative: before._asdict() if isinstance(before, FileStamp) else before
             for relative, before in files.items()
         },
         "launched_at": launched_at,
@@ -360,20 +322,16 @@ def _parse_baseline(payload: JsonObject) -> EvidenceBaseline:
     return EvidenceBaseline(reused, baseline, launched_at, destination)
 
 
-def _parse_stamp(fields: JsonValue) -> FileStamp | DirectoryStamp | str | None:
+def _parse_stamp(fields: JsonValue) -> FileStamp | str | None:
     """Check and type what a baseline recorded for one configured path.
 
     :param JsonValue fields: The record: a stamp's fields, a link's target or null.
     :raises ValueError: It is none of these.
-    :return FileStamp | DirectoryStamp | str | None: The typed record.
+    :return FileStamp | str | None: The typed record.
     """
     if fields is None or isinstance(fields, str):
         return fields
     stamp = json_object(fields)
-    if set(stamp) == set(DirectoryStamp._fields):
-        resolved, tree = stamp["path"], stamp["tree_sha256"]
-        if isinstance(resolved, str) and isinstance(tree, str):
-            return DirectoryStamp(resolved, tree)
     if set(stamp) == set(FileStamp._fields):
         resolved, size, mtime_ns = stamp["path"], stamp["size"], stamp["mtime_ns"]
         ctime_ns, nlink = stamp["ctime_ns"], stamp["nlink"]

@@ -236,7 +236,7 @@ def _save_winner(
     """
     path = path_ops._generation_winner_path(experiment, generation_id, phase_name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    notes = removed_directory_notes(winner, path_ops._experiment_dir(experiment)).values()
+    notes = removed_directory_notes(winner, path_ops._experiment_dir(experiment))
     _write_yaml_atomic(path, _winner_payload(experiment, phase_name, winner), comments=notes)
 
 

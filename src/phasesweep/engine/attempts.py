@@ -83,7 +83,6 @@ from phasesweep.runtime.terminal import PhaseWarning, plural
 
 if TYPE_CHECKING:
     from phasesweep.engine.trial import TrialResult
-    from phasesweep.engine.trial_dirs import DirectoryHistory
     from phasesweep.evidence.baseline import EvidenceBaseline
     from phasesweep.evidence.evaluation import GateResult
     from phasesweep.evidence.models import Gate
@@ -995,12 +994,12 @@ class GateMeasurement(NamedTuple):
 
 
 class ArtifactGateVerdicts(NamedTuple):
-    """A reading's artifact gates for a finished attempt whose trial directory is gone or reused."""
+    """A reading's artifact gates for a finished attempt whose trial directory is gone."""
 
     #: Gates the attempt's measurement judged under the same definition, with that verdict.
     measured: tuple[tuple[Gate, GateResult], ...]
     #: Gates the measurement never judged whose artifact is gone with the trial directory,
-    #: which fail; empty while the directory stands.
+    #: which fail.
     untested: tuple[Gate, ...]
 
 
@@ -1041,26 +1040,21 @@ def artifact_gate_verdicts(
     *,
     gates: Sequence[Gate],
     measurements: Sequence[GateMeasurement],
-    reused: bool,
 ) -> ArtifactGateVerdicts | None:
-    """Find the verdicts that stand once an attempt's trial directory is gone or a later launch reused it.
+    """Find the verdicts that stand once an attempt's trial directory is gone.
 
-    Either way the artifact a gate tested may no longer be the one the attempt left, so prune
-    and reuse follow one rule. Gates with retained files are read again. Otherwise the original
-    measurement stands. A later reading can supply a missing pass, but a failed re-read may
-    itself have run after pruning or reuse and says nothing about the original artifact. A gate
-    no measurement judged fails while the directory is gone and, in a reused directory that
-    stands, is tested against the next launch's stamps.
+    Gates with retained files are read again. Otherwise the original measurement stands. A later
+    reading can supply a missing pass, but a failed re-read may itself have run after pruning and
+    says nothing about the original artifact. A gate no measurement judged fails.
 
     :param _AttemptRecord record: The attempt, with its trial directory.
     :param Sequence[Gate] gates: The gates of the current reading.
     :param Sequence[GateMeasurement] measurements: Rows for this physical attempt.
-    :param bool reused: A later launch reused the attempt's trial directory.
     :raises PhaseSweepError: The trial directory path could not be inspected.
     :raises OSError: The attempt's retained copies could not be inspected.
     :return ArtifactGateVerdicts | None: The recorded verdicts that stand and the gates the
-        missing directory fails, or ``None`` when the attempt alone used its standing trial
-        directory or no gate tests a trainer artifact.
+        missing directory fails, or ``None`` while the directory stands or when no gate tests a
+        trainer artifact.
     """
     from phasesweep.engine.trial_dirs import _unavailable_trial_directory
     from phasesweep.evidence.baseline import artifact_path
@@ -1070,8 +1064,7 @@ def artifact_gate_verdicts(
     artifacts = [(gate, path) for gate in gates if (path := artifact_path(gate)) is not None]
     if not artifacts or record.trial_dir is None:
         return None
-    gone = _unavailable_trial_directory(record.trial_dir) is not None
-    if not gone and not reused:
+    if _unavailable_trial_directory(record.trial_dir) is None:
         return None
 
     def key(gate: Gate) -> tuple[Gate, type[object]]:
@@ -1102,7 +1095,7 @@ def artifact_gate_verdicts(
         verdict = judged.get(key(gate))
         if verdict is not None:
             measured.append((gate, verdict))
-        elif gone:
+        else:
             untested.append(gate)
     return ArtifactGateVerdicts(tuple(measured), tuple(untested))
 
@@ -1139,7 +1132,7 @@ def uncopied_value_files(record: _AttemptRecord, reading: Experiment) -> tuple[s
 
 
 def read_finished_attempt(
-    history: DirectoryHistory,
+    earlier_attempts: tuple[tuple[str, str], ...],
     trial: optuna.trial.FrozenTrial,
     record: _AttemptRecord,
     *,
@@ -1155,8 +1148,8 @@ def read_finished_attempt(
 ) -> TrialResult:
     """Read a finished attempt's kept evidence after the fact, through the live extraction path.
 
-    :param DirectoryHistory history: Physical launches, and the next launch's baseline, of the
-        directory the attempt trained in.
+    :param tuple[tuple[str, str], ...] earlier_attempts: ``(generation_id, attempt_id)`` of the
+        attempts that trained in its directory before it, oldest first.
     :param optuna.trial.FrozenTrial trial: The trial whose attempt finished.
     :param _AttemptRecord record: Its attempt, with a trial directory and generation.
     :param Experiment producing: The configuration that launched the attempt, which names its
@@ -1212,9 +1205,7 @@ def read_finished_attempt(
         )
     if measurements is None:
         measurements = [GateMeasurement(trial, producing.phase(record.phase_name).gates, True)]
-    artifacts = artifact_gate_verdicts(
-        record, gates=gates, measurements=measurements, reused=history.next_launch is not None
-    )
+    artifacts = artifact_gate_verdicts(record, gates=gates, measurements=measurements)
     # The recorded runs are read where the config now addresses them. A config that names no
     # tracker says nothing about the training, so they are read where they were written, and a
     # tracker that does not answer there leaves the evidence pending rather than failed.
@@ -1232,13 +1223,12 @@ def read_finished_attempt(
         wandb_query=compile_wandb_query(reading, gates),
         environment=environment,
         baseline=baseline,
-        next_launch=history.next_launch,
         managed_envelope_path=(
             producing_extractor.path
             if isinstance(producing_extractor, JsonEnvelopeExtractor)
             else None
         ),
-        earlier_attempts=history.earlier,
+        earlier_attempts=earlier_attempts,
         measured_gates=() if artifacts is None else artifacts.measured,
     )
     worker: contextlib.AbstractContextManager[tuple[str, Path] | None] = contextlib.nullcontext()
@@ -1250,7 +1240,6 @@ def read_finished_attempt(
             experiment=reading,
             executed=ExecutedTrial(ctx, ProcessResult(0, False, -1, trainer_duration)),
             gates=gates,
-            rereading=reader_generation_id is not None,
             deadline=deadline,
         )
     if trial.state.is_finished() and trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True:
@@ -1346,7 +1335,7 @@ def _stale_trial_settlement(
 
 
 def lost_mlflow_run(
-    history: DirectoryHistory,
+    earlier_attempts: tuple[tuple[str, str], ...],
     record: _AttemptRecord,
     generation_id: str,
     *,
@@ -1360,7 +1349,8 @@ def lost_mlflow_run(
     No later read can find that run: its store was given up with ``sync-tracking --new-store``, or
     the run was removed from it for good. A store served by mistake is refused by the check.
 
-    :param DirectoryHistory history: Physical launches of the directory the attempt trained in.
+    :param tuple[tuple[str, str], ...] earlier_attempts: ``(generation_id, attempt_id)`` of the
+        attempts that trained in its directory before it, oldest first.
     :param _AttemptRecord record: The attempt.
     :param str generation_id: The generation that launched it.
     :param Experiment reading: The configuration whose evidence is wanted.
@@ -1382,7 +1372,7 @@ def lost_mlflow_run(
     try:
         gone = gone_runs(
             current,
-            [*history.earlier, (generation_id, record.attempt_id)],
+            [*earlier_attempts, (generation_id, record.attempt_id)],
             generation_id=generation_id,
             environment=environment,
             deadline=None,
@@ -1432,7 +1422,6 @@ def _recover_completed_trial(
         result_verdict,
     )
     from phasesweep.engine.trial_dirs import (
-        DirectoryHistory,
         directory_history,
         directory_launches,
         producing_attempts,
@@ -1462,25 +1451,24 @@ def _recover_completed_trial(
         active_trial.set_user_attr(RETURN_CODE_ATTR, 0)
     except Exception as exc:
         raise _settlement_error(study, trial, exc) from exc
-    history = DirectoryHistory()
+    earlier_attempts: tuple[tuple[str, str], ...] = ()
     if finished.baseline.reused:
         root = _experiment_dir(current)
         attempts = producing_attempts(phase_studies_for(study), root=root)
         launches = directory_launches(attempts, root, directory=finished.trial_dir)
-        history = directory_history(
+        earlier_attempts = directory_history(
             launches,
             finished.trial_dir,
             {other.number: other for other in study.get_trials(deepcopy=False)},
             trial,
             attempts,
             attempt_id=record.attempt_id,
-            baseline=finished.baseline,
         )
     result = TrialResult(None, {}, 0, finished.trainer_duration)
     verdict: ResultVerdict | None = None
     try:
         result = read_finished_attempt(
-            history,
+            earlier_attempts,
             trial,
             record,
             producing=experiment,
@@ -1493,7 +1481,7 @@ def _recover_completed_trial(
         verdict = result_verdict(result, study)
         if verdict is None:
             lost = lost_mlflow_run(
-                history,
+                earlier_attempts,
                 record,
                 finished.generation_id,
                 reading=experiment,

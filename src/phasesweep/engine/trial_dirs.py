@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import cache
@@ -40,7 +41,7 @@ from phasesweep.engine.state import (
     _trainer_seconds,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
-from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
+from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.runtime.files import broken_symlink_detail
 from phasesweep.runtime.process import read_attempt_lifecycle
 
@@ -155,24 +156,13 @@ def _generation_addresses(
     )
 
 
-class DirectoryHistory(NamedTuple):
-    """Identity of earlier launches, and what the next launch recorded of the shared files."""
-
-    earlier: tuple[tuple[str, str], ...] = ()
-    # The first later launch's baseline, or why the shared files cannot be attributed.
-    next_launch: EvidenceBaseline | str | None = None
-
-
 class DirectoryLaunch(NamedTuple):
     """A directory's recorded attempt and what is known about its start."""
 
     attempt_id: str
     generation: str
-    epoch: float | None
     order: float
     may_have_started: bool
-    # The launch's evidence baseline; None for the opener or an unreadable record.
-    baseline: EvidenceBaseline | None = None
 
 
 def directory_launches(
@@ -197,31 +187,16 @@ def directory_launches(
         if path is None or not isinstance(gen, str) or (directory and path.name != directory.name):
             continue
         may_have_started = not _trainer_never_started(row, root)
-        if identity == opener:
-            opener_epoch = float("-inf")
-            launches[path.name].append(
-                DirectoryLaunch(identity, gen, opener_epoch, opener_epoch, may_have_started)
-            )
-            continue
-        try:
-            baseline: EvidenceBaseline | None = read_evidence_baseline(
-                _attempt_dir(path.parent, identity)
-            )
-        except ValueError:
-            baseline = None
-        epoch = None if baseline is None else baseline.launched_at
-        start = row.datetime_start
-        fallback = 0.0 if start is None else start.timestamp()
-        launches[path.name].append(
-            DirectoryLaunch(
-                identity,
-                gen,
-                epoch,
-                fallback if epoch is None else epoch,
-                may_have_started,
-                baseline,
-            )
-        )
+        order = float("-inf")
+        if identity != opener:
+            launched_at = None
+            with contextlib.suppress(ValueError):
+                launched_at = read_evidence_baseline(
+                    _attempt_dir(path.parent, identity)
+                ).launched_at
+            start = row.datetime_start
+            order = launched_at or (0.0 if start is None else start.timestamp())
+        launches[path.name].append(DirectoryLaunch(identity, gen, order, may_have_started))
     return launches
 
 
@@ -234,7 +209,7 @@ def started_launches(launches: Iterable[DirectoryLaunch]) -> list[DirectoryLaunc
     return sorted((item for item in launches if item.may_have_started), key=lambda i: i.order)
 
 
-def removed_directory_notes(winner: Winner, root: Path) -> dict[int, str]:
+def removed_directory_notes(winner: Winner, root: Path) -> tuple[str, ...]:
     """Say which of the trials a winner stands on have no directory any more.
 
     Prune deletes the directories of trials that had not won, and a corrected goal or bound can
@@ -243,43 +218,14 @@ def removed_directory_notes(winner: Winner, root: Path) -> dict[int, str]:
     :param Winner winner: A selected or published winner.
     :param Path root: The artifact root where the tree is now.
     :raises PhaseSweepError: A trial directory's path could not be inspected.
-    :return dict[int, str]: One sentence per such trial, by trial number.
+    :return tuple[str, ...]: One sentence per such trial, in trial order.
     """
-    return {
-        member.trial_number: (
-            f"Trial {member.trial_number}'s directory {Path(member.trial_dir).name} was pruned or "
-            "removed, so its checkpoint is gone."
-        )
-        for member in evidence_members(winner)
+    return tuple(
+        f"Trial {member.trial_number}'s directory {Path(member.trial_dir).name} was pruned or "
+        "removed, so its checkpoint is gone."
+        for member in sorted(evidence_members(winner), key=lambda member: member.trial_number)
         if _unavailable_trial_directory(root / member.trial_dir) is not None
-    }
-
-
-def checkpoint_warnings(
-    attempts: Mapping[str, ProducingAttempt], winner: Winner, root: Path
-) -> tuple[str, ...]:
-    """Name the trials a winner stands on whose checkpoint is gone or may be a later launch's.
-
-    :param Mapping[str, ProducingAttempt] attempts: Producers across the phase's studies from
-        one ledger capture, from :func:`producing_attempts`.
-    :param Winner winner: A selected or published winner.
-    :param Path root: The artifact root where the tree is now.
-    :raises PhaseSweepError: A trial directory's path could not be inspected.
-    :return tuple[str, ...]: One checkpoint warning per affected member, in trial order.
-    """
-    numbers = {member.attempt_id: member.trial_number for member in evidence_members(winner)}
-    warnings: dict[int, str] = {}
-    for directory, launches in directory_launches(attempts, root).items():
-        for item in started_launches(launches)[:-1]:
-            number = numbers.get(item.attempt_id)
-            if number is None:
-                continue
-            warnings[number] = (
-                f"Trial {number}'s directory {directory} was used again by a later attempt, so its "
-                "checkpoint may hold a later model."
-            )
-    warnings.update(removed_directory_notes(winner, root))
-    return tuple(warnings[number] for number in sorted(warnings))
+    )
 
 
 def continuing_reruns(
@@ -322,111 +268,35 @@ def directory_history(
     attempts: Mapping[str, ProducingAttempt],
     *,
     attempt_id: str | None = None,
-    baseline: EvidenceBaseline | None = None,
-) -> DirectoryHistory:
-    """Resolve earlier attempts, ancestors or ones that may have started, and the next reuse of a trainer directory.
+) -> tuple[tuple[str, str], ...]:
+    """Resolve the attempts before one in a trainer directory, ancestors or ones that may have started.
 
     :param Mapping[str, Sequence[DirectoryLaunch]] launches: Physical launches by directory name.
     :param Path directory: Trainer directory whose history is being read.
     :param Mapping[int, FrozenTrial] trials: The supplied trial's study rows by number.
     :param FrozenTrial trial: Trial whose rerun lineage identifies its directory ancestors.
     :param Mapping[str, ProducingAttempt] attempts: Producing trials to follow for copied rows.
-    :param str | None attempt_id: Existing attempt to attribute, or None before a new launch.
-    :param EvidenceBaseline | None baseline: The existing attempt's baseline, if already read.
+    :param str | None attempt_id: A finished attempt, which no launch follows, or None before a new launch.
     :raises ProcessCleanupUncertainError: A rerun source or its recorded directory is invalid.
-    :return DirectoryHistory: Earlier launches in order, and the baseline the next launch
-        recorded of the shared files.
+    :return tuple[tuple[str, str], ...]: Their ``(generation_id, attempt_id)``, oldest first.
     """
     candidates = launches.get(directory.name, ())
-    launched_at = (
-        baseline.launched_at
-        if baseline is not None
-        else next((launch.epoch for launch in candidates if launch.attempt_id == attempt_id), None)
-    )
     known_earlier = {
         identity
         for source in _rerun_directory_sources(trials, trial, attempts=attempts)
         if isinstance(source.user_attrs.get(GENERATION_ID_ATTR), str)
         and isinstance(identity := source.user_attrs.get(ATTEMPT_ID_ATTR), str)
     }
-    earlier: list[DirectoryLaunch] = []
-    later: list[DirectoryLaunch] = []
-    undated: list[str] = []
-    for launch in candidates:
-        identity, epoch = launch.attempt_id, launch.epoch
-        if identity == attempt_id:
-            continue
-        if identity in known_earlier:
-            earlier.append(launch)
-        elif not launch.may_have_started:
-            continue
-        elif epoch is None:
-            if attempt_id is None:
-                earlier.append(launch)
-            else:
-                undated.append(identity)
-        elif (
-            attempt_id is None
-            or epoch == float("-inf")
-            or (launched_at is not None and epoch < launched_at)
-        ):
-            earlier.append(launch)
-        else:
-            later.append(launch)
-    first_later = min(later, key=lambda launch: launch.order, default=None)
-    next_launch: EvidenceBaseline | str | None = (
-        None if first_later is None else first_later.baseline
+    earlier = (
+        launch
+        for launch in candidates
+        if launch.attempt_id != attempt_id
+        and (launch.attempt_id in known_earlier or launch.may_have_started)
     )
-    if undated:
-        next_launch = _damaged_launch_record(min(undated))
-    return DirectoryHistory(
-        tuple(
-            (launch.generation, launch.attempt_id)
-            for launch in sorted(earlier, key=lambda launch: launch.order)
-        ),
-        next_launch,
+    return tuple(
+        (launch.generation, launch.attempt_id)
+        for launch in sorted(earlier, key=lambda launch: launch.order)
     )
-
-
-def _damaged_launch_record(attempt_id: str) -> str:
-    """Say why files that attempts shared cannot be attributed.
-
-    :param str attempt_id: The attempt whose launch the ledger or its record does not place.
-    :return str: A clause without a period.
-    """
-    return f"the launch record of attempt {attempt_id} is missing or damaged"
-
-
-def next_launch_after(
-    launches: Mapping[str, Sequence[DirectoryLaunch]],
-    directory: Path,
-    attempts: Mapping[str, ProducingAttempt],
-    attempt_id: str,
-) -> EvidenceBaseline | str | None:
-    """Return what the launch after an attempt in its directory recorded, as a re-read of it resolves it.
-
-    :param Mapping[str, Sequence[DirectoryLaunch]] launches: Physical launches by directory name.
-    :param Path directory: Trainer directory the attempt trained in.
-    :param Mapping[str, ProducingAttempt] attempts: Producing trials by attempt ID.
-    :param str attempt_id: The attempt.
-    :return EvidenceBaseline | str | None: The first later launch's baseline, why the shared
-        files cannot be attributed, or ``None`` when no launch followed.
-    """
-    producing = attempts.get(attempt_id)
-    if producing is None:
-        return _damaged_launch_record(attempt_id)
-    try:
-        history = directory_history(
-            launches,
-            directory,
-            producing.rows,
-            producing.trial,
-            attempts,
-            attempt_id=attempt_id,
-        )
-    except PhaseSweepError as exc:
-        return str(exc)
-    return history.next_launch
 
 
 def _rerun_chain(

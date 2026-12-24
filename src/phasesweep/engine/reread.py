@@ -1131,17 +1131,16 @@ def _evidence_reader(
             launched = producing[record.generation_id]
             if isinstance(launched, WinnerIntegrityError):
                 raise ValueError(str(launched))
-            history = directory_history(
+            earlier_attempts = directory_history(
                 launches,
                 record.trial_dir,
                 candidate.owner.rows,
                 trial,
                 attempts,
                 attempt_id=record.attempt_id,
-                baseline=baseline,
             )
             result = read_finished_attempt(
-                history,
+                earlier_attempts,
                 physical,
                 record,
                 producing=launched,
@@ -1170,7 +1169,7 @@ def _evidence_reader(
         if verdict is None:
             assert result.failure_reason is not None
             lost = lost_mlflow_run(
-                history,
+                earlier_attempts,
                 record,
                 record.generation_id,
                 reading=experiment,
@@ -1312,9 +1311,8 @@ class Adoption:
             )
         except ProcessCleanupUncertainError:
             return
-        # Only a gone directory leaves a gate untested, whether or not a later launch reused it.
         verdicts = artifact_gate_verdicts(
-            record, gates=phase.gates, measurements=candidate.measurements, reused=False
+            record, gates=phase.gates, measurements=candidate.measurements
         )
         if verdicts is not None and verdicts.untested:
             self.untested += 1

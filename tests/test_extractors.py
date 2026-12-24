@@ -5,29 +5,23 @@ import hashlib
 import json
 import time
 import tracemalloc
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import phasesweep.evidence.wandb as wandb_reader
-from phasesweep.config.models import Phase
-from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.evaluation import (
     DeadlineExceededError,
     EvidenceUnreadableError,
     ExtractorError,
-    evaluate_gates,
     run_extractor,
 )
 from phasesweep.evidence.models import (
-    ArtifactSizeGate,
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
     RequiredFileGate,
-    Sha256Gate,
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
@@ -91,49 +85,6 @@ def _wandb_poll(**kwargs):
             **kwargs,
         }
     )
-
-
-def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_path):
-    """A shared file, directory or digest a later retry changed cannot pass an earlier attempt's gate, judged against the stamps the retry's launch recorded, while an untouched one still passes."""
-    trial_dir, attempt_dir = tmp_path / "trial", tmp_path / "attempt"
-    (trial_dir / "checkpoints").mkdir(parents=True)
-    attempt_dir.mkdir()
-    (trial_dir / "earlier.txt").write_bytes(b"checkpoint")
-    (trial_dir / "checkpoints" / "old.pt").write_bytes(b"checkpoint")
-    ctx = replace(make_trial_context(tmp_path), trial_dir=trial_dir, attempt_dir=attempt_dir)
-    gates = [
-        RequiredFileGate(type="required_file", path="earlier.txt"),
-        RequiredFileGate(type="required_file", path="checkpoints/new.pt"),
-        Sha256Gate(
-            type="sha256",
-            path="checkpoints/new.pt",
-            sha256=hashlib.sha256(b"checkpoint").hexdigest(),
-        ),
-        ArtifactSizeGate(
-            type="artifact_size", source="file", path="checkpoints/new.pt", min_bytes=1
-        ),
-        ArtifactSizeGate(type="artifact_size", source="directory", path="checkpoints", min_bytes=1),
-    ]
-    phase = Phase(name="p", n_trials=1, gpu_policy="none", gates=gates)
-    experiment = make_experiment(persistent=tmp_path, phases=[phase])
-    later = write_evidence_baseline(experiment, phase, trial_dir, attempt_dir, reused=True)
-    (trial_dir / "checkpoints" / "new.pt").write_bytes(b"checkpoint")
-    assert all(gate.passed for gate in evaluate_gates(ctx, gates))
-    old, *new = evaluate_gates(replace(ctx, next_launch=later), gates)
-    assert old.passed
-    unproven = "`{}` may come from a later attempt in the same directory."
-    assert [gate.detail for gate in new] == [
-        *[unproven.format("checkpoints/new.pt")] * 3,
-        unproven.format("checkpoints"),
-    ]
-    assert not any(gate.passed for gate in new)
-    # A path the later launch's reading settings did not read has no stamp to attribute it by.
-    (trial_dir / "old.txt").write_bytes(b"checkpoint")
-    (unrecorded,) = evaluate_gates(
-        replace(ctx, next_launch=later), [RequiredFileGate(type="required_file", path="old.txt")]
-    )
-    assert not unrecorded.passed
-    assert unrecorded.detail == unproven.format("old.txt")
 
 
 @pytest.mark.parametrize("state", ["failed", "crashed", "killed", "preempted"])
@@ -436,7 +387,6 @@ def test_a_definite_gate_failure_outranks_an_unreadable_one(tmp_path, monkeypatc
     """A result is unreadable only when every failed gate is; one definite failure fails the trial."""
     from phasesweep.config.models import Metric
     from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
-    from phasesweep.evidence.models import RequiredFileGate
     from phasesweep.evidence.wandb import WandbSetupError
     from phasesweep.runtime.process import ProcessResult
 

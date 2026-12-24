@@ -855,7 +855,7 @@ def _ranked_code_sources(
                 trial,
                 attempts,
                 attempt_id=attempt_id,
-            ).earlier
+            )
             if earlier:
                 sources[trial.number] = [
                     trial_code_state(attempts[identity].trial) if identity in attempts else None

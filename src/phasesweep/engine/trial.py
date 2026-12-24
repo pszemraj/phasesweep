@@ -33,12 +33,7 @@ from phasesweep.config.models import (
     Observation,
     looks_like_credential,
 )
-from phasesweep.engine.errors import LaunchEnvironmentError, TrialEvidenceMissingError
-from phasesweep.engine.evidence import (
-    _measured_files,
-    _preserve_attempt_files,
-    _preserve_shared_measurements,
-)
+from phasesweep.engine.errors import LaunchEnvironmentError
 from phasesweep.engine.locking import held_sweep_marker_fds
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
@@ -55,7 +50,7 @@ from phasesweep.engine.state import (
     constraint_attr,
     observed_attr,
 )
-from phasesweep.evidence.baseline import trial_read_paths, write_evidence_baseline
+from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.evaluation import (
     DeadlineExceededError,
     EvidenceUnreadableError,
@@ -931,7 +926,6 @@ def extract_trial_result(
     experiment: Experiment,
     executed: ExecutedTrial,
     gates: list[Gate] | None = None,
-    rereading: bool = False,
     deadline: float | None = None,
 ) -> TrialResult:
     """Extract a trial's metric, constraints and then observations after releasing the GPU lease.
@@ -939,7 +933,6 @@ def extract_trial_result(
     :param Experiment experiment: Experiment defining extractors.
     :param ExecutedTrial executed: Trial context and supervised process result.
     :param list[Gate] | None gates: Evidence gates required for acceptance.
-    :param bool rereading: Reading a finished trial under a sibling study's settings.
     :param float | None deadline: Absolute monotonic phase/run deadline, checked at stage
         boundaries. Local stages may overrun by their duration; W&B requests use the remaining
         budget. Objective evaluation-position reads use the remainder without changing
@@ -1130,32 +1123,7 @@ def extract_trial_result(
     )
     result.metric = metric_value
     result.objective_provenance = objective_provenance
-    # A later launch can look up this reading's objective, constraints and gates in the
-    # ledger. It cannot look up the files behind report-only observations there.
-    observation_files: list[JsonObject] = []
-    values: set[str] = set()
-    result.observed = _observe(
-        ctx,
-        experiment.observe,
-        deadline=deadline,
-        files=observation_files if rereading else None,
-        omitted=values if rereading else None,
-    )
-    if ctx.next_launch is not None or observation_files:
-        recorded = objective_provenance if ctx.next_launch is not None else None
-        measured = _measured_files(ctx.attempt_id, recorded, observation_files)
-        _preserve_shared_measurements(ctx.trial_dir, measured)
-    if ctx.next_launch is not None:
-        # A re-read can be the first measurement of an attempt after its directory was
-        # reused. Keep the bytes before recording the row, while the launch stamps still
-        # identify the JSON gate files. A copy of the tree changes those stamps.
-        values.update(
-            path.relative for path in trial_read_paths(gates or []) if path.kind == "value"
-        )
-    if values:
-        changed = _preserve_attempt_files(ctx.trial_dir, ctx.attempt_id, values, ctx.next_launch)
-        if changed:
-            raise TrialEvidenceMissingError(f"{changed[0]} changed while it was read again.")
+    result.observed = _observe(ctx, experiment.observe, deadline=deadline)
     result.earlier_attempt_result = earlier
     return result
 
@@ -1165,43 +1133,25 @@ def _observe(
     observations: list[Observation],
     *,
     deadline: float | None,
-    files: list[JsonObject] | None = None,
-    omitted: set[str] | None = None,
 ) -> dict[str, float]:
     """Read the advisory observations of an accepted trial, warning on and omitting any unreadable one.
 
     :param TrialContext ctx: Trial context of the accepted attempt.
     :param list[Observation] observations: Configured report-only observations.
     :param float | None deadline: Optional absolute ``time.monotonic()`` deadline.
-    :param list[JsonObject] | None files: Collect successful sources for a re-read.
-    :param set[str] | None omitted: Collect files read without a usable scalar.
     :return dict[str, float]: Finite value of each observation that was read.
     """
     observed: dict[str, float] = {}
     for observation in observations:
         try:
-            provenance: JsonObject | None = {} if files is not None else None
-            value = run_extractor(
-                ctx, observation.extractor, deadline=deadline, provenance=provenance
-            )
+            value = run_extractor(ctx, observation.extractor, deadline=deadline)
         except ExtractorError as exc:
             cause = str(exc)
-            read = not isinstance(exc, DeadlineExceededError) and not isinstance(
-                exc.__cause__, OSError
-            )
         else:
             if math.isfinite(value):
                 observed[observation.name] = value
-                if files is not None and provenance is not None:
-                    source = provenance["source"]
-                    assert isinstance(source, dict)
-                    files.append(source)
                 continue
             cause = f"extractor returned non-finite value {value!r}"
-            read = True
-        if omitted is not None and read:
-            # A corrected key or pattern can still score the file this reading opened.
-            omitted.update(path.relative for path in trial_read_paths([observation.extractor]))
         log.warning(
             PhaseWarning(
                 ctx.phase,

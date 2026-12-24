@@ -68,7 +68,7 @@ from phasesweep.engine.state import (
     _winning_trials,
 )
 from phasesweep.engine.trainings import measured_start
-from phasesweep.engine.trial_dirs import checkpoint_warnings, producing_attempts
+from phasesweep.engine.trial_dirs import removed_directory_notes
 from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
@@ -569,8 +569,7 @@ def _phase_counts(
         study = study_named(studies, study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         root = path_ops._experiment_dir(experiment)
-        producers = producing_attempts(ledger_ops.producer_studies_for(studies), root=root)
-        for warning in checkpoint_warnings(producers, winner, root):
+        for warning in removed_directory_notes(winner, root):
             log.warning(PhaseWarning(phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
         log.warning(
