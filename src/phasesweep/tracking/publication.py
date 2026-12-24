@@ -927,8 +927,9 @@ def _save_former_winners(
     former: set[str] = set()
     for phase in phases:
         for path in tracking_root(experiment).glob(f"*/{DELIVERY_DIR}/winner-{phase}.json"):
+            # The record name identifies the selecting phase, which may have taken this run.
             binding = validate_binding(_read_delivery(path).binding)
-            if binding["phase"] in phases and binding["attempt_id"] not in read:
+            if binding["attempt_id"] not in read:
                 former.add(binding["attempt_id"])
     for attempt_id, shown in _shown_attempts(experiment, former).items():
         if not shown.winner or (timestamp is not None and shown.timestamp > timestamp):
