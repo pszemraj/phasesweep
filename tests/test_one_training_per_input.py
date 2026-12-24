@@ -16,6 +16,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
+from phasesweep.engine import optuna as optuna_ops
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.fingerprints import _identity_payload
 from phasesweep.engine.paths import _experiment_dir
@@ -536,6 +537,36 @@ def test_a_kept_draw_takes_another_phases_measurement_after_a_crash(
     assert reread["p"].params == original["q"].params
     assert reread["p"].metric == 2 * original["q"].metric
     assert log.read_text() == before
+
+
+@pytest.mark.integration
+def test_an_unseeded_finite_search_takes_the_draw_its_mirrors_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Share one temporary seed so a partial search takes the input its live sampler would draw."""
+    # A fresh seed of 1 draws x=1 in q. Further independent seeds of 0 would draw x=2.
+    seeds = itertools.chain([1], itertools.repeat(0))
+    monkeypatch.setattr(optuna_ops, "getrandbits", lambda _: next(seeds))
+    search = {
+        "name": "q",
+        "n_trials": 1,
+        "sampler": {"type": "random"},
+        "search_space": {"x": {"type": "int", "low": 1, "high": 2}},
+    }
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        trainer=_trainer(tmp_path),
+        trainer_config=_BASE,
+        metric=json_key_metric("loss"),
+        phases=[Phase.model_validate({"gpu_policy": "none", **phase}) for phase in (_p(1), search)],
+    )
+
+    winners = run_experiment(experiment)
+
+    assert len(_launched(tmp_path)) == 1
+    assert winners["q"].params == {"x": 1}
+    assert winners["q"].attempt_id == winners["p"].attempt_id
+    assert experiment.phases[1].sampler.seed is None
 
 
 @pytest.mark.integration

@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from random import getrandbits
 from typing import TYPE_CHECKING, NamedTuple, assert_never
 
 import optuna
@@ -921,10 +922,28 @@ def _build_sampler(
     """
     if cfg.type == "grid":
         return _GridSampler(search_space, repeats, seed=cfg.seed)
+    finite = space_size(search_space) is not None
+    if cfg.seed is None and finite:
+        # A finite search can borrow a result at a projected draw. Its mirror and live study
+        # therefore need the same draw seed even when the config leaves it unspecified.
+        cfg = cfg.model_copy(update={"seed": getrandbits(32)})
     sampler = _proposing_sampler(cfg, n_jobs, experiment=experiment)
-    if repeats is None and space_size(search_space) is None:
+    if repeats is None and not finite:
         return sampler
     return _DistinctSampler(sampler, search_space, repeats)
+
+
+def _sampler_seed(sampler: optuna.samplers.BaseSampler) -> int | None:
+    """Read the position seed a mirror shares with the study it projects.
+
+    :param optuna.samplers.BaseSampler sampler: The study's sampler.
+    :return int | None: Its effective seed, or ``None`` when it needs no shared seed.
+    """
+    if isinstance(sampler, _DistinctSampler):
+        sampler = sampler.sampler
+    if isinstance(sampler, _PositionRandomSampler | _PositionTPESampler | _PositionCmaEsSampler):
+        return sampler._base_seed
+    return None
 
 
 def _proposing_sampler(

@@ -73,6 +73,7 @@ from phasesweep.engine.optuna import (
     _measured_trial_count,
     _reopened_draw_positions,
     _retried_attempts,
+    _sampler_seed,
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_count_state,
@@ -665,6 +666,13 @@ def mirror_study(
     """
     from phasesweep.engine.ledger import open_preview_study
 
+    if (
+        study is not None
+        and phase.sampler.seed is None
+        and (seed := _sampler_seed(study.sampler)) is not None
+    ):
+        sampler = phase.sampler.model_copy(update={"seed": seed})
+        phase = phase.model_copy(update={"sampler": sampler})
     mirror = open_preview_study(experiment, phase, study_name=study_name)
     if study is not None:
         mirror.add_trials(study.get_trials(deepcopy=False)[:upto])
