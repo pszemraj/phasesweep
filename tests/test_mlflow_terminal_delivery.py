@@ -7,6 +7,7 @@ import errno
 import json
 import os
 import signal
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,7 +75,14 @@ from phasesweep.tracking.session import (
     tracking_root,
     write_record,
 )
-from tests.conftest import addressed_phase_study, lose_record_writes, read_status, study_name
+from tests.conftest import (
+    addressed_phase_study,
+    count_launches,
+    lose_record_writes,
+    read_status,
+    study_name,
+    write_trainer,
+)
 from tests.tracking_helpers import (
     RunnerKilled,
     attempt_finish_statuses,
@@ -229,6 +237,54 @@ def test_an_outage_between_two_trials_stops_the_phase_and_spends_no_value(
     assert sorted(measured) == [1, 2, 3, 4]
     assert [t.number for t in trials if t.state != TrialState.COMPLETE] == [unlaunched.number]
     assert len(created) == len(set(created))
+
+
+@pytest.mark.integration
+def test_a_config_without_mlflow_reads_a_trial_its_server_never_answered_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finished trial waits for its MLflow server only while the config names one. Once the metric comes from the trainer's own file and the block is gone, the next run scores that trial from the file and launches nothing."""
+    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import json, sys
+        from pathlib import Path
+        launches = Path({str(tmp_path / "launches")!r})
+        with launches.open("a") as log:
+            log.write("launch\\n")
+        loss = len(launches.read_text().splitlines())
+        Path(sys.argv[1], "result.json").write_text(json.dumps({{"loss": loss}}))
+        """,
+    )
+    config["storage"] = "auto"
+    config["phases"] = config["phases"][:1]
+    config["trial_command"] = f"{sys.executable} {trainer} {{trial_dir}} {{config_path}}"
+    respond = session.request_operation
+    captures: list[str] = []
+
+    def tracker(request: JsonObject, **kwargs: object) -> JsonObject:
+        if request["action"] == "capture":
+            captures.append(str(request["binding"]["run_id"]))
+            if len(captures) > 1:
+                raise OperationUnavailableError("MLflow capture failed (ConnectionError).")
+        return respond(request, **kwargs)
+
+    monkeypatch.setattr(session, "request_operation", tracker)
+    monkeypatch.setattr(worker, "request_operation", tracker)
+    with pytest.raises(TrackingTargetUnavailableError, match="finished training, but"):
+        run_experiment(Experiment.model_validate(config))
+
+    del config["mlflow"]
+    config["phases"][0].pop("gates", None)
+    config.pop("constraints", None)
+    config["metric"]["extractor"] = {"type": "json", "path": "result.json", "key": "loss"}
+    local = Experiment.model_validate(config)
+    run_experiment(local)
+
+    trials = addressed_phase_study(local, "depth").get_trials(deepcopy=False)
+    assert sorted(t.value for t in trials if t.value is not None) == [1.0, 2.0]
+    assert count_launches(tmp_path / "launches") == 2
 
 
 @pytest.mark.integration

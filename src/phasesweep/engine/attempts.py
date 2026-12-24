@@ -1387,6 +1387,22 @@ def lost_mlflow_run(
     return f"MLflow run {gone[0]}, which held its result, no longer exists" if gone else None
 
 
+def _names_tracker_of(current: Experiment, producing: Experiment, gates: list[Gate]) -> bool:
+    """Say whether a later run of the current config can get the answer a finished trial's tracker owes.
+
+    :param Experiment current: This invocation's configuration.
+    :param Experiment producing: The configuration that launched the trial.
+    :param list[Gate] gates: Its phase's gates there.
+    :return bool: Whether the current config still names a tracker the producing one reads.
+    """
+    from phasesweep.evidence.models import compile_wandb_query
+
+    wandb = compile_wandb_query(producing, gates) is not None and any(
+        compile_wandb_query(current, phase.gates) is not None for phase in current.phases
+    )
+    return wandb or (producing.mlflow is not None and current.mlflow is not None)
+
+
 def _recover_completed_trial(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
@@ -1496,6 +1512,10 @@ def _recover_completed_trial(
             )
             if lost is not None:
                 verdict = ResultVerdict("interrupted", None, lost)
+            elif not _names_tracker_of(current, experiment, phase.gates):
+                # Waiting would refuse every run of this config. The training is recorded as finished,
+                # so the readers that replaced the tracker's read it without launching.
+                verdict = result_verdict(result, can_wait=False)
     except TrackingTargetUnavailableError as exc:
         report.target_refusal = exc
         result.failure_reason = str(exc)
