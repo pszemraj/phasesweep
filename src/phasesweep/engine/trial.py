@@ -759,6 +759,7 @@ def launch_trial(
     attempt_dir: Path,
     opened_by: tuple[int, str] | None = None,
     earlier_attempts: tuple[tuple[str, str], ...] = (),
+    code: Mapping[str, str] | None = None,
     timeout_seconds: float | None,
     wallclock_deadline: float | None = None,
     gpu_id: str | None = None,
@@ -783,6 +784,8 @@ def launch_trial(
     :param tuple[tuple[str, str], ...] earlier_attempts: ``(generation_id, attempt_id)`` of
         the earlier attempts that trained in ``trial_dir``, oldest first, whose tracker
         histories the objective is read over; defaults to none.
+    :param Mapping[str, str] | None code: The code identity of each attempt in ``trial_dir``,
+        this one included, by attempt ID; defaults to none.
     :param float | None timeout_seconds: Optional per-trial wallclock budget.
     :param float | None wallclock_deadline: Absolute phase/run deadline including launch
         preparation.
@@ -921,6 +924,7 @@ def launch_trial(
         mlflow_query=compile_mlflow_query(experiment, phase.gates),
         baseline=baseline,
         earlier_attempts=earlier_attempts,
+        code=code or {},
     )
 
     return ExecutedTrial(ctx=ctx, process=proc_result)

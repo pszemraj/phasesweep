@@ -4,8 +4,9 @@ PhaseSweep reads only the git work tree that contains the trainer's working dire
 read-only git commands, and records per trial launch the commit, a digest of the commit's file
 listing and a digest of ``git diff`` against it. Both digests leave out the sweep config the run
 was launched from, so a commit or edit that only touches that config is the same code. Untracked
-files are not seen. Each distinct uncommitted diff is saved once as an owner-only patch under
-``<artifact root>/code``; the patch never leaves the machine through a tracker or MCP.
+files are not in the state; a digest recorded at every launch, with a state or without, covers
+those that can hold trainer code. Each distinct uncommitted diff is saved once as an owner-only
+patch under ``<artifact root>/code``; the patch never leaves the machine through a tracker or MCP.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 from collections.abc import Iterable, Sequence
 from pathlib import Path
@@ -27,7 +29,7 @@ import phasesweep.engine.fingerprints as fingerprint_ops
 import phasesweep.engine.paths as path_ops
 from phasesweep.config.common import is_sha256_hex
 from phasesweep.config.models import Experiment
-from phasesweep.engine.state import CODE_STATE_ATTR
+from phasesweep.engine.state import CODE_STATE_ATTR, TRAINER_FILES_ATTR
 from phasesweep.runtime.files import private_atomic_create_text
 from phasesweep.runtime.terminal import Fact, PhaseWarning, display_path, numbered, plural
 
@@ -245,6 +247,25 @@ class CodeStateReader:
         digest = hashlib.sha256(diff.encode()).hexdigest() if diff else None
         return {"commit": commit, "tree": tree, "diff": digest}, diff
 
+    def trainer_files(self) -> str:
+        """Digest the stamps of the files the trial command names and of the work tree's untracked Python files.
+
+        :return str: The digest; outside a git work tree it covers the named files alone.
+        """
+        untracked = _git_stdout(
+            self.cwd, "ls-files", "--others", "--exclude-standard", "-z", "--", ":(top)*.py"
+        )
+        words = re.split(r"[\s'\"=;&|()]+", self.experiment.trial_command)
+        stamps = []
+        for name in sorted({*(untracked or "").split("\0"), *words}):
+            try:
+                info = (self.cwd / name).stat()
+            except (OSError, ValueError):
+                continue
+            if stat.S_ISREG(info.st_mode):
+                stamps.append((name, info.st_size, info.st_mtime_ns))
+        return hashlib.sha256(repr(stamps).encode("utf-8", "surrogateescape")).hexdigest()
+
     def claim_unrecorded_warning(self) -> bool:
         """Claim the invocation's warning about a trial with no code state.
 
@@ -301,10 +322,10 @@ def checked_code_state(value: object) -> CodeState:
     return {"commit": commit, "tree": tree, "diff": diff}
 
 
-def trial_code_state(trial: optuna.trial.FrozenTrial) -> CodeState | None:
+def trial_code_state(trial: optuna.trial.FrozenTrial | optuna.Trial) -> CodeState | None:
     """Read the code state a trial recorded at launch.
 
-    :param optuna.trial.FrozenTrial trial: The trial.
+    :param optuna.trial.FrozenTrial | optuna.Trial trial: The trial.
     :return CodeState | None: Its state, or ``None`` when it recorded none.
     """
     try:
@@ -321,6 +342,17 @@ def same_code(first: CodeState, second: CodeState) -> bool:
     :return bool: Whether their file and diff digests agree.
     """
     return (first["tree"], first["diff"]) == (second["tree"], second["diff"])
+
+
+def trial_code_identity(trial: optuna.trial.FrozenTrial | optuna.Trial) -> str:
+    """Identify the code a launched trial ran by its code state, if git gave one, and its trainer files.
+
+    :param optuna.trial.FrozenTrial | optuna.Trial trial: The trial.
+    :return str: Equal for two trials that ran the same code.
+    """
+    state = trial_code_state(trial)
+    shown = "no git" if state is None else f"{state['tree']}:{state['diff']}"
+    return f"{shown}:{trial.user_attrs.get(TRAINER_FILES_ATTR)}"
 
 
 def group_code_states(members: Iterable[tuple[int, CodeState]]) -> list[CodeStateGroup]:
@@ -397,7 +429,7 @@ def record_launch(
     *,
     phase: str,
 ) -> None:
-    """Record the code state a trial launches under, warning when it differs from the last one.
+    """Record the code a trial launches under, warning when its state differs from the last one.
 
     A launch that can read no state after an earlier trial recorded one warns once per
     invocation: the study then holds trials whose code is unknown, which a session with a
@@ -411,14 +443,15 @@ def record_launch(
     if reader is None:
         return
     state = reader.capture()
+    trial.set_user_attr(TRAINER_FILES_ATTR, reader.trainer_files())
+    if state is not None:
+        trial.set_user_attr(CODE_STATE_ATTR, dict(state))
     recorded = [
         (other.number, previous)
         for other in study.get_trials(deepcopy=False)
         if other.number < trial.number and (previous := trial_code_state(other)) is not None
     ]
     if not recorded:
-        if state is not None:
-            trial.set_user_attr(CODE_STATE_ATTR, dict(state))
         return
     number, previous = max(recorded, key=lambda item: item[0])
     if state is None:
@@ -433,7 +466,6 @@ def record_launch(
                 )
             )
         return
-    trial.set_user_attr(CODE_STATE_ATTR, dict(state))
     if same_code(previous, state):
         return
     changes: list[str] = []

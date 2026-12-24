@@ -145,8 +145,5 @@ def trial_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str
     if violations := trial_bound_violations(trial, experiment):
         notes.append(f"outside the metric bounds or constraints: {'; '.join(violations)}")
     if trial.user_attrs.get(EARLIER_ATTEMPT_RESULT_ATTR) is True:
-        notes.append(
-            "scored from a result an earlier attempt of this trial wrote; this attempt exited 0 "
-            "without rewriting it"
-        )
+        notes.append("scored from a result an earlier attempt of this trial wrote")
     return "; ".join(notes) or None

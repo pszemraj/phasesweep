@@ -263,9 +263,9 @@ def _log_reruns(
     if continuing:
         covers = (
             f"trial {continuing[0]} covers only its rerun if define_metric computes it; "
-            "`merge_attempts: true` adds the earlier attempt."
+            "`merge_attempts: true` adds the earlier attempt if it ran the same code."
             if len(continuing) == 1
             else f"trials {', '.join(map(str, continuing))} covers only their reruns if "
-            "define_metric computes it; `merge_attempts: true` adds the earlier attempts."
+            "define_metric computes it; `merge_attempts: true` adds the earlier attempts that ran the same code."
         )
         log.warning(PhaseWarning(phase.name, f"W&B {', '.join(unmerged)} of {covers}"))

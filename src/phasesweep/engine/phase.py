@@ -28,7 +28,7 @@ from phasesweep.engine.attempts import (
     _trial_requires_cleanup_recovery,
 )
 from phasesweep.engine.bounds import bound_violations
-from phasesweep.engine.code_state import CodeStateReader, record_launch
+from phasesweep.engine.code_state import CodeStateReader, record_launch, trial_code_identity
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     PhaseTrialsFailedError,
@@ -676,6 +676,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()
+        code: dict[str, str] = {}
         launches = (
             directory_launches(attempts, root, directory=directory.path)
             if reusing_directory
@@ -695,13 +696,14 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             )
             reusing_directory, launches = False, {}
         if reusing_directory:
-            earlier_attempts = directory_history(
+            history = directory_history(
                 launches,
                 directory.path,
                 trials,
                 trials[trial.number],
                 attempts,
-            ).earlier
+            )
+            earlier_attempts, code = history.earlier, dict(history.code)
     except PhaseSweepError as exc:
         run.record_fatal(exc)
         raise _TrialLeftRunning(exc) from exc
@@ -795,6 +797,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
 
             # The trainer and the study can both change while a worker waits for a GPU.
             record_launch(run.code_state, trial, run.study, phase=phase.name)
+            code[attempt_id] = trial_code_identity(trial)
             _refuse_launch_after_deadline(run)
             _log_trial_start(
                 experiment,
@@ -816,6 +819,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                     attempt_dir=attempt_dir,
                     opened_by=opened_by,
                     earlier_attempts=earlier_attempts,
+                    code=code,
                     timeout_seconds=phase.timeout_seconds_per_trial,
                     wallclock_deadline=run.optimize_deadline,
                     gpu_id=gpu_assignment.visible_devices,

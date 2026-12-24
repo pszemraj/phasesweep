@@ -12,10 +12,11 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import ExecutionContext, Experiment
+from phasesweep.config.models import ExecutionContext, Experiment, Metric
 from phasesweep.engine.code_state import PATCH_DIRNAME
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import CODE_STATE_ATTR, RERUN_OF_ATTR
+from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.gpu import GpuAssignment, GpuPool
 from tests.conftest import (
     invoke_cli,
@@ -85,7 +86,12 @@ def _commit(repo: Path, text: str) -> str:
 
 
 def _experiment(
-    tmp_path: Path, trainer_cwd: Path, *, trainer: Path | None = None, n_trials: int = 1
+    tmp_path: Path,
+    trainer_cwd: Path,
+    *,
+    trainer: Path | None = None,
+    n_trials: int = 1,
+    metric: Metric | None = None,
 ) -> Experiment:
     """Build a persistent experiment whose trainer runs in ``trainer_cwd``.
 
@@ -93,12 +99,14 @@ def _experiment(
     :param Path trainer_cwd: Directory the trainer runs in (``execution.cwd``).
     :param Path | None trainer: Trainer script, defaults to one that logs its sampled ``x``.
     :param int n_trials: Trials of the one phase ``p``, defaults to 1.
+    :param Metric | None metric: The metric, defaults to the last ``x`` printed.
     :return Experiment: The experiment, not yet run.
     """
     return make_experiment(
         persistent=tmp_path,
         trainer=trainer or write_param_echo_trainer(tmp_path),
         n_trials=n_trials,
+        metric=metric,
         gpu_policy="none",
         execution=ExecutionContext(cwd=str(trainer_cwd)),
     )
@@ -290,3 +298,60 @@ def test_ranked_rerun_discloses_prior_training_in_its_directory(tmp_path: Path) 
         "heterogeneous",
         [(first, [rerun.number], False), (second, [rerun.number, peer.number], False)],
     )
+
+
+@pytest.mark.parametrize(
+    ("git", "edited", "metric"),
+    [
+        (True, None, 0.005),
+        (True, "untracked module", 0.9),
+        (True, "trainer script", 0.009),
+        (False, None, 0.005),
+        (False, "trainer script", 0.009),
+    ],
+)
+def test_a_minimum_reaches_an_interrupted_attempt_only_while_the_code_is_unchanged(
+    tmp_path: Path, git: bool, edited: str | None, metric: float
+) -> None:
+    """A trial stopped after it printed its best loss keeps it, inside a git work tree and outside one; once a module git does not track or the script the command names has changed, the rerun is scored alone. A changed reading of the kept logs follows the same rule."""
+    repo, ready = tmp_path / "repo", tmp_path / "first-ready"
+    if git:
+        _commit(repo, "v1\n")
+    else:
+        repo.mkdir()
+    scale = repo / "scale.py"
+    scale.write_text("SCALE = 0.01\n")
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import time
+        from pathlib import Path
+        exec(Path("scale.py").read_text())
+        ready = Path({str(ready)!r})
+        if not ready.exists():
+            print(f"x={{0.5 * SCALE}}", flush=True)
+            ready.touch()
+            time.sleep(60)
+        print(f"x={{0.9 * SCALE}}")
+        """,
+    )
+
+    def experiment(pattern: str) -> Experiment:
+        extractor = LogRegexExtractor(type="log_regex", pattern=pattern, select="min")
+        return _experiment(tmp_path, repo, trainer=trainer, metric=Metric(extractor=extractor))
+
+    config = write_experiment_config(
+        tmp_path / "experiment.yaml", experiment(r"x=(?P<value>[0-9.]+)")
+    )
+    with runner_once(config, ready, stop=signal.SIGINT):
+        pass
+    if edited == "untracked module":
+        scale.write_text("SCALE = 1\n")
+    elif edited is not None:
+        trainer.write_text(trainer.read_text() + "# corrected\n")
+
+    assert run_experiment(experiment(r"x=(?P<value>[0-9.]+)"))["p"].metric == pytest.approx(metric)
+    # A changed pattern reads the kept logs again; training would fail without the script.
+    trainer.unlink()
+    reread = experiment(r"x=(?P<value>\S+)")
+    assert run_experiment(reread)["p"].metric == pytest.approx(metric)

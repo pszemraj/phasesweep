@@ -272,6 +272,10 @@ TRAINER_ENV_ATTR = "phasesweep_trainer_env"
 # the work tree holding the trainer's working directory and digests of its files and of the
 # uncommitted changes to them. Absent outside a git work tree or when git failed.
 CODE_STATE_ATTR = "phasesweep_code_state"
+# Digest of the trainer files that state may not cover, recorded at every launch
+# (``engine.code_state.CodeStateReader.trainer_files``). With the state it tells whether two
+# attempts ran the same code.
+TRAINER_FILES_ATTR = "phasesweep_trainer_files"
 RETURN_CODE_ATTR = "phasesweep_return_code"
 DURATION_ATTR = "phasesweep_duration_s"
 OVERRIDES_ATTR = "phasesweep_overrides"
