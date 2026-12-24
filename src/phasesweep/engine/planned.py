@@ -112,7 +112,7 @@ class PlannedTrainings:
             certain = []
             for each in lending.attempts:
                 draw = configuration_id(phase.search_space, json_object(each.owner.trial.params))
-                if each.continued_from is not None or draw == first_draw:
+                if each.unasked or draw == first_draw:
                     certain.append(each)
                 else:
                     open_draws.add(_digest(each.owner.trial.params))

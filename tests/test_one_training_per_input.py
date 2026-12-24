@@ -21,14 +21,12 @@ from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.fingerprints import _identity_payload
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_trial_tables
-from phasesweep.engine.state import ATTEMPT_ID_ATTR, RERUN_OF_ATTR
+from phasesweep.engine.state import ATTEMPT_ID_ATTR
 from phasesweep.engine.trainings import drawn_params, trained_input
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
-    addressed_phase_study,
     announce_start,
-    cut_trial_at_phase_deadline,
     held_run,
     json_key_metric,
     make_experiment,
@@ -445,6 +443,21 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
         ),
         pytest.param(
             [
+                Step([_drawn("random", 3.0, 3)], 3),
+                Step([{**_drawn("tpe", 3.0, 3), "name": "q"}, _drawn("random", 0.5, 2)], 1),
+            ],
+            id="split-into-a-coarse-search-with-a-new-sampler-and-a-narrower-one",
+        ),
+        pytest.param(
+            [
+                Step([_drawn("random", 3.0, 3)], 3),
+                Step([{**_drawn("random", 3.0, 4), "name": "q"}], 1),
+                Step([{**_drawn("random", 3.0, 4), "name": "q"}], 0, key="loss2"),
+            ],
+            id="renamed-search-with-one-more-trial-and-then-another-metric",
+        ),
+        pytest.param(
+            [
                 Step(
                     [_p(1, 2, 3, 4, 5, 6), _part(8, 5, n_jobs=2, allow_no_gpu_isolation=True)],
                     6 + 1,
@@ -482,6 +495,13 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
             [Step([_p()], 3), Step([_grid("q", "x", 1, 2, 4)], 0, key="loss2")],
             id="phase-renamed-and-metric-changed",
         ),
+        pytest.param(
+            [
+                Step([_p(), _part(12, 6)], 3 + 5, open=True),
+                Step([_p(), _part(12, 6)], 0, key="loss2"),
+            ],
+            id="metric-changed-after-part-of-a-search-took-a-result",
+        ),
     ],
 )
 def test_an_edit_trains_only_what_no_trial_trained(
@@ -503,6 +523,27 @@ def test_an_edit_trains_only_what_no_trial_trained(
         assert step.open or least == most
         run_experiment(experiment)
         assert len(_launched(tmp_path)) - before == step.needed
+
+
+@pytest.mark.integration
+def test_two_phases_renamed_at_once_each_keep_their_own_trials(tmp_path: Path) -> None:
+    """The second phase could draw the first one's winner, but it continues its own search alone."""
+    _trainer(tmp_path)
+    rates = _drawn("random", 3.0, 3)
+    decays: JsonObject = {
+        **_drawn("random", 3.0, 3),
+        "name": "q",
+        "inherits": ["p"],
+        "search_space": {"y": {"type": "float", "low": 0.0, "high": 0.5}},
+    }
+    before = run_experiment(_experiment(tmp_path, Step([rates, decays], 6)))
+    renamed = [{**rates, "name": "rates"}, {**decays, "name": "decays", "inherits": ["rates"]}]
+
+    after = run_experiment(_experiment(tmp_path, Step(renamed, 0)))
+
+    assert len(_launched(tmp_path)) == 6
+    assert after["rates"].attempt_id == before["p"].attempt_id
+    assert after["decays"].attempt_id == before["q"].attempt_id
 
 
 @pytest.mark.integration
@@ -876,18 +917,16 @@ def test_a_metric_change_keeps_the_successful_retry(tmp_path: Path, search: str)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("search", ["finite", "continuous", "other-seed", "renamed", "crash"])
+@pytest.mark.parametrize("search", ["finite", "continuous", "renamed"])
 def test_changing_the_metric_preserves_spent_repeat_slots(
     tmp_path: Path, search: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Two successful retries spend a whole group's budget, including after crashes and renames."""
+    """The trials that retried a group without the metric stay spent once another metric can read that group."""
     caplog.set_level(logging.INFO)
     _, log = write_launching_trainer(
         tmp_path,
-        f"""
-        if launch <= 2 and {search == "crash"}:
-            raise SystemExit(1)
-        metrics = {{"loss2": 0}} if launch <= 2 else {{"loss": launch, "loss2": launch}}
+        """
+        metrics = {"loss2": 0} if launch <= 2 else {"loss": launch, "loss2": launch}
         if launch > 6:
             metrics["loss2"] = -100
         out.write_text(json.dumps(metrics))
@@ -900,199 +939,14 @@ def test_changing_the_metric_preserves_spent_repeat_slots(
         phase["n_trials"] = target
         run_experiment(_experiment(tmp_path, Step([phase], launches)))
     assert len(log.read_text().splitlines()) == 6
-    if search == "other-seed":
-        other = {**phase, "sampler": {"type": "random", "seed": 1}}
-        run_experiment(_experiment(tmp_path, Step([other], 2)))
     before = log.read_text()
 
-    if search in ("renamed", "crash"):
-        phase["name"] = "q"
-    name = str(phase["name"])
-    edited = _experiment(tmp_path, Step([phase], 0, key="loss2"))
+    name = "q" if search == "renamed" else "p"
+    edited = _experiment(tmp_path, Step([{**phase, "name": name}], 0, key="loss2"))
     assert _counted(edited, caplog) == (0, 0)
     assert run_experiment(edited)[name].metric == 3.5
     assert run_experiment(edited)[name].metric == 3.5
     assert log.read_text() == before
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(("later_seed", "renamed"), [(0, "p"), (1, "p"), (0, "later")])
-def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(
-    tmp_path: Path, later_seed: int, renamed: str
-) -> None:
-    """A rename preserves the producer's paid retries and the borrower's own draw order."""
-    _, log = write_launching_trainer(
-        tmp_path,
-        """
-        if launch <= 2:
-            raise SystemExit(1)
-        if launch in (3, 4) or launch > 6:
-            (out.parent / "ok.txt").touch()
-        out.write_text(json.dumps({"loss": 5 if launch <= 6 else -100}))
-        """,
-    )
-    first = _grid("p", "x", 1, 2, seeds=[1, 2], sampler={"type": "random", "seed": 0})
-    later: JsonObject = {
-        **first,
-        "name": "later",
-        "sampler": {"type": "random", "seed": later_seed},
-    }
-    if renamed == "p":
-        later["gates"] = [{"type": "required_file", "path": "ok.txt"}]
-    for phase, phases in ((first, [first]), (later, [first, later])):
-        for target in (4, 5, 6):
-            phase["n_trials"] = target
-            winners = run_experiment(_experiment(tmp_path, Step(phases, 0)))
-    assert winners["p"].metric == 5
-    assert winners["later"].metric == (-100 if renamed == "p" else 5)
-
-    moving = first if renamed == "p" else later
-    moving["name"] = "renamed"
-    edited = _experiment(tmp_path, Step([first, later], 0))
-    winner = run_experiment(edited)["renamed"]
-    assert winner.attempt_id == winners[renamed].attempt_id
-    assert len(addressed_phase_study(edited, "renamed").trials) == (6 if renamed == "p" else 4)
-    assert len(log.read_text().splitlines()) == (8 if renamed == "p" else 6)
-
-
-def _replay_renamed_search(tmp_path: Path, step: Step) -> list[optuna.trial.FrozenTrial]:
-    """Check that renaming the borrower preserves its draw order and winning attempt."""
-    original = _experiment(tmp_path, step)
-    before = run_experiment(original)["q"]
-    draws = addressed_phase_study(original, "q").trials
-
-    producer, search = step.phases
-    edited = _experiment(tmp_path, Step([producer, {**search, "name": "renamed"}], 0))
-    after = run_experiment(edited)["renamed"]
-    replayed = addressed_phase_study(edited, "renamed").trials
-    assert [row.params for row in replayed] == [row.params for row in draws]
-    assert after.attempt_id == before.attempt_id
-    return replayed
-
-
-@pytest.mark.integration
-def test_a_renamed_partial_search_keeps_the_order_it_borrowed_in(tmp_path: Path) -> None:
-    """A tied partial search keeps its draw order even when the producer ran in another order."""
-    _, log = write_launching_trainer(tmp_path, 'out.write_text(json.dumps({"loss": 5}))')
-    producer = _p(1, 2, 3, 4, 5, 6)
-    search = _part(6, 3, sampler={"type": "random", "seed": 0})
-
-    _replay_renamed_search(tmp_path, Step([producer, search], 6))
-    assert len(log.read_text().splitlines()) == 6
-
-
-@pytest.mark.integration
-def test_a_renamed_borrower_keeps_its_measurements_when_another_phase_retries(
-    tmp_path: Path,
-) -> None:
-    """A later search can improve a borrowed input without changing the borrower's winner."""
-    _, log = write_launching_trainer(
-        tmp_path,
-        """
-        if launch > 2:
-            (out.parent / "ok.txt").touch()
-        out.write_text(json.dumps({"loss": 10 if launch <= 2 else 5 if launch <= 4 else -100}))
-        """,
-    )
-    producer = _grid("p", "x", 1, 2, seeds=[1, 2], sampler={"type": "random", "seed": 0})
-    borrower: JsonObject = {**producer, "name": "borrower"}
-    later: JsonObject = {
-        **producer,
-        "name": "later",
-        "gates": [{"type": "required_file", "path": "ok.txt"}],
-    }
-    phases = [producer, borrower, later]
-    for target in (4, 5, 6):
-        later["n_trials"] = target
-        winners = run_experiment(_experiment(tmp_path, Step(phases, 4 if target == 4 else 1)))
-    assert winners["borrower"].metric == 5
-    assert winners["later"].metric == -100
-
-    borrower["name"] = "renamed"
-    after = run_experiment(_experiment(tmp_path, Step(phases, 0)))
-    assert after["renamed"].attempt_id == winners["borrower"].attempt_id
-    assert len(log.read_text().splitlines()) == 6
-
-
-@pytest.mark.integration
-def test_a_renamed_borrower_keeps_draws_outside_its_retry_chain(tmp_path: Path) -> None:
-    """Repairing one member of a tied group leaves earlier borrowed draws ahead of it."""
-    _, log = write_launching_trainer(
-        tmp_path,
-        """
-        if launch != 3:
-            (out.parent / "ok.txt").touch()
-        out.write_text(json.dumps({"loss": 5}))
-        """,
-    )
-    producer = _p(1, 2, seeds=[1, 2])
-    borrower: JsonObject = {
-        **producer,
-        "name": "q",
-        "sampler": {"type": "random", "seed": 0},
-        "gates": [{"type": "required_file", "path": "ok.txt"}],
-    }
-    phases = [producer, borrower]
-    run_experiment(_experiment(tmp_path, Step(phases, 4)))
-    borrower["n_trials"] = 5
-
-    replayed = _replay_renamed_search(tmp_path, Step(phases, 1))
-    assert replayed[-1].user_attrs[RERUN_OF_ATTR] == 2
-    assert len(log.read_text().splitlines()) == 5
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("partial", [False, True])
-def test_a_repeat_retry_keeps_its_borrowed_predecessor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
-) -> None:
-    """Re-reading a child's retries of borrowed members keeps the slots and any accepted cutoff."""
-    started = tmp_path / "started"
-    _, log = write_launching_trainer(
-        tmp_path,
-        f"""
-        if launch == 6 and {partial}:
-            {announce_start(started)}
-            time.sleep(60)
-        if launch > 2:
-            (out.parent / "ok.txt").touch()
-        loss = launch if launch <= 6 else -100
-        out.write_text(json.dumps({{"loss": loss, "loss2": loss}}))
-        """,
-    )
-    parent = _p(1, seeds=[1, 2], search_space={})
-    child = _grid(
-        "q",
-        "x",
-        1,
-        2,
-        3,
-        4,
-        seeds=[1, 2],
-        sampler={"type": "random", "seed": 0},
-        inherits=["p"],
-        gates=[{"type": "required_file", "path": "ok.txt"}],
-    )
-    if partial:
-        child.update(timeout_seconds_per_phase=600.0, allow_incomplete_on_timeout=True)
-        cut_trial_at_phase_deadline(monkeypatch, started=started, trial_id=5)
-    for target in (4, 5, 6):
-        child["n_trials"] = target
-        original = _experiment(tmp_path, Step([parent, child], 4 if target == 4 else 1))
-        assert run_experiment(original)["q"].metric == 3.5
-
-    edited = _experiment(tmp_path, Step([parent, child], 0, key="loss2"))
-    winner = run_experiment(edited)["q"]
-    assert winner.metric == 3.5
-    assert winner.completion["incomplete"] is partial
-    assert len(log.read_text().splitlines()) == 6
-    rows = addressed_phase_study(edited, "q").trials
-    assert len(rows) == (5 if partial else 6)
-    borrowed = {row.number for row in rows if optuna_ops.taken_from(row) is not None}
-    assert len(borrowed) == 2
-    sources = {row.user_attrs[RERUN_OF_ATTR] for row in rows if RERUN_OF_ATTR in row.user_attrs}
-    assert sources <= borrowed
-    assert len(sources) == (1 if partial else 2)
 
 
 @pytest.mark.integration

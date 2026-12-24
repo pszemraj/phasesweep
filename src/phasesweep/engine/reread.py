@@ -121,7 +121,7 @@ from phasesweep.engine.study_policy import (
     _scheduled_reruns,
     _standing_abort,
 )
-from phasesweep.engine.taking import Lending, _attempt_id, draws_whole_space, taken_row
+from phasesweep.engine.taking import Lending
 from phasesweep.engine.trainings import _launched_at, redrawn_params
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
@@ -209,8 +209,6 @@ class _Candidate(NamedTuple):
     tried_under: int = 0
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
     unasked: bool = True
-    #: Only the search being continued owns its retry budget. A full grid can also take independent results.
-    continues: bool = True
     #: Reading settings of the studies that read its result: of those with the current extraction,
     #: else of all, the launching study's among them.
     readings: Sequence[JsonObject] = ()
@@ -376,36 +374,31 @@ def study_start_note(
     return f"{why}, so it starts a new study; {kept}."
 
 
-def _allocation_order(
-    pool: Sequence[_Candidate],
-    *,
-    allocations: Mapping[str, Mapping[int, optuna.trial.FrozenTrial]] | None = None,
-) -> list[_Candidate]:
+def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:
     """Order kept attempts oldest first: each study's by row number, the studies by start time.
 
     A start time only interleaves studies and never reorders one study's rows.
 
     :param Sequence[_Candidate] pool: Kept attempts in any order.
-    :param Mapping[str, Mapping[int, optuna.trial.FrozenTrial]] | None allocations: Studies whose slots to replay, defaulting to the producing rows.
-    :return list[_Candidate]: The matching attempts in allocation order, each at most once.
+    :return list[_Candidate]: The attempts in allocation order.
     """
-    by_study: dict[str, list[optuna.trial.FrozenTrial]] = {}
-    if allocations is None:
-        for kept in pool:
-            by_study.setdefault(kept.owner.study.study_name, []).append(kept.owner.trial)
-    else:
-        by_study = {name: list(rows.values()) for name, rows in allocations.items()}
-    ordered = heapq.merge(
-        *(sorted(rows, key=lambda row: row.number) for _, rows in sorted(by_study.items())),
-        key=lambda row: 0.0 if row.datetime_start is None else row.datetime_start.timestamp(),
-    )
-    available = {_attempt_id(kept.owner.trial): kept for kept in pool}
-    return [
-        candidate
-        for row in ordered
-        if isinstance(attempt := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
-        and (candidate := available.pop(attempt, None)) is not None
+    by_study: dict[str, list[_Candidate]] = {}
+    for candidate in pool:
+        by_study.setdefault(candidate.owner.study.study_name, []).append(candidate)
+    rows = [
+        sorted(candidates, key=lambda candidate: candidate.owner.trial.number)
+        for _, candidates in sorted(by_study.items())
     ]
+    return list(
+        heapq.merge(
+            *rows,
+            key=lambda candidate: (
+                0.0
+                if (start := candidate.owner.trial.datetime_start) is None
+                else start.timestamp()
+            ),
+        )
+    )
 
 
 def _as_drawn(
@@ -446,7 +439,6 @@ def kept_attempts(
     :return list[_Candidate]: The terminal and interrupted attempts whose input a draw of this study trains.
     """
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in study.get_trials(deepcopy=False)}
-    whole = draws_whole_space(phase)
     lent = [
         _Candidate(
             owner=owner,
@@ -456,10 +448,9 @@ def kept_attempts(
             recorded=recorded,
             measurements=measurements,
             lent=True,
-            unasked=whole or continued_from is not None,
-            continues=continued_from is not None and continued_from == owner.phase,
+            unasked=unasked,
         )
-        for owner, recorded, continued_from, measurements in lending.attempts
+        for owner, recorded, unasked, measurements in lending.attempts
         if owner.trial.user_attrs[ATTEMPT_ID_ATTR] not in present
     ]
     record = _recorded_identity(study)
@@ -942,72 +933,6 @@ def _read_one(
     return best
 
 
-def _repeat_history(
-    phase: Phase,
-    study: optuna.Study,
-    pool: list[_Candidate],
-    remaining: int,
-) -> set[str]:
-    """Restore allocation order for the attempts charged to the same repeated search.
-
-    :param Phase phase: The requested search.
-    :param optuna.Study study: The study being filled.
-    :param list[_Candidate] pool: Attempts it can adopt, extended with charged failures of a renamed search.
-    :param int remaining: Budget left after the study's finished trials.
-    :return set[str]: Charged attempt IDs when the target covers the retry history.
-    """
-    if not draws_whole_groups(phase):
-        return set()
-    available = {_attempt_id(kept.owner.trial) for kept in pool if kept.terminal}
-    allocations: dict[str, Mapping[int, optuna.trial.FrozenTrial]] = {}
-    present = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in study.get_trials(deepcopy=False)}
-    crashes: list[_Candidate] = []
-    retried = False
-    for kept in pool:
-        if not kept.terminal or not kept.continues or not _same_search(study, kept.owner.study):
-            continue
-        # Replay the whole search in the order it used the inputs, including borrowed
-        # group members that never needed a retry. That order breaks ties.
-        allocations[kept.owner.study.study_name] = kept.owner.rows
-        if RERUN_OF_ATTR not in kept.owner.trial.user_attrs:
-            continue
-        retried = True
-        if not kept.lent:
-            continue
-        for row in _rerun_chain(kept.owner.rows, kept.owner.trial):
-            attempt = row.user_attrs.get(ATTEMPT_ID_ATTR)
-            if not isinstance(attempt, str) or attempt in present or attempt in available:
-                continue
-            # A crash cannot lend a result, but a renamed search still paid for it
-            # when it retried this member. Carry it only with its finished retry.
-            if (
-                _trial_run_state(row) == "FAIL"
-                and _trainer_seconds(row) is None
-                and taken_from(row) is None
-            ):
-                source = TakenFrom(kept.owner.phase, row.number)
-                failed = taken_row(
-                    row, json_object(kept.owner.trial.params), source, phase.n_trials
-                )
-                crashes.append(
-                    kept._replace(
-                        owner=kept.owner._replace(trial=failed), recorded=None, measurements=()
-                    )
-                )
-                available.add(attempt)
-    if not retried:
-        return set()
-    charged = _allocation_order(
-        [*(kept for kept in pool if kept.terminal), *crashes], allocations=allocations
-    )
-    if len(charged) > remaining:
-        return set()
-    history = {_attempt_id(kept.owner.trial) for kept in charged}
-    other = [kept for kept in pool if _attempt_id(kept.owner.trial) not in history]
-    pool[:] = [*charged, *other]
-    return history
-
-
 def walk(
     experiment: Experiment,
     phase: Phase,
@@ -1049,24 +974,21 @@ def walk(
     retrying = {kept.draw for kept in pool if not kept.terminal}
     replayed = cells is not None and len(ran) + cells - len(set(ran) - retrying) <= phase.n_trials
     keep_crashes = replayed or draws_whole_groups(phase)
-    # Whole groups are sized after charging the retries the same search already spent.
-    # A corrected metric can score the first attempt as well as its replacement.
-    history = (
-        set()
-        if replay
-        else _repeat_history(phase, mirror, pool, phase.n_trials - len(_finished_trials(rows)))
-    )
+    # Whole groups are sized by the retries already spent, so the same search's keep their slots,
+    # under a new name as well.
+    spent = {
+        id(kept.owner.trial)
+        for kept in pool
+        if kept.terminal and kept.unasked and _same_search(mirror, kept.owner.study)
+    }
+    if not draws_whole_groups(phase) or len(_finished_trials(rows)) + len(spent) > phase.n_trials:
+        spent = set()
     by_result = retries_failures(phase)
     launching: set[int] = set()
     while pool or through_target:
         trials = mirror.get_trials(deepcopy=False)
         draws = DrawHistory(trials)
         candidates = _still_fitting(phase, pool, draws) if replay is None else pool[:1]
-        # A group from another search can use only the slots this search leaves free.
-        if history and replay is None:
-            current = [kept for kept in candidates if _attempt_id(kept.owner.trial) in history]
-            if current:
-                candidates = current
         at = max(draws.positions.values(), default=-1) + 1
         left = phase.n_trials - len(draws.finished) - len(launching)
         fresh = _next_kept(phase, candidates, draws, held, at)
@@ -1075,18 +997,18 @@ def walk(
             # A retry from another search takes only a trial that the draws to come leave, so that
             # values added since then are tried.
             undrawn = draws.undrawn(phase)
-            prior = {
+            standing = {
                 configuration_id(phase.search_space, row.params): row
                 for row in standing_repeat_attempts(trials)
             }
             for kept in candidates:
-                source = prior.get(kept.draw)
+                source = standing.get(kept.draw)
                 if source is None or not kept.terminal:
                     continue
-                fits_now = left > undrawn or _same_search(mirror, kept.owner.study)
-                if fits_now and (
-                    _trial_run_state(source) == "FAIL" or _attempt_id(kept.owner.trial) in history
-                ):
+                owed = _trial_run_state(source) == "FAIL" and (
+                    left > undrawn or _same_search(mirror, kept.owner.study)
+                )
+                if owed or id(kept.owner.trial) in spent:
                     retry = Slot(source)
                     break
             # Kept draws come before kept retries, as they were first tried, and both before a
@@ -1154,10 +1076,10 @@ def walk(
                     )
                 )
             continue
-        # Place the original member before its kept retries. Each has its own budget slot
-        # but only the last one that measures counts toward the group.
-        if history and _attempt_id(fits[0].owner.trial) in history:
-            fits = fits[:1]
+        if id(fits[0].owner.trial) in spent:
+            # A retry goes after what it retried, since only the later one counts for the group.
+            paid = [kept for kept in fits if id(kept.owner.trial) in spent]
+            fits = _allocation_order(paid)[:1]
         elif not keep_crashes or fits[0].measured or any(kept.lent for kept in fits):
             fits = _by_fit(fits, by_result=by_result)
         match, content = _read_one(fits, read)
@@ -1183,10 +1105,10 @@ def walk(
             # The outcome is the source study's, so it stops this one only while it stops that one
             # and the search is the same: a changed one asks for new trials.
             origin = match.owner.study if match.recorded is None else match.recorded[0]
-            standing, retired = _standing_abort(
+            stands, retired = _standing_abort(
                 phase, origin, _load_phase_policy_state(origin, experiment)
             )
-            if standing is None or retired or not _same_search(mirror, origin):
+            if stands is None or retired or not _same_search(mirror, origin):
                 abort, continued = None, True
         if asked is not None:
             # Completing the proposal directly skips TPE's after_trial hook. Keep the
@@ -1702,15 +1624,7 @@ def _partial_replay(
         ):
             continue
         missing = required | ((roots - present) & available.keys())
-        fills = {**{attempt_id: available[attempt_id] for attempt_id in missing}, **taken}
-        # A retry of a borrowed result follows the attempt that fills that slot here,
-        # even when the lender has since measured the same input again.
-        represented = {key: key for key in present if isinstance(key, str)}
-        represented.update(
-            (key, fill.owner.trial.user_attrs[ATTEMPT_ID_ATTR])
-            for key, fill in fills.items()
-            if fill is not None
-        )
+        represented = present | missing
         retry_sources: dict[str, str] = {}
         for attempt_id in missing:
             ancestors = _rerun_chain(donor_trials, admitted[attempt_id])
@@ -1720,8 +1634,9 @@ def _partial_replay(
             for parent in ancestors:
                 predecessor = parent.user_attrs.get(ATTEMPT_ID_ATTR)
                 if isinstance(predecessor, str) and predecessor in represented:
-                    retry_sources[attempt_id] = represented[predecessor]
+                    retry_sources[attempt_id] = predecessor
                     break
+        fills = {**{attempt_id: available[attempt_id] for attempt_id in missing}, **taken}
         attempts = [fill for attempt_id in admitted if (fill := fills.get(attempt_id)) is not None]
         replay = _PartialReplay(decision, attempts, retry_sources)
         probe = mirror_study(experiment, phase, study, study_name=study.study_name)

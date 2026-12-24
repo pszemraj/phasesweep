@@ -70,8 +70,8 @@ class LentAttempt(NamedTuple):
     owner: ProducingAttempt
     #: The study and row recording its result as the taking phase reads it, or ``None`` when its evidence has to be read again.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
-    #: The search continued under a new name. It may itself have borrowed this result.
-    continued_from: str | None
+    #: Whether the phase draws it for certain, so that it takes it before its sampler asks.
+    unasked: bool
     #: Gate verdicts from every study that read it.
     measurements: Sequence[GateMeasurement] = ()
 
@@ -110,7 +110,7 @@ def lend(
 ) -> Lending:
     """Find what the experiment's other phases trained that this phase draws.
 
-    A draw is certain when ``n_trials`` covers the whole search space. A phase that launched none of its own draws also continues the search of a name the config dropped, or gave another search (:func:`_moved_here`). Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
+    A draw is certain when ``n_trials`` covers the whole search space, or when an earlier study of the phase took its result. A phase that launched none of its own draws also continues the search of a name the config dropped, or gave another search (:func:`_moved_here`). Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -126,6 +126,13 @@ def lend(
         for each in experiment.phases
     }
     moved = _moved_here(pool.studies, phase, searches)
+    took = {
+        row.user_attrs.get(ATTEMPT_ID_ATTR)
+        for study in pool.studies
+        if (ran_by := _study_phase(study.study_name)) is not None and ran_by[1] == phase.name
+        for row in study.get_trials(deepcopy=False)
+        if taken_from(row) is not None
+    }
     own = {
         attempt.trained.unnamed or attempt.trained.key: attempt.finished
         for attempt in sorted(pool.attempts, key=lambda attempt: attempt.finished)
@@ -134,7 +141,7 @@ def lend(
     whole = draws_whole_space(phase)
     finite = distinct_trials(phase) is not None
     start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
-    matches: list[tuple[ExperimentAttempt, JsonObject, str | None]] = []
+    matches: list[tuple[ExperimentAttempt, JsonObject, bool]] = []
     elsewhere: dict[str, optuna.trial.FrozenTrial] = {}
     lenders: set[str] = set()
     # What this phase would take if the input did not name the phase that trained it.
@@ -146,21 +153,17 @@ def lend(
         params = drawn_params(payload, phase, attempt.trained, unnamed=unnamed is not None)
         if params is None:
             continue
-        continued_from = None
-        if not own:
-            continued_from = (
-                attempt.phase
-                if attempt.phase not in searches
-                else moved.get(_attempt_id(attempt.owner.trial))
-            )
-        unasked = whole or continued_from is not None
+        # Of several names the config dropped, a phase continues the one that ran its search.
+        attempt_id = _attempt_id(attempt.owner.trial)
+        gone = attempt_id in moved if moved else attempt.phase not in searches
+        unasked = whole or attempt_id in took or (not own and gone)
         first_drawn = start is not None and start == inheritance_cell(
             phase.search_space, {key: params[key] for key in start}
         )
         certain = (unasked or first_drawn) and not own.get(unnamed or attempt.trained.key)
         if environment is None or same_cohort(environment, attempt.owner.trial):
             if unnamed is None and (unasked or finite):
-                matches.append((attempt, params, continued_from))
+                matches.append((attempt, params, unasked))
             elif unnamed is not None and certain:
                 named[unnamed] = attempt.phase
         elif certain and unnamed is None and not attempt.planned:
@@ -181,59 +184,51 @@ def lend(
         )
     if not matches:
         return Lending(left_out=left_out)
-    # Keep a moved search's own measurements together, including the ones it took.
-    # Only a retry within that search can replace one of those measurements.
-    newest = {
-        (attempt.trained.key, continued_from): attempt for attempt, _, continued_from in matches
-    }
-    # A partial search can borrow in a different order from the producer's launches.
-    # Its own row order breaks ties when it continues under a new name.
-    order = {attempt_id: index for index, attempt_id in enumerate(moved)}
+    # A finished trainer runs again only when a raised ``n_trials`` asks for it, so its newest
+    # result goes before the ones it replaced.
+    newest = {attempt.trained.key: attempt for attempt, _, _ in matches}
     matches.sort(
         key=lambda match: (
             _attempt_id(match[0].owner.trial) not in first,
-            match[2] is None,
-            match[0] is not newest[match[0].trained.key, match[2]],
-            order.get(_attempt_id(match[0].owner.trial), len(order)) if match[2] is not None else 0,
+            match[0] is not newest[match[0].trained.key],
         )
     )
     readings = _readings(pool.studies, {_attempt_id(match[0].owner.trial) for match in matches})
     lent = (
         _as_lent(
-            experiment,
-            phase,
-            attempt,
-            params,
-            readings[_attempt_id(attempt.owner.trial)],
-            continued_from,
+            experiment, phase, attempt, params, readings[_attempt_id(attempt.owner.trial)], unasked
         )
-        for attempt, params, continued_from in matches
+        for attempt, params, unasked in matches
     )
     return Lending([each for each in lent if each is not None], pool.studies, left_out)
 
 
 def _moved_here(
     studies: Sequence[optuna.Study], phase: Phase, searches: Mapping[str, JsonObject]
-) -> dict[str, str]:
+) -> set[object]:
     """Collect the attempts of the search a phase runs from studies of a name that runs another now, as after a rename.
 
     :param Sequence[optuna.Study] studies: Every study of the experiment.
     :param Phase phase: The phase.
     :param Mapping[str, JsonObject] searches: The draw settings of each phase the config names.
-    :return dict[str, str]: The old phase name for each attempt in study order, including results it borrowed.
+    :return set[object]: The attempt IDs, those the studies kept from an earlier edit included.
     """
-    moved: dict[str, str] = {}
+
+    def values(settings: JsonObject | None) -> JsonObject:
+        return {**(settings or {}), "sampler": None}
+
+    here = searches[phase.name]
+    moved: set[object] = set()
     for study in studies:
         named, record = _study_phase(study.study_name), _recorded_identity(study)
         if named is None or record is None:
             continue
-        searched = draw_settings(json_object(record["payload"]["phase"]))
-        if searches.get(named[1]) != searched == searches[phase.name]:
-            for row in study.get_trials(deepcopy=False):
-                attempt = row.user_attrs.get(ATTEMPT_ID_ATTR)
-                # A borrower keeps the draw, but the producer alone paid for its retry chain.
-                if isinstance(attempt, str) and (attempt not in moved or taken_from(row) is None):
-                    moved[attempt] = named[1]
+        ran = draw_settings(json_object(record["payload"]["phase"]))
+        now = searches.get(named[1])
+        # Another sampler goes on with the same values, unless the old name still searches them.
+        if now != ran == here or values(now) != values(ran) == values(here):
+            rows = study.get_trials(deepcopy=False)
+            moved.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in rows)
     return moved
 
 
@@ -309,7 +304,7 @@ def _as_lent(
     attempt: ExperimentAttempt,
     params: JsonObject,
     readings: Sequence[_Reading],
-    continued_from: str | None,
+    unasked: bool,
 ) -> LentAttempt | None:
     """Give an attempt the form a draw of the taking phase holds it in.
 
@@ -318,7 +313,7 @@ def _as_lent(
     :param ExperimentAttempt attempt: The attempt.
     :param JsonObject params: The taking phase's params at its input.
     :param Sequence[_Reading] readings: Every row that holds it.
-    :param str | None continued_from: The name of the search being continued, if any.
+    :param bool unasked: Whether the phase takes it before its sampler asks.
     :return LentAttempt | None: The attempt, or ``None`` when its evidence has to be read again and a file for it went with its directory.
     """
     source = TakenFrom(attempt.phase, attempt.owner.trial.number)
@@ -334,7 +329,7 @@ def _as_lent(
     target = min(held_at, default=phase.n_trials)
     owner = attempt.owner._replace(trial=taken_row(attempt.owner.trial, params, source, target))
     if attempt.planned:
-        return LentAttempt(owner, (owner.study, owner.trial), continued_from)
+        return LentAttempt(owner, (owner.study, owner.trial), unasked)
     measurements = [
         GateMeasurement(row, recorded_gates(reading), study.study_name == owner.study.study_name)
         for study, reading, row in readings
@@ -353,12 +348,12 @@ def _as_lent(
     if results:
         # A study that measured it goes before the one that recorded its failure.
         results.sort(key=lambda result: result[1].state == optuna.trial.TrialState.COMPLETE)
-        return LentAttempt(owner, results[-1], continued_from, measurements)
+        return LentAttempt(owner, results[-1], unasked, measurements)
     record = _trial_attempt(attempt.owner.trial, attempt.phase, _experiment_dir(experiment))
     verdicts = artifact_gate_verdicts(record, gates=phase.gates, measurements=measurements)
     if uncopied_value_files(record, experiment) or (verdicts is not None and verdicts.untested):
         return None
-    return LentAttempt(owner, None, continued_from, measurements)
+    return LentAttempt(owner, None, unasked, measurements)
 
 
 def _as_read(
