@@ -851,16 +851,18 @@ def test_a_metric_change_keeps_the_successful_retry(tmp_path: Path, search: str)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("search", ["finite", "continuous", "other-seed", "renamed"])
+@pytest.mark.parametrize("search", ["finite", "continuous", "other-seed", "renamed", "crash"])
 def test_changing_the_metric_preserves_spent_repeat_slots(
     tmp_path: Path, search: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Two successful retries spend a whole group's budget even when the first attempts also have the new metric."""
+    """Two successful retries spend a whole group's budget, including after crashes and renames."""
     caplog.set_level(logging.INFO)
     _, log = write_launching_trainer(
         tmp_path,
-        """
-        metrics = {"loss2": 0} if launch <= 2 else {"loss": launch, "loss2": launch}
+        f"""
+        if launch <= 2 and {search == "crash"}:
+            raise SystemExit(1)
+        metrics = {{"loss2": 0}} if launch <= 2 else {{"loss": launch, "loss2": launch}}
         if launch > 6:
             metrics["loss2"] = -100
         out.write_text(json.dumps(metrics))
@@ -878,7 +880,7 @@ def test_changing_the_metric_preserves_spent_repeat_slots(
         run_experiment(_experiment(tmp_path, Step([other], 2)))
     before = log.read_text()
 
-    if search == "renamed":
+    if search in ("renamed", "crash"):
         phase["name"] = "q"
     name = str(phase["name"])
     edited = _experiment(tmp_path, Step([phase], 0, key="loss2"))

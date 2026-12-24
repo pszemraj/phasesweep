@@ -124,7 +124,7 @@ from phasesweep.engine.study_policy import (
     _scheduled_reruns,
     _standing_abort,
 )
-from phasesweep.engine.taking import Lending
+from phasesweep.engine.taking import Lending, taken_row
 from phasesweep.engine.trainings import _launched_at, redrawn_params
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
@@ -914,14 +914,14 @@ def _read_one(
 def _repeat_history(
     phase: Phase,
     study: optuna.Study,
-    pool: Sequence[_Candidate],
+    pool: list[_Candidate],
     remaining: int,
 ) -> dict[str, list[str]]:
     """Keep the attempts charged to each member of the same search, in retry order.
 
     :param Phase phase: The requested search.
     :param optuna.Study study: The study being filled.
-    :param Sequence[_Candidate] pool: The attempts it can still adopt.
+    :param list[_Candidate] pool: Attempts it can adopt, extended with charged failures of a renamed search.
     :param int remaining: Budget left after the study's finished trials.
     :return dict[str, list[str]]: Attempt IDs by draw when the target covers the retry history.
     """
@@ -929,6 +929,8 @@ def _repeat_history(
         return {}
     available = {kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in pool if kept.terminal}
     history: dict[str, list[str]] = {}
+    present = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in study.get_trials(deepcopy=False)}
+    crashes: list[_Candidate] = []
     retried = False
     for kept in pool:
         if not kept.terminal or not kept.unasked or not _same_search(study, kept.owner.study):
@@ -940,10 +942,32 @@ def _repeat_history(
         member = history.setdefault(kept.draw, [])
         for row in reversed(chain):
             attempt = row.user_attrs.get(ATTEMPT_ID_ATTR)
-            if isinstance(attempt, str) and attempt in available and attempt not in member:
+            if not isinstance(attempt, str) or attempt in present or attempt in member:
+                continue
+            # A crash cannot lend a result, but a renamed search still paid for it
+            # when it retried this member. Carry it only with its finished retry.
+            if (
+                kept.lent
+                and attempt not in available
+                and _trial_run_state(row) == "FAIL"
+                and _trainer_seconds(row) is None
+                and taken_from(row) is None
+            ):
+                source = TakenFrom(kept.owner.phase, row.number)
+                failed = taken_row(
+                    row, json_object(kept.owner.trial.params), source, phase.n_trials
+                )
+                crashes.append(
+                    kept._replace(
+                        owner=kept.owner._replace(trial=failed), recorded=None, measurements=()
+                    )
+                )
+                available.add(attempt)
+            if attempt in available:
                 member.append(attempt)
     if not retried or sum(map(len, history.values())) > remaining:
         return {}
+    pool.extend(crashes)
     return history
 
 
@@ -990,7 +1014,11 @@ def walk(
     keep_crashes = replayed or draws_whole_groups(phase)
     # Whole groups are sized after charging the retries the same search already spent.
     # A corrected metric can score the first attempt as well as its replacement.
-    history = _repeat_history(phase, mirror, pool, phase.n_trials - len(_finished_trials(rows)))
+    history = (
+        {}
+        if replay
+        else _repeat_history(phase, mirror, pool, phase.n_trials - len(_finished_trials(rows)))
+    )
     by_result = retries_failures(phase)
     launching: set[int] = set()
     while pool or through_target:

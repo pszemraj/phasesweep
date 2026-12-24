@@ -262,6 +262,28 @@ def _readings(studies: Sequence[optuna.Study], attempts: set[str]) -> dict[str, 
     return found
 
 
+def taken_row(
+    row: optuna.trial.FrozenTrial, params: JsonObject, source: TakenFrom, target: int
+) -> optuna.trial.FrozenTrial:
+    """Copy an attempt under the borrowing phase's parameters and target.
+
+    :param optuna.trial.FrozenTrial row: The recorded attempt or a reading of it.
+    :param JsonObject params: Its parameters in the borrowing search.
+    :param TakenFrom source: The trial that trained it.
+    :param int target: The target under which the borrower took it.
+    :return optuna.trial.FrozenTrial: The copy without the producer's sampler state.
+    """
+    taken = copy.copy(row)
+    taken.params = dict(params)
+    taken.user_attrs = {
+        **row.user_attrs,
+        TAKEN_FROM_ATTR: source._asdict(),
+        TRIAL_TARGET_ATTR: target,
+    }
+    taken.system_attrs = {}
+    return taken
+
+
 def _as_lent(
     experiment: Experiment,
     phase: Phase,
@@ -290,25 +312,8 @@ def _as_lent(
         and named[1] == phase.name
         and isinstance(target := row.user_attrs.get(TRIAL_TARGET_ATTR), int)
     ]
-    attrs: dict[str, object] = {
-        TAKEN_FROM_ATTR: source._asdict(),
-        TRIAL_TARGET_ATTR: min(held_at, default=phase.n_trials),
-    }
-
-    def held(row: optuna.trial.FrozenTrial) -> optuna.trial.FrozenTrial:
-        """Return a row of the attempt as the taking phase holds it.
-
-        :param optuna.trial.FrozenTrial row: A row of any study.
-        :return optuna.trial.FrozenTrial: Its copy.
-        """
-        taken = copy.copy(row)
-        taken.params = dict(params)
-        taken.user_attrs = {**row.user_attrs, **attrs}
-        # What another phase's sampler recorded with the trial says nothing about this search.
-        taken.system_attrs = {}
-        return taken
-
-    owner = attempt.owner._replace(trial=held(attempt.owner.trial))
+    target = min(held_at, default=phase.n_trials)
+    owner = attempt.owner._replace(trial=taken_row(attempt.owner.trial, params, source, target))
     if attempt.planned:
         return LentAttempt(owner, (owner.study, owner.trial), unasked)
     measurements = [
@@ -317,7 +322,7 @@ def _as_lent(
     ]
     current = reading_settings(experiment, phase)
     results = [
-        (study, held(judged))
+        (study, taken_row(judged, params, source, target))
         for study, reading, row in readings
         if (judged := _as_read(row, reading, current)) is not None
         # A failure another study read again may be the missing file's, not the attempt's.
