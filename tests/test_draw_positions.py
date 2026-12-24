@@ -276,8 +276,13 @@ _CMA_WITH_CHOICE: dict[str, SearchParam] = {
 @pytest.mark.parametrize(
     ("cfg", "space", "independent"),
     [
-        # Positions 0-3 are TPE's startup draws whichever trials have finished.
-        pytest.param(_TPE, _MODEL_SPACE, lambda position, _name: position < 4, id="tpe"),
+        # A worker can finish four instant trials before the other draws once, so TPE models none.
+        pytest.param(
+            _TPE.model_copy(update={"n_startup_trials": 12}),
+            _MODEL_SPACE,
+            lambda _position, _name: True,
+            id="tpe",
+        ),
         # Position 0 draws every parameter independently, and every position draws ``c``.
         pytest.param(
             _CMAES,
