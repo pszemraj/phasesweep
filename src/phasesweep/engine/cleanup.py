@@ -132,8 +132,7 @@ def stale_running_notice(left: LeftTrials) -> str:
     if left.wanted < left.running:
         return (
             f"{recorded}, but the config has trials left for only {left.wanted} of them; the next "
-            "run waits for as many trainers if still running, reruns only trials that left no "
-            "result, and stops the other trainers."
+            "run waits for as many trainers if still running and stops the others."
         )
     trainer, its = ("trainer", "its") if one else ("trainers", "their")
     return (
