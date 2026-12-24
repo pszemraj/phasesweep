@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import signal
+import time
+from pathlib import Path
 
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Phase
+from phasesweep.config.models import ExecutionContext, Phase
 from phasesweep.config.search import FloatParam, Sampler
-from phasesweep.engine.errors import PhaseTimeoutError
+from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
 from phasesweep.engine.optuna import _trial_run_state
+from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.state import FAILURE_REASON_ATTR, _trial_attempt_dir
+from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import phase_trials
 from tests.recovery_helpers import RerunHarness
 
 pytestmark = pytest.mark.integration
 
-_WAITING = "left by an earlier run; waiting for its result"
+_WAITING = "left by an earlier run; waiting for its result; Ctrl-C stops it"
 _PHASE = Phase(
     name="p",
     n_trials=2,
@@ -29,6 +34,16 @@ _PHASE = Phase(
 def _launches(harness: RerunHarness) -> int:
     """Count the trainings started so far."""
     return len(list((harness.gate / "launches").glob("*/*")))
+
+
+def _finish_during_the_wait(harness: RerunHarness, config: Path, *, waiting: int) -> None:
+    """Run ``config``, let every trainer end once the run waits for ``waiting`` of them, and require success."""
+    run = harness.spawn(config)
+    while harness.log.read_text().count(_WAITING) < waiting:
+        assert run.poll() is None, harness.log.read_text()
+        time.sleep(0.05)
+    harness.release()
+    assert run.wait(timeout=60) == 0, harness.log.read_text()
 
 
 def test_two_live_trainers_are_waited_for_and_scored(harness: RerunHarness) -> None:
@@ -46,12 +61,8 @@ def test_two_live_trainers_are_waited_for_and_scored(harness: RerunHarness) -> N
         waiting_for="trials 0 and 1 started",
     )
 
-    run = harness.spawn(config)
-    while harness.log.read_text().count(_WAITING) < 2:
-        assert run.poll() is None, harness.log.read_text()
-    harness.release()
+    _finish_during_the_wait(harness, config, waiting=2)
 
-    assert run.wait(timeout=60) == 0, harness.log.read_text()
     assert [_trial_run_state(trial) for trial in phase_trials(experiment)] == ["COMPLETE"] * 3
     assert _launches(harness) == 3
 
@@ -79,25 +90,64 @@ def test_a_ctrl_c_during_the_wait_stops_the_trainer_and_the_trial_reruns(
     assert _launches(harness) == 3
 
 
-@pytest.mark.parametrize("budget", ["timeout_seconds_per_trial", "timeout_seconds_per_run"])
-def test_the_wait_ends_at_the_trials_timeout_or_the_runs_deadline(
-    harness: RerunHarness, budget: str
-) -> None:
-    """A trainer that hangs does not hold the next run past its trial's timeout, which nothing enforced since the kill, or past the run's deadline."""
+def test_the_wait_ends_at_the_runs_deadline(harness: RerunHarness) -> None:
+    """A trainer still training at the run's deadline is interrupted, and the next run reruns its trial."""
     experiment = harness.experiment("killed", _PHASE)
     harness.interrupt(harness.config(experiment), 0, signal.SIGKILL)
 
-    if budget == "timeout_seconds_per_run":
-        with pytest.raises(PhaseTimeoutError, match=budget):
-            run_experiment(experiment.model_copy(update={budget: 2.0}))
-        run_experiment(experiment)
-    else:
-        phase = _PHASE.model_copy(update={budget: 5.0})
-        harness.complete(harness.config(harness.experiment("killed", phase)))
+    with pytest.raises(PhaseTimeoutError, match="timeout_seconds_per_run"):
+        run_experiment(experiment.model_copy(update={"timeout_seconds_per_run": 2.0}))
+    run_experiment(experiment)
 
     states = [_trial_run_state(trial) for trial in phase_trials(experiment)]
     assert states == ["INTERRUPTED", "COMPLETE", "COMPLETE"]
     assert _launches(harness) == 3
+
+
+def test_a_trainer_that_exceeds_its_timeout_during_the_wait_fails(harness: RerunHarness) -> None:
+    """The wait ends a hung trainer at its trial's timeout as a live run does: the trial fails and is not trained again."""
+    harness.interrupt(harness.config(harness.experiment("killed", _PHASE)), 0, signal.SIGKILL)
+    phase = _PHASE.model_copy(update={"timeout_seconds_per_trial": 5.0})
+    experiment = harness.experiment("killed", phase)
+
+    assert run_experiment(experiment)["p"].trial_number == 1
+
+    timed_out, _ = phase_trials(experiment)
+    assert _trial_run_state(timed_out) == "FAIL"
+    assert "timeout_seconds_per_trial" in timed_out.user_attrs[FAILURE_REASON_ATTR]
+    assert _launches(harness) == 2
+
+
+def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None:
+    """A run its config edit rules out is refused without waiting for the trainer or stopping it, and the original config still gets the result."""
+    experiment = harness.experiment("killed", _PHASE)
+    config = harness.config(experiment)
+    harness.interrupt(config, 1, signal.SIGKILL)
+    edited = harness.experiment("killed", _PHASE.model_copy(update={"fixed_overrides": {"a": 1}}))
+
+    with pytest.raises(StudyFingerprintMismatchError, match="fixed_overrides"):
+        # The deadline bounds the test: a run that waits is not refused before it.
+        run_experiment(edited.model_copy(update={"timeout_seconds_per_run": 5.0}))
+
+    assert _trial_run_state(phase_trials(experiment)[1]) == "RUNNING"
+    _finish_during_the_wait(harness, config, waiting=1)
+    assert _launches(harness) == 2
+
+
+def test_the_last_result_is_read_from_another_shell(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tracked variable that differs refuses only a launch, so a run whose last trainer is still training waits and publishes."""
+    monkeypatch.setenv("MODE", "a")
+    execution = ExecutionContext(inherit_env=["MODE"])
+    experiment = harness.experiment("killed", _PHASE).model_copy(update={"execution": execution})
+    config = harness.config(experiment)
+    harness.interrupt(config, 1, signal.SIGKILL)
+
+    monkeypatch.setenv("MODE", "b")
+    _finish_during_the_wait(harness, config, waiting=1)
+
+    assert _launches(harness) == 2
 
 
 def test_a_trainer_past_a_lowered_target_is_stopped(harness: RerunHarness) -> None:
@@ -110,3 +160,37 @@ def test_a_trainer_past_a_lowered_target_is_stopped(harness: RerunHarness) -> No
 
     assert _trial_run_state(phase_trials(lowered)[1]) == "INTERRUPTED"
     assert _launches(harness) == 2
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["both-live", "one-ended"])
+def test_a_lowered_target_takes_only_the_results_it_has_room_for(
+    harness: RerunHarness, ended: bool
+) -> None:
+    """With room for one of two trainers the other is stopped before the wait, so the run ends in a winner instead of exceeding its target."""
+    phase = _PHASE.model_copy(update={"n_trials": 3, "n_jobs": 2, "allow_no_gpu_isolation": True})
+    config = harness.config(harness.experiment("killed", phase))
+    holds = [harness.gate / f"hold-{trial}" for trial in (1, 2)]
+    for hold in holds:
+        hold.touch()
+    harness.interrupt_when(
+        config,
+        lambda: all((harness.gate / f"reached-{trial}").exists() for trial in (1, 2)),
+        signal.SIGKILL,
+        waiting_for="trials 1 and 2 started",
+    )
+    lowered = harness.experiment("killed", phase.model_copy(update={"n_trials": 2}))
+    config = harness.config(lowered)
+
+    if ended:
+        holds[1].unlink()
+        attempt = _trial_attempt_dir(phase_trials(lowered)[2], _experiment_dir(lowered))
+        assert attempt is not None
+        while "exited" not in (attempt / ATTEMPT_LIFECYCLE_FILE).read_text():
+            time.sleep(0.05)
+        harness.complete(config)
+    else:
+        _finish_during_the_wait(harness, config, waiting=1)
+
+    states = [_trial_run_state(trial) for trial in phase_trials(lowered)]
+    assert sorted(states) == ["COMPLETE", "COMPLETE", "INTERRUPTED"]
+    assert _launches(harness) == 3

@@ -5,8 +5,9 @@ from __future__ import annotations
 import contextlib
 import math
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from operator import itemgetter
 from typing import NamedTuple
 
 import optuna
@@ -22,6 +23,7 @@ from phasesweep.engine.attempts import (
     _PreflightCleanupReport,
     _record_cleanup_recovery,
     _record_unfinished_trial_outcome,
+    _resolve_attempt,
     _retire_active_attempt,
     _settle_stale_attempt,
     _stale_trial_settlement,
@@ -37,7 +39,6 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     TRIAL_DIR_ATTR,
-    _completed_trainer_duration,
     _unique_trial_outcomes,
 )
 from phasesweep.errors import (
@@ -52,10 +53,12 @@ from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
     _stale_guardian_state,
+    _stop_stale_guardian,
     read_stale_process_identity,
     stale_trial_process_decision,
 )
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from phasesweep.runtime.supervisor import TIMEOUT_CANCEL_SIGNAL
 from phasesweep.runtime.terminal import plural
 
 _RUNNING = optuna.trial.TrialState.RUNNING
@@ -365,40 +368,50 @@ def await_left_trainers(
     studies: Mapping[str, Sequence[optuna.Study]],
     cleanup_report: _PreflightCleanupReport,
     *,
+    refuse: Callable[[], object],
     run_deadline: float | None,
 ) -> None:
     """Wait for the trainers a killed run left running, so that recovery reads their results.
 
-    This only delays recovery, which stops a trainer that has not ended. Nothing has applied the
-    per-trial timeout since the kill, so the wait applies it, and the run's deadline.
+    This only delays recovery, which settles their trials. Nothing has applied the per-trial
+    timeout since the kill, so the wait applies it, and the run's deadline.
 
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each phase.
     :param _PreflightCleanupReport cleanup_report: The run's cleanup evidence.
+    :param Callable[[], object] refuse: Raises whatever refuses this run however the trainers end.
     :param float | None run_deadline: Deadline of the whole run, if configured.
     :raises PhaseSweepShutdown: A shutdown signal ended the wait, and the trainers were stopped.
     """
-    waiting: list[tuple[StaleProcessIdentity, float]] = []
-    for phase in experiment.phases:
-        timeout = phase.timeout_seconds_per_trial
-        for study in studies.get(phase.name, ()):
-            # A lowered target can have no slot left for the trial.
-            slots = trials_left(study, experiment, phase)
-            for trial, identity, age in _left_in(experiment, phase, study)[:slots]:
-                limit = math.inf if timeout is None else time.monotonic() + timeout - age
-                waiting.append(
-                    (identity, limit if run_deadline is None else min(limit, run_deadline))
-                )
-                facts = _configuration_tail(phase, trial.params)
-                note = "left by an earlier run; waiting for its result"
-                head = [f"trial {trial.number}", "RUNNING"]
-                run_report.info(progress_line(experiment, phase, head, [*facts, note]))
+    deadline = math.inf if run_deadline is None else run_deadline
+    waiting: list[tuple[float, StaleProcessIdentity]] = []
     try:
-        while any(
-            time.monotonic() < limit and _stale_guardian_state(identity) != "gone"
-            for identity, limit in waiting
-        ):
-            time.sleep(0.1)
+        for phase in experiment.phases:
+            timeout = phase.timeout_seconds_per_trial
+            for study in studies.get(phase.name, ()):
+                left, ended = _left_in(experiment, phase, study)
+                if left:
+                    # A refused run neither waits for a trainer nor stops one.
+                    refuse()
+                # A lowered target can have no slot left for a trial. Its trainer is stopped before
+                # the wait, during which it could finish and exceed the target.
+                slots = max(0, trials_left(study, experiment, phase) - ended)
+                for _, record, _, _ in left[slots:]:
+                    _resolve_attempt(record, confirm=True)
+                for trial, _, identity, age in left[:slots]:
+                    limit = math.inf if timeout is None else time.monotonic() + timeout - age
+                    waiting.append((limit, identity))
+                    facts = _configuration_tail(phase, trial.params)
+                    note = "left by an earlier run; waiting for its result; Ctrl-C stops it"
+                    head = [f"trial {trial.number}", "RUNNING"]
+                    run_report.info(progress_line(experiment, phase, head, [*facts, note]))
+        for limit, identity in sorted(waiting, key=itemgetter(0)):
+            while _stale_guardian_state(identity) != "gone" and time.monotonic() < deadline:
+                if time.monotonic() >= limit:
+                    # The signal of a live run's timeout, so that recovery records one.
+                    _stop_stale_guardian(identity, TIMEOUT_CANCEL_SIGNAL)
+                    break
+                time.sleep(0.1)
     except PhaseSweepShutdown:
         # The run has claimed no generation yet, so no pass follows it to stop them.
         with contextlib.suppress(Exception):
@@ -408,23 +421,28 @@ def await_left_trainers(
 
 def _left_in(
     experiment: Experiment, phase: Phase, study: optuna.Study
-) -> list[tuple[optuna.trial.FrozenTrial, StaleProcessIdentity, float]]:
+) -> tuple[list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]], int]:
     """Find the trials of one study whose trainer runs on under a live guardian.
 
     :param Experiment experiment: Experiment supplying the artifact root.
     :param Phase phase: Phase that owns ``study``.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
-    :return list[tuple[optuna.trial.FrozenTrial, StaleProcessIdentity, float]]: Each trial, its
-        processes and the seconds since its trainer's launch.
+    :return tuple[list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]], int]:
+        Each trial with its attempt, its processes and the seconds since its trainer's launch; and how
+        many other RUNNING trials fill a slot, as their trainers ended by themselves.
     """
     left = []
+    ended = 0
+    root = _experiment_dir(experiment)
     for trial in study.get_trials(deepcopy=False, states=(_RUNNING,)):
-        # The slot of a finished trainer holds the reader of its evidence, which recovery restarts.
-        if _completed_trainer_duration(trial, None) is not None:
-            continue
         # Recovery words the refusal of a record that cannot be used.
         with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
-            record = _trial_attempt(trial, phase.name, _experiment_dir(experiment))
+            # Asked first: the slot of a finished trainer can hold the reader of its evidence,
+            # which recovery restarts.
+            if _stale_trial_settlement(trial, None, root).state != "INTERRUPTED":
+                ended += 1
+                continue
+            record = _trial_attempt(trial, phase.name, root)
             identity = read_stale_process_identity(
                 record.attempt_dir, expected_attempt_id=record.attempt_id
             )
@@ -432,5 +450,5 @@ def _left_in(
             if decision.action == "guardian":
                 # The identity is written once, just before the trainer starts.
                 launched = (record.attempt_dir / PROCESS_IDENTITY_FILE).stat().st_mtime
-                left.append((trial, identity, time.time() - launched))
-    return left
+                left.append((trial, record, identity, time.time() - launched))
+    return left, ended

@@ -9,6 +9,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
@@ -336,7 +337,21 @@ def run_experiment(
                 if experiment.timeout_seconds_per_run is not None
                 else None
             )
-            await_left_trainers(experiment, claimed.studies, cleanup, run_deadline=run_deadline)
+            check_resume = partial(
+                resume_ops._preflight_resume,
+                experiment,
+                from_phase=from_phase,
+                run_deadline=run_deadline,
+            )
+            await_left_trainers(
+                experiment,
+                claimed.studies,
+                cleanup,
+                refuse=lambda: check_resume(
+                    studies=guard_ops.check_recorded_studies(claimed, from_phase=from_phase)
+                ),
+                run_deadline=run_deadline,
+            )
             existing_studies = guard_ops._preflight_existing_studies(
                 claimed,
                 cleanup_report=cleanup,
@@ -346,18 +361,7 @@ def run_experiment(
                 raise attempt_ops._pending_evidence_refusal(
                     cleanup.unreadable_evidence, cleanup.target_refusal
                 )
-            preloaded_winners = resume_ops._preflight_skipped_winners(
-                experiment,
-                from_phase=from_phase,
-                run_deadline=run_deadline,
-                studies=existing_studies,
-            )
-            resume_ops._preflight_reached_fingerprint(
-                experiment,
-                from_phase=from_phase,
-                preloaded_winners=preloaded_winners,
-                existing_studies=existing_studies,
-            )
+            preloaded_winners = check_resume(studies=existing_studies)
             winners = _run_experiment_inner(
                 experiment,
                 from_phase=from_phase,

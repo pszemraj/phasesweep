@@ -1261,8 +1261,13 @@ def _reached_study_refusals(
                 experiment, phase, {}, study, siblings[phase.name]
             )
             judged = study if plan is None else plan.failed
-            needs_new_trials = trials_left(judged, experiment, phase) > 0 and (
-                plan is None or min(plan.launches) > 0
+            # Before recovery, a RUNNING trial can still fill its slot without a launch.
+            running = sum(
+                len(sibling.get_trials(deepcopy=False, states=(optuna.trial.TrialState.RUNNING,)))
+                for sibling in siblings[phase.name]
+            )
+            needs_new_trials = trials_left(judged, experiment, phase) > running and (
+                plan is None or min(plan.launches) > running
             )
             if needs_new_trials:
                 _launch_preflight(

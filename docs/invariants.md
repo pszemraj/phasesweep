@@ -222,7 +222,7 @@ A run without launches replays a validated last-success publication when its win
 
 **Tests:** `tests/test_generation_claim.py::test_a_refused_run_leaves_no_generation_and_both_pointers_as_they_were`, `tests/test_generation_claim.py::test_a_relabelled_config_republishes_the_winners_under_its_labels`, `tests/test_inherited_take.py::test_a_dry_run_carries_a_known_take_into_the_next_phase`
 
-On existing trees these checks guard the generation, since `claim_ledger` precedes environment preflight. Preflight recovery precedes target checks and the environment checks of phases that hold a study, and can defer them while tracker evidence keeps the remaining work unknown. On fresh trees the reached phases' launch environments and skipped winners are checked before locking, so a refusal creates no tree.
+On existing trees these checks guard the generation, since `claim_ledger` precedes environment preflight. Preflight recovery precedes target checks and the environment checks of phases that hold a study, and can defer them while tracker evidence keeps the remaining work unknown. Before a [wait for an earlier run's trainer](#54-a-run-waits-for-a-killed-runs-trainers-before-recovery) the same checks also run ahead of recovery. On fresh trees the reached phases' launch environments and skipped winners are checked before locking, so a refusal creates no tree.
 
 #### 12. A persistent study holds one environment cohort
 
@@ -294,9 +294,9 @@ A run holds its sweep marker, and so do every trainer it launches and that train
 
 #### 54. A run waits for a killed run's trainers before recovery
 
-A trainer outlives a killed run under its guardian, and recovery's first act on a live guardian is to stop it, so a run first waits for the trainers of its configured phases, as many as `n_trials` still needs. The guardian enforces no time limit, so the wait ends at the trial's timeout or the run's deadline and leaves the rest to recovery. A shutdown signal during the wait runs the registry scan before it propagates, since no generation is claimed yet and so no pass follows the run.
+A trainer outlives a killed run under its guardian, and recovery's first act on a live guardian is to stop it, so a run first waits for the trainers of its configured phases, as many as `n_trials` still needs. It stops the others before the wait, in which they could finish and exceed the target. Before either, it raises every refusal that no trainer's result can lift, so a refused run costs no wait and stops nothing; a launch counts as certain only beyond the slots the RUNNING trials can fill. The guardian enforces no time limit, so the wait sends it the timeout signal at the trial's timeout, which records a failure as a live run does. At the run's deadline the wait leaves the trainers to recovery, which interrupts them. A shutdown signal during the wait runs the registry scan before it propagates, since no generation is claimed yet and so no pass follows the run.
 
-**Held by:** `engine.cleanup.await_left_trainers`, which `engine.run.run_experiment` calls before `engine.guards._preflight_existing_studies`
+**Held by:** `engine.cleanup.await_left_trainers`, which `engine.run.run_experiment` calls before `engine.guards._preflight_existing_studies`; `engine.guards.check_recorded_studies` and `engine.resume._preflight_resume`, the refusals it raises first; `engine.study_policy._reached_study_refusals`, which leaves out the RUNNING trials' slots
 
 **Tests:** `tests/test_left_trainers.py`
 

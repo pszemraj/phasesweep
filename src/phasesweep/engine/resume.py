@@ -344,41 +344,44 @@ def _preflight_missing_reached_phase_environments(
             _launch_preflight(experiment, phase.name, None, later=(), recorded=recorded)
 
 
-def _preflight_reached_fingerprint(
+def _preflight_resume(
     experiment: Experiment,
     *,
     from_phase: str | None,
-    preloaded_winners: dict[str, Winner],
-    existing_studies: Mapping[str, Sequence[optuna.Study]],
-) -> None:
-    """Verify the first reached study before any phase runs.
+    run_deadline: float | None,
+    studies: Mapping[str, Sequence[optuna.Study]],
+) -> dict[str, Winner]:
+    """Verify the skipped winners (:func:`_preflight_skipped_winners`) and the first reached study before any phase runs.
 
     :param Experiment experiment: Parsed experiment whose first reached phase
         (``from_phase``, or the first declared phase) is checked.
     :param str | None from_phase: Optional resume point identifying the first
         phase that will actually execute.
-    :param dict[str, Winner] preloaded_winners: Validated skipped-phase winners,
-        used to resolve the reached phase's inherited values and so its study.
-    :param Mapping[str, Sequence[optuna.Study]] existing_studies: Every existing study of each
+    :param float | None run_deadline: Whole-run monotonic deadline, when configured.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each
         phase, keyed by phase name; a no-op if the reached phase addresses none yet, or one that
         records no identity, which the phase's run stamps before it adopts kept attempts
         (:mod:`phasesweep.engine.reread`).
     :raises StudyFingerprintMismatchError: The reached study's stored
         fingerprint does not match the current config.
+    :return dict[str, Winner]: The skipped phases' winners.
     """
+    winners = _preflight_skipped_winners(
+        experiment, from_phase=from_phase, run_deadline=run_deadline, studies=studies
+    )
     phase = experiment.phases[0]
     if from_phase is not None:
         phase = experiment.phase(from_phase)
-    inherited = {name: preloaded_winners[name] for name in phase.inherits}
+    inherited = {name: winners[name] for name in phase.inherits}
     study = study_named(
-        existing_studies.get(phase.name, ()),
+        studies.get(phase.name, ()),
         fingerprint_ops.phase_study_name(
             experiment, phase, fingerprint_ops._inherited_override_payload(phase, inherited)
         ),
     )
-    if study is None or _recorded_identity(study) is None:
-        return
-    fingerprint_ops._verify_fingerprint(study, experiment, phase, inherited)
+    if study is not None and _recorded_identity(study) is not None:
+        fingerprint_ops._verify_fingerprint(study, experiment, phase, inherited)
+    return winners
 
 
 def _winner_completion(

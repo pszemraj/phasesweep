@@ -520,13 +520,17 @@ def _stale_guardian_state(identity: StaleProcessIdentity) -> Literal["alive", "g
     return "alive"
 
 
-def _stop_stale_guardian(identity: StaleProcessIdentity) -> bool:
+def _stop_stale_guardian(
+    identity: StaleProcessIdentity, cancel_signal: signal.Signals = signal.SIGTERM
+) -> bool:
     """Ask the original guardian to settle and wait for its bounded cleanup window.
 
     A pidfd pins the Linux signal target while its birth is rechecked, so PID reuse cannot
     redirect the signal.
 
     :param StaleProcessIdentity identity: The same-boot, same-namespace attempt identity.
+    :param signal.Signals cancel_signal: What the guardian receives, which it records as how the
+        attempt ended, defaults to SIGTERM.
     :return bool: Whether the guardian exited and its completion record can be examined.
     """
     pid = identity.guardian_pid
@@ -547,9 +551,9 @@ def _stop_stale_guardian(identity: StaleProcessIdentity) -> bool:
         if state != "alive":
             return state == "gone"
         if pidfd is None:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, cancel_signal)
         else:
-            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            signal.pidfd_send_signal(pidfd, cancel_signal)
     except ProcessLookupError:
         return True
     except OSError as exc:
