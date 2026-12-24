@@ -1033,16 +1033,24 @@ def _ending_trials(
     :param optuna.Study study: The phase's study.
     :param Mapping[str, object] | None abort: The standing abort, or ``None`` when the phase
         reached its target.
-    :return list[optuna.trial.FrozenTrial]: The failure streak, or every finished trial at the
-        target; none for a phase stopped on an error, which no trial's outcome explains.
+    :return list[optuna.trial.FrozenTrial]: The failure streak and the results refused before it,
+        which corrected settings read too, or every finished trial at the target; none for a phase
+        stopped on an error, which no trial's outcome explains.
     """
-    finished = _finished_trials(study.get_trials(deepcopy=False))
+    trials = study.get_trials(deepcopy=False)
+    finished = _finished_trials(trials)
     if abort is None:
         return finished
     if _tripped_streak(abort) is None:
         return []
     streak = _load_phase_policy_state(study, experiment).streak
-    return [trial for trial in finished if trial.number in streak]
+    positions, measured = _draw_positions(trials), _measured_draw_positions(trials)
+    return [
+        trial
+        for trial in finished
+        if trial.number in streak
+        or (_trainer_finished(trial) and positions[trial.number] not in measured)
+    ]
 
 
 def _unread_results(ended: Sequence[optuna.trial.FrozenTrial]) -> str:
@@ -1115,15 +1123,15 @@ def with_next_launch(
         elif any(map(_trainer_finished, failed)):
             text = f"{text} {_unread_results(ended)}"
             # Corrected settings read what finished, so a raise is named only for configurations
-            # that do not fit the target and are retried before a finished one would be.
+            # that do not fit the target, and only if it trains no finished one again.
             positions = _draw_positions(trials)
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
             covering = _covering_target(phase, trials, read) if raised.missing else None
             if covering is not None and covering > phase.n_trials:
                 named = _retrying_target(phase, trials, abort, read, covering)
-                owed = _failed_draws(phase.model_copy(update={"n_trials": named}), trials)
-                again = [positions[trial.number] in read for trial in owed]
-                if again == sorted(again):
+                rest = phase.model_copy(update={"n_trials": named})
+                again = [positions[each.number] in read for each in _failed_draws(rest, trials)]
+                if again == sorted(again) and _trial_target(rest, trials) == covering:
                     return f"{text} {key}={named} runs the rest."
             if streak is not None:
                 return f"{text} If the settings are right, {limit}"

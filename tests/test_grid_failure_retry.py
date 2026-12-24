@@ -39,12 +39,18 @@ from phasesweep.engine.optuna import (
     _trial_target,
 )
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
-from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
+from phasesweep.engine.state import (
+    PHASE_RECOVERY_ATTR,
+    RERUN_OF_ATTR,
+    TRIAL_OUTCOME_ATTR,
+    TRIAL_TARGET_ATTR,
+)
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.terminal import plural
 from tests.conftest import (
+    addressed_phase_study,
     bounded_metric,
     invoke_cli_boundary,
     make_experiment,
@@ -207,17 +213,20 @@ def test_the_named_target_trains_the_crashed_values_and_not_the_diverged_one(
 
 @pytest.mark.integration
 def test_the_named_target_counts_the_trials_that_values_added_since_use_up(tmp_path: Path) -> None:
-    """The phase stopped at a diverged value, gained one value with its trial, and stopped at a crash. Six trials would leave the diverged value alone, so the text names the seven that run all four."""
+    """The phase stopped at a diverged value, gained one value with its trial, and stopped at a crash. The text names the five trials that run the crashed value and the two never tried, and leaves the diverged one, whose trainer finished, to corrected settings."""
     trainer, calls = _scripted_trainer(tmp_path, "NF")
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(_shaped(tmp_path, trainer, 3, limit=1, high=3))
-    with pytest.raises(NoFeasibleTrialError, match=r"n_trials=7 runs the 4 missing results\.$"):
+    with pytest.raises(NoFeasibleTrialError, match=r"1 of 2 trainers finished; .*=5 runs the rest"):
         run_experiment(_shaped(tmp_path, trainer, 4, limit=1, high=4))
     assert len(calls.read_text().splitlines()) == 2
 
-    run_experiment(_shaped(tmp_path, trainer, 7, limit=1, high=4))
+    named = _shaped(tmp_path, trainer, 5, limit=1, high=4)
+    run_experiment(named)
 
-    assert len(calls.read_text().splitlines()) == 2 + 4
+    assert len(calls.read_text().splitlines()) == 2 + 3
+    diverged, *others = [trial.params["x"] for trial in addressed_phase_study(named).trials]
+    assert diverged not in others
 
 
 @pytest.mark.integration
@@ -521,8 +530,13 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
         repeats=Repeats(key="seed", values=[1, 2]),
     )
     study = optuna.create_study()
-    study.add_trial(optuna.trial.create_trial(state=optuna.trial.TrialState.COMPLETE, value=1.0))
-    study.add_trial(optuna.trial.create_trial(state=optuna.trial.TrialState.FAIL))
+    launched = {TRIAL_TARGET_ATTR: 3}
+    for first, value in (("COMPLETE", 1.0), ("FAIL", None)):
+        study.add_trial(
+            optuna.trial.create_trial(
+                state=optuna.trial.TrialState[first], value=value, user_attrs=launched
+            )
+        )
     state = "FAIL" if retry == "INTERRUPTED" else retry
     study.add_trial(
         optuna.trial.create_trial(
@@ -530,11 +544,12 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
             value=1.0 if retry == "COMPLETE" else None,
             user_attrs={
                 RERUN_OF_ATTR: 1,
+                **launched,
                 **({TRIAL_OUTCOME_ATTR: trial_outcome(1, "interrupted")} if state != retry else {}),
             },
         )
     )
-    # A failed retry leaves its member owing one more, which the target's remainder pays for.
+    # The raise since a failed retry owes its member one more, which the target's remainder pays for.
     assert _trial_target(phase, study.get_trials()) == (4 if retry == "FAIL" else 3)
 
 

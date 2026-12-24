@@ -69,7 +69,9 @@ from phasesweep.engine.optuna import (
     _counted_outcome,
     _distribution,
     _draw_positions,
+    _launch_target,
     _measured_trial_count,
+    _reopened_draw_positions,
     _retried_attempts,
     _sampling_trial_for_reread,
     _suggest_all,
@@ -82,7 +84,7 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.repeats import group_key, repeat_axis
+from phasesweep.engine.repeats import group_key, repeat_axis, standing_repeat_attempts
 from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
     _REREAD_OUTCOMES,
@@ -95,6 +97,7 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
+    TRIED_UNDER_ATTR,
     PhaseIdentityRecord,
     _finished_trials,
     _parsed_trial_outcome,
@@ -110,7 +113,6 @@ from phasesweep.engine.study_policy import (
     _abort_decision,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
-    _failed_draws,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
     _record_accepted_partial_decision,
@@ -121,7 +123,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
 )
 from phasesweep.engine.taking import Lending
-from phasesweep.engine.trainings import redrawn_params
+from phasesweep.engine.trainings import _launched_at, redrawn_params
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
     ResultVerdict,
@@ -204,6 +206,8 @@ class _Candidate(NamedTuple):
     position: int | None = None
     #: Whether another phase trained it.
     lent: bool = False
+    #: What its row records as :data:`phasesweep.engine.state.TRIED_UNDER_ATTR`, the same for all of a draw's attempts.
+    tried_under: int = 0
     #: Whether it fills the next draw as part of the phase's search so far. Another attempt waits until the sampler draws its params, since the search may never go there.
     unasked: bool = True
     #: Reading settings of the studies that read its result: of those with the current extraction,
@@ -423,6 +427,7 @@ def kept_attempts(
             owner=owner,
             terminal=True,
             draw=configuration_id(phase.search_space, owner.trial.params),
+            tried_under=_launch_target(phase, owner.trial),
             recorded=recorded,
             measurements=measurements,
             lent=True,
@@ -509,7 +514,22 @@ def kept_attempts(
             )
         )
     # Lent ones first, so that they never break off a failure streak the phase's own trials end on.
-    return [*lent, *_allocation_order(pool)]
+    pool = [*lent, *_allocation_order(pool)]
+    ended = []
+    for other in others:
+        trials = other.get_trials(deepcopy=False)
+        own = [row for row in _finished_trials(trials) if taken_from(row) is None]
+        rerun = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials if row.state.is_finished()}
+        # An interrupted study leaves the failures it had not reached to the next one.
+        if own and _released_trials(trials) <= rerun:
+            target = max(_launch_target(phase, row) for row in own)
+            ended.append((max(map(_launched_at, own)), target))
+    tried_under = {}
+    for each in pool:
+        if each.terminal:
+            since = [target for at, target in ended if at > _launched_at(each.owner.trial)]
+            tried_under[each.draw] = max([_launch_target(phase, each.owner.trial), *since])
+    return [each._replace(tried_under=tried_under.get(each.draw, 0)) for each in pool]
 
 
 class Slot(NamedTuple):
@@ -805,6 +825,29 @@ def _by_fit(candidates: Iterable[_Candidate], *, by_result: bool) -> list[_Candi
     )
 
 
+def _still_fitting(
+    phase: Phase, pool: Sequence[_Candidate], trials: Sequence[optuna.trial.FrozenTrial]
+) -> list[_Candidate]:
+    """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names.
+
+    :param Phase phase: The phase.
+    :param Sequence[_Candidate] pool: The kept attempts.
+    :param Sequence[optuna.trial.FrozenTrial] trials: The study's rows.
+    :return list[_Candidate]: The others, with each finished trainer's result that the current settings have yet to read or whose draw holds none.
+    """
+    positions, reopened = _draw_positions(trials), _reopened_draw_positions(phase, trials)
+    rows = [row for row in _finished_trials(trials) if positions[row.number] in reopened]
+    draws = {row.number: configuration_id(phase.search_space, row.params) for row in rows}
+    read = {draws[row.number] for row in rows if _trainer_seconds(row) is not None}
+    return [
+        kept
+        for kept in pool
+        if kept.content.state == _COMPLETE
+        or kept.rereads
+        or kept.draw not in (read if kept.measured else draws.values())
+    ]
+
+
 def _next_kept(
     phase: Phase,
     candidates: Iterable[_Candidate],
@@ -889,53 +932,53 @@ def walk(
     cells = distinct_trials(phase)
     rows = mirror.get_trials(deepcopy=False)
     held = {configuration_id(phase.search_space, row.params) for row in rows}
-    # While the target holds every finished attempt and one for each other configuration, they
-    # fill it in the order they ran. A failure its retry made good then spends its trial again,
-    # so a changed reading launches nothing.
+    # While the target holds every finished attempt, one for each other configuration and each
+    # interrupted retry, they fill it in the order they ran. A failure its retry made good then
+    # spends its trial again, so a changed reading launches nothing.
     ran = [configuration_id(phase.search_space, row.params) for row in _finished_trials(rows)]
     ran += [kept.draw for kept in pool if kept.terminal and not kept.lent]
-    replayed = cells is not None and len(ran) + cells - len(set(ran)) <= phase.n_trials
+    retrying = {kept.draw for kept in pool if not kept.terminal}
+    replayed = cells is not None and len(ran) + cells - len(set(ran) - retrying) <= phase.n_trials
     by_result = cells is not None and not draws_whole_groups(phase)
     launching: set[int] = set()
     while pool:
         trials = mirror.get_trials(deepcopy=False)
+        candidates = _still_fitting(phase, pool, trials) if replay is None else pool[:1]
+        positions = _draw_positions(trials)
+        left = phase.n_trials - len(_finished_trials(trials)) - len(launching)
+        retry = None
+        if replay is None and left > 0 and (replayed or draws_whole_groups(phase)):
+            # A retry from another search takes only a trial that the draws to come leave, so that
+            # values added since then are tried.
+            undrawn = _undrawn_cells(phase, trials)
+            failed = {
+                configuration_id(phase.search_space, row.params): row
+                for row in standing_repeat_attempts(trials)
+                if _trial_run_state(row) == "FAIL"
+            }
+            for kept in candidates:
+                fits_now = left > undrawn or _same_search(mirror, kept.owner.study)
+                if kept.terminal and kept.draw in failed and fits_now:
+                    retry = Slot(failed[kept.draw])
+                    break
+            # Kept draws come before kept retries, as they were first tried, and both before a
+            # launch, which would end the walk or give a kept retry's slot to a new group.
+            if undrawn and _next_kept(
+                phase, pool, trials, held, max(positions.values(), default=-1) + 1
+            ):
+                retry = Slot(None)
         if replay is None:
             slot = next_slot(mirror, experiment, phase, launching)
+            # Settled draws let the target lapse, but their kept retries still fill it.
+            if slot is None and accepted_partial(mirror, experiment, phase) is None:
+                slot = retry
         else:
             slot = _replay_slot(pool[0], trials, replay)
         if slot is None:
             return
         owed = slot.rerun is not None and slot.rerun.number in _released_trials(trials)
-        candidates = pool if replay is None else pool[:1]
-        positions = _draw_positions(trials)
-        if (
-            replay is None
-            and slot.waiting is None
-            and (replayed or draws_whole_groups(phase))
-            and not owed
-        ):
-            # Kept draws come before kept retries, as they were first tried, and both before a
-            # launch, which would end the walk or give a kept retry's slot to a new group. A retry
-            # from another search takes only a trial that the draws to come leave, so that values
-            # added since then are tried.
-            undrawn = _undrawn_cells(phase, trials)
-            left = _trial_target(phase, trials) - len(_finished_trials(trials))
-            if undrawn and _next_kept(
-                phase, pool, trials, held, max(positions.values(), default=-1) + 1
-            ):
-                slot = Slot(None)
-            else:
-                retried = (
-                    Slot(failed)
-                    for failed in _failed_draws(phase, trials)
-                    if any(
-                        kept.terminal
-                        and kept.draw == configuration_id(phase.search_space, failed.params)
-                        and (left > undrawn or _same_search(mirror, kept.owner.study))
-                        for kept in pool
-                    )
-                )
-                slot = next(retried, slot)
+        if retry is not None and slot.waiting is None and not owed:
+            slot = retry
         asked: optuna.trial.FrozenTrial | None = None
         if slot.rerun is not None:
             draw = configuration_id(phase.search_space, slot.rerun.params)
@@ -996,6 +1039,7 @@ def walk(
         measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
         assert measured is not None  # kept_attempts takes only attempts with an outcome.
         row = _adopted_row(phase, mirror, slot, content, asked, measured)
+        row.user_attrs[TRIED_UNDER_ATTR] = min(phase.n_trials, match.tried_under)
         if row.state == optuna.trial.TrialState.COMPLETE:
             row.system_attrs.update(tpe_feasibility(phase, experiment, row))
         abort = _abort_decision(

@@ -221,6 +221,9 @@ PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
 # On a study, the ``n_trials`` of its latest run; on a trial, the one it launched under.
 TRIAL_TARGET_ATTR = "phasesweep_trial_target"
+# On a trial taken from another study, the ``n_trials`` its configuration was last tried under, or
+# that of a study of the phase that ran to its end since, which used up the raise.
+TRIED_UNDER_ATTR = "phasesweep_tried_under"
 # Ordered terminal outcome used to reconstruct the failure circuit breaker
 # after a restart. Every terminal trial in a current-schema study has one. The
 # outcome that trips a phase abort carries that abort record under

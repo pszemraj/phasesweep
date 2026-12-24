@@ -47,6 +47,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     TRIAL_STATE_NAMES,
     TRIAL_TARGET_ATTR,
+    TRIED_UNDER_ATTR,
     InterruptedReruns,
     RecoveredTrialState,
     TrialStateName,
@@ -211,42 +212,66 @@ def _measured_draw_positions(trials: Sequence[optuna.trial.FrozenTrial]) -> set[
     }
 
 
+def _launch_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
+    """Return the ``n_trials`` a trial was launched under, or another phase's was first taken at.
+
+    :param Phase phase: The trial's phase.
+    :param optuna.trial.FrozenTrial trial: Its row. That of a launch to come records none yet.
+    :return int: The recorded target, else the present one.
+    """
+    target = trial.user_attrs.get(TRIAL_TARGET_ATTR)
+    return target if isinstance(target, int) else phase.n_trials
+
+
+def _reopened_draw_positions(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> set[int]:
+    """Return the draw positions last tried before ``n_trials`` was raised, which is how the user asks for another try of a failure, such as after a fix in the trainer.
+
+    The part of a raise that draws first tried since use up, such as values added with it, asks for none.
+
+    :param Phase phase: Phase whose ``n_trials`` is judged.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :return set[int]: The positions, measured ones among them.
+    """
+    positions = _draw_positions(trials)
+    raised = phase.n_trials - _undrawn_cells(phase, trials)
+    drawn_under: dict[int, int] = {}
+    for trial in trials:
+        # A trial of the phase that this study kept is no first draw of it.
+        kept = TRIED_UNDER_ATTR in trial.user_attrs and taken_from(trial) is None
+        drawn_under.setdefault(positions[trial.number], 0 if kept else _launch_target(phase, trial))
+    tried_under: dict[int, int] = {}
+    for trial in _finished_trials(trials):
+        recorded = trial.user_attrs.get(TRIED_UNDER_ATTR)
+        under = recorded if isinstance(recorded, int) else _launch_target(phase, trial)
+        position = positions[trial.number]
+        tried_under[position] = max(under, tried_under.get(position, 0))
+    return {
+        position
+        for position, last in tried_under.items()
+        if raised - sum(first > last for first in drawn_under.values()) > last
+    }
+
+
 def _settled_draw_positions(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> set[int]:
-    """Return the draw positions that spare trials leave alone.
+    """Return the draw positions that spare trials leave alone until ``n_trials`` is raised (:func:`_reopened_draw_positions`).
 
     A trainer that finished gives the same result again, such as a NaN, and corrected settings read
     a result that is on disk. One that failed is tried once more, which tells a passing cause from
-    a lasting one. ``n_trials`` raised since is how the user asks for another try of either, such as
-    after a fix in the trainer. The part of a raise that draws first tried since use up, such as
-    values added with it, asks for none.
+    a lasting one.
 
     :param Phase phase: Phase whose ``n_trials`` is judged.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
     :return set[int]: The measured positions, and those a failure settled under this ``n_trials``.
     """
     positions = _draw_positions(trials)
-    settled = _measured_draw_positions(trials)
-    undrawn = _undrawn_cells(phase, trials)
-    drawn_under: dict[int, int] = {}
-    for trial in trials:
-        target = trial.user_attrs.get(TRIAL_TARGET_ATTR)
-        # The row of a launch to come records no target yet, which will be this one.
-        first = target if isinstance(target, int) else phase.n_trials
-        drawn_under.setdefault(positions[trial.number], first)
-    tries: Counter[int] = Counter()
-    for trial in _finished_trials(trials):
-        position = positions[trial.number]
-        tries[position] += 1
-        target = trial.user_attrs.get(TRIAL_TARGET_ATTR)
-        if (
-            position not in settled
-            and isinstance(target, int)
-            and (tries[position] > 1 or _trainer_seconds(trial) is not None)
-            and phase.n_trials - undrawn - sum(first > target for first in drawn_under.values())
-            <= target
-        ):
-            settled.add(position)
-    return settled
+    finished = _finished_trials(trials)
+    tries = Counter(positions[trial.number] for trial in finished)
+    failed = {
+        positions[trial.number]
+        for trial in finished
+        if tries[positions[trial.number]] > 1 or _trainer_seconds(trial) is not None
+    }
+    return _measured_draw_positions(trials) | (failed - _reopened_draw_positions(phase, trials))
 
 
 def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:

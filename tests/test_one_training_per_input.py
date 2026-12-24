@@ -96,11 +96,11 @@ class Step(NamedTuple):
     open: bool = False
     trainer_config: JsonObject = _BASE
     key: str = "loss"
-    crash_x: float | None = None
+    crash_x: tuple[float, ...] = ()
 
 
 def _trainer(tmp_path: Path, *, hold_x: float | None = None) -> Path:
-    """Drop a trainer that logs each launch's input, crashes at the x in ``crash``, and scores best near x=2 and at the lowest y and z."""
+    """Drop a trainer that logs each launch's input, crashes at each x in ``crash``, and scores best near x=2 and at the lowest y and z."""
     started = tmp_path / "started"
     return write_trainer(
         tmp_path / "trainer.py",
@@ -115,7 +115,7 @@ def _trainer(tmp_path: Path, *, hold_x: float | None = None) -> Path:
         with open({str(tmp_path / "launches")!r}, "a") as handle:
             handle.write(json.dumps([args.x, args.y, args.z, args.seed]) + "\\n")
         crash = Path({str(tmp_path / "crash")!r})
-        if crash.exists() and float(crash.read_text()) == args.x:
+        if crash.exists() and args.x in json.loads(crash.read_text()):
             sys.exit(1)
         if args.x == {hold_x!r} and not Path({str(started)!r}).exists():
             {announce_start(started)}
@@ -304,9 +304,64 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
             id="second-field-added-and-removed",
         ),
         pytest.param(
-            [Step([_p()], 3, crash_x=4), Step([_p(1, 2)], 0)], id="crashing-value-removed"
+            [Step([_p()], 3, crash_x=(4,)), Step([_p(1, 2)], 0)], id="crashing-value-removed"
         ),
-        pytest.param([Step([_p()], 3, crash_x=4), Step([_p(2, 4)], 0)], id="crashing-value-kept"),
+        pytest.param(
+            [Step([_p()], 3, crash_x=(4,)), Step([_p(2, 4)], 0)], id="crashing-value-kept"
+        ),
+        pytest.param(
+            [
+                Step([_p()], 3, crash_x=(1, 2)),
+                Step([_p(n_trials=5)], 2, crash_x=(1, 2)),
+                Step([_p(1, 2, 4, 5, n_trials=5)], 1),
+                Step([_p(1, 2, 4, 5, n_trials=7)], 2),
+            ],
+            id="both-values-that-crashed-twice-retried-after-one-was-added",
+        ),
+        pytest.param(
+            [
+                Step([_p(1, 2, 4, 5)], 4, crash_x=(1, 2)),
+                Step([_p(1, 2, 4, 5, n_trials=6)], 2, crash_x=(1, 2)),
+                Step([_p()], 0),
+                Step([_p(n_trials=5)], 2),
+            ],
+            id="both-values-that-crashed-twice-retried-after-one-was-removed",
+        ),
+        pytest.param(
+            [
+                Step([_p(1, 2, 4, 5)], 4, crash_x=(1, 2, 4)),
+                Step([_p(1, 2, 4, 5, n_trials=5)], 1, crash_x=(1, 2, 4)),
+                Step([_p(1, 2, 4, 5, n_trials=7)], 2),
+                Step([_p(1, 2, 4, 5, n_trials=7)], 0, key="loss2"),
+            ],
+            id="value-that-crashed-twice-left-alone-after-other-retries-spent-the-raise",
+        ),
+        pytest.param(
+            [
+                Step([_p()], 3, crash_x=(1,)),
+                Step([_p(n_trials=4)], 1, crash_x=(1,)),
+                Step([_p(2, 5, n_trials=5)], 1),
+                Step([_p(1, 2, n_trials=5)], 0),
+            ],
+            id="value-that-crashed-twice-left-alone-when-it-comes-back",
+        ),
+        pytest.param(
+            [
+                Step([_p(1, 2), _grid("q", "x", 4, 5)], 2 + 2, crash_x=(4,)),
+                Step([_p(1, 2), _grid("q", "x", 4, 5, n_trials=3)], 1, crash_x=(4,)),
+                Step([_p(1, 2), _grid("q", "x", 2, 4, 5, n_trials=4)], 0),
+            ],
+            id="value-that-crashed-twice-left-alone-when-another-phases-is-added",
+        ),
+        pytest.param(
+            [
+                Step([_p(**_REFUSES_4)], 3),
+                Step([_p(n_trials=4, **_REFUSES_4)], 1),
+                Step([_grid("q", "x", 1, 2, 4, n_trials=4, **_REFUSES_4)], 0),
+                Step([_grid("q", "x", 1, 2, 4, n_trials=5, **_REFUSES_4)], 1),
+            ],
+            id="result-refused-twice-retried-by-a-raise-after-a-rename",
+        ),
         pytest.param(
             [
                 Step([_drawn("random", 4.0, 3)], 3),
@@ -390,9 +445,7 @@ def test_an_edit_trains_only_what_no_trial_trained(
     caplog.set_level(logging.INFO)
     _trainer(tmp_path)
     for step in steps:
-        crash = tmp_path / "crash"
-        if step.crash_x is not None:
-            crash.write_text(str(step.crash_x), encoding="utf-8")
+        (tmp_path / "crash").write_text(json.dumps(step.crash_x), encoding="utf-8")
         experiment = _experiment(tmp_path, step)
         before = len(_launched(tmp_path))
         least, most = _counted(experiment, caplog)
@@ -446,6 +499,80 @@ def test_values_dropped_after_an_interruption_are_not_trained(tmp_path: Path) ->
 
     assert {json.loads(line)[0] for line in _launched(tmp_path)[before:]} == left
     assert len(_launched(tmp_path)) - before == len(left)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("crashed", "failing", "raised", "retried", "edited", "due"),
+    [
+        pytest.param(
+            (1, 2),
+            [_p(1, 2, 5), _p(1, 2, 5, n_trials=5)],
+            _p(1, 2, 5, n_trials=7),
+            [2, 1],
+            Step([_p(1, 2, 5, 6, n_trials=8)], 2),
+            [1, 6],
+            id="value-added",
+        ),
+        pytest.param(
+            (1, 5),
+            [_p(1, 2), _p(1, 2, n_trials=3), _p(1, 2, 5)],
+            _p(1, 2, 5, n_trials=5),
+            [1, 5],
+            Step([_p(1, 2, 5, n_trials=5)], 1, key="loss2"),
+            [5],
+            id="metric-key-changed-after-an-older-study-crashed",
+        ),
+    ],
+)
+def test_a_raise_that_was_interrupted_goes_on_after_an_edit(
+    tmp_path: Path,
+    crashed: tuple[int, ...],
+    failing: list[JsonObject],
+    raised: JsonObject,
+    retried: list[int],
+    edited: Step,
+    due: list[int],
+) -> None:
+    """Ctrl-C stops the raise that tries two crashed values again at the second one, and the config is edited. That retry still runs, beside what the edit adds."""
+    _trainer(tmp_path, hold_x=retried[-1])
+    (tmp_path / "crash").write_text(json.dumps(crashed), encoding="utf-8")
+    for phase in failing:
+        run_experiment(_experiment(tmp_path, Step([phase], 0)))
+    (tmp_path / "crash").unlink()
+    before = len(_launched(tmp_path))
+    config = write_experiment_config(
+        tmp_path / "exp.yaml", _experiment(tmp_path, Step([raised], 2))
+    )
+    with held_run(tmp_path, config):
+        pass
+    stopped = _launched(tmp_path)
+    assert [json.loads(line)[0] for line in stopped[before:]] == retried
+
+    run_experiment(_experiment(tmp_path, edited))
+
+    assert sorted(json.loads(line)[0] for line in _launched(tmp_path)[len(stopped) :]) == due
+
+
+@pytest.mark.integration
+def test_a_raise_with_a_corrected_metric_reads_the_retries_of_a_fixed_script(
+    tmp_path: Path,
+) -> None:
+    """A script that wrote no loss is fixed and a raise trains its values again, all under a misspelled metric key. Correcting the key together with a further raise reads those retries instead of training the values a third time."""
+    trainer = _trainer(tmp_path)
+    script = trainer.read_text(encoding="utf-8")
+    trainer.write_text(script.replace('"loss": loss, ', ""), encoding="utf-8")
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(_experiment(tmp_path, Step([_p(1, 2)], 2, key="los")))
+    trainer.write_text(script, encoding="utf-8")
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(_experiment(tmp_path, Step([_p(1, 2, n_trials=4)], 2, key="los")))
+    assert len(_launched(tmp_path)) == 4
+
+    winner = run_experiment(_experiment(tmp_path, Step([_p(1, 2, n_trials=5)], 0)))["p"]
+
+    assert winner.params == {"x": 2}
+    assert len(_launched(tmp_path)) == 4
 
 
 @pytest.mark.integration
