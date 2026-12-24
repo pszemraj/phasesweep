@@ -87,6 +87,7 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.preview import StudyAddresses
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication import (
+    ValidatedPublication,
     _read_pointer_target,
     _validate_generation,
     winner_trial_dirs,
@@ -257,12 +258,13 @@ def _tree_size(path: Path, links: set[Path] | None = None, *, trial_root: bool =
 
 
 def _recorded_winner_directories(
-    experiment: Experiment, configs: list[Experiment]
+    experiment: Experiment, configs: list[Experiment], current: ValidatedPublication | None
 ) -> dict[str, str]:
     """Name every trial directory a winner record of any generation names.
 
     :param Experiment experiment: Config locating the generations.
     :param list[Experiment] configs: Collect generation configs, including interrupted readings.
+    :param ValidatedPublication | None current: The validated last success, if available.
     :raises PruneRefusedError: The winner scan is incomplete, a record cannot be read, an earlier
         generation with a summary or published state fails validation, or a generation's config
         snapshot does not validate as this version's config.
@@ -273,7 +275,9 @@ def _recorded_winner_directories(
     """
     root = _experiment_dir(experiment)
     generations = _generations_dir(root)
-    pointer = _read_pointer_target(experiment)
+    # Status tolerates a damaged publication. Without a validated copy, check the pointer
+    # directly so a named generation that fails validation still refuses the prune.
+    pointer = current or _read_pointer_target(experiment)
     generation_ids = {pointer.generation_id} if pointer is not None else set()
     try:
         paths = list(_winner_paths(generations / "*"))
@@ -291,7 +295,11 @@ def _recorded_winner_directories(
                 == "published"
             ):
                 try:
-                    published = _validate_generation(experiment, generation, anchor=anchor)
+                    published = (
+                        anchor
+                        if isinstance(anchor, ValidatedPublication)
+                        else _validate_generation(experiment, generation, anchor=anchor)
+                    )
                 except PublicationIntegrityError as exc:
                     if anchor is not None:
                         raise
@@ -756,8 +764,8 @@ def _recovered_studies(
 
 
 def _refuse_unplaced_trials(
-    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> StudyAddresses:
+    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]], replayed: StudyAddresses
+) -> None:
     """Refuse while the next run still has finished trials to bring into the study it reads.
 
     A changed reading starts a new study, as does another parent whose winner gives the trainer
@@ -768,12 +776,11 @@ def _refuse_unplaced_trials(
     :param Experiment experiment: Current config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase as the next
         run's recovery leaves it (:func:`_recovered_studies`).
+    :param StudyAddresses replayed: The next run's study addresses and parent selections.
     :raises PruneRefusedError: A phase would re-read finished trials or carry their scores,
         before or after a launch, or its study depends on a parent winner the next run selects
         first while another study of the phase holds finished trials.
-    :return StudyAddresses: The studies and parent selections the next run would use.
     """
-    replayed = study_addresses(experiment, studies)
     for phase in experiment.phases:
         address = replayed.addresses.get(phase.name)
         phase_studies = studies.get(phase.name, ())
@@ -822,7 +829,6 @@ def _refuse_unplaced_trials(
             else f"The next run can move {trials} of phase {phase.name!r} to a new study, so prune "
             "cannot tell which trial it selects."
         )
-    return replayed
 
 
 def _keep_pending_takes(
@@ -919,7 +925,8 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     # command that then fails.
     refuse_copy_sharing_original(experiment, ledger.recorded_root)
     configs = [experiment]
-    winners = _recorded_winner_directories(experiment, configs)
+    selection = _read_generation_selection(experiment)
+    winners = _recorded_winner_directories(experiment, configs, selection.publication.validated)
     artifact_paths: dict[str, set[ReadPath]] = {}
     by_phase: dict[str, list[Experiment]] = {}
     for config in configs:
@@ -933,12 +940,13 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     moved_tree_roots(ledger, studies)
     # Prune starts no trainer, so it judges the studies as status does, in the trainer
     # directory they record rather than the one prune was started in.
-    judge = _identity_judge(experiment, _read_generation_selection(experiment).latest_id, studies)
+    judge = _identity_judge(experiment, selection.latest_id, studies)
     # What the next run selects is judged after its recovery; which directories rows name and
     # owe work in is read from the rows as recorded.
     recovered = _recovered_studies(experiment, studies, active=active)
     try:
-        replayed = _refuse_unplaced_trials(judge, recovered)
+        replayed = study_addresses(judge, recovered, selection=selection)
+        _refuse_unplaced_trials(judge, recovered, replayed)
     except (PruneRefusedError, StudyFingerprintMismatchError) as exc:
         if not active:
             raise

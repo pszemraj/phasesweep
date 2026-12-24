@@ -1001,15 +1001,21 @@ def read_winners(experiment: Experiment) -> WinnersRead:
 
 
 def study_addresses(
-    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
+    experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
+    *,
+    selection: GenerationSelection | None = None,
 ) -> StudyAddresses:
     """Address the study each phase's next run reads, from the latest winners' parent values.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] studies: Phase studies from one journal capture.
+    :param GenerationSelection | None selection: The generation already read for these studies,
+        defaulting to a fresh read.
     :return StudyAddresses: Addresses and the known and pending parent selections behind them.
     """
-    selection = _read_generation_selection(experiment)
+    if selection is None:
+        selection = _read_generation_selection(experiment)
     publication = selection.publication
     names = [phase.name for phase in experiment.phases]
     winners = _capture_winners(experiment, publication, selection.latest_id, names)

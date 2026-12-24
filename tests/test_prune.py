@@ -355,7 +355,10 @@ def _plan_with_sibling(
     phase = experiment.phases[0]
     both = [current, sibling]
     rows = prune_ops._read_rows(experiment, phase, both, both, [], addressed=current.study_name)
-    winners = prune_ops._recorded_winner_directories(experiment, [])
+    selection = prune_ops._read_generation_selection(experiment)
+    winners = prune_ops._recorded_winner_directories(
+        experiment, [], selection.publication.validated
+    )
     return prune_ops._phase_plan(
         experiment,
         phase,
