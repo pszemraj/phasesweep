@@ -199,20 +199,6 @@ def _measured_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
     return sum(1 for trial in trials if trial.state == optuna.trial.TrialState.COMPLETE)
 
 
-def _measured_draw_positions(trials: Sequence[optuna.trial.FrozenTrial]) -> set[int]:
-    """Return the draw positions already measured, even if a reread recovered several attempts.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return set[int]: Draw positions that have a COMPLETE trial, feasible or not.
-    """
-    positions = _draw_positions(trials)
-    return {
-        positions[trial.number]
-        for trial in trials
-        if trial.state == optuna.trial.TrialState.COMPLETE
-    }
-
-
 def _launch_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
     """Return the ``n_trials`` a trial was launched under, or another phase's was first taken at.
 
@@ -224,96 +210,91 @@ def _launch_target(phase: Phase, trial: optuna.trial.FrozenTrial) -> int:
     return target if isinstance(target, int) else phase.n_trials
 
 
-def _reopened_draw_positions(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> set[int]:
-    """Return the draw positions last tried before ``n_trials`` was raised, which is how the user asks for another try of a failure, such as after a fix in the trainer.
+class DrawHistory:
+    """Draws and retries in one study snapshot. Rebuild after a trial changes."""
 
-    The part of a raise that draws first tried since use up, such as values added with it, asks for none.
+    def __init__(self, trials: Sequence[optuna.trial.FrozenTrial]) -> None:
+        """Group each trial with the draw it continues.
 
-    :param Phase phase: Phase whose ``n_trials`` is judged.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
-    :return set[int]: The positions, measured ones among them.
-    """
-    positions = _draw_positions(trials)
-    raised = phase.n_trials - _undrawn_cells(phase, trials)
-    drawn_under: dict[int, int] = {}
-    for trial in trials:
-        # A trial of the phase that this study kept is no first draw of it.
-        kept = TRIED_UNDER_ATTR in trial.user_attrs and taken_from(trial) is None
-        drawn_under.setdefault(positions[trial.number], 0 if kept else _launch_target(phase, trial))
-    tried_under: dict[int, int] = {}
-    for trial in _finished_trials(trials):
-        recorded = trial.user_attrs.get(TRIED_UNDER_ATTR)
-        under = recorded if isinstance(recorded, int) else _launch_target(phase, trial)
-        position = positions[trial.number]
-        tried_under[position] = max(under, tried_under.get(position, 0))
-    return {
-        position
-        for position, last in tried_under.items()
-        if raised - sum(first > last for first in drawn_under.values()) > last
-    }
+        :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
+        """
+        self.trials = trials
+        self.positions = _draw_positions(trials)
+        self.finished = _finished_trials(trials)
+        self.tries = Counter(self.positions[row.number] for row in self.finished)
+        self.measured = {
+            self.positions[row.number]
+            for row in trials
+            if row.state == optuna.trial.TrialState.COMPLETE
+        }
+        # A queued, running or still owed retry spends a slot too. Leaving it free
+        # would start a repeat group that the target cannot finish.
+        named = {row.user_attrs.get(RERUN_OF_ATTR) for row in trials}
+        pending = [
+            self.positions[row.number]
+            for row in trials
+            if not row.state.is_finished()
+            or (
+                _trial_interrupted(row)
+                and row.number not in named
+                and self.positions[row.number] not in self.measured
+            )
+        ]
+        self.retried = len(self.finished) + len(pending) - len(self.tries.keys() | set(pending))
 
+    def undrawn(self, phase: Phase) -> int:
+        """Count the draws the target owes that hold no position yet.
 
-def _settled_draw_positions(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> set[int]:
-    """Return the draw positions that spare trials leave alone until ``n_trials`` is raised (:func:`_reopened_draw_positions`).
+        :param Phase phase: Current phase, whose search space or target may have grown.
+        :return int: Unallocated draws, or zero when every slot draws.
+        """
+        cells = drawn_cells(phase, retried=self.retried)
+        return 0 if cells is None else max(0, cells - len(set(self.positions.values())))
 
-    A trainer that finished gives the same result again, such as a NaN, and corrected settings read
-    a result that is on disk. One that failed is tried once more, which tells a passing cause from
-    a lasting one.
+    def reopened(self, phase: Phase) -> set[int]:
+        """Find draws a raised target can retry after paying for new values first.
 
-    :param Phase phase: Phase whose ``n_trials`` is judged.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
-    :return set[int]: The measured positions, and those a failure settled under this ``n_trials``.
-    """
-    positions = _draw_positions(trials)
-    finished = _finished_trials(trials)
-    tries = Counter(positions[trial.number] for trial in finished)
-    failed = {
-        positions[trial.number]
-        for trial in finished
-        if tries[positions[trial.number]] > 1 or _trainer_seconds(trial) is not None
-    }
-    return _measured_draw_positions(trials) | (failed - _reopened_draw_positions(phase, trials))
+        :param Phase phase: Phase whose ``n_trials`` is judged.
+        :return set[int]: Positions last tried under a lower target, measured ones among them.
+        """
+        raised = phase.n_trials - self.undrawn(phase)
+        drawn_under: dict[int, int] = {}
+        for trial in self.trials:
+            # A trial the study kept from elsewhere is no first draw of its own.
+            kept = TRIED_UNDER_ATTR in trial.user_attrs and taken_from(trial) is None
+            drawn_under.setdefault(
+                self.positions[trial.number], 0 if kept else _launch_target(phase, trial)
+            )
+        tried_under: dict[int, int] = {}
+        for trial in self.finished:
+            recorded = trial.user_attrs.get(TRIED_UNDER_ATTR)
+            under = recorded if isinstance(recorded, int) else _launch_target(phase, trial)
+            position = self.positions[trial.number]
+            tried_under[position] = max(under, tried_under.get(position, 0))
+        return {
+            position
+            for position, last in tried_under.items()
+            if raised - sum(first > last for first in drawn_under.values()) > last
+        }
 
+    def settled(self, phase: Phase) -> set[int]:
+        """Return draws that need no retry under this target.
 
-def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the attempts beyond the first at their draw position that finished or will: retries spent.
+        A finished trainer's result can be read again from disk. A crashed trainer gets
+        one more try to distinguish a passing cause from a lasting one.
 
-    A retry spends its slot of ``n_trials`` once it exists, so a queued or running one, and an
-    interrupted one its draw still owes a rerun, count with the finished ones. Counting only
-    finished retries leaves a pending retry's slot looking free, and a raised seeded random
-    target then sizes a whole group into it that the retry later takes back.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return int: Attempts that retry a draw an earlier attempt holds, finished or still owed.
-    """
-    positions = _draw_positions(trials)
-    measured = _measured_draw_positions(trials)
-    named = {trial.user_attrs.get(RERUN_OF_ATTR) for trial in trials}
-    holding = [positions[trial.number] for trial in _finished_trials(trials)]
-    holding += [
-        positions[trial.number]
-        for trial in trials
-        if not trial.state.is_finished()
-        or (
-            _trial_interrupted(trial)
-            and trial.number not in named
-            and positions[trial.number] not in measured
-        )
-    ]
-    return len(holding) - len(set(holding))
-
-
-def _undrawn_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the draws a phase's target owes that hold no position yet.
-
-    :param Phase phase: Current phase, whose search space or target may have grown.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Existing attempts, including reruns.
-    :return int: Unallocated draws, or zero for a phase whose every slot draws.
-    """
-    cells = drawn_cells(phase, retried=_retried_attempts(trials))
-    if cells is None:
-        return 0
-    return max(0, cells - len(set(_draw_positions(trials).values())))
+        :param Phase phase: Phase whose ``n_trials`` is judged.
+        :return set[int]: Measured positions and failures the target leaves alone.
+        """
+        failed = {
+            self.positions[row.number]
+            for row in self.finished
+            if self.positions[row.number] not in self.measured
+            and (self.tries[self.positions[row.number]] > 1 or _trainer_seconds(row) is not None)
+        }
+        if not failed:
+            return self.measured
+        return self.measured | (failed - self.reopened(phase))
 
 
 def _untried_draws(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
@@ -323,12 +304,11 @@ def _untried_draws(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
     :return int: The draws whose trainer never ran to an end, failed or not.
     """
-    finished = _finished_trials(trials)
-    left = phase.n_trials - len(finished)
-    cells = drawn_cells(phase, retried=_retried_attempts(trials))
+    draws = DrawHistory(trials)
+    left = phase.n_trials - len(draws.finished)
+    cells = drawn_cells(phase, retried=draws.retried)
     if cells is not None:
-        positions = _draw_positions(trials)
-        left = min(left, cells - len({positions[trial.number] for trial in finished}))
+        left = min(left, cells - len(draws.tries))
     return max(0, left)
 
 
@@ -337,18 +317,19 @@ def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> i
 
     A finite search space, a fixed configuration and seeded random with ``repeats`` hold a
     bounded number of draws, so ``n_trials`` beyond them counts while a failed draw owes a retry
-    and lapses once every draw is settled (:func:`_settled_draw_positions`). Every other target
+    and lapses once every draw is settled (:meth:`DrawHistory.settled`). Every other target
     is ``n_trials``.
 
     :param Phase phase: Phase whose ``n_trials`` is judged.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
     :return int: Finished trials at which the phase is complete.
     """
+    draws = DrawHistory(trials)
     ceiling = retry_target_ceiling(
         phase,
-        finished=len(_finished_trials(trials)),
-        settled=len(_settled_draw_positions(phase, trials)),
-        retried=_retried_attempts(trials),
+        finished=len(draws.finished),
+        settled=len(draws.settled(phase)),
+        retried=draws.retried,
     )
     return phase.n_trials if ceiling is None else min(phase.n_trials, ceiling)
 

@@ -23,7 +23,7 @@ from phasesweep.engine.fingerprints import (
     refuse_changed_training,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
-from phasesweep.engine.optuna import _trial_target, study_named
+from phasesweep.engine.optuna import DrawHistory, _trial_target, study_named
 from phasesweep.engine.reread import (
     _COMPLETE,
     Adopt,
@@ -280,7 +280,7 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     rereads = failed.whole_run.rereads + failed.whole_run.taken_rereads
     if complete.partial or not rereads or not retries_failures(phase):
         return most + again, adds
-    owed = sum(map(_trainer_finished, _failed_draws(phase, [*kept, *failed.later])))
+    owed = sum(map(_trainer_finished, _failed_draws(phase, DrawHistory([*kept, *failed.later]))))
     spent = len(_finished_trials(read))
     most = max(most, min(phase.n_trials - spent, complete.launches + owed))
     return most + again, max(adds, conditional_retries(phase, spent + most, most))

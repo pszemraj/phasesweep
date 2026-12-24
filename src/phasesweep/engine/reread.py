@@ -66,21 +66,19 @@ from phasesweep.engine.launch_environment import (
     phase_environment,
 )
 from phasesweep.engine.optuna import (
+    DrawHistory,
     TakenFrom,
     _counted_outcome,
     _distribution,
     _draw_positions,
     _launch_target,
     _measured_trial_count,
-    _reopened_draw_positions,
-    _retried_attempts,
     _sampler_seed,
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_count_state,
     _trial_run_state,
     _trial_target,
-    _undrawn_cells,
     taken_from,
     tpe_feasibility,
 )
@@ -624,7 +622,9 @@ def next_slot(
             if source not in launching:
                 return Slot(by_number[source], trial)
     scheduled = [
-        trial for trial in _scheduled_reruns(trials, phase) if trial.number not in launching
+        trial
+        for trial in _scheduled_reruns(DrawHistory(trials), phase)
+        if trial.number not in launching
     ]
     return Slot(scheduled[0]) if scheduled else Slot(None)
 
@@ -842,17 +842,17 @@ def _by_fit(candidates: list[_Candidate], *, by_result: bool) -> list[_Candidate
 
 
 def _still_fitting(
-    phase: Phase, pool: Sequence[_Candidate], trials: Sequence[optuna.trial.FrozenTrial]
+    phase: Phase, pool: Sequence[_Candidate], history: DrawHistory
 ) -> list[_Candidate]:
     """Leave out the old failures of draws that a raised ``n_trials`` tries again: it launches the trials that the text of a stopped phase names.
 
     :param Phase phase: The phase.
     :param Sequence[_Candidate] pool: The kept attempts.
-    :param Sequence[optuna.trial.FrozenTrial] trials: The study's rows.
+    :param DrawHistory history: The study's rows.
     :return list[_Candidate]: The others, with each finished trainer's result that the current settings have yet to read or whose draw holds none.
     """
-    positions, reopened = _draw_positions(trials), _reopened_draw_positions(phase, trials)
-    rows = [row for row in _finished_trials(trials) if positions[row.number] in reopened]
+    reopened = history.reopened(phase)
+    rows = [row for row in history.finished if history.positions[row.number] in reopened]
     draws = {row.number: configuration_id(phase.search_space, row.params) for row in rows}
     read = {draws[row.number] for row in rows if _trainer_seconds(row) is not None}
     return [
@@ -867,7 +867,7 @@ def _still_fitting(
 def _next_kept(
     phase: Phase,
     candidates: Sequence[_Candidate],
-    trials: Sequence[optuna.trial.FrozenTrial],
+    history: DrawHistory,
     held: Collection[str],
     at: int,
 ) -> list[_Candidate]:
@@ -877,7 +877,7 @@ def _next_kept(
 
     :param Phase phase: The phase.
     :param Sequence[_Candidate] candidates: The kept attempts.
-    :param Sequence[optuna.trial.FrozenTrial] trials: The study's rows.
+    :param DrawHistory history: The study's rows.
     :param Collection[str] held: The draws the study holds.
     :param int at: The draw's position.
     :return list[_Candidate]: The attempts of one draw, empty when the sampler has to be asked.
@@ -889,8 +889,8 @@ def _next_kept(
     ]
     axis = repeat_axis(phase.repeats, phase.search_space)
     if axis is not None and draws_whole_groups(phase):
-        opened = {group_key(row.params, axis) for row in trials if axis.key in row.params}
-        cells = drawn_cells(phase, retried=_retried_attempts(trials)) or 0
+        opened = {group_key(row.params, axis) for row in history.trials if axis.key in row.params}
+        cells = drawn_cells(phase, retried=history.retried) or 0
         if len(opened) * len(axis.values) >= cells:
             fresh = [kept for kept in fresh if group_key(kept.owner.trial.params, axis) in opened]
     if not fresh:
@@ -1037,19 +1037,21 @@ def walk(
     launching: set[int] = set()
     while pool or through_target:
         trials = mirror.get_trials(deepcopy=False)
-        candidates = _still_fitting(phase, pool, trials) if replay is None else pool[:1]
+        draws = DrawHistory(trials)
+        candidates = _still_fitting(phase, pool, draws) if replay is None else pool[:1]
         # A group from another search can use only the slots this search leaves free.
         if history and replay is None:
             current = [kept for kept in candidates if _attempt_id(kept.owner.trial) in history]
             if current:
                 candidates = current
-        positions = _draw_positions(trials)
-        left = phase.n_trials - len(_finished_trials(trials)) - len(launching)
+        at = max(draws.positions.values(), default=-1) + 1
+        left = phase.n_trials - len(draws.finished) - len(launching)
+        fresh = _next_kept(phase, candidates, draws, held, at)
         retry = None
         if replay is None and left > 0 and keep_crashes:
             # A retry from another search takes only a trial that the draws to come leave, so that
             # values added since then are tried.
-            undrawn = _undrawn_cells(phase, trials)
+            undrawn = draws.undrawn(phase)
             prior = {
                 configuration_id(phase.search_space, row.params): row
                 for row in standing_repeat_attempts(trials)
@@ -1066,9 +1068,7 @@ def walk(
                     break
             # Kept draws come before kept retries, as they were first tried, and both before a
             # launch, which would end the walk or give a kept retry's slot to a new group.
-            if undrawn and _next_kept(
-                phase, candidates, trials, held, max(positions.values(), default=-1) + 1
-            ):
+            if undrawn and fresh:
                 retry = Slot(None)
         if replay is None:
             slot = next_slot(mirror, experiment, phase, launching)
@@ -1087,10 +1087,9 @@ def walk(
             draw = configuration_id(phase.search_space, slot.rerun.params)
             fits = [kept for kept in candidates if kept.terminal and kept.draw == draw]
         else:
-            at = max(positions.values(), default=-1) + 1
             if cells is not None and at >= cells:
                 return
-            fits = _next_kept(phase, candidates, trials, held, at)
+            fits = fresh
             if not fits and (cells is not None or not draws_adaptively(phase)):
                 # A queued retry can already be counted in launching or be deferred until after
                 # a partial replay.
@@ -1928,7 +1927,7 @@ def launch_batch(
     """
     trials = study.get_trials(deepcopy=False)
     remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-    if undrawn := _undrawn_cells(phase, trials):
+    if undrawn := DrawHistory(trials).undrawn(phase):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
         remaining = min(remaining, waiting + undrawn)
     pool = kept_attempts(experiment, phase, study, others, lending)

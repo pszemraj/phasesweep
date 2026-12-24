@@ -68,8 +68,7 @@ from phasesweep.engine.ledger import (
 )
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.optuna import (
-    _draw_positions,
-    _measured_draw_positions,
+    DrawHistory,
     _trial_count_state,
     _trial_run_state,
     study_named,
@@ -543,21 +542,24 @@ def _read_rows(
                 # Another reading, or the current one under other inherited values.
                 label = "winner under other settings"
             found.keep_selection(ranking, names, label)
-        unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
+        draws = DrawHistory(trials)
+        unmeasured = {trial.number for trial in _scheduled_reruns(draws, None)}
         if study.study_name == addressed:
             scored = {
                 trial.user_attrs.get(ATTEMPT_ID_ATTR)
                 for trial in trials
                 if trial.state == optuna.trial.TrialState.COMPLETE
             }
-        positions, measured = _draw_positions(trials), _measured_draw_positions(trials)
         standing = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
         unreplaced = {
             trial.number
             for trial in trials
             if (
                 trial.number in standing
-                or (_trainer_seconds(trial) is not None and positions[trial.number] not in measured)
+                or (
+                    _trainer_seconds(trial) is not None
+                    and draws.positions[trial.number] not in draws.measured
+                )
             )
             and trial.user_attrs.get(ATTEMPT_ID_ATTR) not in scored
         }

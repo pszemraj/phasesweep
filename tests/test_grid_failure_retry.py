@@ -34,7 +34,7 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
 )
 from phasesweep.engine.optuna import (
-    _measured_draw_positions,
+    DrawHistory,
     _trial_run_state,
     _trial_target,
 )
@@ -192,7 +192,7 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
     if covers:
         trials = phase_trials(shaped(named))
         measured = [trial for trial in trials if trial.state.name == "COMPLETE"]
-        assert len(_measured_draw_positions(trials)) == len(measured)
+        assert len(DrawHistory(trials).measured) == len(measured)
 
 
 @pytest.mark.integration

@@ -5,7 +5,6 @@ from __future__ import annotations
 import itertools
 import logging
 import typing
-from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -39,15 +38,11 @@ from phasesweep.engine.launch_environment import (
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
+    DrawHistory,
     _counted_outcome,
-    _draw_positions,
-    _measured_draw_positions,
-    _retried_attempts,
-    _settled_draw_positions,
     _trial_count_state,
     _trial_run_state,
     _trial_target,
-    _undrawn_cells,
     study_named,
 )
 from phasesweep.engine.paths import _experiment_dir
@@ -749,7 +744,7 @@ def _record_allocation_context(study: optuna.Study, *, generation_id: str) -> No
 
 
 def _scheduled_reruns(
-    trials: Sequence[optuna.trial.FrozenTrial],
+    draws: DrawHistory,
     phase: Phase | None,
     *,
     after_undrawn: bool = False,
@@ -760,32 +755,31 @@ def _scheduled_reruns(
     before a failure's retries, in trial-number order, then retried failures (:func:`_failed_draws`). A failure is retried in its draw position, so under seeded random with
     ``repeats`` the retry takes the failed member's place in its incomplete group.
 
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
+    :param DrawHistory draws: Every trial of one study.
     :param Phase | None phase: Phase whose target may retry a failed trial, or ``None`` for
         interrupted trials only.
     :param bool after_undrawn: Also count the retries of failures, which wait until a finite search has drawn every cell it will.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
+    trials = draws.trials
     sources = _unreplaced_attempts(trials, interrupted=True)
     if sources:
-        positions = _draw_positions(trials)
-        measured = _measured_draw_positions(trials)
-        tried = {positions[trial.number] for trial in _finished_trials(trials)}
+        positions = draws.positions
         sources = sorted(
-            (trial for trial in sources if positions[trial.number] not in measured),
-            key=lambda trial: (positions[trial.number] in tried, trial.number),
+            (trial for trial in sources if positions[trial.number] not in draws.measured),
+            key=lambda trial: (positions[trial.number] in draws.tries, trial.number),
         )
     if phase is None:
         return sources
-    undrawn = _undrawn_cells(phase, trials)
-    cells = drawn_cells(phase, retried=_retried_attempts(trials))
+    undrawn = draws.undrawn(phase)
+    cells = drawn_cells(phase, retried=draws.retried)
     waits = undrawn and not after_undrawn and distinct_trials(phase) is not None
     if waits or cells is None or phase.n_trials <= cells:
         return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
-    finished = len(_finished_trials(trials))
+    finished = len(draws.finished)
     slots = max(0, phase.n_trials - finished - len(sources) - waiting - undrawn)
-    return [*sources, *_failed_draws(phase, trials)[:slots]]
+    return [*sources, *_failed_draws(phase, draws)[:slots]]
 
 
 def _rerun_slots(
@@ -807,7 +801,7 @@ def _rerun_slots(
         for trial in trials
         if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
     ]
-    slots = [*queued, *_scheduled_reruns(trials, phase, after_undrawn=True)]
+    slots = [*queued, *_scheduled_reruns(DrawHistory(trials), phase, after_undrawn=True)]
     if phase is None:
         return slots
     return slots[: max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))]
@@ -847,30 +841,31 @@ def _settled_trial_count(study: optuna.Study) -> int:
     return len(marked | {trial.number for trial in _finished_trials(trials)})
 
 
-def _failed_draws(
-    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
-) -> list[optuna.trial.FrozenTrial]:
+def _failed_draws(phase: Phase, draws: DrawHistory) -> list[optuna.trial.FrozenTrial]:
     """Return each draw position's standing attempt when it failed, the retries a target owes.
 
-    A settled draw (:func:`phasesweep.engine.optuna._settled_draw_positions`) is owed none.
+    A settled draw (:meth:`phasesweep.engine.optuna.DrawHistory.settled`) is owed none.
 
     The draw tried least goes first, so one that always fails cannot take every slot. Among equals a trainer that finished waits for those that did
     not: its result is on disk, where corrected settings read it.
 
     :param Phase phase: Phase whose ``n_trials`` pays for the retries.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :param DrawHistory draws: Every trial of its study.
     :return list[optuna.trial.FrozenTrial]: The failed standing attempts, in retry order.
     """
-    positions = _draw_positions(trials)
-    settled = _settled_draw_positions(phase, trials)
-    tries = Counter(positions[trial.number] for trial in _finished_trials(trials))
+    positions = draws.positions
+    settled = draws.settled(phase)
     return sorted(
         (
             trial
-            for trial in standing_repeat_attempts(trials)
+            for trial in standing_repeat_attempts(draws.trials)
             if _trial_run_state(trial) == "FAIL" and positions[trial.number] not in settled
         ),
-        key=lambda trial: (tries[positions[trial.number]], _trainer_finished(trial), trial.number),
+        key=lambda trial: (
+            draws.tries[positions[trial.number]],
+            _trainer_finished(trial),
+            trial.number,
+        ),
     )
 
 
@@ -953,7 +948,7 @@ def _retrying_target(
 ) -> int:
     """Return the lowest raised ``n_trials`` that launches a trial for each result a phase lacks.
 
-    New draws use up a raise before it opens a failed one again (:func:`phasesweep.engine.optuna._settled_draw_positions`), so a slot for each missing result can be too few.
+    New draws use up a raise before it opens a failed one again (:meth:`phasesweep.engine.optuna.DrawHistory.settled`), so a slot for each missing result can be too few.
 
     :param Phase phase: A phase with a finite number of distinct trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
@@ -962,13 +957,14 @@ def _retrying_target(
     :param int covering: The target with a slot for each missing result (:func:`_covering_target`).
     :return int: The target.
     """
-    missing = covering - len(_finished_trials(trials))
+    draws = DrawHistory(trials)
+    missing = covering - len(draws.finished)
     target = max(covering, _lowest_raise(phase, abort))
     while True:
         raised = phase.model_copy(update={"n_trials": target})
         cells = drawn_cells(raised, retried=0)
         assert cells is not None  # The caller names a finite phase.
-        if cells - len(_settled_draw_positions(raised, trials) | done) >= missing:
+        if cells - len(draws.settled(raised) | done) >= missing:
             return target
         target += 1
 
@@ -1011,7 +1007,7 @@ def _raised_target(
         raises = (phase.model_copy(update={"n_trials": n}) for n in itertools.count(lowest))
         launching = next(raised for raised in raises if _trial_target(raised, trials) > finished)
         return _RaisedTarget(launching.n_trials, 0)
-    measured = _measured_draw_positions(trials)
+    measured = DrawHistory(trials).measured
     covering = _covering_target(phase, trials, measured)
     if covering is not None:
         named = _retrying_target(phase, trials, abort, measured, covering)
@@ -1051,12 +1047,12 @@ def _ending_trials(
     if _tripped_streak(abort) is None:
         return []
     streak = _load_phase_policy_state(study, experiment).streak
-    positions, measured = _draw_positions(trials), _measured_draw_positions(trials)
+    draws = DrawHistory(trials)
     return [
         trial
         for trial in finished
         if trial.number in streak
-        or (_trainer_finished(trial) and positions[trial.number] not in measured)
+        or (_trainer_finished(trial) and draws.positions[trial.number] not in draws.measured)
     ]
 
 
@@ -1131,13 +1127,14 @@ def with_next_launch(
             text = f"{text} {_unread_results(ended)}"
             # Corrected settings read what finished, so a raise is named only for configurations
             # that do not fit the target, and only if it trains no finished one again.
-            positions = _draw_positions(trials)
+            draws = DrawHistory(trials)
+            positions = draws.positions
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
             covering = _covering_target(phase, trials, read) if raised.missing else None
             if covering is not None and covering > phase.n_trials:
                 named = _retrying_target(phase, trials, abort, read, covering)
                 rest = phase.model_copy(update={"n_trials": named})
-                again = [positions[each.number] in read for each in _failed_draws(rest, trials)]
+                again = [positions[each.number] in read for each in _failed_draws(rest, draws)]
                 if again == sorted(again) and _trial_target(rest, trials) == covering:
                     return f"{text} {key}={named} runs the rest."
             if streak is not None:
@@ -1174,7 +1171,7 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
     trials = study.get_trials(deepcopy=False)
-    sources = _scheduled_reruns(trials, phase)
+    sources = _scheduled_reruns(DrawHistory(trials), phase)
     first = len(trials)
     for source in sources:
         study.add_trial(
