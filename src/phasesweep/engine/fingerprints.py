@@ -35,7 +35,7 @@ from phasesweep.engine.state import (
     Winner,
     _recorded_identity,
 )
-from phasesweep.errors import CHANGED_VARIABLES_STEP, FRESH_STUDY, PathFreeStep
+from phasesweep.errors import FRESH_STUDY, PathFreeStep, changed_variables_step
 from phasesweep.evidence.models import WANDB_DESTINATION_ENV, Gate, compile_wandb_query
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
@@ -1307,7 +1307,7 @@ def _mismatch_refusal(
         for path, old, new in _hide_credentials(changes)
     ]
     if {path.partition(".")[0] for path, _old, _new in changes} == {"env"}:
-        step = CHANGED_VARIABLES_STEP
+        step = changed_variables_step()
     else:
         restore = "Restore the recorded value(s)"
         if [(path, new) for path, _old, new in changes] == [("execution.inherit_env", "all")]:

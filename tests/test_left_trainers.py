@@ -134,6 +134,26 @@ def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None
     assert _launches(harness) == 2
 
 
+def test_a_live_trainer_that_saved_nothing_refuses_another_shell(
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The trainer can still save or finish, so under another tracked variable the dry run refuses the study, as the run does."""
+    monkeypatch.setenv("MODE", "a")
+    execution = ExecutionContext(inherit_env=["MODE"])
+    experiment = harness.experiment("killed", _PHASE).model_copy(update={"execution": execution})
+    config = harness.config(experiment)
+    harness.interrupt(config, 0, signal.SIGKILL)
+
+    monkeypatch.setenv("MODE", "b")
+    for dry_run in (True, False):
+        with pytest.raises(StudyFingerprintMismatchError, match='MODE "a" -> "b"'):
+            run_experiment(experiment, dry_run=dry_run)
+
+    monkeypatch.setenv("MODE", "a")
+    _finish_during_the_wait(harness, config, waiting=1)
+    assert _launches(harness) == 2
+
+
 def test_the_last_result_is_read_from_another_shell(
     harness: RerunHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:

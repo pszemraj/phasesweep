@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -45,6 +47,7 @@ from tests.conftest import (
     write_launching_trainer,
     write_trainer,
 )
+from tests.plan_helpers import plan_lines
 from tests.recovery_helpers import runner_once
 
 _AMBIENT = {
@@ -397,6 +400,49 @@ def test_a_corrected_value_continues_a_phase_whose_trainers_failed_under_a_wrong
     assert sorted(trial.params["x"] for trial in measured) == [1, 2, 3]
 
 
+@pytest.mark.parametrize("written", ["", "{}"], ids=["empty-log", "config"])
+def test_a_trainer_stopped_while_it_loads_starts_over_under_a_corrected_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, written: str
+) -> None:
+    """A trainer is killed while it loads a wrong ``DATASET``. If it left no content, the dry run under the corrected value announces a retry in a new directory, and the run trains there. A file with content might be a checkpoint, so both refuse; once the directory that the refusal names is deleted, the retry starts over too."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        f"""
+        (out.parent / "logs").mkdir()
+        (out.parent / "logs" / "started").write_text({written!r})
+        if os.environ["DATASET"] == "wrong":
+            os.kill(os.getpid(), 9)
+        out.write_text(json.dumps({{"loss": 1}}))
+        """,
+    )
+    monkeypatch.setenv("PATH", _REAL_PATH)
+    monkeypatch.setenv("DATASET", "wrong")
+    with pytest.raises(PhaseSweepError, match="has no winner"):
+        run_experiment(_one_cell(tmp_path, trainer, 1))
+    monkeypatch.setenv("DATASET", "right")
+    raised = _one_cell(tmp_path, trainer, 2)
+    if written:
+        for dry_run in (True, False):
+            with pytest.raises(StudyFingerprintMismatchError) as refusal:
+                run_experiment(raised, dry_run=dry_run)
+            text = cli_refusal_text(refusal.value)
+            assert "or start trial 0 over by deleting its directory." in text
+        named = re.search(r"continue what was saved in (\S+)\.\n", text)
+        assert named is not None
+        shutil.rmtree(named[1])
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+
+    run_experiment(raised, dry_run=True)
+
+    announced = "p  would rerun trial 0 in a new directory: trial 0 trained there under another "
+    assert any(line.startswith(announced) for line in plan_lines(caplog))
+    assert run_experiment(raised)["p"].trial_number == 1
+    first, retry = phase_trials(raised, "p")
+    assert first.user_attrs[TRIAL_DIR_ATTR] != retry.user_attrs[TRIAL_DIR_ATTR]
+    assert count_launches(launches) == 2
+
+
 @pytest.mark.parametrize("dataset", ["a", "b"])
 def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dataset: str
@@ -575,13 +621,14 @@ def test_a_skipped_winner_is_compared_through_its_trial_recorded_environment(
 def test_a_killed_trial_whose_retry_ran_holds_no_later_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A trainer is killed under a tracked ``DATASET``, the variable moves to passthrough and the retry finishes. The killed trial has no checkpoint left to continue, so the config can drop the name altogether and train another value."""
+    """A trainer is killed under a tracked ``DATASET``, the variable moves to passthrough and the retry finishes. Nothing continues the killed trial's checkpoint again, so the config can drop the name altogether and train another value."""
     fail = tmp_path / "fail"
     fail.touch()
     trainer, launches = write_launching_trainer(
         tmp_path,
         f"""
         if Path({str(fail)!r}).exists():
+            (out.parent / "checkpoint").write_text("1")
             os.kill(os.getpid(), 9)
         out.write_text(json.dumps({{"loss": 1}}))
         """,

@@ -805,23 +805,27 @@ def _rerun_slots(
     return slots[: max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))]
 
 
-def _pending_rerun_count(study: optuna.Study, phase: Phase, root: Path) -> int:
-    """Count the reruns a phase's next run launches and reports as reruns.
+def _pending_reruns(
+    study: optuna.Study, phase: Phase, root: Path
+) -> list[optuna.trial.FrozenTrial]:
+    """Return the trials a phase's next run launches again and reports as reruns, in launch order.
 
     The slots of trials stopped before launch run as ordinary trials, so they are left out.
 
     :param optuna.Study study: Study holding the trials and grid history.
     :param Phase phase: Phase whose slots :func:`_rerun_slots` gives.
     :param Path root: The artifact root where the tree is now.
-    :return int: Reruns the next run that reaches the phase launches.
+    :return list[optuna.trial.FrozenTrial]: The launched trial that each of its reruns repeats.
     """
     trials = study.get_trials(deepcopy=False)
     by_number = {trial.number: trial for trial in trials}
-    return sum(
-        _rerun_source(by_number, row, root) is not None
-        or (row.state != optuna.trial.TrialState.WAITING and not _stopped_before_launch(row, root))
+    sources = [
+        _rerun_source(by_number, row, root)
+        if row.state == optuna.trial.TrialState.WAITING or _stopped_before_launch(row, root)
+        else row.number
         for row in _rerun_slots(trials, phase)
-    )
+    ]
+    return [by_number[number] for number in sources if number is not None]
 
 
 def _settled_trial_count(study: optuna.Study) -> int:

@@ -69,11 +69,20 @@ class PathFreeStep(str):
 
 
 FRESH_STUDY = "train everything again under a new `experiment` name"
-#: The step where a trainer variable changed. One the config passes through is not compared.
-CHANGED_VARIABLES_STEP = PathFreeStep(
-    "Restore the recorded value(s) to continue this study, pass a variable that cannot change "
-    f"results through `execution.passthrough_env`, or {FRESH_STUDY}."
-)
+
+
+def changed_variables_step(otherwise: str = FRESH_STUDY) -> PathFreeStep:
+    """Offer the ways on when a trainer variable changed. One the config passes through is not compared.
+
+    :param str otherwise: What trains again under the new value, defaults to :data:`FRESH_STUDY`.
+    :return PathFreeStep: The step.
+    """
+    return PathFreeStep(
+        "Restore the recorded value(s) to continue this study, pass a variable that cannot change "
+        f"results through `execution.passthrough_env`, or {otherwise}."
+    )
+
+
 #: The step where the recorded trials differ among themselves, so no one value continues them.
 MIXED_VARIABLES_STEP = PathFreeStep(
     f"Pass a variable that cannot change results through `execution.passthrough_env`, or {FRESH_STUDY}."

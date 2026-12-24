@@ -129,7 +129,7 @@ from phasesweep.engine.study_policy import (
     _abort_decision,
     _load_phase_policy_state,
     _next_consecutive_failures,
-    _pending_rerun_count,
+    _pending_reruns,
     _PhasePolicyState,
     _record_accepted_partial_decision,
     _record_allocation_context,
@@ -1329,7 +1329,7 @@ def _run_phase(
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     remaining = trials_left(study, experiment, phase)
-    reruns = _pending_rerun_count(study, phase, _experiment_dir(experiment))
+    reruns = len(_pending_reruns(study, phase, _experiment_dir(experiment)))
     taken = Counter(source.phase for source in taken_rows(study).values())
     report.info(
         phase_start(

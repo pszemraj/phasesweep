@@ -367,7 +367,10 @@ def test_a_refused_shell_leaves_the_study_as_the_shell_it_names_can_finish_it(
     """The last phase finished a cell under one ``DATA_TAG``, and after a phase was inserted another cell's trainer was killed under a second one, so its retry continues what it trained there. A run over both cells from the first shell is refused without touching any trial, and the shell its message names trains what is missing and publishes that environment's results only."""
     trainer, _ = _sum_trainer(tmp_path)
     trainer.write_text(
-        trainer.read_text().replace("raise SystemExit(3)", "os.kill(os.getpid(), 9)")
+        trainer.read_text().replace(
+            "raise SystemExit(3)",
+            "Path(args.out).with_name('checkpoint').write_text('1'); os.kill(os.getpid(), 9)",
+        )
     )
 
     def chain(middle: bool, ys: tuple[int, ...], n_trials: int) -> Experiment:

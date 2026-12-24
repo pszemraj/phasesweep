@@ -52,7 +52,12 @@ from phasesweep.engine.fingerprints import (
     study_recorded_root,
 )
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
-from phasesweep.engine.launch_environment import _launch_preflight, warn_unset_listed
+from phasesweep.engine.launch_environment import (
+    _launch_preflight,
+    checkpoint_from_elsewhere,
+    same_cohort,
+    warn_unset_listed,
+)
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
 from phasesweep.engine.optuna import (
     _phase_namespace,
@@ -87,7 +92,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
-    _pending_rerun_count,
+    _pending_reruns,
     _reached_study_refusals,
     _validate_study_direction,
     validate_adopted_environment,
@@ -447,7 +452,7 @@ def _preview_recorded(
     running = 0 if study is None else recorded.running.get(study.study_name, 0)
     trials = () if study is None else study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    reruns = 0
+    reruns: list[optuna.trial.FrozenTrial] = []
     target = effective_target(study, experiment, phase)
     remaining = max(0, target - finished)
     resume: _PhaseResume | None = None
@@ -464,7 +469,7 @@ def _preview_recorded(
             recorded_root=study_recorded_root(study),
         ).fingerprint
     if study is not None:
-        reruns = _pending_rerun_count(study, phase, _experiment_dir(experiment))
+        reruns = _pending_reruns(study, phase, _experiment_dir(experiment))
         resumed = _judge_recorded_phase(
             experiment,
             phase,
@@ -649,7 +654,7 @@ def _preview_adoption(
         phase,
         inherited_winners,
         most,
-        min(most, _pending_rerun_count(study, phase, _experiment_dir(experiment))),
+        _pending_reruns(study, phase, _experiment_dir(experiment))[:most],
         own,
         out,
         least=launching if reached and not stops else 0,
@@ -753,7 +758,7 @@ def _preview_launches(
     phase: Phase,
     inherited_winners: dict[str, Winner],
     launches: int,
-    reruns: int,
+    reruns: Sequence[optuna.trial.FrozenTrial],
     finished: int,
     out: PhaseOutlook,
     *,
@@ -768,7 +773,7 @@ def _preview_launches(
     :param Phase phase: Phase that needs the launches.
     :param dict[str, Winner] inherited_winners: Winners that supply the phase's inherited values.
     :param int launches: The most physical launches the re-reads leave, if every launch measures.
-    :param int reruns: Launches that resume or retry an earlier trial.
+    :param Sequence[optuna.trial.FrozenTrial] reruns: The trials that launches resume or retry.
     :param int finished: Trials that already count toward the target, none of them in ``taken``.
     :param PhaseOutlook out: Receives the verdict and the example command.
     :param int least: The fewest launches the re-reads leave, 0 when one of their outcomes stops the
@@ -793,13 +798,20 @@ def _preview_launches(
         )
         winner = _preview_trial_command(experiment, phase, inherited_winners, out)
         return PhasePreview(winner=winner, launches=None, reruns=0)
-    out.verdict = _launch_verdict(launches, reruns, finished, taken)
+    out.verdict = _launch_verdict(launches, len(reruns), finished, taken)
+    environment = _environment_identity(experiment, phase.name)
+    if over := [row for row in reruns if not same_cohort(environment, row)]:
+        numbers = and_list([str(row.number) for row in over])
+        where = f"trial {numbers} in a new directory"
+        if len(over) > 1:
+            where = f"trials {numbers} in new directories"
+        out.notes.append(f"would rerun {where}: {checkpoint_from_elsewhere(environment, over)}")
     if conditional_reruns:
         out.notes.append(
             f"budget allows up to {plural(conditional_reruns, 'additional rerun')} if trials fail"
         )
     winner = _preview_trial_command(experiment, phase, inherited_winners, out)
-    return PhasePreview(winner=winner, launches=launches, reruns=reruns, taken=taken)
+    return PhasePreview(winner=winner, launches=launches, reruns=len(reruns), taken=taken)
 
 
 def _take_clause(taken: Mapping[str, int]) -> str:

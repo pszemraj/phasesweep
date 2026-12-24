@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from stat import S_ISREG
+from stat import S_ISDIR, S_ISREG
 
 import optuna
 
@@ -33,9 +33,11 @@ from phasesweep.engine.state import (
     RETURN_CODE_ATTR,
     TRAINER_ENV_ATTR,
     _failure_reason_starts,
+    _required_trial_dir,
     _trainer_never_started,
     _trainer_seconds,
     _trial_interrupted,
+    _trial_lifecycle,
 )
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
@@ -48,12 +50,15 @@ from phasesweep.engine.trial import (
     unset_listed_sentence,
 )
 from phasesweep.errors import (
-    CHANGED_VARIABLES_STEP,
+    FRESH_STUDY,
     MIXED_VARIABLES_STEP,
     OperatorAction,
+    changed_variables_step,
 )
+from phasesweep.runtime.commands import TRAINER_INPUTS
 from phasesweep.runtime.json import json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
+from phasesweep.runtime.terminal import and_list
 
 log = logging.getLogger(__name__)
 
@@ -235,6 +240,37 @@ def _trainer_failed(trial: optuna.trial.FrozenTrial) -> bool:
     )
 
 
+def _end_recorded(trial: optuna.trial.FrozenTrial, root: Path) -> bool:
+    """Say whether a launched trial's trainer is known to have ended, so that it writes no more files.
+
+    :param optuna.trial.FrozenTrial trial: A trial that launched.
+    :param Path root: The artifact root where the tree is now, which holds the attempt records.
+    :return bool: Whether its attempt record gives an end, as one left running by a killed run does not.
+    """
+    try:
+        lifecycle = _trial_lifecycle(trial, root)
+    except ValueError:
+        return False
+    return lifecycle is not None and lifecycle.state == "exited"
+
+
+def _left_training(trial: optuna.trial.FrozenTrial, root: Path) -> bool:
+    """Say whether a stopped trial's directory may hold training that its retry would continue.
+
+    :param optuna.trial.FrozenTrial trial: A trial that launched and has no result.
+    :param Path root: The artifact root where the tree is now.
+    :return bool: Whether its trainer left a file with content there, or may still write one.
+    """
+    if not _end_recorded(trial, root):
+        return True
+    directory = _required_trial_dir(trial, root)
+    ours = {directory / trainer_input.filename for trainer_input in TRAINER_INPUTS.values()}
+    return any(
+        path not in ours and not S_ISDIR((info := path.lstat()).st_mode) and info.st_size > 0
+        for path in directory.rglob("*")
+    )
+
+
 def _environment_holders(
     trials: Sequence[optuna.trial.FrozenTrial],
     root: Path,
@@ -245,16 +281,17 @@ def _environment_holders(
     """Name the trials that tie a study to a trainer environment: the one rule for what it may join and launch.
 
     A trial whose trainer finished has a result a reading ranks, or can rank once corrected. One
-    that was stopped holds only a launch, since its retry continues its checkpoint. A trial whose
-    trainer never started, or whose retry launched, holds nothing. Nor does one whose trainer
-    failed by itself: it has no result, a missing or wrong variable may be why, and its retry
-    under another environment starts over (:func:`checkpoint_from_elsewhere`).
+    that was stopped holds only a launch, since its retry continues what it saved
+    (:func:`_left_training`). A trial whose trainer never started or saved nothing, or whose
+    retry launched, holds nothing. Nor does one whose trainer failed by itself: it has no result,
+    a missing or wrong variable may be why, and its retry under another environment starts over
+    (:func:`checkpoint_from_elsewhere`).
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the study.
     :param Path root: The artifact root where the tree is now, which holds the attempt records.
     :param Sequence[optuna.trial.FrozenTrial] later: Kept trials the study takes after a launch.
     :param bool launching: Whether the study launches trials, defaults to True.
-    :return list[optuna.trial.FrozenTrial]: The trials with a result, then those stopped while training.
+    :return list[optuna.trial.FrozenTrial]: The trials with a result, then those stopped with training to continue.
     """
     holders = [trial for trial in (*trials, *later) if _trainer_finished(trial)]
     if launching:
@@ -266,6 +303,7 @@ def _environment_holders(
             if not _trainer_finished(trial)
             and not _trainer_failed(trial)
             and not _trainer_never_started(trial, root)
+            and _left_training(trial, root)
         ]
     return holders
 
@@ -351,11 +389,22 @@ def _validate_environment_cohort(
         # Each of these trials recorded an environment that differs, so there is a change to name.
         change = _environment_difference(current, elsewhere)
         assert change is not None
+        otherwise = FRESH_STUDY
+        if all(not _trainer_finished(row) and _end_recorded(row, root) for row in elsewhere):
+            # Only what these left in their directories ties the study to their environment.
+            saved = and_list([str(_required_trial_dir(row, root)) for row in elsewhere])
+            change += f" A rerun would continue what was saved in {saved}."
+            numbers = and_list([str(row.number) for row in elsewhere])
+            otherwise = (
+                f"start trial {numbers} over by deleting its directory"
+                if len(elsewhere) == 1
+                else f"start trials {numbers} over by deleting their directories"
+            )
         raise StudyFingerprintMismatchError(
             f"The recorded trials of phase {phase.name!r} ran under another trainer environment. "
             f"{change}",
             action=OperatorAction.FIX_CONFIG,
-            remediation=CHANGED_VARIABLES_STEP,
+            remediation=changed_variables_step(otherwise),
         )
 
 
