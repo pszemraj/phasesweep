@@ -695,13 +695,13 @@ def test_a_corrected_metric_reads_the_retries_of_a_fixed_script(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("repeated", [False, True])
-def test_a_metric_change_keeps_the_successful_retry(tmp_path: Path, repeated: bool) -> None:
+@pytest.mark.parametrize("search", ["grid", "finite", "continuous"])
+def test_a_metric_change_keeps_the_successful_retry(tmp_path: Path, search: str) -> None:
     """A failed script wrote a plausible second metric. Changing keys keeps its replacement."""
     _, log = write_launching_trainer(
         tmp_path,
         """
-        if args.y == 1 and not saves:
+        if args.y < 1.2 and not saves:
             Path(__file__).with_name("saves").touch()
             out.write_text(json.dumps({"loss2": 99}))
         else:
@@ -709,13 +709,15 @@ def test_a_metric_change_keeps_the_successful_retry(tmp_path: Path, repeated: bo
         """,
     )
     phase = _grid("p", "y", 1, 2)
-    if repeated:
+    if search != "grid":
         phase = _grid("p", "y", 1, 2, seeds=[1, 2], sampler={"type": "random", "seed": 0})
-    total = 4 if repeated else 2
-    assert run_experiment(_experiment(tmp_path, Step([phase], total)))["p"].params == {"y": 2}
+    if search == "continuous":
+        phase["search_space"] = {"y": {"type": "float", "low": 1.0, "high": 2.0}}
+    total = 2 if search == "grid" else 4
+    original = run_experiment(_experiment(tmp_path, Step([phase], total)))["p"]
     phase["n_trials"] = total + 1
     retried = run_experiment(_experiment(tmp_path, Step([phase], 1)))["p"]
-    assert retried.params == {"y": 1}
+    assert retried.metric < original.metric
 
     winner = run_experiment(_experiment(tmp_path, Step([phase], 0, key="loss2")))["p"]
 

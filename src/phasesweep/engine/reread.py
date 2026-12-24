@@ -26,6 +26,7 @@ from phasesweep.config.search import (
     drawn_cells,
     draws_adaptively,
     draws_whole_groups,
+    retries_failures,
     sampler_search_space,
 )
 from phasesweep.engine.attempts import (
@@ -948,6 +949,7 @@ def walk(
     retrying = {kept.draw for kept in pool if not kept.terminal}
     replayed = cells is not None and len(ran) + cells - len(set(ran) - retrying) <= phase.n_trials
     keep_crashes = replayed or draws_whole_groups(phase)
+    by_result = retries_failures(phase)
     launching: set[int] = set()
     while pool:
         trials = mirror.get_trials(deepcopy=False)
@@ -1038,7 +1040,7 @@ def walk(
         # A crash can spend its own trial before a retry. Finished measurements compete for
         # one slot even when the target could hold every attempt.
         if not keep_crashes or fits[0].measured or any(kept.lent for kept in fits):
-            fits = _by_fit(fits, by_result=cells is not None)
+            fits = _by_fit(fits, by_result=by_result)
         match, content = _read_one(fits, read)
         if slot.waiting is not None:
             _settle_waiting(mirror, slot.waiting.number, _FILLED)
