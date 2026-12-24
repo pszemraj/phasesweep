@@ -162,7 +162,7 @@ class PruneEntry:
     scored: int | None = None
     #: Measured files the ledger records for the attempt that finished here.
     recorded: tuple[_SharedMeasurement, ...] = ()
-    #: That attempt's row when it was measured, whose value files are copied.
+    #: The producing row of an attempt measured by any phase, whose value files are copied.
     measured: optuna.trial.FrozenTrial | None = None
     #: Value files a reading of the phase reads: those of every saved config, whose observations
     #: no ledger record names, and those of the JSON gates the attempt passed in recorded studies.
@@ -673,6 +673,15 @@ def _phase_plan(
         complete = [row for row in named if row.state == optuna.trial.TrialState.COMPLETE]
         shown = complete[-1] if complete else named[-1]
         shared = measurements.get(reference, _SharedFiles())
+        # A borrower can measure an attempt that failed the producing phase's gates.
+        measured = next(
+            (
+                row
+                for row in reversed(named)
+                if row.user_attrs.get(ATTEMPT_ID_ATTR) in shared.gate_values
+            ),
+            None,
+        )
         entries.append(
             PruneEntry(
                 path,
@@ -685,7 +694,7 @@ def _phase_plan(
                 recorded=tuple(
                     sorted(shared.measurements, key=lambda item: (item.attempt_id, item.path))
                 ),
-                measured=shown if complete else None,
+                measured=measured,
                 read_values=frozenset(saved_values.union(*shared.gate_values.values())),
             )
         )

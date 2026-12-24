@@ -26,6 +26,7 @@ from tests.conftest import (
     parent_child_experiment,
     phase_trials,
     write_experiment_config,
+    write_launching_trainer,
     write_trainer,
     write_xy_trainer,
 )
@@ -213,6 +214,48 @@ def test_a_corrected_goal_publishes_a_pruned_parent_trial_and_its_child_takes_it
     invoke_cli(["prune", str(config), "--confirm"])
     run_experiment(corrected)
     assert count_launches(launches) == len(trained)
+
+
+def test_prune_keeps_a_gate_file_only_the_borrower_measured(tmp_path: Path) -> None:
+    """A new key in a borrowed trial's JSON file can select it after a retry and prune."""
+    trainer, launches = write_launching_trainer(
+        tmp_path,
+        """
+        if launch > 1:
+            (out.parent / "best.ckpt").touch()
+        out.write_text(json.dumps({"loss": abs(3 - launch)}))
+        (out.parent / "quality.json").write_text(json.dumps({"ok": True, "first": launch == 1}))
+        """,
+    )
+
+    def sweep(target: int, key: str) -> Experiment:
+        """The parent requires a checkpoint and the borrower reads the JSON gate."""
+        return parent_child_experiment(
+            tmp_path,
+            trainer,
+            parent={"n_trials": target, "gates": [{"type": "required_file", "path": "best.ckpt"}]},
+            child={
+                "inherits": [],
+                "n_trials": 3,
+                "search_space": {"x": {"type": "categorical", "choices": [1, 2, 4]}},
+                "gates": [
+                    {"type": "json_equals", "path": "quality.json", "key": key, "value": True}
+                ],
+            },
+        )
+
+    original = sweep(3, "ok")
+    run_experiment(original)
+    taken = _trial_dir_reference(Path(phase_trials(original)[0].user_attrs[TRIAL_DIR_ATTR]))
+    raised = sweep(4, "ok")
+    run_experiment(raised)
+    assert count_launches(launches) == 4
+    config = write_experiment_config(tmp_path / "exp.yaml", raised)
+    invoke_cli(["prune", str(config), "--confirm"])
+    assert not (_experiment_dir(raised) / taken).exists()
+
+    assert run_experiment(sweep(4, "first"))["c"].trial_dir == taken
+    assert count_launches(launches) == 4
 
 
 def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> None:
