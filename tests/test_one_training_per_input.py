@@ -403,6 +403,19 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
         ),
         pytest.param(
             [
+                Step([{**_drawn("random", 3.0, 2), "fixed_overrides": {"z": 1}}], 2),
+                Step(
+                    [
+                        {**_drawn("random", 3.0, 2), "name": "q", "fixed_overrides": {"z": 1}},
+                        {**_drawn("random", 3.0, 2), "fixed_overrides": {"z": 2}},
+                    ],
+                    2,
+                ),
+            ],
+            id="renamed-and-new-fixed-input-under-the-old-name",
+        ),
+        pytest.param(
+            [
                 Step(
                     [_p(1, 2, 3, 4, 5, 6), _part(8, 5, n_jobs=2, allow_no_gpu_isolation=True)],
                     6 + 1,

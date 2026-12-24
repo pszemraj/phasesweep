@@ -27,6 +27,7 @@ from phasesweep.engine.attempts import (
 from phasesweep.engine.fingerprints import (
     _identity_payload,
     _semantic_phase_dump,
+    draw_settings,
     reading_settings,
     recorded_gates,
     recorded_reading,
@@ -122,7 +123,10 @@ def lend(
     :return Lending: The attempts, and what a changed variable or the phase's name in the input leaves out.
     """
     payload = _identity_payload(experiment, phase, inherited)
-    searches = {each.name: _semantic_phase_dump(each)["search_space"] for each in experiment.phases}
+    searches = {
+        each.name: draw_settings(_semantic_phase_dump(each, ranking=False))
+        for each in experiment.phases
+    }
     moved = _moved_here(pool.studies, phase, searches)
     own = {
         attempt.trained.unnamed or attempt.trained.key: attempt.finished
@@ -197,13 +201,13 @@ def lend(
 
 
 def _moved_here(
-    studies: Sequence[optuna.Study], phase: Phase, searches: Mapping[str, JsonValue]
+    studies: Sequence[optuna.Study], phase: Phase, searches: Mapping[str, JsonObject]
 ) -> set[object]:
     """Collect the attempts of the search a phase runs from studies of a name that runs another now, as after a rename.
 
     :param Sequence[optuna.Study] studies: Every study of the experiment.
     :param Phase phase: The phase.
-    :param Mapping[str, JsonValue] searches: The search space of each phase the config names.
+    :param Mapping[str, JsonObject] searches: The draw settings of each phase the config names.
     :return set[object]: The attempt IDs, those the studies kept from an earlier edit included.
     """
     moved: set[object] = set()
@@ -211,8 +215,11 @@ def _moved_here(
         named, record = _study_phase(study.study_name), _recorded_identity(study)
         if named is None or record is None:
             continue
-        searched = json_object(record["payload"]["phase"])["search_space"]
-        if searches.get(named[1]) != searched == searches[phase.name]:
+        searched = draw_settings(json_object(record["payload"]["phase"]))
+        if (
+            searches.get(named[1]) != searched
+            and searched["search_space"] == searches[phase.name]["search_space"]
+        ):
             rows = study.get_trials(deepcopy=False)
             moved.update(row.user_attrs.get(ATTEMPT_ID_ATTR) for row in rows)
     return moved
