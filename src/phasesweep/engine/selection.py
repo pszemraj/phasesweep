@@ -881,11 +881,11 @@ def _no_winner_reason(
 
 
 def _metric_bounds(trials: Sequence[optuna.trial.FrozenTrial], experiment: Experiment) -> str:
-    """Name the metric's bounds and the best value measured, for an empty ranking.
+    """Name the metric's bounds and the best value measured, or what else rules that trial out.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study.
     :param Experiment experiment: Parsed experiment supplying the bounds and the goal.
-    :return str: A parenthesis after a space, or empty when the metric has no bounds.
+    :return str: A parenthesis after a space, or empty when no measured value says which bound.
     """
     metric = experiment.metric
     named = [
@@ -893,17 +893,20 @@ def _metric_bounds(trials: Sequence[optuna.trial.FrozenTrial], experiment: Exper
         for label, value in (("min", metric.min), ("max", metric.max))
         if value is not None
     ]
-    if not named:
-        return ""
     sign = 1.0 if metric.goal == "minimize" else -1.0
     seen = [
-        (sign * value, t.number, value)
+        (sign * value, t.number, t)
         for t in trials
         if t.state == optuna.trial.TrialState.COMPLETE
         and (value := t.value) is not None
         and math.isfinite(value)
     ]
     if not seen:
-        return f" ({', '.join(named)})"
+        return f" ({', '.join(named)})" if named else ""
     _, number, best = min(seen)
-    return f" ({', '.join(named)}; best value {best!r}, trial {number})"
+    assert best.value is not None
+    if (metric.min is None or best.value >= metric.min) and (
+        metric.max is None or best.value <= metric.max
+    ):
+        return f" (best trial {number}: {'; '.join(trial_bound_violations(best, experiment))})"
+    return f" ({', '.join(named)}; best value {best.value!r}, trial {number})"

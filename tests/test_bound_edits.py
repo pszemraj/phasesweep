@@ -16,6 +16,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, Repeats, Sampler
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     PhaseAbortRefusedError,
     PhaseTrialsInfeasibleError,
     ResumeSelectionChangedError,
@@ -358,3 +359,14 @@ def test_a_removed_constraint_counts_no_changed_outcomes(
 
     (line,) = (each for each in caplog.messages if "re-read 3 finished trials" in each)
     assert "changed outcome" not in line
+
+
+@pytest.mark.integration
+def test_a_phase_whose_best_trial_only_breaks_a_constraint_names_that_constraint(
+    tmp_path: Path,
+) -> None:
+    """The best value is inside the metric bound, so naming that bound would send the reader to the wrong one."""
+    with pytest.raises(NoFeasibleTrialError) as refused:
+        run_experiment(_experiment(tmp_path, memory_max=5, limit=4, max=2.0))
+
+    assert "(best trial 1: constraint 'memory'=30.0 > max=5.0)" in str(refused.value)
