@@ -708,12 +708,15 @@ def replay_addresses(
     experiment: Experiment,
     every: Mapping[str, Sequence[optuna.Study]],
     latest: Mapping[str, JsonObject],
+    *,
+    skipped: Mapping[str, Winner] = MappingProxyType({}),
 ) -> StudyAddresses:
     """Resolve the study each phase addresses when its parents can already replay.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
     :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
+    :param Mapping[str, Winner] skipped: Verified winners carried by a run from a later phase.
     :return StudyAddresses: Addresses and the known and pending parent selections behind them.
     """
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
@@ -722,6 +725,9 @@ def replay_addresses(
     unresolved: dict[str, tuple[str, ...]] = {}
     missing: dict[str, set[str]] = {}
     for phase in experiment.phases:
+        if phase.name in skipped:
+            winners[phase.name] = skipped[phase.name]
+            continue
         inherited_winners = {parent: winners[parent] for parent in phase.inherits}
         stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
         missing_values = {

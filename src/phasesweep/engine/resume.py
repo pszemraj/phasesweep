@@ -351,7 +351,7 @@ def _preflight_resume(
     run_deadline: float | None,
     studies: Mapping[str, Sequence[optuna.Study]],
 ) -> dict[str, Winner]:
-    """Check skipped winners and the studies they address without writing the ledger.
+    """Check skipped winners and the studies already addressed without writing the ledger.
 
     :param Experiment experiment: Requested experiment, including phases whose parents are skipped.
     :param str | None from_phase: Optional resume point identifying the first
@@ -360,12 +360,21 @@ def _preflight_resume(
     :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study by phase name.
     :raises StudyFingerprintMismatchError: The reached study's stored
         fingerprint does not match the current config.
+    :raises TrialTargetRefusedError: A reached study already requires a higher target.
     :return dict[str, Winner]: The skipped phases' winners.
     """
+    from phasesweep.engine.preview import replay_addresses
+
     winners = _preflight_skipped_winners(
         experiment, from_phase=from_phase, run_deadline=run_deadline, studies=studies
     )
-    _verify_reached_identities(experiment, studies, from_phase=from_phase, winners=winners)
+    # A settled parent fixes its child's study even when this run starts at the parent.
+    # A parent still choosing a winner cannot justify stopping the child's trainer.
+    replay = replay_addresses(experiment, studies, {}, skipped=winners)
+    known = {name: winner for name, winner in replay.winners.items() if winner.trial_number >= 0}
+    reached = _verify_reached_identities(experiment, studies, from_phase=from_phase, winners=known)
+    for phase, study in reached:
+        _validate_trial_target(study, phase, experiment)
     return winners
 
 

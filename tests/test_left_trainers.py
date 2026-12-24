@@ -17,6 +17,7 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
+    TrialTargetRefusedError,
 )
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _experiment_dir
@@ -141,6 +142,30 @@ def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None
     assert _trial_run_state(phase_trials(experiment)[1]) == "RUNNING"
     _finish_during_the_wait(harness, config, waiting=1)
     assert _launches(harness) == 2
+
+
+def test_a_refused_child_target_leaves_its_trainer_running(harness: RerunHarness) -> None:
+    """A settled parent identifies the child's study before recovery can stop its trainer."""
+    parent = _PHASE.model_copy(update={"n_trials": 1})
+    child = Phase(
+        name="q",
+        inherits=["p"],
+        n_trials=3,
+        gpu_policy="none",
+        sampler=_PHASE.sampler,
+        search_space={"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
+    )
+    experiment = harness.experiment("killed", parent).model_copy(update={"phases": [parent, child]})
+    config = harness.config(experiment)
+    harness.interrupt(config, 2, signal.SIGKILL)
+
+    lowered = child.model_copy(update={"n_trials": 1})
+    with pytest.raises(TrialTargetRefusedError, match="Phase 'q' already has 2 finished trials"):
+        run_experiment(experiment.model_copy(update={"phases": [parent, lowered]}))
+
+    assert _trial_run_state(phase_trials(experiment, "q")[2]) == "RUNNING"
+    _finish_during_the_wait(harness, config, waiting=1)
+    assert _launches(harness) == 4
 
 
 @pytest.mark.parametrize("from_phase", [None, "q"], ids=["changed-seed", "missing-winner"])
