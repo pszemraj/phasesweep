@@ -95,6 +95,7 @@ from phasesweep.engine.selection import accepted_partial, has_partial_result
 from phasesweep.engine.state import (
     _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
+    CONSTRAINT_PREFIX,
     FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
     OBJECTIVE_PROVENANCE_ATTR,
@@ -1384,7 +1385,9 @@ class Adoption:
     #: Numbers of the rows taken from an inherited parent's winner, which no other count includes.
     taken: list[int] = field(default_factory=list)
     rereads: int = 0
-    changed: int = 0
+    #: Re-read trials whose outcome changed, or ``None`` when one was read under a constraint the
+    #: config no longer has: no study records its bound, so whether it rejected the trial is unknown.
+    changed: int | None = 0
     #: Finished trainers whose recorded results stand (:attr:`_Candidate.recorded`).
     carried: int = 0
     failures: int = 0
@@ -1432,10 +1435,17 @@ class Adoption:
                     "constraints": [each for each in experiment.constraints if each.name in read]
                 }
             )
-            self.changed += (_trial_count_state(step.row, experiment), step.row.value) != (
-                _trial_count_state(producer, earlier),
-                producer.value,
-            )
+            if any(
+                key.startswith(CONSTRAINT_PREFIX) and value is not None
+                for key, value in producer.user_attrs.items()
+                if key.removeprefix(CONSTRAINT_PREFIX) not in read
+            ):
+                self.changed = None
+            if self.changed is not None:
+                self.changed += (_trial_count_state(step.row, experiment), step.row.value) != (
+                    _trial_count_state(producer, earlier),
+                    producer.value,
+                )
         elif candidate.measured:
             self.carried += 1
             reading = candidate.recorded and recorded_reading(candidate.recorded[0])
@@ -1522,7 +1532,7 @@ class Adoption:
         parts = []
         if self.rereads:
             # The count compares with the launching study's outcomes, which a later reading replaced.
-            counted = not planned and len(self._earlier()) == 1
+            counted = not planned and self.changed is not None and len(self._earlier()) == 1
             notes = [f"{self.changed} changed outcome"] if counted else []
             could = "cannot" if planned else "could not"
             for count, verb, names, tail in (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import warnings
 from pathlib import Path
 from typing import Literal
@@ -286,3 +287,17 @@ def test_tpe_ranks_trials_outside_the_bounds_behind_every_trial_inside(tmp_path:
             mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
             draws.append(_suggest_all(mirror.ask(), phase))
     assert draws[0] == draws[1]
+
+
+@pytest.mark.integration
+def test_a_removed_constraint_counts_no_changed_outcomes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its bound is recorded nowhere, so the re-read cannot tell which trials it had rejected."""
+    run_experiment(_experiment(tmp_path, memory_max=15))
+    caplog.set_level(logging.INFO)
+
+    assert run_experiment(_experiment(tmp_path))["p"].metric == 0.3
+
+    (line,) = (each for each in caplog.messages if "re-read 3 finished trials" in each)
+    assert "changed outcome" not in line
