@@ -1197,7 +1197,7 @@ def _verify_reached_identities(
     *,
     from_phase: str | None,
     winners: Mapping[str, Winner],
-) -> list[tuple[Phase, optuna.Study]]:
+) -> list[tuple[Phase, optuna.Study | None]]:
     """Check every training identity that does not depend on a result still to come.
 
     :param Experiment experiment: The requested run.
@@ -1205,7 +1205,7 @@ def _verify_reached_identities(
     :param str | None from_phase: First phase the run executes, if specified.
     :param Mapping[str, Winner] winners: Already verified skipped winners.
     :raises StudyFingerprintMismatchError: A phase cannot continue under its new config.
-    :return list[tuple[Phase, optuna.Study]]: Reached phases with an existing addressed study.
+    :return list[tuple[Phase, optuna.Study | None]]: Reached phases with recorded work and their addressed study, if open.
     """
     reached = []
     for _, phase in experiment.phases_from(from_phase):
@@ -1219,6 +1219,7 @@ def _verify_reached_identities(
             refuse_changed_training(experiment, phase, inherited, found)
         if study is not None:
             _verify_recorded_identity(study, experiment, phase)
+        if found:
             reached.append((phase, study))
     return reached
 
@@ -1246,6 +1247,8 @@ def _reached_study_refusals(
     :param Mapping[str, Winner] | None winners: Known parents before recovery, if resolved.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
+    from phasesweep.engine.cleanup import left_trials
+    from phasesweep.engine.ledger import open_preview_study
     from phasesweep.engine.reread import reusable_studies
     from phasesweep.engine.selection import trials_left
     from phasesweep.engine.taking import lend
@@ -1262,17 +1265,22 @@ def _reached_study_refusals(
         try:
             found = siblings[phase.name]
             inherited = _inherited_override_payload(phase, winners or {})
+            if study is None:
+                if winners is None:
+                    continue
+                # An edit can open a new address for an existing phase. Before recovery
+                # can stop a trainer, project that phase's launches from its kept work.
+                study = open_preview_study(
+                    experiment, phase, study_name=phase_study_name(experiment, phase, inherited)
+                )
             environment = reusable_studies(experiment, phase, inherited, study, found).environment
             lending = lend(experiment, phase, inherited, pool, environment)
             plan = _validate_recorded_adoption_target(
                 experiment, phase, inherited, study, found, lending
             )
             judged = study if plan is None else plan.failed
-            # Before recovery, a RUNNING trial can still fill its slot without a launch.
-            running = sum(
-                len(sibling.get_trials(deepcopy=False, states=(optuna.trial.TrialState.RUNNING,)))
-                for sibling in siblings[phase.name]
-            )
+            # Only a surviving draw the edited phase can use can displace a launch.
+            running = left_trials(experiment, phase, found).wanted if winners is not None else 0
             needs_new_trials = trials_left(judged, experiment, phase) > running and (
                 plan is None or plan.least_launches > running
             )

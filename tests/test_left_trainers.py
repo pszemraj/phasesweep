@@ -14,6 +14,7 @@ from phasesweep.config.models import ExecutionContext, Phase
 from phasesweep.config.search import FloatParam, Sampler
 from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.errors import (
+    LaunchEnvironmentError,
     PhaseTimeoutError,
     ReplayWithoutFeasibleTrialError,
     ResumeWinnerMissingError,
@@ -258,9 +259,9 @@ def test_a_refused_chain_leaves_its_child_trainer_running(
     assert _launches(harness) == 4
 
 
-@pytest.mark.parametrize("from_phase", [None, "q"], ids=["changed-seed", "missing-winner"])
+@pytest.mark.parametrize("refusal", ["changed-seed", "missing-winner", "missing-program"])
 def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
-    harness: RerunHarness, from_phase: str | None
+    harness: RerunHarness, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
     """An excluded trainer still finishes its original attempt after an incompatible edit is refused."""
     experiment = harness.experiment("killed", _PHASE).model_copy(
@@ -273,8 +274,12 @@ def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
     assert isinstance(rate, float) and rate > 1.1e-5
     space = {"optimizer.lr": FloatParam(type="float", low=1e-5, high=1.1e-5, log=True)}
     narrowed = _PHASE.model_copy(update={"search_space": space})
-    error: type[ResumeWinnerMissingError | StudyFingerprintMismatchError]
-    if from_phase is None:
+    error: type[ResumeWinnerMissingError | StudyFingerprintMismatchError | LaunchEnvironmentError]
+    from_phase = "q" if refusal == "missing-winner" else None
+    if refusal == "missing-program":
+        edited = experiment.model_copy(update={"phases": [narrowed]})
+        error, match = LaunchEnvironmentError, "is not on the trainer's PATH"
+    elif from_phase is None:
         edited = experiment.model_copy(update={"phases": [narrowed], "trainer_config": {"seed": 2}})
         error, match = StudyFingerprintMismatchError, r"trainer_config\.seed"
     else:
@@ -289,7 +294,9 @@ def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
         edited = experiment.model_copy(update={"phases": [narrowed, child]})
         error, match = ResumeWinnerMissingError, "Skipped phase 'p' has no published winner"
 
-    with pytest.raises(error, match=match):
+    with monkeypatch.context() as shell, pytest.raises(error, match=match):
+        if refusal == "missing-program":
+            shell.setenv("PATH", str(harness.gate))
         run_experiment(
             edited.model_copy(update={"timeout_seconds_per_run": 5.0}), from_phase=from_phase
         )
@@ -336,6 +343,20 @@ def test_the_last_result_is_read_from_another_shell(
     monkeypatch.setenv("MODE", "b")
     _finish_during_the_wait(harness, config, waiting=1)
 
+    assert _launches(harness) == 2
+
+
+def test_a_wider_search_does_not_wait_past_its_lower_target(harness: RerunHarness) -> None:
+    """The earlier finished draw can fill the new target before the live trial ends."""
+    experiment = harness.experiment("killed", _PHASE)
+    harness.interrupt(harness.config(experiment), 1, signal.SIGKILL)
+    first = phase_trials(experiment)[0]
+    space = {"optimizer.lr": FloatParam(type="float", low=1e-5, high=1.0, log=True)}
+    edited = _PHASE.model_copy(update={"search_space": space, "n_trials": 1})
+    result = run_experiment(
+        experiment.model_copy(update={"phases": [edited], "timeout_seconds_per_run": 5.0})
+    )
+    assert result["p"].attempt_id == first.user_attrs[ATTEMPT_ID_ATTR]
     assert _launches(harness) == 2
 
 

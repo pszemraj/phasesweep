@@ -489,14 +489,21 @@ def _awaited(
                 ended += 1
             else:
                 training.append(trial)
-    # A lowered target can have none left. A study from before an edit to the search counts nothing:
-    # another one takes its trials.
     slots = len(training)
     record = _recorded_identity(study)
-    if record is not None and study.study_name == phase_study_name(
-        experiment, phase, _recorded_inheritance(record)
-    ):
-        slots = max(0, trials_left(study, experiment, phase) - ended)
+    if training and record is not None:
+        inherited = _recorded_inheritance(record)
+        name = phase_study_name(experiment, phase, inherited)
+        if study.study_name == name:
+            slots = max(0, trials_left(study, experiment, phase) - ended)
+        else:
+            # The new study can already be full even if this study was interrupted.
+            # Leave room for every launch that a changed reading might still need.
+            from phasesweep.engine.adoption_plan import plan_adoption
+
+            plan = plan_adoption(experiment, phase, inherited, None, (study,), study_name=name)
+            remaining = phase.n_trials if plan is None else sum(plan.most_launches)
+            slots = max(0, remaining - ended)
     return training, ended, slots
 
 
