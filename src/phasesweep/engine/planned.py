@@ -18,6 +18,7 @@ from phasesweep.config.search import (
     distinct_trials,
     draws_adaptively,
     grid_search_space,
+    inherited_start,
     sampler_search_space,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan
@@ -97,8 +98,26 @@ class PlannedTrainings:
             environment,
             first=winning_attempts(winners.values()),
         )
-        if not (self.marks or self.chosen) or distinct_trials(phase) is None:
+        if distinct_trials(phase) is None:
             return lending, 0
+        open_draws: set[str] = set()
+        if (
+            not draws_whole_space(phase)
+            and phase.sampler.type != "grid"
+            and phase.sampler.seed is None
+        ):
+            start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
+            first_draw = None if start is None else configuration_id(phase.search_space, start)
+            certain = []
+            for each in lending.attempts:
+                draw = configuration_id(phase.search_space, json_object(each.owner.trial.params))
+                if each.unasked or draw == first_draw:
+                    certain.append(each)
+                else:
+                    open_draws.add(_digest(each.owner.trial.params))
+            lending = lending._replace(attempts=certain)
+        if not (self.marks or self.chosen):
+            return lending, len(open_draws)
         if not draws_whole_space(phase) and self._open_start(experiment, phase, inherited):
             # Which configurations the search draws depends on the one it starts from.
             lending = lending._replace(attempts=())
@@ -110,7 +129,7 @@ class PlannedTrainings:
             and attempt.finished
             and (params := drawn_params(payload, phase, attempt.trained)) is not None
         }
-        settled: set[str] = set()
+        settled = open_draws - filled
         unsettled = 0
         for attempt in (*trained, *self.chosen):
             if (

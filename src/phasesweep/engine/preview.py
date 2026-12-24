@@ -817,7 +817,13 @@ def _preview_launches(
     """
     if least < launches or open_takes:
         most = plural(launches + conditional_reruns, "trial")
-        searches = open_draws or (draws_adaptively(phase) and not draws_whole_space(phase))
+        searches = open_draws or (
+            not draws_whole_space(phase)
+            and (
+                draws_adaptively(phase)
+                or (phase.sampler.type == "random" and phase.sampler.seed is None)
+            )
+        )
         chosen = "the values its sampler draws" if searches else "the trials earlier phases finish"
         reasons = [
             *(["the re-read results"] if least < launches and not open_draws else []),

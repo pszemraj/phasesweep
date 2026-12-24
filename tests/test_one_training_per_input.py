@@ -513,6 +513,39 @@ def test_a_seeded_preview_draws_after_the_trials_a_search_edit_keeps(
 
 
 @pytest.mark.integration
+def test_an_unseeded_preview_leaves_partial_search_takes_open(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The seed sampled by a dry run cannot determine which trials the next run takes."""
+    caplog.set_level(logging.INFO)
+    seed = 1
+    monkeypatch.setattr(optuna_ops, "getrandbits", lambda _: seed)
+    search = {
+        "name": "q",
+        "n_trials": 1,
+        "sampler": {"type": "random"},
+        "search_space": {"x": {"type": "int", "low": 1, "high": 2}},
+    }
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        trainer=_trainer(tmp_path),
+        trainer_config=_BASE,
+        metric=json_key_metric("loss"),
+        phases=[Phase.model_validate({"gpu_policy": "none", **phase}) for phase in (_p(1), search)],
+    )
+
+    assert _counted(experiment, caplog) == (1, 2)
+    assert "q  would launch 0 to 1 trial, depending on the values its sampler draws" in plan_lines(
+        caplog
+    )
+    assert not _launched(tmp_path)
+    seed = 0
+    winners = run_experiment(experiment)
+    assert winners["q"].params == {"x": 2}
+    assert len(_launched(tmp_path)) == 2
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["tpe", "cmaes", "random"])
 def test_a_search_of_part_of_its_values_takes_those_another_phase_trained(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str
