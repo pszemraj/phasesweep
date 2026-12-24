@@ -1911,6 +1911,7 @@ def launch_batch(
         _suggest_all(trial, phase)
         if configuration_id(phase.search_space, trial.params) in held:
             return max(1, launches)
-        position = _draw_positions(mirror.get_trials(deepcopy=False))[trial.number]
-        sampler.settle(position, trial.params)
+        if phase.sampler.type == "tpe":
+            position = _draw_positions(mirror.get_trials(deepcopy=False))[trial.number]
+            sampler.settle(position, trial.params)
     return min(phase.n_jobs, remaining)

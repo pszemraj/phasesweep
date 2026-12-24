@@ -653,7 +653,7 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
     def settle(self, position: int, params: JsonObject) -> None:
         """Fix a draw to come, so that parallel workers launch the params a mirror of the study drew for it.
 
-        A worker draws while the trials beside it have yet to record their params, which TPE then cannot see.
+        A worker draws while the trials beside it have yet to record their params, which TPE then cannot see. CMA-ES must draw for itself: it looks only at finished trials and records its generation as it draws.
 
         :param int position: The draw's position.
         :param JsonObject params: Its params.

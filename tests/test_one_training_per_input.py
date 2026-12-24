@@ -840,6 +840,23 @@ def test_a_parallel_tpe_trains_nothing_another_phase_finished(tmp_path: Path) ->
 
 
 @pytest.mark.integration
+def test_cmaes_searches_beside_a_finished_phase_as_it_does_alone(tmp_path: Path) -> None:
+    """The phase may still draw what the grid trained, and its draws follow its own results all the same."""
+    space: JsonObject = {key: {"type": "int", "low": 0, "high": 20} for key in ("x", "y")}
+    search: JsonObject = {**_drawn("cmaes", 0.0, 12), "name": "q", "search_space": space}
+    drawn = []
+    for place, phases in (("alone", [search]), ("beside", [_p(0, 20), search])):
+        root = tmp_path / place
+        root.mkdir()
+        _trainer(root)
+        experiment = _experiment(root, Step(phases, 0))
+        run_experiment(experiment)
+        drawn.append([row.params for row in phase_trials(experiment, "q")])
+
+    assert drawn[0] == drawn[1]
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("repeated", [False, True])
 def test_a_kept_draw_takes_another_phases_measurement_after_a_crash(
     tmp_path: Path, repeated: bool
