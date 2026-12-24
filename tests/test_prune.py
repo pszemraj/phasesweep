@@ -384,8 +384,8 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
 
     Kept: the current winner, a directory a winner record of another generation names, a
     RUNNING row, an interrupted row owed a rerun, an interrupted row a queued rerun continues,
-    an unreplaced failure, a loser a sibling reading study holds as a failure, a symlink and a
-    directory no row names. Deleted: a finished loser, and a failure whose rerun finished. In a
+    an unreplaced failure, a symlink and a directory no row names. Deleted: a finished loser, also
+    one that another reading's study holds as a failure, and a failure whose rerun finished. In a
     repeats phase, both members of the leading group and of a group a failed member leaves
     incomplete are kept, and both of a complete losing group are deleted.
     """
@@ -446,6 +446,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     kept = {entry.path.name: entry.kept for entry in plan.entries}
     assert {name for name, reason in kept.items() if reason is None} == {
         _directory(loser).name,
+        _directory(sibling_failed).name,
         _directory(retried).name,
     }
     # The row for the failed trial's directory reports the rerun that finished there.
@@ -457,9 +458,6 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     assert kept[_directory(owed).name] == "INTERRUPTED: its rerun continues here"
     assert kept[_directory(queued_source).name] == "WAITING: a queued rerun continues it"
     assert kept[_directory(failed).name] == "FAIL: a retry or a corrected reading continues there"
-    assert kept[_directory(sibling_failed).name] == (
-        "FAIL: a retry or a corrected reading continues there"
-    )
     assert kept["trial_00098__orphan"] == "no trial in the ledger names it"
     assert kept["trial_00099__link"] == "a symlink, which prune never deletes"
 

@@ -85,7 +85,7 @@ Prune keeps a directory while any study still needs it:
 
 - **Winners,** saved and current, and the members of incomplete repeat groups.
 - **Trials outside the bounds, in every phase, while the bounds may be withholding a phase's winner,** at its target or stopped by its failure limit. The bounds are the experiment's, so a corrected one judges the trials of its parents again too. Once every phase has a winner they are deleted like other losers, except in a repeat group that still lacks a result.
-- **Work that could resume.**
+- **Work that could resume,** such as an interrupted trial or a failed one that no current score replaces.
 - **A parent's trial that a child phase reuses,** while the child selects it. The keep row gives the parent's own reason when it has one, such as `current winner`, and otherwise starts with `for phase <child>:`.
 - **Every trial of a phase you omit from the config,** including directories it took from a parent before an interruption. Include the phase when pruning so that PhaseSweep can tell which it can release.
 - **What kept links and artifact gates reach.** [Links and artifact gates](invariants.md#37-a-finished-trials-value-outlives-its-directory-only-a-winner-needs-one) can protect more directories even if the reading never published. Prune also checks the links inside a trial directory that moved behind a symlink.

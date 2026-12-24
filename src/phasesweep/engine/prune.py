@@ -337,10 +337,11 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
     :param optuna.trial.FrozenTrial trial: A row of a study of the phase.
     :param bool unmeasured: Whether it is interrupted and no finished row measured its draw
         (:func:`phasesweep.engine.study_policy._scheduled_reruns`), so its rerun uses that directory.
-    :param bool unreplaced: Whether no rerun names it. Such a failure is continued in place by a
-        raised target's or a sibling reading's retry, or read there again by a corrected reading
-        setting; a replaced one never is, since only a cell's latest failure is retried and its
-        retry continues in the same directory.
+    :param bool unreplaced: Whether no rerun names it and the study the next run reads has no score
+        for its attempt. Such a failure is continued in place by a raised target's or a sibling
+        reading's retry, or read there again by a corrected reading setting; a replaced one never
+        is, since only a cell's latest failure is retried and its retry continues in the same
+        directory, and a scored one has been read by the corrected settings already.
     :return str | None: The reason its directory is kept, or ``None`` when the row is finished.
     """
     state = _trial_run_state(trial)
@@ -495,6 +496,7 @@ def _read_rows(
             reducer = None if saved_phase.repeats is None else saved_phase.repeats.reduce
             siblings.setdefault(settings, {})[json_text((bounds, reducer))] = config
     readings = [recorded_reading(study) for study in studies]
+    scored: set[object] = set()
     # The first reason recorded for a directory stands, so the study the next run reads speaks first.
     for study, settled, reading in sorted(
         zip(studies, recovered, readings, strict=True),
@@ -545,7 +547,17 @@ def _read_rows(
                 label = "winner under other settings"
             found.keep_selection(ranking, names, label)
         unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
-        unreplaced = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
+        if study.study_name == addressed:
+            scored = {
+                trial.user_attrs.get(ATTEMPT_ID_ATTR)
+                for trial in trials
+                if trial.state == optuna.trial.TrialState.COMPLETE
+            }
+        unreplaced = {
+            trial.number
+            for trial in _unreplaced_attempts(trials, interrupted=False)
+            if trial.user_attrs.get(ATTEMPT_ID_ATTR) not in scored
+        }
         for trial in trials:
             reason = _owed_work(trial, trial.number in unmeasured, trial.number in unreplaced)
             if reason is None:
