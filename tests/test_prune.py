@@ -348,6 +348,25 @@ def _added(
     return study.get_trials(deepcopy=False)[-1]
 
 
+def _plan_with_sibling(
+    experiment: Experiment, current: optuna.Study, sibling: optuna.Study
+) -> prune_ops.PhasePrune:
+    """Plan the phase with one addressed study and one other reading of its trials."""
+    phase = experiment.phases[0]
+    both = [current, sibling]
+    rows = prune_ops._read_rows(experiment, phase, both, both, [], addressed=current.study_name)
+    winners = prune_ops._recorded_winner_directories(experiment, [])
+    return prune_ops._phase_plan(
+        experiment,
+        phase,
+        prune_ops._shared_measurements(both),
+        rows,
+        prune_ops._kept_directories({phase.name: rows}, winners),
+        set(),
+        [],
+    )
+
+
 def test_only_the_study_the_next_run_reads_names_the_current_winner(tmp_path: Path) -> None:
     """A phase whose inherited value changed holds two studies of the current reading.
 
@@ -363,19 +382,7 @@ def test_only_the_study_the_next_run_reads_names_the_current_winner(tmp_path: Pa
     earlier = optuna.create_study(study_name="t::p::earlier", direction="minimize")
     earlier.add_trial(loser)
 
-    plan = prune_ops._phase_plan(
-        experiment,
-        experiment.phases[0],
-        prune_ops._shared_measurements(both := [current, earlier]),
-        {
-            "p": prune_ops._read_rows(
-                experiment, experiment.phases[0], both, both, [], addressed="t::p::current"
-            )
-        },
-        prune_ops._recorded_winner_directories(experiment, []),
-        set(),
-        [],
-    )
+    plan = _plan_with_sibling(experiment, current, earlier)
 
     kept = {entry.path.name: entry.kept for entry in plan.entries}
     assert kept[_directory(real[winner]).name] == "current winner"
@@ -432,19 +439,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     record.parent.mkdir(parents=True)
     record.write_text(json.dumps({"trial_dir": f"p/{_directory(recorded_winner).name}"}))
 
-    plan = prune_ops._phase_plan(
-        experiment,
-        experiment.phases[0],
-        prune_ops._shared_measurements(both := [study, sibling]),
-        {
-            "p": prune_ops._read_rows(
-                experiment, experiment.phases[0], both, both, [], addressed=study.study_name
-            )
-        },
-        prune_ops._recorded_winner_directories(experiment, []),
-        set(),
-        [],
-    )
+    plan = _plan_with_sibling(experiment, study, sibling)
 
     kept = {entry.path.name: entry.kept for entry in plan.entries}
     assert {name for name, reason in kept.items() if reason is None} == {

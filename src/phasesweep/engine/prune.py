@@ -575,13 +575,14 @@ def _read_rows(
     return found
 
 
-def _kept_directories(rows: Mapping[str, _PhaseRows]) -> dict[str, str]:
+def _kept_directories(rows: Mapping[str, _PhaseRows], winners: Mapping[str, str]) -> dict[str, str]:
     """Merge every phase's reasons to keep a directory, wherever the directory lives.
 
     A directory's own phase's reason stands; a reason from another phase says which phase
     has taken or can still take the trial.
 
     :param Mapping[str, _PhaseRows] rows: What each phase's rows say, by phase name.
+    :param Mapping[str, str] winners: Generation naming each winning directory, used when no row protects it.
     :return dict[str, str]: Why each directory is kept, by ``<phase>/<name>`` reference.
     """
     kept: dict[str, str] = {}
@@ -591,6 +592,8 @@ def _kept_directories(rows: Mapping[str, _PhaseRows]) -> dict[str, str]:
                 kept[reference] = reason
             else:
                 kept.setdefault(reference, f"for phase {holder}: {reason}")
+    for reference, generation in winners.items():
+        kept.setdefault(reference, f"winner in generation {generation}")
     return kept
 
 
@@ -617,8 +620,8 @@ def _phase_plan(
     experiment: Experiment,
     phase: Phase,
     measurements: Mapping[str, _SharedFiles],
-    rows: Mapping[str, _PhaseRows],
-    winners: Mapping[str, str],
+    found: _PhaseRows,
+    kept_for: Mapping[str, str],
     kept_links: set[Path],
     configs: Sequence[Experiment],
 ) -> PhasePrune:
@@ -627,16 +630,13 @@ def _phase_plan(
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param Mapping[str, _SharedFiles] measurements: What every phase read from each directory.
-    :param Mapping[str, _PhaseRows] rows: What the rows of every phase that can need a directory say (:func:`_read_rows`), this phase's among them, so a directory another phase's study needs is kept.
-    :param Mapping[str, str] winners: Generation of a winner record naming each directory, by its
-        ``<phase>/<name>`` reference.
+    :param _PhaseRows found: This phase's rows and their directory references.
+    :param Mapping[str, str] kept_for: Reasons to keep directories across all phases and generations.
     :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
     :param Sequence[Experiment] configs: Recorded configurations containing this phase.
     :return PhasePrune: The phase's entries and leftovers.
     """
     phase_dir = _phase_dir(experiment, phase.name)
-    found = rows[phase.name]
-    kept_for = _kept_directories(rows)
     saved_values = {
         path.relative
         for config in (experiment, *configs)
@@ -656,8 +656,6 @@ def _phase_plan(
             kept: str | None = "a symlink, which prune never deletes"
         elif reference in kept_for:
             kept = kept_for[reference]
-        elif reference in winners:
-            kept = f"winner in generation {winners[reference]}"
         elif found.unresolved:
             kept = "unreadable directory record"
         elif not named:
@@ -981,13 +979,14 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         study for readings in studies.values() for study in readings
     )
     kept_links: set[Path] = set()
+    kept_for = _kept_directories(rows, winners)
     phases = tuple(
         _phase_plan(
             experiment,
             phase,
             measurements,
-            rows,
-            winners,
+            rows[phase.name],
+            kept_for,
             kept_links,
             by_phase[phase.name],
         )
