@@ -26,11 +26,11 @@ experiment: string (required)
 # {config_path}, {overrides} or {overrides_path} carries the trainer input, as override_format says, for example python train.py --config {config_path}.
 # Use {trial_dir} (absolute path), {phase}, {trial_id} (the trial number that opened the directory) and {run_name}. Write {{ and }} for literal braces.
 # Recommended: save checkpoints under {trial_dir} and load the latest at startup, because a rerun reuses the directory when it can.
-# Warning: a successful retry can score from an earlier attempt's evidence. See ../../docs/runtime.md#interrupted-trials-rerun
+# Warning: a rerun that exits 0 without writing a result is scored from what an earlier one wrote. Quoting and reruns: ../../docs/config.md#trainer-contract
 trial_command: string (required)
 
 # ---------- Objective ----------
-# Invalid or non-finite results fail the trial. See ../../docs/config.md#noisy-objectives-and-small-budgets for divergence during TPE search.
+# Invalid or non-finite results fail the trial, and tpe can keep drawing values that fail. With tpe, write a large finite loss for a diverged run, not NaN.
 # For pending reads and retries with no result, see ../../docs/config.md#objective-evidence-constraints-and-gates
 # With storage set, a changed extractor, constraint or gate re-reads finished trials instead of retraining them: ../../docs/runtime.md#correct-a-reading-setting
 
@@ -48,7 +48,7 @@ metric: object (required)
   extractor: JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor | MlflowExtractor | WandbExtractor (required)
 
   # Viability ceiling in the metric's units: a larger value makes the attempt infeasible. It keeps its real value for the sampler but cannot win.
-  # Bounds do not rank trials. Only TPE steers by feasibility.
+  # Use a bound to refuse a degenerate score, such as a loss of exactly 0 from a leaked evaluation set. It never ranks; only tpe steers by it.
   # Warning: an infeasible attempt counts toward phases[].max_consecutive_failures, so a bound inside the ordinary spread can abort the phase.
   max: float | null = null
 
@@ -59,12 +59,12 @@ metric: object (required)
 # Phases run in declared order, and a failed phase ends the run before later phases start.
 # Which value a trainer key gets, lowest to highest: trainer_config, an inherited value, then the phase's own fixed_overrides, search_space or repeats.key.
 # A key may appear in one of fixed_overrides, search_space and repeats.key only, and no key across them and inherited keys may be a dotted prefix of another.
-# Distinct origins for an inherited key require fixed_overrides or repeats.key. A child cannot search a key it inherits as sampled.
+# A key two parents each set must be set by the phase itself, in fixed_overrides or repeats.key. A key inherited as a sampled value cannot be searched again.
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
 # grid takes no log parameter: list log-spaced values as categorical choices. A float needs a step. The grid size is at most 4096, even with allow_partial_grid.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
-# A search_space of categorical, int, stepped float and equal-bound float keys is finite. Each configuration is drawn at most once.
-# Finite searches draw an inherited configuration first when it fits. Reuse rules: ../../docs/runtime.md#reuse-the-parents-result
+# A search_space without a continuous float range is finite: no sampler draws a configuration twice, and an inherited one comes first.
+# A finite search or fixed configuration takes the result of a trial that any phase of the experiment trained with the same trainer input.
 # Warning: {phase} or {trial_id} in trial_command or trainer_config keeps results within their phase. Name runs by {run_name}, which does not.
 # A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a finite space's size or whole repeat groups only retry failed trainers.
 # See: ../../docs/config.md#phase-composition
@@ -77,7 +77,7 @@ phases: list[object] (required)
 
     # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from another phase. Interrupted attempts do not.
     # When the target is reached with no eligible feasible attempt, the phase fails. Persistent storage refuses it below the finished trials.
-    # See: ../../docs/config.md#noisy-objectives-and-small-budgets
+    # Recommended: one trial per configuration, spending the budget on more distinct values, such as 7 to 8 log-spaced learning rates.
     # See: ../../docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
     n_trials: int (required)
 
@@ -105,7 +105,7 @@ phases: list[object] (required)
     # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
-    # See: ../../docs/config.md#search-spaces-and-samplers
+    # An edited search keeps the finished trials it still holds and trains only what is new. See ../../docs/config.md#search-spaces-and-samplers
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)
@@ -240,7 +240,7 @@ phases: list[object] (required)
     # A phase with no work left is never stopped by it.
     timeout_seconds_per_phase: float | null = null
 
-    # Save a partial winner at a phase or run deadline. A single configuration borrowed from another phase cannot qualify on its own.
+    # Accept a feasible winner from fewer than n_trials attempts when a phase or run deadline leaves the phase incomplete, and persist that decision.
     # false fails the run as a timeout. Replaying a stored partial result also needs it true.
     allow_incomplete_on_timeout: bool = false
 
@@ -370,6 +370,7 @@ storage: string | null = null
 # Directory for per-experiment generations, attempt directories, logs and winner files. Write . for the config file's directory; "" fails config load.
 # Warning: changing execution.cwd does not move it. Give trainer outputs a trial-specific path through trainer_config or trial_command.
 # Warning: a run deletes nothing under it, so have the trainer bound its own checkpoints.
+# When Git can read the trainer's commit, each launch records it and saves uncommitted changes to tracked files in an owner-only code/<digest>.patch.
 # See: ../../docs/runtime.md#output-layout and ../../docs/runtime.md#trainer-code-state
 workdir: string = "./runs"
 
@@ -566,7 +567,7 @@ LogRegexExtractor:
 
   # Select by position (first or last) or value (min or max, first match on ties).
   # min and max fail the read on any non-finite match, selected or not, unless a later attempt printed others.
-  # Captured streams are read oldest attempt first, skipping any unterminated final line of an earlier stream.
+  # In stdout.log and stderr.log it selects over all attempts of a resumed trial, oldest first.
   # Warning: that includes attempts from before you corrected the trainer's metric. A new experiment name trains everything again.
   select: "last" | "first" | "min" | "max" = "last"
 
@@ -601,7 +602,7 @@ WandbExtractor:
   metric_key: string (required)
 
   # Reduce the minimum or maximum across attempts in a reused checkpoint directory. false uses the exact summary value.
-  # Warning: without merging, a retry's summary covers its own run. See ../../docs/config.md#wb-evidence
+  # Warning: with false, a define_metric min or max read after a rerun from a checkpoint covers only the rows that rerun logged.
   # Requires: when true, metric_key has the form <series>.min or <series>.max.
   # Extractors reading the same metric_key must agree on merge_attempts.
   merge_attempts: bool = false
