@@ -24,6 +24,7 @@ from tests.conftest import (
     json_key_metric,
     make_experiment,
     parent_child_experiment,
+    parent_child_phases,
     phase_trials,
     write_experiment_config,
     write_launching_trainer,
@@ -143,6 +144,35 @@ def test_prune_deletes_the_losers_of_a_parent_with_trials_left(tmp_path: Path) -
 
     kept = {name for name, reason in plan.items() if name.startswith("p/") and reason is not None}
     assert kept == {winners["p"].trial_dir}
+
+
+def test_prune_keeps_what_a_child_may_take_from_outside_its_parents(tmp_path: Path) -> None:
+    """The last phase searches the first one's ``x`` again at the ``y`` its parent has yet to select, so the trials it may take stay and the third one goes."""
+    trainer, launches = write_xy_trainer(tmp_path)
+    before = parent_child_experiment(
+        tmp_path,
+        trainer,
+        parent=_THREE_CELLS,
+        child={"inherits": []},
+        trainer_config={"x": 2.5, "y": 0},
+        parent_only=True,
+    )
+    run_experiment(before)
+    rates, shifts = parent_child_phases(_THREE_CELLS, {"inherits": []})
+    last = Phase.model_validate(
+        {**rates.model_dump(), **_TWO_CELLS, "name": "last", "inherits": [shifts.name]}
+    )
+    added = before.model_copy(update={"phases": [rates, shifts, last]})
+    config = write_experiment_config(tmp_path / "exp.yaml", added)
+    root = _experiment_dir(added)
+    kept = [root / _parent_reference(added, x) for x in (1.0, 2.0)]
+
+    invoke_cli(["prune", str(config), "--confirm"])
+
+    assert all(directory.is_dir() for directory in kept)
+    trained = count_launches(launches)
+    assert root / str(run_experiment(added)["last"].trial_dir) == kept[1]
+    assert count_launches(launches) == trained + shifts.n_trials - 1
 
 
 def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(

@@ -34,6 +34,7 @@ from stat import S_ISDIR, S_ISLNK
 import optuna
 from pydantic import ValidationError
 
+from phasesweep.config.composition import parent_layer
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.adoption_plan import addressed_adoption
@@ -50,6 +51,7 @@ from phasesweep.engine.evidence import (
     _SharedMeasurement,
 )
 from phasesweep.engine.fingerprints import (
+    _identity_payload,
     _recorded_inheritance,
     phase_study_name,
     reading_settings,
@@ -116,7 +118,7 @@ from phasesweep.engine.study_policy import (
     _tripped_streak,
 )
 from phasesweep.engine.taking import lend
-from phasesweep.engine.trainings import training_pool
+from phasesweep.engine.trainings import may_draw, training_pool
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_directory_sources,
@@ -844,32 +846,54 @@ def _keep_pending_takes(
     :param Mapping[str, _PhaseRows] rows: The evidence each phase protects.
     """
     pool = training_pool(experiment, [study for every in studies.values() for study in every])
+    marks = {
+        name: {key: f"<{key} selected by {name}>" for key in winner.placeholder_keys}
+        for name, winner in replayed.winners.items()
+    }
+    exports = {
+        name: {**winner.effective_overrides, **marks[name]}
+        for name, winner in replayed.winners.items()
+    }
+    open_values = {value for each in marks.values() for value in each.values()}
+    lines: dict[str, set[str]] = {}
     for phase in experiment.phases:
+        lines[phase.name] = {phase.name}.union(*(lines[name] for name in phase.inherits))
         address = replayed.addresses.get(phase.name)
         siblings = studies[phase.name]
         if address is None or phase.name in replayed.unresolved:
-            # What it can take depends on the winner a parent has yet to select, which is kept.
-            continue
-        inherited = address.inherited
-        study = study_named(siblings, address.name)
-        if study is not None:
-            if next_slot(study, experiment, phase) is None:
-                continue
-            _, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
-            if not retired:
-                continue
-        _, environment = reusable_studies(
-            experiment, phase, inherited, study, siblings, any_shell=True
-        )
-        lending = lend(experiment, phase, inherited, pool, environment)
-        owners = (
-            [attempt.owner for attempt in lending.attempts]
-            if study is None
-            else [
-                candidate.owner
-                for candidate in kept_attempts(experiment, phase, study, (), lending)
+            # Of what the phases above it trained it takes only the winner they have yet to select,
+            # which is kept. A trial of any other phase may fit that winner.
+            payload = _identity_payload(experiment, phase, parent_layer(phase, exports))
+            owners = [
+                attempt.owner
+                for attempt in pool.attempts
+                if attempt.finished
+                and attempt.phase not in lines[phase.name]
+                and may_draw(payload, phase, attempt.trained, open_values) is not None
             ]
-        )
+        else:
+            inherited = address.inherited
+            study = study_named(siblings, address.name)
+            if study is not None:
+                if next_slot(study, experiment, phase) is None:
+                    continue
+                _, retired = _standing_abort(
+                    phase, study, _load_phase_policy_state(study, experiment)
+                )
+                if not retired:
+                    continue
+            _, environment = reusable_studies(
+                experiment, phase, inherited, study, siblings, any_shell=True
+            )
+            lending = lend(experiment, phase, inherited, pool, environment)
+            owners = (
+                [attempt.owner for attempt in lending.attempts]
+                if study is None
+                else [
+                    candidate.owner
+                    for candidate in kept_attempts(experiment, phase, study, (), lending)
+                ]
+            )
         for owner in owners:
             if (directory := _recorded_trial_dir(owner.trial)) is not None:
                 rows[phase.name].keep(
