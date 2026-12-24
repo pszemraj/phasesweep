@@ -3,7 +3,8 @@
 A trial directory holds the trainer's checkpoints and can be the largest thing a sweep writes.
 Once a trial is measured and cannot win, and no row of any study owes work in its directory, the
 directory is dead weight: the trial keeps its recorded value and rank without it (invariant 37).
-While a phase has no winner, a trial outside its bounds can still win once a bound is corrected.
+While a phase has no winner, a trial outside the bounds can still win once a bound is corrected,
+in any phase, since the bounds are the experiment's.
 A child phase can hold a row its parent trained, whose directory stays under the parent, so every
 phase's reasons to keep a directory are gathered, by ``<phase>/<name>``, before any phase's
 directories are judged. Every rule here that says a directory is still needed is the run's own,
@@ -367,6 +368,10 @@ class _PhaseRows:
     kept: dict[str, str] = field(default_factory=dict)
     #: The rows that name each directory, by reference.
     rows: dict[str, list[optuna.trial.FrozenTrial]] = field(default_factory=dict)
+    #: The directories of trials outside the current bounds, by reference.
+    infeasible: set[str] = field(default_factory=set)
+    #: Whether the study the next run reads waits for a bound that gives it a winner.
+    awaits_bound: bool = False
     #: Whether a row's directory record cannot be read, so no directory of the phase can be judged.
     unresolved: bool = False
 
@@ -519,17 +524,20 @@ def _read_rows(
                 names[trial.number] = reference
                 if not rank_with and trial.state == optuna.trial.TrialState.COMPLETE:
                     found.keep(reference, "an interrupted reading has no saved bounds")
+        outside = {
+            names[trial.number]
+            for trial in trials
+            if trial.number in names and _trial_count_state(trial, experiment) == "INFEASIBLE"
+        }
+        if key == current:
+            found.infeasible |= outside
         for config in rank_with:
             ranking = rank_study(settled, config, config.phase(phase.name))
             if study.study_name == addressed:
                 label = "current winner"
-                if _awaits_corrected_bound(settled, experiment, phase, ranking):
-                    for trial in trials:
-                        if _trial_count_state(trial, experiment) == "INFEASIBLE":
-                            found.keep(
-                                names.get(trial.number),
-                                "INFEASIBLE: a corrected bound judges it again",
-                            )
+                found.awaits_bound = bool(outside) and _awaits_corrected_bound(
+                    settled, experiment, phase, ranking
+                )
             elif key != current and config is experiment:
                 label = "winner under the current config"
             else:
@@ -889,6 +897,12 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
         for study in studies[name]:
             for trial in study.get_trials(deepcopy=False):
                 rows[name].keep(rows[name].record(trial), "phase omitted from the config")
+    # The bounds are the experiment's, so the one corrected for a phase that waits for it judges
+    # the trials of every phase again, and a parent with a winner can select another of its own.
+    if any(found.awaits_bound for found in rows.values()):
+        for found in rows.values():
+            for reference in found.infeasible:
+                found.keep(reference, "INFEASIBLE: a corrected bound judges it again")
     measurements = _shared_measurements(
         study for readings in studies.values() for study in readings
     )

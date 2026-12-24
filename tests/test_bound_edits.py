@@ -76,6 +76,14 @@ def _experiment(
     )
 
 
+def _prune(experiment: Experiment) -> None:
+    """Carry out a confirmed prune.
+
+    :param Experiment experiment: The experiment.
+    """
+    prune_trial_directories(experiment, planned=lambda plan: None, deleted=lambda path, size: None)
+
+
 @pytest.mark.integration
 def test_loosening_a_bound_publishes_from_the_recorded_trials_and_clears_the_streak_abort(
     tmp_path: Path,
@@ -102,6 +110,56 @@ def test_loosening_a_bound_publishes_from_the_recorded_trials_and_clears_the_str
         rows = read_trial_tables(experiment).phases[0].rows
         assert [row["state"] for row in rows] == [state] * 3
     assert count_launches(launches) == 3
+
+
+@pytest.mark.integration
+def test_prune_keeps_a_parents_trials_outside_the_bounds_while_a_child_awaits_a_corrected_one(
+    tmp_path: Path,
+) -> None:
+    """The bounds are the experiment's, so the one corrected for a child without a winner can give its parent another winner, whose directory a prune in between must have kept."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse
+        from pathlib import Path
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--arm", type=float)
+        parser.add_argument("--scale", type=float, default=1.0)
+        args, _ = parser.parse_known_args()
+        with Path({str(tmp_path / "launches")!r}).open("a") as log:
+            log.write(f"{{args.arm}} {{args.scale}}\\n")
+        print(f"x={{args.arm * args.scale}}")
+        """,
+    )
+
+    def phase(name: str, key: str, choices: list[float], inherits: list[str]) -> Phase:
+        return Phase(
+            name=name,
+            n_trials=2,
+            sampler=Sampler(type="grid"),
+            search_space={key: CategoricalParam(type="categorical", choices=choices)},
+            inherits=inherits,
+            gpu_policy="none",
+        )
+
+    def experiment(**bounds: float) -> Experiment:
+        return make_experiment(
+            persistent=tmp_path,
+            trainer=trainer,
+            metric=bounded_metric(**bounds),
+            phases=[
+                phase("parent", "arm", [1.0, 4.0], []),
+                phase("child", "scale", [0.25, 0.125], ["parent"]),
+            ],
+        )
+
+    with pytest.raises(PhaseTrialsInfeasibleError):
+        run_experiment(experiment(min=2.0))
+    _prune(experiment(min=2.0))
+
+    assert run_experiment(experiment())["parent"].params == {"arm": 1.0}
+    # The parent's two trials, and the child's two under each parent winner.
+    assert count_launches(tmp_path / "launches") == 6
 
 
 @pytest.mark.integration
@@ -141,9 +199,7 @@ def test_prune_keeps_the_members_outside_the_bounds_of_a_group_that_lacks_a_resu
         )
 
     assert run_experiment(experiment(4, min=2.0))["p"].params == {"arm": 3.0}
-    prune_trial_directories(
-        experiment(4, min=2.0), planned=lambda plan: None, deleted=lambda path, size: None
-    )
+    _prune(experiment(4, min=2.0))
 
     fixed.touch()
     assert run_experiment(experiment(5))["p"].params == {"arm": 1.0}
