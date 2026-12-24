@@ -831,9 +831,10 @@ def _preview_launches(
             )
         )
         chosen = "the values its sampler draws" if searches else "the trials earlier phases finish"
+        # Once re-reading can stop the run, a possible take cannot lower the minimum further.
         reasons = [
             *(["the re-read results"] if least < launches and not open_draws else []),
-            *([chosen] if open_takes or open_draws else []),
+            *([chosen] if (least and open_takes) or open_draws else []),
             *(["any trial failures"] if conditional_reruns else []),
         ]
         out.verdict = (
