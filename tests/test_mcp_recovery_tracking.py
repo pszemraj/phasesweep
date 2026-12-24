@@ -43,7 +43,7 @@ from tests.tracking_helpers import (
     killed_sweep,
     leak_tracking_worker,
     leave_cleanup_uncertain_attempt,
-    remote_mlflow_example,
+    one_trial_mlflow_example,
     signal_when_uploads_start,
 )
 
@@ -169,10 +169,7 @@ def _uncertain_attempt(
     :return tuple[Experiment, list[dict[str, object]], str]: The experiment, the upload log,
         and the attempt id.
     """
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path}/study.journal"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, uploads = one_trial_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     attempt = leave_cleanup_uncertain_attempt(experiment, monkeypatch, generation_id=generation_id)
     return experiment, uploads, attempt

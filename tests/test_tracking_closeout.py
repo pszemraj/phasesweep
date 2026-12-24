@@ -53,6 +53,7 @@ from tests.tracking_helpers import (
     hang_uploads_until_killed,
     killed_sweep,
     mlflow_run,
+    one_trial_mlflow_example,
     remote_mlflow_example,
     signal_when_uploads_start,
 )
@@ -537,10 +538,7 @@ def test_recovery_delivers_the_outcome_it_records_for_a_pending_trial(
 ):
     """The first final tracker answer settles the original trial and its managed run."""
 
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path / 'study.journal'}"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, uploads = one_trial_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     respond = session.request_operation
     available = False

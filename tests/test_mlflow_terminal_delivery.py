@@ -87,6 +87,7 @@ from tests.tracking_helpers import (
     mlflow_binding,
     mlflow_run,
     native_experiment,
+    one_trial_mlflow_example,
     remote_mlflow_example,
 )
 
@@ -128,10 +129,7 @@ def test_unsent_attempt_creation_stops_before_launch_and_retries_the_draw(
 ) -> None:
     """A cache error before trainer launch interrupts its draw so the next run can retry it."""
     real_request = worker.request_operation
-    config, _ = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path}/study.journal"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, _ = one_trial_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     cache = tmp_path / "tracker-cache"
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
@@ -333,10 +331,7 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
     tmp_path, monkeypatch, outcome
 ):
     """Creation workers never become trainer evidence, and an unlaunched draw is retried."""
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path}/study.journal"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, uploads = one_trial_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     respond = session.request_operation
     created = {}
@@ -590,10 +585,7 @@ def test_sync_rebuilds_accepted_attempt_records_from_the_ledger(tmp_path, monkey
 @pytest.mark.integration
 def test_the_run_that_confirms_an_attempts_cleanup_finishes_its_managed_run(tmp_path, monkeypatch):
     """Recovery never rewrites the failed trial; the study's ledger settles its attempt, and the run that confirmed it sends the outcome once."""
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = f"journal:///{tmp_path}/study.journal"
-    config["phases"] = config["phases"][:1]
-    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    config, uploads = one_trial_mlflow_example(tmp_path, monkeypatch)
     attempt = leave_cleanup_uncertain_attempt(Experiment.model_validate(config), monkeypatch)
     # The same config with a larger budget, so the resumed invocation is ordinary preflight.
     config["phases"][0]["n_trials"] = 2

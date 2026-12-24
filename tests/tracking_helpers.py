@@ -397,6 +397,22 @@ def remote_mlflow_example(
     return config, uploads
 
 
+def one_trial_mlflow_example(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[JsonObject, list[JsonObject]]:
+    """Prepare one managed draw whose journal survives recovery.
+
+    :param Path tmp_path: Scratch root for the sweep and its journal.
+    :param pytest.MonkeyPatch monkeypatch: Installs the in-process tracker.
+    :return tuple[JsonObject, list[JsonObject]]: The editable config and its upload log.
+    """
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    config["storage"] = f"journal:///{tmp_path}/study.journal"
+    config["phases"] = config["phases"][:1]
+    config["phases"][0].update(n_trials=1, sampler={"type": "random", "seed": 123})
+    return config, uploads
+
+
 def leak_tracking_worker(monkeypatch, *, action="publish", name=None):
     """Leave the first MLflow worker of one request with its cleanup unconfirmed.
 
