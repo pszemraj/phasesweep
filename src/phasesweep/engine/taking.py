@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 import json
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from typing import NamedTuple
 
 import optuna
@@ -47,7 +47,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _winning_trials,
 )
-from phasesweep.engine.trainings import ExperimentAttempt, TrainingPool, drawn_params
+from phasesweep.engine.trainings import ExperimentAttempt, TrainingPool, drawn_params, may_draw
 from phasesweep.engine.trial import EnvironmentIdentity
 from phasesweep.engine.trial_dirs import ProducingAttempt
 from phasesweep.runtime.json import (
@@ -110,7 +110,7 @@ def lend(
 ) -> Lending:
     """Find what the experiment's other phases trained that this phase draws.
 
-    A draw is certain when ``n_trials`` covers the whole search space, or when an earlier study of the phase took its result. A phase that launched none of its own draws also continues the search of a name the config dropped, or gave another search (:func:`_moved_here`). Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
+    A draw is certain when ``n_trials`` covers the whole search space, or when an earlier study of the phase took its result. A phase that launched none of its own draws also continues the search of a name the config dropped, or gave another search (:func:`_continued_search`). Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -121,11 +121,23 @@ def lend(
     :return Lending: The attempts, and what a changed variable or the phase's name in the input leaves out.
     """
     payload = _identity_payload(experiment, phase, inherited)
-    searches = {
-        each.name: draw_settings(_semantic_phase_dump(each, ranking=False))
-        for each in experiment.phases
-    }
-    moved = _moved_here(pool.studies, phase, searches)
+    names = {each.name for each in experiment.phases}
+    drawn = [
+        (attempt, params)
+        for attempt in pool.attempts
+        if attempt.phase != phase.name
+        and attempt.finished
+        and (
+            params := drawn_params(
+                payload, phase, attempt.trained, unnamed=attempt.trained.unnamed is not None
+            )
+        )
+        is not None
+    ]
+    # Trials under another parent's value say nothing about which search the phase continues.
+    fits = {_attempt_id(attempt.owner.trial) for attempt, _ in drawn}
+    exact, alike = _continued_search(experiment, phase, pool.studies)
+    moved = exact & fits or alike & fits
     took = {
         row.user_attrs.get(ATTEMPT_ID_ATTR)
         for study in pool.studies
@@ -146,16 +158,11 @@ def lend(
     lenders: set[str] = set()
     # What this phase would take if the input did not name the phase that trained it.
     named: dict[str, str] = {}
-    for attempt in pool.attempts:
-        if attempt.phase == phase.name or not attempt.finished:
-            continue
+    for attempt, params in drawn:
         unnamed = attempt.trained.unnamed
-        params = drawn_params(payload, phase, attempt.trained, unnamed=unnamed is not None)
-        if params is None:
-            continue
         # Of several names the config dropped, a phase continues the one that ran its search.
         attempt_id = _attempt_id(attempt.owner.trial)
-        gone = attempt_id in moved if moved else attempt.phase not in searches
+        gone = attempt_id in moved if moved else attempt.phase not in names
         unasked = whole or attempt_id in took or (not own and gone)
         first_drawn = start is not None and start == inheritance_cell(
             phase.search_space, {key: params[key] for key in start}
@@ -203,22 +210,62 @@ def lend(
     return Lending([each for each in lent if each is not None], pool.studies, left_out)
 
 
-def _moved_here(
-    studies: Sequence[optuna.Study], phase: Phase, searches: Mapping[str, JsonObject]
-) -> set[object]:
+def possible_takes(
+    experiment: Experiment,
+    phase: Phase,
+    payload: JsonObject,
+    attempts: Iterable[ExperimentAttempt],
+    studies: Sequence[optuna.Study],
+    marks: Collection[str],
+) -> Iterator[tuple[ExperimentAttempt, JsonObject]]:
+    """Find what the phase could take from others if the values its parents have yet to select turn out right.
+
+    An endless search takes only the trials of a dropped name, or of another name's earlier search that it continues.
+
+    :param Experiment experiment: The config.
+    :param Phase phase: The phase.
+    :param JsonObject payload: Its identity payload, a mark in place of each inherited value that no phase has selected yet.
+    :param Iterable[ExperimentAttempt] attempts: The trials to choose from.
+    :param Sequence[optuna.Study] studies: Every study of the experiment.
+    :param Collection[str] marks: The marks.
+    :return Iterator[tuple[ExperimentAttempt, JsonObject]]: Each finished attempt with the params the phase would draw it under.
+    """
+    names: set[str] = set()
+    continued: set[object] = set()
+    if distinct_trials(phase) is None:
+        names = {each.name for each in experiment.phases}
+        exact, alike = _continued_search(experiment, phase, studies)
+        continued = exact | alike
+    for attempt in attempts:
+        if attempt.phase == phase.name or not attempt.finished:
+            continue
+        attempt_id = attempt.owner.trial.user_attrs.get(ATTEMPT_ID_ATTR)
+        if attempt.phase in names and attempt_id not in continued:
+            continue
+        if (params := may_draw(payload, phase, attempt.trained, marks)) is not None:
+            yield attempt, params
+
+
+def _continued_search(
+    experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study]
+) -> tuple[set[object], set[object]]:
     """Collect the attempts of the search a phase runs from studies of a name that runs another now, as after a rename.
 
-    :param Sequence[optuna.Study] studies: Every study of the experiment.
+    :param Experiment experiment: The config.
     :param Phase phase: The phase.
-    :param Mapping[str, JsonObject] searches: The draw settings of each phase the config names.
-    :return set[object]: The attempt IDs, those the studies kept from an earlier edit included.
+    :param Sequence[optuna.Study] studies: Every study of the experiment.
+    :return tuple[set[object], set[object]]: The attempt IDs of this very search, then those of a search of the same values under another sampler, which it continues only without the first. Both include what the studies kept from an earlier edit.
     """
 
     def values(settings: JsonObject | None) -> JsonObject:
         return {**(settings or {}), "sampler": None}
 
+    searches = {
+        each.name: draw_settings(_semantic_phase_dump(each, ranking=False))
+        for each in experiment.phases
+    }
     here = searches[phase.name]
-    moved: set[object] = set()
+    exact: set[object] = set()
     alike: set[object] = set()
     for study in studies:
         named, record = _study_phase(study.study_name), _recorded_identity(study)
@@ -228,12 +275,10 @@ def _moved_here(
         now = searches.get(named[1])
         rows = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in study.get_trials(deepcopy=False)}
         if now != ran == here:
-            moved |= rows
+            exact |= rows
         elif values(now) != values(ran) == values(here):
             alike |= rows
-    # Another sampler goes on with the same values, unless the old name still searches them or
-    # another name ran this very search.
-    return moved or alike
+    return exact, alike
 
 
 def winning_attempts(winners: Iterable[Winner]) -> set[str]:

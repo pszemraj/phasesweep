@@ -117,8 +117,8 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _tripped_streak,
 )
-from phasesweep.engine.taking import lend
-from phasesweep.engine.trainings import may_draw, training_pool
+from phasesweep.engine.taking import lend, possible_takes
+from phasesweep.engine.trainings import training_pool
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_directory_sources,
@@ -866,10 +866,10 @@ def _keep_pending_takes(
             payload = _identity_payload(experiment, phase, parent_layer(phase, exports))
             owners = [
                 attempt.owner
-                for attempt in pool.attempts
-                if attempt.finished
-                and attempt.phase not in lines[phase.name]
-                and may_draw(payload, phase, attempt.trained, open_values) is not None
+                for attempt, _ in possible_takes(
+                    experiment, phase, payload, pool.attempts, pool.studies, open_values
+                )
+                if attempt.phase not in lines[phase.name]
             ]
         else:
             inherited = address.inherited

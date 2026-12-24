@@ -565,11 +565,37 @@ def test_a_renamed_phase_continues_its_own_search_beside_another_over_the_same_r
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("sampler", ["random", "tpe"])
-def test_a_preview_expects_the_trials_of_a_renamed_child_under_an_open_parent(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str
+def test_children_of_two_parents_keep_their_trials_under_new_names_and_one_sampler(
+    tmp_path: Path,
 ) -> None:
-    """The child searches a continuous range and keeps its trials if the grown parent selects the same value again."""
+    """The second child's new sampler is the one the first ran under, whose trials hold the other parent's value and fit it nowhere."""
+    _trainer(tmp_path)
+    space: JsonObject = {"y": {"type": "float", "low": 0.0, "high": 0.5}}
+    parents = [_p(1, 2), _grid("b", "x", 4, 5)]
+    first: JsonObject = {**_drawn("tpe", 0.0, 3), "inherits": ["p"], "search_space": space}
+    second: JsonObject = {**_drawn("random", 0.0, 3), "inherits": ["b"], "search_space": space}
+    phases = [*parents, {**first, "name": "one"}, {**second, "name": "two"}]
+    before = run_experiment(_experiment(tmp_path, Step(phases, 0)))
+    launched = _launched(tmp_path)
+    renamed = [
+        *parents,
+        {**first, "name": "first"},
+        {**second, "name": "second", "sampler": first["sampler"]},
+    ]
+
+    after = run_experiment(_experiment(tmp_path, Step(renamed, 0)))
+
+    assert _launched(tmp_path) == launched
+    assert after["second"].attempt_id == before["two"].attempt_id
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["random", "tpe"])
+@pytest.mark.parametrize("split", [False, True])
+def test_a_preview_expects_the_trials_of_a_renamed_child_under_an_open_parent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str, split: bool
+) -> None:
+    """The child searches a continuous range and keeps its trials if the grown parent selects the same value again, also when a narrower search goes on under its old name."""
     caplog.set_level(logging.INFO)
     _trainer(tmp_path)
     child: JsonObject = {
@@ -579,15 +605,21 @@ def test_a_preview_expects_the_trials_of_a_renamed_child_under_an_open_parent(
         "search_space": {"y": {"type": "float", "low": 0.0, "high": 0.5}},
     }
     run_experiment(_experiment(tmp_path, Step([_p(1, 2, 4), child], 6)))
-    edited = _experiment(tmp_path, Step([_p(1, 2, 4, 5), {**child, "name": "decays"}], 1))
+    narrower: JsonObject = {
+        **child,
+        "n_trials": 1,
+        "search_space": {"y": {"type": "float", "low": 0.0, "high": 0.01}},
+    }
+    phases = [_p(1, 2, 4, 5), {**child, "name": "decays"}, *([narrower] if split else [])]
+    edited = _experiment(tmp_path, Step(phases, 1 + split))
 
-    assert _counted(edited, caplog) == (1, 4)
+    assert _counted(edited, caplog) == (1, 4 + split)
     assert (
         "decays  would launch 0 to 3 trials, depending on the values earlier phases draw or select"
         in plan_lines(caplog)
     )
     run_experiment(edited)
-    assert len(_launched(tmp_path)) == 7
+    assert len(_launched(tmp_path)) == 7 + split
 
 
 @pytest.mark.integration

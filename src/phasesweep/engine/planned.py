@@ -42,12 +42,17 @@ from phasesweep.engine.state import (
     _finished_trials,
 )
 from phasesweep.engine.study_policy import _rerun_slots
-from phasesweep.engine.taking import Lending, draws_whole_space, lend, winning_attempts
+from phasesweep.engine.taking import (
+    Lending,
+    draws_whole_space,
+    lend,
+    possible_takes,
+    winning_attempts,
+)
 from phasesweep.engine.trainings import (
     ExperimentAttempt,
     TrainingPool,
     drawn_params,
-    may_draw,
     trained_input,
 )
 from phasesweep.engine.trial import EnvironmentIdentity
@@ -129,18 +134,11 @@ class PlannedTrainings:
         }
         settled = open_draws - filled
         unsettled = 0
-        # An endless search takes only the trials of a dropped name that it continues.
-        endless = distinct_trials(phase) is None
-        skipped = {each.name for each in experiment.phases} if endless else {phase.name}
-        for attempt in (*trained, *self.chosen):
-            if (
-                attempt.phase in skipped
-                or not attempt.finished
-                or not same_cohort(environment, attempt.owner.trial)
-            ):
-                continue
-            params = may_draw(payload, phase, attempt.trained, self.marks)
-            if params is None or _digest(params) in filled:
+        others = [*trained, *self.chosen]
+        for attempt, params in possible_takes(
+            experiment, phase, payload, others, self.pool.studies, self.marks
+        ):
+            if not same_cohort(environment, attempt.owner.trial) or _digest(params) in filled:
                 continue
             if any(isinstance(value, str) and value in self.marks for value in params.values()):
                 unsettled += 1
