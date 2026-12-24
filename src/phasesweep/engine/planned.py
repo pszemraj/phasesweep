@@ -194,7 +194,7 @@ class PlannedTrainings:
             }
             fresh: list[JsonObject] = []
             for cell in itertools.product(*grid.values()):
-                params = dict(zip(grid, cell, strict=True))
+                params: JsonObject = dict(zip(grid, cell, strict=True))
                 if configuration_id(phase.search_space, params) not in finished:
                     fresh.append(params)
             # A retained crash still spends a slot. New cells take priority over failed draws,
