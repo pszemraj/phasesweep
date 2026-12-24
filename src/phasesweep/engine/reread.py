@@ -129,6 +129,7 @@ from phasesweep.engine.study_policy import (
 from phasesweep.engine.taking import Lending
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
+    ResultVerdict,
     TrialResult,
     _environment_identity,
     record_trial_result,
@@ -1297,16 +1298,6 @@ def _evidence_reader(
                 attempt_id=record.attempt_id,
                 baseline=baseline,
             )
-            lost = lost_mlflow_run(
-                history,
-                record,
-                record.generation_id,
-                reading=experiment,
-                gates=phase.gates,
-                current=experiment,
-            )
-            if lost is not None:
-                raise ValueError(f"MLflow run {lost}, which held its result, no longer exists")
             result = read_finished_attempt(
                 history,
                 physical,
@@ -1339,7 +1330,18 @@ def _evidence_reader(
         verdict = result_verdict(result)
         if verdict is None:
             assert result.failure_reason is not None
-            raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
+            lost = lost_mlflow_run(
+                history,
+                record,
+                record.generation_id,
+                reading=experiment,
+                gates=phase.gates,
+                current=experiment,
+            )
+            if lost is None:
+                raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
+            result = replace(result, evidence_unreadable=False, failure_reason=lost)
+            verdict = ResultVerdict("failure", None, lost)
         attrs = dict(trial.user_attrs)
         attrs.update(record_trial_result(attrs, result))
         if verdict.cause is None:

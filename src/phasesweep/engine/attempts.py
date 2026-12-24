@@ -1348,8 +1348,9 @@ def lost_mlflow_run(
     gates: list[Gate],
     current: Experiment,
 ) -> str | None:
-    """Name an MLflow run a finished attempt's result needs and the study's own store lacks.
+    """Say why a finished attempt's result can no longer be read, if the study's own store lacks its MLflow run.
 
+    Asked only once a read got no answer, since evidence kept from an earlier read needs no tracker.
     No later read can find that run: its store was given up with ``sync-tracking --new-store``, or
     the run was removed from it for good. A store served by mistake is refused by the check.
 
@@ -1360,7 +1361,7 @@ def lost_mlflow_run(
     :param list[Gate] gates: The gates that evidence has to pass.
     :param Experiment current: This invocation's configuration.
     :raises TrackingTargetUnavailableError: The target check refused the store or got no answer.
-    :return str | None: The run ID, or ``None`` when the result can still be read, needs no MLflow
+    :return str | None: The reason, or ``None`` when the result can still be read, needs no MLflow
         run, or ``current`` names no MLflow target to ask.
     """
     from phasesweep.engine.trial import _environment_identity
@@ -1383,7 +1384,7 @@ def lost_mlflow_run(
     except (OSError, ValueError):
         # A damaged local binding is for the read to judge.
         return None
-    return gone[0] if gone else None
+    return f"MLflow run {gone[0]}, which held its result, no longer exists" if gone else None
 
 
 def _recover_completed_trial(
@@ -1472,30 +1473,29 @@ def _recover_completed_trial(
     result = TrialResult(None, {}, 0, finished.trainer_duration)
     verdict: ResultVerdict | None = None
     try:
-        lost = lost_mlflow_run(
+        result = read_finished_attempt(
             history,
+            trial,
             record,
-            finished.generation_id,
+            producing=experiment,
             reading=experiment,
             gates=phase.gates,
             current=current,
+            trainer_duration=finished.trainer_duration,
+            baseline=finished.baseline,
         )
-        if lost is None:
-            result = read_finished_attempt(
+        verdict = result_verdict(result)
+        if verdict is None:
+            lost = lost_mlflow_run(
                 history,
-                trial,
                 record,
-                producing=experiment,
+                finished.generation_id,
                 reading=experiment,
                 gates=phase.gates,
                 current=current,
-                trainer_duration=finished.trainer_duration,
-                baseline=finished.baseline,
             )
-            verdict = result_verdict(result)
-        else:
-            result.failure_reason = f"MLflow run {lost}, which held its result, no longer exists"
-            verdict = ResultVerdict("interrupted", None, result.failure_reason)
+            if lost is not None:
+                verdict = ResultVerdict("interrupted", None, lost)
     except TrackingTargetUnavailableError as exc:
         report.target_refusal = exc
         result.failure_reason = str(exc)

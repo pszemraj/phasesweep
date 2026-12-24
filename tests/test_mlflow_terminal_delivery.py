@@ -289,7 +289,6 @@ def test_a_result_that_went_with_a_store_given_up_is_trained_again(
     assert publication.delivery_counts(experiment).pending == 0
 
     config["metric"]["extractor"]["metric_key"] = "alt"
-    captures.clear()
     edited = Experiment.model_validate(config)
     with contextlib.suppress(PhaseSweepError):
         run_experiment(edited)
@@ -297,7 +296,6 @@ def test_a_result_that_went_with_a_store_given_up_is_trained_again(
     assert reread.user_attrs[FAILURE_REASON_ATTR].endswith(
         "which held its result, no longer exists"
     )
-    assert not lost.intersection(captures)
 
 
 @pytest.mark.parametrize("requested", ["FINISHED", "FAILED", "KILLED"])
