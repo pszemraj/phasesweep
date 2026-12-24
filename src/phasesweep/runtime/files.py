@@ -709,7 +709,16 @@ def local_storage_url(path: Path) -> str:
     :param Path path: Journal filename.
     :return str: Absolute ``journal:///`` URL preserving reserved characters in the filename.
     """
-    return f"journal:///file:{quote(str(path.resolve()), safe='/')}?uri=true"
+    return resolved_storage_url(path.resolve())
+
+
+def resolved_storage_url(path: Path) -> str:
+    """Encode a journal filename that was resolved when it was recorded, as it was spelled then.
+
+    :param Path path: Absolute journal filename, where a link may stand by now.
+    :return str: The URL :func:`local_storage_url` gave for that file.
+    """
+    return f"journal:///file:{quote(str(path), safe='/')}?uri=true"
 
 
 def file_url_path(storage: str) -> str:

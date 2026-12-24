@@ -408,10 +408,11 @@ _BESIDE_TREE = "journal:///./runs/phases.journal"
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("linked", [False, True], ids=["renamed", "link-left-behind"])
 def test_a_renamed_project_with_its_journal_beside_the_tree_continues(
-    tmp_path: Path, runs: PhasesweepRuns
+    tmp_path: Path, runs: PhasesweepRuns, linked: bool
 ) -> None:
-    """A renamed project whose journal sits beside its tree reruns its interrupted trial without retraining a finished one, says so once, and every command reads it."""
+    """A renamed project whose journal sits beside its tree reruns its interrupted trial without retraining a finished one, says so once, and every command reads it, also when a link to the new place stands at the old one."""
     gate = tmp_path / "gate"
     old = tmp_path / "proj"
     config = _project(old, gate, storage=_BESIDE_TREE)
@@ -419,6 +420,8 @@ def test_a_renamed_project_with_its_journal_beside_the_tree_continues(
     _interrupt_trial_1(runs, config, gate)
     new = tmp_path / "renamed"
     old.rename(new)
+    if linked:
+        old.symlink_to(new)
 
     first = _ok(_phasesweep(new, "run", "experiment.yaml"))
     status = _ok(_phasesweep(new, "status", "experiment.yaml", "--trials"))

@@ -34,6 +34,7 @@ from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.errors import (
     OTHER_FORMAT_STEP,
     OperatorAction,
+    PathFreeStep,
     restore_or_new_study,
 )
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
@@ -41,7 +42,7 @@ from phasesweep.runtime.files import (
     atomic_write_text,
     entry_exists,
     journal_file_path,
-    local_storage_url,
+    resolved_storage_url,
     storage_locator,
 )
 from phasesweep.runtime.json import (
@@ -149,7 +150,7 @@ def _journal_beside(experiment: Experiment, recorded_root: str, stored_key: obje
         return None
     up, ancestor = shared
     beside = recorded.parents[up - 1] / journal.relative_to(ancestor)
-    return beside if stored_key == _storage_key(local_storage_url(beside)) else None
+    return beside if stored_key == _storage_key(resolved_storage_url(beside)) else None
 
 
 def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
@@ -257,6 +258,12 @@ def _binding_mismatch(
             f"Artifact root {root!r} was moved away from its storage ledger {beside}.",
             action=OperatorAction.FIX_CONFIG,
             remediation=f"Set `storage: journal:///{beside}`.",
+        )
+    if names == ["`storage`"] and raw.get("storage_key") is None:
+        return ArtifactRootConflictError(
+            f"Artifact root {root!r} was created with `storage: null`, which kept no trials.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=PathFreeStep("Set a new `experiment` name."),
         )
     return ArtifactRootConflictError(
         f"Artifact root {root!r} was created {', and '.join(causes)}.",
@@ -443,7 +450,11 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingCheck:
     )
     by_place = None
     if beside is not None:
-        standing = beside if _artifact_path_mode(beside) else None
+        # A link at the old place leads to the journal that moved, so that one was not left behind.
+        named = _artifact_path_mode(beside) and str(beside.resolve()) != str(
+            journal_file_path(experiment.resolved_storage or "")
+        )
+        standing = beside if named else None
         by_place = PlaceMatch(
             _binding_mismatch(path, raw, expected, experiment),
             standing,
