@@ -30,7 +30,7 @@ experiment: string (required)
 trial_command: string (required)
 
 # ---------- Objective ----------
-# Invalid or non-finite results fail the trial, and tpe can keep drawing values that fail. With tpe, write a large finite loss for a diverged run, not NaN.
+# Invalid or non-finite results fail the trial. See ../../docs/config.md#noisy-objectives-and-small-budgets for divergence during TPE search.
 # For pending reads and retries with no result, see ../../docs/config.md#objective-evidence-constraints-and-gates
 # With storage set, a changed extractor, constraint or gate re-reads finished trials instead of retraining them: ../../docs/runtime.md#correct-a-reading-setting
 
@@ -48,7 +48,7 @@ metric: object (required)
   extractor: JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor | MlflowExtractor | WandbExtractor (required)
 
   # Viability ceiling in the metric's units: a larger value makes the attempt infeasible. It keeps its real value for the sampler but cannot win.
-  # Use a bound to refuse a degenerate score, such as a loss of exactly 0 from a leaked evaluation set. It never ranks; only tpe steers by it.
+  # Bounds do not rank trials. Only TPE steers by feasibility.
   # Warning: an infeasible attempt counts toward phases[].max_consecutive_failures, so a bound inside the ordinary spread can abort the phase.
   max: float | null = null
 
@@ -77,7 +77,7 @@ phases: list[object] (required)
 
     # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from another phase. Interrupted attempts do not.
     # When the target is reached with no eligible feasible attempt, the phase fails. Persistent storage refuses it below the finished trials.
-    # Recommended: one trial per configuration, spending the budget on more distinct values, such as 7 to 8 log-spaced learning rates.
+    # See: ../../docs/config.md#noisy-objectives-and-small-budgets
     # See: ../../docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
     n_trials: int (required)
 
@@ -105,7 +105,7 @@ phases: list[object] (required)
     # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
-    # An edited search keeps the finished trials it still holds and trains only what is new. See ../../docs/config.md#search-spaces-and-samplers
+    # See: ../../docs/config.md#search-spaces-and-samplers
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)
@@ -370,8 +370,7 @@ storage: string | null = null
 # Directory for per-experiment generations, attempt directories, logs and winner files. Write . for the config file's directory; "" fails config load.
 # Warning: changing execution.cwd does not move it. Give trainer outputs a trial-specific path through trainer_config or trial_command.
 # Warning: a run deletes nothing under it, so have the trainer bound its own checkpoints.
-# When Git can read the trainer's commit, each launch records it and saves uncommitted changes to tracked files in an owner-only code/<digest>.patch.
-# See: ../../docs/runtime.md#output-layout
+# See: ../../docs/runtime.md#output-layout and ../../docs/runtime.md#trainer-code-state
 workdir: string = "./runs"
 
 # User-defined identifiers of inputs outside this YAML and the trainer's git work tree, such as dataset_revision and dependency versions.
@@ -406,7 +405,7 @@ constraints: list[object] = []
 
 # Report-only scalars recorded from each accepted trial. Each item is one observation.
 observe: list[object] = []
-  # Nonempty observation name, distinct from the other names metric.name lists, which labels the value in trials.csv, winner.yaml, MLflow and MCP.
+  # Nonempty name that labels the value in reports. See metric.name for uniqueness.
   - name: string (required)
 
     # Local scalar reader, selected by type. wandb and mlflow readers fail config load.
@@ -602,7 +601,7 @@ WandbExtractor:
   metric_key: string (required)
 
   # Reduce the minimum or maximum across attempts in a reused checkpoint directory. false uses the exact summary value.
-  # Warning: with false, a define_metric min or max read after a rerun from a checkpoint covers only the rows that rerun logged.
+  # Warning: without merging, a retry's summary covers its own run. See ../../docs/config.md#wb-evidence
   # Requires: when true, metric_key has the form <series>.min or <series>.max.
   # Extractors reading the same metric_key must agree on merge_attempts.
   merge_attempts: bool = false

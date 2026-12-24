@@ -4,7 +4,7 @@ PhaseSweep reads metrics that your trainer logs natively to MLflow, selects winn
 
 ## Run the CPU example locally
 
-Install the optional client and full MLflow for the local server. PhaseSweep supports MLflow 3.17 through the 3.x series.
+Install the PhaseSweep client extra and MLflow for the local server.
 
 ```bash
 pip install "phasesweep[mlflow]" "mlflow>=3.17,<4"
@@ -47,9 +47,9 @@ metric:
   extractor: {type: mlflow, metric_key: eval/loss, select: last}
 ```
 
-Use `phasesweep explain mlflow` for field types, accepted server addresses and polling limits. The trainer needs the native MLflow API and needs PhaseSweep only if it calls `bind_mlflow_run`.
+Use `phasesweep explain mlflow` for the [connection and polling settings](../src/phasesweep/config_reference.yaml). The trainer needs the native MLflow API and needs PhaseSweep only if it calls `bind_mlflow_run`.
 
-Select an existing active experiment by name or quoted string ID. The controller needs permission to create and end runs, log metrics, parameters and tags, and upload artifacts. `validate` and `run --dry-run` do not contact the server.
+The controller needs permission to create and end runs, log metrics, parameters and tags, and upload artifacts.
 
 Before allocating the first trial, PhaseSweep resolves the experiment and binds the generation-summary run. It checks the target before each phase and trial launch. A failed check, or a run creation MLflow gives no answer to, stops the run and spends no trial slots, so the next run measures the same values; before the first trial it also leaves the current generation unchanged. A creation MLflow refuses for the run itself, such as a rejected name, fails that trial, as an unanswered one does with `storage: null`, which has no next run. A publication without launches creates its summary during delivery.
 
@@ -60,7 +60,7 @@ PhaseSweep records the address and resolved experiment ID in `<workdir>/<experim
 - If the store that held the runs is gone for good, create the experiment in the store the config reaches now (with `experiment_id`, which MLflow assigns, point it at an experiment there or select one by `experiment_name`) and run `phasesweep sync-tracking CONFIG --new-store` once. It records the new experiment ID and the missing summary run in `source.json`, and new runs go to that store while scored trials keep their recorded results. Delivery then drops the records addressed to runs of the old store, which no longer exist, retires a run creation left unconfirmed there once its request window has ended, and a trial interrupted while it trained there reruns from step 0 in a fresh directory. A trial that finished training there but was never scored lost its result with the store: the next run records it as interrupted and trains its configuration again, also in a fresh directory. A later reading change that needs the old runs fails the trials it cannot read, and changing it back restores their results without training. PhaseSweep never creates the experiment. The step gives nothing up while the configured store holds the runs, and serving that store again withdraws an earlier give-up, so one made against a wrong store by mistake ends when the right store is back, but only until a run binds a summary run in the wrong store: from then on the wrong store holds the newest summary run, and the right one is refused. No run switches stores by itself, since a store served by mistake looks the same as a recreated one.
 - A new `run_mode` applies to new attempts. Each existing run keeps its original ownership. Retries use the current polling settings. If the config no longer uses MLflow, recovery of finished training still uses the launching config's address and polling settings.
 
-Give the `mlflow` block precedence by leaving `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_ID`, and `MLFLOW_EXPERIMENT_NAME` out of `env`. If present, they must match the block, including its choice of experiment selector. When you change the selector or address, update or remove those duplicate values too. They do not bind the study to the old name or address. HTTP(S) comparison ignores scheme and host case and trailing slashes. Leave `MLFLOW_RUN_ID` to PhaseSweep.
+Leave the tracking URI and experiment selector in the `mlflow` block. If you duplicate them in `env`, change both together. Matching values in `env` do not bind the study to the old name or address. HTTP(S) comparison ignores scheme and host case and trailing slashes.
 
 To opt out of telemetry in the trainer with `inherit_env: none`, set `MLFLOW_DISABLE_TELEMETRY` or `DO_NOT_TRACK` in `env` or `execution.passthrough_env` before the first run. See [worker inheritance](runtime.md#trial-execution-and-evidence) and [tracked environment values](config.md#trainer-contract).
 
@@ -70,7 +70,7 @@ For a target timeout, check the server, `tracking_uri` and `mlflow.timeout_secon
 
 ## Choose run ownership
 
-In **managed** mode, PhaseSweep creates and binds the run before acquiring a GPU. Its name comes from `PHASESWEEP_RUN_NAME`. The trainer receives `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_ID`, and `MLFLOW_RUN_ID`. The first `start_run()` or `log_*` call resumes the supplied run. Write the entire attempt, including final evaluation, to that run. MLflow consumes the environment ID when it resumes. To reopen the run, save `mlflow.active_run().info.run_id` before closing it and pass that ID to `start_run(run_id=...)`. Keep the configured experiment, and [log from one rank](config.md#multi-process-and-multi-gpu-trainers) in distributed training.
+In **managed** mode, PhaseSweep creates and binds the run before acquiring a GPU. Its name comes from `PHASESWEEP_RUN_NAME`. Keep training and final evaluation in the supplied run. To reopen it, follow `phasesweep explain mlflow.run_mode`. In distributed training, [log from one rank](config.md#multi-process-and-multi-gpu-trainers).
 
 ```python
 import mlflow
@@ -85,7 +85,7 @@ Transformers' MLflow callback ends its run at the end of training, so call `mlfl
 
 Each [checkpoint retry](runtime.md#interrupted-trials-rerun) gets a new managed run and retains the display name when it reuses the training directory. PhaseSweep finishes a run the trainer left open before reading it. A run the trainer ended `FAILED` or `KILLED` fails capture. A corrected reader can recover a run PhaseSweep ended after a read failure. Publishing that reading finishes the run and drops `phasesweep.outcome` and `phasesweep.status_before_delivery`.
 
-In **trainer** mode, your existing logger creates and finishes the run. The trainer receives `MLFLOW_TRACKING_URI` and the resolved `MLFLOW_EXPERIMENT_ID`, so a plain `mlflow.start_run()` opens it in the configured experiment. Bind that exact run once it exists:
+In **trainer** mode, your logger creates and finishes the run. PhaseSweep supplies `MLFLOW_TRACKING_URI` and the resolved `MLFLOW_EXPERIMENT_ID` in both modes. Bind the run your logger opens in that experiment.
 
 ```python
 import mlflow
@@ -100,7 +100,7 @@ with mlflow.start_run() as run:
 
 ## Select metrics and require evidence
 
-Every MLflow extractor declares its selector explicitly. Selection is independent of `metric.goal`, which ranks the selected scalars across trials.
+Set `select` explicitly on each extractor. It chooses a point within a trial, independently of how `metric.goal` ranks trials.
 
 With [repeats](config.md#repeats), each member has its own trial and bound MLflow run. Several native runs created inside one trial cannot supply a repeat group.
 

@@ -1,6 +1,6 @@
 # Configuration guide
 
-A configuration is one YAML file with the trainer's base inputs, an objective metric, and an ordered list of phases. The loader rejects duplicate keys and unknown fields before creating run artifacts. Use [`phasesweep validate CONFIG` and `phasesweep run CONFIG --dry-run`](runtime.md#validate-and-preview) to check a config and preview its launches.
+A configuration is one YAML file with the trainer's base inputs, an objective metric, and an ordered list of phases. Use [`phasesweep validate CONFIG` and `phasesweep run CONFIG --dry-run`](runtime.md#validate-and-preview) to check a config and preview its launches.
 
 Field types, defaults and validation constraints are in [config_reference.yaml](../src/phasesweep/config_reference.yaml) and available through [`phasesweep explain`](#reference-lookups). For runnable YAML, start with a [template](#templates) or [example.yaml](../examples/example.yaml) for one local CPU toy-trainer attempt. Relative config paths resolve against the YAML file's directory in the CLI and MCP. An `Experiment` built in Python resolves them against the process working directory. See [run-time overrides](#run-time-overrides) for `--set` and the [MCP operator guide](mcp.md#the-catalog) for separate catalog paths.
 
@@ -62,9 +62,9 @@ phases:
       optimizer.lr: {type: float, low: 0.00001, high: 0.001, log: true}
 ```
 
-Set `storage: auto` for a persistent local journal. Omitting `storage` or setting it to `null` keeps the study in memory. See the [`storage` reference](../src/phasesweep/config_reference.yaml) for journal paths and [storage and locks](runtime.md#storage-and-locks) for continuation.
+Set `storage: auto` for a [resumable local study](runtime.md#storage-and-locks). Use `phasesweep explain storage` for journal path syntax.
 
-The optional `provenance` mapping names inputs outside the YAML and the trainer's git work tree, such as the dataset revision or a dependency version; update a value whenever its input changes. The study compares `provenance` on continuation. When Git is available and the trainer's work tree has a commit, each launch can record the [commit and uncommitted changes to tracked files](runtime.md#trainer-code-state). This excludes untracked files and code outside that work tree. Use `provenance` for inputs the recorded state misses. See [storage and locks](runtime.md#storage-and-locks) for starting a fresh study and the [`code_revision` verdict](runtime.md#confound-verdicts) for comparisons across code states.
+The optional `provenance` mapping names inputs outside the YAML and the trainer's git work tree, such as the dataset revision or a dependency version; update a value whenever its input changes. The study compares `provenance` on continuation. Use `provenance` for inputs the [recorded Git state](runtime.md#trainer-code-state) misses, including untracked files and code outside that work tree. See [storage and locks](runtime.md#storage-and-locks) for starting a fresh study and the [`code_revision` verdict](runtime.md#confound-verdicts) for comparisons across code states.
 
 Set `allow_concurrent_sweeps: true` to start beside a running sweep. See [storage and locks](runtime.md#storage-and-locks) for the host guard and GPU pool setup.
 
@@ -156,7 +156,7 @@ A search space is finite when every key is `categorical`, an `int` range or a `f
 
 `grid` lists every cell and refuses an `n_trials` that leaves one out, unless `allow_partial_grid` is set. A seeded shuffle orders the cells, so even a partial run spreads across the space.
 
-TPE fits an adaptive model, and CMA-ES accepts numeric spaces only. See `phasesweep explain 'phases[].sampler'` for limits and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
+See `phasesweep explain 'phases[].sampler'` for valid settings and [Noisy objectives and small budgets](#noisy-objectives-and-small-budgets) for choosing a sampler.
 
 With persistent storage you can edit a phase's `search_space`, `sampler`, `repeats` and `fixed_overrides`, or rename the phase, between runs. The phase then starts a [new study](runtime.md#resolve-a-changed-study-or-trainer-environment) that keeps every finished trial it would still draw, and only the rest trains:
 
@@ -270,7 +270,7 @@ PhaseSweep applies inherited, fixed, sampled, and repeat overrides to `trainer_c
 
 Use the Transformers v4.57.3 [example script](https://github.com/huggingface/transformers/blob/v4.57.3/examples/pytorch/text-classification/run_glue.py) with the matching library and [dependencies](https://github.com/huggingface/transformers/blob/v4.57.3/examples/pytorch/text-classification/requirements.txt). Follow the [source-checkout preflight](#source-checkout-preflight). The script takes valueless `--do_train` and `--do_eval` flags and scalar `--key=value` settings.
 
-With `inherit_env: none`, set cache paths such as `HF_HOME` and `TORCH_HOME` in top-level `env`, or replace `none` with a list of the cache variables to inherit from your shell. Export any needed `HF_TOKEN` and `WANDB_API_KEY` in the launching shell and list their names in `execution.passthrough_env` to keep their values out of the study ledger. Leave `execution.record_env` off to keep credentials out of `environment.json`. See the [trainer contract](#trainer-contract).
+With `inherit_env: none`, set cache paths such as `HF_HOME` and `TORCH_HOME` in top-level `env`, or replace `none` with a list of the cache variables to inherit from your shell. Pass any needed `HF_TOKEN` or `WANDB_API_KEY` as described in the [trainer contract](#trainer-contract).
 
 Save this as `hf_sst2.yaml`. It schedules four fine-tunes at four distinct learning rates with one fixed trainer seed, ranked by validation loss. `n_jobs: 1` runs them sequentially, using the default single-GPU policy when a GPU is available.
 
@@ -340,8 +340,6 @@ PhaseSweep uses each launch's [evidence baseline](runtime.md#correct-a-reading-s
 If you correct how the trainer computes its metric in the middle of a sweep, set a [new `experiment` name](runtime.md#storage-and-locks) to train everything again. Under the old name finished trials keep their scores, and `min`, `max` and `first` can still pick one that a stopped or failed trial logged before the correction.
 
 Value files and `sha256` inputs must resolve inside their owning directory. A link such as `latest -> checkpoint-500` can point inside the trial directory. Readers and gates name a broken or wrong-kind link and its target. `required_file` and `artifact_size` with `source: file` or `source: directory` follow links outside the trial directory. With `source: json`, the size comes from a value file and the containment rule applies. File and directory gates can test artifacts an earlier attempt left in the trial directory.
-
-`metric.goal` ranks the scalar each trial's extractor selected.
 
 For envelope and W&B objectives, `evaluation_axis` names the training-progress axis used by the [`evaluation_point` check](runtime.md#confound-verdicts). Changing it, `checkpoint` or `expected_step` can [re-read kept evidence](runtime.md#correct-a-reading-setting). Constraint and observation extractors must leave `evaluation_axis` at its default. For `json_envelope`, it defaults to the envelope's `step`. Report any other axis in `evaluation.progress` using `report_objective(..., progress={...})`. See [W&B evidence](#wb-evidence) for the tracker default and how to log another axis.
 
@@ -428,7 +426,7 @@ metric:
 
 For plain keys, exact history matches take priority. With no exact match, the reader can use the final finite metric row when it differs from the summary by one binary64 step and no other neighboring value occurs. Larger or ambiguous differences leave the position unavailable.
 
-A phase's W&B readers and gates share one capture and must agree on endpoint, entity, and project. Their polling settings may differ: the capture polls at the shortest `poll_seconds` and waits the longest `timeout_seconds` among them. Separate gate-only phases with local objectives and constraints may use different targets. Editing `timeout_seconds` or `poll_seconds` keeps the study.
+For shared W&B targets and polling, use `phasesweep explain metric.extractor` or see the [W&B target reference](../src/phasesweep/config_reference.yaml). Polling settings can change [within a study](runtime.md#correct-a-reading-setting).
 
 PhaseSweep sets `WANDB_BASE_URL`, `WANDB_ENTITY`, and `WANDB_PROJECT` from the configured destination. Each run uses its attempt ID as `WANDB_RUN_ID` with `WANDB_RESUME=never`. Call `wandb.init()` without project, entity, ID, or resume arguments and call `wandb.finish()` after the last log. Conflicting configured identity settings, explicit `WANDB_RUN_ID` or `WANDB_RESUME`, and offline or disabled modes are refused before training. Each attempt stores its destination. Changing targets affects future attempts, while earlier runs are read at their recorded destinations.
 
@@ -451,7 +449,7 @@ Use the [trainer environment](#trainer-contract) to pass rotating credentials an
 
 ![PhaseSweep writes the trial's settings, runs your command and reads one score back. A score inside your bounds is COMPLETE and can win. One outside a bound or constraint is INFEASIBLE. A crash, trial timeout, missing score or failed gate is FAIL. A trial stopped from outside is INTERRUPTED, uses up no trial and runs again.](images/one-trial.svg)
 
-`execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. Relative program paths and `PATH` entries resolve in the trainer's directory. The directory is part of persistent study identity. See [moving a project or its runs](runtime.md#moving-a-project-or-its-runs) and [continuation checks](runtime.md#resolve-a-changed-study-or-trainer-environment) for resolving a mismatch.
+`execution.cwd` sets the trainer's directory. Relative values are anchored to the config file. When unset, the CLI uses its starting directory and MCP uses the catalog entry's `cwd`. Relative program paths and `PATH` entries resolve in the trainer's directory. The directory is part of persistent study identity. See [trainer directory mismatches](runtime.md#resolve-a-changed-study-or-trainer-environment) and [moving a project](runtime.md#moving-a-project-or-its-runs).
 
 PhaseSweep shell-quotes substituted paths and names and each `{overrides}` argument. Write `$VAR` or `${{VAR}}` for a shell variable. `{trial_id}` is the decimal trial number that opened the directory. Numbering starts at 0 in each study, and an in-place retry keeps that number even though its new ledger row has a different one. `{run_name}` takes the form `<experiment>-<phase>-<trial_id>-<attempt ID>` and includes the ID of the attempt that first used the trial directory. See [interrupted trials](runtime.md#interrupted-trials-rerun) for how retries reuse these values.
 
@@ -562,7 +560,7 @@ phases:
       optimizer.lr: {type: float, low: 1.0e-5, high: 1.0e-3, log: true}
 ```
 
-- `gpu_policy: whole_node` leases the listed GPUs together and exposes them as local devices 0 to N-1. Match `--nproc_per_node` to the list. See [GPU isolation](runtime.md#gpu-isolation) for validation and continuation.
+- Match `--nproc_per_node` to the number of GPUs. Ranks use local device indices from 0 to N-1. See [GPU isolation](runtime.md#gpu-isolation).
 - PhaseSweep sets nothing rank-specific: no `RANK`, `LOCAL_RANK`, `WORLD_SIZE`, `MASTER_ADDR` or `MASTER_PORT`. The launcher sets them for each rank.
 - The launcher is the trial's root process. PhaseSweep waits for it and takes its exit status as the trainer's, so it must wait for its ranks and exit nonzero when one fails; `torchrun` and `accelerate launch` both do.
 - Every rank sees the same objective path and tracker run ID. Gather on rank 0 and use only that rank to [write the result envelope](#reporting-an-objective) or log tracker metrics.
