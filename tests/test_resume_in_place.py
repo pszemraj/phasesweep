@@ -188,27 +188,6 @@ def test_log_regex_selects_over_the_logs_of_every_attempt(
     assert ctx.earlier_files == ([] if writer is None else ["stdout.log"])
 
 
-@pytest.mark.parametrize(
-    ("codes", "logs", "value"),
-    [
-        # A wrongly scaled loss, printed before the trainer was corrected.
-        (["old", "new", "new"], ["x=0.01\n", "x=0.5\n", "x=0.7\n"], 0.5),
-        # The corrected trainer found the training finished and printed nothing.
-        (["old", "old", "new"], ["x=0.01\n", "x=0.5\n", ""], 0.01),
-    ],
-)
-def test_log_regex_joins_only_the_logs_of_attempts_that_ran_the_same_code(
-    tmp_path: Path, codes: list[str], logs: list[str], value: float
-) -> None:
-    """``min`` selects over the newest attempt that printed a score and the attempts that ran its code."""
-    extractor = LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)", select="min")
-    ctx = dataclasses.replace(
-        _attempts_context(tmp_path, logs),
-        code={f"a{n}": code for n, code in enumerate(codes)},
-    )
-    assert run_extractor(ctx, extractor) == value
-
-
 def test_json_and_size_readers_take_the_stream_an_earlier_attempt_printed(tmp_path: Path) -> None:
     """The JSON document on stdout is the newest attempt's that printed one, and a size gate asks for a minimum over every attempt's log."""
     ctx = _attempts_context(tmp_path, ['{"loss": 0.4}\n', '{"loss": 0.2}\n', ""])
@@ -468,6 +447,20 @@ def test_a_rerun_that_only_evaluated_reads_what_the_stopped_loop_printed(tmp_pat
     (log,) = winner.objective_provenance["local_constraint_files"]
     assert log["attempt_id"] == first.user_attrs[ATTEMPT_ID_ATTR]
     assert run_experiment(experiment)["p"].trial_number == winner.trial_number
+
+
+@pytest.mark.integration
+def test_an_edited_trainer_keeps_the_best_score_printed_before_its_resume(tmp_path: Path) -> None:
+    """``min`` still selects a stopped attempt's score after an edit to the trainer, since the rerun prints only what follows its checkpoint."""
+    metric = Metric(
+        extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)", select="min")
+    )
+    body = _trainer(tmp_path, '    print("x=0.1")', 'print("x=0.5")')
+    experiment = _interrupt_first_attempt(tmp_path, body, metric)
+    trainer = tmp_path / "trainer.py"
+    trainer.write_text(trainer.read_text() + "# a comment\n")
+
+    assert run_experiment(experiment)["p"].metric == 0.1
 
 
 @pytest.mark.integration

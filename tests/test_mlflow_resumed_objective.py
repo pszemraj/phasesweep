@@ -235,49 +235,6 @@ def test_a_trainer_owned_rerun_is_scored_from_an_earlier_run_its_trainer_never_e
     assert capture["binding"]["run_id"] == ("native-id" if bound else "stopped")
 
 
-@pytest.mark.parametrize(
-    ("codes", "expected"),
-    [(("same", "same"), 0.01), (("old", "new"), 0.5)],
-    ids=["same", "edited"],
-)
-def test_a_minimum_covers_only_the_runs_that_ran_the_same_code(
-    codes: tuple[str, str], expected: float
-) -> None:
-    """``min`` selects over the bound run and the earlier runs that ran its code, while an exact step is read from whichever run logged it."""
-    own = mlflow_binding()
-    prior = {**own, "run_id": "stopped", "attempt_id": "e" * 32}
-    histories = {"stopped": (1, 0.01), own["run_id"]: (2, 0.5)}
-    runs = {
-        "stopped": mlflow_run(prior, status="KILLED", metrics={"loss": 0.01}),
-        own["run_id"]: mlflow_run(own, metrics={"loss": 0.5}),
-    }
-    best = MlflowExtractor(type="mlflow", metric_key="loss", select="min")
-    first = MlflowExtractor(type="mlflow", metric_key="loss", select="step", step=1)
-
-    def history(run_id: str, _metric: str) -> list[SimpleNamespace]:
-        step, value = histories[run_id]
-        return [SimpleNamespace(value=value, step=step, timestamp=step)]
-
-    capture = _capture(
-        SimpleNamespace(get_run=runs.__getitem__, get_metric_history=history),
-        {
-            "binding": own,
-            "earlier": [prior],
-            "code": dict(zip((prior["attempt_id"], own["attempt_id"]), codes, strict=True)),
-            "query": {
-                "gates": [],
-                "selections": {observation_id(s): s.model_dump() for s in (best, first)},
-                "objective": best.model_dump(),
-            },
-            "settings": {"timeout_seconds": 10},
-            "timeout_at": time.monotonic() + 10,
-        },
-    )
-
-    values = {s.select: capture["observations"][observation_id(s)]["value"] for s in (best, first)}
-    assert values == {"min": expected, "step": 0.01}
-
-
 def test_a_stand_in_that_logs_and_finishes_during_capture_is_read_again() -> None:
     """When the run standing in for an unbound rerun logs a point and finishes while its history is read, the capture reads it again, so the frozen observation and the status come from one reading."""
     binding = {**mlflow_binding(), "run_mode": "trainer"}
@@ -298,7 +255,6 @@ def test_a_stand_in_that_logs_and_finishes_during_capture_is_read_again() -> Non
         {
             "binding": None,
             "earlier": [binding],
-            "code": {},
             "query": {
                 "gates": [],
                 "selections": {observation_id(spec): spec.model_dump()},

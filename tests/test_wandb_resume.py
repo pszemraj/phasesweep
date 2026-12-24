@@ -137,26 +137,6 @@ def test_native_extrema_reduce_over_the_trial_runs(
     assert sorted(scanned) == ["opener", "rerun"]
 
 
-@pytest.mark.parametrize("axis", ["eval/step", "_step"])
-def test_merging_leaves_out_a_run_of_other_code(monkeypatch: pytest.MonkeyPatch, axis: str) -> None:
-    """The minimum an earlier attempt logged before its trainer was corrected is no result of the corrected one."""
-    key = "eval/loss.min"
-    runs = {
-        "opener": _run("killed", {"_step": 0, key: 0.01}, _rows(0.01, axis=(10,))),
-        "rerun": _run("finished", {"_step": 0, key: 0.5}, _rows(0.5, axis=(20,))),
-    }
-    _serve(monkeypatch, runs)
-    capture = _poll(
-        "opener",
-        required=(key,),
-        merged_keys=(key,),
-        objective_key=key,
-        evaluation_axis=axis,
-        code={"opener": "old", "rerun": "new"},
-    )
-    assert capture["values"] == {key: 0.5}
-
-
 def test_a_written_minimum_competes_as_logged_unless_merging_is_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

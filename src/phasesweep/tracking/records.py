@@ -238,14 +238,13 @@ class CaptureRequest(TypedDict):
     """Worker request to fetch finished evidence for a bound run and the trial's earlier runs.
 
     ``binding`` is ``None`` for a trainer-owned rerun that bound no run, which ``earlier``
-    then scores alone. ``code`` identifies each attempt's code.
+    then scores alone.
     """
 
     action: Literal["capture"]
     settings: MlflowTarget
     binding: RunBinding | None
     earlier: list[RunBinding]
-    code: dict[str, str]
     query: MlflowQuery
     timeout_at: float
 

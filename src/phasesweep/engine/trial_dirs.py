@@ -14,7 +14,6 @@ from optuna.trial import FrozenTrial
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _attempt_process_resolution
-from phasesweep.engine.code_state import trial_code_identity
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
 from phasesweep.engine.optuna import _study_phase, taken_from
@@ -162,8 +161,6 @@ class DirectoryHistory(NamedTuple):
     earlier: tuple[tuple[str, str], ...] = ()
     # The first later launch's baseline, or why the shared files cannot be attributed.
     next_launch: EvidenceBaseline | str | None = None
-    # The code identity of each attempt launched here, by attempt ID.
-    code: Mapping[str, str] = {}
 
 
 class DirectoryLaunch(NamedTuple):
@@ -388,10 +385,6 @@ def directory_history(
             for launch in sorted(earlier, key=lambda launch: launch.order)
         ),
         next_launch,
-        {
-            launch.attempt_id: trial_code_identity(attempts[launch.attempt_id].trial)
-            for launch in candidates
-        },
     )
 
 

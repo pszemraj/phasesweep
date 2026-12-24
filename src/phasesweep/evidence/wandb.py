@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, Protocol, TypedDict
 
-from phasesweep.evidence.history import merge_attempt_histories, same_code_attempts
+from phasesweep.evidence.history import merge_attempt_histories
 from phasesweep.runtime.json import JsonObject, json_list, json_required, number_or_none
 from phasesweep.runtime.remote_worker import (
     error_chain,
@@ -179,7 +179,6 @@ def poll_wandb_summary(
     presence_keys: Iterable[str] = (),
     objective_key: str | None = None,
     earlier: Sequence[WandbRunAddress] = (),
-    code: Mapping[str, str] | None = None,
     evaluation_axis: str = "_step",
     environment: Mapping[str, str] | None = None,
     deadline: float | None = None,
@@ -204,8 +203,6 @@ def poll_wandb_summary(
         objective, defaults to None.
     :param Sequence[WandbRunAddress] earlier: The runs of the earlier attempts that trained
         in the attempt's directory, oldest first; empty for a first attempt.
-    :param Mapping[str, str] | None code: The code identity of each run's attempt, by run ID;
-        only runs of the same code are reduced together. Defaults to none.
     :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
     :param Mapping[str, str] | None environment: Actual composed trainer environment.
     :param float | None deadline: Absolute deadline including worker startup.
@@ -242,7 +239,6 @@ def poll_wandb_summary(
             "presence_keys": list(presence_keys),
             "objective_key": objective_key,
             "earlier": [dict(address) for address in earlier],
-            "code": dict(code or {}),
             "evaluation_axis": evaluation_axis,
             "deadline": deadline,
         },
@@ -604,15 +600,13 @@ def _merged_extrema(
     *,
     axis: str,
     histories: Sequence[list[dict[str, object]]],
-    codes: Sequence[str | None],
 ) -> dict[str, float]:
-    """Reduce explicitly selected extrema over the checkpoint attempts that ran the same code.
+    """Reduce explicitly selected extrema over checkpoint attempts.
 
     :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
     :param tuple[str, ...] keys: Configured min/max keys, each present in at least one summary.
     :param str axis: Trainer progress key, or ``_step`` to reduce the per-run summaries.
     :param Sequence[list[dict[str, object]]] histories: Rows for each run in order on a trainer axis.
-    :param Sequence[str | None] codes: The code identity of each run in order.
     :return dict[str, float]: Reduced extrema keyed by their exact summary names.
     :raises _InvalidEvidenceError: A series cannot be placed on the axis or has no finite observation.
     """
@@ -620,25 +614,15 @@ def _merged_extrema(
     if axis == "_step":
         for key in keys:
             reduce = min if key.endswith(".min") else max
-            numbers = [
-                (code, n)
-                for code, run in zip(codes, runs, strict=True)
-                if (n := _metric_number(run.summary_metrics.get(key))) is not None
-                and math.isfinite(n)
-            ]
-            reduced[key] = reduce(same_code_attempts(numbers))
+            numbers = (_metric_number(run.summary_metrics.get(key)) for run in runs)
+            reduced[key] = reduce(n for n in numbers if n is not None and math.isfinite(n))
         return reduced
 
     retained: dict[str, list[float]] = {}
     for key in keys:
         series = key.rsplit(".", 1)[0]
         if series not in retained:
-            measured = [
-                (code, rows)
-                for code, rows in zip(codes, histories, strict=True)
-                if any(series in row for row in rows)
-            ]
-            points = [_attempt_series(rows, series, axis) for rows in same_code_attempts(measured)]
+            points = [_attempt_series(rows, series, axis) for rows in histories]
             retained[series] = [n for n in merge_attempt_histories(points) if math.isfinite(n)]
         if not retained[series]:
             raise _InvalidEvidenceError(
@@ -793,7 +777,6 @@ def _poll_wandb_summary(
     presence_keys: Iterable[str] = (),
     objective_key: str | None = None,
     earlier: Sequence[WandbRunAddress] = (),
-    code: Mapping[str, str] | None = None,
     evaluation_axis: str = "_step",
     deadline: float | None = None,
 ) -> dict[str, object]:
@@ -818,7 +801,6 @@ def _poll_wandb_summary(
     :param str | None objective_key: The objective's summary key when W&B supplies the
         objective, defaults to None.
     :param Sequence[WandbRunAddress] earlier: The trial's earlier runs, oldest first.
-    :param Mapping[str, str] | None code: The code identity of each run's attempt, by run ID.
     :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
     :param float | None deadline: Absolute ``time.monotonic()`` deadline from the parent.
     :return dict[str, object]: Numeric values, present keys, and retrieval time.
@@ -952,13 +934,7 @@ def _poll_wandb_summary(
                 else []
             )
             scored.values.update(
-                _merged_extrema(
-                    runs,
-                    merged,
-                    axis=evaluation_axis,
-                    histories=histories,
-                    codes=[(code or {}).get(address["run_id"]) for address, _ in addressed_runs],
-                )
+                _merged_extrema(runs, merged, axis=evaluation_axis, histories=histories)
             )
         cache = answers, scored
         return scored

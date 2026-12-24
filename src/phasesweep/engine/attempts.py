@@ -1239,7 +1239,6 @@ def read_finished_attempt(
             else None
         ),
         earlier_attempts=history.earlier,
-        code=history.code,
         measured_gates=() if artifacts is None else artifacts.measured,
     )
     worker: contextlib.AbstractContextManager[tuple[str, Path] | None] = contextlib.nullcontext()

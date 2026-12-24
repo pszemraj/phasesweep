@@ -8,16 +8,6 @@ from typing import TypeVar
 _T = TypeVar("_T")
 
 
-def same_code_attempts(attempts: Sequence[tuple[str | None, _T]]) -> list[_T]:
-    """Keep the attempts whose output is one measurement with the newest's: those that ran its code.
-
-    :param Sequence[tuple[str | None, _T]] attempts: Code identity and output of each attempt
-        that measured something, oldest first.
-    :return list[_T]: Their outputs in order.
-    """
-    return [output for code, output in attempts if code == attempts[-1][0]]
-
-
 def merge_attempt_histories(
     histories: Sequence[Sequence[tuple[int | float, _T]]],
 ) -> list[_T]:

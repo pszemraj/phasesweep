@@ -556,7 +556,7 @@ LogRegexExtractor:
   # A missing or unreadable file, or no numeric match, fails the read. Bytes that are not valid UTF-8 match as replacement characters.
   type: "log_regex" (required)
 
-  # Log file. Python logging writes to stderr.log by default. A file the trainer appends to across attempts is read whole, with the lines of an older script.
+  # Log file. Python logging writes to stderr.log by default. A log the trainer keeps across attempts is read whole once the rerun writes to it.
   file: string = "stdout.log"
 
   # Python regular expression whose required group (?P<value>...) captures the whole metric token.
@@ -567,7 +567,8 @@ LogRegexExtractor:
 
   # Select by position (first or last) or value (min or max, first match on ties).
   # min and max fail the read on any non-finite match, selected or not, unless a later attempt printed others.
-  # In stdout.log and stderr.log it selects over the attempts of a resumed trial that ran the same code, oldest first.
+  # In stdout.log and stderr.log it selects over all attempts of a resumed trial, oldest first.
+  # Warning: that includes attempts from before you corrected the trainer's metric. A new experiment name trains everything again.
   select: "last" | "first" | "min" | "max" = "last"
 
 # Requires: the top-level mlflow block.
@@ -600,7 +601,7 @@ WandbExtractor:
   # Warning: on a first attempt, a missing numeric key fails the read.
   metric_key: string (required)
 
-  # Reduce the minimum or maximum across a resumed trial's attempts that ran the same code. false uses the exact summary value.
+  # Reduce the minimum or maximum across attempts in a reused checkpoint directory. false uses the exact summary value.
   # Warning: with false, a define_metric min or max read after a rerun from a checkpoint covers only the rows that rerun logged.
   # Requires: when true, metric_key has the form <series>.min or <series>.max.
   # Extractors reading the same metric_key must agree on merge_attempts.

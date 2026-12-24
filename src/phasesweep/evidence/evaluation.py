@@ -24,7 +24,6 @@ from phasesweep.evidence.baseline import (
     read_evidence_baseline,
     walk_directory,
 )
-from phasesweep.evidence.history import same_code_attempts
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
     Gate,
@@ -618,9 +617,6 @@ class TrialContext:
     # (generation ID, attempt ID) of the earlier attempts that trained in trial_dir, oldest
     # first, whose captured streams and tracker histories are the start of this trial's.
     earlier_attempts: tuple[tuple[str, str], ...] = ()
-    # The code identity of each attempt there, this one included, by attempt ID
-    # (``engine.code_state.trial_code_identity``).
-    code: Mapping[str, str] = field(default_factory=dict, compare=False)
     # Reading a terminal attempt uses a separately registered worker process.
     worker_process: tuple[str, Path] | None = None
     # Artifact gates of an attempt whose trial directory is gone or was reused by a later launch,
@@ -947,7 +943,7 @@ def _extract_log_regex(
         raise ExtractorError(f"Could not read log file {cfg.file!r}: {exc}") from exc
 
     pattern = re.compile(cfg.pattern)
-    scans: list[tuple[str | None, _LogScan]] = []
+    value: float | None = None
     skipped: _LogScan | None = None
     for path in logs:
         # A trainer may write a whole result file without a line end, so only a stream can be cut.
@@ -958,12 +954,9 @@ def _extract_log_regex(
             raise ExtractorError(f"Could not read log file at {path}: {exc}") from exc
         if scan.unparseable is not None and skipped is None:
             skipped = scan
-        if scan.value is not None:
-            scans.append((ctx.code.get(path.parent.name), scan))
-    value: float | None = None
-    # A score an edited trainer printed before the edit is no value of the code that ran last.
-    for scan in same_code_attempts(scans):
-        if scan.value is not None and (value is None or _replaces(cfg.select, scan.value, value)):
+        if scan.value is None:
+            continue
+        if value is None or _replaces(cfg.select, scan.value, value):
             value, source = scan.value, scan
     if skipped is not None:
         if value is None:
@@ -1098,7 +1091,6 @@ def _capture_wandb(
                 presence_keys=query.presence_keys,
                 objective_key=query.objective_key,
                 earlier=earlier,
-                code=ctx.code,
                 evaluation_axis=(
                     source.evaluation_axis if isinstance(source, WandbExtractor) else "_step"
                 ),
@@ -1353,7 +1345,6 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
                 "settings": ctx.mlflow_settings,
                 "binding": binding,
                 "earlier": earlier,
-                "code": dict(ctx.code),
                 "query": ctx.mlflow_query,
                 "timeout_at": stop,
             },

@@ -708,10 +708,9 @@ def _metric_records(client: _SdkClient, run_id: str, key: str) -> list[Mapping[s
 def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
     """Wait for the bound run to finish, then capture its evidence merged over earlier runs.
 
-    Each metric's history is the bound run's merged over the trial's earlier runs, for ``min``
-    and ``max`` only those that ran the same code; a trainer-owned rerun that bound no run is
-    read from the earlier runs alone, the newest one with trainer metrics standing in as the
-    bound run.
+    Each metric's history is the bound run's merged over the trial's earlier runs; a
+    trainer-owned rerun that bound no run is read from those runs alone, the newest one with
+    trainer metrics standing in as the bound run.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
     :param CaptureRequest request: Target, bound run or ``None``, earlier runs oldest first, and
@@ -724,7 +723,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
     :return JsonObject: The capture, plus ``objective_run_id`` naming the run whose history
         supplied the objective.
     """
-    from phasesweep.evidence.history import merge_attempt_histories, same_code_attempts
+    from phasesweep.evidence.history import merge_attempt_histories
     from phasesweep.evidence.mlflow import history_position, observation_id, select_observation
     from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
 
@@ -823,23 +822,13 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                     history = _metric_records(client, binding["run_id"], key)
                     if not history:
                         raise ValueError(f"{finished} with metric {key!r} but no history for it.")
-                measured = [
-                    (
-                        request["code"].get(attempt["attempt_id"]),
-                        [(history_position(r)[0], r) for r in points],
-                    )
-                    for attempt, points in (
-                        *((p, _metric_records(client, p["run_id"], key)) for p in earlier),
-                        (binding, history),
-                    )
-                    if points
-                ]
-                every = merge_attempt_histories([points for _, points in measured])
-                same_code = merge_attempt_histories(same_code_attempts(measured))
+                attempts = [*(_metric_records(client, p["run_id"], key) for p in earlier), history]
+                records = merge_attempt_histories(
+                    [[(history_position(r)[0], r) for r in attempt] for attempt in attempts]
+                )
                 for identity, spec in selections.items():
                     if spec.metric_key != key:
                         continue
-                    records = same_code if spec.select in ("min", "max") else every
                     if identity != observation_id(objective):
                         observations[identity] = select_observation(records, spec)
                         continue
@@ -1083,7 +1072,6 @@ def _dispatch(request: JsonObject) -> JsonObject:
                     None if request["binding"] is None else validate_binding(request["binding"])
                 ),
                 "earlier": [validate_binding(item) for item in earlier],
-                "code": json_map(request["code"], str) or {},
                 "query": parse_query(request["query"]),
                 "timeout_at": json_required(request["timeout_at"], int, float, label="timeout_at"),
             },
