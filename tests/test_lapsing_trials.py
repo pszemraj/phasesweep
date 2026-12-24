@@ -326,6 +326,29 @@ def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
     assert len(_launched(launches)) == 3 + 5
 
 
+def test_kept_failures_read_after_a_launch_still_end_the_phase(tmp_path: Path) -> None:
+    """A gate only the child has makes it train the cell it had taken. The failures it keeps are read after that launch and stand at the limit, so the failing cell is not trained again."""
+    trainer, launches = _trainer(tmp_path, "3 1 0", always=True)
+    parent = _experiment(tmp_path, trainer, "grid", 3, fixed_overrides={"y": 0})
+    child: JsonObject = {
+        "name": "q",
+        "gpu_policy": "none",
+        "inherits": ["p"],
+        "sampler": {"type": "grid"},
+        "n_trials": 10,
+        "search_space": {"y": {"type": "categorical", "choices": [0, 1, 2]}},
+    }
+
+    def run(*gates: JsonObject) -> list[str]:
+        before = len(_launched(launches))
+        phase = Phase.model_validate({**child, "gates": list(gates)})
+        run_experiment(parent.model_copy(update={"phases": [*parent.phases, phase]}))
+        return _launched(launches)[before:]
+
+    assert run().count("3 1 0") == 5
+    assert run({"type": "required_file", "path": "stdout.log"}) == ["3 0 0"]
+
+
 def test_a_value_added_later_trains_before_the_retries_an_earlier_run_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -487,9 +510,12 @@ def test_the_failure_limit_still_aborts_a_phase_with_values_untried(tmp_path: Pa
     assert len(_launched(launches)) == 2
 
 
-def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(tmp_path: Path) -> None:
+@pytest.mark.parametrize("twice", ["2 0 2", "3 0 2"])
+def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
+    tmp_path: Path, twice: str
+) -> None:
     """A kept retry left out would leave its slot to a new group, and one that failed again, taken too early, would launch a third before the results still to be placed."""
-    trainer, launches = _trainer(tmp_path, "1 0 2", "2 0 2", "3 0 2", "3 0 2")
+    trainer, launches = _trainer(tmp_path, "1 0 2", "2 0 2", "3 0 2", twice)
     shape = {
         "sampler": {"type": "random", "seed": 0},
         "repeats": {"key": "seed", "values": [1, 2]},
