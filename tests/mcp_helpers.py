@@ -13,7 +13,6 @@ import threading
 import time
 import typing
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
 from pathlib import Path
 from typing import IO, Required, TypedDict, Unpack
 
@@ -711,12 +710,10 @@ def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
         pending = pending_store.get(run_id)
         assert pending is not None
         pending_store.update(
-            replace(
-                pending,
+            pending.spawned(
                 pid=DummyProc.pid,
                 pgid=DummyProc.pid,
                 pid_starttime=read_proc_starttime(DummyProc.pid),
-                launch_state="spawned",
                 boot_id=read_boot_id(),
                 pid_namespace=read_pid_namespace(),
             )

@@ -10,7 +10,7 @@ import json
 import logging
 import os
 from collections.abc import Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import (
@@ -322,6 +322,37 @@ class RunHandle:
     # The experiment's current generation as the launch read it, None when no pointer named a
     # safe id: a sweep on disk supersedes this run only with a generation written later.
     prior_generation_id: StrictStr | None = None
+
+    def spawned(
+        self,
+        pid: int,
+        pid_starttime: int | None,
+        boot_id: str | None,
+        pid_namespace: str | None,
+        *,
+        pgid: int,
+    ) -> RunHandle:
+        """Bind the runner identity observed during launch to this handle.
+
+        The runner persists only a complete identity. The server also needs a handle
+        for cleanup if reading that identity failed partway through launch.
+
+        :param int pid: Runner PID.
+        :param int | None pid_starttime: Process start time, if read.
+        :param str | None boot_id: Host boot ID, if read.
+        :param str | None pid_namespace: PID namespace, if read.
+        :param int pgid: Runner process group, its PID when starting a new session.
+        :return RunHandle: The spawned handle.
+        """
+        return replace(
+            self,
+            pid=pid,
+            pgid=pgid,
+            pid_starttime=pid_starttime,
+            launch_state="spawned",
+            boot_id=boot_id,
+            pid_namespace=pid_namespace,
+        )
 
     @property
     def process_identity(self) -> ProcessIdentity:

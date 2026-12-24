@@ -245,35 +245,6 @@ def _run_elapsed_seconds(
     return max(0, round((ended - started).total_seconds()))
 
 
-def _spawned_handle(
-    pending: RunHandle,
-    proc: subprocess.Popen[bytes],
-    pid_starttime: int | None,
-    boot_id: str | None,
-    pid_namespace: str | None,
-) -> RunHandle:
-    """Give a launch's handle the identity of the runner it spawned.
-
-    :param RunHandle pending: The launch's pre-spawn handle.
-    :param subprocess.Popen[bytes] proc: The runner, which leads its own session, so its PID
-        is its group id.
-    :param int | None pid_starttime: The runner's start time, if read.
-    :param str | None boot_id: The host's boot id, if read.
-    :param str | None pid_namespace: This server's PID namespace.
-    :return RunHandle: The spawned handle; a missing start time makes its cleanup refuse to
-        signal.
-    """
-    return replace(
-        pending,
-        pid=proc.pid,
-        pgid=proc.pid,
-        pid_starttime=pid_starttime,
-        launch_state="spawned",
-        boot_id=boot_id,
-        pid_namespace=pid_namespace,
-    )
-
-
 class _RunRead(NamedTuple):
     """One run's resolved handle and the status and winners read for it."""
 
@@ -1565,7 +1536,9 @@ class PhaseSweepMCP:
                 )
                 pid_starttime = read_proc_starttime(proc.pid)
                 boot_id = read_boot_id()
-                handle = _spawned_handle(pending, proc, pid_starttime, boot_id, pid_namespace)
+                handle = pending.spawned(
+                    proc.pid, pid_starttime, boot_id, pid_namespace, pgid=proc.pid
+                )
                 os.close(ready_write)
                 ready_write = -1
                 os.close(ack_read)
@@ -1609,7 +1582,7 @@ class PhaseSweepMCP:
                     except Exception:
                         log.exception("cannot read the start time of runner run_id=%s", run_id)
                 cleanup_confirmed = self._terminate_failed_spawn(
-                    _spawned_handle(pending, proc, pid_starttime, boot_id, pid_namespace),
+                    pending.spawned(proc.pid, pid_starttime, boot_id, pid_namespace, pgid=proc.pid),
                     exc,
                     acknowledged=runner_acknowledged,
                 )

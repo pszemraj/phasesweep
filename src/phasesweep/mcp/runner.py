@@ -9,7 +9,6 @@ import os
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
 
 from phasesweep.config.models import Experiment
@@ -253,15 +252,7 @@ def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
     pending = store.get(run_id)
     # The server created the handle before the spawn, and the lease this runner holds keeps it.
     assert pending is not None
-    handle = replace(
-        pending,
-        pid=pid,
-        pgid=os.getpgrp(),
-        pid_starttime=pid_starttime,
-        launch_state="spawned",
-        boot_id=boot_id,
-        pid_namespace=pid_namespace,
-    )
+    handle = pending.spawned(pid, pid_starttime, boot_id, pid_namespace, pgid=os.getpgrp())
     store.update(handle)
     return handle
 
