@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import signal
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -18,10 +18,9 @@ from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.engine.state import Winner
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
-from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationUnavailableError
-from phasesweep.tracking.records import WINNER_GENERATION_TAG_PREFIX, TrackingAction
+from phasesweep.tracking.records import WINNER_GENERATION_TAG_PREFIX, RunBinding, TrackingAction
 from phasesweep.tracking.session import BINDING_FILE, attempt_tracking_records
 from tests.tracking_helpers import remote_mlflow_example
 
@@ -34,7 +33,8 @@ def _chain(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    child_loss: float,
+    child_loss: float = 5.0,
+    improves: Callable[[RunBinding], bool] | None = None,
     names: tuple[str, str] = ("depth", "rate"),
 ) -> tuple[Experiment, list[JsonObject]]:
     """Build the packaged MLflow depth-then-rate chain, whose child starts at the parent's measured cell.
@@ -43,30 +43,23 @@ def _chain(
 
     :param Path tmp_path: Scratch root for the runs.
     :param pytest.MonkeyPatch monkeypatch: Replaces the MLflow answers with in-process ones.
-    :param float child_loss: The loss a trained child cell scores.
+    :param float child_loss: The loss a trained child cell scores, defaults to 5.0.
+    :param Callable[[RunBinding], bool] | None improves: Identify runs that beat the parent after the first publication.
     :param tuple[str, str] names: The parent's and the child's phase names.
     :return tuple[Experiment, list[JsonObject]]: The experiment and the list collecting every upload.
     """
-    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+
+    def metrics(binding: RunBinding) -> dict[str, float]:
+        """Score the training run before its observations are read."""
+        if improves is not None and improves(binding):
+            return {"eval/loss": _PARENT_LOSS / 2}
+        return {"eval/loss": child_loss if binding["phase"].endswith(names[1]) else _PARENT_LOSS}
+
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch, metrics=metrics)
     parent, child = config["phases"]
     child["inherits"] = [names[0]]
     parent["name"], child["name"] = names
     config["storage"] = "auto"
-    respond = session.request_operation
-
-    def capture(request: JsonObject, **kwargs: object) -> JsonObject:
-        result = respond(request, **kwargs)
-        if request["action"] == "capture":
-            for key, observation in result["observations"].items():
-                if "eval/loss" in key:
-                    trained = request["binding"]["phase"]
-                    observation["value"] = (
-                        child_loss if trained.endswith(names[1]) else _PARENT_LOSS
-                    )
-        return result
-
-    monkeypatch.setattr(session, "request_operation", capture)
-    monkeypatch.setattr(worker, "request_operation", capture)
     return Experiment.model_validate(config), uploads
 
 
@@ -120,7 +113,7 @@ def test_a_taken_cell_that_wins_the_child_leaves_one_run_that_wins_both_phases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, str]
 ) -> None:
     """The taken cell creates no run; the parent's run carries both winner artifacts and lists both phases in config order in its generation tag, with no inherits tag pointing at itself."""
-    experiment, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0, names=names)
+    experiment, uploads = _chain(tmp_path, monkeypatch, names=names)
     parent, child = names
 
     winners, generation = _published(experiment)
@@ -144,7 +137,7 @@ def test_a_taken_run_never_inherits_from_the_childs_other_parent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A child of two independent phases takes the first one's winner. That run trained before the second phase and gets no tag naming it as a parent."""
-    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    chain, uploads = _chain(tmp_path, monkeypatch)
     config = chain.model_dump(mode="json", exclude_unset=True)
     config["trainer_config"]["optimizer"]["decay"] = 0
     config["phases"][1] |= {
@@ -192,7 +185,7 @@ def test_replaying_the_finished_chain_changes_no_tag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A launch-free replay, a second save of the generation's records and a repeated sync leave the run's tags as the first publication set them."""
-    experiment, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    experiment, uploads = _chain(tmp_path, monkeypatch)
     _, generation = _published(experiment)
     shared = _winner_run(uploads, "depth")
     before = dict(_shown(uploads)[shared].tags)
@@ -212,7 +205,7 @@ def test_a_publication_cut_after_the_first_phase_tag_ends_with_both_phases(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The first winner record reaches the run before the second is lost; sync resends the second, and both phases are listed once, however many times it runs."""
-    experiment, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    experiment, uploads = _chain(tmp_path, monkeypatch)
     sent = session.call_tracking
 
     def unanswered(
@@ -248,7 +241,7 @@ def test_a_reading_resolves_the_taken_row_to_the_parents_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, str]
 ) -> None:
     """Whichever phase sorts first, the attempt behind a taken row is read from the parent's own row and never from the child's copy."""
-    experiment, _ = _chain(tmp_path, monkeypatch, child_loss=5.0, names=names)
+    experiment, _ = _chain(tmp_path, monkeypatch, names=names)
     winners, generation = _published(experiment)
     parent = names[0]
 
@@ -266,7 +259,12 @@ def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The parent alone is published, then its other depth, which the child fixes, scores better and a stop right after the child takes that trial leaves the publication ending before it. A run from the child publishes the parent's earlier winner beside the child's newer one, whose run gets the child's winner artifact and the winner tag and keeps its own trial number."""
-    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    first: str | None = None
+    chain, uploads = _chain(
+        tmp_path,
+        monkeypatch,
+        improves=lambda run: first is not None and run["generation_id"] != first,
+    )
     config = chain.model_dump(mode="json", exclude_unset=True)
     parent, child = config["phases"]
     parent |= {
@@ -278,21 +276,7 @@ def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
     parent["n_trials"] = 2
     child["fixed_overrides"] = {"model.depth": 5 - earlier["depth"].params["model.depth"]}
     experiment = Experiment.model_validate(config)
-    respond, adopt = session.request_operation, phase_ops.adopt_kept_attempts
-
-    def improve(request: JsonObject, **kwargs: object) -> JsonObject:
-        """Halve the loss of every trial trained after the first publication.
-
-        :param JsonObject request: The worker request.
-        :param object kwargs: The request's transport settings.
-        :return JsonObject: The worker's answer.
-        """
-        result = respond(request, **kwargs)
-        if request["action"] == "capture" and request["binding"]["generation_id"] != first:
-            for key, observation in result["observations"].items():
-                if "eval/loss" in key:
-                    observation["value"] = _PARENT_LOSS / 2
-        return result
+    adopt = phase_ops.adopt_kept_attempts
 
     def stop(experiment: Experiment, phase: Phase, *args: object, **kwargs: object) -> object:
         """Interrupt the child once its takes are written.
@@ -309,8 +293,6 @@ def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
             raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
         return adoption
 
-    monkeypatch.setattr(session, "request_operation", improve)
-    monkeypatch.setattr(worker, "request_operation", improve)
     with monkeypatch.context() as interruption, pytest.raises(PhaseSweepShutdown):
         interruption.setattr(phase_ops, "adopt_kept_attempts", stop)
         run_experiment(experiment)
@@ -333,7 +315,17 @@ def test_a_renamed_parents_run_names_the_phases_that_select_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, beaten: bool
 ) -> None:
     """A renamed parent takes the runs it trained under its old name, so the run it selects keeps its objective, trial number and winner tag. The tag of the generation names the child too, until a new value of the child beats it."""
-    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    first: str | None = None
+    chain, uploads = _chain(
+        tmp_path,
+        monkeypatch,
+        improves=lambda run: (
+            beaten
+            and first is not None
+            and run["phase"] == "rate"
+            and run["generation_id"] != first
+        ),
+    )
     earlier, first = _published(chain)
     taken = earlier["rate"].attempt_id
     assert taken == earlier["depth"].attempt_id
@@ -344,26 +336,6 @@ def test_a_renamed_parents_run_names_the_phases_that_select_it(
     if beaten:
         child["n_trials"] = 3
         child["search_space"]["optimizer.rate"]["choices"].append(7)
-        respond = session.request_operation
-
-        def improve(request: JsonObject, **kwargs: object) -> JsonObject:
-            """Halve the loss of the child's trials trained after the first publication.
-
-            :param JsonObject request: The worker request.
-            :param object kwargs: The request's transport settings.
-            :return JsonObject: The worker's answer.
-            """
-            result = respond(request, **kwargs)
-            if request["action"] == "capture":
-                binding = request["binding"]
-                if binding["phase"] == "rate" and binding["generation_id"] != first:
-                    for key, observation in result["observations"].items():
-                        if "eval/loss" in key:
-                            observation["value"] = _PARENT_LOSS / 2
-            return result
-
-        monkeypatch.setattr(session, "request_operation", improve)
-        monkeypatch.setattr(worker, "request_operation", improve)
     experiment = Experiment.model_validate(config)
     sent = len(uploads)
 
@@ -392,7 +364,7 @@ def test_the_winner_tag_moves_off_the_run_a_renamed_phase_stops_selecting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, together: bool
 ) -> None:
     """Narrowing a renamed phase's search moves both current winners and keeps their history."""
-    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    chain, uploads = _chain(tmp_path, monkeypatch)
     earlier, first = _published(chain)
     taken = earlier["depth"].attempt_id
     assert earlier["rate"].attempt_id == taken
@@ -432,7 +404,7 @@ def test_a_run_its_parent_rejected_finishes_again_once_a_child_selects_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A gate rejects the parent's winner and moves the child to another study, so the run is marked failed. Without the gate, and with the parent renamed, the child returns to the study that took the run, whose reading replaces the failure."""
-    chain, _ = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    chain, _ = _chain(tmp_path, monkeypatch)
     earlier, _ = _published(chain)
     taken = earlier["rate"].attempt_id
     assert taken == earlier["depth"].attempt_id
@@ -483,7 +455,7 @@ def test_a_parents_later_gate_never_fails_the_run_its_child_still_selects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The parent has one configuration, so when a gate rejects its winner, the retry a raised target buys leaves the child's study, and its winner, as they were. The run keeps the objective and the winner tag, and the parent's new winner gets the tag too."""
-    chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
+    chain, uploads = _chain(tmp_path, monkeypatch)
     config = chain.model_dump(mode="json", exclude_unset=True)
     reports = tmp_path / "reports"
     config["trial_command"] = (

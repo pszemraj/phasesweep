@@ -340,8 +340,19 @@ def leave_cleanup_uncertain_attempt(experiment, monkeypatch, **run_kwargs):
     return trial.user_attrs[ATTEMPT_ID_ATTR]
 
 
-def remote_mlflow_example(tmp_path, monkeypatch):
-    """Patch the MLflow request operations with in-process answers; return the native example config and the list collecting uploads."""
+def remote_mlflow_example(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    metrics: Callable[[RunBinding], Mapping[str, float]] | None = None,
+) -> tuple[JsonObject, list[JsonObject]]:
+    """Answer the example's tracking requests in process.
+
+    :param Path tmp_path: Scratch root for the runs.
+    :param pytest.MonkeyPatch monkeypatch: Installs the in-process tracker.
+    :param Callable[[RunBinding], Mapping[str, float]] | None metrics: Values the bound run reports, overriding the example's unit loss and cost.
+    :return tuple[JsonObject, list[JsonObject]]: The config and the list collecting uploads.
+    """
     config = yaml.safe_load(
         (Path(__file__).parents[1] / "src/phasesweep/templates/mlflow.yaml").read_text()
     )
@@ -364,14 +375,18 @@ def remote_mlflow_example(tmp_path, monkeypatch):
         if request["action"] == "create":
             return {**request["binding"], "run_id": "run-" + request["binding"]["attempt_id"]}
         if request["action"] == "capture":
-            run = mlflow_run(request["binding"], metrics={"eval/loss": 1.0, "cost": 1.0})
+            values = {"eval/loss": 1.0, "cost": 1.0}
+            if metrics is not None:
+                values.update(metrics(request["binding"]))
+            run = mlflow_run(request["binding"], metrics=values)
             run.data.params = {"depth": "1", "rate": "0"}
             run.data.tags["trainer"] = "none"
-            point = SimpleNamespace(value=1.0, step=1, timestamp=1)
             earlier = {prior["run_id"]: mlflow_run(prior) for prior in request["earlier"]}
             client = SimpleNamespace(
                 get_run=lambda run_id: earlier.get(run_id, run),
-                get_metric_history=lambda *_: [point],
+                get_metric_history=lambda _, key: [
+                    SimpleNamespace(value=values.get(key, 1.0), step=1, timestamp=1)
+                ],
             )
             return _capture(client, request)
         uploads.append(request)
