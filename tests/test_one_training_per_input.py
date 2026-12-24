@@ -961,6 +961,25 @@ def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(
 
 
 @pytest.mark.integration
+def test_a_renamed_partial_search_keeps_the_order_it_borrowed_in(tmp_path: Path) -> None:
+    """A tied partial search keeps its draw order even when the producer ran in another order."""
+    _, log = write_launching_trainer(tmp_path, 'out.write_text(json.dumps({"loss": 5}))')
+    producer = _p(1, 2, 3, 4, 5, 6)
+    search = _part(6, 3, sampler={"type": "random", "seed": 0})
+    original = _experiment(tmp_path, Step([producer, search], 6))
+    before = run_experiment(original)["q"]
+    draws = addressed_phase_study(original, "q").trials
+
+    search["name"] = "renamed"
+    edited = _experiment(tmp_path, Step([producer, search], 0))
+    after = run_experiment(edited)["renamed"]
+    replayed = addressed_phase_study(edited, "renamed").trials
+    assert [row.params for row in replayed] == [row.params for row in draws]
+    assert after.attempt_id == before.attempt_id
+    assert len(log.read_text().splitlines()) == 6
+
+
+@pytest.mark.integration
 def test_a_renamed_borrower_keeps_its_measurements_when_another_phase_retries(
     tmp_path: Path,
 ) -> None:

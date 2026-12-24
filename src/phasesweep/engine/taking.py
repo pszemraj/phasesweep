@@ -192,11 +192,15 @@ def lend(
     newest = {
         (attempt.trained.key, continued_from): attempt for attempt, _, continued_from in matches
     }
+    # A partial search can borrow in a different order from the producer's launches.
+    # Its own row order breaks ties when it continues under a new name.
+    order = {attempt_id: index for index, attempt_id in enumerate(moved)}
     matches.sort(
         key=lambda match: (
             _attempt_id(match[0].owner.trial) not in first,
             match[2] is None,
             match[0] is not newest[match[0].trained.key, match[2]],
+            order.get(_attempt_id(match[0].owner.trial), len(order)) if match[2] is not None else 0,
         )
     )
     readings = _readings(pool.studies, {_attempt_id(match[0].owner.trial) for match in matches})
@@ -222,7 +226,7 @@ def _moved_here(
     :param Sequence[optuna.Study] studies: Every study of the experiment.
     :param Phase phase: The phase.
     :param Mapping[str, JsonObject] searches: The draw settings of each phase the config names.
-    :return dict[str, str]: The old phase name for each attempt, including results it borrowed.
+    :return dict[str, str]: The old phase name for each attempt in study order, including results it borrowed.
     """
     moved: dict[str, str] = {}
     for study in studies:
