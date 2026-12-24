@@ -182,6 +182,25 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
 
 
 @pytest.mark.integration
+def test_repeat_groups_the_bounds_leave_incomplete_name_the_bound(tmp_path: Path) -> None:
+    """With every member measured and one of each group outside the bounds, a raised ``n_trials`` launches nothing, so the live text and the next run's refusal say that a corrected bound judges the trials again, and it then publishes without training."""
+    trainer, calls = _scripted_trainer(tmp_path, "IOOI")
+
+    def bounded(metric_max: float) -> Experiment:
+        return _shaped(tmp_path, trainer, 4, limit=9, repeats=2, metric_max=metric_max)
+
+    for _ in range(2):
+        with pytest.raises(NoFeasibleTrialError) as refused:
+            run_experiment(bounded(1.0))
+        assert str(refused.value) == (
+            "Phase 'p' has no winner: no repeat group is complete; each needs all 2 trials inside "
+            "the bounds. A corrected bound judges them again without retraining."
+        )
+    run_experiment(bounded(1000.0))
+    assert len(calls.read_text().splitlines()) == 4
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("limit", [2, 9], ids=["streak", "target-met"])
 def test_a_fully_measured_grid_names_no_target_and_a_corrected_bound_settles_it(
     tmp_path: Path, limit: int

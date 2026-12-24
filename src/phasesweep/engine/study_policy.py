@@ -40,7 +40,6 @@ from phasesweep.engine.optuna import (
     _draw_positions,
     _held_retries,
     _measured_draw_positions,
-    _trial_count_state,
     _trial_run_state,
     _trial_target,
     _undrawn_cells,
@@ -1055,14 +1054,10 @@ def with_next_launch(
         if raised.covers:
             return f"{text} {key}={raised.n_trials} runs every missing result."
         return f"{text} It runs again once {key} is at least {raised.n_trials}."
-    # Only a streak is judged again under other bounds: any other abort stands under them.
-    streak = abort is not None and _tripped_streak(abort) is not None
-    if (abort is not None and not streak) or any(
-        _trial_count_state(trial, experiment) == "COMPLETE" for trial in trials
-    ):
+    # Every configuration was measured, so the bounds alone withhold a winner. Only a streak is
+    # judged again under other ones: any other abort stands under them.
+    if abort is not None and _tripped_streak(abort) is None:
         return text
-    if streak:
-        return f"{text} Every result was outside the bounds; a {_corrected_bound(False)}"
     return f"{text} A {_corrected_bound(len(_finished_trials(trials)) == 1)}"
 
 
