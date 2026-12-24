@@ -459,3 +459,28 @@ def test_range_superset_rules(
         assert verdict.reason is None
     else:
         assert verdict.reason is not None and expected in verdict.reason
+
+
+@pytest.mark.integration
+def test_unused_growth_reverts_without_refusal(tmp_path: Path) -> None:
+    """Growth no trial was drawn under, as a run that stopped right after binding it leaves, reverts or regrows freely."""
+    trainer, calls = _trainer(tmp_path)
+    original = _experiment(tmp_path, trainer, _phase(_ORIGINAL))
+    run_experiment(original)
+    grown = _experiment(tmp_path, trainer, _phase(_GROWN))
+    _verify_fingerprint(phase_study(grown), grown, grown.phases[0], {})
+    record = _recorded_identity(phase_study(grown))
+    assert record is not None and len(record["search_spaces"]) == 2
+
+    run_experiment(original)
+    record = _recorded_identity(phase_study(original))
+    assert record is not None and len(record["search_spaces"]) == 1
+    assert len(_calls(calls)) == len(_ORIGINAL)
+
+    other = [*_ORIGINAL, 1e-2]
+    _verify_fingerprint(phase_study(grown), grown, grown.phases[0], {})
+    run_experiment(_experiment(tmp_path, trainer, _phase(other)))
+    record = _recorded_identity(phase_study(original))
+    assert record is not None
+    assert [entry["first_position"] for entry in record["search_spaces"]] == [0, len(_ORIGINAL)]
+    assert _calls(calls)[len(_ORIGINAL) :] == [1e-2]
