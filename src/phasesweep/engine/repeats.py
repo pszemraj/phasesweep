@@ -320,15 +320,6 @@ def standing_repeat_attempts(trials: Sequence[FrozenTrial]) -> list[FrozenTrial]
     return list(standing.values())
 
 
-def configuration_key(params: Mapping[str, object]) -> str:
-    """Key a configuration by its params, so runs or groups with equal params share one key.
-
-    :param Mapping[str, object] params: A trial's recorded params, or a repeat group's.
-    :return str: The params as canonical JSON.
-    """
-    return json.dumps(dict(params), sort_keys=True)
-
-
 def configuration_slots(
     trials: Sequence[FrozenTrial], axis: RepeatAxis | None
 ) -> dict[int, tuple[str, str]]:
@@ -342,7 +333,7 @@ def configuration_slots(
     slots: dict[int, tuple[str, str]] = {}
     for trial in trials:
         if axis is None:
-            key = configuration_key(trial.params)
+            key = json.dumps(dict(trial.params), sort_keys=True)
             slots[trial.number] = key, key
         elif axis.key in trial.params:
             configuration = group_key(positions[trial.number], trial.params, axis)
@@ -430,7 +421,8 @@ def noise_band(groups: Sequence[RankedGroup]) -> NoiseBand | None:
         return None
     configurations: dict[str, list[RankedGroup]] = {}
     for group in groups:
-        configurations.setdefault(configuration_key(group.params), []).append(group)
+        key = json.dumps(dict(group.params), sort_keys=True)
+        configurations.setdefault(key, []).append(group)
     df = 0
     pooled = 0.0
     for slots in configurations.values():

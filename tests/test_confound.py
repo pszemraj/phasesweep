@@ -50,14 +50,6 @@ from tests.ledger_fixtures import published_generation_id, winner_payload
 
 _COMPLETE = optuna.trial.TrialState.COMPLETE
 _FAIL = optuna.trial.TrialState.FAIL
-# A repeats phase judges its groups by the noise band and records no repeated-run fields.
-_NO_REPEATED_RUNS: dict[str, object] = {
-    "repeated_configurations": None,
-    "widest_repeat": None,
-    "widest_difference": None,
-    "runner_up": None,
-    "lead": None,
-}
 
 
 def _envelope(
@@ -377,7 +369,6 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
         "within_noise": [3],
         "pooled_sd": pytest.approx(math.sqrt(0.015)),
         "df": 3,
-        **_NO_REPEATED_RUNS,
     }
     ranked = _ranked_groups(trials, groups)
     (comparison,) = tie_group_comparisons(ranked[0], ranked)
@@ -414,7 +405,6 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
             "within_noise": None,
             "pooled_sd": None,
             "df": None,
-            **_NO_REPEATED_RUNS,
         },
     }
     apart = _trials(
@@ -426,67 +416,6 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
         (_COMPLETE, 3.0, 2, 2),
     )
     assert _assess_groups(apart, groups, reduce="median")["checks"]["tie"]["verdict"] == "n/a"
-
-
-def test_a_diverged_configuration_never_sets_the_noise_of_the_leaders() -> None:
-    """Two runs of a configuration near divergence score 3.1 and 9.8. The winner's lead of 0.05 is judged by the runner-up's two runs, which agree within 0.003."""
-    trials = _trials(
-        (_COMPLETE, 0.500, 2),
-        (_COMPLETE, 0.550, 3),
-        (_COMPLETE, 0.553, 3),
-        (_COMPLETE, 3.1, 10),
-        (_COMPLETE, 9.8, 10),
-    )
-
-    tie = _assess(trials, trials)["checks"]["tie"]
-
-    assert tie["verdict"] == "ok"
-    assert tie["detail"]["repeated_configurations"] == 2
-    assert tie["detail"]["widest_repeat"] == [1, 2]
-    assert tie["detail"]["widest_difference"] == pytest.approx(0.003)
-
-
-def test_repeats_of_a_configuration_far_from_the_leaders_flag_nothing() -> None:
-    """Only a poor configuration ran twice, 4.1 apart. The winner leads the runner-up by 0.25, and nothing measured the noise of either, so the record counts the repeat and makes no claim about the lead."""
-    trials = _trials(
-        (_COMPLETE, 19.2, 10),
-        (_COMPLETE, 2.07, 3),
-        (_COMPLETE, 2.32, 2),
-        (_COMPLETE, 15.1, 10),
-    )
-    block = _assess(trials, trials)
-
-    tie = block["checks"]["tie"]
-    assert tie["verdict"] == "ok"
-    assert tie["detail"]["repeated_configurations"] == 1
-    names = ("widest_repeat", "widest_difference", "runner_up", "lead")
-    assert [tie["detail"][name] for name in names] == [None] * 4
-    assert _validate_confound_block(block, winner_trial=1) == block
-
-
-def test_lead_compares_against_the_closest_other_configuration_when_maximizing() -> None:
-    """Under maximize the best other configuration is x=2, whose best run trails the winner by 0.02, inside the 0.05 between its two runs; the lowest value is not the runner-up."""
-    trials = _trials(
-        (_COMPLETE, 0.90, 1),
-        (_COMPLETE, 0.88, 2),
-        (_COMPLETE, 0.83, 2),
-        (_COMPLETE, 0.50, 3),
-    )
-    block = _assess_population(
-        trials,
-        trials,
-        trials[0],
-        provenance={trial.number: log_regex_provenance() for trial in trials},
-        code_sources={},
-    )
-
-    detail = block["checks"]["tie"]["detail"]
-    assert block["checks"]["tie"]["verdict"] == "heterogeneous"
-    assert (detail["widest_repeat"], detail["runner_up"]) == ([1, 2], 1)
-    assert (detail["widest_difference"], detail["lead"]) == (
-        pytest.approx(0.05),
-        pytest.approx(0.02),
-    )
 
 
 def test_validator_reads_recorded_verdicts_without_rejudging_them() -> None:

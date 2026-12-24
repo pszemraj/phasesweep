@@ -194,12 +194,9 @@ class SurvivorshipSummary(_SnapshotModel):
 class TieSummary(_SnapshotModel):
     """Whether draw order or seed noise could have decided the winner.
 
-    Without repeats, it flags another configuration that matched the winner's value exactly,
-    and, when the winner's configuration or the runner-up's ran more than once, a winner's lead
-    no larger than the widest difference between two of those runs; without such runs, ok says
-    nothing about the margin. With mean repeats, it also flags groups whose mean is within the
-    noise band pooled over every ranked configuration. A unit is a trial, or a complete repeat
-    group in a repeats phase.
+    Without repeats, ok only means no other configuration matched the winner's value
+    exactly; it says nothing about the margin. With mean repeats, it also flags groups whose
+    mean is within the noise band pooled over every ranked configuration.
     """
 
     verdict: ConfoundVerdict = Field(
@@ -221,24 +218,6 @@ class TieSummary(_SnapshotModel):
         )
     )
     df: PositiveInt | None = Field(description="Degrees of freedom of pooled_sd.")
-    repeated_configurations: NonNegativeInt | None = Field(
-        description=(
-            "Without repeats, configurations that more than one ranked trial measured; null "
-            "otherwise."
-        )
-    )
-    widest_difference: NonNegativeFloat | None = Field(
-        description=(
-            "Widest difference between two ranked runs of the winner's configuration, or of "
-            "the runner-up's if the winner's ran once. Null when neither ran more than once."
-        )
-    )
-    lead: NonNegativeFloat | None = Field(
-        description=(
-            "The winner's margin over the best run of any other configuration; the check flags "
-            "when it is no larger than widest_difference. Null when widest_difference is."
-        )
-    )
 
 
 class CodeRevisionSummary(_SnapshotModel):
