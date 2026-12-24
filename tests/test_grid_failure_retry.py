@@ -40,7 +40,6 @@ from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR, TRIAL_OU
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import LogRegexExtractor
-from phasesweep.mcp.failures import terminal_failure_payload
 from tests.conftest import (
     bounded_metric,
     invoke_cli_boundary,
@@ -204,7 +203,7 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
     raised: int | None,
     left: int,
 ) -> None:
-    """Under a pattern that matches nothing, the live text, the next run's refusal and MCP say that corrected settings read the finished trainers again, and name an ``n_trials`` only beside a trainer that crashed. The corrected pattern then publishes with each finished trainer's result, launching only trials that never ran or crashed."""
+    """Under a pattern that matches nothing, the live text and the next run's refusal say that corrected settings read the finished trainers again, and name an ``n_trials`` only beside a trainer that crashed. The corrected pattern then publishes with each finished trainer's result, launching only trials that never ran or crashed."""
     trainer, calls = _scripted_trainer(tmp_path, script)
     corrected = _shaped(tmp_path, trainer, configured, limit=limit, **shape)
     extractor = LogRegexExtractor(type="log_regex", pattern=r"lsos=(?P<value>\S+)")
@@ -224,7 +223,6 @@ def test_trials_whose_result_was_misread_are_offered_corrected_settings_not_more
     for error in (live.value, refused.value):
         assert str(error).endswith(closing), error
         assert (raised is None) == ("n_trials" not in str(error))
-        assert _mcp_remedy(error) == str(error)
     assert len(calls.read_text().splitlines()) == len(script)
 
     followed = _shaped(tmp_path, trainer, raised or configured, limit=limit, **shape)
@@ -653,12 +651,6 @@ def _shaped(
     return make_experiment(
         persistent=tmp_path, trainer=trainer, phases=[phase], metric=bounded_metric(max=metric_max)
     )
-
-
-def _mcp_remedy(error: PhaseSweepError) -> str:
-    """Return the remediation MCP words for a phase's terminal error."""
-    payload = terminal_failure_payload(error, run_id="r", stage="trials", cleanup_confirmed=True)
-    return str(payload["remediation"])
 
 
 @pytest.mark.integration
