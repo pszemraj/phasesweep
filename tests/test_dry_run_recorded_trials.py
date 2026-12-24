@@ -10,7 +10,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -101,6 +101,22 @@ def _refusals_match(
         run_experiment(experiment)
     assert str(dry.value) == str(real.value)
     return real.value
+
+
+@pytest.mark.parametrize(
+    ("param", "launches"),
+    [
+        (IntParam(type="int", low=1, high=4, log=True), 4),
+        (FloatParam(type="float", low=0.5, high=0.5), 1),
+    ],
+)
+def test_a_covered_range_that_no_grid_takes_previews_its_launches(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, param: IntParam | FloatParam, launches: int
+) -> None:
+    """A seeded search that covers a log-scaled integer range or a single float has a launch count, though ``grid`` accepts neither."""
+    phase = _phase("a", launches).model_copy(update={"search_space": {"a_x": param}})
+    _preview(_persistent(tmp_path, phase), tmp_path, caplog)
+    assert most_launches(caplog, "a") == launches
 
 
 @pytest.mark.integration

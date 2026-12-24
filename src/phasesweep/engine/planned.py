@@ -17,7 +17,6 @@ from phasesweep.config.search import (
     configuration_id,
     distinct_trials,
     draws_adaptively,
-    grid_search_space,
     inherited_start,
     retries_failures,
     sampler_search_space,
@@ -226,7 +225,10 @@ class PlannedTrainings:
         finite = distinct_trials(phase) is not None
         if draws_whole_space(phase):
             space = sampler_search_space(phase.search_space, phase.repeats)
-            grid = grid_search_space(space, phase_name=phase.name)
+            axes = [
+                [param.value_at(place) for place in range(param.size() or 1)]
+                for param in space.values()
+            ]
             trials = study.get_trials(deepcopy=False)
             kept = trials if plan is None else [*trials, *plan.later]
             finished = {
@@ -234,8 +236,8 @@ class PlannedTrainings:
                 for row in _finished_trials(kept)
             }
             fresh: list[JsonObject] = []
-            for cell in itertools.product(*grid.values()):
-                params: JsonObject = dict(zip(grid, cell, strict=True))
+            for cell in itertools.product(*axes):
+                params: JsonObject = dict(zip(space, cell, strict=True))
                 if configuration_id(phase.search_space, params) not in finished:
                     fresh.append(params)
             # A retained crash still spends a slot. New cells take priority over failed draws,
