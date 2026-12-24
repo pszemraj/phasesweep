@@ -32,7 +32,7 @@ from phasesweep.engine.fingerprints import (
     same_extraction,
 )
 from phasesweep.engine.launch_environment import environment_changes, same_cohort
-from phasesweep.engine.optuna import TakenFrom, _trial_target, taken_from
+from phasesweep.engine.optuna import TakenFrom, _study_phase, _trial_target, taken_from
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.state import (
@@ -229,10 +229,18 @@ def _as_lent(
     :return LentAttempt | None: The attempt, or ``None`` when its evidence has to be read again and a file for it went with its directory.
     """
     source = TakenFrom(attempt.phase, attempt.owner.trial.number)
+    # A result that fails this phase is settled under the n_trials the phase first took it at, as
+    # one it trained is. A study opened by an edit takes it again.
+    held_at = [
+        target
+        for study, _, row in readings
+        if (named := _study_phase(study.study_name)) is not None
+        and named[1] == phase.name
+        and isinstance(target := row.user_attrs.get(TRIAL_TARGET_ATTR), int)
+    ]
     attrs: dict[str, object] = {
         TAKEN_FROM_ATTR: source._asdict(),
-        # A result that fails this phase is settled under the n_trials the phase takes it at.
-        TRIAL_TARGET_ATTR: phase.n_trials,
+        TRIAL_TARGET_ATTR: min(held_at, default=phase.n_trials),
     }
 
     def held(row: optuna.trial.FrozenTrial) -> optuna.trial.FrozenTrial:

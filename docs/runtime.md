@@ -501,7 +501,7 @@ A [finite search space](config.md#search-spaces-and-samplers) under any sampler,
 
 A trainer that finished is not run again when its result is refused, such as a NaN or a missed gate: the same input gives it again, and [corrected settings](#correct-a-reading-setting) read it without training.
 
-A raised `n_trials` tries each failure once more, whether or not its trainer finished, as after a fix in the trainer. To retry them all after a run, raise `n_trials` to the finished trials plus the results still missing, the number a finite search without a winner [names](#timeouts-cleanup-and-continuation), and run again. After a timeout, raise `timeout_seconds_per_trial` first. The retry of a trainer that failed [continues its checkpoint directory](#interrupted-trials-rerun) when available; that of one that finished starts over. Interrupted attempts rerun without spending the target.
+A raised `n_trials` tries each failure once more, whether or not its trainer finished, as after a fix in the trainer. Trials that go to configurations drawn for the first time since, such as one more trial for one more value, are no such raise. To retry them all after a run, raise `n_trials` to the finished trials plus the results still missing, the number a finite search without a winner [names](#timeouts-cleanup-and-continuation), and run again. After a timeout, raise `timeout_seconds_per_trial` first. The retry of a trainer that failed [continues its checkpoint directory](#interrupted-trials-rerun) when available; that of one that finished starts over. Interrupted attempts rerun without spending the target.
 
 For a two-cell grid with two failures, `n_trials: 3` retries one and `n_trials: 4` retries both.
 

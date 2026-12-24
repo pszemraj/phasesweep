@@ -15,6 +15,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.fingerprints import _identity_payload
 from phasesweep.engine.state import ATTEMPT_ID_ATTR
 from phasesweep.engine.trainings import drawn_params, trained_input
@@ -172,6 +173,10 @@ _AUDIT: JsonObject = {
 }
 _TPE: JsonObject = {"sampler": {"type": "tpe", "seed": 0}}
 _RANDOM: JsonObject = {"sampler": {"type": "random", "seed": 0}}
+#: Refuses the result of a trainer that finished at x=4 or above.
+_REFUSES_4: JsonObject = {
+    "gates": [{"type": "json_scalar_bound", "path": "r.json", "key": "loss", "max": 3.0}]
+}
 _FAMILY = Step([_p(), _c()], 3 + 1)
 
 
@@ -320,6 +325,19 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
             )
             for sampler in ("random", "tpe")
         ),
+        *(
+            pytest.param(
+                [
+                    Step([_p(**_REFUSES_4, n_trials=5)], 3),
+                    Step([_p(1, 1.5, 2, 4, **_REFUSES_4, n_trials=n_trials)], needed),
+                ],
+                id=f"value-added-beside-a-refused-result-{name}",
+            )
+            for n_trials, needed, name in (
+                (6, 1, "with-its-trial"),
+                (7, 2, "and-one-more-trial"),
+            )
+        ),
         pytest.param([Step([_p(**_TPE)], 3), Step([_p()], 0)], id="tpe-changed-to-grid"),
         pytest.param(
             [Step([_p()], 3), Step([_p(2, 4, 5)], 1, key="loss2")],
@@ -394,6 +412,22 @@ def test_values_dropped_after_an_interruption_are_not_trained(tmp_path: Path) ->
 
     assert {json.loads(line)[0] for line in _launched(tmp_path)[before:]} == left
     assert len(_launched(tmp_path)) - before == len(left)
+
+
+@pytest.mark.integration
+def test_values_added_to_a_phase_stopped_at_a_refused_result_leave_it_alone(
+    tmp_path: Path,
+) -> None:
+    """The failure limit stops a phase whose first result misses a gate. One value and one trial more train the values left and the new one, each once."""
+    _trainer(tmp_path)
+    stopped = _p(4, 5, 6, **_REFUSES_4, n_trials=6, max_consecutive_failures=1)
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(_experiment(tmp_path, Step([stopped], 1)))
+    assert len(_launched(tmp_path)) == 1
+
+    run_experiment(_experiment(tmp_path, Step([_p(2, 4, 5, 6, **_REFUSES_4, n_trials=7)], 3)))
+
+    assert len(_launched(tmp_path)) == len(set(_launched(tmp_path))) == 4
 
 
 @pytest.mark.integration

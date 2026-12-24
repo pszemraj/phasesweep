@@ -251,7 +251,8 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
         most = max(0, target - len(_finished_trials(kept)))
         return most, conditional_retries(phase, target, most)
     adds = max(complete.conditional, failed.conditional)
-    if complete.partial or not retries_failures(phase):
+    rereads = failed.whole_run.rereads + failed.whole_run.taken_rereads
+    if complete.partial or not rereads or not retries_failures(phase):
         return most + again, adds
     owed = sum(map(_trainer_finished, _failed_draws(phase, [*kept, *failed.later])))
     spent = len(_finished_trials(read))

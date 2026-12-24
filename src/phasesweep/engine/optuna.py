@@ -217,7 +217,8 @@ def _settled_draw_positions(phase: Phase, trials: Sequence[optuna.trial.FrozenTr
     A trainer that finished gives the same result again, such as a NaN, and corrected settings read
     a result that is on disk. One that failed is tried once more, which tells a passing cause from
     a lasting one. ``n_trials`` raised since is how the user asks for another try of either, such as
-    after a fix in the trainer.
+    after a fix in the trainer. The part of a raise that draws first tried since use up, such as
+    values added with it, asks for none.
 
     :param Phase phase: Phase whose ``n_trials`` is judged.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
@@ -225,15 +226,24 @@ def _settled_draw_positions(phase: Phase, trials: Sequence[optuna.trial.FrozenTr
     """
     positions = _draw_positions(trials)
     settled = _measured_draw_positions(trials)
+    undrawn = _undrawn_cells(phase, trials)
+    drawn_under: dict[int, int] = {}
+    for trial in trials:
+        target = trial.user_attrs.get(TRIAL_TARGET_ATTR)
+        # The row of a launch to come records no target yet, which will be this one.
+        first = target if isinstance(target, int) else phase.n_trials
+        drawn_under.setdefault(positions[trial.number], first)
     tries: Counter[int] = Counter()
     for trial in _finished_trials(trials):
         position = positions[trial.number]
         tries[position] += 1
         target = trial.user_attrs.get(TRIAL_TARGET_ATTR)
         if (
-            isinstance(target, int)
-            and phase.n_trials <= target
+            position not in settled
+            and isinstance(target, int)
             and (tries[position] > 1 or _trainer_seconds(trial) is not None)
+            and phase.n_trials - undrawn - sum(first > target for first in drawn_under.values())
+            <= target
         ):
             settled.add(position)
     return settled

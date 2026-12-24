@@ -206,6 +206,21 @@ def test_the_named_target_trains_the_crashed_values_and_not_the_diverged_one(
 
 
 @pytest.mark.integration
+def test_the_named_target_counts_the_trials_that_values_added_since_use_up(tmp_path: Path) -> None:
+    """The phase stopped at a diverged value, gained one value with its trial, and stopped at a crash. Six trials would leave the diverged value alone, so the text names the seven that run all four."""
+    trainer, calls = _scripted_trainer(tmp_path, "NF")
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(_shaped(tmp_path, trainer, 3, limit=1, high=3))
+    with pytest.raises(NoFeasibleTrialError, match=r"n_trials=7 runs the 4 missing results\.$"):
+        run_experiment(_shaped(tmp_path, trainer, 4, limit=1, high=4))
+    assert len(calls.read_text().splitlines()) == 2
+
+    run_experiment(_shaped(tmp_path, trainer, 7, limit=1, high=4))
+
+    assert len(calls.read_text().splitlines()) == 2 + 4
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["grid", "tpe"])
 def test_spare_trials_do_not_train_a_diverged_value_again_until_the_target_is_raised(
     tmp_path: Path, sampler: Literal["grid", "tpe"]

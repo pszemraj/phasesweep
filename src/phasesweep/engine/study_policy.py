@@ -7,6 +7,7 @@ import logging
 import typing
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -936,6 +937,35 @@ def _covering_target(
     return len(_finished_trials(trials)) + missing if missing > 0 else None
 
 
+def _retrying_target(
+    phase: Phase,
+    trials: Sequence[optuna.trial.FrozenTrial],
+    abort: Mapping[str, object] | None,
+    done: AbstractSet[int],
+    covering: int,
+) -> int:
+    """Return the lowest raised ``n_trials`` that launches a trial for each result a phase lacks.
+
+    New draws use up a raise before it opens a failed one again (:func:`phasesweep.engine.optuna._settled_draw_positions`), so a slot for each missing result can be too few.
+
+    :param Phase phase: A phase with a finite number of distinct trials.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :param Mapping[str, object] | None abort: The standing abort, if one stopped the phase.
+    :param AbstractSet[int] done: The draw positions that have a result, every measured one among them.
+    :param int covering: The target with a slot for each missing result (:func:`_covering_target`).
+    :return int: The target.
+    """
+    missing = covering - len(_finished_trials(trials))
+    target = max(covering, _lowest_raise(phase, abort))
+    while True:
+        raised = phase.model_copy(update={"n_trials": target})
+        cells = drawn_cells(raised, retried=0)
+        assert cells is not None  # The caller names a finite phase.
+        if cells - len(_settled_draw_positions(raised, trials) | done) >= missing:
+            return target
+        target += 1
+
+
 def _lowest_raise(phase: Phase, abort: Mapping[str, object] | None) -> int:
     """Return the lowest ``n_trials`` above the config's and the one an abort stopped at (:func:`_target_raised`).
 
@@ -977,7 +1007,8 @@ def _raised_target(
     measured = _measured_draw_positions(trials)
     covering = _covering_target(phase, trials, measured)
     if covering is not None:
-        return _RaisedTarget(max(lowest, covering), covering - finished)
+        named = _retrying_target(phase, trials, abort, measured, covering)
+        return _RaisedTarget(named, covering - finished)
     cells = drawn_cells(phase, retried=0)
     if cells is not None and len(measured) >= cells:
         return None
@@ -1089,7 +1120,7 @@ def with_next_launch(
             read = {positions[trial.number] for trial in finished if _trainer_finished(trial)}
             covering = _covering_target(phase, trials, read) if raised.missing else None
             if covering is not None and covering > phase.n_trials:
-                named = max(covering, _lowest_raise(phase, abort))
+                named = _retrying_target(phase, trials, abort, read, covering)
                 owed = _failed_draws(phase.model_copy(update={"n_trials": named}), trials)
                 again = [positions[trial.number] in read for trial in owed]
                 if again == sorted(again):
