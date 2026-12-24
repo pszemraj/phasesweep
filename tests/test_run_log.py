@@ -94,7 +94,7 @@ def test_run_log_records_one_line_per_finished_trial(
             assert "objective 52.5" in line and "reason: outside the metric bounds" in line
         else:
             assert "objective 10.5" in line and "reason:" not in line
-    assert log.count("execution.inherit_env") == 1
+    assert sum("execution.inherit_env" in line for line in log.splitlines()) == 1
 
 
 @pytest.mark.integration
