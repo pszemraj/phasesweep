@@ -591,21 +591,27 @@ def test_a_preview_expects_the_trials_of_a_renamed_child_under_an_open_parent(
 
 
 @pytest.mark.integration
-def test_results_a_phase_took_leave_room_for_its_own(tmp_path: Path) -> None:
-    """More trials fit the widened range than the target holds, so those the phase trained itself, its best among them, go first."""
+@pytest.mark.parametrize("seed", [0, 1], ids=["best-while-narrow", "best-before"])
+@pytest.mark.parametrize(
+    "others", [(), (5, 6, 7, 8, 9, 10), (3, 4, 20)], ids=["alone", "trained", "taken"]
+)
+def test_a_widened_search_keeps_the_best_trial_that_fits(
+    tmp_path: Path, others: tuple[int, ...], seed: int
+) -> None:
+    """After a narrower range, more trials fit the wider one than the target holds. The best stays, whichever range drew it and whether the phase trained or took it."""
     _trainer(tmp_path)
-
-    def step(low: int, high: int) -> Step:
+    grid = [_p(*others)] if others else []
+    sampler: JsonObject = {"type": "tpe", "seed": seed}
+    seen = []
+    for low, high in ((2, 10), (3, 7), (1, 11)):
         space: JsonObject = {"x": {"type": "int", "low": low, "high": high}}
-        return Step([_p(5, 6, 7, 8, 9, 10), {**_part(10, 5), "search_space": space}], 0)
+        search = {**_part(10, 5), "search_space": space, "sampler": sampler}
+        launched = _launched(tmp_path)
+        winners = run_experiment(_experiment(tmp_path, Step([*grid, search], 0)))
+        seen.append((winners["q"].metric, winners["q"].attempt_id))
 
-    run_experiment(_experiment(tmp_path, step(2, 10)))
-    narrow = run_experiment(_experiment(tmp_path, step(3, 7)))
-    assert narrow["q"].params == {"x": 3}
-
-    widened = run_experiment(_experiment(tmp_path, step(1, 11)))
-
-    assert widened["q"].params == {"x": 3}
+    assert seen[2] == min(seen[:2])
+    assert _launched(tmp_path) == launched
 
 
 @pytest.mark.integration

@@ -84,8 +84,13 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.repeats import group_key, repeat_axis, standing_repeat_attempts
-from phasesweep.engine.selection import accepted_partial, has_partial_result
+from phasesweep.engine.repeats import (
+    group_key,
+    reduce_values,
+    repeat_axis,
+    standing_repeat_attempts,
+)
+from phasesweep.engine.selection import _ranked_value, accepted_partial, has_partial_result
 from phasesweep.engine.state import (
     _REREAD_OUTCOMES,
     ATTEMPT_ID_ATTR,
@@ -879,6 +884,59 @@ def _still_fitting(
     ]
 
 
+def _leave_out(
+    experiment: Experiment,
+    phase: Phase,
+    rows: Sequence[optuna.trial.FrozenTrial],
+    pool: list[_Candidate],
+) -> None:
+    """Drop what an edited search has no trial for when more of its search so far fits than its target holds, so that it keeps the best.
+
+    Attempts to read again have no score yet and go after the others, oldest first.
+
+    :param Experiment experiment: Current config, whose goal and bounds rank the attempts.
+    :param Phase phase: The phase.
+    :param Sequence[optuna.trial.FrozenTrial] rows: The rows the study holds.
+    :param list[_Candidate] pool: The kept attempts, reduced in place.
+    """
+    axis = repeat_axis(phase.repeats, phase.search_space)
+
+    def group_of(params: Mapping[str, object]) -> str:
+        if axis is not None:
+            return group_key(params, axis)
+        return configuration_id(phase.search_space, json_object(params))
+
+    held = {configuration_id(phase.search_space, row.params) for row in rows}
+    groups: dict[str, dict[str, float | None]] = {}
+    for kept in pool:
+        if kept.unasked and kept.draw not in held:
+            scores = groups.setdefault(group_of(kept.owner.trial.params), {})
+            value = None if kept.rereads else _ranked_value(kept.content, experiment)
+            if value is not None or kept.draw not in scores:
+                scores[kept.draw] = value
+    room = max(0, phase.n_trials - len(_finished_trials(rows)))
+    # A draw with a position of its own has to stay there, or the draws after it would change.
+    if sum(map(len, groups.values())) <= room or any(kept.position is not None for kept in pool):
+        return
+    opened = {group_of(row.params) for row in rows}
+    sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
+
+    def rank(group: str) -> tuple[bool, bool, float]:
+        values = [value for value in groups[group].values() if value is not None]
+        if len(values) < (1 if axis is None else len(axis.values)):
+            return group not in opened, True, 0.0
+        score = reduce_values(values, "mean" if axis is None else axis.reduce)
+        return group not in opened, False, sign * score
+
+    places: set[str] = set()
+    for group in sorted(groups, key=rank):
+        draws = list(groups[group])[: room - len(places)]
+        if len(draws) == len(groups[group]) or not draws_whole_groups(phase):
+            places.update(draws)
+    places |= held
+    pool[:] = [kept for kept in pool if not kept.unasked or kept.draw in places]
+
+
 def _next_kept(
     phase: Phase,
     candidates: Sequence[_Candidate],
@@ -910,10 +968,6 @@ def _next_kept(
             fresh = [kept for kept in fresh if group_key(kept.owner.trial.params, axis) in opened]
     if not fresh:
         return []
-    # What the phase took leaves room for what it trained itself.
-    own = [kept for kept in fresh if not kept.lent]
-    if own and len({kept.draw for kept in own}) >= history.target(phase) - len(history.finished):
-        fresh = own
     first = next((kept for kept in fresh if kept.position == at), fresh[0])
     # A loan may fill a draw the phase made even when it cannot choose the next draw.
     return [kept for kept in candidates if kept.draw == first.draw]
@@ -970,6 +1024,8 @@ def walk(
     """
     cells = distinct_trials(phase)
     rows = mirror.get_trials(deepcopy=False)
+    if replay is None:
+        _leave_out(experiment, phase, rows, pool)
     held = {configuration_id(phase.search_space, row.params) for row in rows}
     # While the target holds every finished attempt, one for each other configuration and each
     # interrupted retry, they fill it in the order they ran. A failure its retry made good then
