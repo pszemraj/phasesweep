@@ -14,7 +14,7 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Constraint, Experiment, Metric
+from phasesweep.config.models import CategoricalParam, Constraint, Experiment, Metric, Sampler
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir
 from phasesweep.engine.state import (
@@ -31,6 +31,7 @@ from phasesweep.engine.trial_dirs import (
     producing_attempts,
 )
 from phasesweep.evidence.baseline import (
+    EvidenceBaseline,
     read_evidence_baseline,
     write_evidence_baseline,
 )
@@ -38,9 +39,11 @@ from phasesweep.evidence.evaluation import (
     ExtractorError,
     NothingToScoreError,
     TrialContext,
+    evaluate_gates,
     run_extractor,
 )
 from phasesweep.evidence.models import (
+    ArtifactSizeGate,
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
@@ -127,6 +130,15 @@ def test_an_earlier_attempts_truncated_result_leaves_nothing_to_score(
     assert isinstance(raised.value, NothingToScoreError) is unscored
 
 
+def test_a_stopped_attempts_result_file_without_a_line_end_is_scored(tmp_path: Path) -> None:
+    """A result file the rerun left alone may end without a line end, which is no sign of a cut in a file the trainer wrote."""
+    extractor = LogRegexExtractor(type="log_regex", file="result.txt", pattern=r"x=(?P<value>\S+)")
+    (tmp_path / "trial").mkdir()
+    (tmp_path / "trial" / "result.txt").write_text("x=0.5", encoding="utf-8")
+    _, ctx = _resumed_context(tmp_path, extractor)
+    assert run_extractor(ctx, extractor) == 0.5
+
+
 def test_a_resumed_log_is_scored_from_every_line(tmp_path: Path) -> None:
     """A trainer log kept across attempts selects over the earlier attempt's lines too once the rerun appends."""
     extractor = LogRegexExtractor(
@@ -142,8 +154,82 @@ def test_a_resumed_log_is_scored_from_every_line(tmp_path: Path) -> None:
     assert run_extractor(ctx, extractor) == 0.1
 
 
+@pytest.mark.parametrize(
+    ("select", "logs", "value", "writer"),
+    [
+        # A trainer that resumed a finished checkpoint, and one that started over.
+        ("last", ["x=0.5\nx=0.4\n", "", ""], 0.4, "a0"),
+        ("last", ["x=0.1\n", "x=0.6\n", "x=0.7\n"], 0.7, None),
+        ("min", ["x=0.1\nx=0.5\n", "x=0.2\n", "x=0.3\n"], 0.1, "a0"),
+        ("first", ["", "x=0.6\n", "x=0.7\n"], 0.6, "a1"),
+        # The attempt after a divergence trained on past it.
+        ("min", ["x=0.1\nx=nan\n", "", "x=0.3\n"], 0.3, None),
+        # A stopped attempt's last line can hold half of 0.05, and its end can be missing.
+        ("min", ["x=0.5\nx=0.0", "", "x=0.3\n"], 0.3, None),
+        ("last", ["x=0.5\nx=0.0", "", ""], None, None),
+        ("last", ["", "", ""], None, None),
+    ],
+)
+def test_log_regex_selects_over_the_logs_of_every_attempt(
+    tmp_path: Path, select: str, logs: list[str], value: float | None, writer: str | None
+) -> None:
+    """``select`` applies to the logs of all attempts in the directory as one, and the evidence names an earlier attempt that printed the value."""
+    extractor = LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)", select=select)
+    ctx = _attempts_context(tmp_path, logs)
+    provenance: dict = {}
+    if value is None:
+        with pytest.raises(NothingToScoreError):
+            run_extractor(ctx, extractor)
+        return
+    assert run_extractor(ctx, extractor, provenance=provenance) == value
+    assert provenance["source"].get("attempt_id") == writer
+    assert ctx.earlier_files == ([] if writer is None else ["stdout.log"])
+
+
+def test_json_and_size_readers_take_the_stream_an_earlier_attempt_printed(tmp_path: Path) -> None:
+    """The JSON document on stdout is the newest attempt's that printed one, and a size gate measures every attempt's log."""
+    ctx = _attempts_context(tmp_path, ['{"loss": 0.4}\n', '{"loss": 0.2}\n', ""])
+    extractor = JsonExtractor(type="json", path="stdout.log", key="loss")
+    provenance: dict = {}
+    assert run_extractor(ctx, extractor, provenance=provenance) == 0.2
+    assert provenance["source"]["attempt_id"] == "a1"
+    gate = ArtifactSizeGate(type="artifact_size", source="file", path="stdout.log", min_bytes=28)
+    assert [result.passed for result in evaluate_gates(ctx, [gate])] == [True]
+
+
+def test_an_open_progress_bar_on_stderr_keeps_the_scores_logged_before_it(tmp_path: Path) -> None:
+    """A stopped attempt's stderr that ends within a line lost nothing, so its scores stand."""
+    ctx = _attempts_context(tmp_path, ["x=0.4\n\rupload:  40%|", ""], stream="stderr.log")
+    extractor = LogRegexExtractor(type="log_regex", file="stderr.log", pattern=r"x=(?P<value>\S+)")
+    assert run_extractor(ctx, extractor) == 0.4
+
+
+def _attempts_context(
+    tmp_path: Path, logs: list[str], *, stream: str = "stdout.log"
+) -> TrialContext:
+    """Return the context of the last of the attempts ``a0``, ``a1`` and so on, which trained in one directory and printed ``logs``."""
+    (tmp_path / "trial").mkdir()
+    for number, text in enumerate(logs):
+        directory = tmp_path / "attempts" / f"a{number}"
+        directory.mkdir(parents=True)
+        (directory / stream).write_text(text, encoding="utf-8", newline="")
+    return dataclasses.replace(
+        make_trial_context(tmp_path),
+        attempt_id=directory.name,
+        trial_dir=tmp_path / "trial",
+        attempt_dir=directory,
+        baseline=EvidenceBaseline(True, {}, 1.0),
+        earlier_attempts=tuple(("generation-test", f"a{n}") for n in range(len(logs) - 1)),
+    )
+
+
 def _interrupt_first_attempt(
-    tmp_path: Path, body: str, metric: Metric, *, constraints: list[Constraint] | None = None
+    tmp_path: Path,
+    body: str,
+    metric: Metric,
+    *,
+    constraints: list[Constraint] | None = None,
+    **phase: object,
 ) -> Experiment:
     """SIGKILL the runner once the trainer's first attempt touched ``tmp_path / "first"`` and sleeps, so the next run's recovery stops it and its trial reruns."""
     experiment = make_experiment(
@@ -151,7 +237,7 @@ def _interrupt_first_attempt(
         trainer=write_trainer(tmp_path / "trainer.py", body),
         metric=metric,
         constraints=constraints,
-        n_trials=1,
+        **{"n_trials": 1, **phase},
     )
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
     with runner_once(config, tmp_path / "first"):
@@ -190,24 +276,28 @@ for step in range(5):
 """
 
 
+_MEASURED_FIRST = """
+import json, os, sys
+from pathlib import Path
+if os.environ["PHASESWEEP_TRIAL_ID"] == "0":
+    (Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json").write_text(json.dumps({"loss": 9.0}))
+    sys.exit(0)
+"""
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("fresh_rerun", ["trains", "writes nothing"])
 def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
     tmp_path: Path, fresh_rerun: str
 ) -> None:
-    """A rerun that exits 0 over an interrupted attempt's checkpoint without a result reruns from step 0 in a fresh directory, where no earlier attempt counts as its own; that rerun completes when it trains, and when it writes nothing either it fails and is not rerun again."""
+    """After another trial was measured, a rerun that exits 0 over an interrupted attempt's checkpoint without a result reruns from step 0 in a fresh directory, where no earlier attempt counts as its own; that rerun completes when it trains, and when it writes nothing either it fails and is not rerun again."""
     rerun_body = _SKIPS_WHEN_DONE if fresh_rerun == "trains" else "sys.exit(0)"
-    experiment = _interrupt_first_attempt(
-        tmp_path, _trainer(tmp_path, _CHECKPOINTING, rerun_body), _JSON_METRIC
-    )
+    body = _MEASURED_FIRST + _trainer(tmp_path, _CHECKPOINTING, rerun_body)
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, n_trials=2)
 
-    if fresh_rerun == "trains":
-        assert run_experiment(experiment)["p"].metric == 0.5
-    else:
-        with pytest.raises(NoFeasibleTrialError):
-            run_experiment(experiment)
+    assert run_experiment(experiment)["p"].metric == (0.5 if fresh_rerun == "trains" else 9.0)
 
-    first, in_place, fresh = phase_trials(experiment)
+    _, first, in_place, fresh = phase_trials(experiment)
     outcomes = [
         _parsed_trial_outcome(trial.user_attrs[TRIAL_OUTCOME_ATTR]) for trial in (in_place, fresh)
     ]
@@ -237,26 +327,66 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
 
 
 @pytest.mark.integration
-def test_a_rerun_that_only_evaluated_trains_again_for_what_its_loop_logs(tmp_path: Path) -> None:
-    """A trial stopped in its final evaluation resumes there and writes its objective without entering its loop, so the value only the loop prints comes from one training in a fresh directory."""
-    loop = """
-if not (trial / "ckpt.txt").exists():
-    print("tok/sec: 5000", flush=True)
-(trial / "ckpt.txt").touch()
-(trial / "r.json").write_text(json.dumps({"loss": 0.5}))
-"""
+def test_a_rerun_that_only_evaluated_reads_what_the_stopped_loop_printed(tmp_path: Path) -> None:
+    """A trial stopped in its final evaluation resumes there and writes its objective without entering its loop, so the constraint only the loop prints is read from the stopped attempt's log, which the winner's evidence names and a replay verifies."""
     speed = Constraint(
         name="speed",
         min=1,
         extractor=LogRegexExtractor(type="log_regex", pattern=r"tok/sec: (?P<value>[0-9.]+)"),
     )
-    body = _trainer(tmp_path, '    (trial / "ckpt.txt").touch()', loop)
+    body = _trainer(
+        tmp_path,
+        '    print("tok/sec: 5000", flush=True)',
+        '(trial / "r.json").write_text(json.dumps({"loss": 0.5}))',
+    )
     experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, constraints=[speed])
 
-    assert run_experiment(experiment)["p"].metric == 0.5
-    first, evaluated, trained = phase_trials(experiment)
-    assert evaluated.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
-    assert trained.user_attrs[TRIAL_DIR_ATTR] != first.user_attrs[TRIAL_DIR_ATTR]
+    winner = run_experiment(experiment)["p"]
+    first, _ = phase_trials(experiment)
+    assert (winner.metric, winner.constraints) == (0.5, {"speed": 5000.0})
+    assert winner.objective_provenance is not None
+    (log,) = winner.objective_provenance["local_constraint_files"]
+    assert log["attempt_id"] == first.user_attrs[ATTEMPT_ID_ATTR]
+    assert run_experiment(experiment)["p"].trial_number == winner.trial_number
+
+
+@pytest.mark.integration
+def test_settings_that_never_scored_do_not_train_an_interrupted_trial_again(tmp_path: Path) -> None:
+    """While no trial has been measured, a rerun that finds nothing to score fails instead of training from step 0; the corrected pattern scores the trial from the log of the attempt that was stopped after printing it, and a retry asked for under the wrong one trains in a fresh directory."""
+    skips = _SKIPS_WHEN_DONE.replace('(trial / "r.json")', '(trial / "unread.json")')
+    body = _trainer(tmp_path, _CHECKPOINTING + '    print("x=0.1", flush=True)', skips)
+
+    def metric(name: str) -> Metric:
+        """Return a metric whose pattern looks for ``name``."""
+        return Metric(
+            extractor=LogRegexExtractor(type="log_regex", pattern=name + r"=(?P<value>[0-9.]+)")
+        )
+
+    grid = {
+        "sampler": Sampler(type="grid"),
+        "search_space": {"x": CategoricalParam(type="categorical", choices=[4])},
+    }
+    mistyped = _interrupt_first_attempt(tmp_path, body, metric("xx"), **grid)
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(mistyped)
+    first, rerun = phase_trials(mistyped)
+    outcome = _parsed_trial_outcome(rerun.user_attrs[TRIAL_OUTCOME_ATTR])
+    assert outcome is not None and outcome.outcome == "failure"
+
+    corrected = mistyped.model_copy(update={"metric": metric("x")})
+    winner = run_experiment(corrected)["p"]
+    assert winner.metric == 0.1 and winner.attempt_id == rerun.user_attrs[ATTEMPT_ID_ATTR]
+    assert winner.objective_provenance is not None
+    source = winner.objective_provenance["source"]
+    assert source["attempt_id"] == first.user_attrs[ATTEMPT_ID_ATTR]
+    assert (tmp_path / "launches.txt").read_text() == "launch\n"
+
+    raised = mistyped.phases[0].model_copy(update={"n_trials": 2})
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(mistyped.model_copy(update={"phases": [raised]}))
+    retry = addressed_phase_study(mistyped).get_trials(deepcopy=False)[-1]
+    assert retry.user_attrs[TRIAL_DIR_ATTR] != first.user_attrs[TRIAL_DIR_ATTR]
+    assert (tmp_path / "launches.txt").read_text() == "launch\n" * 2
 
 
 _ENVELOPE_METRIC = Metric(
@@ -322,20 +452,6 @@ run_experiment(load_experiment(sys.argv[1]))
     replayed = run_experiment(experiment)["p"]
     assert (replayed.trial_number, replayed.metric) == (rerun.number, 0.5)
     assert (tmp_path / "launches.txt").read_text() == "launch\n"
-
-
-@pytest.mark.integration
-def test_log_regex_reads_only_the_reruns_own_stdout(tmp_path: Path) -> None:
-    """A rerun's ``log_regex`` metric never reads what the interrupted attempt printed."""
-    body = _trainer(tmp_path, '    print("x=0.1", flush=True)', 'print("x=0.7")')
-    metric = Metric(
-        extractor=LogRegexExtractor(
-            type="log_regex", pattern=r"x=(?P<value>[0-9.]+)", select="first"
-        )
-    )
-    experiment = _interrupt_first_attempt(tmp_path, body, metric)
-
-    assert run_experiment(experiment)["p"].metric == 0.7
 
 
 _CHECKPOINTING = """

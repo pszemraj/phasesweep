@@ -123,7 +123,8 @@ def _file_evidence_fields(source: object) -> tuple[str, str, int]:
     """Decode the provenance fields that identify exact scalar evidence bytes.
 
     :param object source: Recorded local file evidence.
-    :raises ValueError: The record is no mapping, or a path, digest or size is missing or invalid.
+    :raises ValueError: The record is no mapping, a path, digest or size is missing or invalid,
+        or the earlier attempt whose captured stream it is has no valid name.
     :return tuple[str, str, int]: Configured path, recorded digest and number of bytes.
     """
     fields = source if isinstance(source, Mapping) else {}
@@ -134,6 +135,7 @@ def _file_evidence_fields(source: object) -> tuple[str, str, int]:
         or not is_sha256_hex(digest)
         or type(size) is not int
         or size < 0
+        or not isinstance(fields.get("attempt_id", ""), str)
     ):
         raise ValueError("the record of a file is damaged")
     return validate_trial_path(path), digest, size
@@ -505,7 +507,8 @@ def _verify_objective_source_evidence(
         path = str(file["path"])
         _verify_recorded_file(
             trial_dir,
-            attempt_dir,
+            # A captured stream an earlier attempt wrote is in that attempt's records.
+            attempt_dir.with_name(file.get("attempt_id", attempt_dir.name)),
             path,
             subject=subject,
             what=f"{role} file",

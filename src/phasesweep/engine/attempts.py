@@ -1485,7 +1485,7 @@ def _recover_completed_trial(
             trainer_duration=finished.trainer_duration,
             baseline=finished.baseline,
         )
-        verdict = result_verdict(result)
+        verdict = result_verdict(result, study)
         if verdict is None:
             lost = lost_mlflow_run(
                 history,

@@ -12,7 +12,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
 from phasesweep.errors import UnsafeProcessCleanupError
@@ -327,6 +327,42 @@ def written_before_launch(
     return not (info.st_mtime_ns > launch_stamp or info.st_ctime_ns >= launch_stamp)
 
 
+def _captured_logs(ctx: TrialContext, relative: str) -> list[Path]:
+    """Locate a captured stream of each attempt that trained in the trial's directory, oldest first.
+
+    Together they are the trial's log, since a resumed trainer prints only what it trained itself.
+
+    :param TrialContext ctx: Attempt being read, whose own stream comes last.
+    :param str relative: ``stdout.log`` or ``stderr.log``.
+    :raises TrialPathError: A stream has an unusable link or resolves outside its attempt.
+    :raises FileNotFoundError: No attempt has the stream.
+    :return list[Path]: The streams; an attempt stopped before its trainer started has none.
+    """
+    earlier = [ctx.attempt_dir.with_name(attempt_id) for _, attempt_id in ctx.earlier_attempts]
+    paths = [
+        trial_file(ctx.trial_dir, directory, relative) for directory in (*earlier, ctx.attempt_dir)
+    ]
+    logs = [path for path in paths if path.is_file()]
+    if not logs:
+        raise FileNotFoundError(paths[-1])
+    return logs
+
+
+def _credit_stream(ctx: TrialContext, relative: str, target: Path) -> JsonObject:
+    """Name the earlier attempt whose captured stream supplied a value, and note it in ``ctx.earlier_files``.
+
+    :param TrialContext ctx: Attempt being read.
+    :param str relative: Configured path of the value file.
+    :param Path target: The file that supplied the value.
+    :return JsonObject: ``attempt_id`` for the evidence record; empty when the file is the
+        attempt's own stream or no captured stream.
+    """
+    if not is_captured_stream(relative) or target.parent == ctx.attempt_dir:
+        return {}
+    ctx.earlier_files.append(relative)
+    return {"attempt_id": target.parent.name}
+
+
 def _evidence_file(ctx: TrialContext, relative: str, *, stale_check: bool = True) -> Path:
     """Locate a value file and note in ``ctx.earlier_files`` when an earlier attempt wrote it.
 
@@ -337,8 +373,12 @@ def _evidence_file(ctx: TrialContext, relative: str, *, stale_check: bool = True
     :raises StaleEvidenceError: The file changed after a later launch in its directory.
     :raises FileNotFoundError: The path is not a regular file.
     :raises OSError: The file could not be inspected.
-    :return Path: The retained copy or the file itself.
+    :return Path: The retained copy or the file itself; for a captured stream, that of the
+        newest attempt that printed anything.
     """
+    if is_captured_stream(relative):
+        logs = _captured_logs(ctx, relative)
+        return next((log for log in reversed(logs) if log.stat().st_size), logs[0])
     target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative)
     if not target.is_file():
         raise FileNotFoundError(target)
@@ -367,7 +407,8 @@ def load_json_value(
     :param TrialContext ctx: Attempt being read, with its baseline and the next launch's.
     :param str relative_path: Configured trial-relative JSON file path.
     :param str key: Dot-separated key path to read from the JSON object.
-    :param JsonObject | None digest: Optional sink for the digest and size of the bytes parsed.
+    :param JsonObject | None digest: Optional sink for the digest and size of the bytes parsed,
+        and for the earlier attempt whose captured stream they are.
     :raises TrialPathError: If the path contains a broken link or resolves outside its directory.
     :raises StaleEvidenceError: If the file changed after a later launch in its directory.
     :raises FileNotFoundError: If ``relative_path`` does not resolve to a regular file.
@@ -379,9 +420,11 @@ def load_json_value(
         duplicate object keys, or a rejected JSON constant).
     :return JsonValue: The value at the requested key.
     """
-    raw = _evidence_file(ctx, relative_path).read_bytes()
+    target = _evidence_file(ctx, relative_path)
+    credit = _credit_stream(ctx, relative_path, target)
+    raw = target.read_bytes()
     if digest is not None:
-        digest.update(_file_digest(raw))
+        digest.update({**credit, **_file_digest(raw)})
     cur = strict_json_loads(raw.decode("utf-8"))
     walked: list[str] = []
     for part in key.split("."):
@@ -464,7 +507,7 @@ class EvidenceUnreadableError(ExtractorError):
 
 
 class NothingToScoreError(ExtractorError):
-    """An attempt in a reused directory left nothing to score there; it is owed a fresh directory."""
+    """An attempt in a reused directory left nothing to score there; its rerun needs a fresh one."""
 
 
 def _read_failure(ctx: TrialContext, relative: str, exc: BaseException) -> type[ExtractorError]:
@@ -572,7 +615,7 @@ class TrialContext:
     next_launch: EvidenceBaseline | str | None = field(default=None, compare=False)
     managed_envelope_path: str | None = None
     # (generation ID, attempt ID) of the earlier attempts that trained in trial_dir, oldest
-    # first, whose tracker histories are the start of this trial's.
+    # first, whose captured streams and tracker histories are the start of this trial's.
     earlier_attempts: tuple[tuple[str, str], ...] = ()
     # Reading a terminal attempt uses a separately registered worker process.
     worker_process: tuple[str, Path] | None = None
@@ -780,25 +823,119 @@ def _extract_json_envelope(
     return value
 
 
+class _LogScan(NamedTuple):
+    """What one log file gives a pattern."""
+
+    path: Path
+    #: The selected match, ``None`` without a numeric one, and its 1-based line.
+    value: float | None
+    line: int
+    matches: int
+    #: The first capture that is no number, described for a message.
+    unparseable: str | None
+    #: Whether the log of a stopped trainer ends within a line, so buffered output after it was lost.
+    cut: bool
+    digest: JsonObject
+
+
+def _replaces(select: str, value: float, kept: float) -> bool:
+    """Say whether a later match takes the place of the one a selector has kept so far.
+
+    A non-finite match kept from one attempt's log gives way to any match of a later attempt,
+    which trained on past the divergence.
+
+    :param str select: ``first``, ``last``, ``min`` or ``max``.
+    :param float value: The later match.
+    :param float kept: The match kept so far.
+    :return bool: Whether the selector now stands on ``value``.
+    """
+    if select == "last" or not math.isfinite(kept):
+        return True
+    if select == "first":
+        return False
+    return not math.isfinite(value) or (value < kept if select == "min" else value > kept)
+
+
+def _scan_log(path: Path, pattern: re.Pattern[str], select: str, *, finished: bool) -> _LogScan:
+    """Select a numeric match from one log file, digesting the whole file.
+
+    :param Path path: The log.
+    :param re.Pattern[str] pattern: Pattern with a ``value`` group.
+    :param str select: ``first``, ``last``, ``min`` or ``max``.
+    :param bool finished: The trainer that wrote the log ended by itself. The last line of a
+        stopped one may hold half a number, so it is matched only with its line end.
+    :raises OSError: The file could not be read.
+    :return _LogScan: The selected match; under ``min`` and ``max`` the first non-finite one,
+        which ends the scan, if there is any.
+    """
+    # Preserve original bytes for hashing and universal-newline boundaries for matching.
+    # A line is matched as text with replacement characters for invalid bytes, so a stray byte
+    # in a progress bar cannot void the run; the digest covers the bytes as written.
+    hasher = hashlib.sha256()
+    size_bytes = 0
+    result: float | None = None
+    result_line = 0
+    count = 0
+    unparseable: str | None = None
+    cut = False
+    with path.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+        for line_no, raw_text in enumerate(fh, 1):
+            raw_line = raw_text.encode("utf-8", errors="surrogateescape")
+            hasher.update(raw_line)
+            size_bytes += len(raw_line)
+            if not finished and not raw_text.endswith(("\n", "\r")):
+                cut = True
+                continue
+            if select == "first" and result is not None:
+                # Value already selected; keep reading only to finish the
+                # whole-file digest.
+                continue
+            line = raw_line.decode("utf-8", errors="replace")
+            if line.endswith("\r\n"):
+                line = line[:-2] + "\n"
+            elif line.endswith("\r"):
+                line = line[:-1] + "\n"
+            for match in pattern.finditer(line):
+                captured = match.group("value")
+                try:
+                    v = float(captured)
+                except (TypeError, ValueError):
+                    if unparseable is None:
+                        unparseable = f"First unparseable capture {captured!r} on line {line_no}."
+                    continue
+                count += 1
+                if result is None or _replaces(select, v, result):
+                    result, result_line = v, line_no
+                if select == "first":
+                    break
+                if select != "last" and not math.isfinite(v):
+                    # Float ordering puts nan and inf anywhere, so a diverged run would be
+                    # scored on whichever side of them it landed.
+                    return _LogScan(path, v, line_no, count, unparseable, cut, {})
+    digest: JsonObject = {"sha256": hasher.hexdigest(), "size_bytes": size_bytes}
+    return _LogScan(path, result, result_line, count, unparseable, cut, digest)
+
+
 def _extract_log_regex(
     ctx: TrialContext,
     cfg: LogRegexExtractor,
     provenance: JsonObject | None = None,
 ) -> float:
-    """Select a numeric regex match from a log, digesting the whole file.
+    """Select a numeric regex match from a log; a captured stream is read over all the trial's attempts.
 
     :param TrialContext ctx: The attempt being read.
     :param LogRegexExtractor cfg: Log path, named value group, and first/last/min/max selector.
-    :param JsonObject | None provenance: Optional sink for the digest, selected 1-based line
-        and numeric match count.
+    :param JsonObject | None provenance: Optional sink for the file holding the match: its digest,
+        the selected 1-based line, its numeric match count and any earlier attempt that wrote it.
     :raises ExtractorError: The log is missing, outside the attempt, unreadable, stale, has
-        no numeric match, or has a non-finite match under ``min`` or ``max``; a
-        :class:`NothingToScoreError` for a missing log or one without a match in a reused
-        directory.
+        no numeric match, or has a non-finite match under ``min`` or ``max``; in a reused
+        directory a :class:`NothingToScoreError` for a missing log, one without a match, or one
+        whose newest matches a stopped attempt may not have written out.
     :return float: Selected match value.
     """
+    captured = is_captured_stream(cfg.file)
     try:
-        target = _evidence_file(ctx, cfg.file)
+        logs = _captured_logs(ctx, cfg.file) if captured else [_evidence_file(ctx, cfg.file)]
     except (TrialPathError, StaleEvidenceError) as exc:
         raise ExtractorError(str(exc)) from exc
     except FileNotFoundError as exc:
@@ -811,93 +948,63 @@ def _extract_log_regex(
         raise ExtractorError(f"Could not read log file {cfg.file!r}: {exc}") from exc
 
     pattern = re.compile(cfg.pattern)
-
-    # Preserve original bytes for hashing and universal-newline boundaries for matching.
-    # A line is matched as text with replacement characters for invalid bytes, so a stray byte
-    # in a progress bar cannot void the run; the digest covers the bytes as written.
-    hasher = hashlib.sha256()
-    size_bytes = 0
-    result: float | None = None
-    result_line: int | None = None
-    count = 0
-    first_unparseable: str | None = None
-    try:
-        with target.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
-            for line_no, raw_text in enumerate(fh, 1):
-                raw_line = raw_text.encode("utf-8", errors="surrogateescape")
-                hasher.update(raw_line)
-                size_bytes += len(raw_line)
-                if cfg.select == "first" and result is not None:
-                    # Value already selected; keep reading only to finish the
-                    # whole-file digest.
-                    continue
-                line = raw_line.decode("utf-8", errors="replace")
-                if line.endswith("\r\n"):
-                    line = line[:-2] + "\n"
-                elif line.endswith("\r"):
-                    line = line[:-1] + "\n"
-                for match in pattern.finditer(line):
-                    captured = match.group("value")
-                    try:
-                        v = float(captured)
-                    except (TypeError, ValueError):
-                        if first_unparseable is None:
-                            first_unparseable = (
-                                f"First unparseable capture {captured!r} on line {line_no}."
-                            )
-                        continue
-                    count += 1
-                    if cfg.select in ("first", "last"):
-                        result = v
-                        result_line = line_no
-                    elif not math.isfinite(v):
-                        # Float ordering puts nan and inf anywhere, so a diverged
-                        # run would be scored on whichever side of them it landed.
-                        raise ExtractorError(
-                            f"Log file {target} has a non-finite match on line {line_no}, "
-                            f"so select: {cfg.select} cannot score this trial."
-                        )
-                    elif cfg.select == "min":
-                        if result is None or v < result:
-                            result, result_line = v, line_no
-                    elif cfg.select == "max":
-                        if result is None or v > result:
-                            result, result_line = v, line_no
-                    if cfg.select == "first":
-                        break
-    except OSError as exc:
-        raise ExtractorError(f"Could not read log file at {target}: {exc}") from exc
-
-    sha256 = hasher.hexdigest()
-    if first_unparseable is not None:
-        if result is None:
+    value: float | None = None
+    skipped: _LogScan | None = None
+    for path in logs:
+        # A trainer may write a whole result file without a line end, so only a stream can be cut.
+        finished = not captured or path.parent == ctx.attempt_dir
+        try:
+            scan = _scan_log(path, pattern, cfg.select, finished=finished)
+        except OSError as exc:
+            raise ExtractorError(f"Could not read log file at {path}: {exc}") from exc
+        if scan.unparseable is not None and skipped is None:
+            skipped = scan
+        if scan.value is None:
+            continue
+        newest = scan
+        if value is None or _replaces(cfg.select, scan.value, value):
+            value, source = scan.value, scan
+    if skipped is not None:
+        if value is None:
             raise ExtractorError(
-                f"Pattern {cfg.pattern!r} matched in {target}, but no 'value' capture was "
-                f"numeric. {first_unparseable}"
+                f"Pattern {cfg.pattern!r} matched in {skipped.path}, but no 'value' capture was "
+                f"numeric. {skipped.unparseable}"
             )
         log.warning(
             PhaseWarning(
                 ctx.phase,
-                f"Pattern {cfg.pattern!r} skipped nonnumeric 'value' captures in {target}. "
-                f"{first_unparseable}",
+                f"Pattern {cfg.pattern!r} skipped nonnumeric 'value' captures in {skipped.path}. "
+                f"{skipped.unparseable}",
                 trial=ctx.trial_id,
             )
         )
-    if result is None:
+    if value is None:
         # A resumed trainer that skips finished work logs no value.
         raise (NothingToScoreError if ctx.reused else ExtractorError)(
-            f"No matches for {cfg.pattern!r} in {target}"
+            f"No matches for {cfg.pattern!r} in {logs[-1]}"
         )
+    if cfg.select in ("min", "max") and not math.isfinite(value):
+        raise ExtractorError(
+            f"Log file {source.path} has a non-finite match on line {source.line}, "
+            f"so select: {cfg.select} cannot score this trial."
+        )
+    # Nothing holds stderr back until a buffer fills, so a cut there is an open progress bar.
+    if newest.cut and cfg.file != "stderr.log":
+        raise NothingToScoreError(
+            f"Log file {newest.path} of a stopped attempt ends within a line, so its last matches "
+            f"for {cfg.pattern!r} may be missing"
+        )
+    credit = _credit_stream(ctx, cfg.file, source.path)
     if provenance is not None:
         provenance["source"] = {
             "kind": "file",
             "path": cfg.file,
-            "sha256": sha256,
-            "size_bytes": size_bytes,
-            "matched_line": result_line,
-            "match_count": count,
+            **credit,
+            **source.digest,
+            "matched_line": source.line,
+            "match_count": source.matches,
         }
-    return result
+    return value
 
 
 def _earlier_wandb_runs(ctx: TrialContext) -> list[WandbRunAddress]:
@@ -1427,6 +1534,9 @@ def _file_gate(
         if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
             return GateResult(gate.type, False, f"{gate.path} is not a {kind}")
         walk = walk_directory(path) if directory else None
+        size = info.st_size if walk is None else walk.size
+        if is_captured_stream(gate.path):
+            size = sum(log.stat().st_size for log in _captured_logs(ctx, gate.path))
         if not retained:
             _require_before_next_launch(
                 ctx.next_launch,
@@ -1448,7 +1558,6 @@ def _file_gate(
         if digest == gate.sha256:
             return GateResult(gate.type, True, f"{gate.path} sha256 matched")
         return GateResult(gate.type, False, f"{gate.path} sha256 {digest} != {gate.sha256}")
-    size = info.st_size if walk is None else walk.size
     return _bounds_result(
         gate.type, f"{gate.path} {kind} size", size, gate.min_bytes, gate.max_bytes
     )

@@ -1349,7 +1349,7 @@ def _evidence_reader(
         # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
         # no rerun; a later retry continues the directory, where the trainer can write it.
         result = replace(result, nothing_to_score=False)
-        verdict = result_verdict(result)
+        verdict = result_verdict(result, study)
         if verdict is None:
             assert result.failure_reason is not None
             lost = lost_mlflow_run(

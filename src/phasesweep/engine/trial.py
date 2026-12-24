@@ -152,10 +152,10 @@ class TrialResult:
     # whose extraction failed or came out non-finite is absent.
     observed: dict[str, float] = field(default_factory=dict)
     # True only when every failure is a :class:`NothingToScoreError` or a gate marked
-    # ``nothing_to_score``: the attempt is interrupted and reruns in a fresh directory.
+    # ``nothing_to_score``: a rerun of the attempt starts in a fresh directory.
     nothing_to_score: bool = False
-    # True on a measured result whose objective, constraints or gates read a file an earlier
-    # attempt of the trial wrote and this one did not rewrite.
+    # True on a measured result whose objective, constraints or gates read a file or log that an
+    # earlier attempt of the trial wrote.
     earlier_attempt_result: bool = False
 
 
@@ -239,14 +239,19 @@ class ResultVerdict(NamedTuple):
     cause: str | None
 
 
-def result_verdict(result: TrialResult, *, can_wait: bool = True) -> ResultVerdict | None:
+def result_verdict(
+    result: TrialResult, study: optuna.Study, *, can_wait: bool = True
+) -> ResultVerdict | None:
     """Decide the verdict of a finished trainer's extraction, for a launch, its recovery and a re-read alike.
 
     The verdict reads only the extraction: a trainer that failed carries its failure in
     ``result`` and is never rescued into a measurement here. An attempt that left nothing to
-    score is owed a fresh rerun; a re-read, which launches nothing, clears that flag first.
+    score is owed a fresh rerun once the study has measured a trial. Until then the settings may
+    be what found nothing, so it fails and corrected ones read it again. A re-read, which
+    launches nothing, clears that flag first.
 
     :param TrialResult result: The extraction result.
+    :param optuna.Study study: The study the verdict is recorded in.
     :param bool can_wait: Whether the ledger can keep finished training while its tracker gives
         no answer, defaults to True; an in-memory study cannot.
     :return ResultVerdict | None: The verdict, or None while the tracker gives no answer.
@@ -259,7 +264,10 @@ def result_verdict(result: TrialResult, *, can_wait: bool = True) -> ResultVerdi
         return None
     if result.deadline_exhausted:
         return ResultVerdict("interrupted", None, cause)
-    if result.nothing_to_score:
+    if result.nothing_to_score and any(
+        trial.state == optuna.trial.TrialState.COMPLETE
+        for trial in study.get_trials(deepcopy=False)
+    ):
         return ResultVerdict("interrupted", None, _fresh_rerun_reason(cause))
     return ResultVerdict("failure", None, cause)
 
@@ -1081,12 +1089,10 @@ def extract_trial_result(
         if provenance is not None:
             source = provenance["source"]
             assert isinstance(source, dict) and isinstance(source["path"], str)
-            fields = ("path", "sha256", "size_bytes")
-            if isinstance(primary_source, dict) and all(
-                primary_source.get(field) == source[field] for field in fields
-            ):
+            fields = ("path", "attempt_id", "sha256", "size_bytes")
+            file = {field: source[field] for field in fields if field in source}
+            if isinstance(primary_source, dict) and file.items() <= primary_source.items():
                 continue
-            file = {field: source[field] for field in fields}
             if file not in constraint_files:
                 constraint_files.append(file)
 

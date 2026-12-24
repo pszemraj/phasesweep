@@ -533,11 +533,12 @@ with mlflow.start_run() as run:
 def test_a_trainer_owned_rerun_that_binds_no_run_is_scored_from_its_earlier_run(
     local_server, harness, tmp_path: Path, stopped: str
 ) -> None:
-    """A trainer-owned rerun that finds its training finished and exits 0 without a run is scored from the selected point in the earlier attempt's run, whatever MLflow status the interruption left that run in, so nothing trains twice; only an earlier run without the selected point leaves nothing to score, and the trial trains once more from step 0 in a fresh directory."""
+    """A trainer-owned rerun that finds its training finished and exits 0 without a run is scored from the selected point in the earlier attempt's run, whatever MLflow status the interruption left that run in, so nothing trains twice; only an earlier run without the selected point leaves nothing to score, and once another trial was measured this one trains once more from step 0 in a fresh directory."""
     from phasesweep.tracking.records import OUTCOME_TAG, WINNER_TAG
 
     uri, client, experiment_id, _process = local_server
     gate = harness.gate
+    lost = stopped == "before_its_final_evaluation"
     trainer = tmp_path / "resuming_trainer.py"
     trainer.write_text(
         f"""import argparse, os, time
@@ -547,6 +548,7 @@ from phasesweep.tracking import bind_mlflow_run
 
 gate = Path({str(gate)!r})
 stopped = {stopped!r}
+lost = {lost!r}
 parser = argparse.ArgumentParser()
 parser.add_argument("--x", type=int)
 x = parser.parse_args().x
@@ -554,13 +556,14 @@ done = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "trained"
 if done.exists():
     raise SystemExit(0)
 log = gate / "trainings"
-first = not log.exists()
+# The training to interrupt: the first, or in the last case the second, after a measured trial.
+interrupted = (len(log.read_text().splitlines()) if log.exists() else 0) == lost
 with log.open("a") as handle:
     handle.write("trained\\n")
 
 
 def hold():
-    if (gate / "hold-0").exists():
+    if interrupted and (gate / "hold-0").exists():
         (gate / "reached-0").touch()
         while (gate / "hold-0").exists():
             time.sleep(0.05)
@@ -569,8 +572,8 @@ def hold():
 with mlflow.start_run() as run:
     bind_mlflow_run(run.info.run_id)
     mlflow.log_metric("loss", x + 6, step=1)
-    # The final checkpoint goes before the final evaluation in the last case's first training.
-    if not (first and stopped == "before_its_final_evaluation"):
+    # In the last case the interrupted training saves its final checkpoint before its final evaluation.
+    if not (interrupted and lost):
         mlflow.log_metric("loss", x + 5, step=2)
     done.touch()
     if stopped == "inside_its_run":
@@ -585,22 +588,25 @@ hold()
     config["mlflow"]["run_mode"] = "trainer"
     config["metric"]["extractor"].update(select="step", step=2)
     config["storage"] = f"journal:///{tmp_path / 'study.journal'}"
+    if lost:
+        config["phases"][0].update(n_trials=2, sampler={"type": "grid"})
     experiment = Experiment.model_validate(config)
     path = harness.config(experiment)
 
     attempts = "tags.`phasesweep.phase` = 'p'"
     harness.interrupt(path, 0, signal.SIGINT)
-    (first,) = client.search_runs([experiment_id], filter_string=attempts)
+    first, *measured = client.search_runs([experiment_id], filter_string=attempts)
+    assert len(measured) == lost
     assert first.info.status == ("RUNNING" if stopped == "inside_its_run" else "FINISHED")
     harness.release()
     harness.complete(path)
 
     _, (winner,) = read_result(experiment)
     assert winner is not None and winner.metric in (5, 6)
-    trained = 2 if stopped == "before_its_final_evaluation" else 1
+    trained = 3 if lost else 1
     assert len((gate / "trainings").read_text().splitlines()) == trained
     assert len(client.search_runs([experiment_id], filter_string=attempts)) == trained
-    if trained == 2:
+    if lost:
         return
     scored = client.get_run(first.info.run_id)
     # The run keeps its own attempt's interruption beside the trial's winner tag.

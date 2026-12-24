@@ -906,7 +906,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         run.record_fatal(left_running)
         raise left_running from exc
     check_shutdown_after_trainer_exit()
-    verdict = result_verdict(result, can_wait=experiment.persistent)
+    verdict = result_verdict(result, run.study, can_wait=experiment.persistent)
     if verdict is None:
         left_running = _TrialLeftRunning(
             tracker_unreadable(

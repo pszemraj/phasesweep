@@ -70,6 +70,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _rerun_source,
     _stopped_before_launch,
+    _trial_interrupted,
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
@@ -907,11 +908,13 @@ def _settled_trial_count(study: optuna.Study) -> int:
     """Count the trials a launch pass settled: finished, or owed a rerun in a fresh directory.
 
     :param optuna.Study study: Study holding the trials.
-    :return int: Finished trials plus trials marked with ``LEFT_NOTHING_TO_SCORE_ATTR``.
+    :return int: Finished trials plus the interrupted ones marked with
+        ``LEFT_NOTHING_TO_SCORE_ATTR``.
     """
     trials = study.get_trials(deepcopy=False)
     return len(_finished_trials(trials)) + sum(
-        trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True for trial in trials
+        trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True and _trial_interrupted(trial)
+        for trial in trials
     )
 
 

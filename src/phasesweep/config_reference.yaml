@@ -7,7 +7,7 @@
 # The file is one UTF-8 YAML mapping. An unknown or duplicate key, or a value that breaks a constraint stated here, fails config load with an error naming it.
 # Paths: a relative workdir, journal path or execution.cwd resolves against the config file's directory, after symlinks. A leading ~ expands from HOME.
 # Local extractor and gate paths are relative to the trial directory, nonempty and free of NUL and .. segments. Links out fail only value and digest reads.
-# stdout.log and stderr.log are instead the captured streams of the attempt read, kept in <phase>/attempts/<attempt-id>/.
+# stdout.log and stderr.log are instead the captured streams of the trial's attempts, kept in <phase>/attempts/<attempt-id>/.
 # JSON evidence is parsed strictly: duplicate names or NaN and Infinity tokens invalidate the file. A JSON key is a dotted path of nonempty object keys.
 # YAML scalars follow PyYAML (YAML 1.1) typing: 1e-3 and 1.0e3 load as strings, 1.0e-3, 0.001 and 1.0e+3 as floats.
 # Numeric keys accept numeric strings, reject booleans and must be finite. Bounds are inclusive, and a lower bound may not exceed its upper bound.
@@ -26,7 +26,7 @@ experiment: string (required)
 # {config_path}, {overrides} or {overrides_path} carries the trainer input, as override_format says, for example python train.py --config {config_path}.
 # Use {trial_dir} (absolute path), {phase}, {trial_id} (the trial number that opened the directory) and {run_name}. Write {{ and }} for literal braces.
 # Recommended: save checkpoints under {trial_dir} and load the latest at startup, because a rerun reuses the directory when it can.
-# Warning: a rerun that exits 0 without writing a result is scored from an earlier attempt's file. Quoting and reruns: ../../docs/config.md#trainer-contract
+# Warning: a rerun that exits 0 without writing a result is scored from what an earlier one wrote. Quoting and reruns: ../../docs/config.md#trainer-contract
 trial_command: string (required)
 
 # ---------- Objective ----------
@@ -565,8 +565,8 @@ LogRegexExtractor:
   pattern: string (required)
 
   # Select by position (first or last) or value (min or max, first match on ties).
-  # min and max fail the read on any non-finite match, selected or not.
-  # stdout.log and stderr.log hold only the last attempt's lines, so min, max and first miss values from before a resume.
+  # min and max fail the read on any non-finite match, selected or not, unless a later attempt printed others.
+  # In stdout.log and stderr.log it selects over all attempts of a resumed trial, oldest first. Print scores flushed and before the step's checkpoint.
   select: "last" | "first" | "min" | "max" = "last"
 
 # Requires: the top-level mlflow block.
