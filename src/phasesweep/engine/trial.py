@@ -167,7 +167,7 @@ def _fresh_rerun_reason(reason: str) -> str:
     """
     return (
         f"{reason.removesuffix('.')}; the trainer exited 0 in a directory an earlier attempt used "
-        "and wrote no result there"
+        "and did not write it there"
     )
 
 
@@ -988,6 +988,7 @@ def extract_trial_result(
                 ),
                 "",
             )
+            listed = " List any other variable it needs in execution.inherit_env."
             _warn_once(
                 log,
                 ("narrowed-environment-exit", experiment.experiment, ctx.phase),
@@ -995,7 +996,7 @@ def extract_trial_result(
                     ctx.phase,
                     f"the trainer received only {', '.join(received)} from this shell, plus the "
                     "config's env values (execution.inherit_env: "
-                    f"{experiment.execution.inherit_env}).{credential}",
+                    f"{experiment.execution.inherit_env}).{credential or listed}",
                     trial=ctx.trial_id,
                 ),
             )

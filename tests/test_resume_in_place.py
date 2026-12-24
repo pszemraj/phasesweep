@@ -405,7 +405,7 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
     assert outcome is not None and outcome.outcome == "interrupted"
     assert f"{first.user_attrs[TRIAL_DIR_ATTR]}/r.json" in str(outcome.cause)
     assert str(outcome.cause).endswith(
-        "the trainer exited 0 in a directory an earlier attempt used and wrote no result there"
+        "the trainer exited 0 in a directory an earlier attempt used and did not write it there"
     )
     lines = [record.getMessage() for record in caplog.records if record.name == "phasesweep.report"]
     (interrupted_line,) = [
