@@ -954,21 +954,30 @@ def walk(
     keep_crashes = replayed or draws_whole_groups(phase)
     # Whole groups are sized after charging the retries the same search already spent.
     # A corrected metric can score the first attempt as well as its replacement.
-    grouped_retries = {
-        kept.draw
+    grouped = [
+        kept
         for kept in pool
         if draws_whole_groups(phase)
-        and len(ran) <= phase.n_trials
         and not kept.lent
         and kept.terminal
-        and RERUN_OF_ATTR in kept.owner.trial.user_attrs
         and _same_search(mirror, kept.owner.study)
-    }
+    ]
+    grouped_retries: set[str] = set()
+    if len(_finished_trials(rows)) + len(grouped) <= phase.n_trials:
+        grouped_retries = {
+            kept.draw for kept in grouped if RERUN_OF_ATTR in kept.owner.trial.user_attrs
+        }
+    grouped_draws = {kept.draw for kept in grouped} if grouped_retries else set()
     by_result = retries_failures(phase)
     launching: set[int] = set()
     while pool or through_target:
         trials = mirror.get_trials(deepcopy=False)
         candidates = _still_fitting(phase, pool, trials) if replay is None else pool[:1]
+        # A group from another search can use only the slots this search leaves free.
+        if grouped_draws and replay is None:
+            current = [kept for kept in candidates if kept.draw in grouped_draws]
+            if current:
+                candidates = current
         positions = _draw_positions(trials)
         left = phase.n_trials - len(_finished_trials(trials)) - len(launching)
         retry = None
@@ -994,7 +1003,7 @@ def walk(
             # Kept draws come before kept retries, as they were first tried, and both before a
             # launch, which would end the walk or give a kept retry's slot to a new group.
             if undrawn and _next_kept(
-                phase, pool, trials, held, max(positions.values(), default=-1) + 1
+                phase, candidates, trials, held, max(positions.values(), default=-1) + 1
             ):
                 retry = Slot(None)
         if replay is None:
