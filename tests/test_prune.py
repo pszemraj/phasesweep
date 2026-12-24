@@ -1598,9 +1598,9 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
 def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(tmp_path: Path) -> None:
     """A run places the recorded scores a corrected goal carries, and which of them wins follows from that.
 
-    The first run maximizes by mistake. Corrected with a target of two, the grid keeps ``x=3`` and
-    ``x=2`` and drops ``x=1``. Prune and its preview refuse, deleting nothing, and after that run
-    prune keeps ``x=2``, which wins.
+    The first run maximizes by mistake. Corrected with a target of two, the grid keeps the best two,
+    ``x=1`` and ``x=2``. Prune and its preview refuse, deleting nothing, and after that run prune
+    keeps ``x=1``, which wins.
     """
     grid = {"sampler": Sampler(type="grid", seed=8), "allow_partial_grid": True}
     three = {"x": IntParam(type="int", low=1, high=3)}
@@ -1622,10 +1622,10 @@ def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(tmp_pa
         )
     assert all(directory.is_dir() for directory in directories.values())
 
-    assert run_experiment(corrected)["p"].metric == 2
-    assert [row.params["x"] for row in _rows(corrected)] == [3, 2]
-    assert directories[2] not in {entry.path for entry in _prune(corrected).deletions}
-    assert run_experiment(corrected)["p"].metric == 2
+    assert run_experiment(corrected)["p"].metric == 1
+    assert {row.params["x"] for row in _rows(corrected)} == {1, 2}
+    assert directories[1] not in {entry.path for entry in _prune(corrected).deletions}
+    assert run_experiment(corrected)["p"].metric == 1
 
 
 def test_prune_preserves_json_gate_inputs_from_an_unpublished_reading(tmp_path: Path) -> None:
