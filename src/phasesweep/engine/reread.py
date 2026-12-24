@@ -69,6 +69,7 @@ from phasesweep.engine.optuna import (
     DrawHistory,
     TakenFrom,
     _counted_outcome,
+    _DistinctSampler,
     _distribution,
     _draw_positions,
     _launch_target,
@@ -1893,7 +1894,13 @@ def launch_batch(
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    if not draws_adaptively(phase) or all(kept.unasked for kept in pool):
+    sampler = study.sampler
+    if (
+        not draws_adaptively(phase)
+        # Only a finite search can draw what another phase trained.
+        or not isinstance(sampler, _DistinctSampler)
+        or all(kept.unasked for kept in pool)
+    ):
         return remaining
     # The draws that start together see each other running, and which ones follow depends on their
     # results. One that a kept attempt or another phase's result fills waits for the next batch.
@@ -1904,4 +1911,6 @@ def launch_batch(
         _suggest_all(trial, phase)
         if configuration_id(phase.search_space, trial.params) in held:
             return max(1, launches)
+        position = _draw_positions(mirror.get_trials(deepcopy=False))[trial.number]
+        sampler.settle(position, trial.params)
     return min(phase.n_jobs, remaining)

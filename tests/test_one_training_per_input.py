@@ -801,6 +801,19 @@ def test_a_parallel_tpe_keeps_its_workers_while_a_saved_result_stays_undrawn(
 
 
 @pytest.mark.integration
+def test_a_parallel_tpe_trains_nothing_another_phase_finished(tmp_path: Path) -> None:
+    """Three workers draw before any of their trials records its params, and still launch the batch that was checked."""
+    _trainer(tmp_path)
+    sampler: JsonObject = {"type": "tpe", "seed": 6, "n_startup_trials": 1}
+    search = _part(30, 8, n_jobs=3, allow_no_gpu_isolation=True, sampler=sampler)
+
+    run_experiment(_experiment(tmp_path, Step([_p(*range(1, 31, 2)), search], 0)))
+
+    launched = _launched(tmp_path)
+    assert len(launched) == len(set(launched))
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("repeated", [False, True])
 def test_a_kept_draw_takes_another_phases_measurement_after_a_crash(
     tmp_path: Path, repeated: bool

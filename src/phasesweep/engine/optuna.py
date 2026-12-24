@@ -650,6 +650,17 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         # Each draw's params by its position, for the time before its trial records them.
         self._given: dict[int, JsonObject] = {}
 
+    def settle(self, position: int, params: JsonObject) -> None:
+        """Fix a draw to come, so that parallel workers launch the params a mirror of the study drew for it.
+
+        A worker draws while the trials beside it have yet to record their params, which TPE then cannot see.
+
+        :param int position: The draw's position.
+        :param JsonObject params: Its params.
+        """
+        with self._lock:
+            self._given[position] = dict(params)
+
     def infer_relative_search_space(
         self, study: optuna.Study, trial: optuna.trial.FrozenTrial
     ) -> dict[str, optuna.distributions.BaseDistribution]:
