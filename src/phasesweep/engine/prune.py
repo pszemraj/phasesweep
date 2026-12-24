@@ -446,7 +446,7 @@ def _awaits_corrected_bound(
         abort is not None
         and not retired
         and _tripped_streak(abort) is not None
-        and not retries_ended(study, experiment, phase)
+        and not retries_ended(study, experiment, phase, standing_abort=abort)
     )
 
 

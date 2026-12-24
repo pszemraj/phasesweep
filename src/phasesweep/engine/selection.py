@@ -130,7 +130,7 @@ def _phase_refusal(
     :return PhaseAbortRefusedError | None: The refusal, or ``None`` when the phase may run.
     """
     abort, retired = _standing_abort(phase, study, policy_state)
-    if abort is None or retired or retries_ended(study, experiment, phase):
+    if abort is None or retired or retries_ended(study, experiment, phase, standing_abort=abort):
         return None
     trials = study.get_trials(deepcopy=False)
     ended_by = trials[policy_state.streak[-1]].user_attrs.get(GENERATION_ID_ATTR)
@@ -301,7 +301,13 @@ def accepted_partial(
     return decision if has_partial_result(study, experiment, phase) else None
 
 
-def retries_ended(study: optuna.Study, experiment: Experiment, phase: Phase) -> bool:
+def retries_ended(
+    study: optuna.Study,
+    experiment: Experiment,
+    phase: Phase,
+    *,
+    standing_abort: Mapping[str, object] | None = None,
+) -> bool:
     """Say whether a failure streak only ended a phase's retries, so the phase is complete.
 
     The failure limit saves the training a broken phase would waste. Once every draw was tried
@@ -311,13 +317,18 @@ def retries_ended(study: optuna.Study, experiment: Experiment, phase: Phase) -> 
     :param optuna.Study study: The phase's study, live or an in-memory copy.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
+    :param Mapping[str, object] | None standing_abort: An abort already judged to stand on these
+        trials. When omitted, replay the study's failure policy.
     :return bool: Whether the phase stops at the limit with a result that stands.
     """
-    abort, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
+    if standing_abort is None:
+        standing_abort, retired = _standing_abort(
+            phase, study, _load_phase_policy_state(study, experiment)
+        )
+        if standing_abort is None or retired:
+            return False
     return (
-        abort is not None
-        and not retired
-        and _tripped_streak(abort) is not None
+        _tripped_streak(standing_abort) is not None
         and not DrawHistory(study.get_trials(deepcopy=False)).untried(phase)
         and bool(rank_study(study, experiment, phase).members)
     )
@@ -456,9 +467,12 @@ def select_winner(
             else None
         ),
     )
-    flagged = _describe_flagged(confound, winner_trial=best.number, trials=trials, groups=groups)
-    if flagged and emit_advisories:
-        log.warning(PhaseWarning(phase_name or study.study_name, "; ".join(flagged)))
+    if emit_advisories:
+        flagged = _describe_flagged(
+            confound, winner_trial=best.number, trials=trials, groups=groups
+        )
+        if flagged:
+            log.warning(PhaseWarning(phase_name or study.study_name, "; ".join(flagged)))
     environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
     trial_dir = _trial_dir_reference(_required_trial_dir(best))
     winner = Winner(

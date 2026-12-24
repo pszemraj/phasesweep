@@ -240,15 +240,14 @@ def _standing_abort(
     :return tuple[JsonObject | None, bool]: The abort, or ``None`` when none stands, and whether
         new work may follow it.
     """
-    trials = study.get_trials(deepcopy=False)
-    draws = DrawHistory(trials)
+    abort = policy_state.abort
+    if abort is None and policy_state.consecutive_failures < phase.max_consecutive_failures:
+        return None, True
+    draws = DrawHistory(study.get_trials(deepcopy=False))
     finished = len(draws.finished)
     target = draws.target(phase)
-    abort = policy_state.abort
     if abort is None:
-        if finished >= target or (
-            policy_state.consecutive_failures < phase.max_consecutive_failures
-        ):
+        if finished >= target:
             return None, True
         abort = _failure_policy_abort_record(
             phase,
