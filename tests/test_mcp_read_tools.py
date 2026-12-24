@@ -614,6 +614,10 @@ def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapsh
     with pytest.raises(PermissionDeniedError):
         app.cancel("srv")
 
+    with _experiment_lock(drift_experiment(tmp_path, trainer)):
+        running = app.latest_run("srv")["run"]
+    assert (running["run_id"], running["state"]) == ("srv", "running")
+
     _top_up(drift_experiment(tmp_path, trainer))
 
     assert app.latest_run("srv")["run"]["run_id"] == "srv"
