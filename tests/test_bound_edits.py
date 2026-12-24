@@ -22,6 +22,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _suggest_all
 from phasesweep.engine.paths import _experiment_dir, _generations_dir
+from phasesweep.engine.prune import prune_trial_directories
 from phasesweep.engine.read import inspect_status, read_trial_tables
 from phasesweep.engine.reread import mirror_study
 from phasesweep.evidence.models import LogRegexExtractor
@@ -34,25 +35,32 @@ from tests.conftest import (
     write_trainer,
 )
 
-# Trial 0 measures x=1.0, trial 1 x=0.3 and trial 2 x=1.1; each also prints its memory use.
+# Trial 0 measures x=1.0, trial 1 x=0.3, trial 2 x=1.1 and trial 3 x=1.2; each also prints its memory use.
 _TRAINER = """
 import os
 from pathlib import Path
 trial = os.environ["PHASESWEEP_TRIAL_ID"]
 with Path({launches!r}).open("a") as log:
     log.write(trial + "\\n")
-print("x=" + {{"0": "1.0", "1": "0.3", "2": "1.1"}}[trial])
-print("mem=" + {{"0": "10", "1": "30", "2": "20"}}[trial])
+print("x=" + {{"0": "1.0", "1": "0.3", "2": "1.1", "3": "1.2"}}[trial])
+print("mem=" + {{"0": "10", "1": "30", "2": "20", "3": "20"}}[trial])
 """
 
 
 def _experiment(
-    tmp_path: Path, *, memory_max: float | None = None, **metric_bounds: float
+    tmp_path: Path,
+    *,
+    memory_max: float | None = None,
+    n_trials: int = 3,
+    limit: int = 3,
+    **metric_bounds: float,
 ) -> Experiment:
-    """Build the same persistent three-trial study under the given bounds.
+    """Build the same persistent study under the given bounds.
 
     :param Path tmp_path: Directory holding the trainer, its launch log, the ledger and runs.
     :param float | None memory_max: Bound of a ``memory`` constraint, defaults to no constraint.
+    :param int n_trials: Target of at most four trials, defaults to three.
+    :param int limit: ``max_consecutive_failures``, defaults to 3.
     :param float metric_bounds: ``metric.min`` and ``metric.max``, each unbounded by default.
     :return Experiment: The experiment.
     """
@@ -75,8 +83,8 @@ def _experiment(
         trainer=trainer,
         metric=bounded_metric(**metric_bounds),
         constraints=constraints,
-        n_trials=3,
-        max_consecutive_failures=3,
+        n_trials=n_trials,
+        max_consecutive_failures=limit,
     )
 
 
@@ -145,6 +153,58 @@ def test_status_reports_a_finished_phase_without_a_winner_as_the_run_did(tmp_pat
     raised = tight.phases[0].model_copy(update={"n_trials": 4})
     assert reported(tight.model_copy(update={"phases": [raised]})) == {}
     assert _launches(tmp_path) == 3
+
+
+def _pruned(experiment: Experiment) -> dict[int, str | None]:
+    """Carry out a confirmed prune.
+
+    :param Experiment experiment: The experiment.
+    :return dict[int, str | None]: Why each trial's directory was kept, ``None`` for a deleted one.
+    """
+    plan = prune_trial_directories(
+        experiment, planned=lambda plan: None, deleted=lambda path, size: None
+    )
+    return {entry.trial: entry.kept for entry in plan.phases[0].entries}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("n_trials", "limit", "bounds", "inside"),
+    [
+        pytest.param(3, 9, {"max": 0.0001}, {}, id="target-met"),
+        pytest.param(3, 3, {"max": 0.0001}, {}, id="streak"),
+        pytest.param(
+            4, 2, {"min": 0.5, "max": 1.05}, {0: "current winner"}, id="streak-after-a-trial-inside"
+        ),
+    ],
+)
+def test_prune_keeps_the_trials_a_corrected_bound_judges_again(
+    tmp_path: Path, n_trials: int, limit: int, bounds: dict[str, float], inside: dict[int, str]
+) -> None:
+    """A phase without a winner keeps the directory of each trial outside its bounds, so after a prune the corrected bound still selects one of them and trains none again."""
+    tight = _experiment(tmp_path, n_trials=n_trials, limit=limit, **bounds)
+    with pytest.raises(PhaseTrialsInfeasibleError):
+        run_experiment(tight)
+    assert _launches(tmp_path) == 3
+
+    reason = "INFEASIBLE: a corrected bound judges it again"
+    assert _pruned(tight) == {**dict.fromkeys(range(3), reason), **inside}
+
+    winner = run_experiment(_experiment(tmp_path, n_trials=n_trials, limit=limit))["p"]
+    assert (winner.trial_number, winner.metric) == (1, 0.3)
+    assert _launches(tmp_path) == n_trials
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("limit", [9, 2], ids=["target-met", "retries-ended"])
+def test_prune_deletes_the_trials_outside_the_bounds_of_a_phase_with_a_winner(
+    tmp_path: Path, limit: int
+) -> None:
+    """Once a phase publishes a winner, a trial outside its bounds is a loser like any other, also where the failure limit ended the phase's retries."""
+    experiment = _experiment(tmp_path, limit=limit, min=0.5, max=1.05)
+    assert run_experiment(experiment)["p"].trial_number == 0
+
+    assert _pruned(experiment) == {0: "current winner", 1: None, 2: None}
 
 
 @pytest.mark.integration

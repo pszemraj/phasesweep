@@ -3,6 +3,7 @@
 A trial directory holds the trainer's checkpoints and can be the largest thing a sweep writes.
 Once a trial is measured and cannot win, and no row of any study owes work in its directory, the
 directory is dead weight: the trial keeps its recorded value and rank without it (invariant 37).
+While a phase has no winner, a trial outside its bounds can still win once a bound is corrected.
 A child phase can hold a row its parent trained, whose directory stays under the parent, so every
 phase's reasons to keep a directory are gathered, by ``<phase>/<name>``, before any phase's
 directories are judged. Every rule here that says a directory is still needed is the run's own,
@@ -89,7 +90,7 @@ from phasesweep.engine.read import (
     _read_generation_selection,
     study_addresses,
 )
-from phasesweep.engine.selection import StudyRanking, rank_study
+from phasesweep.engine.selection import StudyRanking, rank_study, retries_ended
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     _finished_trials,
@@ -100,7 +101,10 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _accepted_trial_target,
+    _load_phase_policy_state,
     _scheduled_reruns,
+    _standing_abort,
+    _tripped_streak,
 )
 from phasesweep.engine.trial_dirs import (
     DirectoryLaunch,
@@ -405,6 +409,33 @@ class _PhaseRows:
             self.keep(names.get(member.number), label)
 
 
+def _awaits_corrected_bound(
+    study: optuna.Study, experiment: Experiment, phase: Phase, ranking: StudyRanking
+) -> bool:
+    """Say whether a phase has no winner that a corrected bound could give it from its measured trials.
+
+    Selection then needs their directories, as
+    :func:`phasesweep.engine.study_policy.with_next_launch` promises. A phase stopped by its
+    failure limit publishes no winner either, even if one of its trials ranks. An interrupted
+    phase, or one stopped on an error, goes on whatever the bounds, so it keeps its best trial only.
+
+    :param optuna.Study study: The study the next run reads, as its recovery leaves it.
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param StudyRanking ranking: The study's selection.
+    :return bool: Whether nothing ranks or a failure streak stops the phase.
+    """
+    if not ranking.members:
+        return True
+    abort, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
+    return (
+        abort is not None
+        and not retired
+        and _tripped_streak(abort) is not None
+        and not retries_ended(study, experiment, phase)
+    )
+
+
 def _read_rows(
     experiment: Experiment,
     phase: Phase,
@@ -480,6 +511,13 @@ def _read_rows(
             ranking = rank_study(settled, config, config.phase(phase.name))
             if study.study_name == addressed:
                 label = "current winner"
+                if _awaits_corrected_bound(settled, experiment, phase, ranking):
+                    for trial in trials:
+                        if _trial_count_state(trial, experiment) == "INFEASIBLE":
+                            found.keep(
+                                names.get(trial.number),
+                                "INFEASIBLE: a corrected bound judges it again",
+                            )
             elif key != current and config is experiment:
                 label = "winner under the current config"
             else:
