@@ -63,6 +63,7 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
     Winner,
     _failure_reason_starts,
+    _finished_trial_floor,
     _finished_trials,
     _malformed_record,
     _ParsedTrialOutcome,
@@ -609,7 +610,8 @@ def _trial_target_floor(
     """
     from phasesweep.engine.selection import retries_ended
 
-    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
+    trials = study.get_trials(deepcopy=False)
+    finished = _finished_trial_floor(trials)
     floors = [(finished, f"already has {plural(finished, 'finished trial')}")]
     recovery = _load_recovery_record(study)
     if recovery is not None:
@@ -619,6 +621,8 @@ def _trial_target_floor(
     if (
         abort is not None
         and isinstance(stopped := abort["trial_target"], int)
+        # A pending winner can make a failure streak end only the retries.
+        and not (_tripped_streak(abort) and any(row.state.name == "RUNNING" for row in trials))
         and not retries_ended(study, experiment, phase)
     ):
         floors.append((stopped, f"stopped at n_trials={stopped}"))
