@@ -381,13 +381,12 @@ def test_an_edited_search_waits_only_for_a_trainer_whose_value_it_still_holds(
     waits = "the next run waits for its trainer if still running and reruns it only if it left no"
     assert any((waits if kept else _STOPS) in line for line in plan_lines(caplog))
 
-    run = harness.spawn(harness.config(edited))
+    config = harness.config(edited)
     if kept:
-        while _WAITING not in harness.log.read_text():
-            assert run.poll() is None, harness.log.read_text()
-        harness.release()
-
-    assert run.wait(timeout=60) == 0, harness.log.read_text()
+        _finish_during_the_wait(harness, config, waiting=1)
+    else:
+        run = harness.spawn(config)
+        assert run.wait(timeout=60) == 0, harness.log.read_text()
     assert (_WAITING in harness.log.read_text()) == kept
     assert _launches(harness) == (2 if kept else 3)
 

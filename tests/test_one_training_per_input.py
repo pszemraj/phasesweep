@@ -137,11 +137,23 @@ def _launched(tmp_path: Path) -> list[str]:
 
 
 def _experiment(
-    tmp_path: Path, step: Step, execution: ExecutionContext | None = None
+    tmp_path: Path,
+    step: Step,
+    execution: ExecutionContext | None = None,
+    *,
+    persistent: bool = True,
 ) -> Experiment:
-    """Build a step's experiment, every step of a test in one ledger."""
+    """Build one step against the test's shared ledger or an in-memory study.
+
+    :param Path tmp_path: The trainer and run directory's parent.
+    :param Step step: Phases, metric and base configuration.
+    :param ExecutionContext | None execution: Trainer environment, if specified.
+    :param bool persistent: Share a ledger between steps, defaults to True.
+    :return Experiment: The configured experiment.
+    """
     return make_experiment(
-        persistent=tmp_path,
+        workdir=tmp_path / "runs",
+        persistent=tmp_path if persistent else None,
         trainer=tmp_path / "trainer.py",
         metric=json_key_metric(step.key),
         trainer_config=step.trainer_config,
@@ -580,19 +592,9 @@ def test_an_unseeded_preview_leaves_partial_search_takes_open(
     caplog.set_level(logging.INFO)
     seed = 1
     monkeypatch.setattr(optuna_ops, "getrandbits", lambda _: seed)
-    search = {
-        "name": "q",
-        "n_trials": 1,
-        "sampler": {"type": "random"},
-        "search_space": {"x": {"type": "int", "low": 1, "high": 2}},
-    }
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        trainer=_trainer(tmp_path),
-        trainer_config=_BASE,
-        metric=json_key_metric("loss"),
-        phases=[Phase.model_validate({"gpu_policy": "none", **phase}) for phase in (_p(1), search)],
-    )
+    _trainer(tmp_path)
+    search = _part(2, 1, sampler={"type": "random"})
+    experiment = _experiment(tmp_path, Step([_p(1), search], 1, open=True), persistent=False)
 
     assert _counted(experiment, caplog) == (1, 2)
     assert "q  would launch 0 to 1 trial, depending on the values its sampler draws" in plan_lines(
@@ -666,16 +668,8 @@ def test_parallel_tpe_checks_for_a_take_after_a_trial_finishes(
         n_jobs=2,
         allow_no_gpu_isolation=True,
     )
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        persistent=tmp_path if persistent else None,
-        trainer=_trainer(tmp_path),
-        trainer_config=_BASE,
-        metric=json_key_metric("loss"),
-        phases=[
-            Phase.model_validate({"gpu_policy": "none", **phase}) for phase in (_p(35), search)
-        ],
-    )
+    _trainer(tmp_path)
+    experiment = _experiment(tmp_path, Step([_p(35), search], 2), persistent=persistent)
 
     run_experiment(experiment)
 
@@ -723,19 +717,9 @@ def test_an_unseeded_finite_search_takes_the_draw_its_mirrors_project(
     # A fresh seed of 1 draws x=1 in q. Further independent seeds of 0 would draw x=2.
     seeds = itertools.chain([1], itertools.repeat(0))
     monkeypatch.setattr(optuna_ops, "getrandbits", lambda _: next(seeds))
-    search = {
-        "name": "q",
-        "n_trials": 1,
-        "sampler": {"type": "random"},
-        "search_space": {"x": {"type": "int", "low": 1, "high": 2}},
-    }
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        trainer=_trainer(tmp_path),
-        trainer_config=_BASE,
-        metric=json_key_metric("loss"),
-        phases=[Phase.model_validate({"gpu_policy": "none", **phase}) for phase in (_p(1), search)],
-    )
+    _trainer(tmp_path)
+    search = _part(2, 1, sampler={"type": "random"})
+    experiment = _experiment(tmp_path, Step([_p(1), search], 1, open=True), persistent=False)
 
     winners = run_experiment(experiment)
 
@@ -960,22 +944,29 @@ def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(
     assert len(log.read_text().splitlines()) == (8 if renamed == "p" else 6)
 
 
+def _replay_renamed_search(tmp_path: Path, step: Step) -> list[optuna.trial.FrozenTrial]:
+    """Check that renaming the borrower preserves its draw order and winning attempt."""
+    original = _experiment(tmp_path, step)
+    before = run_experiment(original)["q"]
+    draws = addressed_phase_study(original, "q").trials
+
+    producer, search = step.phases
+    edited = _experiment(tmp_path, Step([producer, {**search, "name": "renamed"}], 0))
+    after = run_experiment(edited)["renamed"]
+    replayed = addressed_phase_study(edited, "renamed").trials
+    assert [row.params for row in replayed] == [row.params for row in draws]
+    assert after.attempt_id == before.attempt_id
+    return replayed
+
+
 @pytest.mark.integration
 def test_a_renamed_partial_search_keeps_the_order_it_borrowed_in(tmp_path: Path) -> None:
     """A tied partial search keeps its draw order even when the producer ran in another order."""
     _, log = write_launching_trainer(tmp_path, 'out.write_text(json.dumps({"loss": 5}))')
     producer = _p(1, 2, 3, 4, 5, 6)
     search = _part(6, 3, sampler={"type": "random", "seed": 0})
-    original = _experiment(tmp_path, Step([producer, search], 6))
-    before = run_experiment(original)["q"]
-    draws = addressed_phase_study(original, "q").trials
 
-    search["name"] = "renamed"
-    edited = _experiment(tmp_path, Step([producer, search], 0))
-    after = run_experiment(edited)["renamed"]
-    replayed = addressed_phase_study(edited, "renamed").trials
-    assert [row.params for row in replayed] == [row.params for row in draws]
-    assert after.attempt_id == before.attempt_id
+    _replay_renamed_search(tmp_path, Step([producer, search], 6))
     assert len(log.read_text().splitlines()) == 6
 
 
@@ -1033,17 +1024,9 @@ def test_a_renamed_borrower_keeps_draws_outside_its_retry_chain(tmp_path: Path) 
     phases = [producer, borrower]
     run_experiment(_experiment(tmp_path, Step(phases, 4)))
     borrower["n_trials"] = 5
-    original = _experiment(tmp_path, Step(phases, 1))
-    before = run_experiment(original)["q"]
-    draws = addressed_phase_study(original, "q").trials
 
-    borrower["name"] = "renamed"
-    edited = _experiment(tmp_path, Step(phases, 0))
-    after = run_experiment(edited)["renamed"]
-    replayed = addressed_phase_study(edited, "renamed").trials
-    assert [row.params for row in replayed] == [row.params for row in draws]
+    replayed = _replay_renamed_search(tmp_path, Step(phases, 1))
     assert replayed[-1].user_attrs[RERUN_OF_ATTR] == 2
-    assert after.attempt_id == before.attempt_id
     assert len(log.read_text().splitlines()) == 5
 
 
