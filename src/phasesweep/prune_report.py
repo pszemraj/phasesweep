@@ -135,8 +135,9 @@ def _render_prune_plan(
         lines.extend(
             wrap(
                 f"Total {_size_text(plan.deletion_size)}. The trainer's files in these "
-                "directories, checkpoints included, cannot be restored. These trials can still win: "
-                "their recorded values, logs and the files the metrics were read from are kept.",
+                "directories, checkpoints included, cannot be restored. These trials can still win "
+                "on the metrics read so far: their recorded values, logs and the files the metrics "
+                "were read from are kept.",
                 width,
             )
         )

@@ -178,7 +178,11 @@ def test_report_only_changes_nothing_and_says_what_a_deletion_costs(
     assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
     cost = out.splitlines()[-1]
     assert cost.startswith("Total ") and "cannot be restored" in cost
-    assert cost.endswith("the files the metrics were read from are kept.")
+    # A metric moved to a file nothing read has no copy, so the promise stops at those read.
+    assert cost.endswith(
+        "These trials can still win on the metrics read so far: their recorded values, logs and "
+        "the files the metrics were read from are kept."
+    )
     assert f"p: delete {len(losers)} of 4 trial directories" in out
     assert re.search(r"keep +trial_\d{5} .* current winner", out)
     assert invoke_cli_boundary(["prune", str(config), "--set", "storage=null"], monkeypatch) == 1
