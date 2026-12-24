@@ -8,7 +8,7 @@ import pytest
 
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import PhaseTrialsFailedError
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -22,9 +22,11 @@ from tests.conftest import (
     count_launches,
     invoke_cli,
     json_key_metric,
+    make_experiment,
     parent_child_experiment,
     phase_trials,
     write_experiment_config,
+    write_trainer,
     write_xy_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
@@ -56,6 +58,91 @@ def _parent_reference(experiment: Experiment, x: float) -> str:
     """Name the directory of the parent's trial at ``x``."""
     (row,) = [row for row in addressed_phase_study(experiment).trials if row.params["x"] == x]
     return _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
+
+
+@pytest.mark.parametrize("unresolved", [False, True])
+def test_prune_keeps_checkpoints_for_pending_takes(tmp_path: Path, unresolved: bool) -> None:
+    """A new gated phase takes non-winners, including when a new parent's selection determines its input."""
+    launches = tmp_path / "launches.txt"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path, required=True)
+        parser.add_argument("--x", type=int, required=True)
+        parser.add_argument("--mode", type=int, required=True)
+        args = parser.parse_args()
+        with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
+            log.write(f"{{args.x}}\\n")
+        args.out.write_text(json.dumps({{"loss": 5 - args.x}}), encoding="utf-8")
+        (args.out.parent / "best.ckpt").write_bytes(bytes([args.x]))
+        """,
+    )
+    coarse = Phase.model_validate(
+        {
+            "name": "p",
+            "sampler": {"type": "grid"},
+            "n_trials": 4,
+            "search_space": {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}},
+            "gpu_policy": "none",
+        }
+    )
+    narrow = Phase.model_validate(
+        {
+            **coarse.model_dump(),
+            "name": "narrow",
+            "n_trials": 2,
+            "search_space": {"x": {"type": "categorical", "choices": [1, 2]}},
+            "gates": [{"type": "required_file", "path": "best.ckpt"}],
+        }
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"mode": 0},
+        metric=json_key_metric("loss"),
+        phases=[coarse],
+    )
+    assert run_experiment(experiment)["p"].params == {"x": 4}
+    phases = [coarse, narrow]
+    if unresolved:
+        # The parent's changed input trains at mode=1, while narrow only takes from mode=0.
+        chooser = narrow.model_copy(
+            update={"name": "chooser", "fixed_overrides": {"mode": 1}, "gates": []}
+        )
+        narrow = Phase.model_validate(
+            {
+                **narrow.model_dump(),
+                "inherits": ["chooser"],
+                "fixed_overrides": {"mode": 0},
+                "n_trials": 1,
+                "search_space": {},
+            }
+        )
+        phases = [coarse, chooser, narrow]
+    added = experiment.model_copy(update={"phases": phases})
+    root = _experiment_dir(experiment)
+    one, two, three = [root / _parent_reference(experiment, x) for x in (1.0, 2.0, 3.0)]
+    config = write_experiment_config(tmp_path / "exp.yaml", added)
+
+    invoke_cli(["prune", str(config), "--confirm"])
+
+    assert (one / "best.ckpt").read_bytes() == b"\x01"
+    assert (two / "best.ckpt").read_bytes() == b"\x02"
+    if not unresolved:
+        assert not three.exists()
+    winner = run_experiment(added)["narrow"]
+    assert count_launches(launches) == (6 if unresolved else 4)
+    assert root / str(winner.trial_dir) == two
+
+    invoke_cli(["prune", str(config), "--confirm"])
+
+    assert not one.exists()
+    assert not three.exists()
+    assert (two / "best.ckpt").read_bytes() == b"\x02"
 
 
 def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(

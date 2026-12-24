@@ -694,18 +694,27 @@ def _preview_adoption(
     return replace(preview, stops=stops)
 
 
+class StudyAddresses(NamedTuple):
+    """The studies a run can address and the parent values that determine them."""
+
+    addresses: dict[str, StudyAddress]
+    #: Parents whose next choice could change each phase's address.
+    unresolved: dict[str, tuple[str, ...]]
+    #: A winner or stand-in for each phase with children.
+    winners: dict[str, Winner]
+
+
 def replay_addresses(
     experiment: Experiment,
     every: Mapping[str, Sequence[optuna.Study]],
     latest: Mapping[str, JsonObject],
-) -> tuple[dict[str, StudyAddress], dict[str, tuple[str, ...]]]:
+) -> StudyAddresses:
     """Resolve the study each phase addresses when its parents can already replay.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
     :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
-    :return tuple[dict[str, StudyAddress], dict[str, tuple[str, ...]]]: Addresses by phase, and
-        the parents whose next choices could change them.
+    :return StudyAddresses: Addresses and the known and pending parent selections behind them.
     """
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
     winners: dict[str, Winner] = {}
@@ -767,7 +776,7 @@ def replay_addresses(
                 )
         except PhaseSweepError:
             continue
-    return addresses, unresolved
+    return StudyAddresses(addresses, unresolved, winners)
 
 
 def _preview_launches(

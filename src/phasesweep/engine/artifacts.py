@@ -190,7 +190,7 @@ def _refresh_recovered_trials_csv(
     projected: dict[str, optuna.Study] = {}
     if studies:
         try:
-            addressed, _ = study_addresses(experiment, studies)
+            addressed = study_addresses(experiment, studies).addresses
         except Exception as exc:
             log.warning("Could not refresh trials.csv: %s", exc)
         else:

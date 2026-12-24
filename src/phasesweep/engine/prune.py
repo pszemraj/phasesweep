@@ -34,6 +34,7 @@ from stat import S_ISDIR, S_ISLNK
 import optuna
 from pydantic import ValidationError
 
+from phasesweep.config.composition import parent_layer
 from phasesweep.config.io import describe_validation_error, load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.adoption_plan import addressed_adoption
@@ -50,7 +51,6 @@ from phasesweep.engine.evidence import (
     _SharedMeasurement,
 )
 from phasesweep.engine.fingerprints import (
-    StudyAddress,
     _recorded_inheritance,
     phase_study_name,
     reading_settings,
@@ -72,6 +72,7 @@ from phasesweep.engine.optuna import (
     _measured_draw_positions,
     _trial_count_state,
     _trial_run_state,
+    study_named,
 )
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -84,6 +85,7 @@ from phasesweep.engine.paths import (
     _trial_dir_reference,
     _winner_paths,
 )
+from phasesweep.engine.preview import StudyAddresses
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication import (
     _read_pointer_target,
@@ -95,6 +97,7 @@ from phasesweep.engine.read import (
     _read_generation_selection,
     study_addresses,
 )
+from phasesweep.engine.reread import kept_attempts, next_slot, reusable_studies
 from phasesweep.engine.selection import StudyRanking, rank_study, retries_ended
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -113,6 +116,8 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _tripped_streak,
 )
+from phasesweep.engine.taking import lend
+from phasesweep.engine.trainings import training_pool
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_directory_sources,
@@ -573,8 +578,8 @@ def _read_rows(
 def _kept_directories(rows: Mapping[str, _PhaseRows]) -> dict[str, str]:
     """Merge every phase's reasons to keep a directory, wherever the directory lives.
 
-    A directory's own phase's reason stands; a reason from another phase, whose study holds a row
-    taken from the directory's phase, says which phase needs it.
+    A directory's own phase's reason stands; a reason from another phase says which phase
+    has taken or can still take the trial.
 
     :param Mapping[str, _PhaseRows] rows: What each phase's rows say, by phase name.
     :return dict[str, str]: Why each directory is kept, by ``<phase>/<name>`` reference.
@@ -743,7 +748,7 @@ def _recovered_studies(
 
 def _refuse_unplaced_trials(
     experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> dict[str, StudyAddress]:
+) -> StudyAddresses:
     """Refuse while the next run still has finished trials to bring into the study it reads.
 
     A changed reading starts a new study, as does another parent whose winner gives the trainer
@@ -757,11 +762,11 @@ def _refuse_unplaced_trials(
     :raises PruneRefusedError: A phase would re-read finished trials or carry their scores,
         before or after a launch, or its study depends on a parent winner the next run selects
         first while another study of the phase holds finished trials.
-    :return dict[str, StudyAddress]: The study the next run reads, by phase.
+    :return StudyAddresses: The studies and parent selections the next run would use.
     """
-    addresses, unresolved = study_addresses(experiment, studies)
+    replayed = study_addresses(experiment, studies)
     for phase in experiment.phases:
-        address = addresses.get(phase.name)
+        address = replayed.addresses.get(phase.name)
         phase_studies = studies.get(phase.name, ())
         projected = None
         if address is not None:
@@ -775,7 +780,7 @@ def _refuse_unplaced_trials(
         # settings name what needs a re-read when anything does.
         adopted = None if projected is None else projected.plan.whole_run
         reused = 0 if adopted is None else adopted.rereads or adopted.carried
-        if parents := unresolved.get(phase.name, ()):
+        if parents := replayed.unresolved.get(phase.name, ()):
             # As status and the dry run say, those parents' next winners choose the study this
             # phase reads. Prune judges only the addressed study and the studies sharing its
             # address, which it adopts from.
@@ -808,7 +813,69 @@ def _refuse_unplaced_trials(
             else f"The next run can move {trials} of phase {phase.name!r} to a new study, so prune "
             "cannot tell which trial it selects."
         )
-    return addresses
+    return replayed
+
+
+def _keep_pending_takes(
+    experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
+    replayed: StudyAddresses,
+    rows: Mapping[str, _PhaseRows],
+) -> None:
+    """Keep the producing directories of attempts a phase still has room to take.
+
+    :param Experiment experiment: The current config, judged in the recorded trainer directory.
+    :param Mapping[str, Sequence[optuna.Study]] studies: The recovered ledger, including unlisted phases.
+    :param StudyAddresses replayed: The studies and parent selections the next run would use.
+    :param Mapping[str, _PhaseRows] rows: The evidence each phase protects.
+    """
+    pool = training_pool(experiment, [study for every in studies.values() for study in every])
+    marks = {
+        name: {key: f"<{key} selected by {name}>" for key in winner.placeholder_keys}
+        for name, winner in replayed.winners.items()
+    }
+    exports = {
+        name: {**winner.effective_overrides, **marks[name]}
+        for name, winner in replayed.winners.items()
+    }
+    open_values = {value for phase_marks in marks.values() for value in phase_marks.values()}
+    for phase in experiment.phases:
+        address = replayed.addresses.get(phase.name)
+        siblings = studies[phase.name]
+        if address is None or phase.name in replayed.unresolved:
+            # No single study can rule a take out until its parents select.
+            study = None
+            lending = lend(
+                experiment, phase, parent_layer(phase, exports), pool, None, open_values=open_values
+            )
+        else:
+            inherited = address.inherited
+            study = study_named(siblings, address.name)
+            if study is not None:
+                if next_slot(study, experiment, phase) is None:
+                    continue
+                _, retired = _standing_abort(
+                    phase, study, _load_phase_policy_state(study, experiment)
+                )
+                if not retired:
+                    continue
+            _, environment = reusable_studies(
+                experiment, phase, inherited, study, siblings, any_shell=True
+            )
+            lending = lend(experiment, phase, inherited, pool, environment)
+        owners = (
+            [attempt.owner for attempt in lending.attempts]
+            if study is None
+            else [
+                candidate.owner
+                for candidate in kept_attempts(experiment, phase, study, (), lending)
+            ]
+        )
+        for owner in owners:
+            if (directory := _recorded_trial_dir(owner.trial)) is not None:
+                rows[phase.name].keep(
+                    _trial_dir_reference(directory), "can take this trial on the next run"
+                )
 
 
 def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
@@ -862,7 +929,7 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
     # owe work in is read from the rows as recorded.
     recovered = _recovered_studies(experiment, studies, active=active)
     try:
-        addresses = _refuse_unplaced_trials(judge, recovered)
+        replayed = _refuse_unplaced_trials(judge, recovered)
     except (PruneRefusedError, StudyFingerprintMismatchError) as exc:
         if not active:
             raise
@@ -883,10 +950,11 @@ def plan_prune(experiment: Experiment, *, active: bool = False) -> PrunePlan:
             studies[phase.name],
             recovered[phase.name],
             by_phase[phase.name],
-            addressed=address.name if (address := addresses.get(phase.name)) else None,
+            addressed=address.name if (address := replayed.addresses.get(phase.name)) else None,
         )
         for phase in experiment.phases
     }
+    _keep_pending_takes(judge, recovered, replayed, rows)
     # Removed phases keep their trials, including ones trained in another phase's directory.
     # Without the child's config we cannot tell which of those rows it will select.
     for name in sorted(studies.keys() - rows.keys()):
