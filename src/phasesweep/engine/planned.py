@@ -19,6 +19,7 @@ from phasesweep.config.search import (
     draws_adaptively,
     grid_search_space,
     inherited_start,
+    retries_failures,
     sampler_search_space,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan
@@ -42,6 +43,7 @@ from phasesweep.engine.state import (
     Winner,
     _finished_trials,
 )
+from phasesweep.engine.study_policy import _rerun_slots
 from phasesweep.engine.taking import Lending, draws_whole_space, lend, winning_attempts
 from phasesweep.engine.trainings import (
     ExperimentAttempt,
@@ -253,13 +255,21 @@ class PlannedTrainings:
             launches is None
             or draws_adaptively(phase)
             or (phase.sampler.type == "random" and phase.sampler.seed is None)
-            or (plan is not None and (plan.whole_run.rereads or plan.whole_run.taken_rereads))
+            or (
+                retries_failures(phase)
+                and plan is not None
+                and (plan.whole_run.rereads or plan.whole_run.taken_rereads)
+            )
             or (finite and self._open_start(experiment, phase, inherited))
         ):
             if finite:
                 drawn = self._marked(phase, "drawn")
                 for member in members:
                     self.chosen.extend(attempts({**drawn, **member}) * phase.n_trials)
+            else:
+                # Even when the next new draw is unknown, a rerun has recorded inputs.
+                for row in _rerun_slots(study.get_trials(deepcopy=False), phase)[:launches]:
+                    self.chosen.extend(attempts(json_object(row.params)))
         else:
             pool = (
                 []

@@ -513,6 +513,34 @@ def test_a_seeded_preview_draws_after_the_trials_a_search_edit_keeps(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["random", "tpe"])
+def test_a_reread_previews_the_input_a_later_grid_takes_from_a_rerun(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str
+) -> None:
+    """The input of an interrupted continuous draw is known before its new metric is read."""
+    caplog.set_level(logging.INFO)
+    _, log = write_launching_trainer(
+        tmp_path,
+        f"""
+        if launch == 3:
+            {announce_start(tmp_path / "started")}
+            time.sleep(60)
+        out.write_text(json.dumps({{"loss": launch, "loss2": 2 * launch}}))
+        """,
+    )
+    phase = _drawn(sampler, 4.0, 3)
+    original = _experiment(tmp_path, Step([phase], 3))
+    with held_run(tmp_path, write_experiment_config(tmp_path / "exp.yaml", original)):
+        pass
+    x = phase_trials(original)[-1].params["x"]
+    edited = _experiment(tmp_path, Step([phase, _grid("q", "x", x)], 1, key="loss2"))
+
+    assert _counted(edited, caplog) == (1, 1 if sampler == "random" else 2)
+    assert run_experiment(edited)["q"].metric == 8
+    assert len(log.read_text().splitlines()) == 4
+
+
+@pytest.mark.integration
 def test_an_unseeded_preview_leaves_partial_search_takes_open(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
