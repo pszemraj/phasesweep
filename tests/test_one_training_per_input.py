@@ -510,6 +510,32 @@ def test_a_changed_variable_that_makes_finished_trials_train_again_is_named(
     assert len(_launched(tmp_path)) == 3 + 3
 
 
+@pytest.mark.integration
+def test_a_phase_name_in_the_input_that_makes_finished_trials_train_again_is_named(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A run name built from ``{phase}`` keeps a renamed phase from taking its own results. The plan and the run say so, once anything trains."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+
+    def named(name: str) -> Experiment:
+        experiment = _experiment(tmp_path, Step([{**_p(), "name": name}], 3))
+        command = f"RUN={{phase}}-{{trial_id}} {experiment.trial_command}"
+        return experiment.model_copy(update={"trial_command": command})
+
+    run_experiment(named("p"))
+    assert "again" not in caplog.text
+    caplog.clear()
+    run_experiment(named("q"), dry_run=True)
+    reason = "q  trains the input of 3 trials of p again: it names its phase or trial number"
+    assert any(line.startswith(reason) for line in plan_lines(caplog))
+
+    run_experiment(named("q"))
+
+    assert reason in caplog.text
+    assert len(_launched(tmp_path)) == 3 + 3
+
+
 @pytest.mark.parametrize(
     ("base", "choice", "same"),
     [

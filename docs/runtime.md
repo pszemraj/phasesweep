@@ -537,7 +537,7 @@ Two trials have the same input when all of these match:
 - **Launch:** `trial_command`, `override_format`, `execution`, `provenance`, the GPU policy and the device count under `whole_node`. The GPU indices can differ.
 - **Environment:** the [tracked environment](#resolve-a-changed-study-or-trainer-environment). When only that differs, the configuration trains again, and the plan and the run name the variable with its old and new value.
 
-`{phase}` or `{trial_id}` in `trial_command` or `trainer_config` can decide what a trial trains, so either keeps a result within its phase, as do the variables `$PHASESWEEP_PHASE` and `$PHASESWEEP_TRIAL_ID`. PhaseSweep cannot see a script read them, so if yours seeds itself from one, put the placeholder in the command. `{trial_dir}` and `{run_name}` have no such effect.
+`{phase}` or `{trial_id}` in `trial_command` or `trainer_config` can decide what a trial trains, so either keeps a result within its phase, as do the variables `$PHASESWEEP_PHASE` and `$PHASESWEEP_TRIAL_ID`. PhaseSweep cannot see a script read them, so if yours seeds itself from one, put the placeholder in the command. `{trial_dir}` and `{run_name}` have no such effect. When a placeholder makes a phase train an input again, the plan and the run say so.
 
 A sampler still decides what it tries. When `n_trials` covers the whole search space, a phase takes every result there is before it launches anything. Below that, it takes a result once its sampler draws that configuration, and the dry run gives a range, such as `would launch 0 to 3 trials`. A search over a float range without a `step` never draws the same value again, so it takes only the trials of its own earlier studies and, after a rename, those of a phase the config no longer names.
 

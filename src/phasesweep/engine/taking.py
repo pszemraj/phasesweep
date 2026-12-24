@@ -115,12 +115,12 @@ def lend(
     :param TrainingPool pool: What the experiment trained.
     :param EnvironmentIdentity | None environment: The environment of the phase's own trials, else the one it launches under (:func:`phasesweep.engine.launch_environment.phase_environment`), or ``None`` to leave the comparison to the run.
     :param Collection[str] first: Attempts to take before another of the same input, which are those the parents' winners stand on, so that a phase starts from the measurement its parent selected; the oldest goes first otherwise.
-    :return Lending: The attempts, and what a changed variable leaves out.
+    :return Lending: The attempts, and what a changed variable or the phase's name in the input leaves out.
     """
     payload = _identity_payload(experiment, phase, inherited)
     configured = {each.name for each in experiment.phases}
     own = {
-        attempt.trained.key: attempt.finished
+        attempt.trained.unnamed or attempt.trained.key: attempt.finished
         for attempt in sorted(pool.attempts, key=lambda attempt: attempt.finished)
         if attempt.phase == phase.name
     }
@@ -130,20 +130,26 @@ def lend(
     matches: list[tuple[ExperimentAttempt, JsonObject, bool]] = []
     elsewhere: dict[str, optuna.trial.FrozenTrial] = {}
     lenders: set[str] = set()
+    # What this phase would take if the input did not name the phase that trained it.
+    named: dict[str, str] = {}
     for attempt in pool.attempts:
         if attempt.phase == phase.name or not attempt.finished:
             continue
-        params = drawn_params(payload, phase, attempt.trained)
+        unnamed = attempt.trained.unnamed
+        params = drawn_params(payload, phase, attempt.trained, unnamed=unnamed is not None)
         if params is None:
             continue
         unasked = whole or (not own and attempt.phase not in configured)
         first_drawn = start is not None and start == inheritance_cell(
             phase.search_space, {key: params[key] for key in start}
         )
+        certain = (unasked or first_drawn) and not own.get(unnamed or attempt.trained.key)
         if environment is None or same_cohort(environment, attempt.owner.trial):
-            if unasked or finite:
+            if unnamed is None and (unasked or finite):
                 matches.append((attempt, params, unasked))
-        elif (unasked or first_drawn) and not attempt.planned and not own.get(attempt.trained.key):
+            elif unnamed is not None and certain:
+                named[unnamed] = attempt.phase
+        elif certain and unnamed is None and not attempt.planned:
             elsewhere[attempt.trained.key] = attempt.owner.trial
             lenders.add(attempt.phase)
     for attempt, _, _ in matches:
@@ -153,6 +159,12 @@ def lend(
         ran = f"{plural(len(elsewhere), 'finished trial')} of {and_list(sorted(lenders))}"
         changes = environment_changes(environment, next(reversed(elsewhere.values())))
         left_out = f"trains again what {ran} trained: {changes}"
+    if named:
+        ran = f"{plural(len(named), 'trial')} of {and_list(sorted(set(named.values())))}"
+        left_out = (
+            f"trains the input of {ran} again: it names its phase or trial number ({{phase}}, "
+            "{trial_id}), which keeps a result within its phase; {run_name} does not."
+        )
     if not matches:
         return Lending(left_out=left_out)
     matches.sort(key=lambda match: _attempt_id(match[0].owner.trial) not in first)

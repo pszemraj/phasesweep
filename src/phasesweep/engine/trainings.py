@@ -53,11 +53,13 @@ from phasesweep.runtime.json import (
 
 #: The shell variables that carry what ``{phase}`` and ``{trial_id}`` do.
 _IDENTITY_VARIABLE = re.compile(r"\bPHASESWEEP_(?:PHASE|TRIAL_ID)\b")
+_PHASE_NAME = "__phasesweep_phase__"
 _TRIAL_NUMBER = "__phasesweep_trial_id__"
 #: What each trial's own values in the base config compare as: they say where it writes. An
 #: override that spells one of the placeholders reaches the trainer as that text, so it compares
 #: as another input.
 _PER_TRIAL_STAND_INS = {
+    "{phase}": _PHASE_NAME,
     "{trial_id}": _TRIAL_NUMBER,
     "{trial_dir}": "__phasesweep_trial_dir__",
     "{run_name}": "__phasesweep_run_name__",
@@ -74,6 +76,8 @@ class TrainedInput(NamedTuple):
     #: The whole trainer config with the trial's overrides applied: nested as a config file holds
     #: it, or by dotted key for a command line.
     values: JsonObject
+    #: For an input that names its phase or trial number, the key it would have without either.
+    unnamed: str | None
 
 
 def trained_input(payload: JsonObject, params: JsonObject) -> TrainedInput | None:
@@ -99,7 +103,7 @@ def trained_input(payload: JsonObject, params: JsonObject) -> TrainedInput | Non
             },
             # Both files hold the same values, and only JSON reads back as it was written.
             fmt if to_command_line else "json_file",
-            substitutions={**_PER_TRIAL_STAND_INS, "{phase}": name},
+            substitutions=_PER_TRIAL_STAND_INS,
         )
         values = json_object(strict_json_loads(composed) if isinstance(composed, str) else composed)
         if to_command_line:
@@ -110,20 +114,21 @@ def trained_input(payload: JsonObject, params: JsonObject) -> TrainedInput | Non
     owned = (
         _command_names_its_trial(command)
         or _TRIAL_NUMBER in wire
+        or _PHASE_NAME in wire
         or _IDENTITY_VARIABLE.search(wire) is not None
     )
-    setup = canonical_json_sha256(
-        {
-            "trial_command": command,
-            "override_format": fmt,
-            "execution": payload["execution"],
-            "provenance": payload["provenance"],
-            # A trainer spread over two GPUs trains differently from one on a single leased GPU.
-            "devices": [phase["gpu_policy"], phase.get("whole_node_device_count")],
-            "phase": name if owned else None,
-        }
-    )
-    return TrainedInput(canonical_json_sha256([setup, _comparable(values)]), setup, values)
+    started: JsonObject = {
+        "trial_command": command,
+        "override_format": fmt,
+        "execution": payload["execution"],
+        "provenance": payload["provenance"],
+        # A trainer spread over two GPUs trains differently from one on a single leased GPU.
+        "devices": [phase["gpu_policy"], phase.get("whole_node_device_count")],
+    }
+    shared = canonical_json_sha256(started)
+    setup = canonical_json_sha256({**started, "phase": name}) if owned else shared
+    key, unnamed = (canonical_json_sha256([each, _comparable(values)]) for each in (setup, shared))
+    return TrainedInput(key, setup, values, unnamed if owned else None)
 
 
 def _command_names_its_trial(command: str) -> bool:
@@ -158,7 +163,9 @@ def _comparable(value: JsonValue) -> JsonValue:
     return float(f"{value:.12g}") if isinstance(value, float) else value
 
 
-def drawn_params(payload: JsonObject, phase: Phase, trained: TrainedInput) -> JsonObject | None:
+def drawn_params(
+    payload: JsonObject, phase: Phase, trained: TrainedInput, *, unnamed: bool = False
+) -> JsonObject | None:
     """Find the params under which a phase draws what an attempt trained.
 
     The searched and repeat values are read out of the attempt's input, so no search space is enumerated and an endless range matches like a list.
@@ -166,11 +173,15 @@ def drawn_params(payload: JsonObject, phase: Phase, trained: TrainedInput) -> Js
     :param JsonObject payload: The phase's current identity payload.
     :param Phase phase: The phase.
     :param TrainedInput trained: What the attempt's trainer received.
+    :param bool unnamed: Match an input that names its phase or trial number by the rest of it, defaults to False.
     :return JsonObject | None: The params as the phase's sampler spells them, or ``None`` when no draw of the phase trains this input.
     """
     params = _read_draw(payload, phase, trained, ())
     own = None if params is None else trained_input(payload, params)
-    return params if own is not None and own.key == trained.key else None
+    if own is None:
+        return None
+    same = own.unnamed == trained.unnamed if unnamed else own.key == trained.key
+    return params if same else None
 
 
 def may_draw(
