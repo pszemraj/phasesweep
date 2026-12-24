@@ -802,7 +802,7 @@ def _scheduled_reruns(
     """Return the trials a run reruns before any new draw and has not yet queued.
 
     Interrupted trials whose draw nothing measured come first, those of a draw no trial finished
-    before a failure's retries, then retried failures, each in trial-number order. A failure is retried in its draw position, so under seeded random with
+    before a failure's retries, then retried failures (:func:`_failed_draws`), each in trial-number order. A failure is retried in its draw position, so under seeded random with
     ``repeats`` the retry takes the failed member's place in its incomplete group.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
@@ -919,14 +919,16 @@ def _failed_draws(
     """Return each draw position's standing attempt when it failed, the retries a target owes.
 
     A grid cell's position is its ``grid_id``; a seeded random repeat member's position fixes
-    its configuration slot and repeat value.
+    its configuration slot and repeat value. A trainer that finished has shown what its
+    configuration gives, such as a NaN, so its retry waits for those that never got that far.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, by trial number.
+    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, those whose trainer did
+        not finish first, each kind by trial number.
     """
     return sorted(
         (t for t in standing_repeat_attempts(trials) if _trial_run_state(t) == "FAIL"),
-        key=lambda trial: trial.number,
+        key=lambda trial: (_trainer_finished(trial), trial.number),
     )
 
 

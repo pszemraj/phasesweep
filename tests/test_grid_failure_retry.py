@@ -251,6 +251,23 @@ def test_the_target_beside_misread_results_leaves_out_what_corrected_settings_re
 
 
 @pytest.mark.integration
+def test_the_retries_a_target_buys_go_to_the_crashed_values_before_a_diverged_one(
+    tmp_path: Path,
+) -> None:
+    """The named target has a slot for each value whose trainer never finished. The value tried first ended with NaN, and a retry of it in one of those slots would leave a value untrained that may be the best."""
+    trainer, calls = _scripted_trainer(tmp_path, "NFF")
+    with pytest.raises(NoFeasibleTrialError, match=r"phases\[p\]\.n_trials=5 runs every missing"):
+        run_experiment(_shaped(tmp_path, trainer, 3, limit=9, high=3))
+
+    raised = _shaped(tmp_path, trainer, 5, limit=9, high=3)
+    run_experiment(raised)
+
+    trials = phase_trials(raised)
+    assert [trial.params for trial in trials[3:]] == [trials[1].params, trials[2].params]
+    assert len(calls.read_text().splitlines()) == 5
+
+
+@pytest.mark.integration
 def test_results_outside_the_bounds_of_a_random_search_are_offered_a_corrected_bound(
     tmp_path: Path,
 ) -> None:
@@ -637,7 +654,7 @@ def test_seeded_random_remainder_does_not_retire_an_abort_it_cannot_follow(tmp_p
 
 
 def _scripted_trainer(tmp_path: Path, script: str) -> tuple[Path, Path]:
-    """Write a trainer whose nth call fails for ``F``, measures infeasible for ``I`` and feasible past the script or for any other letter."""
+    """Write a trainer whose nth call fails for ``F``, prints ``nan``, which no pattern here reads, for ``N``, measures infeasible for ``I`` and feasible past the script or for any other letter."""
     calls = tmp_path / "calls.log"
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -652,7 +669,7 @@ def _scripted_trainer(tmp_path: Path, script: str) -> tuple[Path, Path]:
         step = {script!r}[seen] if seen < {len(script)} else "."
         if step == "F":
             sys.exit(1)
-        print("x=" + ("100.0" if step == "I" else "0.5"))
+        print("x=" + {{"I": "100.0", "N": "nan"}}.get(step, "0.5"))
         """,
     )
     return trainer, calls
