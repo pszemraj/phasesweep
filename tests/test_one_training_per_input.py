@@ -904,6 +904,40 @@ def test_changing_the_metric_preserves_spent_repeat_slots(
 
 
 @pytest.mark.integration
+def test_a_renamed_search_breaks_ties_by_its_own_retried_draws(tmp_path: Path) -> None:
+    """A later lender's measurement cannot replace a paid retry or reorder the tied groups."""
+    _, log = write_launching_trainer(
+        tmp_path,
+        """
+        if launch <= 2:
+            raise SystemExit(1)
+        if launch in (3, 4) or launch > 6:
+            (out.parent / "ok.txt").touch()
+        out.write_text(json.dumps({"loss": 5 if launch <= 6 else -100}))
+        """,
+    )
+    first = _grid("p", "x", 1, 2, seeds=[1, 2], sampler={"type": "random", "seed": 0})
+    later: JsonObject = {
+        **first,
+        "name": "later",
+        "sampler": {"type": "random", "seed": 1},
+        "gates": [{"type": "required_file", "path": "ok.txt"}],
+    }
+    for phase, phases in ((first, [first]), (later, [first, later])):
+        for target in (4, 5, 6):
+            phase["n_trials"] = target
+            winners = run_experiment(_experiment(tmp_path, Step(phases, 0)))
+    assert winners["p"].metric == 5
+    assert winners["later"].metric == -100
+
+    first["name"] = "renamed"
+    edited = _experiment(tmp_path, Step([first, later], 0))
+    winner = run_experiment(edited)["renamed"]
+    assert winner.attempt_id == winners["p"].attempt_id
+    assert len(log.read_text().splitlines()) == 8
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("partial", [False, True])
 def test_a_repeat_retry_keeps_its_borrowed_predecessor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool
