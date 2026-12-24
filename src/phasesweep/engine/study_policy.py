@@ -1175,6 +1175,9 @@ def with_next_launch(
             _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
         ):
             text = f"{text} Every failed trial was stopped by timeout_seconds_per_trial."
+            if raised.covers:
+                return f"{text} Raise it; {key}={raised.n_trials} then runs every missing result."
+            return f"{text} Raise it; more trials run once {key} is at least {raised.n_trials}."
         elif not failed and any(
             _trial_count_state(trial, experiment) == "INFEASIBLE" for trial in ended
         ):

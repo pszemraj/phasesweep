@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -581,8 +582,22 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
 
 
 @pytest.mark.integration
-def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(tmp_path: Path) -> None:
-    """Each trial records the timeout that ended it, and a raised timeout with the named target continues the study with its trials kept."""
+@pytest.mark.parametrize(
+    ("sampler", "high", "advice"),
+    [
+        (
+            Sampler(type="random", seed=0),
+            10,
+            "more trials run once phases[p].n_trials is at least 3.",
+        ),
+        (Sampler(type="grid"), 1, "phases[p].n_trials=4 then runs every missing result."),
+    ],
+    ids=["random", "grid"],
+)
+def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
+    tmp_path: Path, sampler: Sampler, high: int, advice: str
+) -> None:
+    """Each trial records the timeout that ended it, and the text says to raise the timeout before the target it names. Both raised, the study continues with its trials kept."""
     release = tmp_path / "release"
     trainer = write_trainer(
         tmp_path,
@@ -606,12 +621,12 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(tmp_p
             n_trials=n_trials,
             max_consecutive_failures=2,
             timeout_seconds_per_trial=timeout,
-            sampler=Sampler(type="random", seed=0),
-            search_space={"x": IntParam(type="int", low=0, high=10)},
+            sampler=sampler,
+            search_space={"x": IntParam(type="int", low=0, high=high)},
         )
 
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(2, 0.5)])
-    named = r"timeout_seconds_per_trial.*phases\[p\]\.n_trials is at least 3\.$"
+    named = re.escape(f"stopped by timeout_seconds_per_trial. Raise it; {advice}") + "$"
     with pytest.raises(NoFeasibleTrialError, match=named):
         run_experiment(short)
     reasons = {trial.user_attrs[FAILURE_REASON_ATTR] for trial in phase_trials(short)}
