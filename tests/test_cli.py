@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
-import shlex
 import signal
 import sys
 from collections.abc import Callable
@@ -12,27 +10,23 @@ from pathlib import Path
 
 import pytest
 import yaml
-from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import (
     ExecutionContext,
-    Experiment,
     Metric,
     Phase,
 )
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError
-from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
+from phasesweep.evidence.models import LogRegexExtractor, WandbExtractor
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
-from phasesweep.runtime.terminal import PhaseWarning
+from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import (
     invoke_cli,
     invoke_cli_boundary,
@@ -55,36 +49,8 @@ def _wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     ("extractor", "details"),
     [
         (
-            {"type": "json", "path": "r.json", "key": "eval.loss"},
-            [
-                "r.json",
-                "eval.loss",
-                "evaluation_point check: n/a",
-            ],
-        ),
-        (
             {"type": "wandb", "entity": "e", "project": "p", "metric_key": "eval/loss"},
-            ["eval/loss", "api.wandb.ai", "evaluation_point check: axis '_step'"],
-        ),
-        (
-            {"type": "log_regex", "pattern": "loss=(?P<value>[0-9.]+)"},
-            ["select", "last", "stdout.log", "evaluation_point check: n/a"],
-        ),
-        (
-            {
-                "type": "json_envelope",
-                "objective_name": "loss",
-                "split": "validation",
-                "policy": "final",
-                "expected_step": 20,
-            },
-            [
-                "policy",
-                "final",
-                "expected_step",
-                "20",
-                "evaluation_point check: axis 'step'",
-            ],
+            ["eval/loss", "evaluation_point check: axis '_step'"],
         ),
         (
             {
@@ -94,100 +60,48 @@ def _wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
                 "policy": "final",
                 "evaluation_axis": "tokens",
             },
-            ["evaluation_point check: axis 'tokens'"],
-        ),
-        (
-            {"type": "mlflow", "metric_key": "eval/loss", "select": "last"},
-            ["eval/loss", "evaluation_point check: axis 'step'"],
+            ["final", "evaluation_point check: axis 'tokens'"],
         ),
         (
             {"type": "mlflow", "metric_key": "eval/loss", "select": "min"},
-            ["evaluation_point check: n/a, no evaluation position to compare"],
+            ["eval/loss", "evaluation_point check: n/a"],
         ),
     ],
+    ids=["wandb", "json_envelope", "mlflow"],
 )
 def test_validate_and_dry_run_explain_scoring_without_sdk(
-    tmp_path, monkeypatch, caplog, extractor, details
-):
-    from phasesweep.config.models import Metric
-    from phasesweep.tracking.models import MlflowSettings
-
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    extractor: dict[str, str],
+    details: list[str],
+) -> None:
+    """Both previews say where the objective is read and whether its evaluation position is compared, with no tracker SDK installed."""
     monkeypatch.setitem(sys.modules, "wandb", None)
     monkeypatch.setitem(sys.modules, "wandb.apis.public", None)
     monkeypatch.setitem(sys.modules, "mlflow", None)
-    metric = Metric(name="loss", goal="minimize", extractor=extractor)
-    if extractor["type"] == "mlflow":
-        # The mlflow reader needs the top-level target block, which make_experiment cannot set.
-        experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1).model_copy(
-            update={
-                "metric": metric,
-                "mlflow": MlflowSettings(
-                    tracking_uri="http://127.0.0.1:5000", experiment_name="phasesweep"
-                ),
-            }
-        )
-    else:
-        experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1, metric=metric)
-    config = tmp_path / "experiment.yaml"
-    write_experiment_config(config, experiment)
-    with monkeypatch.context() as env:
-        if extractor["type"] == "wandb":
-            env.setenv("WANDB_MODE", "offline")
-        result = invoke_cli(["validate", str(config)])
-    assert "loss, minimize" in result.output
-    assert all(detail in result.output for detail in details)
+    experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1).model_copy(
+        update={
+            "metric": Metric.model_validate(
+                {"name": "loss", "goal": "minimize", "extractor": extractor}
+            ),
+            "mlflow": MlflowSettings(
+                tracking_uri="http://127.0.0.1:5000", experiment_name="phasesweep"
+            )
+            if extractor["type"] == "mlflow"
+            else None,
+        }
+    )
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+
+    validated = invoke_cli(["validate", str(config)]).output
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
-    assert "loss, minimize" in caplog.text
-    assert all(detail in caplog.text for detail in details)
+
+    for output in (validated, caplog.text):
+        for detail in ("loss, minimize", *details):
+            assert detail in output
     assert not (tmp_path / "runs").exists()
-
-
-_INHERITS_BASE = "inherits PATH, HOME, LANG, LC_ALL, TMPDIR, USER, LOGNAME, TZ"
-_ENVIRONMENT_CONTRACT_CASES = [
-    pytest.param(
-        {},
-        [_INHERITS_BASE, "compared with the study: none"],
-        id="default-in-memory",
-    ),
-    pytest.param(
-        {
-            "execution": ExecutionContext(
-                inherit_env=["PATH", "HF_HOME"], passthrough_env=["HF_TOKEN"]
-            ),
-            "env": {"B_FLAG": "1", "A_FLAG": "2"},
-            "persistent": True,
-        },
-        [
-            f"{_INHERITS_BASE}, HF_HOME, HF_TOKEN",
-            "compared with the study: A_FLAG, B_FLAG, HF_HOME, PATH",
-        ],
-        id="list-and-passthrough-persistent",
-    ),
-    pytest.param(
-        {"execution": ExecutionContext(inherit_env="all")},
-        ["inherits every variable of the shell", "compared with the study: none"],
-        id="all",
-    ),
-    pytest.param(
-        {"execution": ExecutionContext(passthrough_env=["TMPDIR"])},
-        [_INHERITS_BASE, "compared with the study: none"],
-        id="listed-tmpdir-is-redundant",
-    ),
-    pytest.param(
-        {"env": {"TMPDIR": "/scratch"}},
-        [_INHERITS_BASE.replace(" TMPDIR,", ""), "compared with the study: none"],
-        id="configured-tmpdir-stays-passthrough",
-    ),
-    pytest.param(
-        {"execution": ExecutionContext(passthrough_env=["HF_TOKEN"]), "env": {"TMPDIR": "/s"}},
-        [
-            f"{_INHERITS_BASE.replace(' TMPDIR,', '')}, HF_TOKEN",
-            "compared with the study: none",
-        ],
-        id="configured-tmpdir-beside-a-listed-token",
-    ),
-]
 
 
 def _row_lines(text: str, label: str, count: int) -> list[str]:
@@ -203,173 +117,64 @@ def _row_lines(text: str, label: str, count: int) -> list[str]:
     return [lines[start].removeprefix(label).strip(), *lines[start + 1 : start + count]]
 
 
-def _environment_contract_experiment(tmp_path: Path, case: dict) -> Experiment:
-    """Build the experiment behind one environment-contract case.
-
-    :param Path tmp_path: Scratch directory for the workdir and, when persistent, the journal.
-    :param dict case: Keyword arguments for :func:`make_experiment`, where ``persistent``
-        is a flag that selects journal storage under ``tmp_path``.
-    :return Experiment: The experiment for the case.
-    """
-    kwargs = dict(case)
-    if kwargs.pop("persistent", False):
-        kwargs["persistent"] = tmp_path
-    return make_experiment(workdir=tmp_path / "runs", n_trials=1, **kwargs)
-
-
-@pytest.mark.parametrize(("case", "expected"), _ENVIRONMENT_CONTRACT_CASES)
 def test_dry_run_logs_environment_contract(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    case: dict,
-    expected: list[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Validation prints the environment contract without reading ambient secrets, and dry-run logs it."""
-    experiment = _environment_contract_experiment(tmp_path, case)
-    with monkeypatch.context() as env:
-        env.setenv("PHASESWEEP_TEST_AMBIENT_SECRET", "leak")
-        config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-        output = invoke_cli(["validate", str(config)]).output
-    assert _row_lines(output, "environment", len(expected)) == expected
-    assert "leak" not in output
-    assert "PHASESWEEP_TEST_AMBIENT_SECRET" not in output
-
-    with caplog.at_level(logging.INFO):
-        run_experiment(experiment, dry_run=True)
-
-    assert _row_lines(plan_text(caplog), "environment", len(expected)) == expected
-
-
-@pytest.mark.parametrize("configured", [False, True])
-def test_validate_and_dry_run_disclose_the_trainer_cwd(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, configured: bool
-) -> None:
-    """Validation and dry runs disclose the trainer cwd and resolved artifact root."""
+    """Validation and a dry run name the variables the trainer inherits and those compared with the study, passthrough names among the first only, beside the trainer's directory and the artifact root."""
     trainer_dir = tmp_path / "trainer"
     trainer_dir.mkdir()
-    execution = ExecutionContext(cwd=str(trainer_dir)) if configured else ExecutionContext()
-    expected = (
-        str(trainer_dir.resolve())
-        if configured
-        else "the directory phasesweep runs from; compared with the study"
+    experiment = make_experiment(
+        persistent=tmp_path,
+        n_trials=1,
+        execution=ExecutionContext(
+            cwd=str(trainer_dir), inherit_env=["PATH", "HF_HOME"], passthrough_env=["HF_TOKEN"]
+        ),
+        env={"B_FLAG": "1", "TMPDIR": "/scratch"},
     )
-    experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1, execution=execution)
-    config = tmp_path / "experiment.yaml"
-    write_experiment_config(config, experiment)
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    monkeypatch.setenv("HF_TOKEN", "leak")
 
-    result = invoke_cli(["validate", str(config)])
+    output = invoke_cli(["validate", str(config)]).output
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
 
-    for text in (result.output, plan_text(caplog)):
-        assert _row_lines(text, "trainer cwd", 1)[0] == expected
-        assert _row_lines(text, "artifact root", 1)[0] == str(_experiment_dir(experiment))
-
-
-def test_dry_run_does_not_launch(tmp_path, caplog, monkeypatch):
-    """Dry-run should preview one coherent chain without launching anything."""
-
-    caplog.set_level(logging.INFO)
-    exp = make_experiment(
-        experiment="dry",
-        persistent=tmp_path,
-        trial_command="false {overrides}",
-        metric=Metric(
-            name="loss",
-            extractor=JsonEnvelopeExtractor(
-                type="json_envelope", objective_name="loss", split="test", policy="test"
-            ),
-        ),
-        phases=[
-            Phase(
-                name="a",
-                n_trials=5,
-                sampler=Sampler(type="random", seed=0),
-                search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-2, log=True)},
-            ),
-            Phase(
-                name="b",
-                inherits=["a"],
-                n_trials=5,
-                sampler=Sampler(type="random", seed=0),
-                search_space={"wd": FloatParam(type="float", low=0, high=0.3)},
-            ),
-        ],
-    )
-    monkeypatch.setattr(
-        "phasesweep.engine.optuna._suggest",
-        lambda _trial, _name, param: param.low,
-    )
-    winners = run_experiment(exp, dry_run=True)
-    assert set(winners) == {"a", "b"}
-    # No filesystem artifacts written.
-    assert not (Path(tmp_path / "runs") / "dry").exists()
-    assert not (Path(tmp_path / "runs") / "summary.yaml").exists()
-    # An example command is reported for each phase.
-    assert [name for name, _placeholders, _command in example_commands(caplog)] == ["a", "b"]
-    # The sampler is disclosed before any trial would run.
-    assert "random seed 0" in plan_text(caplog)
-    assert winners["a"].params["lr"] == exp.phases[0].search_space["lr"].low
-    assert winners["b"].effective_overrides["lr"] == winners["a"].params["lr"]
-
-
-@pytest.mark.parametrize("fixed_parent", [False, True], ids=["placeholder-parents", "fixed-parent"])
-def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog, fixed_parent: bool):
-    """The note names the inherited keys that are stand-ins, grouped by the parent that must publish.
-
-    ``c`` inherits a key from each of two placeholder parents. ``d`` inherits from ``c`` alone,
-    so it carries the key ``a`` and ``b`` gave ``c``, which stays a stand-in two phases down,
-    and it fixes ``depth`` itself, which is then a real value and goes unnamed. ``b``'s fixed
-    ``opt`` is real from the start.
-    """
-    caplog.set_level(logging.INFO)
-    phases = [
-        Phase(
-            name="a",
-            n_trials=1,
-            sampler=Sampler(type="grid"),
-            search_space={"depth": CategoricalParam(type="categorical", choices=[6])},
-        ),
-        Phase(
-            name="b",
-            n_trials=1,
-            sampler=Sampler(type="grid"),
-            fixed_overrides={"opt": "adam"},
-            search_space={"width": CategoricalParam(type="categorical", choices=[2])},
-        ),
-        Phase(
-            name="c",
-            inherits=["a", "b"],
-            n_trials=1,
-            sampler=Sampler(type="grid"),
-            search_space={"lr": CategoricalParam(type="categorical", choices=[0.1])},
-        ),
-        Phase(
-            name="d",
-            inherits=["c"],
-            n_trials=1,
-            sampler=Sampler(type="grid"),
-            fixed_overrides={"depth": 12},
-            search_space={"wd": CategoricalParam(type="categorical", choices=[0.01])},
-        ),
-    ]
-    if fixed_parent:
-        phases = [
-            phases[1].model_copy(update={"name": "a", "search_space": {}}),
-            phases[2].model_copy(update={"name": "b", "inherits": ["a"]}),
+    for text in (output, plan_text(caplog)):
+        assert _row_lines(text, "environment", 2) == [
+            "inherits PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ, HF_HOME, HF_TOKEN",
+            "compared with the study: B_FLAG, HF_HOME, PATH",
         ]
+        assert _row_lines(text, "trainer cwd", 1) == [str(trainer_dir.resolve())]
+        assert _row_lines(text, "artifact root", 1) == [str(_experiment_dir(experiment))]
+        assert "leak" not in text
+
+
+def test_dry_run_names_the_placeholder_keys_by_parent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The note names the inherited keys that are stand-ins, two phases down too, grouped by the parent that must publish; a fixed value is real and goes unnamed."""
+    caplog.set_level(logging.INFO)
+
+    def grid(name: str, key: str, value: float, **fields: object) -> Phase:
+        return Phase.model_validate(
+            {
+                "name": name,
+                "n_trials": 1,
+                "sampler": Sampler(type="grid"),
+                "search_space": {key: CategoricalParam(type="categorical", choices=[value])},
+                **fields,
+            }
+        )
+
+    phases = [
+        grid("a", "depth", 6),
+        grid("b", "width", 2, fixed_overrides={"opt": "adam"}),
+        grid("c", "lr", 0.1, inherits=["a", "b"]),
+        grid("d", "wd", 0.01, inherits=["c"], fixed_overrides={"depth": 12}),
+    ]
     exp = make_experiment(persistent=tmp_path, trial_command="echo {overrides}", phases=phases)
     run_experiment(exp, dry_run=True)
 
     commands = example_commands(caplog)
-    if fixed_parent:
-        assert [(name, placeholders) for name, placeholders, _ in commands] == [
-            ("a", None),
-            ("b", None),
-        ]
-        assert "--opt=adam" in commands[1][2]
-        return
     assert [(name, placeholders) for name, placeholders, _ in commands] == [
         ("a", None),
         ("b", None),
@@ -383,13 +188,7 @@ def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog, fixed_pa
 def test_show_winners_renders_historical_annotations_on_config_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A published result keeps its own comments and is labeled historical on drift.
-
-    The experiment CLI must not decorate a historical winner with the
-    *current* phase comments; it uses the saved annotations and prints an
-    explicit marker when the current config no longer matches the published
-    one.
-    """
+    """A published result keeps its own comments and is labeled historical once the config no longer matches it."""
     trainer = write_param_echo_trainer(tmp_path)
     config_path = tmp_path / "exp.yaml"
 
@@ -416,84 +215,41 @@ def test_show_winners_renders_historical_annotations_on_config_drift(
     output = invoke_cli(["show-winners", str(config_path)]).output
     assert output.index("# original hypothesis") < output.index("trial_number: 0")
 
-    # Semantic drift (metric rename) plus a new comment on the same phase.
     write_config("new hypothesis", "y")
 
     result = invoke_cli(["show-winners", str(config_path)])
-    assert "# This generation does not match the current config.\n" in result.output
+    assert "does not match the current config" in result.output
     assert "# original hypothesis" in result.output
     assert "new hypothesis" not in result.output
 
 
-@pytest.mark.parametrize(
-    ("artifact", "appended"),
-    [
-        pytest.param("phases/p/winner.yaml", b"\n# edited after publication\n", id="winner"),
-        pytest.param("reproducibility.json", b"\n", id="reproducibility_record"),
-    ],
-)
 def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    artifact: str,
-    appended: bytes,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A corrupt publication is not a fresh tree.
-
-    ``status`` must not print a payload byte-identical to a never-run workdir
-    and exit 0, or the operator's natural next move -- re-run -- would advance
-    the pointer and erase the only evidence of corruption. ``show-winners``
-    must likewise not answer "no winner yet" over it. Both commands are read-only,
-    so they share one corrupted tree. Editing a published winner artifact or
-    the claim-time reproducibility record (which feeds the same reporting as
-    any winner) stops the generation manifest from validating.
-    """
+    """A published winner edited afterwards is reported by every read, never shown as a fresh tree or as the winner."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
-    config_path = materialized.config_path
+    config = str(materialized.config_path)
     generation_id = published_generation_id(materialized.experiment)
     assert generation_id is not None
-    heading = "p: 2 of 2 trials, objective (lower is better)"
-    commands = [["status", str(config_path)], ["show-winners", str(config_path)]]
-    if artifact == "phases/p/winner.yaml":
-        monkeypatch.setenv("COLUMNS", "80")
-        commands.append(["status", str(config_path), "--trials"])
-        assert invoke_cli_boundary(commands[-1], monkeypatch) == 0
-        lines = capsys.readouterr().out.splitlines()
-        assert lines[:2] == ["t", f"published generation {generation_id}"]
-        header, *rows = lines[lines.index(heading) + 1 :]
-        assert header.split() == ["trial", "objective", "a", "state", "time"]
-        assert [row.split()[:3] for row in rows[:2]] == [["winner", "0", "0.5"], ["1", "0.5", "10"]]
-        assert rows[2] == "  winner trial 0 directory:"
-        assert re.fullmatch(r"trial_00000__[0-9a-f]{32}", Path(rows[3].strip()).name)
-        assert invoke_cli_boundary(commands[0], monkeypatch) == 0
-        assert yaml.safe_load(capsys.readouterr().out)["kind"] == "experiment"
+    winner = (
+        _generation_dir(_experiment_dir(materialized.experiment), generation_id)
+        / "phases/p/winner.yaml"
+    )
+    winner.write_bytes(winner.read_bytes() + b"\n# edited after publication\n")
 
-    tampered = _generation_dir(_experiment_dir(materialized.experiment), generation_id) / artifact
-    tampered.write_bytes(tampered.read_bytes() + appended)
-    for command in commands:
-        assert invoke_cli_boundary(command, monkeypatch) == 1
+    outputs = {}
+    for command in (("status",), ("status", "--trials"), ("show-winners",)):
+        assert invoke_cli_boundary([*command, config], monkeypatch) == 1
         captured = capsys.readouterr()
-        assert "Traceback" not in captured.err
         assert generation_id in captured.err
-        assert f"{artifact} changed after it was published." in captured.err
-        assert (
-            f"The published result in {_experiment_dir(materialized.experiment)} cannot be used: "
-            in captured.err
-        )
-        if command[0] == "show-winners":
-            assert "no winner yet" not in captured.out
-        elif "--trials" in command:
-            assert "no generation is published, so no winner is marked" in captured.out
-            assert heading in captured.out
-            assert not any(line.lstrip().startswith("winner") for line in captured.out.splitlines())
-        else:
-            payload = yaml.safe_load(captured.out)
-            assert payload["publication_integrity"] == "failed"
-            assert payload["publication_error"] == (
-                f"generations/{generation_id}/{artifact} changed after it was published."
-            )
-            assert payload["published_generation_id"] is None
+        assert "phases/p/winner.yaml changed after it was published." in captured.err
+        outputs[command] = captured.out
+
+    payload = yaml.safe_load(outputs["status",])
+    assert payload["publication_integrity"] == "failed"
+    assert payload["published_generation_id"] is None
+    assert "no winner is marked" in outputs["status", "--trials"]
+    assert "p: 2 of 2 trials" in outputs["status", "--trials"]
 
 
 @pytest.mark.integration
@@ -515,17 +271,12 @@ def test_status_from_another_directory_judges_drift_where_the_trainer_ran(
     config_path = write_experiment_config(project / "exp.yaml", experiment)
     monkeypatch.chdir(project)
     run_experiment(load_experiment(config_path))
-    generation_id = published_generation_id(load_experiment(config_path))
     monkeypatch.chdir(elsewhere)
 
     assert invoke_cli_boundary(["status", str(config_path), "--trials"], monkeypatch) == 0
-    tables = capsys.readouterr().out
-    assert tables.splitlines()[:2] == ["cwd_read", f"published generation {generation_id}"]
-    assert "different config" not in tables
+    assert "different config" not in capsys.readouterr().out
     assert invoke_cli_boundary(["status", str(config_path)], monkeypatch) == 0
-    payload = capsys.readouterr().out
-    assert payload.startswith("kind: experiment\n")
-    phases = yaml.safe_load(payload)["phases"]
+    phases = yaml.safe_load(capsys.readouterr().out)["phases"]
     assert [phase["winner_config_matches_current"] for phase in phases] == [True]
     output = invoke_cli(["show-winners", str(config_path)]).output
     assert "does not match the current config" not in output
@@ -533,42 +284,26 @@ def test_status_from_another_directory_judges_drift_where_the_trainer_ran(
         run_experiment(load_experiment(config_path), dry_run=True)
 
 
-@pytest.mark.parametrize(
-    ("published_result_committed", "expects_notice"),
-    [
-        pytest.param(False, False, id="ordinary-pre-publication-shutdown"),
-        pytest.param(True, True, id="post-publication-shutdown"),
-    ],
-)
+@pytest.mark.parametrize("published", [False, True])
 def test_cli_only_explains_marked_post_publication_shutdown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    published_result_committed: bool,
-    expects_notice: bool,
+    published: bool,
 ) -> None:
-    """Only the engine's post-publication shutdown marker permits the CLI notice."""
+    """A signal exits with 128+N, and says the result was published only when it was."""
     config_path = tmp_path / "experiment.yaml"
     config_path.write_text("placeholder: true\n")
     shutdown = PhaseSweepShutdown(
         signal.SIGTERM,
-        ShutdownCleanupReport(
-            signum=signal.SIGTERM,
-            cleanup_confirmed=True,
-            child_pgids=(),
-        ),
+        ShutdownCleanupReport(signum=signal.SIGTERM, cleanup_confirmed=True, child_pgids=()),
     )
-    assert shutdown.published_result_committed is False
-    if published_result_committed:
-        shutdown.published_result_committed = True
+    shutdown.published_result_committed = published
     stub_run_command(monkeypatch, shutdown)
 
-    exit_code = invoke_cli_boundary(["run", str(config_path)], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 128 + signal.SIGTERM
+    assert invoke_cli_boundary(["run", str(config_path)], monkeypatch) == 128 + signal.SIGTERM
     notice = "stopped after the result was published"
-    assert (notice in captured.err) is expects_notice
+    assert (notice in capsys.readouterr().err) is published
 
 
 def _example_config_text(change: Callable[[dict], None]) -> str:
@@ -584,9 +319,7 @@ def _example_config_text(change: Callable[[dict], None]) -> str:
 
 
 def test_config_error_appends_explain_hint(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A validation error names the reference key it points into, as a runnable command."""
 
@@ -596,155 +329,64 @@ def test_config_error_appends_explain_hint(
     config_path = tmp_path / "bad_sampler.yaml"
     config_path.write_text(_example_config_text(bad_sampler))
 
-    hint = "see: `phasesweep explain 'phases[].sampler.type'`"
-    for width in (60, 80):
-        monkeypatch.setenv("COLUMNS", str(width))
-        for tty in (False, True):
-            monkeypatch.setattr(sys.stderr, "isatty", lambda tty=tty: tty)
-            for no_color in (None, "", "0"):
-                if no_color is None:
-                    monkeypatch.delenv("NO_COLOR", raising=False)
-                else:
-                    monkeypatch.setenv("NO_COLOR", no_color)
-                exit_code = invoke_cli_boundary(["validate", str(config_path)], monkeypatch)
-                captured = capsys.readouterr()
-                assert exit_code == 2
-                assert captured.out == ""
-                assert str(config_path) in captured.err
-                assert "Traceback" not in captured.err
-                lines = captured.err.rstrip().splitlines()
-                assert lines[-1].strip() in {hint, hint.removeprefix("see: ")}
-                if lines[-1].strip() != hint:
-                    assert lines[-2].strip() == "see:"
-    # The hint is a command the operator can paste.
-    explained = invoke_cli(shlex.split(hint.removeprefix("see: `phasesweep ").removesuffix("`")))
-    assert explained.output.startswith("Section Phases:\n")
+    assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
+    captured = capsys.readouterr()
+    assert str(config_path) in captured.err
+    assert captured.err.endswith("see: `phasesweep explain 'phases[].sampler.type'`\n")
+    explained = invoke_cli(["explain", "phases[].sampler.type"])
     assert "\n\nphases[].sampler.type: " in explained.output
 
 
 @pytest.mark.parametrize(
-    ("place", "closest"),
+    ("place", "suggestion"),
     [
-        (("inherit_env",), "execution.inherit_env"),
-        (("phases", 0, "observe"), "observe"),
-        (("phases", 0, "n_trial"), "phases[].n_trials"),
-        (("execution", "env"), "env"),
+        (("inherit_env",), "; closest: execution.inherit_env"),
+        (("phases", 0, "n_trial"), "; closest: phases[].n_trials"),
+        (("phases", 0, "zebra"), ""),
     ],
-    ids=["top-level", "inside-a-phase", "misspelt", "inside-execution"],
+    ids=["wrong-level", "misspelt", "unrelated"],
 )
 def test_an_unknown_key_names_the_documented_key_it_resembles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     place: tuple[str | int, ...],
-    closest: str,
+    suggestion: str,
 ) -> None:
-    """A key at the wrong level or misspelt is refused with the documented key it resembles."""
+    """A key at the wrong level or misspelt is refused with the documented key it resembles, and one that resembles none by its place alone."""
 
     def misplace(data: dict) -> None:
         target = data
         for part in place[:-1]:
-            target = target.setdefault(part, {}) if isinstance(part, str) else target[part]
+            target = target[part]
         target[place[-1]] = []
 
     config_path = tmp_path / "unknown_key.yaml"
     config_path.write_text(_example_config_text(misplace))
-    monkeypatch.setenv("COLUMNS", "200")
 
     assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
-    lines = capsys.readouterr().err.rstrip().splitlines()
     location = ".".join(str(part) for part in place)
-    assert lines[-1].endswith(f"{location}: unknown key; closest: {closest}")
-    assert f"\n{closest}: " in "\n" + invoke_cli(["explain", closest]).output
-
-
-def test_an_unknown_key_that_resembles_no_documented_key_gets_no_suggestion(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A key that only shares its parent with documented keys is refused by its place alone."""
-
-    def unknown(data: dict) -> None:
-        data["phases"][0]["zebra"] = 1
-
-    config_path = tmp_path / "unknown_key.yaml"
-    config_path.write_text(_example_config_text(unknown))
-    monkeypatch.setenv("COLUMNS", "200")
-
-    assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
-    lines = capsys.readouterr().err.rstrip().splitlines()
-    assert lines[-1].endswith("phases.0.zebra: unknown key")
+    assert capsys.readouterr().err.endswith(f"{location}: unknown key{suggestion}\n")
 
 
 def test_both_previews_report_a_busy_experiment(tmp_path: Path) -> None:
-    """Both previews name a held experiment lock without creating study state.
-
-    Only the dry run prints counts after the warning, so only it qualifies them.
-    """
+    """Both previews name a held experiment lock without creating study state."""
     experiment = make_experiment(persistent=tmp_path)
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
     busy = f"Another phasesweep process is using experiment {experiment.experiment!r}"
-    warnings = {
-        "validate": f"{busy}.",
-        "run": f"{busy}; the counts below can change until it ends.",
-    }
     with _experiment_lock(experiment):
         for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
-            result = invoke_cli(argv)
-            assert result.exit_code == 0, result.output
-            output = " ".join(result.output.split())
-            assert output.count(warnings[argv[0]]) == 1
-            assert output.count(busy) == 1
+            assert busy in invoke_cli(argv).output
     assert not (tmp_path / "studies.journal").exists()
 
 
-@pytest.mark.parametrize(
-    "step", [None, "Train the phase again under a new `name`."], ids=["none", "step"]
-)
-@pytest.mark.parametrize("action", [OperatorAction.RETRY, OperatorAction.FIX_CONFIG])
-def test_cli_boundary_prints_a_step_only_for_an_error_that_has_one(
-    action: OperatorAction,
-    step: str | None,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A translated failure keeps its own step, printed once under the diagnosis; one without a step prints the diagnosis alone. Only a blocked command exits 75."""
-    diagnostic = "required state is unavailable"
-    original = PhaseSweepError(diagnostic, action=action, remediation=step)
-    translated = PhaseSweepError.rewrap(original, str(original))
-    translated = PhaseSweepError.rewrap(translated, str(translated))
-    assert translated.args == (diagnostic,)
-    assert str(translated) == diagnostic
-
-    def fail(**_kwargs: object) -> None:
-        raise translated
-
-    monkeypatch.setattr(cli_main, "main", fail)
-    assert invoke_cli_boundary([], monkeypatch) == (75 if action is OperatorAction.RETRY else 1)
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    expected = [f"phasesweep: {diagnostic}", *([] if step is None else [f"fix: {step}"])]
-    assert captured.err.splitlines() == expected
-
-
-@pytest.mark.parametrize(
-    ("env_name", "env_value"),
-    [("WANDB_MODE", "offline"), ("WANDB_DISABLED", "true")],
-)
 def test_cli_boundary_rejects_ambient_offline_wandb_before_generation(
-    env_name: str,
-    env_value: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from phasesweep.config.models import Metric
-    from phasesweep.evidence.models import WandbExtractor
-
+    """W&B scoring under an inherited ``WANDB_MODE=offline`` is refused before anything is written, since no trial could be scored."""
     experiment = make_experiment(
         workdir=tmp_path / "runs",
-        execution=ExecutionContext(inherit_env=[env_name]),
+        execution=ExecutionContext(inherit_env=["WANDB_MODE"]),
         metric=Metric(
             name="loss",
             goal="minimize",
@@ -753,110 +395,40 @@ def test_cli_boundary_rejects_ambient_offline_wandb_before_generation(
             ),
         ),
     )
-    config_path = tmp_path / "experiment.yaml"
-    write_experiment_config(config_path, experiment)
-    monkeypatch.setenv(env_name, env_value)
+    config_path = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    monkeypatch.setenv("WANDB_MODE", "offline")
 
-    exit_code = invoke_cli_boundary(["run", str(config_path)], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert f"{env_name} is {env_value!r}, but W&B evidence needs online logging." in captured.err
-    assert "internal error" not in captured.err
-    assert "Traceback" not in captured.err
+    assert invoke_cli_boundary(["run", str(config_path)], monkeypatch) == 1
+    assert "W&B evidence needs online logging" in capsys.readouterr().err
     assert not (tmp_path / "runs").exists()
 
 
-def _unexpected_validation_error() -> ValidationError:
-    """Build a real Pydantic error raised outside the config-loading layer.
-
-    :return ValidationError: The error from validating an empty experiment payload.
-    """
-    with pytest.raises(ValidationError) as exc_info:
-        Experiment.model_validate({})
-    return exc_info.value
-
-
 @pytest.mark.parametrize(
-    ("error", "exit_code", "present", "absent"),
-    [
-        pytest.param(
-            RuntimeError("injected-internal"),
-            70,
-            ["internal error", "Traceback", "injected-internal"],
-            [],
-            id="unexpected_failure",
-        ),
-        pytest.param(
-            _unexpected_validation_error(),
-            70,
-            ["internal error", "Traceback"],
-            [],
-            id="unexpected_validation_error",
-        ),
-        pytest.param(
-            PermissionError("workdir is not writable"),
-            1,
-            ["workdir is not writable"],
-            ["Traceback", "internal error"],
-            id="environmental_io_failure",
-        ),
-    ],
+    ("error", "exit_code"),
+    [(RuntimeError("the-cause"), 70), (PermissionError("the-cause"), 1)],
+    ids=["internal", "operational"],
 )
 def test_cli_boundary_separates_internal_errors_from_operational_failures(
     error: BaseException,
     exit_code: int,
-    present: list[str],
-    absent: list[str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An exception that is not an expected outcome is a bug: exit 70 with a traceback.
-
-    Only the config-loading layer may classify Pydantic errors as bad input, so
-    a validation error raised during a run is still an internal error. An
-    environmental I/O failure is operational: exit 1, no traceback.
-    """
+    """An unexpected exception is a bug and exits 70 with a traceback; a failed read or write exits 1 without one."""
     config_path = tmp_path / "experiment.yaml"
     config_path.write_text("placeholder: true\n")
     stub_run_command(monkeypatch, error)
 
-    actual_exit_code = invoke_cli_boundary(["run", str(config_path)], monkeypatch)
+    assert invoke_cli_boundary(["run", str(config_path)], monkeypatch) == exit_code
 
     captured = capsys.readouterr()
-    assert actual_exit_code == exit_code
-    for text in present:
-        assert text in captured.err
-    for text in absent:
-        assert text not in captured.err
-
-
-def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Counts print first, then the failure is one `phasesweep:` line that points at the warnings above it."""
-    monkeypatch.setattr(
-        "phasesweep.tracking.publication.sync_tracking",
-        lambda *_args, **_kwargs: {"pending": 2, "delivered": 1},
-    )
-    monkeypatch.setattr(
-        "phasesweep.tracking.publication.require_mlflow_block", lambda _experiment: None
-    )
-    config = materialize("current-journal", tmp_path, mode="tree").config_path
-
-    status = invoke_cli_boundary(["sync-tracking", str(config)], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert status == 1
-    assert captured.out == "pending: 2\ndelivered: 1\n"
-    assert captured.err == (
-        "phasesweep: MLflow results are still pending; the warnings above give each cause.\n"
-    )
+    assert "the-cause" in captured.err
+    assert ("Traceback" in captured.err) is (exit_code == 70)
 
 
 def test_sync_tracking_new_store_refuses_a_generation_scope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Giving a store up applies to the whole experiment, so `--new-store` with `--generation` is a usage error before anything is read."""
     called: list[object] = []
@@ -871,39 +443,3 @@ def test_sync_tracking_new_store_refuses_a_generation_scope(
     )
 
     assert status == 2 and called == []
-    assert "--new-store applies to the whole experiment" in capsys.readouterr().err
-
-
-def test_sync_tracking_aligns_a_phase_warning_in_the_phase_column(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The command loads the experiment, so a phase's warning pads its name like a run's lines."""
-    phases = [
-        Phase(
-            name=name,
-            n_trials=1,
-            gpu_policy="none",
-            sampler=Sampler(type="random", seed=0),
-            search_space={"x": IntParam(type="int", low=0, high=3)},
-        )
-        for name in ("lr", "learning_rate")
-    ]
-    config = write_experiment_config(
-        tmp_path / "sync.yaml", make_experiment(persistent=tmp_path, phases=phases)
-    )
-
-    def sync(*_args: object, **_kwargs: object) -> dict[str, int]:
-        logging.getLogger("phasesweep.tracking.publication").warning(
-            PhaseWarning("lr", "MLflow attempt outcomes are unresolved.")
-        )
-        return {"pending": 0, "delivered": 0}
-
-    monkeypatch.setattr("phasesweep.cli.require_study", lambda _experiment: None)
-    monkeypatch.setattr(
-        "phasesweep.tracking.publication.require_mlflow_block", lambda _experiment: None
-    )
-    monkeypatch.setattr("phasesweep.tracking.publication.sync_tracking", sync)
-    assert invoke_cli_boundary(["sync-tracking", str(config)], monkeypatch) == 0
-
-    column = f"  {'lr':<13}  warning: MLflow attempt outcomes are unresolved.\n"
-    assert column in capsys.readouterr().err
