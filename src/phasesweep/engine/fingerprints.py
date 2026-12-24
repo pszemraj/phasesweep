@@ -43,7 +43,6 @@ from phasesweep.formats import (
     PHASE_IDENTITY_SCHEMA_VERSION,
 )
 from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256, json_object
-from phasesweep.runtime.terminal import plural
 from phasesweep.tracking.models import MLFLOW_TARGET_ENV
 
 _RUN_CONTROL_KEYS = frozenset(
@@ -1005,36 +1004,6 @@ def _hide_credentials(
     return hidden
 
 
-def new_study_note(
-    phase: Phase, inherited: Mapping[str, object], others: Sequence[optuna.Study]
-) -> str | None:
-    """Say why a phase starts a new study beside the ones it already has, and that they stay.
-
-    :param Phase phase: The phase whose addressed study holds no trials yet.
-    :param Mapping[str, object] inherited: The parent layer it now inherits.
-    :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :return str | None: The sentence, or None when no other study holds a trial.
-    """
-    populated = [
-        (record, trials)
-        for study in others
-        if (record := _recorded_identity(study)) is not None
-        and (trials := study.get_trials(deepcopy=False))
-    ]
-    if not populated:
-        return None
-    changes = _changed_payload_keys(
-        _recorded_inheritance(populated[-1][0]), _inherited_values(phase, inherited)
-    )
-    why = f"inherits {format_changed_keys(changes)}" if changes else "searches something else"
-    kept = (
-        f"the earlier study keeps its {plural(len(populated[0][1]), 'trial')}"
-        if len(populated) == 1
-        else "the earlier studies keep their trials"
-    )
-    return f"{why}, so it starts a new study; {kept}."
-
-
 def _recorded_inheritance(record: PhaseIdentityRecord) -> JsonObject:
     """Read the parent values a study's identity records as reaching the trainer.
 
@@ -1069,15 +1038,12 @@ def _verify_fingerprint(
         incompatible change.
     :return str: The current fingerprint.
     """
-    trials = study.get_trials(deepcopy=False)
-    verdict = _judge_record(
-        _recorded_identity(study),
-        trials,
-        study.study_name,
+    verdict = _judge_study(
+        study,
+        study.get_trials(deepcopy=False),
         experiment,
         phase,
         _inherited_override_payload(phase, inherited_winners),
-        recorded_root=study_recorded_root(study),
     )
     if verdict.record is not None:
         _stamp_identity(study, verdict.record)
@@ -1091,6 +1057,33 @@ class _IdentityVerdict(NamedTuple):
     fingerprint: str
     #: The identity to record, or None when the recorded one stands unchanged.
     record: PhaseIdentityRecord | None
+
+
+def _judge_study(
+    study: optuna.Study,
+    trials: Sequence[optuna.trial.FrozenTrial],
+    experiment: Experiment,
+    phase: Phase,
+    inherited: Mapping[str, JsonValue],
+) -> _IdentityVerdict:
+    """Judge the study against its own recorded identity and artifact root without writing.
+
+    :param optuna.Study study: Study being previewed or claimed.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Its current trials.
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: Phase addressing the study.
+    :param Mapping[str, JsonValue] inherited: Current parent overrides.
+    :return _IdentityVerdict: The fingerprint and any record the run needs to write.
+    """
+    return _judge_record(
+        _recorded_identity(study),
+        trials,
+        study.study_name,
+        experiment,
+        phase,
+        inherited,
+        recorded_root=study_recorded_root(study),
+    )
 
 
 def _judge_record(

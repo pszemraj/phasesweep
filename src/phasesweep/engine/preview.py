@@ -46,13 +46,11 @@ from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
     StudyAddress,
     _inherited_override_payload,
-    _judge_record,
+    _judge_study,
     _phase_fingerprint,
     _verify_recorded_identity,
-    new_study_note,
     phase_study_name,
     reading_settings,
-    study_recorded_root,
 )
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
 from phasesweep.engine.launch_environment import (
@@ -72,9 +70,9 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.planned import PlannedTrainings
 from phasesweep.engine.reread import (
-    changed_environment_note,
     next_slot,
     reusable_studies,
+    study_start_note,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -91,7 +89,6 @@ from phasesweep.engine.selection import (
 from phasesweep.engine.state import (
     Winner,
     _finished_trials,
-    _recorded_identity,
 )
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
@@ -338,12 +335,7 @@ def _addressed_study(
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if not trials and not adopts:
         earlier = [other for other in siblings if other.study_name != name]
-        changed = changed_environment_note(experiment, phase, inherited, earlier)
-        note = (
-            new_study_note(phase, inherited, earlier)
-            if changed is None
-            else f"starts a new study, since {changed}"
-        )
+        note = study_start_note(experiment, phase, inherited, earlier)
         if note is not None:
             out.notes.append(note)
     if plan is not None and not (adopts or plan.taken) and plan.launches == (remaining, remaining):
@@ -474,19 +466,18 @@ def _preview_recorded(
     target = effective_target(study, experiment, phase)
     remaining = max(0, target - finished)
     resume: _PhaseResume | None = None
-    phase_fingerprint = _phase_fingerprint(experiment, phase, inherited_winners)
-    if study is not None and trials:
-        # Judged only: the preview reads a snapshot and records nothing.
-        phase_fingerprint = _judge_record(
-            _recorded_identity(study),
-            trials,
-            study.study_name,
-            experiment,
-            phase,
-            _inherited_override_payload(phase, inherited_winners),
-            recorded_root=study_recorded_root(study),
-        ).fingerprint
     if study is not None:
+        phase_fingerprint = (
+            _judge_study(
+                study,
+                trials,
+                experiment,
+                phase,
+                _inherited_override_payload(phase, inherited_winners),
+            ).fingerprint
+            if trials
+            else _phase_fingerprint(experiment, phase, inherited_winners)
+        )
         reruns = _pending_reruns(study, phase, _experiment_dir(experiment))
         resumed = _judge_recorded_phase(
             experiment,
@@ -588,6 +579,7 @@ def _preview_adoption(
     refusals: list[PhaseSweepError] = []
     # The outcomes the run goes on from: the study, its launches and the winner it replays, if any.
     standing: list[tuple[optuna.Study, int, Winner | None]] = []
+    phase_fingerprint = _phase_fingerprint(experiment, phase, inherited_winners)
     for projected, launches in zip((plan.complete, plan.failed), plan.launches, strict=True):
         replayed: Winner | None = None
         try:
@@ -597,7 +589,7 @@ def _preview_adoption(
                 inherited_winners,
                 projected,
                 policy_state=_load_phase_policy_state(projected, experiment),
-                phase_fingerprint=_phase_fingerprint(experiment, phase, inherited_winners),
+                phase_fingerprint=phase_fingerprint,
                 verify_evidence=False,
             )
             if isinstance(verdict, Winner):
@@ -766,14 +758,8 @@ def replay_addresses(
                 inherited_winners,
                 study,
                 policy_state=_load_phase_policy_state(study, experiment),
-                phase_fingerprint=_judge_record(
-                    _recorded_identity(study),
-                    study.get_trials(deepcopy=False),
-                    study.study_name,
-                    experiment,
-                    phase,
-                    inherited,
-                    recorded_root=study_recorded_root(study),
+                phase_fingerprint=_judge_study(
+                    study, trials, experiment, phase, inherited
                 ).fingerprint,
                 verify_evidence=False,
             )

@@ -552,7 +552,6 @@ def _phase_counts(
     ledger: ledger_ops.ValidatedLedger,
     experiment: Experiment,
     phase: Phase,
-    study_name: str,
     generation_id: str,
     winner: Winner,
 ) -> PhaseCounts | None:
@@ -561,14 +560,13 @@ def _phase_counts(
     :param ledger_ops.ValidatedLedger ledger: The run's ledger.
     :param Experiment experiment: Config whose bounds judge the measured trials.
     :param Phase phase: The phase that just ended.
-    :param str study_name: The study the phase ran in.
     :param str generation_id: This run's generation.
     :param Winner winner: The phase's winner.
     :return PhaseCounts | None: The counts, or ``None`` when the phase's trials cannot be read.
     """
     try:
         studies = ledger_ops.read_every_phase_study(ledger, [phase.name])[phase.name]
-        study = study_named(studies, study_name)
+        study = study_named(studies, winner.study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         root = path_ops._experiment_dir(experiment)
         for warning in removed_directory_notes(winner, root):
@@ -725,12 +723,7 @@ def _run_experiment_inner(
                 run_deadline=run_deadline,
                 tracking=tracking,
             )
-            study_name = fingerprint_ops.phase_study_name(
-                experiment, phase, fingerprint_ops._inherited_override_payload(phase, inherited)
-            )
-            counts = _phase_counts(
-                ledger, experiment, phase, study_name, generation.generation_id, winner
-            )
+            counts = _phase_counts(ledger, experiment, phase, generation.generation_id, winner)
             if counts is not None:
                 generation.phase_counts[phase.name] = counts
         if generation is not None:

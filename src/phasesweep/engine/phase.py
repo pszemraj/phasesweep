@@ -44,7 +44,6 @@ from phasesweep.engine.evidence import (
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
     _verify_fingerprint,
-    new_study_note,
     phase_study_name,
     refuse_changed_training,
 )
@@ -81,10 +80,10 @@ from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
     adopt_kept_attempts,
-    changed_environment_note,
     launch_batch,
     next_slot,
     reusable_studies,
+    study_start_note,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -1229,12 +1228,7 @@ def _run_phase(
     # the trials of a study that trained the same input, now or between launches.
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if not adopts and len(study.get_trials(deepcopy=False)) == len(takes):
-        changed = changed_environment_note(experiment, phase, inherited, siblings)
-        note = (
-            new_study_note(phase, inherited, siblings)
-            if changed is None
-            else f"starts a new study, since {changed}"
-        )
+        note = study_start_note(experiment, phase, inherited, siblings)
         if note is not None:
             report.info(progress_line(experiment, phase, (), note=note, note_label=""))
     # Every phase checks the study it selects from once adoption has added its candidates; the

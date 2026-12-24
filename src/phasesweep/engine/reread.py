@@ -320,19 +320,19 @@ def reusable_studies(
     return Reusable(reusable, environment)
 
 
-def changed_environment_note(
+def study_start_note(
     experiment: Experiment,
     phase: Phase,
     inherited: Mapping[str, JsonValue],
     others: Sequence[optuna.Study],
 ) -> str | None:
-    """Say that a changed tracked variable keeps a phase from reusing its finished trials.
+    """Explain a fresh study, naming a changed environment before changes to the search.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase, whose addressed study holds no trials yet.
     :param Mapping[str, JsonValue] inherited: The parent layer it inherits now.
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :return str | None: What follows ``since``, or ``None`` when no variable stands in the way.
+    :return str | None: The note, or ``None`` when no other study holds trials.
     """
     payload = _identity_payload(experiment, phase, inherited)
     for study in reversed(others):
@@ -350,12 +350,30 @@ def changed_environment_note(
             _environment_identity(experiment, phase.name, require_wandb_online=False), reusable
         )
         if change is None:
-            return None
+            break
         return (
-            f"its {plural(len(reusable), 'finished trial')} ran under another trainer "
-            f"environment. {change}"
+            f"starts a new study, since its {plural(len(reusable), 'finished trial')} ran under "
+            f"another trainer environment. {change}"
         )
-    return None
+    populated = [
+        (record, len(trials))
+        for study in others
+        if (record := _recorded_identity(study)) is not None
+        and (trials := study.get_trials(deepcopy=False))
+    ]
+    if not populated:
+        return None
+    latest, count = populated[-1]
+    changes = _changed_payload_keys(
+        _recorded_inheritance(latest), _inherited_values(phase, inherited)
+    )
+    why = f"inherits {format_changed_keys(changes)}" if changes else "searches something else"
+    kept = (
+        f"the earlier study keeps its {plural(count, 'trial')}"
+        if len(populated) == 1
+        else "the earlier studies keep their trials"
+    )
+    return f"{why}, so it starts a new study; {kept}."
 
 
 def _allocation_order(
