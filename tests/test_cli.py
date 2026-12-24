@@ -337,6 +337,22 @@ def test_config_error_appends_explain_hint(
     assert "\n\nphases[].sampler.type: " in explained.output
 
 
+def test_a_yaml_error_gives_its_position_and_never_the_source_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A syntax error beside a credential names the file and position and quotes nothing of the file."""
+    config = tmp_path / "secret.yaml"
+    config.write_text(
+        'experiment: demo\nenv:\n  WANDB_API_KEY: "sk-secret-333\ntrial_command: "echo {x}"\n',
+        encoding="utf-8",
+    )
+
+    assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 2
+    error = capsys.readouterr().err
+    assert str(config) in error and "(line 4, column 17)" in error
+    assert "sk-secret-333" not in error
+
+
 @pytest.mark.parametrize(
     ("place", "suggestion"),
     [
