@@ -397,13 +397,25 @@ class _PhaseRows:
     def keep_selection(self, ranking: StudyRanking, names: Mapping[int, str], label: str) -> None:
         """Protect a study's selected trials and any repeat group still awaiting members.
 
+        A group short of a result keeps its members outside the bounds too: a run trains the rest
+        first and can only then select the group, under a bound corrected since.
+
         :param StudyRanking ranking: The study's selection.
         :param Mapping[int, str] names: Directory references by trial number in this ranking.
         :param str label: Reason to keep a single winner.
         """
         if ranking.groups is not None:
             label = "member of the winning repeat group"
-            for number in ranking.groups.incomplete_group:
+            awaited = set(ranking.groups.incomplete_group)
+            for members in ranking.groups.standing.values():
+                measured = {
+                    trial.number
+                    for trial in members
+                    if trial.state == optuna.trial.TrialState.COMPLETE
+                }
+                if len(measured) < len(ranking.groups.axis.values):
+                    awaited |= measured
+            for number in sorted(awaited):
                 self.keep(names.get(number), "member of an incomplete repeat group")
         for member, _ in ranking.members:
             self.keep(names.get(member.number), label)

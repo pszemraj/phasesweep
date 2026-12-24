@@ -84,7 +84,7 @@ Confirmation takes the experiment lock and exits 75 if a run holds it. Preview a
 Prune keeps a directory while any study still needs it:
 
 - **Winners,** saved and current, and the members of incomplete repeat groups.
-- **Trials outside the bounds of a phase that has no winner,** at its target or stopped by its failure limit, since a corrected bound judges them again. Once the phase has a winner they are deleted like other losers.
+- **Trials outside the bounds of a phase that has no winner,** at its target or stopped by its failure limit, since a corrected bound judges them again. Once the phase has a winner they are deleted like other losers, except in a repeat group that still lacks a result.
 - **Work that could resume.**
 - **A parent's trial that a child phase reuses,** while the child selects it. The keep row gives the parent's own reason when it has one, such as `current winner`, and otherwise starts with `for phase <child>:`.
 - **Every trial of a phase you omit from the config,** including directories it took from a parent before an interruption. Include the phase when pruning so that PhaseSweep can tell which it can release.
