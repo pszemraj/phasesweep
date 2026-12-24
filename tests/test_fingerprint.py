@@ -44,8 +44,11 @@ from phasesweep.engine.state import (
     Winner,
 )
 from phasesweep.errors import (
+    FRESH_STUDY,
     OperatorAction,
     ProcessCleanupUncertainError,
+    changed_variables_step,
+    continue_or_new_phase,
     restore_or_new_study,
 )
 from phasesweep.formats import (
@@ -249,6 +252,32 @@ def test_passthrough_token_rotation_resumes_persistent_study(
     assert [trial.number for trial in study.get_trials(deepcopy=False)] == [0, 1]
 
 
+@pytest.mark.parametrize("replaced", [False, True], ids=["read-by-every-phase", "replaced-by-one"])
+def test_a_changed_trainer_value_names_what_trains_again(tmp_path: Path, replaced: bool) -> None:
+    """A value every phase reads refuses each of them, so a new experiment trains them all in one run. A phase that replaces the value keeps its trials, so only the refused one is renamed."""
+    trainer = write_constant_trainer(tmp_path)
+    second = Phase(
+        name="q",
+        n_trials=1,
+        gpu_policy="none",
+        fixed_overrides={"steps": 5} if replaced else {},
+    )
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, trainer_config={"steps": 1}, n_trials=1
+    )
+    experiment = experiment.model_copy(update={"phases": [*experiment.phases, second]})
+    run_experiment(experiment)
+
+    with pytest.raises(StudyFingerprintMismatchError) as refused:
+        run_experiment(experiment.model_copy(update={"trainer_config": {"steps": 2}}))
+
+    assert refused.value.remediation == (
+        continue_or_new_phase("Restore the recorded value(s)")
+        if replaced
+        else restore_or_new_study("the recorded value(s)")
+    )
+
+
 @pytest.mark.integration
 def test_a_changed_configured_credential_is_named_without_its_values(tmp_path: Path) -> None:
     """A changed-config refusal names an ``env`` entry that looks like a credential, hiding both values. Following its step continues the study."""
@@ -265,10 +294,7 @@ def test_a_changed_configured_credential_is_named_without_its_values(tmp_path: P
     message = str(caught.value)
     assert "Changed: env.PS_API_KEY: <hidden> -> <hidden>." in message
     assert "made-up-key" not in message
-    assert caught.value.remediation == (
-        "List each changed variable in `execution.passthrough_env` if its value cannot change "
-        "results, otherwise train the phase again under a new `name`."
-    )
+    assert caught.value.remediation == changed_variables_step(FRESH_STUDY)
 
     listed = ExecutionContext(passthrough_env=["PS_API_KEY"])
     run_experiment(_with_trial_target(rotated.model_copy(update={"execution": listed}), 2))

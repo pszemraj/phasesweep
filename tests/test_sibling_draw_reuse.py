@@ -35,6 +35,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _allocated_generations, _record_reruns
 from phasesweep.engine.trial import TrialResult
 from phasesweep.engine.trial_dirs import producing_attempts
+from phasesweep.errors import MIXED_VARIABLES_STEP
 from phasesweep.evidence.models import JsonExtractor
 from tests.conftest import (
     addressed_phase_study,
@@ -269,10 +270,7 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
     for dry in (True, False):
         with pytest.raises(StudyFingerprintMismatchError, match="they differ in `TZ`") as refusal:
             run_experiment(target.model_copy(update={"execution": pinned}), dry_run=dry)
-        assert refusal.value.remediation == (
-            "List each changed variable in `execution.passthrough_env` if its value cannot change "
-            "results, otherwise train the phase again under a new `name`."
-        )
+        assert refusal.value.remediation == MIXED_VARIABLES_STEP
         assert _launches(launches) == 2
 
     fixed = target.model_copy(update={"execution": passed})

@@ -44,7 +44,12 @@ from phasesweep.engine.trial import (
     EnvironmentIdentity,
     _environment_identity,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.errors import (
+    NEW_PHASE,
+    OperatorAction,
+    PhaseSweepError,
+    changed_variables_step,
+)
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from tests.conftest import (
     addressed_phase_study,
@@ -76,10 +81,7 @@ _AMBIENT = {
 }
 #: The shell's own ``PATH``, which a case that launches a real trainer needs to find ``python``.
 _REAL_PATH = os.environ.get("PATH", "")
-_FIX = (
-    "List each changed variable in `execution.passthrough_env` if its value cannot change "
-    "results, otherwise train the phase again under a new `name`."
-)
+_FIX = changed_variables_step(NEW_PHASE)
 
 
 @pytest.fixture(autouse=True)

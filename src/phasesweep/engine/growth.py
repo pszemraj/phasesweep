@@ -21,6 +21,7 @@ from phasesweep.config.search import (
 )
 from phasesweep.engine.grid_order import _SEARCH_PARAM, _json_text
 from phasesweep.engine.optuna import _grid_axis_kind
+from phasesweep.errors import PathFreeStep, continue_or_new_phase
 from phasesweep.runtime.json import JsonObject
 
 
@@ -34,12 +35,30 @@ class _GrowthVerdict:
     gained: tuple[str, ...] = ()
     #: Why the key cannot change in place, when its two values do not show it.
     reason: str | None = None
-    #: Whether only dropped values refuse the change, so keeping them beside the new ones grows it.
-    cut: bool = False
+    #: The edit that gets the new values without training the recorded ones again, if one does.
+    step: PathFreeStep | None = None
 
 
 _REFUSED = _GrowthVerdict(grows=False)
-_CUT = _GrowthVerdict(grows=False, cut=True)
+_CUT = _GrowthVerdict(
+    grows=False, step=continue_or_new_phase("Keep the recorded values and only add new ones")
+)
+_ADDED_CHOICES_STEP = PathFreeStep(
+    "Restore the choices and search only the added ones in a new phase."
+)
+
+
+def _choices_step(old: SearchParam, new: SearchParam) -> PathFreeStep | None:
+    """Offer the way to try added choices that Optuna cannot add to the study.
+
+    :param SearchParam old: The recorded parameter.
+    :param SearchParam new: The configured parameter.
+    :return PathFreeStep | None: The step, or ``None`` when the change adds no choice.
+    """
+    if not isinstance(old, CategoricalParam) or not isinstance(new, CategoricalParam):
+        return None
+    added = any(value not in old.choices for value in new.choices)
+    return _ADDED_CHOICES_STEP if added else None
 
 
 def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
@@ -51,10 +70,22 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     """
     kinds = {_grid_axis_kind(old), _grid_axis_kind(new)}
     if "categorical" in kinds:
+        ints_among_floats = (
+            _grid_axis_kind(old) == "float"
+            and isinstance(new, CategoricalParam)
+            and all(type(value) in (int, float) for value in new.choices)
+        )
         return _GrowthVerdict(
             grows=False,
             reason="holds choices that are not all ints or all floats, which Optuna fixes for "
             "the life of a study",
+            step=(
+                PathFreeStep(
+                    "Write every choice as a float, such as `0.0`, to continue this study."
+                )
+                if ints_among_floats
+                else _choices_step(old, new)
+            ),
         )
     old_values = [_json_text(value) for value in grid_search_space({"axis": old})["axis"]]
     new_values = [_json_text(value) for value in grid_search_space({"axis": new})["axis"]]
@@ -74,7 +105,9 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     """
     if isinstance(old, CategoricalParam) and isinstance(new, CategoricalParam):
         return _GrowthVerdict(
-            grows=False, reason="holds choices, which Optuna fixes for the life of a study"
+            grows=False,
+            reason="holds choices, which Optuna fixes for the life of a study",
+            step=_choices_step(old, new),
         )
     if not isinstance(old, IntParam | FloatParam) or not isinstance(new, IntParam | FloatParam):
         return _REFUSED
@@ -118,6 +151,10 @@ def _search_space_growth(
             grows=False,
             reason="changed under CMA-ES, which would sample it at random for the rest of the "
             "study",
+            step=_choices_step(old, new)
+            or PathFreeStep(
+                "Restore the range and search the new one with `random` or `tpe` in a new phase."
+            ),
         )
     if sampler.type == "grid":
         return _grid_growth(old, new)

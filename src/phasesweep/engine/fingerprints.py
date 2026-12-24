@@ -18,6 +18,7 @@ from phasesweep.config.common import TRACKER_READ_CONTROLS
 from phasesweep.config.composition import (
     effective_inherited,
     inherited_baselines,
+    override_keys,
     parent_layer,
     plan_replaced_keys,
     replaced_keys,
@@ -39,7 +40,13 @@ from phasesweep.engine.state import (
     _finished_trials,
     _recorded_identity,
 )
-from phasesweep.errors import CHANGED_VARIABLES_STEP, NEW_PHASE_STEP, continue_or_new_phase
+from phasesweep.errors import (
+    FRESH_STUDY,
+    NEW_PHASE_STEP,
+    changed_variables_step,
+    continue_or_new_phase,
+    restore_or_new_study,
+)
 from phasesweep.evidence.models import WANDB_DESTINATION_ENV, Gate, compile_wandb_query
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
@@ -1344,6 +1351,19 @@ def _without_moved_keys(
     ]
 
 
+def _every_phase_reads(path: str, experiment: Experiment) -> bool:
+    """Say whether a changed key is part of every phase's study, so each would be refused in turn.
+
+    :param str path: The changed path in the refused phase's payload.
+    :param Experiment experiment: The config, whose phases can replace a ``trainer_config`` value.
+    :return bool: Whether it is an experiment key that no phase sets itself.
+    """
+    replaced = {key for phase in experiment.phases for _field, key in override_keys(phase)}
+    return not path.startswith("phase.") and not any(
+        f"{path}.".startswith(f"trainer_config.{key}.") for key in replaced
+    )
+
+
 def _mismatch_refusal(
     study_name: str,
     experiment: Experiment,
@@ -1380,12 +1400,16 @@ def _mismatch_refusal(
         ),
         "",
     )
-    only_cut = growth and all(verdict.grows or verdict.cut for verdict in growth.values())
+    ways = {verdict.step for verdict in (growth or {}).values() if not verdict.grows}
+    way = ways.pop() if len(ways) == 1 else None
     if {path.partition(".")[0] for path, _old, _new in changes} == {"env"}:
-        step = CHANGED_VARIABLES_STEP
+        step = changed_variables_step(FRESH_STUDY)
+    elif way is not None:
+        step = way
+    elif any(_every_phase_reads(path, experiment) for path, _old, _new in changes):
+        step = restore_or_new_study("the recorded value(s)")
     else:
-        keep = "Keep the recorded values and only add new ones"
-        step = continue_or_new_phase(keep if only_cut else "Restore the recorded value(s)")
+        step = continue_or_new_phase("Restore the recorded value(s)")
     return StudyFingerprintMismatchError(
         f"Study {study_name!r} was created with a different config. Changed: "
         f"{capped_listing(entries)}.{reason}",

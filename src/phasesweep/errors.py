@@ -68,31 +68,39 @@ class PathFreeStep(str):
     """
 
 
-NEW_PHASE_STEP = PathFreeStep("Train the phase again under a new `name`.")
+NEW_PHASE = "train the phase again under a new `name`"
+FRESH_STUDY = "train everything again under a new `experiment` name"
+NEW_PHASE_STEP = PathFreeStep(f"{NEW_PHASE[0].upper()}{NEW_PHASE[1:]}.")
 
 
 def continue_or_new_phase(how: str) -> PathFreeStep:
     """Offer the edit that continues a refused study, or a new study for its phase alone.
 
-    It is right wherever the changed key stands: a phase that reads it is refused by itself, and
-    the others keep their results, which a new `experiment` name would train again.
-
     :param str how: The edit, such as ``Restore the recorded value(s)``, without any value.
     :return PathFreeStep: The step.
     """
+    return PathFreeStep(f"{how} to continue this study, or {NEW_PHASE}.")
+
+
+def changed_variables_step(otherwise: str) -> PathFreeStep:
+    """Offer the ways on when a trainer variable changed.
+
+    A variable the config passes through is not compared, so its study continues.
+
+    :param str otherwise: What trains again under the new value, :data:`NEW_PHASE` or
+        :data:`FRESH_STUDY`.
+    :return PathFreeStep: The step.
+    """
     return PathFreeStep(
-        f"{how} to continue this study, or train the phase again under a new `name`."
+        "Restore the recorded value(s) to continue this study, pass a variable that cannot change "
+        f"results through `execution.passthrough_env`, or {otherwise}."
     )
 
 
-#: The step when the value of a trainer variable changed. A variable the config passes through is
-#: not compared, so listing it continues the study without retraining.
-CHANGED_VARIABLES_STEP = PathFreeStep(
-    "List each changed variable in `execution.passthrough_env` if its value cannot change "
-    "results, otherwise train the phase again under a new `name`."
+#: The step where the recorded trials differ among themselves, so no one value continues them.
+MIXED_VARIABLES_STEP = PathFreeStep(
+    f"Pass a variable that cannot change results through `execution.passthrough_env`, or {NEW_PHASE}."
 )
-
-FRESH_STUDY = "train everything again under a new `experiment` name"
 
 
 def restore_or_new_study(recorded: str) -> PathFreeStep:

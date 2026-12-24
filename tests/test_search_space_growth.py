@@ -57,6 +57,12 @@ _RESTORE = (
 )
 
 
+_KEEP = (
+    "Keep the recorded values and only add new ones to continue this study, or train the phase "
+    "again under a new `name`."
+)
+
+
 def _trainer(
     tmp_path: Path, *, fail_value: float | None = None, failure_attempts: int = 1
 ) -> tuple[Path, Path]:
@@ -329,6 +335,56 @@ def test_int_to_float_choice_is_a_removal(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("original", "edited", "step", "followed"),
+    [
+        (
+            ["0.1", "0.2"],
+            ["0.1", "0.2", "0.3"],
+            "Restore the choices and search only the added ones in a new phase.",
+            [["0.1", "0.2"], ["0.3"]],
+        ),
+        (
+            [0.1, 0.2],
+            [0, 0.1, 0.2],
+            "Write every choice as a float, such as `0.0`, to continue this study.",
+            [[0.0, 0.1, 0.2]],
+        ),
+    ],
+    ids=["string-choice", "zero-among-floats"],
+)
+def test_the_step_for_an_added_choice_trains_only_that_choice(
+    tmp_path: Path,
+    original: list[object],
+    edited: list[object],
+    step: str,
+    followed: list[list[object]],
+) -> None:
+    """A choice Optuna cannot add to the study is refused with the way to try it that keeps every finished trial."""
+    trainer, calls = _trainer(tmp_path)
+
+    def sweep(*spaces: list[object]) -> Experiment:
+        phases = [
+            _phase(
+                [],
+                n_trials=len(choices),
+                param=CategoricalParam.model_validate({"type": "categorical", "choices": choices}),
+            ).model_copy(update={"name": name})
+            for name, choices in zip("pq", spaces, strict=False)
+        ]
+        return _experiment(tmp_path, trainer, *phases)
+
+    run_experiment(sweep(original))
+    with pytest.raises(StudyFingerprintMismatchError) as refused:
+        run_experiment(sweep(edited))
+    assert refused.value.remediation == step
+    assert len(_calls(calls)) == len(original)
+
+    run_experiment(sweep(*followed))
+    assert len(_calls(calls)) == len(edited)
+
+
+@pytest.mark.integration
 def test_dropping_a_value_refuses_and_names_it(tmp_path: Path) -> None:
     """A removal beside an addition refuses before any trial launches, shows both lists, and leaves the record as it was. Following its step trains only the added value."""
     trainer, calls = _trainer(tmp_path)
@@ -344,10 +400,7 @@ def test_dropping_a_value_refuses_and_names_it(tmp_path: Path) -> None:
         "Changed: phase.search_space.lr.choices: [0.0001,0.0003,0.001,0.003] -> "
         "[0.0001,0.001,0.003,0.01]."
     )
-    assert caught.value.remediation == (
-        "Keep the recorded values and only add new ones to continue this study, or train the phase "
-        "again under a new `name`."
-    )
+    assert caught.value.remediation == _KEEP
     assert len(_calls(calls)) == len(_ORIGINAL)
     assert _recorded_identity(phase_study(original)) == recorded
 
@@ -568,7 +621,7 @@ def test_range_superset_rules(
         assert verdict.grows and verdict.gained
         return
     assert not verdict.grows and not verdict.gained
-    assert verdict.cut is (expected == "cut")
+    assert (verdict.step == _KEEP) is (expected == "cut")
     if expected in (None, "cut"):
         assert verdict.reason is None
     else:

@@ -51,7 +51,12 @@ from phasesweep.engine.trial import (
     environment_digest,
     unset_listed_sentence,
 )
-from phasesweep.errors import CHANGED_VARIABLES_STEP, OperatorAction
+from phasesweep.errors import (
+    MIXED_VARIABLES_STEP,
+    NEW_PHASE,
+    OperatorAction,
+    changed_variables_step,
+)
 from phasesweep.runtime.json import json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
@@ -357,7 +362,7 @@ def _validate_environment_cohort(
             f"The recorded trials of phase {phase.name!r} ran under more than one trainer "
             f"environment; they differ in {names}.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=CHANGED_VARIABLES_STEP,
+            remediation=MIXED_VARIABLES_STEP,
         )
     if not elsewhere:
         elsewhere = [
@@ -373,7 +378,8 @@ def _validate_environment_cohort(
             f"The recorded trials of phase {phase.name!r} ran under another trainer environment. "
             f"{change}",
             action=OperatorAction.FIX_CONFIG,
-            remediation=CHANGED_VARIABLES_STEP,
+            # A finished phase replays under any environment, so only this one trains again.
+            remediation=changed_variables_step(NEW_PHASE),
         )
 
 
