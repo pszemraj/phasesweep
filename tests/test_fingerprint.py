@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from phasesweep import load_experiment, run_experiment
+from phasesweep.config.common import TrainerValues
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import FloatParam, IntParam, Sampler
 from phasesweep.engine.errors import (
@@ -252,27 +253,30 @@ def test_passthrough_token_rotation_resumes_persistent_study(
     assert [trial.number for trial in study.get_trials(deepcopy=False)] == [0, 1]
 
 
-@pytest.mark.parametrize("replaced", [False, True], ids=["read-by-every-phase", "replaced-by-one"])
-def test_a_changed_trainer_value_names_what_trains_again(tmp_path: Path, replaced: bool) -> None:
-    """A value every phase reads refuses each of them, so a new experiment trains them all in one run. A phase that replaces the value keeps its trials, so only the refused one is renamed."""
+@pytest.mark.parametrize(
+    ("later", "step"),
+    [([{}], FRESH_STUDY), ([{}, {"steps": 5}], FRESH_STUDY), ([{"steps": 5}], NEW_PHASE)],
+    ids=["read-by-all", "read-by-two-of-three", "read-by-one"],
+)
+def test_a_changed_trainer_value_names_what_trains_again(
+    tmp_path: Path, later: list[TrainerValues], step: str
+) -> None:
+    """Each phase that reads the value would be refused in turn, so a new experiment trains them in one run. When only the refused phase reads it, renaming that phase keeps the others' trials."""
     trainer = write_constant_trainer(tmp_path)
-    second = Phase(
-        name="q",
-        n_trials=1,
-        gpu_policy="none",
-        fixed_overrides={"steps": 5} if replaced else {},
-    )
+    others = [
+        Phase(name=f"q{index}", n_trials=1, gpu_policy="none", fixed_overrides=fixed)
+        for index, fixed in enumerate(later)
+    ]
     experiment = make_experiment(
         persistent=tmp_path, trainer=trainer, trainer_config={"steps": 1}, n_trials=1
     )
-    experiment = experiment.model_copy(update={"phases": [*experiment.phases, second]})
+    experiment = experiment.model_copy(update={"phases": [*experiment.phases, *others]})
     run_experiment(experiment)
 
     with pytest.raises(StudyFingerprintMismatchError) as refused:
         run_experiment(experiment.model_copy(update={"trainer_config": {"steps": 2}}))
 
-    step = refused.value.remediation
-    assert step is not None and step.endswith(f"or {NEW_PHASE if replaced else FRESH_STUDY}.")
+    assert str(refused.value.remediation).endswith(f"or {step}.")
 
 
 @pytest.mark.integration

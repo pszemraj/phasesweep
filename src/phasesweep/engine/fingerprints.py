@@ -18,10 +18,10 @@ from phasesweep.config.common import TRACKER_READ_CONTROLS
 from phasesweep.config.composition import (
     effective_inherited,
     inherited_baselines,
-    override_keys,
     parent_layer,
     plan_replaced_keys,
     replaced_keys,
+    replaced_keys_by_phase,
     without_replaced,
 )
 from phasesweep.config.models import Experiment, Phase, looks_like_credential
@@ -1352,16 +1352,16 @@ def _without_moved_keys(
     ]
 
 
-def _every_phase_reads(path: str, experiment: Experiment) -> bool:
-    """Say whether a changed key is part of every phase's study, so each would be refused in turn.
+def _phases_reading(path: str, experiment: Experiment) -> int:
+    """Count the phases whose study holds a changed key, since each would be refused in turn.
 
-    :param str path: The changed path in the refused phase's payload.
+    :param str path: The changed experiment-level path in the refused phase's payload.
     :param Experiment experiment: The config, whose phases can replace a ``trainer_config`` value.
-    :return bool: Whether it is an experiment key that no phase sets itself.
+    :return int: The phases that neither set the key themselves nor inherit it.
     """
-    replaced = {key for phase in experiment.phases for _field, key in override_keys(phase)}
-    return not path.startswith("phase.") and not any(
-        f"{path}.".startswith(f"trainer_config.{key}.") for key in replaced
+    return sum(
+        not any(f"{path}.".startswith(f"trainer_config.{key}.") for key in replaced)
+        for replaced in replaced_keys_by_phase(experiment.phases)
     )
 
 
@@ -1419,7 +1419,7 @@ def _mismatch_refusal(
             restore = (
                 "Restore it and list the variables the trainer needs in `execution.inherit_env`"
             )
-        shared = any(_every_phase_reads(path, experiment) for path, _new in outside)
+        shared = any(_phases_reading(path, experiment) > 1 for path, _new in outside)
         step = PathFreeStep(f"{restore}, or {FRESH_STUDY if shared else NEW_PHASE}.")
     return StudyFingerprintMismatchError(
         f"Study {study_name!r} was created with a different config. Changed: "

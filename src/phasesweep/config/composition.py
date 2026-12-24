@@ -57,22 +57,31 @@ def replaced_keys(phase: Phase, layer: Mapping[str, object]) -> set[str]:
     return local_keys(phase) | layer.keys()
 
 
+def replaced_keys_by_phase(phases: Sequence[Phase]) -> list[set[str]]:
+    """Return the trainer keys each phase of a plan overrides in every trial, from the config alone.
+
+    :param Sequence[Phase] phases: A plan or a prefix of one, parents before children.
+    :return list[set[str]]: The keys each phase sets or inherits, in plan order.
+    """
+    exports: dict[str, dict[str, None]] = {}
+    replaced: list[set[str]] = []
+    for phase in phases:
+        layer = parent_layer(phase, exports)
+        exports[phase.name] = winner_overrides(
+            phase, layer, dict.fromkeys(phase.fixed_overrides), dict.fromkeys(phase.search_space)
+        )
+        replaced.append(replaced_keys(phase, layer))
+    return replaced
+
+
 def plan_replaced_keys(phases: Sequence[Phase]) -> set[str]:
     """Return the trainer keys every phase of a plan overrides in every trial, from the config alone.
 
     :param Sequence[Phase] phases: A plan or a prefix of one, parents before children.
     :return set[str]: The keys each phase sets or inherits; empty for an empty plan.
     """
-    exports: dict[str, dict[str, None]] = {}
-    common: set[str] | None = None
-    for phase in phases:
-        layer = parent_layer(phase, exports)
-        exports[phase.name] = winner_overrides(
-            phase, layer, dict.fromkeys(phase.fixed_overrides), dict.fromkeys(phase.search_space)
-        )
-        keys = replaced_keys(phase, layer)
-        common = keys if common is None else common & keys
-    return common or set()
+    replaced = replaced_keys_by_phase(phases)
+    return set.intersection(*replaced) if replaced else set()
 
 
 def without_replaced(trainer_config: Mapping[str, JsonValue], keys: Iterable[str]) -> JsonObject:
