@@ -175,6 +175,9 @@ def test_only_a_retry_in_the_trials_directory_warns_about_the_runs_it_continues(
             ),
         ),
         env={"SCALE": "0.5"},
+        n_trials=2,
+        search_space={},
+        fixed_overrides={"x": 1},
     )
     phase = experiment.phases[0]
     identity = _environment_identity(experiment, phase.name, require_wandb_online=False)

@@ -18,9 +18,11 @@ import phasesweep.engine.phase as phase_ops
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import (
+    FloatParam,
     IntParam,
     Repeats,
     Sampler,
+    SearchParam,
     drawn_cells,
     retry_target_ceiling,
 )
@@ -127,14 +129,31 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
             {"high": 3, "allow_partial_grid": True}, "II", 9, 2, 3, False, 1, id="cell-never-drawn"
         ),
         pytest.param({"space": False}, "F", 9, 1, 2, True, 1, id="fixed-configuration"),
-        pytest.param({"sampler": "tpe"}, "II", 9, 2, 3, False, 1, id="tpe"),
-        pytest.param({"sampler": "tpe"}, "FF", 2, 5, 6, False, 4, id="tpe-streak"),
+        pytest.param({"sampler": "tpe", "high": 9}, "II", 9, 2, 3, False, 1, id="tpe"),
+        pytest.param({"sampler": "tpe", "high": 9}, "FF", 2, 5, 7, True, 5, id="tpe-streak"),
         pytest.param(
-            {"sampler": "random", "repeats": 3}, "F", 1, 6, 7, False, 6, id="failed-member"
+            {"sampler": "tpe", "high": None}, "FF", 2, 5, 6, False, 4, id="endless-tpe-streak"
+        ),
+        pytest.param(
+            {"sampler": "random", "repeats": 3, "high": 9},
+            "F",
+            1,
+            6,
+            7,
+            False,
+            6,
+            id="failed-member",
         ),
         # Nothing is left to retry, so 7 and 8 fill no new group of three and launch nothing.
         pytest.param(
-            {"sampler": "random", "repeats": 3}, "IIIIII", 9, 6, 9, False, 3, id="next-group"
+            {"sampler": "random", "repeats": 3, "high": 9},
+            "IIIIII",
+            9,
+            6,
+            9,
+            False,
+            3,
+            id="next-group",
         ),
     ],
 )
@@ -148,7 +167,7 @@ def test_the_target_a_phase_without_a_winner_names_runs_every_result_it_lacks(
     covers: bool,
     launches: int,
 ) -> None:
-    """The live text, the refusal of the next run and MCP name one ``n_trials``. With a trainer that works, a run at it launches one trial for each result the phase was asked for and lacks, so no value of a grid is left out of the winner's choice; with none lacking, or with draws at random, it is the lowest that launches."""
+    """The live text, the refusal of the next run and MCP name one ``n_trials``. With a trainer that works, a run at it launches one trial for each result the phase was asked for and lacks, so no value is left out of the winner's choice; with none lacking, or with draws that others can replace, it is the lowest that launches."""
     trainer, calls = _scripted_trainer(tmp_path, script)
 
     def shaped(target: int) -> Experiment:
@@ -198,16 +217,17 @@ def test_the_named_target_trains_the_crashed_values_and_not_the_diverged_one(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["grid", "tpe"])
 def test_spare_trials_do_not_train_a_diverged_value_again_until_the_target_is_raised(
-    tmp_path: Path,
+    tmp_path: Path, sampler: Literal["grid", "tpe"]
 ) -> None:
     """Six trials for two values, of which the first ends with NaN, train two. A higher target, as after a fix in the trainer, runs the diverged value once more."""
     trainer, calls = _scripted_trainer(tmp_path, "N.")
     for _ in range(2):
-        run_experiment(_shaped(tmp_path, trainer, 6, limit=9, high=2))
+        run_experiment(_shaped(tmp_path, trainer, 6, limit=9, high=2, sampler=sampler))
         assert len(calls.read_text().splitlines()) == 2
 
-    raised = _shaped(tmp_path, trainer, 7, limit=9, high=2)
+    raised = _shaped(tmp_path, trainer, 7, limit=9, high=2, sampler=sampler)
     for _ in range(2):
         run_experiment(raised)
         assert len(calls.read_text().splitlines()) == 3
@@ -313,9 +333,9 @@ def test_results_outside_the_bounds_of_a_random_search_are_offered_a_corrected_b
     """A raised ``n_trials`` would launch another draw, and the text also names the bound, which publishes one of the measured trials without training."""
     trainer, calls = _scripted_trainer(tmp_path, "II")
     with pytest.raises(NoFeasibleTrialError, match="corrected bound .*n_trials"):
-        run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe"))
+        run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe", high=9))
 
-    run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe", metric_max=1000.0))
+    run_experiment(_shaped(tmp_path, trainer, 2, limit=9, sampler="tpe", high=9, metric_max=1000.0))
 
     assert len(calls.read_text().splitlines()) == 2
 
@@ -720,19 +740,24 @@ def _shaped(
     *,
     limit: int,
     sampler: Literal["random", "grid", "tpe"] = "grid",
-    high: int = 2,
+    high: int | None = 2,
     space: bool = True,
     repeats: int = 0,
     allow_partial_grid: bool = False,
     metric_max: float = 1.0,
 ) -> Experiment:
-    """Build a persistent phase over ``x`` from 1 to ``high``, or over one fixed configuration without ``space``, in groups of ``repeats`` members when given."""
+    """Build a persistent phase over ``x`` from 1 to ``high``, an endless float range for ``None``, or over one fixed configuration without ``space``, in groups of ``repeats`` members when given."""
+    x: SearchParam = (
+        FloatParam(type="float", low=1.0, high=2.0)
+        if high is None
+        else IntParam(type="int", low=1, high=high)
+    )
     phase = Phase(
         name="p",
         n_trials=target,
         max_consecutive_failures=limit,
         sampler=Sampler(type=sampler, seed=0),
-        search_space={"x": IntParam(type="int", low=1, high=high)} if space else {},
+        search_space={"x": x} if space else {},
         fixed_overrides={} if space else {"x": 1},
         repeats=Repeats(key="seed", values=list(range(1, repeats + 1))) if repeats else None,
         allow_partial_grid=allow_partial_grid,

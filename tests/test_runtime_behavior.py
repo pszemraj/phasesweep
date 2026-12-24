@@ -167,7 +167,7 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     assert list(_attempts_dir(with_target(3)).glob("*.json"))
 
     confirmed_gone = True
-    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials is at least 3\.$"):
+    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=4 runs every missing result\.$"):
         run_experiment(with_target(2))
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(with_target(3))

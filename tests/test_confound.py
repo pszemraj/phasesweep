@@ -11,11 +11,10 @@ from pathlib import Path
 
 import optuna
 import pytest
-import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.code_state import CodeState
 from phasesweep.engine.confound import (
     CONFOUND_CHECKS,
@@ -38,16 +37,13 @@ from phasesweep.engine.repeats import (
 )
 from phasesweep.engine.state import CODE_STATE_ATTR, Winner
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
-from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     add_synthetic_trial,
-    invoke_cli,
     log_regex_provenance,
     make_experiment,
     phase_study,
     write_constant_trainer,
-    write_experiment_config,
     write_trainer,
 )
 from tests.ledger_fixtures import published_generation_id, winner_payload
@@ -684,55 +680,3 @@ def test_inheriting_phases_keep_verdicts_without_repeating_warnings(
     assert len(in_process) == 1
     assert in_process[0].startswith("[parent] tie: trial 1 matched the winner's value exactly")
     assert resumed == []
-
-
-@pytest.mark.integration
-def test_seeded_random_over_a_small_categorical_reports_a_lead_within_repeated_runs(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Three seeded draws from two choices repeat one, and its runs, 0.41 and 0.51, differ by more than the winner's 0.01 lead over it. The warning, show-winners and the MCP result all carry it."""
-    caplog.set_level(logging.WARNING, logger="phasesweep")
-    runs = tmp_path / "runs-seen"
-    runs.mkdir()
-    trainer = write_trainer(
-        tmp_path,
-        f"""
-        import argparse
-        from pathlib import Path
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--width", type=int, required=True)
-        args, _ = parser.parse_known_args()
-        seen = Path({str(runs)!r}) / str(args.width)
-        later = seen.exists()
-        seen.touch()
-        print(f"x={{ {{16: 0.40, 32: 0.41}}[args.width] + (0.1 if later else 0.0) }}")
-        """,
-    )
-    phase = Phase(
-        name="p",
-        n_trials=3,
-        sampler=Sampler(type="random", seed=3),
-        search_space={"width": CategoricalParam(type="categorical", choices=[16, 32])},
-    )
-    experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
-    winners = run_experiment(experiment)
-
-    assert [trial.params["width"] for trial in phase_study(experiment, "p").trials] == [32, 16, 32]
-    assert winners["p"].trial_number == 1
-    assert _confound_warnings(caplog) == [
-        "[p] tie: trials 0 and 2 ran one configuration and scored 0.41 and 0.51, 0.1 apart, at "
-        "least the winner's 0.01 lead over the best other configuration, trial 0"
-    ]
-
-    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    shown = yaml.safe_load(invoke_cli(["show-winners", str(config)]).output.split("=== p ===")[1])
-    assert shown["confound"]["tie"]["lead"] == 0.01
-    mcp = capture_result_snapshot(
-        experiment, generation_id=published_generation_id(experiment), engine_winners=winners
-    )
-    tie = mcp["winners"][0]["confound"]["tie"]
-    assert (tie["repeated_configurations"], tie["widest_difference"], tie["lead"]) == (
-        1,
-        pytest.approx(0.1),
-        pytest.approx(0.01),
-    )

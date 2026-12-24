@@ -13,7 +13,7 @@ from phasesweep.config.composition import (
     trial_overrides,
 )
 from phasesweep.config.models import Experiment, Phase, _trial_command_fields
-from phasesweep.config.search import Repeats, inheritance_cell, respelled_number, space_contains
+from phasesweep.config.search import Repeats, inheritance_cell, space_draws
 from phasesweep.engine.fingerprints import _inherited_override_payload, _semantic_phase_dump
 from phasesweep.engine.state import Winner
 from phasesweep.runtime.commands import compose_trainer_input
@@ -50,9 +50,7 @@ class InheritedMeasurement(NamedTuple):
         :return bool: Whether the sampler can draw each baseline with its original type.
         """
         return all(
-            space_contains(phase.search_space[key], value)
-            and respelled_number(phase.search_space[key], value) is None
-            for key, value in self.baselines.items()
+            space_draws(phase.search_space[key], value) for key, value in self.baselines.items()
         )
 
 
@@ -173,7 +171,7 @@ def measured_inheritance(
     parent, winner = found
     # Compare the original trainer inputs above. Only matching them to the
     # child's draws allows roundoff on a searched axis.
-    baselines = inheritance_cell(phase, baselines)
+    baselines = inheritance_cell(phase.search_space, baselines)
     return InheritedMeasurement(
         parent=parent,
         winner=winner,

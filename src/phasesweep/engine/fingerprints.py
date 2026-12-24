@@ -27,7 +27,7 @@ from phasesweep.config.composition import (
 from phasesweep.config.models import Experiment, Phase, looks_like_credential
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
-from phasesweep.engine.grid_order import grid_start
+from phasesweep.engine.grid_order import inherited_start
 from phasesweep.engine.growth import _GrowthVerdict, _search_space_growth, describe_gains
 from phasesweep.engine.optuna import _draw_positions, _phase_namespace
 from phasesweep.engine.paths import _artifact_root_identity
@@ -1191,7 +1191,7 @@ def _judge_record(
     payload = _identity_payload(experiment, phase, inherited)
     fingerprint = canonical_json_sha256(payload)
     space = _payload_search_space(payload)
-    start = grid_start(phase, inherited_baselines(experiment, phase, inherited))
+    start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
     fresh = _identity_record(
         fingerprint, payload, [{"search_space": space, "first_position": 0, "start": start}]
     )

@@ -632,7 +632,7 @@ def _inherited_advisory(
     if found is None:
         return None
     parent, measured, baselines, defaults, _cells = found
-    metric, params = winner.metric, inheritance_cell(phase, winner.params)
+    metric, params = winner.metric, inheritance_cell(phase.search_space, winner.params)
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
     if sign * metric < sign * measured.metric:
         return None

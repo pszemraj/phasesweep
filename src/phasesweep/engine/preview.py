@@ -132,7 +132,7 @@ class PhasePreview:
     winner: Winner
     #: Trials a launch would run, or None while the count is unresolved.
     launches: int | None
-    #: How many of those launches rerun an interrupted trial or retry a failed grid cell.
+    #: How many of those launches rerun an interrupted trial or retry a failed one.
     reruns: int
     #: Trials taken from an inherited parent's winner instead of launched.
     taken: int = 0

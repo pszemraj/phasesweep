@@ -234,7 +234,7 @@ TRIAL_OUTCOME_ABORT_KEY = "abort"
 # could finish: a signal, a phase or run deadline, or recovery after the orchestrator died.
 # The outcome's ``cause`` says which.
 _TRIAL_OUTCOMES = frozenset({"success", "failure", "interrupted", "fatal"})
-# On an interrupted rerun or failed grid-cell retry: the source's trial number,
+# On the rerun of an interrupted trial or the retry of a failed one: the source's trial number,
 # written in the new attempt's creation record. It takes its source's draw position. On a row
 # adopted from another study of the phase it names the row of this study the adopted attempt
 # reruns, never a row of the study that launched it.
@@ -319,7 +319,7 @@ class SearchSpaceEntry(TypedDict):
     search_space: JsonObject
     #: The first draw position drawn under this space; zero for the study's first entry.
     first_position: int
-    #: The configuration a grid draws first under this space: the one its phase inherits, or ``None``.
+    #: The configuration drawn first under this space, if finite: the one the phase inherits, or ``None``.
     start: JsonObject | None
 
 

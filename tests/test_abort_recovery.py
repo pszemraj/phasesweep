@@ -47,23 +47,22 @@ def _experiment(
 
 @pytest.mark.integration
 def test_topup_after_abort_runs_new_work_and_clears_durable_abort(tmp_path: Path) -> None:
-    """An aborted phase stays refused on an unchanged or lowered target, launching and publishing nothing, until the lowest target that continues, which both refusals name, runs the rest."""
+    """An aborted phase stays refused on an unchanged or lowered target, launching and publishing nothing, until a run at the target the refusal names adds every result it lacks."""
     launches = tmp_path / "launches"
     with pytest.raises(NoFeasibleTrialError, match="stopped after 3 of 5 trials"):
         run_experiment(_experiment(tmp_path))
     (tmp_path / "healthy").touch()
 
-    continues = r"n_trials is at least 6\.$"
-    with pytest.raises(PhaseAbortRefusedError, match=continues):
+    with pytest.raises(PhaseAbortRefusedError, match=r"n_trials=7 runs every missing result\.$"):
         run_experiment(_experiment(tmp_path))
-    with pytest.raises(TrialTargetRefusedError, match=continues):
+    with pytest.raises(TrialTargetRefusedError, match=r"n_trials=6 runs every missing result\.$"):
         run_experiment(_experiment(tmp_path, n_trials=4))
     assert count_launches(launches) == 3
     assert not _last_successful_generation_path(_experiment(tmp_path)).exists()
 
     for _run in ("tops up", "replays"):
-        assert run_experiment(_experiment(tmp_path, n_trials=6))["p"].metric == 0.5
-        assert count_launches(launches) == 6
+        assert run_experiment(_experiment(tmp_path, n_trials=7))["p"].metric == 0.5
+        assert count_launches(launches) == 7
 
 
 @pytest.mark.integration
@@ -107,7 +106,9 @@ def test_raised_failure_limit_does_not_retire_a_fatal_abort(
     (tmp_path / "healthy").touch()
 
     for dry_run in (True, False):
-        with pytest.raises(PhaseAbortRefusedError, match=r"n_trials is at least 6\.$"):
+        with pytest.raises(
+            PhaseAbortRefusedError, match=r"n_trials=6 runs every missing result\.$"
+        ):
             run_experiment(_experiment(tmp_path, max_consecutive_failures=5), dry_run=dry_run)
     assert count_launches(tmp_path / "launches") == 0
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 from collections.abc import Callable
+from typing import Literal
 
 import optuna
 import pytest
@@ -21,6 +22,7 @@ from phasesweep.engine.attempts import _record_stale_trial_outcome
 from phasesweep.engine.optuna import (
     _build_sampler,
     _draw_positions,
+    _PositionRandomSampler,
     _suggest,
 )
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
@@ -34,6 +36,10 @@ _GRID_SPACE: dict[str, SearchParam] = {
 _RANDOM_SPACE: dict[str, SearchParam] = {
     "lr": FloatParam(type="float", low=1e-4, high=1e-1, log=True),
     "width": IntParam(type="int", low=8, high=64),
+}
+_FINITE_SPACE: dict[str, SearchParam] = {
+    "k": IntParam(type="int", low=0, high=3),
+    "d": FloatParam(type="float", low=0.0, high=0.2, step=0.1),
 }
 
 
@@ -187,18 +193,19 @@ def test_grid_covers_every_point_once_across_interruptions(
     [None, Repeats(key="seed", values=[0, 1])],
     ids=["no-repeats", "repeats"],
 )
+@pytest.mark.parametrize("searched", [_RANDOM_SPACE, _FINITE_SPACE], ids=["endless", "finite"])
 def test_seeded_random_draws_the_same_set_however_it_is_interrupted(
-    n_jobs: int, repeats: Repeats | None
+    searched: dict[str, SearchParam], n_jobs: int, repeats: Repeats | None
 ) -> None:
     """Seeded random keys every draw by position, so interruptions never change what is drawn."""
-    space = dict(_RANDOM_SPACE)
+    space = dict(searched)
     if repeats is not None:
         space["seed"] = CategoricalParam(type="categorical", choices=[0, 1])
     cfg = Sampler(type="random", seed=11)
-    control = _study(_build_sampler(cfg, _RANDOM_SPACE, repeats=repeats))
+    control = _study(_build_sampler(cfg, searched, repeats=repeats))
     _run(control, space, 8)
 
-    study = _study(_build_sampler(cfg, _RANDOM_SPACE, repeats=repeats))
+    study = _study(_build_sampler(cfg, searched, repeats=repeats))
     _run(study, space, 8, interrupt_at=frozenset({2}))
     _resume(study, space, 8, interrupt_at=frozenset({6}), n_jobs=1)
     _resume(study, space, 8, n_jobs=n_jobs)
@@ -248,6 +255,9 @@ def _reopen(
         # Two floats give popsize 6: position 0 draws independently, positions 1-6 are generation 0,
         # trial 3 is mid-generation, and trial 8 is position 7, the trial that tells generation 0.
         pytest.param(_CMAES, _CMA_SPACE, 14, (3, 8), id="cmaes"),
+        # Most of the later draws replace a proposal an earlier draw holds.
+        pytest.param(_TPE, _FINITE_SPACE, 11, (2, 7), id="finite-tpe"),
+        pytest.param(_CMAES, _FINITE_SPACE, 11, (3, 8), id="finite-cmaes"),
     ],
 )
 def test_model_samplers_resume_exactly_as_an_uninterrupted_run(
@@ -264,6 +274,53 @@ def test_model_samplers_resume_exactly_as_an_uninterrupted_run(
 
     assert len(study.get_trials()) == target + 2
     assert _finished_draws(study) == _finished_draws(control)
+
+
+@pytest.mark.parametrize("n_jobs", [1, 2])
+@pytest.mark.parametrize("target", [7, 12], ids=["some", "all"])
+@pytest.mark.parametrize("kind", ["random", "tpe", "cmaes"])
+def test_a_finite_search_never_draws_a_configuration_twice(
+    kind: Literal["random", "tpe", "cmaes"], target: int, n_jobs: int
+) -> None:
+    """Twelve configurations drawn by any sampler stay distinct across an interruption, a new process and two workers, and twelve trials try them all."""
+    cfg = Sampler(type=kind, seed=5)
+    study = _study(_build_sampler(cfg, _FINITE_SPACE, n_jobs))
+    _run(study, _FINITE_SPACE, target, interrupt_at=frozenset({2}), n_jobs=n_jobs)
+    _resume(_reopen(study, cfg, _FINITE_SPACE, n_jobs), _FINITE_SPACE, target, n_jobs=n_jobs)
+
+    drawn = [params for _, params in _finished_draws(study)]
+    assert len(drawn) == len(set(drawn)) == target
+
+
+def test_a_finite_search_replaces_only_a_repeated_draw() -> None:
+    """Every draw is the one its position gives unless an earlier trial has it, and repeat members share one configuration."""
+    repeats = Repeats(key="seed", values=[0, 1])
+    space = {**_FINITE_SPACE, "seed": CategoricalParam(type="categorical", choices=[0, 1])}
+
+    def configurations(sampler: optuna.samplers.BaseSampler) -> list[tuple[object, object]]:
+        study = _study(sampler)
+        _run(study, space, 24)
+        return [(trial.params["k"], trial.params["d"]) for trial in study.trials]
+
+    proposed = configurations(_PositionRandomSampler(seed=5, repeats=repeats))[::2]
+    members = configurations(
+        _build_sampler(Sampler(type="random", seed=5), _FINITE_SPACE, repeats=repeats)
+    )
+
+    drawn = members[::2]
+    assert drawn == members[1::2]
+    assert len(set(drawn)) == 12
+    kept = [place for place in range(12) if proposed[place] not in drawn[:place]]
+    assert 0 < len(kept) < 12
+    assert all(drawn[place] == proposed[place] for place in kept)
+
+
+def test_a_huge_int_range_is_searched_without_listing_it() -> None:
+    """A range of 2^54 values is finite, and counting or drawing from it lists none of them."""
+    space: dict[str, SearchParam] = {"k": IntParam(type="int", low=-(2**53), high=2**53)}
+    study = _study(_build_sampler(_TPE, space))
+    _run(study, space, 6)
+    assert len({trial.params["k"] for trial in study.trials}) == 6
 
 
 # A categorical CMA-ES cannot model, so every trial draws it from the independent sampler.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from fractions import Fraction
 from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeAlias
 
@@ -81,6 +81,15 @@ class _RangeParam(_Frozen):
             _step_count(self.low, self.high, self.step)
         return self
 
+    def size(self) -> int | None:
+        """Count the values the range holds.
+
+        :return int | None: The count, or ``None`` for a range without a step, unless it is one value.
+        """
+        if self.step is None:
+            return 1 if self.low == self.high else None
+        return _step_count(self.low, self.high, self.step) + 1
+
 
 class FloatParam(_RangeParam):
     """Float search parameter, optionally log-scaled or stepped."""
@@ -89,6 +98,14 @@ class FloatParam(_RangeParam):
     low: ConfigFloat
     high: ConfigFloat
     step: ConfigFloat | None = Field(default=None, gt=0)
+
+    def value_at(self, index: int) -> float:
+        """Return the value ``index`` steps above ``low``, which a range without a step holds alone.
+
+        :param int index: Steps from ``low``.
+        :return float: The value in its shortest decimal spelling.
+        """
+        return float(Fraction(str(self.low)) + index * Fraction(str(self.step or 0)))
 
     def inherited_point(self, value: float) -> float | None:
         """Find the point matching a baseline or draw, allowing roundoff on stepped axes.
@@ -102,8 +119,7 @@ class FloatParam(_RangeParam):
         """
         if self.step is None:
             return value if self.low <= value <= self.high else None
-        index = round((value - self.low) / self.step)
-        point = float(Fraction(str(self.low)) + index * Fraction(str(self.step)))
+        point = self.value_at(round((value - self.low) / self.step))
         close = abs(value - point) < 1e-8 * self.step
         return point if close and self.low <= point <= self.high else None
 
@@ -115,6 +131,14 @@ class IntParam(_RangeParam):
     low: ConfigInt = Field(ge=-_OPTUNA_EXACT_INT_LIMIT, le=_OPTUNA_EXACT_INT_LIMIT)
     high: ConfigInt = Field(ge=-_OPTUNA_EXACT_INT_LIMIT, le=_OPTUNA_EXACT_INT_LIMIT)
     step: ConfigInt = Field(default=1, ge=1)
+
+    def value_at(self, index: int) -> int:
+        """Return the value ``index`` steps above ``low``.
+
+        :param int index: Steps from ``low``.
+        :return int: The value.
+        """
+        return self.low + index * self.step
 
 
 def _check_choices(choices: list[StrictJsonScalar]) -> list[StrictJsonScalar]:
@@ -153,6 +177,21 @@ class CategoricalParam(_Frozen):
     type: Literal["categorical"]
     choices: OptunaChoices = Field(min_length=1)
 
+    def size(self) -> int:
+        """Count the choices.
+
+        :return int: The count.
+        """
+        return len(self.choices)
+
+    def value_at(self, index: int) -> StrictJsonScalar:
+        """Return the choice at a place in the list.
+
+        :param int index: Its place.
+        :return StrictJsonScalar: The choice.
+        """
+        return self.choices[index]
+
 
 SearchParam = Annotated[
     FloatParam | IntParam | CategoricalParam,
@@ -160,16 +199,16 @@ SearchParam = Annotated[
 ]
 
 
-def inheritance_cell(phase: Phase, params: JsonObject) -> JsonObject:
-    """Match inherited values and draws on the phase's stepped float axes.
+def inheritance_cell(space: Mapping[str, SearchParam], params: JsonObject) -> JsonObject:
+    """Match inherited values and draws on a search space's stepped float axes.
 
-    :param Phase phase: The phase searching these keys.
+    :param Mapping[str, SearchParam] space: The search space of the phase searching these keys.
     :param JsonObject params: The parent's baselines or a child's sampled values.
     :return JsonObject: Comparison values, leaving the trainer input and sampler draw untouched.
     """
     cell = dict(params)
     for key, value in params.items():
-        axis = phase.search_space.get(key)
+        axis = space.get(key)
         if (
             isinstance(value, float)
             and isinstance(axis, FloatParam)
@@ -177,6 +216,76 @@ def inheritance_cell(phase: Phase, params: JsonObject) -> JsonObject:
         ):
             cell[key] = point
     return cell
+
+
+def configuration_id(space: Mapping[str, SearchParam], params: JsonObject) -> str:
+    """Identify the configuration some parameters train, the same for a stepped float with and without roundoff.
+
+    :param Mapping[str, SearchParam] space: The search space the parameters were drawn from.
+    :param JsonObject params: Drawn or inherited values.
+    :return str: A digest that two sets of parameters share exactly when they are one configuration.
+    """
+    return canonical_json_sha256(inheritance_cell(space, params))
+
+
+def space_size(space: Mapping[str, SearchParam]) -> int | None:
+    """Count the configurations of a search space without listing them.
+
+    :param Mapping[str, SearchParam] space: The search space.
+    :return int | None: The count, or ``None`` when a float key has no step.
+    """
+    size = 1
+    for param in space.values():
+        if (values := param.size()) is None:
+            return None
+        size *= values
+    return size
+
+
+def nearest_untried(
+    space: Mapping[str, SearchParam], params: JsonObject, tried: Collection[str]
+) -> JsonObject:
+    """Find the configuration nearest to a repeated one that no draw holds, in the order that varies the last key fastest.
+
+    :param Mapping[str, SearchParam] space: A finite search space.
+    :param JsonObject params: The configuration to start from.
+    :param Collection[str] tried: The :func:`configuration_id` of every drawn configuration.
+    :raises RuntimeError: Every configuration was drawn.
+    :return JsonObject: The configuration.
+    """
+    axes = [(name, space[name], space[name].size() or 1) for name in sorted(space)]
+    total = math.prod(size for _, _, size in axes)
+    start = 0
+    for name, param, size in axes:
+        start = start * size + _value_index(param, params[name])
+    for distance in range(1, total):
+        for index in (start + distance, start - distance):
+            if not 0 <= index < total:
+                continue
+            found: JsonObject = {}
+            for name, param, size in reversed(axes):
+                index, place = divmod(index, size)
+                found[name] = param.value_at(place)
+            if configuration_id(space, found) not in tried:
+                return found
+    raise RuntimeError(f"All {total} configurations of the search space were drawn.")
+
+
+def _value_index(param: SearchParam, value: object) -> int:
+    """Return the place of a drawn value in a finite axis, the inverse of ``value_at``.
+
+    :param SearchParam param: The axis.
+    :param object value: A value it drew, roundoff included.
+    :return int: Its place, from 0.
+    """
+    if isinstance(param, CategoricalParam):
+        return next(place for place, choice in enumerate(param.choices) if choice == value)
+    if param.step is None:
+        return 0
+    assert isinstance(value, int | float)  # A range draws numbers.
+    if isinstance(param, IntParam):
+        return (int(value) - param.low) // param.step
+    return round((value - param.low) / param.step)
 
 
 def space_contains(param: SearchParam, value: object) -> bool:
@@ -217,8 +326,19 @@ def respelled_number(param: SearchParam, value: object) -> int | float | None:
         ]
     else:
         number = int if isinstance(param, IntParam) else float
-        drawn = [number(value)] if param.step is not None and space_contains(param, value) else []
+        listed = param.size() is not None and space_contains(param, value)
+        drawn = [number(value)] if listed else []
     return next((other for other in drawn if type(other) is not type(value)), None)
+
+
+def space_draws(param: SearchParam, value: object) -> bool:
+    """Say whether a search parameter can draw ``value`` with the number type it is written in.
+
+    :param SearchParam param: A searched parameter.
+    :param object value: The value to look for.
+    :return bool: Whether a draw can be ``value`` itself.
+    """
+    return space_contains(param, value) and respelled_number(param, value) is None
 
 
 class Repeats(_Frozen):
@@ -282,22 +402,21 @@ def sampler_warnings(phase: Phase) -> list[str]:
     :return list[str]: One sentence per warning.
     """
     sampler = phase.sampler
-    draws = phase_draws(phase)
     warnings: list[str] = []
-    if not (draws_whole_groups(phase) and phase.search_space):
-        # Only whole repeat groups grow with n_trials; every other bounded phase draws this many.
-        distinct = drawn_cells(phase, retried=0)
-        if distinct is not None and phase.n_trials > distinct:
-            warnings.append(
-                f"phases[{phase.name}].n_trials={phase.n_trials} is above its "
-                f"{plural(distinct, 'distinct trial')}; the extra trials only retry trainers that fail."
-            )
-    if sampler.type == "tpe" and draws and phase.n_trials <= sampler.n_startup_trials:
+    distinct = distinct_trials(phase)
+    if distinct is not None and phase.n_trials > distinct:
+        warnings.append(
+            f"phases[{phase.name}].n_trials={phase.n_trials} is above its "
+            f"{plural(distinct, 'distinct trial')}; the extra trials only retry trainers that fail."
+        )
+    # Where every configuration is tried, the sampler decides only their order.
+    chooses = distinct is None or phase.n_trials < distinct
+    if sampler.type == "tpe" and chooses and phase.n_trials <= sampler.n_startup_trials:
         warnings.append(
             f"phases[{phase.name}]: all {phase.n_trials} tpe trials are random, because "
             f"n_startup_trials is {sampler.n_startup_trials}."
         )
-    if sampler.type in ("tpe", "cmaes") and draws and phase.n_jobs > 1:
+    if sampler.type in ("tpe", "cmaes") and chooses and phase.n_jobs > 1:
         warnings.append(
             f"phases[{phase.name}]: parallel {sampler.type} draws depend on completion order, so "
             "they are not reproducible."
@@ -307,7 +426,7 @@ def sampler_warnings(phase: Phase) -> list[str]:
         repeats is not None
         and phase.search_space
         and phase.n_trials > len(repeats.values)
-        and (phase.sampler.type != "grid" or grid_cardinality(phase) > len(repeats.values))
+        and distinct != len(repeats.values)
         and phase.max_consecutive_failures <= len(repeats.values)
     ):
         count = len(repeats.values)
@@ -380,9 +499,9 @@ def retries_failures(phase: Phase) -> bool:
     """Say whether a raised target can rerun a failed trial of a phase in its directory.
 
     :param Phase phase: The phase.
-    :return bool: ``True`` for a fixed configuration, a grid and seeded random with ``repeats``.
+    :return bool: ``True`` for a phase with a finite number of distinct trials and for seeded random with ``repeats``.
     """
-    return not phase_draws(phase) or phase.sampler.type == "grid" or draws_whole_groups(phase)
+    return distinct_trials(phase) is not None or draws_whole_groups(phase)
 
 
 def conditional_retries(phase: Phase, target: int, remaining: int) -> int:
@@ -398,26 +517,36 @@ def conditional_retries(phase: Phase, target: int, remaining: int) -> int:
     return min(max(0, phase.n_trials - target), remaining)
 
 
+def distinct_trials(phase: Phase) -> int | None:
+    """Count the trials that differ in what they train: a phase's configurations, times its repeat values.
+
+    No draw of such a phase repeats an earlier one, whatever its sampler, so once ``n_trials``
+    covers them all the rest of it only retries failures.
+
+    :param Phase phase: The phase; an empty ``search_space`` is one configuration.
+    :return int | None: The count, or ``None`` when a float key without a step makes it endless.
+    """
+    return space_size(sampler_search_space(phase.search_space, phase.repeats))
+
+
 def drawn_cells(phase: Phase, *, retried: int) -> int | None:
     """Return the draws a phase's target makes before the rest of it only retries failed draws.
 
-    An empty ``search_space`` is one configuration, drawn once or once per repeat value. A grid
-    draws its cells. Seeded random with ``repeats`` draws the whole repeat groups that
-    ``n_trials`` buys beyond the retries its study already spent, none when a lowered target
-    leaves no room past them, so a remainder never starts a partial group.
+    A phase draws its :func:`distinct_trials`. Seeded random with ``repeats`` draws of them only
+    the whole repeat groups that ``n_trials`` buys beyond the retries its study already spent,
+    none when a lowered target leaves no room past them, so a remainder never starts a partial
+    group.
 
     :param Phase phase: Phase whose target is split into draws and retries.
     :param int retried: Attempts beyond the first at their draw position, finished or still owed.
     :return int | None: The draws, or ``None`` when every slot of the target draws.
     """
-    count = 1 if phase.repeats is None else len(phase.repeats.values)
-    if not phase.search_space:
-        return count
-    if phase.sampler.type == "grid":
-        return grid_cardinality(phase)
-    if not draws_whole_groups(phase):
-        return None
-    return max(0, phase.n_trials - retried) // count * count
+    distinct = distinct_trials(phase)
+    if phase.repeats is None or not phase.search_space or not draws_whole_groups(phase):
+        return distinct
+    count = len(phase.repeats.values)
+    groups = max(0, phase.n_trials - retried) // count * count
+    return groups if distinct is None else min(groups, distinct)
 
 
 def retry_target_ceiling(phase: Phase, *, finished: int, settled: int, retried: int) -> int | None:
@@ -435,21 +564,9 @@ def retry_target_ceiling(phase: Phase, *, finished: int, settled: int, retried: 
     if cells is None:
         return None
     unsettled = max(0, cells - settled)
-    if phase.repeats is not None and draws_whole_groups(phase) and phase.search_space:
+    if phase.repeats is not None and cells != distinct_trials(phase):
         return min(finished + unsettled, retried + cells + len(phase.repeats.values) - 1)
     return finished + unsettled
-
-
-def grid_cardinality(phase: Phase) -> int:
-    """Return the validated grid size, including its repeat axis.
-
-    :param Phase phase: Phase whose grid can be enumerated.
-    :return int: Number of cells in the grid.
-    """
-    grid = grid_search_space(
-        sampler_search_space(phase.search_space, phase.repeats), phase_name=phase.name
-    )
-    return math.prod(len(values) for values in grid.values())
 
 
 def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
@@ -500,7 +617,8 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
                 f"phases[{name}].sampler.type cmaes needs the cmaes package: pip install cmaes"
             ) from exc
     if sampler.type == "grid" and phase_draws(phase):
-        cardinality = grid_cardinality(phase)
+        grid = grid_search_space(sampler_search_space(phase.search_space, repeats), phase_name=name)
+        cardinality = math.prod(len(values) for values in grid.values())
         if not phase.allow_partial_grid and phase.n_trials < cardinality:
             if repeats is None:
                 tail = ", and allow_partial_grid is false"

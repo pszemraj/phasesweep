@@ -75,7 +75,7 @@ def _lay_out(
 
 
 def rerun_clause(reruns: int) -> str:
-    """Say how many of a phase's trials rerun an interrupted trial or retry a failed grid cell.
+    """Say how many of a phase's trials rerun an interrupted trial or retry a failed one.
 
     :param int reruns: Reruns among the trials to run, at least one.
     :return str: ``1 of them a rerun``, or ``3 of them reruns``.
@@ -238,7 +238,7 @@ def phase_start(
     :param int finished: Trials the phase trained that count toward its target already, none of
         them taken.
     :param int remaining: Trials still needed to reach ``phase.n_trials``, none of them taken.
-    :param int reruns: Reruns among those, for interrupted trials and retried grid cells.
+    :param int reruns: Reruns among those, for interrupted trials and retried failures.
     :param Mapping[str, int] | None taken: Trials a parent's winner filled without training,
         by the phase that trained them, defaults to none.
     :return ProgressLine: The block to log.

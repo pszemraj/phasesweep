@@ -43,6 +43,7 @@ from phasesweep.config.search import (
     SearchParam,
     _placeholder_values_for,
     _validate_sampler_search_space,
+    distinct_trials,
     exponent_spelling,
     phase_draws,
     respelled_number,
@@ -324,7 +325,7 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             where = f"phases[{phase.name}].search_space.{key}"
             contained = space_contains(phase.search_space[key], value)
             drawn = respelled_number(phase.search_space[key], value)
-            if drawn is not None and (phase.sampler.type == "grid" or not contained):
+            if drawn is not None and (distinct_trials(phase) is not None or not contained):
                 yield (
                     f"{where} draws {drawn} where its inherited phases run at {value}, so that "
                     "value trains again."

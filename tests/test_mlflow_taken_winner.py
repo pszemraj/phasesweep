@@ -265,17 +265,18 @@ def test_a_reading_resolves_the_taken_row_to_the_parents_attempt(
 def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The parent alone is published, then another trial of its configuration scores better and a stop right after the child takes it leaves that publication ending before the trial. A run from the child publishes the parent's earlier winner beside the child's newer one, whose run gets the child's winner artifact and the winner tag and keeps its own trial number."""
+    """The parent alone is published, then its other depth, which the child fixes, scores better and a stop right after the child takes that trial leaves the publication ending before it. A run from the child publishes the parent's earlier winner beside the child's newer one, whose run gets the child's winner artifact and the winner tag and keeps its own trial number."""
     chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
     config = chain.model_dump(mode="json", exclude_unset=True)
-    parent = config["phases"][0]
+    parent, child = config["phases"]
     parent |= {
         "n_trials": 1,
-        "sampler": {"type": "random", "seed": 0},
-        "search_space": {"model.depth": {"type": "categorical", "choices": [2]}},
+        "allow_partial_grid": True,
+        "search_space": {"model.depth": {"type": "categorical", "choices": [2, 3]}},
     }
     earlier, first = _published(Experiment.model_validate({**config, "phases": [parent]}))
     parent["n_trials"] = 2
+    child["fixed_overrides"] = {"model.depth": 5 - earlier["depth"].params["model.depth"]}
     experiment = Experiment.model_validate(config)
     respond, adopt = session.request_operation, phase_ops.adopt_kept_attempts
 
@@ -440,21 +441,21 @@ def _objectives(uploads: list[JsonObject], attempt_id: str | None) -> list[float
 def test_a_parents_later_gate_never_fails_the_run_its_child_still_selects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Both parent trials run one configuration, so a gate that rejects the parent's winner leaves the child's study, and its winner, as they were. The run keeps the objective and the winner tag, and the parent's new winner gets the tag too."""
+    """The parent has one configuration, so when a gate rejects its winner, the retry a raised target buys leaves the child's study, and its winner, as they were. The run keeps the objective and the winner tag, and the parent's new winner gets the tag too."""
     chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
     config = chain.model_dump(mode="json", exclude_unset=True)
+    reports = tmp_path / "reports"
+    config["trial_command"] = (
+        f"if [ -e {reports} ]; then touch {{trial_dir}}/report.txt; fi; {config['trial_command']}"
+    )
     parent = config["phases"][0]
-    parent |= {
-        "sampler": {"type": "random", "seed": 0},
-        "search_space": {"model.depth": {"type": "categorical", "choices": [2]}},
-    }
+    parent["search_space"] = {"model.depth": {"type": "categorical", "choices": [2]}}
     earlier, _ = _published(Experiment.model_validate(config))
     taken = earlier["depth"].attempt_id
     assert taken == earlier["rate"].attempt_id
     parent["gates"] = [*parent.get("gates", []), {"type": "required_file", "path": "report.txt"}]
-    for trained in _experiment_dir(chain).glob("depth/trial_*"):
-        if str(taken) not in trained.name:
-            (trained / "report.txt").touch()
+    parent["n_trials"] += 1
+    reports.touch()
     experiment = Experiment.model_validate(config)
 
     winners, generation = _published(experiment)

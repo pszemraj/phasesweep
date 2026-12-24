@@ -21,8 +21,9 @@ import optuna
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
+    configuration_id,
+    distinct_trials,
     draws_whole_groups,
-    grid_cardinality,
     phase_draws,
     sampler_search_space,
 )
@@ -67,6 +68,7 @@ from phasesweep.engine.fingerprints import (
     spelled_today,
     study_recorded_root,
 )
+from phasesweep.engine.grid_order import recorded_search_space
 from phasesweep.engine.inherited_measurement import PER_TRIAL_STAND_INS
 from phasesweep.engine.launch_environment import (
     _environment_difference,
@@ -79,7 +81,6 @@ from phasesweep.engine.optuna import (
     _draw_positions,
     _held_retries,
     _measured_trial_count,
-    _PositionGridSampler,
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_count_state,
@@ -206,7 +207,7 @@ def adoption_identity(
 
     A seeded draw depends on the search-space history at its position, so the empty study takes
     the identity of the newest study holding trials under the same inherited values, or under
-    others that gave the trainer the same input (:func:`_trained_alike`). A whole grid
+    others that gave the trainer the same input (:func:`_trained_alike`). A search drawn whole
     that gained the configuration it inherits after its first draws starts over with that
     configuration, so the parent's winner fills it: every cell is drawn in either order, and a
     kept attempt fills its cell wherever that is.
@@ -256,9 +257,9 @@ def adoption_identity(
             continue
         chosen = verdict.record or candidate
         first, last = chosen["search_spaces"][0], chosen["search_spaces"][-1]
-        if last["start"] not in (None, first["start"]) and phase.n_trials >= grid_cardinality(
-            phase
-        ):
+        cells = distinct_trials(phase)
+        whole = cells is not None and phase.n_trials >= cells
+        if whole and last["start"] not in (None, first["start"]):
             chosen["search_spaces"] = [{**last, "first_position": 0}]
         return chosen
     if refusal is not None:
@@ -274,7 +275,8 @@ class _Candidate(NamedTuple):
     position: int
     #: Whether it finished with a success or failure; otherwise it was interrupted.
     terminal: bool
-    #: Physical opener of an adaptive draw, shared by its reruns.
+    #: What makes two attempts one draw: the configuration in a finite search space, else the
+    #: physical opener of an adaptive draw, shared by its reruns, or ``None`` for a random one.
     draw: str | None
     #: The study and row recording its result under the current extraction, or ``None``.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
@@ -291,19 +293,19 @@ class _Candidate(NamedTuple):
         """Return the row whose result a slot takes when the attempt is not read again."""
         return self.owner.trial if self.recorded is None else self.recorded[1]
 
-    def fills_draw(self, phase: Phase, params: Mapping[str, object], at: int) -> bool:
-        """Say whether the attempt stands for a grid or random draw.
+    def fills_draw(self, phase: Phase, params: JsonObject, at: int) -> bool:
+        """Say whether the attempt stands for a draw made without it.
 
-        A random draw belongs to its position, so an attempt drawn at another one never stands for it.
+        A random draw from an endless search space belongs to its position, so an attempt drawn at another one never stands for it. A finite one holds each configuration once, wherever it is drawn.
 
         :param Phase phase: The phase whose sampler makes the draw.
-        :param Mapping[str, object] params: The draw's parameters.
+        :param JsonObject params: The draw's parameters.
         :param int at: The draw's position.
         :return bool: Whether it trained these parameters as this draw.
         """
-        positioned = phase.sampler.type == "random" and phase_draws(phase)
-        return (not positioned or self.position == at) and _same_value(
-            self.owner.trial.params, params
+        return (self.draw is not None or self.position == at) and (
+            configuration_id(phase.search_space, self.owner.trial.params)
+            == configuration_id(phase.search_space, params)
         )
 
     @property
@@ -602,6 +604,7 @@ def kept_attempts(
         attempts and the mapping from attempt IDs to physical draws for adaptive samplers.
     """
     present = {trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in study.get_trials(deepcopy=False)}
+    finite = distinct_trials(phase) is not None
     lent = []
     if lending is not None:
         lent = [
@@ -609,7 +612,7 @@ def kept_attempts(
                 ProducingAttempt(lending.study, member, {}),
                 -1,
                 True,
-                None,
+                configuration_id(phase.search_space, member.params),
                 (lending.study, member),
                 (),
                 lent=True,
@@ -657,9 +660,10 @@ def kept_attempts(
                 measurements.setdefault(attempt_id, []).append(
                     GateMeasurement(trial, gates, original)
                 )
-    # An adaptive draw is identified by the earliest physical attempt along its rerun chain.
+    # Where a value can be drawn twice, an adaptive draw is identified by the earliest physical
+    # attempt along its rerun chain.
     draws: dict[str, str] = {}
-    if _adaptive(phase):
+    if _adaptive(phase) and not finite:
         for attempt_id, owner in owners.items():
             chain = _rerun_chain(owner.rows, owner.trial, attempts=owners)
             identities = [trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in chain]
@@ -692,7 +696,11 @@ def kept_attempts(
                 owner,
                 positions[name][owner.trial.number],
                 outcome.outcome != "interrupted",
-                draws.get(attempt_id),
+                (
+                    configuration_id(phase.search_space, owner.trial.params)
+                    if finite
+                    else draws.get(attempt_id)
+                ),
                 kept,
                 measurements.get(attempt_id, ()),
                 readings=[each for each in read if same_extraction(each, current)] or read,
@@ -758,8 +766,8 @@ def next_slot(
     """Return the trial a run of the study allocates next: the one budget rule.
 
     A queued rerun runs first, then the reruns :func:`_scheduled_reruns` owes, then a new draw,
-    and every slot spends one trial of the target. A grid's queued retries wait for its undrawn
-    cells (:func:`_held_retries`). A study an accepted partial result ends
+    and every slot spends one trial of the target. Queued retries wait for the undrawn cells of
+    a finite search space (:func:`_held_retries`). A study an accepted partial result ends
     (:func:`phasesweep.engine.selection.accepted_partial`) allocates nothing.
 
     :param optuna.Study study: A live study or an in-memory copy of one.
@@ -983,7 +991,7 @@ def _by_fit(
 
     One of the same physical draw goes first, then one that trained at the slot's position, so an attempt that fits several draws leaves each to the attempt made for it. The oldest goes first among equals.
 
-    Before all that, a grid cell or fixed configuration takes an attempt whose trainer finished, one with a score first, and the phase's own before one its parent lends, so neither a crash nor a NaN holds the slot of the retry that replaced it or of the parent's result. A random draw's retry is placed after it instead (:func:`walk`), since the crash spends a trial its groups are sized by.
+    Before all that, a draw from a finite search space takes an attempt whose trainer finished, one with a score first, and the phase's own before one its parent lends, so neither a crash nor a NaN holds the slot of the retry that replaced it or of the parent's result. Under seeded random with ``repeats`` a retry is placed after the crash instead (:func:`walk`), since the crash spends a trial the groups are sized by.
 
     :param Iterable[_Candidate] candidates: Kept attempts that can fill the slot, oldest first.
     :param int at: The slot's draw position.
@@ -1053,20 +1061,26 @@ def walk(
     :return Iterator[Adopt | Launch]: The slots in allocation order.
     """
     adaptive = _adaptive(phase)
-    held = {
-        draws[attempt_id]
-        for row in mirror.get_trials(deepcopy=False)
-        if isinstance(attempt_id := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
-        and attempt_id in draws
-    }
-    positioned = phase.sampler.type == "random" and phase_draws(phase)
-    by_result = phase.sampler.type == "grid" or not phase_draws(phase)
+    finite = distinct_trials(phase) is not None
+    by_result = finite and not draws_whole_groups(phase)
+    rows = mirror.get_trials(deepcopy=False)
+    held = (
+        {configuration_id(phase.search_space, row.params) for row in rows}
+        if finite
+        else {
+            draws[attempt_id]
+            for row in rows
+            if isinstance(attempt_id := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
+            and attempt_id in draws
+        }
+    )
     cells = None
-    if phase.sampler.type == "grid" and phase_draws(phase):
-        sampler = mirror.sampler
-        assert isinstance(sampler, _PositionGridSampler)
-        assert _recorded_identity(mirror) is not None
-        cells = len(sampler.cell_order(mirror))
+    if phase_draws(phase) and not adaptive:
+        # The draws a projection asks for are those of the recorded space, which a refused config leaves unchanged.
+        record = _recorded_identity(mirror)
+        assert record is not None
+        space = recorded_search_space(record["search_spaces"][-1]["search_space"])
+        cells = distinct_trials(phase.model_copy(update={"search_space": space}))
     launching: set[int] = set()
     while pool:
         trials = mirror.get_trials(deepcopy=False)
@@ -1123,7 +1137,11 @@ def walk(
             if cells is not None and at >= cells:
                 return
             if adaptive:
-                fits = [candidate for candidate in candidates if candidate.draw not in held][:1]
+                fresh = [candidate for candidate in candidates if candidate.draw not in held]
+                fits = fresh[:1]
+                if finite:
+                    alike = (kept for kept in fresh if kept.draw == fresh[0].draw)
+                    fits = _by_fit(alike, at, by_result=by_result)
             else:
                 # A queued retry can already be counted in launching or be deferred until after
                 # a partial replay.
@@ -1147,7 +1165,7 @@ def walk(
             if (
                 not through_launches
                 or (slot.rerun is None and adaptive)
-                or (positioned and all(candidate.position <= at for candidate in pool))
+                or all(kept.draw is None and kept.position <= at for kept in pool)
             ):
                 return
             if slot.waiting is not None:
@@ -1945,8 +1963,8 @@ def launch_batch(
     """Bound launches before the next slot a kept attempt or a parent's result could fill.
 
     Launches stop at that slot so adoption runs again; with none, the whole remaining target
-    launches. A grid with undrawn cells also stops after its queued reruns and those cells, since
-    failed-cell retries are queued only after the last cell is drawn.
+    launches. A phase with undrawn cells also stops after its queued reruns and those cells, since
+    retries are queued only after the last cell is drawn.
 
     :param Experiment experiment: Current config.
     :param Phase phase: Phase whose target applies.

@@ -101,7 +101,7 @@ phases:
     n_trials: 2
     sampler: {{type: random, seed: 0}}
     search_space:
-      model.n_layers: {{type: categorical, choices: [6, 8]}}
+      model.n_layers: {{type: categorical, choices: [6, 8, 10]}}
 """
 
 
@@ -630,7 +630,7 @@ def test_mcp_reads_a_run_whose_project_moved_with_its_catalog_entry(
 
     assert moved.latest_run("srv")["run"]["run_id"] == run_id
     result = moved.winners(run_id)
-    assert result["phases"][0]["params"]["model.n_layers"] in (6, 8)
+    assert result["phases"][0]["params"]["model.n_layers"] in (6, 8, 10)
     assert result["published_config_matches_current"] is True
 
 

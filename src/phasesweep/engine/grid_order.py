@@ -19,9 +19,11 @@ from phasesweep.config.models import Phase
 from phasesweep.config.search import (
     Repeats,
     SearchParam,
+    distinct_trials,
     grid_search_space,
     inheritance_cell,
     sampler_search_space,
+    space_draws,
 )
 from phasesweep.engine.state import SearchSpaceEntry
 from phasesweep.runtime.json import JsonObject
@@ -75,19 +77,18 @@ def _grid_cells(space: JsonObject, repeats: Repeats | None, phase_name: str) -> 
     return list(itertools.product(*(axes[name] for name in grid_axis_names(list(space), repeats))))
 
 
-def grid_start(phase: Phase, baselines: JsonObject) -> JsonObject | None:
-    """Find the configuration of a phase's grid that it inherits, which the grid draws first.
+def inherited_start(phase: Phase, baselines: JsonObject) -> JsonObject | None:
+    """Find the configuration a phase inherits, which it draws first when its search space is finite and holds it.
 
     :param Phase phase: The phase.
     :param JsonObject baselines: The values its parents ran at, by searched key.
-    :return JsonObject | None: The configuration, or ``None`` without a grid that holds every baseline.
+    :return JsonObject | None: The configuration, or ``None`` when the phase has none to draw first.
     """
-    if phase.sampler.type != "grid" or not baselines:
+    if distinct_trials(phase) is None or not baselines:
         return None
-    start = inheritance_cell(phase, baselines)
+    start = inheritance_cell(phase.search_space, baselines)
     held = all(
-        key in start and _json_text(start[key]) in map(_json_text, values)
-        for key, values in grid_search_space(phase.search_space, phase_name=phase.name).items()
+        key in start and space_draws(param, start[key]) for key, param in phase.search_space.items()
     )
     return start if held else None
 
@@ -137,7 +138,7 @@ def grid_cell_order(
 
     Each later space keeps the first ``first_position`` cells and appends a seeded shuffle of
     its grid's other configurations, each followed by its repeat values in configured order. The
-    configuration the phase inherits (:func:`grid_start`) comes first among those a space adds.
+    configuration the phase inherits (:func:`inherited_start`) comes first among those a space adds.
 
     :param Sequence[SearchSpaceEntry] search_spaces: The study's search-space history.
     :param int | None seed: The phase's ``sampler.seed``; None shuffles the first space as

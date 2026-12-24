@@ -11,7 +11,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
-from phasesweep.config.search import IntParam, Repeats, Sampler
+from phasesweep.config.search import FloatParam, IntParam, Repeats, Sampler, SearchParam
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -583,19 +583,21 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("sampler", "high", "advice"),
+    ("x", "advice"),
     [
         (
-            Sampler(type="random", seed=0),
-            10,
+            FloatParam(type="float", low=0.0, high=10.0),
             "more trials run once phases[p].n_trials is at least 3.",
         ),
-        (Sampler(type="grid"), 1, "phases[p].n_trials=4 then runs every missing result."),
+        (
+            IntParam(type="int", low=0, high=1),
+            "phases[p].n_trials=4 then runs every missing result.",
+        ),
     ],
-    ids=["random", "grid"],
+    ids=["endless", "finite"],
 )
 def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
-    tmp_path: Path, sampler: Sampler, high: int, advice: str
+    tmp_path: Path, x: SearchParam, advice: str
 ) -> None:
     """Each trial records the timeout that ended it, and the text says to raise the timeout before the target it names. Both raised, the study continues with its trials kept."""
     release = tmp_path / "release"
@@ -621,8 +623,8 @@ def test_a_raised_per_trial_timeout_continues_a_study_its_timeouts_stopped(
             n_trials=n_trials,
             max_consecutive_failures=2,
             timeout_seconds_per_trial=timeout,
-            sampler=sampler,
-            search_space={"x": IntParam(type="int", low=0, high=high)},
+            sampler=Sampler(type="random", seed=0),
+            search_space={"x": x},
         )
 
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(2, 0.5)])

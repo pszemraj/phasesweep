@@ -38,7 +38,10 @@ def test_preview_renders_config_warnings(
                 n_jobs=2,
                 fixed_overrides={"out": "{trial_dir}/out"},
                 sampler={"type": "tpe", "seed": 0},
-                search_space={"lr": {"type": "categorical", "choices": ["1e-4", "1e-3"]}},
+                search_space={
+                    "lr": {"type": "categorical", "choices": ["1e-4", "1e-3"]},
+                    "width": {"type": "int", "low": 1, "high": 8},
+                },
             )
         ],
     )

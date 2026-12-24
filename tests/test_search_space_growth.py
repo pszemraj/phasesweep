@@ -228,6 +228,26 @@ def test_grown_grid_runs_exactly_the_added_cells(
     assert winners["p"].params["lr"] == 1e-5
 
 
+@pytest.mark.integration
+def test_a_widened_range_trains_each_added_value_once(tmp_path: Path) -> None:
+    """A default-sampler search over an int range that gains four values keeps its six trials and trains only the four."""
+    trainer, calls = _trainer(tmp_path)
+
+    def sweep(high: int) -> Experiment:
+        param = IntParam(type="int", low=1, high=high)
+        sampler = Sampler(type="tpe", seed=0)
+        return _experiment(
+            tmp_path, trainer, _phase([], n_trials=high, sampler=sampler, param=param)
+        )
+
+    run_experiment(sweep(6))
+    assert sorted(_calls(calls)) == [1, 2, 3, 4, 5, 6]
+
+    run_experiment(sweep(10))
+
+    assert sorted(_calls(calls)[6:]) == [7, 8, 9, 10]
+
+
 def _gated_phase(values: list[float]) -> Phase:
     """Build the grid phase over ``optimizer.lr``, the override the gated trainer accepts.
 

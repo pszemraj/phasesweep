@@ -235,7 +235,7 @@ def test_a_group_short_of_its_crashed_member_names_the_target_that_retries_it(
     add_synthetic_trial(study, params={"x": 1, "seed": 2})
 
     with pytest.raises(NoFeasibleTrialError) as refused:
-        select_winner(study, _repeats(experiment), phase_name="p")
+        select_winner(study, _repeats(experiment, sampler="random"), phase_name="p")
 
     assert str(refused.value) == (
         "Phase 'p' has no winner: no repeat group is complete; each needs all 3 trials inside the "
@@ -252,4 +252,4 @@ def test_a_crashed_group_beside_an_infeasible_one_is_offered_its_retry(tmp_path:
     add_synthetic_trial(study, params={"x": 2, "seed": 2})
 
     with pytest.raises(NoFeasibleTrialError, match=r"n_trials is at least 7\.$"):
-        select_winner(study, _repeats(experiment), phase_name="p")
+        select_winner(study, _repeats(experiment, sampler="random"), phase_name="p")
