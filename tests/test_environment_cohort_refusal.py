@@ -359,11 +359,12 @@ def test_a_finished_trainer_whose_result_was_refused_holds_the_study_to_its_envi
     assert (winners["p"].trial_number, winners["p"].metric) == (0, 1)
 
 
-def test_a_corrected_value_continues_a_phase_that_never_retries_its_failures(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("sampler", ["tpe", "grid"])
+def test_a_corrected_value_continues_a_phase_whose_trainers_failed_under_a_wrong_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sampler: str
 ) -> None:
-    """Every trial fails under a wrong ``DATASET``. A seeded random phase only draws new trials after that, each in its own directory, so it goes on under the corrected value."""
-    trainer, _launches = write_launching_trainer(
+    """Two of three values fail under a wrong ``DATASET``. Under the corrected one the third trains, and a target raised past the values then retries the two, although a result now holds the study to the corrected value."""
+    trainer, launches = write_launching_trainer(
         tmp_path,
         """
         if os.environ["DATASET"] == "wrong":
@@ -371,27 +372,36 @@ def test_a_corrected_value_continues_a_phase_that_never_retries_its_failures(
         out.write_text(json.dumps({"loss": 1}))
         """,
     )
-    drawn: dict[str, object] = {
-        "sampler": {"type": "random", "seed": 0},
-        "search_space": {"x": {"type": "float", "low": 0, "high": 1}},
-    }
 
     def experiment(n_trials: int) -> Experiment:
-        return _one_cell(tmp_path, trainer, n_trials, **drawn)
+        return _one_cell(
+            tmp_path,
+            trainer,
+            n_trials,
+            sampler={"type": sampler, "seed": 0},
+            search_space={"x": {"type": "categorical", "choices": [1, 2, 3]}},
+            allow_partial_grid=sampler == "grid" and n_trials < 3,
+        )
 
     monkeypatch.setenv("PATH", _REAL_PATH)
     monkeypatch.setenv("DATASET", "wrong")
     with pytest.raises(PhaseSweepError, match="has no winner"):
-        run_experiment(experiment(1))
+        run_experiment(experiment(2))
     monkeypatch.setenv("DATASET", "right")
 
-    assert run_experiment(experiment(2))["p"].trial_number == 1
+    for n_trials in (3, 5):
+        run_experiment(experiment(n_trials))
+        assert count_launches(launches) == n_trials
+
+    measured = [trial for trial in phase_trials(experiment(5), "p") if trial.value is not None]
+    assert sorted(trial.params["x"] for trial in measured) == [1, 2, 3]
 
 
+@pytest.mark.parametrize("dataset", ["a", "b"])
 def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dataset: str
 ) -> None:
-    """A trial trains on ``DATASET=a``, saves a checkpoint and dies on a variable the config does not list. From a shell with another ``DATASET`` the retry is refused before it launches, naming only the variable that changed. Under ``a``, with the missed variable now listed, it launches at step 0 in a directory of its own, since the checkpoint trained without that variable."""
+    """A trial trains on ``DATASET=a``, saves a checkpoint and dies on a variable the config does not list. With that variable listed, the retry launches at step 0 in a directory of its own, under the same ``DATASET`` or another, since the checkpoint trained without the variable."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -415,13 +425,8 @@ def test_a_failed_trials_checkpoint_never_continues_in_another_environment(
     monkeypatch.setenv("DATASET", "a")
     with pytest.raises(PhaseSweepError, match="has no winner"):
         run_experiment(_one_cell(tmp_path, trainer, 1))
-    monkeypatch.setenv("DATASET", "b")
+    monkeypatch.setenv("DATASET", dataset)
 
-    with pytest.raises(StudyFingerprintMismatchError, match='DATASET "a" -> "b"') as refused:
-        run_experiment(listed(2))
-
-    assert "LATE_SCALE" not in str(refused.value)
-    monkeypatch.setenv("DATASET", "a")
     winner = run_experiment(listed(2))["p"]
     first, retry = phase_trials(listed(2), "p")
     assert (winner.trial_number, winner.metric) == (1, 0.5)
@@ -567,17 +572,17 @@ def test_a_skipped_winner_is_compared_through_its_trial_recorded_environment(
     assert 'HF_HOME "/data/hf-cache" -> "/data/other-hf"' in caplog.text
 
 
-def test_a_failed_trial_whose_retry_ran_holds_no_later_launch(
+def test_a_killed_trial_whose_retry_ran_holds_no_later_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A first run fails under a tracked ``DATASET``, the variable moves to passthrough and the retry finishes. The failed trial has no checkpoint left to continue, so the config can drop the name altogether and train another value."""
+    """A trainer is killed under a tracked ``DATASET``, the variable moves to passthrough and the retry finishes. The killed trial has no checkpoint left to continue, so the config can drop the name altogether and train another value."""
     fail = tmp_path / "fail"
     fail.touch()
     trainer, launches = write_launching_trainer(
         tmp_path,
         f"""
         if Path({str(fail)!r}).exists():
-            raise SystemExit(1)
+            os.kill(os.getpid(), 9)
         out.write_text(json.dumps({{"loss": 1}}))
         """,
     )

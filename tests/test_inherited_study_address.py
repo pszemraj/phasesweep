@@ -363,8 +363,11 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
 def test_a_refused_shell_leaves_the_study_as_the_shell_it_names_can_finish_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The last phase finished a cell under one ``DATA_TAG``, and after a phase was inserted another cell crashed under a second one. A run over both cells from the first shell is refused without touching any study, and the shell its message names trains what is missing and publishes that environment's results only."""
+    """The last phase finished a cell under one ``DATA_TAG``, and after a phase was inserted another cell's trainer was killed under a second one, so its retry continues what it trained there. A run over both cells from the first shell is refused without touching any study, and the shell its message names trains what is missing and publishes that environment's results only."""
     trainer, _ = _sum_trainer(tmp_path)
+    trainer.write_text(
+        trainer.read_text().replace("raise SystemExit(3)", "os.kill(os.getpid(), 9)")
+    )
 
     def chain(middle: bool, ys: tuple[int, ...], n_trials: int) -> Experiment:
         spec = _chain(tmp_path, trainer, middle=middle, ys=ys, sampler="grid")
