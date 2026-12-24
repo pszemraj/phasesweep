@@ -325,9 +325,11 @@ def _addressed_study(
         experiment, phase, inherited, study, siblings, study_name=name, lending=lending
     )
     if draws_adaptively(phase):
-        # The search asks for the rest of these only if its results lead it there.
-        waiting = sum(not each.unasked for each in lending.attempts)
-        open_takes += max(0, waiting - (0 if plan is None else sum(plan.taken.values())))
+        # The search asks for the rest of these only if its results lead it there. What it takes
+        # without asking fills none of them.
+        unasked = sum(each.unasked for each in lending.attempts)
+        asked = 0 if plan is None else max(0, sum(plan.taken.values()) - unasked)
+        open_takes += max(0, len(lending.attempts) - unasked - asked)
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if not trials and not adopts:
         earlier = [other for other in siblings if other.study_name != name]

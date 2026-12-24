@@ -69,6 +69,12 @@ def _drawn(sampler: str, high: float, n_trials: int) -> JsonObject:
     }
 
 
+def _part(high: int, n_trials: int, **fields: JsonValue) -> JsonObject:
+    """Search ``n_trials`` of the integers from 1 to ``high`` with a seeded TPE."""
+    space: JsonObject = {"x": {"type": "int", "low": 1, "high": high}}
+    return {**_drawn("tpe", 0.0, n_trials), "name": "q", "search_space": space, **fields}
+
+
 def _p(*choices: JsonValue, **fields: JsonValue) -> JsonObject:
     """The first phase, which searches ``x`` and selects 2 of 1, 2 and 4."""
     return _grid("p", "x", *(choices or (1, 2, 4)), **fields)
@@ -327,6 +333,31 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
                 id=f"{sampler}-phase-renamed-and-range-widened",
             )
             for sampler in ("random", "tpe")
+        ),
+        pytest.param(
+            [
+                Step([_drawn("tpe", 4.0, 3)], 3),
+                Step([_drawn("tpe", 6.0, 5)], 2),
+                Step([{**_drawn("tpe", 6.0, 5), "name": "coarse"}, _drawn("tpe", 5.0, 3)], 0),
+            ],
+            id="widened-range-renamed-and-a-narrower-one-under-its-name",
+        ),
+        pytest.param(
+            [
+                Step(
+                    [_p(1, 2, 3, 4, 5, 6), _part(8, 5, n_jobs=2, allow_no_gpu_isolation=True)],
+                    6 + 1,
+                    open=True,
+                )
+            ],
+            id="part-of-a-search-two-at-a-time",
+        ),
+        pytest.param(
+            [
+                Step([_p(1, 2, 3), _grid("kept", "x", 4, 5)], 3 + 2),
+                Step([_grid("kept", "x", 4, 5), _part(7, 6)], 1, open=True),
+            ],
+            id="part-of-a-search-over-a-removed-phase-and-a-kept-one",
         ),
         *(
             pytest.param(

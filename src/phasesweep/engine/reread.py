@@ -1788,7 +1788,15 @@ def launch_batch(
             launches += 1
         else:
             return min(max(1, launches), remaining)
-    if draws_adaptively(phase) and any(not kept.unasked for kept in pool):
-        # Which draw reaches one of them depends on the results of these launches.
-        return min(max(launches, phase.n_jobs), remaining)
-    return remaining
+    if not draws_adaptively(phase) or all(kept.unasked for kept in pool):
+        return remaining
+    # The draws that start together see each other running, and which ones follow depends on their
+    # results. One that a kept attempt or another phase's result fills waits for the next batch.
+    mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
+    held = {kept.draw for kept in pool}
+    for launches in range(min(phase.n_jobs, remaining)):
+        trial = mirror.ask()
+        _suggest_all(trial, phase)
+        if configuration_id(phase.search_space, trial.params) in held:
+            return max(1, launches)
+    return min(phase.n_jobs, remaining)
