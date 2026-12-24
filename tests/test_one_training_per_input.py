@@ -555,13 +555,24 @@ def test_a_raise_that_was_interrupted_goes_on_after_an_edit(
 
 
 @pytest.mark.integration
-def test_a_raise_with_a_corrected_metric_reads_the_retries_of_a_fixed_script(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "corrected",
+    [
+        pytest.param(_p(1, 2, n_trials=4), id="same-target"),
+        pytest.param(_p(1, 2, n_trials=5), id="raised-again"),
+        pytest.param(_grid("q", "x", 1, 2), id="phase-renamed"),
+    ],
+)
+@pytest.mark.parametrize(
+    "written", [pytest.param("", id="no-loss"), pytest.param('"loss": -9, ', id="wrong-loss")]
+)
+def test_a_corrected_metric_reads_the_retries_of_a_fixed_script(
+    tmp_path: Path, written: str, corrected: JsonObject
 ) -> None:
-    """A script that wrote no loss is fixed and a raise trains its values again, all under a misspelled metric key. Correcting the key together with a further raise reads those retries instead of training the values a third time."""
+    """A script that wrote no loss or a wrong one is fixed and a raise trains its values again, all under a misspelled metric key. Correcting the key, with or without a further raise or under a new phase name, reads those retries, neither the first script's output nor the output of a third training."""
     trainer = _trainer(tmp_path)
     script = trainer.read_text(encoding="utf-8")
-    trainer.write_text(script.replace('"loss": loss, ', ""), encoding="utf-8")
+    trainer.write_text(script.replace('"loss": loss, ', written), encoding="utf-8")
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(_experiment(tmp_path, Step([_p(1, 2)], 2, key="los")))
     trainer.write_text(script, encoding="utf-8")
@@ -569,9 +580,10 @@ def test_a_raise_with_a_corrected_metric_reads_the_retries_of_a_fixed_script(
         run_experiment(_experiment(tmp_path, Step([_p(1, 2, n_trials=4)], 2, key="los")))
     assert len(_launched(tmp_path)) == 4
 
-    winner = run_experiment(_experiment(tmp_path, Step([_p(1, 2, n_trials=5)], 0)))["p"]
+    (winner,) = run_experiment(_experiment(tmp_path, Step([corrected], 0))).values()
 
     assert winner.params == {"x": 2}
+    assert winner.metric == pytest.approx(0.04)
     assert len(_launched(tmp_path)) == 4
 
 

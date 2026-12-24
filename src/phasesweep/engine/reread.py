@@ -997,6 +997,15 @@ def walk(
         # Another phase's result still goes before the phase's own failure.
         in_order = replayed and not any(kept.lent for kept in fits)
         fits = _by_fit(fits, by_result=by_result and not in_order)
+        if by_result and fits and fits[0].measured and not fits[0].lent:
+            # A finished trainer runs again only when a raised ``n_trials`` asks for it, as after a
+            # fix in the script, so its newest result goes first.
+            alike = [
+                kept
+                for kept in fits
+                if kept.measured and not kept.lent and kept.scored == fits[0].scored
+            ]
+            fits = [alike[-1], *(kept for kept in fits if kept is not alike[-1])]
         if not fits:
             if replay is not None:
                 return

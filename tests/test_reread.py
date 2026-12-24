@@ -339,7 +339,7 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
 
 @pytest.mark.integration
 def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path: Path) -> None:
-    """A value whose trainer finished twice under a mistyped key is one trial once the key is corrected, scored from its first attempt, and trains no more."""
+    """A value whose trainer finished twice under a mistyped key is one trial once the key is corrected, scored from its newest attempt, and trains no more."""
     trainer, launches = _counting_trainer(tmp_path)
     phase = _phases()[0]
     target = phase.n_trials + 1
@@ -352,8 +352,9 @@ def test_reread_scores_a_retried_value_once_and_keeps_the_retry_budget(tmp_path:
     run_experiment(corrected)
     trials = addressed_phase_study(corrected).get_trials()
     mistyped = _experiment(tmp_path, trainer, _metric("typo"), phases=[retried])
-    first = addressed_phase_study(mistyped).get_trials()[0]
-    assert trials[0].user_attrs[ATTEMPT_ID_ATTR] == first.user_attrs[ATTEMPT_ID_ATTR]
+    retry = addressed_phase_study(mistyped).get_trials()[-1]
+    assert trials[0].params == retry.params
+    assert trials[0].user_attrs[ATTEMPT_ID_ATTR] == retry.user_attrs[ATTEMPT_ID_ATTR]
     assert {trial.state for trial in trials} == {optuna.trial.TrialState.COMPLETE}
     assert len(trials) == phase.n_trials
 

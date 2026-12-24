@@ -116,7 +116,7 @@ def lend(
     :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param TrainingPool pool: What the experiment trained.
     :param EnvironmentIdentity | None environment: The environment of the phase's own trials, else the one it launches under (:func:`phasesweep.engine.launch_environment.phase_environment`), or ``None`` to leave the comparison to the run.
-    :param Collection[str] first: Attempts to take before another of the same input, which are those the parents' winners stand on, so that a phase starts from the measurement its parent selected; the oldest goes first otherwise.
+    :param Collection[str] first: Attempts to take before another of the same input, which are those the parents' winners stand on, so that a phase starts from the measurement its parent selected; the newest goes first otherwise.
     :return Lending: The attempts, and what a changed variable or the phase's name in the input leaves out.
     """
     payload = _identity_payload(experiment, phase, inherited)
@@ -171,7 +171,15 @@ def lend(
         )
     if not matches:
         return Lending(left_out=left_out)
-    matches.sort(key=lambda match: _attempt_id(match[0].owner.trial) not in first)
+    # A finished trainer runs again only when a raised ``n_trials`` asks for it, so its newest
+    # result goes before the ones it replaced.
+    newest = {attempt.trained.key: attempt for attempt, _, _ in matches}
+    matches.sort(
+        key=lambda match: (
+            _attempt_id(match[0].owner.trial) not in first,
+            match[0] is not newest[match[0].trained.key],
+        )
+    )
     readings = _readings(pool.studies, {_attempt_id(match[0].owner.trial) for match in matches})
     lent = (
         _as_lent(
