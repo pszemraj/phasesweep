@@ -27,8 +27,10 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
+    _inherited_override_payload,
     _verify_recorded_identity,
     phase_study_name,
+    refuse_changed_training,
 )
 from phasesweep.engine.launch_environment import (
     _launch_preflight,
@@ -59,6 +61,7 @@ from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
+    Winner,
     _failure_reason_starts,
     _finished_trials,
     _malformed_record,
@@ -1184,6 +1187,38 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     return [trial.number for trial in study.get_trials(deepcopy=False)[first:]]
 
 
+def _verify_reached_identities(
+    experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
+    *,
+    from_phase: str | None,
+    winners: Mapping[str, Winner],
+) -> list[tuple[Phase, optuna.Study]]:
+    """Check every training identity that does not depend on a result still to come.
+
+    :param Experiment experiment: The requested run.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Recorded studies by phase.
+    :param str | None from_phase: First phase the run executes, if specified.
+    :param Mapping[str, Winner] winners: Already verified skipped winners.
+    :raises StudyFingerprintMismatchError: A phase cannot continue under its new config.
+    :return list[tuple[Phase, optuna.Study]]: Reached phases with an existing addressed study.
+    """
+    reached = []
+    for _, phase in experiment.phases_from(from_phase):
+        if any(parent not in winners for parent in phase.inherits):
+            continue
+        inherited = _inherited_override_payload(phase, winners)
+        found = studies.get(phase.name, ())
+        study = study_named(found, phase_study_name(experiment, phase, inherited))
+        if study is None or not study.get_trials(deepcopy=False):
+            # A search edit can give the phase an empty address beside incompatible training.
+            refuse_changed_training(experiment, phase, inherited, found)
+        if study is not None:
+            _verify_recorded_identity(study, experiment, phase)
+            reached.append((phase, study))
+    return reached
+
+
 def _reached_study_refusals(
     experiment: Experiment,
     checked: Mapping[str, Sequence[optuna.Study]],
@@ -1210,18 +1245,10 @@ def _reached_study_refusals(
     from phasesweep.engine.taking import lend
 
     siblings = checked if siblings is None else siblings
-    reached: list[tuple[Phase, optuna.Study]] = []
-    for _, phase in experiment.phases_from(from_phase):
-        if phase.inherits:
-            continue
-        name = phase_study_name(experiment, phase, {})
-        if (study := study_named(checked.get(phase.name, ()), name)) is not None:
-            reached.append((phase, study))
-    for phase, study in reached:
-        try:
-            _verify_recorded_identity(study, experiment, phase)
-        except StudyFingerprintMismatchError as exc:
-            return [exc]
+    try:
+        reached = _verify_reached_identities(experiment, checked, from_phase=from_phase, winners={})
+    except StudyFingerprintMismatchError as exc:
+        return [exc]
     errors: list[Exception] = []
     for phase, study in reached:
         try:

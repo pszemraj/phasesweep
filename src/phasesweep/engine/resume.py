@@ -47,12 +47,12 @@ from phasesweep.engine.state import (
     Winner,
     WinnerSource,
     _finished_trials,
-    _recorded_identity,
 )
 from phasesweep.engine.study_policy import (
     _PhasePolicyState,
     _standing_abort,
     _validate_trial_target,
+    _verify_reached_identities,
 )
 from phasesweep.errors import OperatorAction
 from phasesweep.runtime.json import JsonObject, json_map
@@ -351,17 +351,13 @@ def _preflight_resume(
     run_deadline: float | None,
     studies: Mapping[str, Sequence[optuna.Study]],
 ) -> dict[str, Winner]:
-    """Verify the skipped winners (:func:`_preflight_skipped_winners`) and the first reached study before any phase runs.
+    """Check skipped winners and the studies they address without writing the ledger.
 
-    :param Experiment experiment: Parsed experiment whose first reached phase
-        (``from_phase``, or the first declared phase) is checked.
+    :param Experiment experiment: Requested experiment, including phases whose parents are skipped.
     :param str | None from_phase: Optional resume point identifying the first
         phase that will actually execute.
     :param float | None run_deadline: Whole-run monotonic deadline, when configured.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each
-        phase, keyed by phase name; a no-op if the reached phase addresses none yet, or one that
-        records no identity, which the phase's run stamps before it adopts kept attempts
-        (:mod:`phasesweep.engine.reread`).
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study by phase name.
     :raises StudyFingerprintMismatchError: The reached study's stored
         fingerprint does not match the current config.
     :return dict[str, Winner]: The skipped phases' winners.
@@ -369,18 +365,7 @@ def _preflight_resume(
     winners = _preflight_skipped_winners(
         experiment, from_phase=from_phase, run_deadline=run_deadline, studies=studies
     )
-    phase = experiment.phases[0]
-    if from_phase is not None:
-        phase = experiment.phase(from_phase)
-    inherited = {name: winners[name] for name in phase.inherits}
-    study = study_named(
-        studies.get(phase.name, ()),
-        fingerprint_ops.phase_study_name(
-            experiment, phase, fingerprint_ops._inherited_override_payload(phase, inherited)
-        ),
-    )
-    if study is not None and _recorded_identity(study) is not None:
-        fingerprint_ops._verify_fingerprint(study, experiment, phase, inherited)
+    _verify_reached_identities(experiment, studies, from_phase=from_phase, winners=winners)
     return winners
 
 

@@ -13,13 +13,17 @@ from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Phase
 from phasesweep.config.search import FloatParam, Sampler
 from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
-from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
+from phasesweep.engine.errors import (
+    PhaseTimeoutError,
+    ResumeWinnerMissingError,
+    StudyFingerprintMismatchError,
+)
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_trial_tables
-from phasesweep.engine.state import FAILURE_REASON_ATTR, _trial_attempt_dir
+from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
-from tests.conftest import phase_trials
+from tests.conftest import addressed_phase_study, phase_trials
 from tests.plan_helpers import plan_lines, plan_warnings
 from tests.recovery_helpers import RerunHarness
 
@@ -136,6 +140,51 @@ def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None
 
     assert _trial_run_state(phase_trials(experiment)[1]) == "RUNNING"
     _finish_during_the_wait(harness, config, waiting=1)
+    assert _launches(harness) == 2
+
+
+@pytest.mark.parametrize("from_phase", [None, "q"], ids=["changed-seed", "missing-winner"])
+def test_a_refused_search_edit_leaves_its_excluded_trainer_running(
+    harness: RerunHarness, from_phase: str | None
+) -> None:
+    """An excluded trainer still finishes its original attempt after an incompatible edit is refused."""
+    experiment = harness.experiment("killed", _PHASE).model_copy(
+        update={"trainer_config": {"seed": 1}}
+    )
+    config = harness.config(experiment)
+    harness.interrupt(config, 0, signal.SIGKILL)
+    (original,) = phase_trials(experiment)
+    rate = original.params["optimizer.lr"]
+    assert isinstance(rate, float) and rate > 1.1e-5
+    space = {"optimizer.lr": FloatParam(type="float", low=1e-5, high=1.1e-5, log=True)}
+    narrowed = _PHASE.model_copy(update={"search_space": space})
+    error: type[ResumeWinnerMissingError | StudyFingerprintMismatchError]
+    if from_phase is None:
+        edited = experiment.model_copy(update={"phases": [narrowed], "trainer_config": {"seed": 2}})
+        error, match = StudyFingerprintMismatchError, r"trainer_config\.seed"
+    else:
+        child = Phase(
+            name=from_phase,
+            inherits=["p"],
+            n_trials=1,
+            gpu_policy="none",
+            sampler=_PHASE.sampler,
+            search_space={"model.dropout": FloatParam(type="float", low=0.0, high=0.5)},
+        )
+        edited = experiment.model_copy(update={"phases": [narrowed, child]})
+        error, match = ResumeWinnerMissingError, "Skipped phase 'p' has no published winner"
+
+    with pytest.raises(error, match=match):
+        run_experiment(
+            edited.model_copy(update={"timeout_seconds_per_run": 5.0}), from_phase=from_phase
+        )
+
+    (still_running,) = addressed_phase_study(experiment).trials
+    assert _trial_run_state(still_running) == "RUNNING"
+    _finish_during_the_wait(harness, config, waiting=1)
+    finished, _ = addressed_phase_study(experiment).trials
+    assert _trial_run_state(finished) == "COMPLETE"
+    assert finished.user_attrs[ATTEMPT_ID_ATTR] == original.user_attrs[ATTEMPT_ID_ATTR]
     assert _launches(harness) == 2
 
 
