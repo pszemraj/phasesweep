@@ -54,7 +54,6 @@ from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
 from phasesweep.engine.read import EngineStatus, _read_status
 from phasesweep.engine.state import (
-    ARTIFACT_ROOT_ATTR,
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
@@ -90,7 +89,6 @@ from phasesweep.formats import (
     TRIAL_OUTCOME_SCHEMA_VERSION,
 )
 from phasesweep.next_steps import refusal_lines
-from phasesweep.runtime.files import file_url_path
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import ProcessResult
 from phasesweep.runtime.reaper import process_info
@@ -157,47 +155,35 @@ def patch_path_method_failure(
     monkeypatch.setattr(Path, method_name, fail_target)
 
 
-def lose_record_writes(
-    monkeypatch: pytest.MonkeyPatch,
-    error: BaseException | None = None,
-    *,
-    only: Path | None = None,
-) -> None:
+def lose_record_writes(monkeypatch: pytest.MonkeyPatch, error: BaseException | None = None) -> None:
     """Fail generation-record creation while forwarding other writes.
 
     :param pytest.MonkeyPatch monkeypatch: Patch scope for the write failure.
     :param BaseException | None error: Injected error, or an OSError by default.
-    :param Path | None only: Restrict the failure to this record path.
     """
     original = generation_ops.atomic_create_text
     failure = OSError("simulated record write failure") if error is None else error
 
     def flaky(path: Path, text: str) -> bool:
-        if path.name == "generation.yaml" and (only is None or path == only):
+        if path.name == "generation.yaml":
             raise failure
         return original(path, text)
 
     monkeypatch.setattr(generation_ops, "atomic_create_text", flaky)
 
 
-def fail_pointer_commit(
-    monkeypatch: pytest.MonkeyPatch,
-    experiment: Experiment,
-    error: BaseException | None = None,
-) -> None:
+def fail_pointer_commit(monkeypatch: pytest.MonkeyPatch, experiment: Experiment) -> None:
     """Fail writing the experiment's last-success pointer.
 
     :param pytest.MonkeyPatch monkeypatch: Patch scope for the write failure.
     :param Experiment experiment: Experiment whose pointer must fail.
-    :param BaseException | None error: Injected error, or an OSError by default.
     """
     pointer_path = _last_successful_generation_path(experiment)
     original_write = artifact_io._write_yaml_atomic
-    failure = OSError("simulated pointer commit failure") if error is None else error
 
     def flaky_write(path: Path, payload: object) -> None:
         if path == pointer_path:
-            raise failure
+            raise OSError("simulated pointer commit failure")
         original_write(path, payload)
 
     monkeypatch.setattr(artifact_io, "_write_yaml_atomic", flaky_write)
@@ -255,53 +241,8 @@ def reaped_pid() -> int:
     return pid
 
 
-def file_mode(path: Path) -> int:
-    """Return the permission bits for a test path."""
-    return stat.S_IMODE(path.stat().st_mode)
-
-
-#: Optuna journal op codes this helper needs. Mirrors
-#: ``optuna.storages.journal._storage.JournalOperation`` and
-#: ``tests/fixtures/make_ledger_fixtures.py``'s own local copies.
+#: Optuna's journal op code for a new study, as in ``optuna.storages.journal._storage.JournalOperation``.
 JOURNAL_CREATE_STUDY = 0
-_JOURNAL_SET_STUDY_USER_ATTR = 2
-
-
-def drop_artifact_root_binding(storage: str, study_name: str) -> None:
-    """Reconstruct a pre-binding study by deleting its artifact-root user attr.
-
-    A journal ledger has no row to delete in place, so this replays the study
-    id assignment the same way Optuna's journal replay does -- sequentially,
-    in ``CREATE_STUDY`` record order -- then rewrites the ledger without the
-    ``SET_STUDY_USER_ATTR`` record(s) that set ``ARTIFACT_ROOT_ATTR`` for that
-    study id.
-
-    :param str storage: ``journal:///`` storage URL for the study's ledger.
-    :param str study_name: Study whose artifact-root user attribute is dropped.
-    :raises RuntimeError: No matching attribute record was found to drop.
-    """
-    ledger = Path(file_url_path(storage))
-    records = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line]
-    study_id = None
-    next_id = 0
-    for record in records:
-        if record.get("op_code") == JOURNAL_CREATE_STUDY:
-            if record.get("study_name") == study_name:
-                study_id = next_id
-            next_id += 1
-    kept = [
-        record
-        for record in records
-        if not (
-            record.get("op_code") == _JOURNAL_SET_STUDY_USER_ATTR
-            and record.get("study_id") == study_id
-            and ARTIFACT_ROOT_ATTR in record.get("user_attr", {})
-        )
-    ]
-    if len(kept) == len(records):
-        raise RuntimeError(f"no {ARTIFACT_ROOT_ATTR!r} record found for study {study_name!r}")
-    body = "".join(json.dumps(record, separators=(",", ":")) + "\n" for record in kept)
-    ledger.write_text(body, encoding="utf-8")
 
 
 def mark_current_format(experiment: Experiment, *studies: optuna.Study) -> None:
@@ -349,7 +290,6 @@ def add_synthetic_trial(
     generation_id: str | None = None,
     attempt_id: str | None = None,
     trial_dir: str | None = None,
-    provenance: JsonObject | None = None,
     outcome: str | None = None,
     user_attrs: Mapping[str, object] | None = None,
 ) -> None:
@@ -365,7 +305,6 @@ def add_synthetic_trial(
     :param str | None generation_id: Recorded generation overriding the allocation default.
     :param str | None attempt_id: Recorded attempt overriding the allocation default.
     :param str | None trial_dir: Recorded training directory overriding the allocation default.
-    :param JsonObject | None provenance: Objective provenance serialized as the engine records it.
     :param str | None outcome: Outcome label recorded at the next completion sequence.
     :param Mapping[str, object] | None user_attrs: Extra attributes overriding the generated attributes.
     """
@@ -389,8 +328,6 @@ def add_synthetic_trial(
     ):
         if attr is not None:
             attrs[key] = attr
-    if provenance is not None:
-        attrs[OBJECTIVE_PROVENANCE_ATTR] = json.dumps(provenance)
     if outcome is not None:
         attrs[TRIAL_OUTCOME_ATTR] = trial_outcome(number + 1, outcome)
     attrs.update(user_attrs or {})
@@ -783,15 +720,6 @@ def console_script(name: str) -> Path:
         pytest.fail(f"console script {name!r} is not installed beside {sys.executable}")
     return script
 
-
-#: The names of a short trial directory and of an arbitrary one wider than an 80-column line, which
-#: the layout tests of the report and the trial table put under their own parent. The wide name
-#: is not a name PhaseSweep builds; it only has to overrun the terminal.
-SHORT_TRIAL_NAME = "trial_00001"
-ATTEMPT_TRIAL_NAME = (
-    "trial_00001__generation_6413d5c1edd5475998cfadd4d3b59980"
-    "__attempt_0f1e2d3c4b5a69788796a5b4c3d2e1f0"
-)
 
 #: The objective the packaged ``fake_train`` example writes to ``result.json``.
 FAKE_TRAIN_METRIC = Metric(
@@ -1198,18 +1126,16 @@ def invoke_cli(
     argv: list[str],
     *,
     runner: CliRunner | None = None,
-    terminal_width: int | None = None,
     env: Mapping[str, str | None] | None = None,
 ) -> Result:
     """Invoke the Click CLI and include its output when the exit status differs.
 
     :param list[str] argv: CLI arguments without the program name.
     :param CliRunner | None runner: Existing runner, including its isolated filesystem.
-    :param int | None terminal_width: Width used to render command output.
     :param Mapping[str, str | None] | None env: Environment overrides for the invocation.
     :return Result: Captured output, exception and exit status.
     """
-    result = (runner or CliRunner()).invoke(cli, argv, terminal_width=terminal_width, env=env)
+    result = (runner or CliRunner()).invoke(cli, argv, env=env)
     assert result.exit_code == 0, result.output
     return result
 
@@ -1748,19 +1674,6 @@ def killed_while_training(cut: list[ProcessResult]) -> bool:
     return [(p.timed_out, p.timeout_capped_by_wallclock, p.failure_reason) for p in cut] == [
         (True, True, "stopped at the phase or run deadline")
     ]
-
-
-def write_flag_gated_trainer(tmp_path: Path, flag: Path) -> Path:
-    """Drop a trainer that exits 1 until ``flag`` exists, then logs ``x=0.5``."""
-    return write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import pathlib, sys
-        if not pathlib.Path({str(flag)!r}).exists():
-            sys.exit(1)
-        print("x=0.5")
-        """,
-    )
 
 
 def await_later_tick(directory: Path) -> None:

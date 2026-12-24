@@ -212,20 +212,12 @@ def write_launched_stale_trial(
     *,
     cleanup_confirmed: bool | None = None,
     generation_id: str = "stale-generation",
-    persist_trial_attrs: bool = True,
-    boot_id: str | None = None,
-    pid: int | None = None,
-    terminal: bool = False,
 ) -> int:
     """Leave a launched trainer's trial in the first phase with a stale process identity.
 
     :param Path config: Config owning the study.
     :param bool | None cleanup_confirmed: Cleanup attribute for a RUNNING trial, if present.
     :param str generation_id: Generation recorded on the trial.
-    :param bool persist_trial_attrs: Whether the runner recorded the trial attributes.
-    :param str | None boot_id: Boot from the process identity, defaulting to this boot.
-    :param int | None pid: Trainer PID, defaulting to a reaped process.
-    :param bool terminal: Record a failed trial whose cleanup was never confirmed.
     :return int: Number of the recorded trial.
     """
     exp = load_experiment(config)
@@ -236,21 +228,12 @@ def write_launched_stale_trial(
     trial = study.ask()
     attempt_id = f"stale-attempt-{trial.number}"
     trial_dir, attempt_dir = make_stale_trial_dirs(exp, phase.name, trial.number, attempt_id)
-    write_trial_identity(
-        attempt_dir,
-        attempt_id=attempt_id,
-        pid=pid or reaped_pid(),
-        starttime=111 if terminal else 222,
-        boot_id=boot_id,
-    )
-    if persist_trial_attrs:
-        trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
-        trial.set_user_attr(GENERATION_ID_ATTR, generation_id)
-        trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
-        if terminal or cleanup_confirmed is not None:
-            trial.set_user_attr(CLEANUP_CONFIRMED_ATTR, False if terminal else cleanup_confirmed)
-    if terminal:
-        study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
+    write_trial_identity(attempt_dir, attempt_id=attempt_id, pid=reaped_pid(), starttime=222)
+    trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
+    trial.set_user_attr(GENERATION_ID_ATTR, generation_id)
+    trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
+    if cleanup_confirmed is not None:
+        trial.set_user_attr(CLEANUP_CONFIRMED_ATTR, cleanup_confirmed)
     return trial.number
 
 
