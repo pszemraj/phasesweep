@@ -706,10 +706,10 @@ def _preview_adoption(
             refusals.append(exc)
             continue
         standing.append((projected, launches, replayed))
-    if not standing and type(refusals[0]) is type(refusals[1]):
+    if not standing:
         raise refusals[0]
-    study = standing[0][0] if standing else plan.complete
-    launching = min((launches for _, launches, _ in standing), default=0)
+    study = standing[0][0]
+    launching = min(launches for _, launches, _ in standing)
     least = max(0, launching - plan.spare)
     most, retries = plan.most_launches
     trials = study.get_trials(deepcopy=False)
@@ -735,7 +735,7 @@ def _preview_adoption(
     if most == 0:
         # A result made entirely of recorded measurements can itself lend to a later
         # phase. Give that phase the exact winner and the projection its rows live in.
-        winner = standing[0][2] if standing else None
+        winner = standing[0][2]
         if winner is None or placeholder or pending:
             winner = _placeholder_winner(phase, inherited_winners)
         else:
