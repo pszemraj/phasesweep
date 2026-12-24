@@ -560,7 +560,7 @@ def _trial_dir_for_attempt(
         number = trial.user_attrs.get(RERUN_OF_ATTR)
         rerun_of = trials.get(number) if type(number) is int else None
         restart = (
-            "its trainer exited 0 there and wrote no result"
+            "its trainer exited 0 there without the evidence the config reads"
             if rerun_of is not None and rerun_of.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
             else None
         )

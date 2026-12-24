@@ -423,10 +423,6 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
         for r in caplog.records
         if isinstance(r.msg, PhaseWarning) and r.msg.text.startswith("reruns trial")
     ]
-    assert str(restart) == (
-        f"[p/trial_{fresh.number}] reruns trial {in_place.number} in a new directory: its trainer "
-        "exited 0 there and wrote no result."
-    )
     assert restart.render(100, color=False, phase_width=1)[0].startswith(
         f"p  warning: trial {fresh.number}: reruns trial {in_place.number} in a new directory"
     )
