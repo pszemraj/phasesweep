@@ -36,7 +36,10 @@ def test_validate_and_the_dry_run_show_the_gpu_pool_s_messages_under_each_phase(
     config = write_experiment(
         tmp_path / "experiment.yaml",
         workdir=str(tmp_path / "runs"),
-        phases=[phase_payload(name="a"), phase_payload(name="b")],
+        phases=[
+            phase_payload(name="a"),
+            phase_payload(name="b", search_space={"x": {"type": "int", "low": 20, "high": 30}}),
+        ],
     )
 
     for args in (["validate", str(config)], ["run", str(config), "--dry-run"]):

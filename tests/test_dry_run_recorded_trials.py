@@ -27,7 +27,7 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     TRIAL_DIR_ATTR,
 )
-from phasesweep.errors import NEW_PHASE, OperatorAction, PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.json import JsonObject
@@ -147,10 +147,10 @@ def test_aborted_phase_is_refused_at_its_target_and_previews_a_raised_one(
 
 
 @pytest.mark.integration
-def test_a_changed_shared_value_is_answered_by_renaming_the_one_phase_that_reads_it(
+def test_a_changed_shared_value_is_answered_by_fixing_it_in_the_one_phase_that_reads_it(
     tmp_path: Path,
 ) -> None:
-    """A phase that sets the changed `trainer_config` key itself is not refused, so the refused phase under a new `name` is the only one that trains again."""
+    """A phase that sets the changed `trainer_config` key itself is not refused, so only the refused phase, once it fixes the new value, trains again."""
     setter = _phase("a", 2).model_copy(update={"fixed_overrides": {"k": 1}})
     reader = _phase("b", 1)
     run_experiment(
@@ -165,13 +165,12 @@ def test_a_changed_shared_value_is_answered_by_renaming_the_one_phase_that_reads
         r"^Study 't::b(::[0-9a-f]{16})?' was created .* Changed: trainer_config\.k: 0 -> 5\.$",
     )
     assert isinstance(refusal, StudyFingerprintMismatchError)
-    assert NEW_PHASE in str(refusal.remediation)
-    renamed = reader.model_copy(update={"name": "b2"})
-    followed = _persistent(tmp_path, setter, renamed).model_copy(update=changed)
-    run_experiment(followed)
+    assert "set the new one(s) in the phase's `fixed_overrides`" in str(refusal.remediation)
+    fixed = reader.model_copy(update={"fixed_overrides": {"k": 5}})
+    followed = _persistent(tmp_path, setter, fixed).model_copy(update=changed)
 
+    assert run_experiment(followed)["b"].effective_overrides["k"] == 5
     assert len(phase_trials(followed, "a")) == 2
-    assert len(phase_trials(followed, "b2")) == 1
 
 
 @pytest.mark.integration

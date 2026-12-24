@@ -64,16 +64,18 @@ metric: object (required)
 # grid takes no log parameter: list log-spaced values as categorical choices. A float needs a step. The grid size is at most 4096, even with allow_partial_grid.
 # With repeats under seeded random, n_trials is at least the number of repeat values, and only its whole multiples of that number draw new groups.
 # A search_space of categorical, int and stepped float keys is finite: no sampler draws a configuration twice, and an inherited one comes first.
+# A finite search or fixed configuration takes the result of a trial that any phase of the experiment trained with the same trainer input.
+# Warning: {phase} or {trial_id} in trial_command or trainer_config keeps results within their phase. Name runs by {run_name}, which does not.
 # A fixed configuration (empty search_space, no repeats) is one trial. Trials above it, a finite space's size or whole repeat groups only retry failed trainers.
 # See: ../../docs/config.md#phase-composition
 
 # Ordered list of phase objects, at least one. Preview the plan and its warnings with run --dry-run. See ../../docs/runtime.md#validate-and-preview
 phases: list[object] (required)
   # Phase name, for example learning_rate: nonempty, with only A-Z a-z 0-9 _ and -, unique ignoring case, and not attempts, generations or tracking in any case.
-  # Warning: renaming a phase starts a new study under the new phase name.
+  # Renaming a phase starts a new study, which keeps the finished trials.
   - name: string (required)
 
-    # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from a parent. Interrupted attempts do not.
+    # Target finished trials, an integer >= 1. COMPLETE, INFEASIBLE and FAIL count, including results taken from another phase. Interrupted attempts do not.
     # When the target is reached with no eligible feasible attempt, the phase fails. Persistent storage refuses it below the finished trials.
     # Recommended: one trial per configuration, spending the budget on more distinct values, such as 7 to 8 log-spaced learning rates.
     # See: ../../docs/runtime.md#timeouts-cleanup-and-continuation for raising it, retries, aborts and partial results.
@@ -91,7 +93,6 @@ phases: list[object] (required)
     # Earlier phases whose winners' effective overrides, their inherited, fixed and sampled keys, become fixed inputs here. Nothing is inherited unless listed.
     # Only phases declared before this one can be listed. trainer_config is not inherited, and an inherited value keeps the phase that produced it as its origin.
     # Warning: only override values are inherited, never weights or checkpoints. Load a checkpoint explicitly through trainer_config or fixed_overrides.
-    # Only a finite search_space reuses a parent's result, never with {phase} or {trial_id} in trial_command or trainer_config.
     inherits: list[string] = []
 
     # Fixed trainer-defined values for every trial of the phase, keyed by dotted paths of nonempty A-Z a-z 0-9 _ - segments, for example optimizer.lr.
@@ -104,7 +105,7 @@ phases: list[object] (required)
     # Empty without repeats: a fixed configuration, which draws nothing and runs fixed_overrides as they are.
     # Empty with repeats: a seed audit, one configuration run once per repeat value.
     # A key whose last component is seed, data_seed or random_state, matched case-sensitively, fails config load, because a searched seed lets noise win.
-    # Only numeric ranges (grid, random, tpe) and all-int or all-float grid choices can grow in place. See ../../docs/config.md#search-spaces-and-samplers
+    # An edited search keeps the finished trials it still holds and trains only what is new. See ../../docs/config.md#search-spaces-and-samplers
     search_space: map[string, categorical | float | int] = {}
       # Example dotted trainer key; replace optimizer.lr with your parameter name.
       optimizer.lr: categorical | float | int (required)
@@ -376,7 +377,7 @@ workdir: string = "./runs"
 # User-defined identifiers of inputs outside this YAML and the trainer's git work tree, such as dataset_revision and dependency versions.
 # Keys and values are nonblank strings. Trainer code in Git needs no entry: an edit leaves finished trials reusable, and code_revision flags a mixed ranking.
 # Warning: values are copied into each generation's shareable reproducibility.json, so they must not hold secrets.
-# Recommended: change a value whenever its input changes. A study with trials then refuses the changed fingerprint, so run under a new experiment name.
+# Recommended: change a value when its input changes or after a trainer fix. Trials from before are then not reused, and a new experiment name trains them again.
 provenance: map[string, string] = {}
 
 # ---------- Constraints ----------

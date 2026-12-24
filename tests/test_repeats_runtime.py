@@ -138,22 +138,6 @@ def test_child_repeats_a_key_its_parent_searched(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-def test_trial_tables_group_rows_by_the_repeat_key_the_study_recorded(tmp_path: Path) -> None:
-    """An edit to repeats.key leaves status --trials grouping the study's rows as selection does."""
-    published = make_experiment(
-        persistent=tmp_path, trainer=_seed_trainer(tmp_path), phases=[_repeats_phase()]
-    )
-    run_experiment(published)
-    edited = published.model_copy(
-        update={"phases": [_repeats_phase(repeats=Repeats(key="y", values=[0, 1, 2]))]}
-    )
-
-    (table,) = read_trial_tables(edited).phases
-
-    assert [row["repeat_group"] for row in table.rows] == [2, 2, 2, 5, 5, 5]
-
-
-@pytest.mark.integration
 def test_status_reports_the_target_the_engine_completes_at(tmp_path: Path) -> None:
     """A target past whole repeat groups trains the whole groups, and status calls the phase finished there."""
     experiment = make_experiment(

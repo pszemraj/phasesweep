@@ -91,8 +91,8 @@ def test_repeat_summary_includes_losing_infeasible_and_partial_groups(tmp_path: 
     assert partial.aggregate is None
 
 
-def test_repeat_summary_counts_a_rerun_once_and_keeps_random_slots_distinct(tmp_path: Path) -> None:
-    """A replacement completes its original slot; equal later draws stay separate."""
+def test_repeat_summary_counts_a_rerun_once(tmp_path: Path) -> None:
+    """A replacement completes its original slot."""
     groups = _groups(
         tmp_path,
         [0, 1],
@@ -100,10 +100,10 @@ def test_repeat_summary_counts_a_rerun_once_and_keeps_random_slots_distinct(tmp_
             (1, 0, None, 0.5),
             (1, 1, 2.0, 0.5),
             (1, 0, 4.0, 0.5),
-            (1, 0, 6.0, 0.5),
-            (1, 1, 8.0, 0.5),
+            (2, 0, 6.0, 0.5),
+            (2, 1, 8.0, 0.5),
         ],
     )
 
     assert [(group.n, group.aggregate) for group in groups] == [(2, 3.0), (2, 7.0)]
-    assert all(group.params == {"x": 1} and group.eligible for group in groups)
+    assert all(group.eligible for group in groups)

@@ -317,17 +317,6 @@ def _study_schema_supported(version: object, has_trials: bool) -> bool:
     )
 
 
-class SearchSpaceEntry(TypedDict):
-    """One search space a phase's study ran under, from the draw position it took effect at."""
-
-    #: The phase's ``search_space`` as its fingerprint payload holds it, key by key.
-    search_space: JsonObject
-    #: The first draw position drawn under this space; zero for the study's first entry.
-    first_position: int
-    #: The configuration drawn first under this space, if finite: the one the phase inherits, or ``None``.
-    start: JsonObject | None
-
-
 class PhaseIdentityRecord(TypedDict):
     """The identity a phase's study was bound to, under :data:`PHASE_IDENTITY_ATTR`."""
 
@@ -336,8 +325,8 @@ class PhaseIdentityRecord(TypedDict):
     fingerprint: str
     #: The canonical fingerprint payload of the config the study is bound to.
     payload: JsonObject
-    #: Every search space the study ran under, oldest first; the last is ``payload``'s.
-    search_spaces: list[SearchSpaceEntry]
+    #: The configuration a finite search draws first: the one the phase inherits, or ``None``.
+    start: JsonObject | None
 
 
 def _malformed_record(study: Study, attr: str) -> StudySchemaMismatchError:
@@ -362,39 +351,14 @@ def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
         return None
     try:
         record = versioned_object(value, record="the record", version=PHASE_IDENTITY_SCHEMA_VERSION)
-        fingerprint, payload, entries = (
-            record.get(key) for key in ("fingerprint", "payload", "search_spaces")
-        )
-        if (
-            set(record) != PhaseIdentityRecord.__required_keys__
-            or not isinstance(fingerprint, str)
-            or not isinstance(entries, list)
-            or not entries
-        ):
+        fingerprint, start = record.get("fingerprint"), record.get("start")
+        if set(record) != PhaseIdentityRecord.__required_keys__ or not isinstance(fingerprint, str):
             raise ValueError
-        parsed: list[SearchSpaceEntry] = []
-        for entry in entries:
-            previous = parsed[-1]["first_position"] if parsed else None
-            if not isinstance(entry, dict) or set(entry) != SearchSpaceEntry.__required_keys__:
-                raise ValueError
-            position = entry["first_position"]
-            if type(position) is not int or (
-                position != 0 if previous is None else position < previous
-            ):
-                raise ValueError
-            start = entry["start"]
-            parsed.append(
-                {
-                    "search_space": json_object(entry["search_space"]),
-                    "first_position": position,
-                    "start": None if start is None else json_object(start),
-                }
-            )
         return {
             "schema_version": PHASE_IDENTITY_SCHEMA_VERSION,
             "fingerprint": fingerprint,
-            "payload": json_object(payload),
-            "search_spaces": parsed,
+            "payload": json_object(record["payload"]),
+            "start": None if start is None else json_object(start),
         }
     except ValueError as exc:
         raise _malformed_record(study, PHASE_IDENTITY_ATTR) from exc

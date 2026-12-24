@@ -142,12 +142,11 @@ class RepeatsSummary(TypedDict):
 
 @dataclass(frozen=True)
 class RepeatAxis:
-    """The repeat axis of one phase, with ``slot_size`` the repeat count for seeded random only."""
+    """The repeat axis of one phase."""
 
     key: str
     values: tuple[RepeatValue, ...]
     reduce: ReduceName
-    slot_size: int | None
 
 
 @dataclass(frozen=True)
@@ -223,78 +222,63 @@ class EvidenceMember:
 def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | None:
     """Return the repeat axis that groups a study's trials: the one it recorded, else the configured one.
 
-    The recorded axis wins so that an edit to ``repeats`` cannot regroup trials already run. The
-    reducer only ranks complete groups, so a study's identity leaves it out and the configured
-    one applies; a study no phase addresses ranks by the default.
+    A study from before an edit to ``repeats`` keeps its own groups. The reducer only ranks
+    complete groups, so a study's identity leaves it out and the configured one applies; a study
+    no phase addresses ranks by the default.
 
     :param Study | None study: The phase's study, or ``None`` when it has none yet.
     :param Phase | None phase: The configured phase, or ``None`` for a study no phase addresses.
     :raises StudySchemaMismatchError: The study's identity record is malformed.
-    :raises pydantic.ValidationError: The record holds an invalid sampler or repeats block.
+    :raises pydantic.ValidationError: The record holds an invalid repeats block.
     :return RepeatAxis | None: The axis, or ``None`` without repeats.
     """
-    from phasesweep.config.search import Repeats, Sampler
+    from phasesweep.config.search import Repeats
 
     record = None if study is None else _recorded_identity(study)
     if record is None:
-        return None if phase is None else repeat_axis(phase.repeats, phase.sampler.type)
+        return None if phase is None else repeat_axis(phase.repeats)
     recorded = record["payload"].get("phase")
     if not isinstance(recorded, dict) or recorded.get("repeats") is None:
         return None
-    sampler = Sampler.model_validate(recorded.get("sampler"))
     repeats = Repeats.model_validate(recorded["repeats"])
     if phase is not None and phase.repeats is not None:
         repeats = repeats.model_copy(update={"reduce": phase.repeats.reduce})
-    return repeat_axis(repeats, sampler.type)
+    return repeat_axis(repeats)
 
 
-def repeat_axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None:
-    """Build a phase's repeat axis from its repeats block and the sampler that draws it.
+def repeat_axis(repeats: Repeats | None) -> RepeatAxis | None:
+    """Build a phase's repeat axis from its repeats block.
 
     :param Repeats | None repeats: The repeats block, or ``None`` without repeats.
-    :param str sampler_type: The phase's sampler type.
-    :return RepeatAxis | None: The axis, slotted by repeat count under seeded random.
+    :return RepeatAxis | None: The axis.
     """
     if repeats is None:
         return None
-    return RepeatAxis(
-        key=repeats.key,
-        values=tuple(repeats.values),
-        reduce=repeats.reduce,
-        slot_size=len(repeats.values) if sampler_type == "random" else None,
-    )
+    return RepeatAxis(key=repeats.key, values=tuple(repeats.values), reduce=repeats.reduce)
 
 
-def group_key(position: int, params: Mapping[str, object], axis: RepeatAxis) -> str:
+def group_key(params: Mapping[str, object], axis: RepeatAxis) -> str:
     """Return the key that groups a trial with the other repeats of its configuration.
 
-    Seeded random adds the configuration slot to the key so two slots that drew the same params
-    stay separate groups.
-
-    :param int position: The trial's draw position.
     :param Mapping[str, object] params: The trial's recorded params.
     :param RepeatAxis axis: The phase's repeat axis.
-    :return str: Canonical JSON of the slot and the remaining params.
+    :return str: Canonical JSON of the params without the repeat value.
     """
-    slot = None if axis.slot_size is None else position // axis.slot_size
     rest = {name: value for name, value in params.items() if name != axis.key}
-    return json.dumps([slot, rest], sort_keys=True, separators=(",", ":"))
+    return json.dumps(rest, sort_keys=True, separators=(",", ":"))
 
 
 def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> dict[int, int]:
-    """Label repeat groups by their highest trial number, keeping reruns in their source slots.
+    """Label repeat groups by their highest trial number.
 
     :param Sequence[FrozenTrial] trials: Trials from one phase study.
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
     :return dict[int, int]: Group label by trial number; empty without a repeat axis.
     """
-    positions = _draw_positions(trials)
     if axis is None:
         return {}
     keyed = {
-        trial.number: group_key(positions[trial.number], trial.params, axis)
-        for trial in trials
-        if axis.key in trial.params
+        trial.number: group_key(trial.params, axis) for trial in trials if axis.key in trial.params
     }
     last: dict[str, int] = {}
     for number, key in keyed.items():
@@ -329,14 +313,13 @@ def configuration_slots(
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
     :return dict[int, tuple[str, str]]: ``(configuration, slot)`` by trial number.
     """
-    positions = _draw_positions(trials)
     slots: dict[int, tuple[str, str]] = {}
     for trial in trials:
         if axis is None:
             key = json.dumps(dict(trial.params), sort_keys=True)
             slots[trial.number] = key, key
         elif axis.key in trial.params:
-            configuration = group_key(positions[trial.number], trial.params, axis)
+            configuration = group_key(trial.params, axis)
             slots[trial.number] = configuration, json.dumps(trial.params[axis.key])
     return slots
 

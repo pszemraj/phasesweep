@@ -24,7 +24,7 @@ from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import Winner
-from phasesweep.errors import PHASE_COPY
+from phasesweep.errors import FRESH_STUDY
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.errors import ExperimentBusyError
 from phasesweep.mcp.registry import Registry
@@ -197,7 +197,7 @@ def test_preflight_failure_is_actionable_through_run_reads(tmp_path: Path) -> No
     )
     run_experiment(experiment)
     changed = experiment.model_copy(
-        update={"phases": [experiment.phases[0].model_copy(update={"fixed_overrides": {"k": 2}})]}
+        update={"trial_command": f"{experiment.trial_command} --verbose"}
     )
     write_experiment_config(config, changed)
     registry = Registry.load(write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS))
@@ -225,8 +225,7 @@ def test_preflight_failure_is_actionable_through_run_reads(tmp_path: Path) -> No
             "preflight",
             False,
         )
-        # A new `experiment` name would train the phases before this one again too.
-        assert PHASE_COPY in failure["remediation"]
+        assert FRESH_STUDY in failure["remediation"]
         assert str(tmp_path) not in failure["remediation"]
     assert status["phases"][0]["attempts_this_run"] == 0
     assert winners["winner_count"] == 0

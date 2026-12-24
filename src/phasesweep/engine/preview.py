@@ -22,6 +22,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
     conditional_retries,
+    draws_adaptively,
 )
 from phasesweep.engine.adoption_plan import AdoptionPlan, plan_adoption
 from phasesweep.engine.artifact_roots import (
@@ -50,7 +51,6 @@ from phasesweep.engine.fingerprints import (
     reading_settings,
     study_recorded_root,
 )
-from phasesweep.engine.growth import describe_gains
 from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
 from phasesweep.engine.launch_environment import _launch_preflight, warn_unset_listed
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
@@ -92,7 +92,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT
+from phasesweep.engine.taking import NOTHING_LENT, draws_whole_space
 from phasesweep.engine.trainings import training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
@@ -144,7 +144,7 @@ class _AddressedStudy(NamedTuple):
     plan: AdoptionPlan | None
     #: The environment of the phase's trials.
     environment: EnvironmentIdentity
-    #: The most launches that a value an earlier phase has yet to select can make needless.
+    #: The most launches that a value yet to be selected or drawn can make needless.
     open_takes: int = 0
     #: Why finished trials of the same input are trained again, or ``None``.
     left_out: str | None = None
@@ -313,12 +313,16 @@ def _addressed_study(
     plan = plan_adoption(
         experiment, phase, inherited, study, siblings, study_name=name, lending=lending
     )
+    if draws_adaptively(phase):
+        # The search asks for the rest of these only if its results lead it there.
+        waiting = sum(not each.unasked for each in lending.attempts)
+        open_takes += max(0, waiting - (0 if plan is None else sum(plan.taken.values())))
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
     if not trials and not adopts:
         earlier = [other for other in siblings if other.study_name != name]
         changed = changed_environment_note(experiment, phase, inherited, earlier)
         note = (
-            new_study_note(experiment, phase, inherited, earlier)
+            new_study_note(phase, inherited, earlier)
             if changed is None
             else f"starts a new study, since {changed}"
         )
@@ -450,7 +454,7 @@ def _preview_recorded(
     phase_fingerprint = _phase_fingerprint(experiment, phase, inherited_winners)
     if study is not None and trials:
         # Judged only: the preview reads a snapshot and records nothing.
-        verdict = _judge_record(
+        phase_fingerprint = _judge_record(
             _recorded_identity(study),
             trials,
             study.study_name,
@@ -458,13 +462,7 @@ def _preview_recorded(
             phase,
             _inherited_override_payload(phase, inherited_winners),
             recorded_root=study_recorded_root(study),
-        )
-        phase_fingerprint = verdict.fingerprint
-        if verdict.gained:
-            out.notes.append(
-                f"search_space gains {describe_gains(verdict.gained, sampler=phase.sampler)}: "
-                f"keeps its {plural(finished, 'finished trial')}."
-            )
+        ).fingerprint
     if study is not None:
         reruns = _pending_rerun_count(study, phase, _experiment_dir(experiment))
         resumed = _judge_recorded_phase(
@@ -522,7 +520,7 @@ def _nothing_to_run(
 
     :param Phase phase: The phase.
     :param optuna.Study | None study: The phase's study as the run leaves it, if it has one.
-    :param int finished: Its finished trials, those taken from a parent's winner included.
+    :param int finished: Its finished trials, those taken from other phases included.
     :param bool partial: Whether the phase stands on the partial result it accepted.
     :param str condition: What that rests on, defaults to nothing.
     :return str: Such as ``nothing to run, 2 trials already finished, 1 taken from depth``.
@@ -775,16 +773,18 @@ def _preview_launches(
     :param PhaseOutlook out: Receives the verdict and the example command.
     :param int least: The fewest launches the re-reads leave, 0 when one of their outcomes stops the
         run before the phase launches.
-    :param int open_takes: The most launches that a value an earlier phase has yet to select can make needless.
+    :param int open_takes: The most launches that a value yet to be selected or drawn can make needless.
     :param int conditional_reruns: Additional budget for retries of failures.
     :param Mapping[str, int] taken: Trials taken instead of launched, by the phase that trains them, defaults to none.
     :return PhasePreview: Projected winner and the reported counts.
     """
     if least < launches or open_takes:
         most = plural(launches + conditional_reruns, "trial")
+        searches = draws_adaptively(phase) and not draws_whole_space(phase)
+        chosen = "the values its sampler draws" if searches else "the values earlier phases select"
         reasons = [
             *(["the re-read results"] if least < launches else []),
-            *(["the values earlier phases select"] if open_takes else []),
+            *([chosen] if open_takes else []),
             *(["any trial failures"] if conditional_reruns else []),
         ]
         out.verdict = (

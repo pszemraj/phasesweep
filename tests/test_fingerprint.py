@@ -20,7 +20,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR, TRIAL_TARGET_ATTR
-from phasesweep.errors import FRESH_STUDY, NEW_PHASE
+from phasesweep.errors import FRESH_STUDY
 from phasesweep.runtime.commands import compose_trainer_input
 from phasesweep.runtime.json import JsonValue
 from tests.conftest import (
@@ -74,13 +74,17 @@ def _with_trial_target(experiment: Experiment, n_trials: int) -> Experiment:
 
 @pytest.mark.parametrize(
     ("later", "step"),
-    [([{}], FRESH_STUDY), ([{}, {"steps": 5}], FRESH_STUDY), ([{"steps": 5}], NEW_PHASE)],
+    [
+        ([{}], FRESH_STUDY),
+        ([{}, {"steps": 5}], FRESH_STUDY),
+        ([{"steps": 5}], "set the new one(s) in the phase's `fixed_overrides`"),
+    ],
     ids=["read-by-all", "read-by-two-of-three", "read-by-one"],
 )
 def test_a_changed_trainer_value_names_what_trains_again(
     tmp_path: Path, later: list[TrainerValues], step: str
 ) -> None:
-    """Each phase that reads the value would be refused in turn, so a new experiment trains them in one run. When only the refused phase reads it, renaming that phase keeps the others' trials."""
+    """Each phase that reads the value would be refused in turn, so a new experiment trains them in one run. When only the refused phase reads it, fixing the value there keeps the others' trials."""
     trainer = write_constant_trainer(tmp_path)
     others = [
         Phase(name=f"q{index}", n_trials=1, gpu_policy="none", fixed_overrides=fixed)

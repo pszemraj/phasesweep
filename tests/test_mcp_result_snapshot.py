@@ -103,6 +103,8 @@ def test_terminal_snapshot_reads_partial_winners_from_failed_generation(tmp_path
                 max_consecutive_failures=1,
                 sampler=SEEDED_RANDOM,
                 search_space={},
+                # Another input than the first phase's, whose result it would take otherwise.
+                fixed_overrides={"y": 1},
             ),
         ],
     )

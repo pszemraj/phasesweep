@@ -1,6 +1,6 @@
 """Take a finished attempt of another phase for a draw that would train its input again.
 
-:func:`lend` matches every finished attempt of the experiment (:func:`phasesweep.engine.trainings.training_pool`) to the params under which a phase draws the same input. The matches join the phase's own kept attempts as candidates (:func:`phasesweep.engine.reread.kept_attempts`), so one walk decides every draw: a trial the phase trained to its end goes before another phase's, and that one before a crash.
+:func:`lend` matches every finished attempt of the experiment (:func:`phasesweep.engine.trainings.training_pool`) to the params under which a phase draws the same input. The matches join the phase's own kept attempts as candidates (:func:`phasesweep.engine.reread.kept_attempts`), so one walk decides every draw, and a trial the phase trained to its end goes before another phase's.
 
 A taken row holds the result under the taking phase's own metric, constraints and gates and names the trial that trained it. It belongs to the study that took it alone: no other study adopts it, and a study under changed reading settings takes the attempt again from the phase that trained it, which alone keeps and retries what the attempt left on disk.
 """
@@ -17,7 +17,7 @@ import optuna
 
 from phasesweep.config.composition import inherited_baselines
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import distinct_trials, draws_adaptively, inheritance_cell
+from phasesweep.config.search import distinct_trials, inheritance_cell, inherited_start
 from phasesweep.engine.attempts import (
     GateMeasurement,
     _trial_attempt,
@@ -31,8 +31,7 @@ from phasesweep.engine.fingerprints import (
     recorded_reading,
     same_extraction,
 )
-from phasesweep.engine.grid_order import inherited_start
-from phasesweep.engine.launch_environment import _environment_difference, same_cohort
+from phasesweep.engine.launch_environment import environment_changes, same_cohort
 from phasesweep.engine.optuna import TakenFrom, _trial_target, taken_from
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.progress import log_trial_line
@@ -68,6 +67,8 @@ class LentAttempt(NamedTuple):
     owner: ProducingAttempt
     #: The study and row recording its result as the taking phase reads it, or ``None`` when its evidence has to be read again.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
+    #: Whether the phase draws it for certain, so that it takes it before its sampler asks.
+    unasked: bool
     #: Gate verdicts from every study that read it.
     measurements: Sequence[GateMeasurement] = ()
 
@@ -106,7 +107,7 @@ def lend(
 ) -> Lending:
     """Find what the experiment's other phases trained that this phase draws.
 
-    A draw is sure to come when the sampler makes it whatever the results before it, when ``n_trials`` covers the whole search space, or when it is the configuration the phase inherits, which is drawn first. A result at any other place an adaptive sampler might go would count as a trial it never asked for. Only a phase that never launched takes those, and only from phases the config no longer names, whose search it continues, as after a rename.
+    A draw is certain when ``n_trials`` covers the whole search space. A phase that never launched also continues the search of phases the config no longer names, as after a rename. Any other result waits until the sampler draws its configuration, which happens only in a finite search space: counted before that, it would be a trial the sampler never asked for.
 
     :param Experiment experiment: The config.
     :param Phase phase: The phase.
@@ -124,8 +125,9 @@ def lend(
         if attempt.phase == phase.name
     }
     whole = draws_whole_space(phase)
+    finite = distinct_trials(phase) is not None
     start = inherited_start(phase, inherited_baselines(experiment, phase, inherited))
-    matches: list[tuple[ExperimentAttempt, JsonObject]] = []
+    matches: list[tuple[ExperimentAttempt, JsonObject, bool]] = []
     elsewhere: dict[str, optuna.trial.FrozenTrial] = {}
     lenders: set[str] = set()
     for attempt in pool.attempts:
@@ -134,37 +136,32 @@ def lend(
         params = drawn_params(payload, phase, attempt.trained)
         if params is None:
             continue
-        sure = (
-            whole
-            or (not own and attempt.phase not in configured)
-            or (
-                start is not None
-                and start
-                == inheritance_cell(phase.search_space, {key: params[key] for key in start})
-            )
+        unasked = whole or (not own and attempt.phase not in configured)
+        first_drawn = start is not None and start == inheritance_cell(
+            phase.search_space, {key: params[key] for key in start}
         )
         if environment is None or same_cohort(environment, attempt.owner.trial):
-            if sure or not draws_adaptively(phase):
-                matches.append((attempt, params))
-        elif sure and not attempt.planned and not own.get(attempt.trained.key):
+            if unasked or finite:
+                matches.append((attempt, params, unasked))
+        elif (unasked or first_drawn) and not attempt.planned and not own.get(attempt.trained.key):
             elsewhere[attempt.trained.key] = attempt.owner.trial
             lenders.add(attempt.phase)
-    for attempt, _ in matches:
+    for attempt, _, _ in matches:
         elsewhere.pop(attempt.trained.key, None)
     left_out = None
     if elsewhere and environment is not None:
         ran = f"{plural(len(elsewhere), 'finished trial')} of {and_list(sorted(lenders))}"
-        change = _environment_difference(environment, list(elsewhere.values()))
-        left_out = (
-            f"trains again what {ran} trained, since a tracked variable changed. {change or ''}"
-        ).rstrip()
+        changes = environment_changes(environment, next(reversed(elsewhere.values())))
+        left_out = f"trains again what {ran} trained: {changes}"
     if not matches:
         return Lending(left_out=left_out)
     matches.sort(key=lambda match: _attempt_id(match[0].owner.trial) not in first)
     readings = _readings(pool.studies, {_attempt_id(match[0].owner.trial) for match in matches})
     lent = (
-        _as_lent(experiment, phase, attempt, params, readings[_attempt_id(attempt.owner.trial)])
-        for attempt, params in matches
+        _as_lent(
+            experiment, phase, attempt, params, readings[_attempt_id(attempt.owner.trial)], unasked
+        )
+        for attempt, params, unasked in matches
     )
     return Lending([each for each in lent if each is not None], pool.studies, left_out)
 
@@ -219,6 +216,7 @@ def _as_lent(
     attempt: ExperimentAttempt,
     params: JsonObject,
     readings: Sequence[_Reading],
+    unasked: bool,
 ) -> LentAttempt | None:
     """Give an attempt the form a draw of the taking phase holds it in.
 
@@ -227,6 +225,7 @@ def _as_lent(
     :param ExperimentAttempt attempt: The attempt.
     :param JsonObject params: The taking phase's params at its input.
     :param Sequence[_Reading] readings: Every row that holds it.
+    :param bool unasked: Whether the phase takes it before its sampler asks.
     :return LentAttempt | None: The attempt, or ``None`` when its evidence has to be read again and a file for it went with its directory.
     """
     source = TakenFrom(attempt.phase, attempt.owner.trial.number)
@@ -245,11 +244,13 @@ def _as_lent(
         taken = copy.copy(row)
         taken.params = dict(params)
         taken.user_attrs = {**row.user_attrs, **attrs}
+        # What another phase's sampler recorded with the trial says nothing about this search.
+        taken.system_attrs = {}
         return taken
 
     owner = attempt.owner._replace(trial=held(attempt.owner.trial))
     if attempt.planned:
-        return LentAttempt(owner, (owner.study, owner.trial))
+        return LentAttempt(owner, (owner.study, owner.trial), unasked)
     measurements = [
         GateMeasurement(row, recorded_gates(reading), study.study_name == owner.study.study_name)
         for study, reading, row in readings
@@ -268,14 +269,14 @@ def _as_lent(
     if results:
         # A study that measured it goes before the one that recorded its failure.
         results.sort(key=lambda result: result[1].state == optuna.trial.TrialState.COMPLETE)
-        return LentAttempt(owner, results[-1], measurements)
+        return LentAttempt(owner, results[-1], unasked, measurements)
     record = _trial_attempt(attempt.owner.trial, attempt.phase, _experiment_dir(experiment))
     verdicts = artifact_gate_verdicts(
         record, gates=phase.gates, measurements=measurements, reused=False
     )
     if uncopied_value_files(record, experiment) or (verdicts is not None and verdicts.untested):
         return None
-    return LentAttempt(owner, None, measurements)
+    return LentAttempt(owner, None, unasked, measurements)
 
 
 def _as_read(

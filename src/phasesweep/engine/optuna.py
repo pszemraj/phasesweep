@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
+import itertools
 import json
 import threading
 import warnings
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
+from typing import TYPE_CHECKING, NamedTuple, assert_never
 
 import optuna
 from optuna._transform import _SearchSpaceTransform
@@ -21,7 +23,6 @@ from optuna.samplers._lazy_random_state import LazyRandomState
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
-    _OPTUNA_EXACT_INT_LIMIT,
     CategoricalParam,
     FloatParam,
     IntParam,
@@ -29,8 +30,8 @@ from phasesweep.config.search import (
     Sampler,
     SearchParam,
     configuration_id,
-    distinct_trials,
     drawn_cells,
+    grid_search_space,
     nearest_untried,
     phase_draws,
     retry_target_ceiling,
@@ -38,13 +39,6 @@ from phasesweep.config.search import (
     space_size,
 )
 from phasesweep.engine.bounds import bound_violations, recorded_constraints, trial_bound_violations
-from phasesweep.engine.grid_order import (
-    GridCell,
-    _derived_seed,
-    grid_axis_names,
-    grid_cell_order,
-    recorded_search_space,
-)
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -55,7 +49,6 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
     InterruptedReruns,
     RecoveredTrialState,
-    SearchSpaceEntry,
     TrialStateName,
     _finished_trials,
     _parsed_trial_outcome,
@@ -64,7 +57,7 @@ from phasesweep.engine.state import (
     _trainer_seconds,
     _trial_interrupted,
 )
-from phasesweep.runtime.json import JsonObject, dump_json
+from phasesweep.runtime.json import JsonObject
 
 if TYPE_CHECKING:
     from optuna.samplers._cmaes import CmaClass
@@ -246,28 +239,6 @@ def _settled_draw_positions(phase: Phase, trials: Sequence[optuna.trial.FrozenTr
     return settled
 
 
-def _held_retries(trials: Sequence[optuna.trial.FrozenTrial], phase: Phase) -> set[int]:
-    """Return the queued and interrupted retries of a finite search space while it has a cell no trial drew.
-
-    Every value is tried before one is retried, so a retry left over from a stopped run
-    cannot reach the failure limit before a value added since was tried.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param Phase phase: The phase, whose search space may have grown.
-    :return set[int]: Their trial numbers, none once every cell is drawn.
-    """
-    if distinct_trials(phase) is None or not _undrawn_cells(phase, trials):
-        return set()
-    positions = _draw_positions(trials)
-    tried = {positions[trial.number] for trial in _finished_trials(trials)}
-    return {
-        trial.number
-        for trial in trials
-        if positions[trial.number] in tried
-        and (trial.state == optuna.trial.TrialState.WAITING or _trial_interrupted(trial))
-    }
-
-
 def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     """Count the attempts beyond the first at their draw position that finished or will: retries spent.
 
@@ -419,17 +390,14 @@ def _distribution(param: SearchParam) -> optuna.distributions.BaseDistribution:
     return optuna.distributions.CategoricalDistribution(param.choices)
 
 
-def _space_at(study: optuna.Study, position: int) -> SearchSpaceEntry | None:
-    """Return the recorded search space in effect at a configuration's first draw position.
+def _derived_seed(*material: int | str | None) -> int:
+    """Derive a 32-bit seed from its inputs, the same in every process.
 
-    :param optuna.Study study: The active study, whose identity record holds its search spaces.
-    :param int position: The configuration's first draw position.
-    :return SearchSpaceEntry | None: The entry, or ``None`` for a study with no recorded identity, such as a dry run's sample.
+    :param int | str | None material: The inputs, such as a phase seed and a draw position.
+    :return int: The seed.
     """
-    record = _recorded_identity(study)
-    if record is None:
-        return None
-    return [entry for entry in record["search_spaces"] if entry["first_position"] <= position][-1]
+    encoded = json.dumps(list(material), separators=(",", ":")).encode()
+    return int.from_bytes(hashlib.sha256(encoded).digest()[:4], "big")
 
 
 #: Which proposal for its draw a sampler is asked for: 0 for the first, higher when each one
@@ -442,7 +410,7 @@ def _draw_seed(seed: int, study: optuna.Study, position: int, label: str) -> int
 
     :param int seed: Base seed from the phase's sampler config.
     :param optuna.Study study: The active study; its name is part of the seed.
-    :param int position: The draw position, or the repeat group's place among them.
+    :param int position: The draw position.
     :param str label: What the choice draws.
     :return int: The seed.
     """
@@ -454,15 +422,13 @@ def _draw_seed(seed: int, study: optuna.Study, position: int, label: str) -> int
 class _PositionRandomSampler(optuna.samplers.RandomSampler):
     """Seeded random sampler whose every draw is a function of the trial's draw position."""
 
-    def __init__(self, *, seed: int, repeats: Repeats | None = None) -> None:
+    def __init__(self, *, seed: int) -> None:
         """Keep the seed for per-position draws; the base sampler's own stream is never used.
 
         :param int seed: Base seed from the phase's sampler config.
-        :param Repeats | None repeats: The phase's repeat axis.
         """
         super().__init__(seed=None)
         self._base_seed = seed
-        self._repeats = repeats
 
     def sample_independent(
         self,
@@ -471,143 +437,19 @@ class _PositionRandomSampler(optuna.samplers.RandomSampler):
         param_name: str,
         param_distribution: optuna.distributions.BaseDistribution,
     ) -> object:
-        """Draw one parameter from the stream its draw position, or repeats slot, owns.
+        """Draw one parameter from the stream its draw position owns.
 
         :param optuna.Study study: The active study; its name is part of the seed.
         :param optuna.trial.FrozenTrial trial: The trial being sampled for.
         :param str param_name: Name of the parameter being sampled.
         :param optuna.distributions.BaseDistribution param_distribution: Its distribution.
-        :return object: The repeat value for the repeat key, otherwise the seeded draw.
+        :return object: The seeded draw.
         """
         position = _draw_position(study, trial)
-        first = position
-        if self._repeats is not None:
-            count = len(self._repeats.values)
-            if param_name == self._repeats.key:
-                return self._repeats.values[position % count]
-            position //= count
-            first = position * count
         sampler = optuna.samplers.RandomSampler(
             seed=_draw_seed(self._base_seed, study, position, param_name)
         )
-        entry = _space_at(study, first)
-        if entry is not None and (recorded := entry["search_space"].get(param_name)) is not None:
-            param_distribution = _distribution(
-                recorded_search_space({param_name: recorded})[param_name]
-            )
         return sampler.sample_independent(study, trial, param_name, param_distribution)
-
-
-class _PositionGridSampler(optuna.samplers.BaseSampler):
-    """Grid sampler that gives each trial the cell at its draw position and never stops a study.
-
-    A study with no recorded identity, such as a dry run's sample, orders the sampler's own space.
-    """
-
-    def __init__(
-        self,
-        search_space: Mapping[str, SearchParam],
-        *,
-        seed: int | None,
-        repeats: Repeats | None = None,
-    ) -> None:
-        """Keep configurations shuffled and their repeat values consecutive.
-
-        :param Mapping[str, SearchParam] search_space: The phase's search space, excluding the repeat axis.
-        :param int | None seed: Seed for the configuration shuffle; None uses zero.
-        :param Repeats | None repeats: The separate repeat axis, grouped in its configured value order.
-        """
-        self._seed = seed
-        self._repeats = repeats
-        self._own_history: list[SearchSpaceEntry] = [
-            {
-                "search_space": {name: dump_json(param) for name, param in search_space.items()},
-                "first_position": 0,
-                "start": None,
-            }
-        ]
-        self._names = grid_axis_names(list(search_space), repeats)
-        self._orders: dict[str, list[GridCell]] = {}
-
-    def cell_order(self, study: optuna.Study) -> list[GridCell]:
-        """Return the cell at each draw position of a study, computed once per recorded history.
-
-        :param optuna.Study study: The active study or an in-memory projection.
-        :return list[GridCell]: Cells by draw position.
-        """
-        record = _recorded_identity(study)
-        history = self._own_history if record is None else record["search_spaces"]
-        key = json.dumps(history, sort_keys=True, separators=(",", ":"))
-        if key not in self._orders:
-            self._orders[key] = grid_cell_order(
-                history, seed=self._seed, repeats=self._repeats, phase_name=study.study_name
-            )
-        return self._orders[key]
-
-    def before_trial(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-        """Set ``grid_id`` to the trial's draw position, unless a rerun copied its source's.
-
-        :param optuna.Study study: The active study.
-        :param optuna.trial.FrozenTrial trial: The trial about to run.
-        :raises RuntimeError: The position lies past the grid.
-        """
-        if "grid_id" in trial.system_attrs:
-            return
-        position = _draw_position(study, trial)
-        cells = len(self.cell_order(study))
-        if position >= cells:
-            raise RuntimeError(
-                f"Trial {trial.number} of study {study.study_name!r} has draw position "
-                f"{position}, past the {cells}-point grid."
-            )
-        study._storage.set_trial_system_attr(trial._trial_id, "grid_id", position)
-
-    def infer_relative_search_space(
-        self, study: optuna.Study, trial: optuna.trial.FrozenTrial
-    ) -> dict[str, optuna.distributions.BaseDistribution]:
-        """Use the assigned cell for every axis through :meth:`sample_independent`.
-
-        :param optuna.Study study: The active study.
-        :param optuna.trial.FrozenTrial trial: The trial assigned a cell.
-        :return dict[str, optuna.distributions.BaseDistribution]: Empty relative search space.
-        """
-        return {}
-
-    def sample_relative(
-        self,
-        study: optuna.Study,
-        trial: optuna.trial.FrozenTrial,
-        search_space: dict[str, optuna.distributions.BaseDistribution],
-    ) -> dict[str, object]:
-        """Sample no relative parameters because the trial already has a cell.
-
-        :param optuna.Study study: The active study.
-        :param optuna.trial.FrozenTrial trial: The trial assigned a cell.
-        :param dict[str, optuna.distributions.BaseDistribution] search_space: Empty relative space.
-        :return dict[str, object]: No relative samples.
-        """
-        return {}
-
-    def sample_independent(
-        self,
-        study: optuna.Study,
-        trial: optuna.trial.FrozenTrial,
-        param_name: str,
-        param_distribution: optuna.distributions.BaseDistribution,
-    ) -> object:
-        """Return the value of ``param_name`` in the cell at the trial's ``grid_id``.
-
-        :param optuna.Study study: The active study.
-        :param optuna.trial.FrozenTrial trial: The trial being sampled for.
-        :param str param_name: Name of the axis being sampled.
-        :param optuna.distributions.BaseDistribution param_distribution: The axis's distribution.
-        :raises RuntimeError: The trial has no ``grid_id``.
-        :return object: The cell's value for the axis.
-        """
-        grid_id = trial.system_attrs.get("grid_id")
-        if type(grid_id) is not int:
-            raise RuntimeError(f"Trial {trial.number} has no grid_id to sample from.")
-        return self.cell_order(study)[grid_id][self._names.index(param_name)]
 
 
 class _ThreadRandomState(LazyRandomState, threading.local):
@@ -766,13 +608,13 @@ _PROPOSALS = 10
 
 
 class _DistinctSampler(optuna.samplers.BaseSampler):
-    """Sampler of a finite search space whose draws never repeat a configuration.
+    """Sampler of a finite search space, or one with repeats, whose draws never repeat a trial.
 
-    A draw keeps the first proposal of the phase's own sampler unless another draw holds it. Then
-    the sampler proposes again from another seed, and when it keeps to drawn configurations, as
-    TPE does around its best value or any sampler when few are left, the draw takes the nearest
-    one no draw holds. The configuration the phase inherits is drawn first. The members of one
-    repeat group are one draw.
+    A draw first completes the repeat values of the configurations drawn so far, kept trials
+    included. A new configuration is the one the phase inherits, else the first proposal of the
+    phase's own sampler unless another draw holds it. Then the sampler proposes again from another
+    seed, and when it keeps to drawn configurations, as TPE does around its best value or any
+    sampler when few are left, the draw takes the nearest one no draw holds.
     """
 
     def __init__(
@@ -784,26 +626,27 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         """Wrap a phase's sampler.
 
         :param optuna.samplers.BaseSampler sampler: The sampler that proposes.
-        :param Mapping[str, SearchParam] search_space: The phase's finite search space, excluding the repeat axis.
-        :param Repeats | None repeats: The phase's repeat axis, which ``sampler`` draws.
+        :param Mapping[str, SearchParam] search_space: The phase's search space, excluding the repeat axis.
+        :param Repeats | None repeats: The phase's repeat axis.
         """
         self.sampler = sampler
         self._search_space = dict(search_space)
-        self._members = 1 if repeats is None else len(repeats.values)
+        self._repeats = repeats
         self._lock = threading.Lock()
-        # Each draw's configuration by its place among the draws, for the time before its trial records it.
+        # Each draw's params by its position, for the time before its trial records them.
         self._given: dict[int, JsonObject] = {}
 
     def infer_relative_search_space(
         self, study: optuna.Study, trial: optuna.trial.FrozenTrial
     ) -> dict[str, optuna.distributions.BaseDistribution]:
-        """Draw every searched key together, since only a whole configuration can repeat another.
+        """Draw every key together, since only a whole trial can repeat another.
 
         :param optuna.Study study: The active study.
         :param optuna.trial.FrozenTrial trial: The trial being sampled for.
-        :return dict[str, optuna.distributions.BaseDistribution]: The search space.
+        :return dict[str, optuna.distributions.BaseDistribution]: The search space, with the repeat key.
         """
-        return {name: _distribution(param) for name, param in self._search_space.items()}
+        space = sampler_search_space(self._search_space, self._repeats)
+        return {name: _distribution(param) for name, param in space.items()}
 
     def sample_relative(
         self,
@@ -811,88 +654,98 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         trial: optuna.trial.FrozenTrial,
         search_space: dict[str, optuna.distributions.BaseDistribution],
     ) -> dict[str, object]:
-        """Give the trial's draw a configuration no other draw holds.
+        """Give the trial's draw params no other draw holds.
 
         :param optuna.Study study: The active study.
         :param optuna.trial.FrozenTrial trial: The trial being sampled for.
-        :param dict[str, optuna.distributions.BaseDistribution] search_space: The search space.
-        :return dict[str, object]: The configuration, empty for a rerun that carries its own.
+        :param dict[str, optuna.distributions.BaseDistribution] search_space: The search space, with the repeat key.
+        :return dict[str, object]: The params, empty for a rerun that carries its own.
         """
-        searched = self._search_space.keys()
-        if searched <= trial.params.keys():
+        if search_space.keys() <= trial.params.keys():
             return {}
         with self._lock:
             trials = study._storage.get_all_trials(study._study_id, deepcopy=False)
-            places = {
-                number: position // self._members
-                for number, position in _draw_positions(trials).items()
-            }
+            positions = _draw_positions(trials)
             drawn = dict(self._given)
             for row in trials:
-                if searched <= row.params.keys():
-                    drawn[places[row.number]] = {name: row.params[name] for name in searched}
+                if search_space.keys() <= row.params.keys():
+                    drawn[positions[row.number]] = {name: row.params[name] for name in search_space}
             # Another worker's earlier trial that has yet to draw goes first, so parallel workers
             # draw in the order one worker would.
             for row in trials:
-                place = places[row.number]
+                position = positions[row.number]
                 if (
                     row.number <= trial.number
                     and row.state == optuna.trial.TrialState.RUNNING
-                    and place not in drawn
+                    and position not in drawn
                 ):
-                    drawn[place] = self._given[place] = self._draw(study, row, place, drawn)
-            return dict(drawn[places[trial.number]])
+                    drawn[position] = self._given[position] = self._draw(study, row, drawn)
+            return dict(drawn[positions[trial.number]])
 
     def _draw(
         self,
         study: optuna.Study,
         trial: optuna.trial.FrozenTrial,
-        place: int,
         drawn: Mapping[int, JsonObject],
     ) -> JsonObject:
-        """Choose the configuration of one draw.
+        """Choose the params of one draw.
+
+        :param optuna.Study study: The active study, whose identity names the configuration to start from.
+        :param optuna.trial.FrozenTrial trial: The trial that makes the draw.
+        :param Mapping[int, JsonObject] drawn: The other draws' params by position.
+        :return JsonObject: The params.
+        """
+        space, repeats = self._search_space, self._repeats
+        tried: dict[str, JsonObject] = {}
+        for _, params in sorted(drawn.items(), key=lambda draw: draw[0]):
+            configuration = {name: params[name] for name in space}
+            tried.setdefault(configuration_id(space, configuration), configuration)
+        if repeats is not None:
+            held = {configuration_id(space, params) for params in drawn.values()}
+            for configuration in tried.values():
+                for value in repeats.values:
+                    member: JsonObject = {**configuration, repeats.key: value}
+                    if configuration_id(space, member) not in held:
+                        return member
+        record = _recorded_identity(study)
+        start = None if record is None else record["start"]
+        if start is None or configuration_id(space, start) in tried:
+            start = self._untried(study, trial, tried)
+        return start if repeats is None else {**start, repeats.key: repeats.values[0]}
+
+    def _untried(
+        self, study: optuna.Study, trial: optuna.trial.FrozenTrial, tried: Collection[str]
+    ) -> JsonObject:
+        """Choose a configuration that no draw holds.
 
         :param optuna.Study study: The active study.
         :param optuna.trial.FrozenTrial trial: The trial that makes the draw.
-        :param int place: The draw's place among the draws.
-        :param Mapping[int, JsonObject] drawn: The other draws' configurations by place.
+        :param Collection[str] tried: The :func:`configuration_id` of every drawn one.
         :return JsonObject: The configuration.
         """
-        tried = {configuration_id(self._search_space, params) for params in drawn.values()}
-        space, start = self._search_space, None
-        if (entry := _space_at(study, place * self._members)) is not None:
-            space, start = recorded_search_space(entry["search_space"]), entry["start"]
-        if start is not None and configuration_id(space, start) not in tried:
-            return start
         params: JsonObject = {}
         for proposal in range(_PROPOSALS):
             token = _PROPOSAL.set(proposal)
             try:
-                params = self._propose(study, trial, space)
+                params = self._propose(study, trial)
             finally:
                 _PROPOSAL.reset(token)
-            if configuration_id(space, params) not in tried:
+            if configuration_id(self._search_space, params) not in tried:
                 return params
-        return nearest_untried(space, params, tried)
+        return nearest_untried(self._search_space, params, tried)
 
-    def _propose(
-        self,
-        study: optuna.Study,
-        trial: optuna.trial.FrozenTrial,
-        space: Mapping[str, SearchParam],
-    ) -> JsonObject:
+    def _propose(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> JsonObject:
         """Ask the phase's sampler for a configuration, as an Optuna trial that suggests each key does.
 
         :param optuna.Study study: The active study.
         :param optuna.trial.FrozenTrial trial: The trial being sampled for.
-        :param Mapping[str, SearchParam] space: The search space the draw belongs to.
         :return JsonObject: The proposal.
         """
         together = self.sampler.sample_relative(
             study, trial, self.sampler.infer_relative_search_space(study, trial)
         )
         params: JsonObject = {}
-        for name, param in space.items():
+        for name, param in self._search_space.items():
             if param.size() == 1:
                 params[name] = param.value_at(0)
             elif name in together:
@@ -910,15 +763,15 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         param_name: str,
         param_distribution: optuna.distributions.BaseDistribution,
     ) -> object:
-        """Let the phase's sampler draw a key outside the search space: the repeat key.
+        """Refuse to draw one key, since :meth:`sample_relative` draws them all.
 
         :param optuna.Study study: The active study.
         :param optuna.trial.FrozenTrial trial: The trial being sampled for.
         :param str param_name: Name of the parameter being sampled.
         :param optuna.distributions.BaseDistribution param_distribution: Its distribution.
-        :return object: The sampled value.
+        :raises RuntimeError: Always.
         """
-        return self.sampler.sample_independent(study, trial, param_name, param_distribution)
+        raise RuntimeError(f"{param_name!r} is not in the search space of {study.study_name!r}.")
 
     def reseed_rng(self) -> None:
         """Reseed the phase's sampler, as Optuna asks in each worker thread."""
@@ -939,6 +792,52 @@ class _DistinctSampler(optuna.samplers.BaseSampler):
         :param Sequence[float] | None values: Its objective values, if any.
         """
         self.sampler.after_trial(study, trial, state, values)
+
+
+class _GridSampler(_DistinctSampler):
+    """Sampler that draws a grid's configurations in a seeded order and never stops a study."""
+
+    def __init__(
+        self,
+        search_space: Mapping[str, SearchParam],
+        repeats: Repeats | None,
+        *,
+        seed: int | None,
+    ) -> None:
+        """Shuffle the configurations as Optuna's grid sampler shuffles its grid for the same seed.
+
+        :param Mapping[str, SearchParam] search_space: The phase's search space, excluding the repeat axis.
+        :param Repeats | None repeats: The phase's repeat axis.
+        :param int | None seed: The phase's ``sampler.seed``; ``None`` shuffles as 0 does.
+        """
+        super().__init__(optuna.samplers.RandomSampler(), search_space, repeats)
+        axes = grid_search_space(search_space)
+        names = sorted(axes)
+        cells: list[JsonObject] = [
+            dict(zip(names, cell, strict=True))
+            for cell in itertools.product(*(axes[name] for name in names))
+        ]
+        shuffled = LazyRandomState(seed or 0).rng.permutation(len(cells))
+        self._order: dict[str, JsonObject] = {
+            configuration_id(search_space, cell): cell
+            for cell in (cells[int(index)] for index in shuffled)
+        }
+
+    def _untried(
+        self, study: optuna.Study, trial: optuna.trial.FrozenTrial, tried: Collection[str]
+    ) -> JsonObject:
+        """Choose the first configuration in the seeded order that no draw holds.
+
+        :param optuna.Study study: The active study.
+        :param optuna.trial.FrozenTrial trial: The trial that makes the draw.
+        :param Collection[str] tried: The :func:`configuration_id` of every drawn one.
+        :raises RuntimeError: Every configuration was drawn.
+        :return JsonObject: The configuration.
+        """
+        for identity, cell in self._order.items():
+            if identity not in tried:
+                return cell
+        raise RuntimeError(f"All {len(self._order)} configurations of the grid were drawn.")
 
 
 def _sampling_trial_for_reread(
@@ -986,21 +885,20 @@ def _build_sampler(
         search space.
     """
     if cfg.type == "grid":
-        return _PositionGridSampler(search_space, seed=cfg.seed, repeats=repeats)
-    sampler = _proposing_sampler(cfg, n_jobs, repeats=repeats, experiment=experiment)
-    if not search_space or space_size(search_space) is None:
+        return _GridSampler(search_space, repeats, seed=cfg.seed)
+    sampler = _proposing_sampler(cfg, n_jobs, experiment=experiment)
+    if repeats is None and space_size(search_space) is None:
         return sampler
     return _DistinctSampler(sampler, search_space, repeats)
 
 
 def _proposing_sampler(
-    cfg: Sampler, n_jobs: int, *, repeats: Repeats | None, experiment: Experiment | None
+    cfg: Sampler, n_jobs: int, *, experiment: Experiment | None
 ) -> optuna.samplers.BaseSampler:
     """Construct the sampler that proposes configurations, which can repeat one.
 
     :param Sampler cfg: Parsed sampler config other than a grid's.
     :param int n_jobs: Phase parallelism.
-    :param Repeats | None repeats: The phase's repeats block.
     :param Experiment | None experiment: Config whose bounds TPE's feasibility judges, if any.
     :return optuna.samplers.BaseSampler: A position-seeded sampler when seeded, Optuna's own
         when not.
@@ -1030,7 +928,7 @@ def _proposing_sampler(
     if cfg.type == "random":
         if cfg.seed is None:
             return optuna.samplers.RandomSampler()
-        return _PositionRandomSampler(seed=cfg.seed, repeats=repeats)
+        return _PositionRandomSampler(seed=cfg.seed)
     assert cfg.type == "cmaes"  # A grid orders its cells and proposes nothing.
     if cfg.seed is None:
         return optuna.samplers.CmaEsSampler()
@@ -1055,57 +953,17 @@ def _suggest(trial: optuna.Trial, name: str, p: SearchParam) -> float | int | st
     assert_never(p)
 
 
-GridAxisKind = Literal["int", "float", "categorical"]
-"""How a grid axis of choices is registered with Optuna."""
-
-
-def _grid_axis_kind(param: SearchParam) -> GridAxisKind:
-    """Say how a grid axis registers with Optuna: as an int or float range, which can grow, or as choices.
-
-    :param SearchParam param: A grid axis.
-    :return GridAxisKind: An int or float range's own type; for choices, ``int`` when every
-        choice is an int within +-2^53, ``float`` when every choice is a float, otherwise
-        ``categorical``.
-    """
-    if not isinstance(param, CategoricalParam):
-        return param.type
-    values = param.choices
-    if all(type(value) is int and abs(value) <= _OPTUNA_EXACT_INT_LIMIT for value in values):
-        return "int"
-    if all(type(value) is float for value in values):
-        return "float"
-    return "categorical"
-
-
 def _suggest_all(trial: optuna.Trial, phase: Phase) -> JsonObject:
-    """Suggest every sampler axis of a phase, keeping a param the trial already holds.
+    """Suggest every sampler axis of a phase, which returns the value a rerun already holds.
 
     :param optuna.Trial trial: The active Optuna trial.
     :param Phase phase: Phase whose ``search_space`` and repeat axis are drawn.
     :return JsonObject: The drawn value of every axis, by name.
     """
-    grid = phase.sampler.type == "grid"
-    recorded = trial.params
-    sampled: JsonObject = {}
-    for name, param in sampler_search_space(phase.search_space, phase.repeats).items():
-        if name in recorded:
-            # A rerun carries its source's value under its source's distribution, which a grown
-            # space widened; suggesting it again would return the same value and only warn.
-            sampled[name] = recorded[name]
-            continue
-        if grid and isinstance(param, CategoricalParam):
-            kind = _grid_axis_kind(param)
-            # The kind says every choice has that exact type, so each list holds them all.
-            if kind == "int":
-                ints = [choice for choice in param.choices if type(choice) is int]
-                sampled[name] = trial.suggest_int(name, min(ints), max(ints))
-                continue
-            if kind == "float":
-                floats = [choice for choice in param.choices if type(choice) is float]
-                sampled[name] = trial.suggest_float(name, min(floats), max(floats))
-                continue
-        sampled[name] = _suggest(trial, name, param)
-    return sampled
+    return {
+        name: _suggest(trial, name, param)
+        for name, param in sampler_search_space(phase.search_space, phase.repeats).items()
+    }
 
 
 def study_named(studies: Sequence[optuna.Study], study_name: str | None) -> optuna.Study | None:

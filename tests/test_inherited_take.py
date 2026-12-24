@@ -528,7 +528,7 @@ def test_a_refused_environment_adds_no_take_to_the_childs_study(
     with pytest.raises(StudyFingerprintMismatchError):
         run("parent", 1, 0)
 
-    assert phase_trials(child, "c") == before
+    assert [row for study in _studies(child) for row in study.get_trials()] == before
     run("child", 1, 0)
     assert count_launches(launches) == 3 + 2
 

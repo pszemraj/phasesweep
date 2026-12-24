@@ -183,8 +183,7 @@ def test_grid_covers_every_point_once_across_interruptions(
     _resume(study, space, count, n_jobs=n_jobs)
 
     assert _finished_draws(study) == _finished_draws(control)
-    grid_ids = [t.system_attrs["grid_id"] for t in study.get_trials() if t.state.name == "COMPLETE"]
-    assert sorted(grid_ids) == list(range(count))
+    assert len({params for _, params in _finished_draws(study)}) == count
 
 
 @pytest.mark.parametrize("n_jobs", [1, 2])
@@ -302,7 +301,7 @@ def test_a_finite_search_replaces_only_a_repeated_draw() -> None:
         _run(study, space, 24)
         return [(trial.params["k"], trial.params["d"]) for trial in study.trials]
 
-    proposed = configurations(_PositionRandomSampler(seed=5, repeats=repeats))[::2]
+    proposed = configurations(_PositionRandomSampler(seed=5))[::2]
     members = configurations(
         _build_sampler(Sampler(type="random", seed=5), _FINITE_SPACE, repeats=repeats)
     )

@@ -14,12 +14,7 @@ from optuna.trial import TrialState
 import phasesweep.engine.phase as phase_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.errors import (
-    PhaseTimeoutError,
-    PhaseTrialsFailedError,
-    TrialTargetRefusedError,
-)
-from phasesweep.engine.state import _finished_trials
+from phasesweep.engine.errors import PhaseTimeoutError, PhaseTrialsFailedError
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
@@ -322,8 +317,8 @@ def test_a_child_whose_new_values_all_break_a_bound_keeps_its_parents_result(
     assert len(_launched(launches)) == 3 + 5
 
 
-def test_kept_failures_read_after_a_launch_still_end_the_phase(tmp_path: Path) -> None:
-    """A gate only the child has makes it train the cell it had taken. The failures it keeps are read after that launch, so the failing cell is not trained again."""
+def test_a_gate_added_to_a_child_keeps_its_take_and_its_failures(tmp_path: Path) -> None:
+    """A gate only the child has is judged on the files of the trial it took, and the failures it keeps end the phase, so nothing trains again."""
     trainer, launches = _trainer(tmp_path, "3 1 0", always=True)
     parent = _experiment(tmp_path, trainer, "grid", 3, fixed_overrides={"y": 0})
     child: JsonObject = {
@@ -342,7 +337,7 @@ def test_kept_failures_read_after_a_launch_still_end_the_phase(tmp_path: Path) -
         return _launched(launches)[before:]
 
     assert run().count("3 1 0") == 2
-    assert run({"type": "required_file", "path": "stdout.log"}) == ["3 0 0"]
+    assert run({"type": "required_file", "path": "stdout.log"}) == []
 
 
 def test_a_value_added_later_trains_before_the_retries_an_earlier_run_left(
@@ -411,25 +406,6 @@ def test_a_value_added_after_an_accepted_timeout_trains(
     assert run_experiment(grid(1, 2, 3))["p"].params == {"x": 3}
 
     assert _launched(launches)[before] == "3 0 0"
-
-
-def test_a_grid_grown_past_its_retries_names_the_one_target_that_covers_it(
-    tmp_path: Path,
-) -> None:
-    """The retry of the failing value left the rest of the old ``n_trials`` unspent, so only the finished trials and the new value count."""
-    trainer, _ = _trainer(tmp_path, "1 0 0", always=True)
-    run_experiment(_experiment(tmp_path, trainer, "grid", 20, max_consecutive_failures=4))
-    space = {"x": {"type": "categorical", "choices": [1, 2, 3, 4]}}
-
-    def grown(target: int) -> Experiment:
-        return _experiment(
-            tmp_path, trainer, "grid", target, max_consecutive_failures=4, search_space=space
-        )
-
-    finished = len(_finished_trials(addressed_phase_study(grown(20)).trials))
-    with pytest.raises(TrialTargetRefusedError, match=f"it needs at least {finished + 1}\\.$"):
-        run_experiment(grown(finished))
-    run_experiment(grown(finished + 1))
 
 
 def test_a_failure_streak_that_ends_on_the_last_trial_publishes_the_winner(
@@ -534,6 +510,22 @@ def test_a_changed_goal_keeps_the_retries_that_completed_a_groups_members(
     kept = addressed_phase_study(tune(6, "maximize")).get_trials(states=[TrialState.COMPLETE])
     assert sorted(trial.value for trial in kept) == sorted(trial.value for trial in measured)
     assert winner.params["x"] in {trial.params["x"] for trial in kept}
+
+
+def test_a_changed_reading_launches_nothing_for_a_crash_its_retry_made_good(tmp_path: Path) -> None:
+    """Both values crashed and one was retried, which spent ``n_trials``. A gate added afterwards leaves no trial to retry the other one with."""
+    trainer, launches = _trainer(tmp_path, "1 0 0", "2 0 0")
+    space: JsonObject = {"x": {"type": "categorical", "choices": [1, 2]}}
+    first = _experiment(tmp_path, trainer, "grid", 3, search_space=space)
+    winner = run_experiment(first)["p"]
+    before = _launched(launches)
+    assert len(before) == 3
+
+    gate: JsonObject = {"type": "required_file", "path": "r.json"}
+    gated = _experiment(tmp_path, trainer, "grid", 3, search_space=space, gates=[gate])
+
+    assert run_experiment(gated)["p"].attempt_id == winner.attempt_id
+    assert _launched(launches) == before
 
 
 def test_a_kept_retry_with_a_result_takes_a_slot_beside_a_value_that_always_crashes(

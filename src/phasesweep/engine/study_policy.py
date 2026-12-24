@@ -18,7 +18,7 @@ from phasesweep.config.models import (
     Phase,
 )
 from phasesweep.config.search import distinct_trials, drawn_cells, draws_whole_groups
-from phasesweep.engine.attempts import _cleanup_uncertain_trials, _settle_waiting
+from phasesweep.engine.attempts import _cleanup_uncertain_trials
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
@@ -29,7 +29,6 @@ from phasesweep.engine.fingerprints import (
     _verify_recorded_identity,
     phase_study_name,
 )
-from phasesweep.engine.grid_order import recorded_search_space
 from phasesweep.engine.launch_environment import (
     _launch_preflight,
     _trainer_finished,
@@ -39,7 +38,6 @@ from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
     _counted_outcome,
     _draw_positions,
-    _held_retries,
     _measured_draw_positions,
     _retried_attempts,
     _settled_draw_positions,
@@ -64,7 +62,6 @@ from phasesweep.engine.state import (
     _finished_trials,
     _malformed_record,
     _ParsedTrialOutcome,
-    _recorded_identity,
     _rerun_source,
     _stopped_before_launch,
     _unique_trial_outcomes,
@@ -265,33 +262,9 @@ def _standing_abort(
     # A raised n_trials whose remainder lapsed leaves no slot, so the abort still stands.
     retired = finished < target and (
         _target_raised(phase, abort)
-        or (
-            streak is not None
-            and (phase.max_consecutive_failures > streak or _grew_once_tried(phase, study))
-        )
+        or (streak is not None and phase.max_consecutive_failures > streak)
     )
     return abort, retired
-
-
-def _grew_once_tried(phase: Phase, study: optuna.Study) -> bool:
-    """Say whether a finite search space gained values after every one it had was drawn, so its next draws are new work.
-
-    :param Phase phase: The phase, whose search space may be larger than the study's.
-    :param optuna.Study study: The phase's study.
-    :return bool: Whether the draws fill an earlier search space of the study and leave the current one open.
-    """
-    trials = study.get_trials(deepcopy=False)
-    record = _recorded_identity(study)
-    if record is None or distinct_trials(phase) is None or not _undrawn_cells(phase, trials):
-        return False
-    drawn = len(set(_draw_positions(trials).values()))
-    return any(
-        drawn
-        == distinct_trials(
-            phase.model_copy(update={"search_space": recorded_search_space(entry["search_space"])})
-        )
-        for entry in record["search_spaces"]
-    )
 
 
 def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:
@@ -315,8 +288,6 @@ class _AcceptedPartialDecision:
     measured_trials: int
     """Finished trials that measured their values."""
     timeout_scope: str
-    grid_cells: int | None
-    """The distinct trials of the phase it was accepted for, or ``None`` when they are endless."""
 
 
 def _at_accepted_partial_target(
@@ -328,13 +299,12 @@ def _at_accepted_partial_target(
 
     :param _AcceptedPartialDecision | None decision: Recorded decision, if any.
     :param Phase phase: Phase whose current target and opt-in are judged.
-    :return bool: Whether it was accepted at this target, for a search space no value was added to since.
+    :return bool: Whether it was accepted at this target.
     """
-    if decision is None or not phase.allow_incomplete_on_timeout:
-        return False
-    cells = distinct_trials(phase)
-    return phase.n_trials == decision.trial_target and (
-        decision.grid_cells is None or (cells is not None and cells <= decision.grid_cells)
+    return (
+        decision is not None
+        and phase.allow_incomplete_on_timeout
+        and phase.n_trials == decision.trial_target
     )
 
 
@@ -368,7 +338,6 @@ def _load_accepted_partial_decision(
     finished_trials = fields.get("finished_trials")
     measured_trials = fields.get("measured_trials")
     timeout_scope = fields.get("timeout_scope")
-    grid_cells = fields.get("grid_cells")
     if (
         fields.get("decision") != "accepted_partial_timeout"
         or type(trial_target) is not int
@@ -382,7 +351,6 @@ def _load_accepted_partial_decision(
         or measured_trials < 0
         or measured_trials > finished_trials
         or timeout_scope not in ("phase", "run")
-        or not (grid_cells is None or (type(grid_cells) is int and grid_cells > 0))
     ):
         raise _malformed_record(study, PHASE_DECISION_ATTR)
     return _AcceptedPartialDecision(
@@ -391,7 +359,6 @@ def _load_accepted_partial_decision(
         finished_trials=finished_trials,
         measured_trials=measured_trials,
         timeout_scope=timeout_scope,
-        grid_cells=grid_cells,
     )
 
 
@@ -407,7 +374,7 @@ def _record_accepted_partial_decision(
     """Write the accepted timeout boundary.
 
     :param optuna.Study study: The study accepting the boundary.
-    :param Phase phase: The phase, whose ``n_trials`` and search space the boundary was accepted for.
+    :param Phase phase: The phase, whose ``n_trials`` the boundary was accepted for.
     :param int outcome_sequence: The last completion sequence inside the boundary.
     :param int finished_trials: Finished trials inside the boundary.
     :param int measured_trials: COMPLETE trials inside the boundary.
@@ -423,7 +390,6 @@ def _record_accepted_partial_decision(
             "finished_trials": finished_trials,
             "measured_trials": measured_trials,
             "timeout_scope": timeout_scope,
-            "grid_cells": distinct_trials(phase),
         },
     )
 
@@ -629,7 +595,7 @@ def _trial_target_floor(
     target that resumed the phase past an abort, and the target a standing abort stopped at,
     which only a higher one retires. A target a launch accepted but never reached records no
     decision, so a run after an interruption may lower it. Nor does an abort that only ended
-    the retries, of a phase whose result stands or whose search space has grown since.
+    the retries of a phase whose result stands.
 
     :param optuna.Study study: Study whose recorded state is read.
     :param Phase phase: The phase.
@@ -650,7 +616,6 @@ def _trial_target_floor(
         abort is not None
         and isinstance(stopped := abort["trial_target"], int)
         and not retries_ended(study, experiment, phase)
-        and not _grew_once_tried(phase, study)
     ):
         floors.append((stopped, f"stopped at n_trials={stopped}"))
     # On a tie the finished count is the reason given: it is the one that cannot change.
@@ -663,28 +628,11 @@ def _validate_trial_target(study: optuna.Study, phase: Phase, experiment: Experi
     :param optuna.Study study: Existing study whose recorded target floor is checked.
     :param Phase phase: Phase config supplying the requested ``n_trials`` target.
     :param Experiment experiment: Config whose bounds judge the recorded abort.
-    :raises TrialTargetRefusedError: The target is below the recorded floor or too low for the
-        grid.
+    :raises TrialTargetRefusedError: The target is below the recorded floor.
     """
     floor, reason = _trial_target_floor(study, phase, experiment)
-    name = phase.name
-    # Every other sampler draws what n_trials has room for, so only a grid can come short.
-    grid = phase.sampler.type == "grid" and not phase.allow_partial_grid
-    trials = study.get_trials(deepcopy=False)
-    undrawn = _undrawn_cells(phase, trials) if grid else 0
-    minimum = floor
-    if undrawn:
-        # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
-        running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
-        minimum = max(floor, _trials_before_undrawn(trials, phase) + running + undrawn)
-    # The larger of the two needs is named, so a target that meets the refusal launches.
-    if phase.n_trials < minimum and minimum > floor:
-        raise TrialTargetRefusedError(
-            f"Phase {name!r}: n_trials={phase.n_trials} leaves too few trials for "
-            f"the enlarged grid's {plural(undrawn, 'undrawn cell')}; it needs at least {minimum}."
-        )
     if phase.n_trials < floor:
-        text = f"Phase {name!r} {reason}; the config requests n_trials={phase.n_trials}."
+        text = f"Phase {phase.name!r} {reason}; the config requests n_trials={phase.n_trials}."
         abort = _load_phase_policy_state(study, experiment).abort
         # The target it stopped at is refused as well, so the number that continues is named.
         if abort is not None and reason.startswith("stopped"):
@@ -807,7 +755,7 @@ def _scheduled_reruns(
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :param Phase | None phase: Phase whose target may retry a failed trial, or ``None`` for
         interrupted trials only.
-    :param bool after_undrawn: Also count the retries that wait for undrawn cells of a finite search space.
+    :param bool after_undrawn: Also count the retries of failures, which wait until a finite search has drawn every cell it will.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
     sources = _unreplaced_attempts(trials, interrupted=True)
@@ -823,10 +771,8 @@ def _scheduled_reruns(
         return sources
     undrawn = _undrawn_cells(phase, trials)
     cells = drawn_cells(phase, retried=_retried_attempts(trials))
-    if undrawn and not after_undrawn and distinct_trials(phase) is not None:
-        held = _held_retries(trials, phase)
-        return [trial for trial in sources if trial.number not in held]
-    if cells is None or phase.n_trials <= cells:
+    waits = undrawn and not after_undrawn and distinct_trials(phase) is not None
+    if waits or cells is None or phase.n_trials <= cells:
         return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
     finished = len(_finished_trials(trials))
@@ -841,8 +787,7 @@ def _rerun_slots(
 
     As in :func:`phasesweep.engine.reread.next_slot`, queued reruns launch first in trial-number
     order, then the reruns :func:`_scheduled_reruns` owes, and each spends one trial of the
-    target. Held retries (:func:`_held_retries`) come last, in what the undrawn cells leave. A rerun past the
-    remaining target stays queued or owed until a raised target reaches it.
+    target. A rerun past the remaining target stays queued or owed until a raised target reaches it.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :param Phase | None phase: Phase whose remaining target bounds the slots and may retry a
@@ -857,25 +802,7 @@ def _rerun_slots(
     slots = [*queued, *_scheduled_reruns(trials, phase, after_undrawn=True)]
     if phase is None:
         return slots
-    left = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
-    held = _held_retries(trials, phase)
-    first = [row for row in slots if row.number not in held][:left]
-    spare = max(0, left - len(first) - _undrawn_cells(phase, trials))
-    return [*first, *[row for row in slots if row.number in held][:spare]]
-
-
-def _trials_before_undrawn(trials: Sequence[optuna.trial.FrozenTrial], phase: Phase) -> int:
-    """Count the trials of a grid's target that are spent or owed before its undrawn cells.
-
-    A retry of a cell already tried waits for those cells (:func:`_held_retries`), so it claims none.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param Phase phase: The grid phase.
-    :return int: The finished trials and the reruns that launch before a new cell.
-    """
-    held = _held_retries(trials, phase)
-    owed = sum(row.number not in held for row in _rerun_slots(trials, None))
-    return len(_finished_trials(trials)) + owed
+    return slots[: max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))]
 
 
 def _pending_rerun_count(study: optuna.Study, phase: Phase, root: Path) -> int:
@@ -915,9 +842,7 @@ def _failed_draws(
 
     A settled draw (:func:`phasesweep.engine.optuna._settled_draw_positions`) is owed none.
 
-    A grid cell's position is its ``grid_id``; a seeded random repeat member's position fixes
-    its configuration slot and repeat value. The draw tried least goes first, so one that always
-    fails cannot take every slot. Among equals a trainer that finished waits for those that did
+    The draw tried least goes first, so one that always fails cannot take every slot. Among equals a trainer that finished waits for those that did
     not: its result is on disk, where corrected settings read it.
 
     :param Phase phase: Phase whose ``n_trials`` pays for the retries.
@@ -1189,17 +1114,10 @@ def with_next_launch(
 def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[int]:
     """Queue WAITING reruns for interrupted trials and the retries a raised target permits.
 
-    A queued trial launches before any draw, so retries still queued when a finite search space
-    gained a cell are settled as never started, and queued again after that cell.
-
     :param optuna.Study study: Study about to allocate work.
     :param Phase | None phase: Phase whose target above its draws may retry failed ones.
     :return list[int]: Newly queued trial numbers, interrupted sources first.
     """
-    trials = study.get_trials(deepcopy=False)
-    for number in () if phase is None else sorted(_held_retries(trials, phase)):
-        if trials[number].state == optuna.trial.TrialState.WAITING:
-            _settle_waiting(study, number, "the search gained a value to draw before this retry")
     trials = study.get_trials(deepcopy=False)
     sources = _scheduled_reruns(trials, phase)
     first = len(trials)

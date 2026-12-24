@@ -339,7 +339,7 @@ def _preflight_missing_reached_phase_environments(
     recorded = [study for studies in existing_studies.values() for study in studies]
     for _index, phase in experiment.phases_from(from_phase):
         if phase.name not in existing_studies:
-            # Checked even if its parent's winner could fill every draw, which is known only once
+            # Checked even if other phases' trials could fill every draw, which is known only once
             # the phases ahead have their winners.
             _launch_preflight(experiment, phase.name, None, later=(), recorded=recorded)
 

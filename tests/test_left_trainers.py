@@ -123,11 +123,11 @@ def test_a_refused_run_leaves_the_trainer_running(harness: RerunHarness) -> None
     experiment = harness.experiment("killed", _PHASE)
     config = harness.config(experiment)
     harness.interrupt(config, 1, signal.SIGKILL)
-    edited = harness.experiment("killed", _PHASE.model_copy(update={"fixed_overrides": {"a": 1}}))
+    # The deadline bounds the test: a run that waits is not refused before it.
+    edit = {"trial_command": f"{experiment.trial_command} --a=1", "timeout_seconds_per_run": 5.0}
 
-    with pytest.raises(StudyFingerprintMismatchError, match="fixed_overrides"):
-        # The deadline bounds the test: a run that waits is not refused before it.
-        run_experiment(edited.model_copy(update={"timeout_seconds_per_run": 5.0}))
+    with pytest.raises(StudyFingerprintMismatchError, match="trial_command"):
+        run_experiment(experiment.model_copy(update=edit))
 
     assert _trial_run_state(phase_trials(experiment)[1]) == "RUNNING"
     _finish_during_the_wait(harness, config, waiting=1)
@@ -148,6 +148,26 @@ def test_the_last_result_is_read_from_another_shell(
     _finish_during_the_wait(harness, config, waiting=1)
 
     assert _launches(harness) == 2
+
+
+@pytest.mark.parametrize(("high", "kept"), [(1.0, True), (1.1e-5, False)], ids=["wider", "without"])
+def test_an_edited_search_waits_only_for_a_trainer_whose_value_it_still_holds(
+    harness: RerunHarness, high: float, kept: bool
+) -> None:
+    """A range that still holds the value keeps the result of the trainer the killed run left. One that lost it stops the trainer instead of waiting."""
+    harness.interrupt(harness.config(harness.experiment("killed", _PHASE)), 0, signal.SIGKILL)
+    space = {"optimizer.lr": FloatParam(type="float", low=1e-5, high=high, log=True)}
+    edited = harness.experiment("killed", _PHASE.model_copy(update={"search_space": space}))
+
+    run = harness.spawn(harness.config(edited))
+    if kept:
+        while _WAITING not in harness.log.read_text():
+            assert run.poll() is None, harness.log.read_text()
+        harness.release()
+
+    assert run.wait(timeout=60) == 0, harness.log.read_text()
+    assert (_WAITING in harness.log.read_text()) == kept
+    assert _launches(harness) == (2 if kept else 3)
 
 
 def test_a_trainer_past_a_lowered_target_is_stopped(harness: RerunHarness) -> None:

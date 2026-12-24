@@ -45,6 +45,7 @@ from phasesweep.config.search import (
     _validate_sampler_search_space,
     distinct_trials,
     exponent_spelling,
+    inheritance_cell,
     phase_draws,
     respelled_number,
     sampler_search_space,
@@ -308,7 +309,7 @@ def _inherited_layers(experiment: Experiment) -> Iterator[tuple[Phase, JsonObjec
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
     """Warn about each searched key whose space excludes a stable value its inherited phases run at, or draws it as the other number type.
 
-    A parent's repeat key took several values even if its winner exports none of them. An integer and an equal float reach the trainer as different text, so the phase trains that value again; a stepped range is judged only where the phase could otherwise take its parent's measurement.
+    A parent's repeat key took several values even if its winner exports none of them. An integer and an equal float reach the trainer as different text, so the phase trains that value again, except zero; a stepped range is judged only where the phase could otherwise take its parent's measurement.
 
     :param Experiment experiment: Loaded experiment.
     :return Iterator[str]: One sentence per such key.
@@ -319,7 +320,8 @@ def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
             for parent in phase.inherits
             if (repeats := experiment.phase(parent).repeats) is not None
         }
-        for key, value in inherited_baselines(experiment, phase, layer).items():
+        baselines = inherited_baselines(experiment, phase, layer)
+        for key, value in inheritance_cell(phase.search_space, baselines).items():
             if key in repeated:
                 continue
             where = f"phases[{phase.name}].search_space.{key}"

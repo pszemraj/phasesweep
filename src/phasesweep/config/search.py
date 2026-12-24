@@ -200,7 +200,7 @@ SearchParam = Annotated[
 
 
 def inheritance_cell(space: Mapping[str, SearchParam], params: JsonObject) -> JsonObject:
-    """Match inherited values and draws on a search space's stepped float axes.
+    """Spell inherited values and draws as a search space draws them where the trainer sees no difference: a stepped float's rounding error and the number type of a zero.
 
     :param Mapping[str, SearchParam] space: The search space of the phase searching these keys.
     :param JsonObject params: The parent's baselines or a child's sampled values.
@@ -215,6 +215,10 @@ def inheritance_cell(space: Mapping[str, SearchParam], params: JsonObject) -> Js
             and (point := axis.inherited_point(value)) is not None
         ):
             cell[key] = point
+        elif axis is not None and value == 0:
+            # Every zero is one trainer input, whichever number type spells it.
+            zero = respelled_number(axis, value)
+            cell[key] = value if zero is None else zero
     return cell
 
 
@@ -536,6 +540,22 @@ def distinct_trials(phase: Phase) -> int | None:
     :return int | None: The count, or ``None`` when a float key without a step makes it endless.
     """
     return space_size(sampler_search_space(phase.search_space, phase.repeats))
+
+
+def inherited_start(phase: Phase, baselines: JsonObject) -> JsonObject | None:
+    """Find the configuration a phase inherits, which it draws first when its search space is finite and holds it.
+
+    :param Phase phase: The phase.
+    :param JsonObject baselines: The values its parents ran at, by searched key.
+    :return JsonObject | None: The configuration, or ``None`` when the phase has none to draw first.
+    """
+    if distinct_trials(phase) is None or not baselines:
+        return None
+    start = inheritance_cell(phase.search_space, baselines)
+    held = all(
+        key in start and space_draws(param, start[key]) for key, param in phase.search_space.items()
+    )
+    return start if held else None
 
 
 def drawn_cells(phase: Phase, *, retried: int) -> int | None:

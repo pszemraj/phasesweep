@@ -10,21 +10,25 @@ from __future__ import annotations
 import json
 import re
 import string
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import NamedTuple
 
 import optuna
 
+from phasesweep.config.composition import inherited_baselines, trainer_default_keys
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
     FloatParam,
     SearchParam,
+    inheritance_cell,
     sampler_search_space,
     space_contains,
 )
 from phasesweep.engine.fingerprints import (
+    _identity_payload,
+    _inherited_override_payload,
     _named_identity,
     _recorded_trainer_directory,
     _trainer_directory_identity,
@@ -34,7 +38,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.launch_environment import _trainer_finished
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.state import _recorded_identity
+from phasesweep.engine.state import Winner, _recorded_identity
 from phasesweep.engine.trial_dirs import ProducingAttempt, producing_attempts
 from phasesweep.runtime.commands import compose_trainer_input, flatten_trainer_config
 from phasesweep.runtime.json import (
@@ -296,6 +300,86 @@ def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> Tr
     return TrainingPool(
         sorted(attempts, key=lambda attempt: _launched_at(attempt.owner.trial)), studies
     )
+
+
+def redrawn_params(
+    experiment: Experiment, study: optuna.Study, payload: JsonObject, phase: Phase
+) -> dict[int, JsonObject]:
+    """Find the params under which a phase draws again what the trials of a study trained.
+
+    :param Experiment experiment: The current config.
+    :param optuna.Study study: One of the phase's studies.
+    :param JsonObject payload: The phase's current identity payload.
+    :param Phase phase: The phase.
+    :return dict[int, JsonObject]: The params by trial number, without the trials it no longer draws.
+    """
+    source = _payload_today(experiment, study)
+    if source is None:
+        return {}
+    searched = json_object(json_object(source["phase"])["search_space"]).keys()
+    found = {}
+    for trial in study.get_trials(deepcopy=False):
+        # A trial stopped before it drew its values trained nothing.
+        if searched <= trial.params.keys():
+            trained = trained_input(source, json_object(trial.params))
+            params = None if trained is None else drawn_params(payload, phase, trained)
+            if params is not None:
+                found[trial.number] = params
+    return found
+
+
+class MeasuredStart(NamedTuple):
+    """The configuration an inheriting phase starts from, which a parent's winner trained."""
+
+    #: The phase whose winner trained it.
+    parent: str
+    #: The searched keys' values there.
+    baselines: JsonObject
+    #: The searched keys no config layer sets, which ran at the trainer's own defaults.
+    defaults: list[str]
+
+
+def measured_start(
+    experiment: Experiment, phase: Phase, inherited: Mapping[str, Winner]
+) -> MeasuredStart | None:
+    """Find the parent whose winner trained, repeat for repeat, the configuration a phase starts from.
+
+    A gate the parent does not have could reject its winner, and another ``reduce`` scores it differently, so such a parent measured nothing the phase can compare with.
+
+    :param Experiment experiment: The config.
+    :param Phase phase: The phase.
+    :param Mapping[str, Winner] inherited: The parents' winners or stand-ins, by phase name.
+    :return MeasuredStart | None: The first such parent in ``inherits`` order, if any.
+    """
+
+    def trained(source: Phase, layer: JsonObject, params: JsonObject) -> set[str | None]:
+        """Key what each repeat member of one configuration of a phase trains."""
+        payload = _identity_payload(experiment, source, layer)
+        members: list[JsonObject] = (
+            [{}]
+            if source.repeats is None
+            else [{source.repeats.key: value} for value in source.repeats.values]
+        )
+        inputs = [trained_input(payload, {**params, **member}) for member in members]
+        return {None if each is None else each.key for each in inputs}
+
+    layer = _inherited_override_payload(phase, inherited)
+    baselines = inherited_baselines(experiment, phase, layer)
+    defaults = trainer_default_keys(experiment, phase, layer)
+    if not phase.search_space or len(baselines) + len(defaults) < len(phase.search_space):
+        return None
+    wanted = trained(phase, layer, baselines)
+    reduction = phase.repeats and phase.repeats.reduce
+    for name in phase.inherits:
+        source = experiment.phase(name)
+        if (
+            all(gate in source.gates for gate in phase.gates)
+            and (source.repeats and source.repeats.reduce) == reduction
+            and None not in wanted
+            and trained(source, {}, dict(inherited[name].effective_overrides)) == wanted
+        ):
+            return MeasuredStart(name, inheritance_cell(phase.search_space, baselines), defaults)
+    return None
 
 
 def _launched_at(trial: optuna.trial.FrozenTrial) -> tuple[datetime, int]:

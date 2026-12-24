@@ -201,27 +201,6 @@ def test_repeats_tie_goes_to_the_group_with_the_lowest_member_draw_position() ->
     assert winner.confound["checks"]["tie"]["detail"]["tied_trials"] == [3]
 
 
-def test_seeded_random_duplicate_configs_rank_as_separate_slots() -> None:
-    """Two slots that drew the same params are two groups, never one oversized group, and with no other configuration the tie check is not run."""
-    study = _make_study()
-    _add_group(study, 1, [0.4, 0.4, 0.4])
-    _add_group(study, 1, [0.3, 0.3, 0.3])
-
-    slotted = select_winner(study, _repeats(_make_exp(), sampler="random"), phase_name="p")
-
-    assert slotted.trial_number == 5
-    assert slotted.metric == pytest.approx(0.3)
-    assert slotted.confound["ranked_groups"] == [[0, 1, 2], [3, 4, 5]]
-    assert slotted.confound["checks"]["tie"] == {
-        "verdict": "n/a",
-        "reason": "only one configuration was ranked",
-    }
-    with pytest.raises(
-        NoFeasibleTrialError, match="no repeat group is complete; each needs all 3 trials"
-    ):
-        select_winner(study, _repeats(_make_exp()), phase_name="p")
-
-
 @pytest.mark.parametrize("bounded", [False, True], ids=["inside", "outside"])
 def test_a_group_short_of_its_crashed_member_names_the_target_that_retries_it(
     tmp_path: Path, bounded: bool

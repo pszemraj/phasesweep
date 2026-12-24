@@ -454,7 +454,6 @@ def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
         {
             "schema_version": PHASE_DECISION_SCHEMA_VERSION,
             "decision": "accepted_partial_timeout",
-            "grid_cells": None,
             "trial_target": target,
             "outcome_sequence": _recorded_outcome_sequence(study),
             "finished_trials": len(_finished_trials(trials)),

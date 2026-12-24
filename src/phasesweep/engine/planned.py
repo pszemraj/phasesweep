@@ -90,8 +90,7 @@ class PlannedTrainings:
         )
         if not self.marks or distinct_trials(phase) is None:
             return lending, 0
-        whole = draws_whole_space(phase)
-        if not whole and self._open_start(experiment, phase, inherited):
+        if not draws_whole_space(phase) and self._open_start(experiment, phase, inherited):
             # Which configurations the search draws depends on the one it starts from.
             lending = lending._replace(attempts=())
         payload = _identity_payload(experiment, phase, inherited)
@@ -118,11 +117,7 @@ class PlannedTrainings:
                 unsettled += 1
             else:
                 settled.add(_digest(params))
-        most = len(settled) + unsettled
-        if draws_adaptively(phase) and not whole:
-            # An adaptive search is sure of nothing but its start.
-            most = min(most, 1 if phase.repeats is None else len(phase.repeats.values))
-        return lending, most
+        return lending, len(settled) + unsettled
 
     def add(
         self,

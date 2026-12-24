@@ -89,8 +89,7 @@ def _preflight_existing_studies(
     :raises StudySchemaMismatchError: A phase's study uses an incompatible
         storage schema.
     :raises TrialTargetRefusedError: A phase's study already accepted a
-        higher trial target than the current config requests, or an enlarged
-        grid needs more trials than it requests.
+        higher trial target than the current config requests.
     :raises ProcessCleanupUncertainError: Stale-trial cleanup could not be
         confirmed safe for a phase's study.
     :raises StudyFingerprintMismatchError: A reached study recorded another experiment or
@@ -153,12 +152,8 @@ def _preflight_existing_studies(
     recovery.refresh_trials_csv(loaded)
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
     # effective target nor the need for a trainer is known, and the run reports pending evidence.
-    recorded = next((study for found in studies.values() for study in found), None)
-    if recorded is not None and not report.unreadable_evidence:
-        pool = training_pool(experiment, experiment_studies_for(recorded))
-        errors.extend(
-            _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
-        )
+    if not report.unreadable_evidence:
+        errors.extend(_study_refusals(experiment, studies, from_phase=from_phase))
     _raise_collected_errors(errors)
     return studies
 
@@ -175,9 +170,29 @@ def check_recorded_studies(
     """
     errors: list[Exception] = []
     studies = _checked_studies(ledger.experiment, ledger.studies, errors)
-    errors.extend(_reached_study_refusals(ledger.experiment, studies, from_phase=from_phase))
+    errors.extend(_study_refusals(ledger.experiment, studies, from_phase=from_phase))
     _raise_collected_errors(errors)
     return studies
+
+
+def _study_refusals(
+    experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
+    *,
+    from_phase: str | None,
+) -> list[Exception]:
+    """Collect what refuses the reached studies, given what the whole experiment trained.
+
+    :param Experiment experiment: Current experiment config.
+    :param Mapping[str, Sequence[optuna.Study]] studies: The checked studies of each phase.
+    :param str | None from_phase: Optional first phase the run executes.
+    :return list[Exception]: The refusals in phase order.
+    """
+    recorded = next((study for found in studies.values() for study in found), None)
+    if recorded is None:
+        return []
+    pool = training_pool(experiment, experiment_studies_for(recorded))
+    return _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
 
 
 def _checked_studies(

@@ -48,10 +48,10 @@ from phasesweep.engine.evidence import (
 )
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
-    _stamp_identity,
     _verify_fingerprint,
     new_study_note,
     phase_study_name,
+    refuse_changed_training,
 )
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.launch_environment import (
@@ -88,7 +88,6 @@ from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
     adopt_kept_attempts,
-    adoption_identity,
     changed_environment_note,
     launch_batch,
     next_slot,
@@ -122,7 +121,6 @@ from phasesweep.engine.state import (
     _completed_trainer_duration,
     _finished_trials,
     _parsed_trial_outcome,
-    _recorded_identity,
     _trainer_seconds,
     _trial_lifecycle,
     _trial_outcome_payload,
@@ -1262,12 +1260,8 @@ def _run_phase(
     if study.user_attrs.get(STUDY_SCHEMA_ATTR) is None:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
     others, environment = reusable_studies(experiment, phase, inherited, study, siblings)
-    # A stopped first read can leave a stamped identity without rows.
-    chosen = None
     if not study.get_trials(deepcopy=False):
-        chosen = adoption_identity(experiment, phase, inherited, others)
-        if chosen is not None and chosen != _recorded_identity(study):
-            _stamp_identity(study, chosen)
+        refuse_changed_training(experiment, phase, inherited, others)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
     # The pool is read from storage, since the claim-time snapshot misses what earlier phases
@@ -1312,10 +1306,10 @@ def _run_phase(
     # A study that holds only the rows just taken is as new as an empty one, unless it continues
     # the trials of a study that trained the same input, now or between launches.
     adopts = plan is not None and (plan.whole_run.total > 0 or plan.partial)
-    if chosen is None and not adopts and len(study.get_trials(deepcopy=False)) == len(takes):
+    if not adopts and len(study.get_trials(deepcopy=False)) == len(takes):
         changed = changed_environment_note(experiment, phase, inherited, siblings)
         note = (
-            new_study_note(experiment, phase, inherited, siblings)
+            new_study_note(phase, inherited, siblings)
             if changed is None
             else f"starts a new study, since {changed}"
         )

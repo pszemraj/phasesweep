@@ -1391,8 +1391,9 @@ def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
         n_trials=2,
         allow_partial_grid=True,
         gpu_policy="none",
-        sampler=Sampler(type="grid", seed=1),
-        search_space={"x": IntParam(type="int", low=0, high=1)},
+        # This seed draws 0, 1, 2 in order.
+        sampler=Sampler(type="grid", seed=5),
+        search_space={"x": IntParam(type="int", low=0, high=2)},
     )
     child = Phase(
         name="child",
@@ -1415,8 +1416,8 @@ def test_prune_refuses_while_the_next_parent_winner_chooses_the_child_study(
     assert run_experiment(original)["parent"].effective_overrides == {"x": 1}
     gate = RequiredFileGate(type="required_file", path="ckpt.bin")
     edited = child if earlier else child.model_copy(update={"gates": [gate]})
-    larger = {"n_trials": 3, "search_space": {"x": IntParam(type="int", low=0, high=2)}}
-    grown = original.model_copy(update={"phases": [parent.model_copy(update=larger), edited]})
+    raised = parent.model_copy(update={"n_trials": 3})
+    grown = original.model_copy(update={"phases": [raised, edited]})
     directories = sorted(_experiment_dir(grown).glob("*/trial_*"))
     assert directories
 
@@ -1598,68 +1599,12 @@ def test_prune_refuses_until_a_run_reads_a_killed_runners_finished_trials(
     assert run_experiment(corrected)["p"].metric == 1
 
 
-def test_prune_refuses_while_the_next_run_rereads_a_trial_after_a_launch(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A trial the next run re-reads between launches holds a score only that run reads.
-
-    The first run maximizes by mistake. A corrected goal with a new checkpoint gate re-reads
-    only the first grid cell, ``x=2``. A value appended to the grid then takes the next draw
-    position, so the next run launches ``x=3`` first and re-reads ``x=1``, the winner under the
-    corrected goal, after it. Prune and its preview refuse, deleting nothing, as they do for a
-    re-read before any launch, and the dry run names that re-read. After the run, prune keeps
-    the winner a run without the prune selects.
-    """
-    two = {"x": IntParam(type="int", low=1, high=2)}
-    grid = {
-        "sampler": Sampler(type="grid", seed=6),
-        "gates": [RequiredFileGate(type="required_file", path="ckpt.bin")],
-    }
-    measured = _experiment(tmp_path, n_trials=2, search_space=two, sampler=grid["sampler"])
-    original = measured.model_copy(
-        update={"metric": measured.metric.model_copy(update={"goal": "maximize"})}
-    )
-    assert run_experiment(original)["p"].metric == 2
-    directories = {row.params["x"]: _directory(row) for row in _rows(original)}
-    corrected = _experiment(tmp_path, n_trials=1, allow_partial_grid=True, search_space=two, **grid)
-    assert run_experiment(corrected)["p"].metric == 2
-    grown = _experiment(
-        tmp_path, n_trials=3, search_space={"x": IntParam(type="int", low=1, high=3)}, **grid
-    )
-
-    refusal = (
-        "The reading settings of phase 'p' changed since 1 finished trial was scored (gates: "
-        '[] -> [{"path":"ckpt.bin","type":"required_file"}]), so prune cannot tell which trial '
-        "the next run selects."
-    )
-    for attempt in (prune_ops.plan_prune, _prune):
-        with pytest.raises(prune_ops.PruneRefusedError) as refused:
-            attempt(grown)
-        assert str(refused.value) == refusal
-    with _experiment_lock(grown), pytest.raises(prune_ops.PruneRefusedError) as waiting:
-        prune_ops.plan_prune(grown, active=True)
-    assert str(waiting.value) == refusal
-    assert waiting.value.action is OperatorAction.RETRY
-    assert all(directory.is_dir() for directory in directories.values())
-    caplog.set_level(logging.INFO)
-    run_experiment(grown, dry_run=True)
-    assert any(line.endswith("would re-read 1 finished trial") for line in plan_lines(caplog))
-
-    assert run_experiment(grown)["p"].metric == 1
-    assert directories[1] not in {entry.path for entry in _prune(grown).deletions}
-    assert run_experiment(grown)["p"].metric == 1
-
-
-@pytest.mark.parametrize("after_launch", [False, True], ids=["at-once", "after-a-launch"])
-def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(
-    tmp_path: Path, after_launch: bool
-) -> None:
+def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(tmp_path: Path) -> None:
     """A run places the recorded scores a corrected goal carries, and which of them wins follows from that.
 
     The first run maximizes by mistake. Corrected with a target of two, the grid keeps ``x=3`` and
-    ``x=2`` and drops ``x=1``. With ``x=3`` carried by a one-trial run and a fourth value added,
-    the next run launches ``x=4`` before it carries ``x=2``. Prune and its preview refuse, deleting
-    nothing, and after that run prune keeps ``x=2``, which wins.
+    ``x=2`` and drops ``x=1``. Prune and its preview refuse, deleting nothing, and after that run
+    prune keeps ``x=2``, which wins.
     """
     grid = {"sampler": Sampler(type="grid", seed=8), "allow_partial_grid": True}
     three = {"x": IntParam(type="int", low=1, high=3)}
@@ -1670,23 +1615,19 @@ def test_prune_refuses_until_a_run_carries_the_trials_of_a_corrected_goal(
     assert run_experiment(original)["p"].metric == 3
     directories = {row.params["x"]: _directory(row) for row in _rows(original)}
     corrected = _experiment(tmp_path, n_trials=2, search_space=three, **grid)
-    if after_launch:
-        run_experiment(_experiment(tmp_path, n_trials=1, search_space=three, **grid))
-        four = {"x": IntParam(type="int", low=1, high=4)}
-        corrected = _experiment(tmp_path, n_trials=3, search_space=four, **grid)
 
-    trials = "1 finished trial was" if after_launch else "2 finished trials were"
     for attempt in (prune_ops.plan_prune, _prune):
         with pytest.raises(prune_ops.PruneRefusedError) as refused:
             attempt(corrected)
         assert str(refused.value) == (
-            f"The reading settings of phase 'p' changed since {trials} scored (metric.goal: "
-            '"maximize" -> "minimize"), so prune cannot tell which trial the next run selects.'
+            "The reading settings of phase 'p' changed since 2 finished trials were scored "
+            '(metric.goal: "maximize" -> "minimize"), so prune cannot tell which trial the next '
+            "run selects."
         )
     assert all(directory.is_dir() for directory in directories.values())
 
     assert run_experiment(corrected)["p"].metric == 2
-    assert [row.params["x"] for row in _rows(corrected)] == ([3, 4, 2] if after_launch else [3, 2])
+    assert [row.params["x"] for row in _rows(corrected)] == [3, 2]
     assert directories[2] not in {entry.path for entry in _prune(corrected).deletions}
     assert run_experiment(corrected)["p"].metric == 2
 
@@ -1841,9 +1782,9 @@ def test_prune_keeps_the_target_of_a_link_from_a_removed_phase_that_never_publis
         sampler=Sampler(type="grid"),
         search_space={"x": IntParam(type="int", low=0, high=1)},
     )
-    wider = {"x": IntParam(type="int", low=0, high=2)}
+    others = {"x": IntParam(type="int", low=2, high=4)}
     q = p.model_copy(
-        update={"name": "q", "max_consecutive_failures": 1, "n_trials": 3, "search_space": wider}
+        update={"name": "q", "max_consecutive_failures": 1, "n_trials": 3, "search_space": others}
     )
     if shared:
         (tmp_path / "shared").mkdir()

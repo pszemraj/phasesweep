@@ -48,10 +48,9 @@ from phasesweep.engine.trial import (
     unset_listed_sentence,
 )
 from phasesweep.errors import (
+    CHANGED_VARIABLES_STEP,
     MIXED_VARIABLES_STEP,
-    NEW_PHASE,
     OperatorAction,
-    changed_variables_step,
 )
 from phasesweep.runtime.json import json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
@@ -189,10 +188,22 @@ def checkpoint_from_elsewhere(
     for trial in producers:
         if same_cohort(current, trial):
             continue
-        changes = _environment_entries(_recorded_environment(current, trial) or {}, current.tracked)
-        named = f" ({capped_listing(list(changes.values()))})" if changes else ""
+        changes = environment_changes(current, trial)
+        named = f" ({changes})" if changes else ""
         return f"trial {trial.number} trained there under another trainer environment{named}"
     return None
+
+
+def environment_changes(current: EnvironmentIdentity, trial: optuna.trial.FrozenTrial) -> str:
+    """List the tracked variables that differ from a trial's, with old and new value.
+
+    :param EnvironmentIdentity current: Semantic environment this invocation composes.
+    :param optuna.trial.FrozenTrial trial: The trial, whose trainer finished.
+    :return str: The variables, empty when the trial recorded no environment to compare.
+    """
+    recorded = _recorded_environment(current, trial)
+    changes = {} if recorded is None else _environment_entries(recorded, current.tracked)
+    return capped_listing(list(changes.values()))
 
 
 def _trainer_finished(trial: optuna.trial.FrozenTrial) -> bool:
@@ -260,7 +271,6 @@ def _environment_holders(
 
 
 def phase_environment(
-    phase: Phase,
     current: EnvironmentIdentity,
     studies: Sequence[optuna.Study],
     root: Path,
@@ -273,7 +283,6 @@ def phase_environment(
     this invocation composes, so a launch refused for another environment names the one that
     every trial of the study shares. Where none does, the launch decides.
 
-    :param Phase phase: The phase.
     :param EnvironmentIdentity current: The environment this invocation composes.
     :param Sequence[optuna.Study] studies: The phase's own studies, the one that decides first.
     :param Path root: The artifact root where the tree is now.
@@ -346,8 +355,7 @@ def _validate_environment_cohort(
             f"The recorded trials of phase {phase.name!r} ran under another trainer environment. "
             f"{change}",
             action=OperatorAction.FIX_CONFIG,
-            # A finished phase replays under any environment, so only this one trains again.
-            remediation=changed_variables_step(NEW_PHASE),
+            remediation=CHANGED_VARIABLES_STEP,
         )
 
 

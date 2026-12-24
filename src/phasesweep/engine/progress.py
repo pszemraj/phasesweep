@@ -16,7 +16,6 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, _rerun_source
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
 from phasesweep.run_report import duration_text, progress_line, report
@@ -79,7 +78,7 @@ def _configuration_tail(phase: Phase, params: Mapping[str, object]) -> list[str]
     :param Mapping[str, object] params: The trial's parameters.
     :return list[str]: One ``key=value`` fact per param, then ``repeat key=value``.
     """
-    axis = repeat_axis(phase.repeats, phase.sampler.type)
+    axis = phase.repeats
     tail = param_facts(
         {key: value for key, value in params.items() if axis is None or key != axis.key}
     )

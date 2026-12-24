@@ -37,7 +37,6 @@ from phasesweep.engine.evidence import (
     _trial_objective_provenance,
     _verify_winner_evidence,
 )
-from phasesweep.engine.inherited_measurement import measured_inheritance
 from phasesweep.engine.launch_environment import _trainer_finished
 from phasesweep.engine.ledger import phase_studies_for, producer_studies_for
 from phasesweep.engine.optuna import (
@@ -92,6 +91,7 @@ from phasesweep.engine.study_policy import (
     stopped_on_an_error,
     with_next_launch,
 )
+from phasesweep.engine.trainings import measured_start
 from phasesweep.engine.trial_dirs import (
     directory_history,
     directory_launches,
@@ -641,7 +641,7 @@ def _inherited_advisory(
 ) -> str | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    The parent is the one :func:`phasesweep.engine.inherited_measurement.measured_inheritance` finds among finished measurements under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. Only identical sets of attempts represent the same measurement. A stop between repeat members can leave a child with some members from an earlier parent winner even when the last member matches.
+    The parent is the one :func:`phasesweep.engine.trainings.measured_start` finds, under the same recorded trainer environment. A searched key no config layer sets ran at the trainer's own default in the parent, which is the phase's starting point for it too, so it is named instead of valued. Without such a parent, or with a fixed override that changes the input, there is nothing to compare and nothing is said. Only identical sets of attempts represent the same measurement. A stop between repeat members can leave a child with some members from an earlier parent winner even when the last member matches.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
@@ -651,15 +651,13 @@ def _inherited_advisory(
     """
     if winner.trainer_env_digest is None:
         return None
-    found = measured_inheritance(
-        experiment,
-        phase,
-        inherited,
-        environment=lambda parent: parent.trainer_env_digest == winner.trainer_env_digest,
-    )
+    found = measured_start(experiment, phase, inherited)
     if found is None:
         return None
-    parent, measured, baselines, defaults, _cells = found
+    parent, baselines, defaults = found
+    measured = inherited[parent]
+    if measured.trainer_env_digest != winner.trainer_env_digest:
+        return None
     metric, params = winner.metric, inheritance_cell(phase.search_space, winner.params)
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
     if sign * metric < sign * measured.metric:
@@ -833,7 +831,7 @@ def _ranked_code_sources(
         trial, oldest first, ``None`` for an attempt that recorded none.
     """
     sources: dict[int, list[CodeState | None]] = {}
-    # A row taken from a parent's winner carries no link to the attempts before it; its producer does.
+    # A row taken from another phase carries no link to the attempts before it; its producer does.
     taken = taken_rows(study)
     reruns = [
         trial for trial in ranked if RERUN_OF_ATTR in trial.user_attrs or trial.number in taken

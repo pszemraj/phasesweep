@@ -13,6 +13,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import sampler_search_space, space_contains
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
 from phasesweep.engine.attempts import (
     _attempt_subject,
@@ -31,6 +32,7 @@ from phasesweep.engine.attempts import (
     _trial_attempt,
 )
 from phasesweep.engine.errors import StudyStorageUnavailableError
+from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
 from phasesweep.engine.progress import _configuration_tail
@@ -39,6 +41,7 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     TRIAL_DIR_ATTR,
+    _recorded_identity,
     _unique_trial_outcomes,
 )
 from phasesweep.errors import (
@@ -394,10 +397,16 @@ def await_left_trainers(
                     # A refused run neither waits for a trainer nor stops one.
                     refuse()
                 # A lowered target can have no slot left for a trial. Its trainer is stopped before
-                # the wait, during which it could finish and exceed the target.
-                slots = max(0, trials_left(study, experiment, phase) - ended)
-                for _, record, _, _ in left[slots:]:
-                    _resolve_attempt(record, confirm=True)
+                # the wait, during which it could finish and exceed the target. A study from before an
+                # edit to the search counts nothing: another one takes its trials.
+                record = _recorded_identity(study)
+                slots = len(left)
+                if record is not None and study.study_name == phase_study_name(
+                    experiment, phase, _recorded_inheritance(record)
+                ):
+                    slots = max(0, trials_left(study, experiment, phase) - ended)
+                for _, attempt, _, _ in left[slots:]:
+                    _resolve_attempt(attempt, confirm=True)
                 for trial, _, identity, age in left[:slots]:
                     limit = math.inf if timeout is None else time.monotonic() + timeout - age
                     waiting.append((limit, identity))
@@ -422,7 +431,7 @@ def await_left_trainers(
 def _left_in(
     experiment: Experiment, phase: Phase, study: optuna.Study
 ) -> tuple[list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]], int]:
-    """Find the trials of one study whose trainer runs on under a live guardian.
+    """Find the trials of one study whose trainer runs on under a live guardian, on values the phase still searches.
 
     :param Experiment experiment: Experiment supplying the artifact root.
     :param Phase phase: Phase that owns ``study``.
@@ -434,7 +443,14 @@ def _left_in(
     left = []
     ended = 0
     root = _experiment_dir(experiment)
+    space = sampler_search_space(phase.search_space, phase.repeats)
     for trial in study.get_trials(deepcopy=False, states=(_RUNNING,)):
+        # The edited search dropped its value, so no draw would take its result.
+        if any(
+            name in space and not space_contains(space[name], value)
+            for name, value in trial.params.items()
+        ):
+            continue
         # Recovery words the refusal of a record that cannot be used.
         with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
             # Asked first: the slot of a finished trainer can hold the reader of its evidence,

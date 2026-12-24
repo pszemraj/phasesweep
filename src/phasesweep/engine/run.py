@@ -32,7 +32,12 @@ from phasesweep.config.models import (
     _metric_semantics_payload,
     experiment_warnings,
 )
-from phasesweep.config.search import distinct_trials, sampler_warnings, search_space_warnings
+from phasesweep.config.search import (
+    distinct_trials,
+    sampler_warnings,
+    search_space_warnings,
+    space_draws,
+)
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.cleanup import await_left_trainers
 from phasesweep.engine.errors import (
@@ -40,7 +45,6 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
 )
-from phasesweep.engine.inherited_measurement import measured_inheritance
 from phasesweep.engine.optuna import _trial_count_state, study_named, taken_rows
 from phasesweep.engine.phase import _run_phase
 from phasesweep.engine.preview import (
@@ -63,6 +67,7 @@ from phasesweep.engine.state import (
     _unreplaced_attempts,
     _winning_trials,
 )
+from phasesweep.engine.trainings import measured_start
 from phasesweep.engine.trial_dirs import checkpoint_warnings, producing_attempts
 from phasesweep.errors import (
     OperatorAction,
@@ -146,9 +151,9 @@ class PublicationHook(Protocol):
 
 
 def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
-    """Warn per phase whose only obstacle to taking its parent's winner is a searched key left to the trainer's default.
+    """Warn per phase that trains its parent's winner again only because a searched key is left to the trainer's default.
 
-    The one judge of a take (:func:`phasesweep.engine.inherited_measurement.measured_inheritance`) decides it from the config alone, with stand-in winners and no environment, as a dry run does before the parent runs: it finds a parent whose winner trained the phase's start, and a key no config layer sets leaves no cell to take it with. A phase that leaves out the value of another searched key draws no such cell. Only a phase with a finite search space takes, so only that is named.
+    The config alone decides it, with stand-in winners (:func:`phasesweep.engine.trainings.measured_start`). A trial that names the key's value and one that leaves it to the trainer are two inputs. An endless search space seldom draws the default, and one that leaves out another inherited value never draws the winner, so neither is named.
 
     :param Experiment experiment: Validated experiment.
     :return Iterator[str]: One sentence per such phase naming every such key.
@@ -159,8 +164,15 @@ def trainer_default_warnings(experiment: Experiment) -> Iterator[str]:
         stand_ins[phase.name] = _placeholder_winner(phase, inherited)
         if distinct_trials(phase) is None:
             continue
-        found = measured_inheritance(experiment, phase, inherited, environment=None)
-        if found is None or found.cells is not None or not found.baselines_in_space(phase):
+        found = measured_start(experiment, phase, inherited)
+        if (
+            found is None
+            or not found.defaults
+            or not all(
+                space_draws(phase.search_space[key], value)
+                for key, value in found.baselines.items()
+            )
+        ):
             continue
         unset = found.defaults
         one = len(unset) == 1

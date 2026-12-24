@@ -18,6 +18,7 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.state import TRIAL_DIR_ATTR
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
+    addressed_phase_study,
     count_launches,
     invoke_cli,
     json_key_metric,
@@ -53,7 +54,7 @@ def _plan(experiment: Experiment) -> dict[str, str | None]:
 
 def _parent_reference(experiment: Experiment, x: float) -> str:
     """Name the directory of the parent's trial at ``x``."""
-    (row,) = [row for row in phase_trials(experiment, "p") if row.params["x"] == x]
+    (row,) = [row for row in addressed_phase_study(experiment).trials if row.params["x"] == x]
     return _trial_dir_reference(Path(str(row.user_attrs[TRIAL_DIR_ATTR])))
 
 
@@ -73,7 +74,7 @@ def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(
     plan = _plan(grown)
 
     taken = str(before["p"].trial_dir)
-    assert plan[taken] == "for phase c: winner under other settings"
+    assert plan[taken] == "winner under other settings"
     assert plan[str(after["p"].trial_dir)] == "current winner"
     deleted = {reference for reference, kept in plan.items() if kept is None}
     trained_by_child = {reference for reference in plan if reference.startswith("c/")}
@@ -81,7 +82,7 @@ def test_prune_keeps_the_directory_a_child_took_after_the_parent_moves_on(
     assert deleted == {_parent_reference(grown, 1.0), *trained_by_child}
 
     shown = invoke_cli(["prune", str(config), "--confirm"]).output
-    assert "for phase c: winner under other settings" in shown
+    assert "winner under other settings" in shown
     winners = run_experiment(grown)
 
     assert count_launches(launches) == 5
@@ -128,7 +129,7 @@ def test_a_corrected_goal_publishes_a_pruned_parent_trial_and_its_child_takes_it
 
 
 def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> None:
-    """A child that took the parent's x=2 row and aborted on its other cell publishes nothing; with the parent's grid grown and not run, prune keeps x=2's directory and the child's failed one, and deletes the parent's x=1."""
+    """A child that took the parent's x=2 row and aborted on its other cell publishes nothing; prune keeps x=2's directory and the child's failed one, and deletes the parent's x=1. With the parent's grid grown and not run, prune waits for the run that carries its trials."""
     trainer, launches = write_xy_trainer(tmp_path, fail_y=1.0)
     child: JsonObject = {"max_consecutive_failures": 1}
     first = parent_child_experiment(tmp_path, trainer, parent=_TWO_CELLS, child=child)
@@ -142,12 +143,12 @@ def test_prune_keeps_the_directory_an_unpublished_child_took(tmp_path: Path) -> 
     taken = _parent_reference(first, 2.0)
     assert rows[taken] == "COMPLETE"
     (failed,) = [reference for reference in rows if reference.startswith("c/")]
-    grown = parent_child_experiment(tmp_path, trainer, parent=_THREE_CELLS, child=child)
-
-    plan = _plan(grown)
+    plan = _plan(first)
 
     assert plan[taken] is not None
     assert (plan[failed] or "").startswith("FAIL")
     assert {reference for reference, kept in plan.items() if kept is None} == {
-        _parent_reference(grown, 1.0)
+        _parent_reference(first, 1.0)
     }
+    with pytest.raises(prune_ops.PruneRefusedError, match="can move 2 finished trials of phase"):
+        _plan(parent_child_experiment(tmp_path, trainer, parent=_THREE_CELLS, child=child))

@@ -112,10 +112,8 @@ def test_grid_reruns_points_interrupted_by_sigint_and_sigkill(harness: RerunHarn
     harness.complete(config)
 
     assert rerun not in _assert_matches_control(harness, experiment, phase)
-    grid_ids = [
-        t.system_attrs["grid_id"] for t in phase_trials(experiment) if t.state.name == "COMPLETE"
-    ]
-    assert sorted(grid_ids) == list(range(6))
+    done = [t.params for t in phase_trials(experiment) if t.state.name == "COMPLETE"]
+    assert len(done) == len({tuple(sorted(params.items())) for params in done}) == 6
 
 
 def test_seeded_random_repeats_rerun_a_chain_of_interruptions(harness: RerunHarness) -> None:

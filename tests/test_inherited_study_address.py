@@ -16,6 +16,7 @@ from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.fingerprints import (
+    _identity_payload,
     _inherited_override_payload,
     _phase_fingerprint,
     phase_study_name,
@@ -23,8 +24,8 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.prune import PruneRefusedError, plan_prune
 from phasesweep.engine.read import inspect_status
-from phasesweep.engine.reread import _as_trained
 from phasesweep.engine.state import TRAINER_ENV_ATTR, Winner
+from phasesweep.engine.trainings import trained_input
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import RequiredFileGate
 from phasesweep.runtime.json import JsonObject, JsonValue
@@ -152,7 +153,7 @@ def test_a_parent_change_to_a_key_the_child_replaces_keeps_the_child_study() -> 
 def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_one_reuses_the_old(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A grown parent with a new winner runs the child again in a second study and says so, keeps the first study's trials, and a renamed parent whose winner is the first one again launches nothing for the child."""
+    """A grown parent with a new winner runs the child again in a second study and says so, keeps the first study's trials, and a renamed parent whose winner is the first one again launches nothing."""
     trainer, calls = _trainer(tmp_path)
     run_experiment(_plan(tmp_path, trainer, [3, 5]))
     ((first_name, first),) = _child_studies(_plan(tmp_path, trainer, [3, 5])).items()
@@ -173,7 +174,7 @@ def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_on
     reverted = _plan(tmp_path, trainer, [3, 5], parent="narrow")
     before = len(_calls(calls))
     assert run_experiment(reverted)["child"].effective_overrides["x"] == 3
-    assert sorted(_calls(calls)[before:]) == ["3,0", "5,0"]
+    assert _calls(calls)[before:] == []
     assert sorted(len(trials) for trials in _child_studies(reverted).values()) == [2, 2]
 
 
@@ -363,7 +364,7 @@ def test_a_changed_tracked_variable_trains_the_phase_again_instead_of_stopping_t
 def test_a_refused_shell_leaves_the_study_as_the_shell_it_names_can_finish_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The last phase finished a cell under one ``DATA_TAG``, and after a phase was inserted another cell's trainer was killed under a second one, so its retry continues what it trained there. A run over both cells from the first shell is refused without touching any study, and the shell its message names trains what is missing and publishes that environment's results only."""
+    """The last phase finished a cell under one ``DATA_TAG``, and after a phase was inserted another cell's trainer was killed under a second one, so its retry continues what it trained there. A run over both cells from the first shell is refused without touching any trial, and the shell its message names trains what is missing and publishes that environment's results only."""
     trainer, _ = _sum_trainer(tmp_path)
     trainer.write_text(
         trainer.read_text().replace("raise SystemExit(3)", "os.kill(os.getpid(), 9)")
@@ -388,10 +389,12 @@ def test_a_refused_shell_leaves_the_study_as_the_shell_it_names_can_finish_it(
     with pytest.raises(StudyFingerprintMismatchError, match='DATA_TAG "b" -> "a"'):
         run_experiment(grown)
 
-    assert _child_studies(grown, "last") == before
+    held = {name: trials for name, trials in _child_studies(grown, "last").items() if trials}
+    assert held == before
     monkeypatch.setenv("DATA_TAG", "b")
     assert run_experiment(grown)["last"].metric == 3
-    finished = _newest_last_study(grown).get_trials(states=[TrialState.COMPLETE])
+    trials = max(_child_studies(grown, "last").values(), key=len)
+    finished = [trial for trial in trials if trial.state == TrialState.COMPLETE]
     assert sorted(trial.params["y"] for trial in finished) == [0, 1]
     assert {trial.user_attrs[TRAINER_ENV_ATTR]["DATA_TAG"] for trial in finished} == {"b"}
 
@@ -422,17 +425,6 @@ def _last(experiment: Experiment, **fields: object) -> Experiment:
     """Return the experiment with fields of its last phase replaced."""
     last = experiment.phases[-1].model_copy(update=fields)
     return experiment.model_copy(update={"phases": [*experiment.phases[:-1], last]})
-
-
-def _newest_last_study(experiment: Experiment) -> optuna.Study:
-    """Load the study of ``last`` that started latest."""
-    storage = _resolve_storage(experiment.resolved_storage)
-    studies = [
-        optuna.load_study(study_name=name, storage=storage)
-        for name in optuna.get_all_study_names(storage)
-        if "::last::" in name
-    ]
-    return max(studies, key=lambda study: study.trials[0].datetime_start.timestamp())
 
 
 @pytest.mark.integration
@@ -493,28 +485,33 @@ def test_a_fixed_phases_retry_that_measured_goes_before_the_crash_it_replaced(
     [
         (0.0, {"optimizer": {"name": "sgd", "lr": 0.0}}, True),
         (0.0, {"optimizer": {"name": "sgd"}, "optimizer.lr": 0.0}, False),
-        (0.0, {"optimizer": {"name": "sgd", "lr": 0}}, False),
+        (0.0, {"optimizer": {"name": "sgd", "lr": 0}}, True),
+        (1.0, {"optimizer": {"name": "sgd", "lr": 1}}, False),
+        (0.0, {"optimizer": {"name": "sgd", "lr": False}}, False),
         ("{trial_id}", {"optimizer": {"name": "sgd", "lr": "{trial_id}"}}, False),
     ],
-    ids=["same", "literal-dotted-key", "integer", "placeholder"],
+    ids=["same", "literal-dotted-key", "zero", "integer", "false", "placeholder"],
 )
 def test_only_the_same_composed_input_counts_as_trained_alike(
     lr: JsonValue, base: JsonObject, alike: bool
 ) -> None:
-    """An inherited value is the same input as that value in ``trainer_config``, but not as a literal dotted key, another number type or a placeholder that only the base config fills in."""
+    """An inherited value is the same input as that value in ``trainer_config``, and every zero is one value, but a literal dotted key, another number type or a placeholder that only the base config fills in is another input."""
 
-    def composed(config: JsonObject, inherited: JsonObject) -> JsonObject:
-        return _as_trained(
-            {
-                "override_format": "yaml_file",
-                "trainer_config": config,
-                "inherited_effective_overrides": inherited,
-                "phase": {"name": "p", "fixed_overrides": {}},
-            }
+    def key(config: JsonObject, inherited: JsonObject) -> str:
+        phase = Phase(name="p", n_trials=1, gpu_policy="none")
+        experiment = make_experiment(
+            storage="auto",
+            trial_command="echo {config_path}",
+            override_format="yaml_file",
+            trainer_config=config,
+            phases=[phase],
         )
+        trained = trained_input(_identity_payload(experiment, phase, inherited), {})
+        assert trained is not None
+        return trained.key
 
-    inheriting = composed({"optimizer": {"name": "sgd"}}, {"optimizer.lr": lr})
-    assert (composed(base, {}) == inheriting) is alike
+    inheriting = key({"optimizer": {"name": "sgd"}}, {"optimizer.lr": lr})
+    assert (key(base, {}) == inheriting) is alike
 
 
 @pytest.mark.integration

@@ -5,7 +5,6 @@ A dry run, preflight and ``status`` need the study a run would leave without rea
 
 from __future__ import annotations
 
-import contextlib
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -15,13 +14,13 @@ import optuna
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import conditional_retries, retries_failures
-from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialEvidenceMissingError
+from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
     StudyAddress,
     _judge_record,
     reading_settings,
-    study_recorded_root,
+    refuse_changed_training,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
 from phasesweep.engine.optuna import _trial_run_state, _trial_target, study_named
@@ -31,12 +30,10 @@ from phasesweep.engine.reread import (
     Adoption,
     Launch,
     ReadingChanges,
-    _compatible_studies,
     _partial_replay,
     _PartialReplay,
     _replay_walk,
     _with_abort,
-    adoption_identity,
     assumed_reader,
     carry_partial_decision,
     kept_attempts,
@@ -48,7 +45,6 @@ from phasesweep.engine.reread import (
 from phasesweep.engine.state import (
     FINISHED_TRIAL_STATES,
     _finished_trials,
-    _recorded_identity,
     _trial_interrupted,
 )
 from phasesweep.engine.study_policy import (
@@ -167,44 +163,20 @@ def plan_adoption(
     :param Lending lending: What other phases trained for the phase, defaults to nothing.
     :param bool any_shell: Whether the run may start from another shell than this one
         (:func:`reusable_studies`), defaults to False.
-    :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
-    :return AdoptionPlan | None: The projection, or ``None`` when no compatible study exists
-        and nothing is lent.
+    :raises StudyFingerprintMismatchError: See :func:`phasesweep.engine.fingerprints.refuse_changed_training`.
+    :return AdoptionPlan | None: The projection, or ``None`` when the study takes nothing.
     """
     others, _ = reusable_studies(experiment, phase, inherited, study, studies, any_shell=any_shell)
     if not others and not lending.attempts:
         return None
-    record = None if study is None else _recorded_identity(study)
+    record = None
     if study is None or not study.get_trials(deepcopy=False):
-        stamped = record
-        record = adoption_identity(experiment, phase, inherited, others)
-        if record is None:
-            # Lent and kept rows fill a study no other study of the phase shapes, under its own identity.
-            record = (
-                stamped
-                or _judge_record(
-                    None, (), study_name, experiment, phase, inherited, recorded_root=None
-                ).record
-            )
-    elif record is not None:
-        # The run records a grown search space before it adopts, so the projection walks the
-        # cells and draws growth adds; a refused config keeps the recorded identity and the
-        # ordinary fingerprint check reports it.
-        with contextlib.suppress(StudyFingerprintMismatchError):
-            judged = _judge_record(
-                record,
-                study.get_trials(deepcopy=False),
-                study.study_name,
-                experiment,
-                phase,
-                inherited,
-                recorded_root=study_recorded_root(study),
-            )
-            record = judged.record or record
-    if record is None:
-        return None
+        refuse_changed_training(experiment, phase, inherited, others)
+        record = _judge_record(
+            None, (), study_name, experiment, phase, inherited, recorded_root=None
+        ).record
     mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
-    if not lending.attempts and not _compatible_studies(experiment, phase, mirror, others):
+    if not kept_attempts(experiment, phase, mirror, others, lending):
         return None
     complete, replay = _project(
         experiment, phase, mirror, others, lending, _COMPLETE, replay=None, study_name=study_name
@@ -305,7 +277,7 @@ def _project(
     :param str study_name: The study's address.
     :return tuple[_Projection, _PartialReplay | None]: The projection, and the replay it used.
     """
-    pool, draws = kept_attempts(experiment, phase, mirror, others, lending)
+    pool = kept_attempts(experiment, phase, mirror, others, lending)
     abort, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
     if not retired:
         # The run adopts nothing past an abort the config does not retire.
@@ -318,10 +290,10 @@ def _project(
     tail: list[Adopt] = []
     read = assumed_reader(experiment, assumed)
     if assumed == _COMPLETE and retired:
-        replay = _partial_replay(experiment, phase, mirror, others, pool, draws)
+        replay = _partial_replay(experiment, phase, mirror, others, pool)
     if replay is not None:
         asked: int | None = None
-        for step in _replay_walk(experiment, phase, mirror, pool, read, draws=draws, replay=replay):
+        for step in _replay_walk(experiment, phase, mirror, pool, read, replay=replay):
             if isinstance(step, Launch):
                 asked = step.asked
             else:
@@ -348,7 +320,7 @@ def _project(
     launches = 0
     unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
     stopped = False
-    for step in walk(experiment, phase, mirror, pool, read, draws=draws, through_launches=True):
+    for step in walk(experiment, phase, mirror, pool, read, through_launches=True):
         if isinstance(step, Adopt):
             whole_run.count(step, experiment, phase)
             _extend_tail(tail, step)
@@ -429,7 +401,9 @@ def _pending_notice(rereads: int, changes: ReadingChanges, phase: str) -> Pendin
     """
     reuses = f"the next run reuses up to {plural(rereads, 'finished trial')}."
     if not changes.keys:
-        text = f"Phase {phase!r} has not run since the phases before it changed; {reuses}"
+        text = (
+            f"Phase {phase!r} has not run since its search or a phase before it changed; {reuses}"
+        )
         return PendingRereadNotice(message=text, statement=text, finished_trials=rereads)
     opening = f"Phase {phase!r} has not started under the current reading settings"
     statement = f"{opening} ({changes.keys} changed); {reuses}"
@@ -515,9 +489,8 @@ def addressed_adoption(
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
     :param bool any_shell: Whether the run may start from another shell than this one
         (:func:`reusable_studies`), defaults to False.
-    :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
-    :return AddressedAdoption | None: The projection, or ``None`` when no other study is
-        compatible.
+    :raises StudyFingerprintMismatchError: See :func:`phasesweep.engine.fingerprints.refuse_changed_training`.
+    :return AddressedAdoption | None: The projection, or ``None`` when the study takes nothing.
     """
     plan = plan_adoption(
         experiment,

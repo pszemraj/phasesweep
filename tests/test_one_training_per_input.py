@@ -171,6 +171,7 @@ _AUDIT: JsonObject = {
     "repeats": {"key": "seed", "values": [0, 1, 2]},
 }
 _TPE: JsonObject = {"sampler": {"type": "tpe", "seed": 0}}
+_RANDOM: JsonObject = {"sampler": {"type": "random", "seed": 0}}
 _FAMILY = Step([_p(), _c()], 3 + 1)
 
 
@@ -182,7 +183,25 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
         pytest.param(
             [_FAMILY, Step([_p(2, 4), _c()], 0), Step([_p(), _c()], 0)], id="value-removed-and-back"
         ),
-        pytest.param([_FAMILY, Step([_p(2, 4, 5), _c()], 1)], id="value-swapped"),
+        pytest.param([_FAMILY, Step([_p(2, 4, 5), _c()], 1, open=True)], id="value-swapped"),
+        pytest.param(
+            [Step([_p(1.5, 2.5)], 2), Step([_p(0, 1.5, 2.5)], 1)], id="integer-added-among-floats"
+        ),
+        pytest.param([Step([_p("1", "2")], 2), Step([_p("1", "2", "4")], 1)], id="text-added"),
+        pytest.param(
+            [Step([_p(**_TPE)], 3), Step([_p(1, 2, 4, 5, **_TPE)], 1)], id="value-added-under-tpe"
+        ),
+        pytest.param(
+            [Step([_p(**_RANDOM)], 3), Step([_p(1, 2, 4, 5, **_RANDOM)], 1)],
+            id="value-added-under-random",
+        ),
+        pytest.param(
+            [
+                Step([_p(1, 2, 4, 5, **_RANDOM, seeds=[0, 1], n_trials=4)], 4),
+                Step([_p(1, 2, 4, 5, **_RANDOM, seeds=[0, 1, 2], n_trials=6)], 2),
+            ],
+            id="repeat-added-to-part-of-a-search",
+        ),
         pytest.param(
             [_FAMILY, Step([_p(sampler={"type": "grid", "seed": 7}), _c()], 0)], id="grid-seeded"
         ),
@@ -290,6 +309,17 @@ _FAMILY = Step([_p(), _c()], 3 + 1)
             ],
             id="tpe-range-widened",
         ),
+        *(
+            pytest.param(
+                [
+                    Step([_drawn(sampler, 4.0, 3)], 3),
+                    Step([{**_drawn(sampler, 4.0, 3), "name": "q"}], 0),
+                    Step([{**_drawn(sampler, 6.0, 5), "name": "r"}], 2),
+                ],
+                id=f"{sampler}-phase-renamed-and-range-widened",
+            )
+            for sampler in ("random", "tpe")
+        ),
         pytest.param([Step([_p(**_TPE)], 3), Step([_p()], 0)], id="tpe-changed-to-grid"),
         pytest.param(
             [Step([_p()], 3), Step([_p(2, 4, 5)], 1, key="loss2")],
@@ -322,6 +352,31 @@ def test_an_edit_trains_only_what_no_trial_trained(
         assert step.open or least == most
         run_experiment(experiment)
         assert len(_launched(tmp_path)) - before == step.needed
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("sampler", ["tpe", "cmaes", "random"])
+def test_a_search_of_part_of_its_values_takes_those_another_phase_trained(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str
+) -> None:
+    """The sampler still decides which values are tried, and a value it draws that another phase finished is taken."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    space: JsonObject = {"x": {"type": "int", "low": 1, "high": 8}}
+    search = {
+        **_drawn(sampler, 0.0, 5),
+        "name": "q",
+        "search_space": space,
+    }
+    experiment = _experiment(tmp_path, Step([_p(1, 2, 3, 4, 5, 6), search], 0))
+    least, most = _counted(experiment, caplog)
+
+    run_experiment(experiment)
+
+    launched = _launched(tmp_path)
+    assert len(launched) == len(set(launched))
+    assert least <= len(launched) <= most
+    assert len({row.params["x"] for row in phase_trials(experiment, "q")}) == 5
 
 
 @pytest.mark.integration

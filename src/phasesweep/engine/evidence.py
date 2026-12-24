@@ -758,8 +758,7 @@ def _verify_trial_evidence_dir(
             destination = read_evidence_baseline(attempt_dir).wandb_destination
         except ValueError as exc:
             raise TrialEvidenceMissingError(f"{subject}: {as_sentence(exc)}") from exc
-        # A row taken from a parent whose gates include the phase's read the parent's other
-        # gates too (`measured_inheritance`), so the capture holds at least the phase's.
+        # The capture of a row taken from another phase can hold that phase's other gates too.
         gate_keys = None if capture is None else capture.get("gate_keys")
         if (
             capture is None
@@ -823,8 +822,8 @@ def _verify_trial_evidence_dir(
         spec = MlflowExtractor.model_validate(verification.mlflow_query["objective"])
         identity = observation_id(spec)
         # The bound run, not the configured address or run_mode, is the evidence's source;
-        # the launch-time target check holds the address to the tree's runs. A row taken
-        # from a parent whose gates include the phase's read the parent's other gates too.
+        # the launch-time target check holds the address to the tree's runs. The capture of a
+        # row taken from another phase can hold that phase's other gates too.
         if (
             bound != borrowed
             or capture["binding"] != binding

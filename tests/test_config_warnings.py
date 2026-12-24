@@ -137,13 +137,14 @@ def test_a_space_that_leaves_out_the_inherited_value_warns(
 def test_a_grid_that_draws_the_inherited_number_as_another_type_names_both_spellings(
     tmp_path: Path,
 ) -> None:
-    """The phase retrains what its parent measured, since the trainer gets other text."""
-    phases = _chained({"lr": {"type": "float", "low": 0.0, "high": 0.2, "step": 0.1}})
+    """The phase retrains what its parent measured, since the trainer gets other text. A zero is the same input under both types."""
+    phases = _chained({"lr": {"type": "float", "low": 0.0, "high": 1.0, "step": 0.5}})
     phases[1] |= {"sampler": {"type": "grid"}, "n_trials": 2, "allow_partial_grid": True}
 
-    (warning,) = _warnings(tmp_path, trainer_config={"lr": 0}, phases=phases)
+    (warning,) = _warnings(tmp_path, trainer_config={"lr": 1}, phases=phases)
 
-    assert "lr draws 0.0 where its inherited phases run at 0" in warning
+    assert "lr draws 1.0 where its inherited phases run at 1" in warning
+    assert _warnings(tmp_path, trainer_config={"lr": 0}, phases=phases) == []
 
 
 _CELL_WARNING = "trains again what its parent measured"

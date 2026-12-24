@@ -231,39 +231,7 @@ def test_a_top_up_after_passing_through_a_tracked_variable_keeps_one_environment
 
 
 @pytest.mark.integration
-def test_preview_finds_the_directory_of_a_trial_carried_under_a_new_number(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A dry run resolves a carried trial's directory by the attempt that opened it, as the run does, when the new study numbers that trial differently."""
-    trainer, launches = _trainer(tmp_path)
-    phase = _phase("grid", 1)
-    run_experiment(_config(tmp_path, trainer, phase, "acc"))
-    run_experiment(_config(tmp_path, trainer, phase))
-    two = phase.model_copy(update={"n_trials": 2})
-    source = _config(tmp_path, trainer, two, "acc")
-    run_experiment(source)
-    grown = two.model_copy(
-        update={"search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])}}
-    )
-    run_experiment(_config(tmp_path, trainer, grown))
-    target = _config(tmp_path, trainer, grown.model_copy(update={"n_trials": 3}), "acc", "maximize")
-    caplog.set_level(logging.INFO)
-
-    run_experiment(target, dry_run=True)
-
-    assert "nothing to run, 3 trials already finished" in caplog.text
-    assert "recorded evidence is damaged" not in caplog.text
-    assert "is refused" not in caplog.text
-    winner = run_experiment(target)["p"]
-    assert _launches(launches) == 3
-    # The source study's second trial is the new study's third.
-    carried = addressed_phase_study(target).trials[2].user_attrs[ATTEMPT_ID_ATTR]
-    assert carried == addressed_phase_study(source).trials[1].user_attrs[ATTEMPT_ID_ATTR]
-    assert (winner.metric, winner.params) == (101, {"x": 4})
-
-
-@pytest.mark.integration
-def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(tmp_path: Path) -> None:
+def test_a_read_stopped_at_the_deadline_leaves_every_trial_to_the_rerun(tmp_path: Path) -> None:
     """A timed-out evidence read cannot freeze the target at a partial winner, and the rerun keeps every trial."""
     trainer, launches = _trainer(tmp_path)
     phase = _phase("grid", 1)
@@ -293,13 +261,13 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(tmp_path:
                 deadline_exhausted=True,
             ),
         ) as read,
-        pytest.raises(PhaseTimeoutError, match="while re-reading finished trials"),
+        pytest.raises(PhaseTimeoutError, match="reached timeout_seconds_per_phase=60"),
     ):
         run_experiment(target)
 
     assert read.call_count == 1
-    assert len(addressed_phase_study(target).trials) == 2
-    assert _launches(launches) == 3
+    assert len(addressed_phase_study(target).trials) == 1
+    assert _launches(launches) == 2
     winner = run_experiment(target)["p"]
     rows = addressed_phase_study(target).trials
     assert sorted(row.params["x"] for row in rows) == [1, 2, 3, 4]
@@ -312,7 +280,7 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(tmp_path:
 def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Resuming a sibling's checkpoint leaves its finished draw available after a new grid cell."""
+    """A grown grid keeps a sibling's finished draws, continues its interrupted one from the checkpoint and then trains the new value."""
     launches = tmp_path / "launches"
     started = tmp_path / "started"
     trainer = write_trainer(
@@ -336,7 +304,7 @@ def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
         Path(args.out).write_text(json.dumps({{"loss": args.x, "acc": 100 + args.x}}))
         """,
     )
-    # The sibling draws 3, 1, 2. Growing the grid after just 3 gives the target 3, 2, 4, 1.
+    # This seed draws 3, 1, 2.
     phase = _phase("grid", 1).model_copy(update={"sampler": Sampler(type="grid", seed=32)})
     run_experiment(_config(tmp_path, trainer, phase))
     timed = phase.model_copy(update={"n_trials": 3, "timeout_seconds_per_phase": 600})
@@ -362,9 +330,9 @@ def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
     rows = addressed_phase_study(target).trials
     assert launches.read_text().splitlines() == ["3.0 0", "1.0 0", "2.0 0", "2.0 1", "4.0 0"]
     assert winner.attempt_id == donor.user_attrs[ATTEMPT_ID_ATTR]
-    assert rows[1].user_attrs[ATTEMPT_ID_ATTR] == interrupted.user_attrs[ATTEMPT_ID_ATTR]
-    assert rows[2].user_attrs[RERUN_OF_ATTR] == 1
-    assert rows[2].user_attrs[TRIAL_DIR_ATTR] == interrupted.user_attrs[TRIAL_DIR_ATTR]
+    assert rows[2].user_attrs[ATTEMPT_ID_ATTR] == interrupted.user_attrs[ATTEMPT_ID_ATTR]
+    assert rows[3].user_attrs[RERUN_OF_ATTR] == 2
+    assert rows[3].user_attrs[TRIAL_DIR_ATTR] == interrupted.user_attrs[TRIAL_DIR_ATTR]
 
 
 @pytest.mark.integration
