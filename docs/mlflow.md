@@ -51,14 +51,15 @@ Use `phasesweep explain mlflow` for the [connection and polling settings](../src
 
 The controller needs permission to create and end runs, log metrics, parameters and tags, and upload artifacts.
 
-Before allocating the first trial, PhaseSweep resolves the experiment and binds the generation-summary run. It checks the target before each phase and trial launch. A failed check, or a run creation MLflow gives no answer to, stops the run and spends no trial slots, so the next run measures the same values; before the first trial it also leaves the current generation unchanged. A creation MLflow refuses for the run itself, such as a rejected name, fails that trial, as an unanswered one does with `storage: null`, which has no next run. A publication without launches creates its summary during delivery.
+Before allocating the first trial, PhaseSweep resolves the experiment and binds a summary run for the generation. It checks the target before each phase and trial launch. A publication with no launches creates its summary during delivery.
 
-PhaseSweep records the address and resolved experiment ID in `<workdir>/<experiment>/tracking/source.json`. To continue the study after a change, keep the same experiment and its recorded runs.
+If a check fails or MLflow does not answer a run creation request, a persistent sweep stops without spending the trial slot. Before the first launch, the current generation stays unchanged. Run again to try the same values. An explicit rejection of the run, such as an invalid name, fails that trial. With `storage: null`, an unanswered creation also fails the trial.
 
-- Switching between `experiment_name` and the matching `experiment_id` keeps the study. If the selector resolves to another experiment, use the recorded ID in the diagnostic.
-- Once a generation has a bound summary run, every target check requires the store the config reaches to hold the most recently bound summary run, at any address. This applies even at an unchanged `tracking_uri`, because restarting the server in another directory can open an empty database, and another project's store can hold an experiment of the same name. A new address works if it serves the same store. A store without that run is refused and launches nothing, also during a run, before its next launch; serve the original store and retry. Recovery and re-reads keep finished training pending until the server can find it.
-- If the store that held the runs is gone for good, create the experiment in the store the config reaches now (with `experiment_id`, which MLflow assigns, point it at an experiment there or select one by `experiment_name`) and run `phasesweep sync-tracking CONFIG --new-store` once. It records the new experiment ID and the missing summary run in `source.json`, and new runs go to that store while scored trials keep their recorded results. Delivery then drops the records addressed to runs of the old store, which no longer exist, retires a run creation left unconfirmed there once its request window has ended, and a trial interrupted while it trained there reruns from step 0 in a fresh directory. A trial that finished training there but was never scored lost its result with the store: the next run records it as interrupted and trains its configuration again, also in a fresh directory. A later reading change that needs the old runs fails the trials it cannot read, and changing it back restores their results without training. PhaseSweep never creates the experiment. The step gives nothing up while the configured store holds the runs, and serving that store again withdraws an earlier give-up, so one made against a wrong store by mistake ends when the right store is back, but only until a run binds a summary run in the wrong store: from then on the wrong store holds the newest summary run, and the right one is refused. No run switches stores by itself, since a store served by mistake looks the same as a recreated one.
-- A new `run_mode` applies to new attempts. Each existing run keeps its original ownership. Retries use the current polling settings. If the config no longer uses MLflow, recovery of finished training still uses the launching config's address and polling settings.
+PhaseSweep records the tracking address and experiment ID in `<workdir>/<experiment>/tracking/source.json`. You can switch between `experiment_name` and its matching `experiment_id`. If the selector resolves to a different experiment, use the ID in the diagnostic.
+
+After PhaseSweep binds a summary run, the tracking store must contain the most recently bound summary. A server restarted at the same address can open a different database, even one with a matching experiment name. If the summary is missing, PhaseSweep stops before the next launch and keeps finished training pending during recovery or re-reading. Serve the original store and try again. Its address can change.
+
+A new `run_mode` applies to new attempts. Existing runs keep their original ownership. Retries use the current polling settings. If the config no longer uses MLflow, recovery of finished training still uses the launching config's address and polling settings.
 
 Leave the tracking URI and experiment selector in the `mlflow` block. If you duplicate them in `env`, change both together. Matching values in `env` do not bind the study to the old name or address. HTTP(S) comparison ignores scheme and host case and trailing slashes.
 
@@ -66,7 +67,19 @@ To opt out of telemetry in the trainer with `inherit_env: none`, set `MLFLOW_DIS
 
 Controller workers run outside GPU leases. `mlflow.timeout_seconds` covers one SDK operation, including retries. An unconfirmed creation and its immediate lookup share that budget. [Phase and run deadlines](runtime.md#timeouts-cleanup-and-continuation) also cap target resolution, creation, evidence capture and delivery before the first trial. Closeout uploads can follow the deadline.
 
-For a target timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. A missing experiment requires a configuration or server fix. A [local worker preparation failure](runtime.md#trial-execution-and-evidence) sends no request and leaves no new creation intent. If a worker started a run creation but returned no readable response, [reconcile the unconfirmed creation](#result-delivery-and-recovery).
+For a timeout, check the server, `tracking_uri` and `mlflow.timeout_seconds`. A [local worker preparation failure](runtime.md#trial-execution-and-evidence) sends no request and leaves no new creation intent. If a worker started a run creation but returned no readable response, [reconcile the unconfirmed creation](#result-delivery-and-recovery).
+
+### Replace a lost tracking store
+
+Use `--new-store` only if the original store is permanently lost. First make sure the configured address serves the intended replacement. PhaseSweep cannot distinguish a lost database from a server pointing at the wrong one.
+
+1. Create the experiment on the replacement server or choose an existing one. Set `mlflow.experiment_name` or the ID the new store assigned.
+2. Run `phasesweep sync-tracking CONFIG --new-store` once with the same overrides as the sweep. This applies to the whole experiment and cannot be combined with `--generation`.
+3. Resume the sweep. Scored trials keep their results. A trial interrupted during training restarts from step zero in a fresh directory. So does a trial that finished but lost its only unscored result with the store.
+
+PhaseSweep records the missing summary run and replacement experiment in `source.json`. Delivery drops uploads addressed to missing runs and retires unconfirmed creations in the old store after their request window. A changed reader that needs missing runs fails those trials. Restoring the original reading settings recovers their scores without training.
+
+If the server still holds the latest summary, `--new-store` changes nothing. If you chose the wrong store, reconnect to the original before another summary binds. Once the replacement holds the newest summary, PhaseSweep refuses the original. Reconnecting does not recover discarded uploads.
 
 ## Choose run ownership
 
@@ -159,9 +172,19 @@ When a run ends with results pending, the console counts them and names `phasesw
 phasesweep sync-tracking mlflow.yaml
 ```
 
-Run with the original config and `--set` overrides. `sync-tracking` sends each record to its recorded run by ID at the configured address. Before it creates a run or settles an unconfirmed creation, and once after MLflow refuses a record or a send for a run recorded at another address fails, it runs the launch's target check. A record whose run no longer exists in the study's own store is dropped, since nothing could deliver it, and counts as neither pending nor delivered. A store without the study's runs, such as another store at a changed address, is refused with both addresses named, and its records stay pending. It checks the [experiment lock and stored formats](runtime.md#storage-and-locks), and confirms tracking-worker cleanup across generations. Add `--generation GENERATION_ID` to scope delivery to one generation, using the MCP run ID for a detached run. Add `--new-store` to give up a store that is gone for good before delivering, as [the target check](#configure-the-source-experiment) describes; it applies to the whole experiment, so it takes no `--generation`. An equivalent pending upload from an older generation can satisfy a shared attempt reading and is counted once. A known generation with no work succeeds. A scope with no tracking activity or no `mlflow` block is refused. See [exit statuses](runtime.md#following-a-run).
+Use the original config and `--set` overrides. `sync-tracking` checks the [experiment lock and formats](runtime.md#storage-and-locks), confirms tracking-worker cleanup across generations, and sends each record by run ID at the configured address.
 
-Once the server answers or the [worker cache is writable](runtime.md#trial-execution-and-evidence), run `sync-tracking` again. If MLflow refuses an individual record, fix the named cause, such as a deleted run, which stays pending until it is restored. Other valid records can still be delivered. Delivery stops if a target check finds a store without the study's runs, a different experiment or a missing or deleted experiment. Restore the target before retrying.
+- To deliver one generation, add `--generation GENERATION_ID`. For a detached MCP run, use its run ID. A known generation with nothing pending succeeds. A scope with no tracking activity or no `mlflow` block is refused. See [exit statuses](runtime.md#following-a-run).
+- Equivalent uploads for one attempt reading count once. An older pending upload can satisfy the same reading.
+- Before creating a run or reconciling an unconfirmed creation, PhaseSweep [checks the target](#configure-the-source-experiment). It also checks once after MLflow refuses a record or a send fails for a run recorded at a different address.
+
+Retry after the server answers or the [worker cache is writable](runtime.md#trial-execution-and-evidence). For a refusal, use the diagnostic to distinguish these cases.
+
+| What the check found | What happens next |
+| --- | --- |
+| A deleted run still exists in MLflow | Restore the run and sync again. Its record stays pending while other valid records can be delivered. |
+| The correct store confirms a run no longer exists | PhaseSweep drops the undeliverable record. It counts as neither pending nor delivered. |
+| The experiment is missing, deleted or different, or the store lacks the latest summary | Delivery stops with the records pending. Restore the original target or [replace a permanently lost store](#replace-a-lost-tracking-store). |
 
 Creation searches generation and attempt identity tags before sending a request. With an unconfirmed creation, wait for worker cleanup and keep the original `mlflow.timeout_seconds` when syncing. A matching run is bound. A miss retires the intent only when the lookup began after the creation window. Until then, retry at the time in the diagnostic. If a published generation still needs a summary run after an expired miss, the same sync creates it and sends the records. An unreadable intent stays pending with its path reported. Databricks' SDK retries can leave an extra unbound run after a lost reply.
 
