@@ -33,6 +33,7 @@ from phasesweep.config.models import (
 )
 from phasesweep.config.search import distinct_trials, sampler_warnings, search_space_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
+from phasesweep.engine.cleanup import await_left_trainers
 from phasesweep.engine.errors import (
     PhaseTimeoutError,
     StudyStorageUnavailableError,
@@ -335,6 +336,7 @@ def run_experiment(
                 if experiment.timeout_seconds_per_run is not None
                 else None
             )
+            await_left_trainers(experiment, claimed.studies, cleanup, run_deadline=run_deadline)
             existing_studies = guard_ops._preflight_existing_studies(
                 claimed,
                 cleanup_report=cleanup,

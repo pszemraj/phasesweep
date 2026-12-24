@@ -25,6 +25,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Phase
 from phasesweep.config.search import CategoricalParam, Sampler
+from phasesweep.engine import cleanup
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, _trial_attempt_dir
@@ -409,20 +410,21 @@ def test_restart_during_the_settle_keeps_the_killed_controllers_finished_trial(
         controller.kill()
         assert controller.wait(timeout=5) == -signal.SIGKILL
 
-        settle = reaper._stop_stale_guardian
+        guardian_state = cleanup._stale_guardian_state
 
-        def release_helper(stale: StaleProcessIdentity) -> bool:
-            """Release the helper only once recovery has found its guardian.
+        def release_helper(stale: StaleProcessIdentity) -> str:
+            """Release the helper only once the wait has found its guardian.
 
-            :param StaleProcessIdentity stale: Verified identity selected for guardian cleanup.
-            :return bool: Whether the guardian has exited.
+            :param StaleProcessIdentity stale: Identity of the guardian the run waits for.
+            :return str: The guardian's state.
             """
             assert stale == identity
-            assert reaper.is_pid_alive(helper_pid)
-            (marks / "release").touch()
-            return settle(stale)
+            if not (marks / "release").exists():
+                assert reaper.is_pid_alive(helper_pid)
+                (marks / "release").touch()
+            return guardian_state(stale)
 
-        monkeypatch.setattr(reaper, "_stop_stale_guardian", release_helper)
+        monkeypatch.setattr(cleanup, "_stale_guardian_state", release_helper)
         winners = run_experiment(experiment)
         assert (marks / "helper_done").exists() and not (marks / "helper_sigterm").exists()
         (recovered,) = phase_trials(experiment)

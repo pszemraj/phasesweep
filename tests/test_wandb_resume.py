@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -695,11 +696,11 @@ def _interrupted_wandb_trial(
     metric_key: str = "x",
     merge_attempts: bool = False,
 ) -> Experiment:
-    """Leave a persistent W&B trial RUNNING after a runner SIGKILL, its trainer still running.
+    """Leave a persistent W&B trial that Ctrl-C interrupted while its trainer was running.
 
     Every launch appends its ``WANDB_RUN_ID``, ``WANDB_RESUME`` and attempt ID to ``envs``. The
     first logs ``0.5`` under ``metric_key`` to a run its session closed as ``killed``, touches ``first`` and sleeps
-    until the next run's recovery stops it; a later attempt finds the training finished and
+    until it is stopped; a later attempt finds the training finished and
     exits 0, logging ``1.0`` to a finished run of its own only when ``rerun_logs``.
 
     :param Path tmp_path: Scratch directory.
@@ -741,7 +742,9 @@ def _interrupted_wandb_trial(
         persistent=tmp_path, trainer=trainer, metric=Metric(extractor=extractor), n_trials=1
     )
     with runner_once(
-        write_experiment_config(tmp_path / "experiment.yaml", experiment), tmp_path / "first"
+        write_experiment_config(tmp_path / "experiment.yaml", experiment),
+        tmp_path / "first",
+        stop=signal.SIGINT,
     ):
         pass
     return experiment

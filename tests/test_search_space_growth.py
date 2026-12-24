@@ -262,15 +262,15 @@ def _gated_phase(values: list[float]) -> Phase:
 
 
 @pytest.mark.integration
-def test_grown_grid_resumed_after_sigkill_covers_each_new_cell_once(
+def test_grown_grid_resumed_after_an_interruption_covers_each_new_cell_once(
     harness: RerunHarness,
 ) -> None:
-    """A grown grid whose run is SIGKILLed on a new cell resumes and measures every cell exactly once."""
+    """A grown grid whose run is interrupted on a new cell resumes and measures every cell exactly once."""
     run_experiment(harness.experiment("interrupted", _gated_phase(_ORIGINAL)))
     grown = harness.experiment("interrupted", _gated_phase(_GROWN))
     config = harness.config(grown)
 
-    harness.interrupt(config, len(_ORIGINAL) + 1, signal.SIGKILL)
+    harness.interrupt(config, len(_ORIGINAL) + 1, signal.SIGINT)
     harness.complete(config)
 
     trials = phase_trials(grown)

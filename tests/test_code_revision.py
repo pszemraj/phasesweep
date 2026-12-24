@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import subprocess
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -274,7 +275,9 @@ def test_ranked_rerun_discloses_prior_training_in_its_directory(tmp_path: Path) 
         """,
     )
     experiment = _experiment(tmp_path, repo, trainer=trainer, n_trials=2)
-    with runner_once(write_experiment_config(tmp_path / "experiment.yaml", experiment), ready):
+    with runner_once(
+        write_experiment_config(tmp_path / "experiment.yaml", experiment), ready, stop=signal.SIGINT
+    ):
         pass
     second = _commit(repo, "v2\n")
 

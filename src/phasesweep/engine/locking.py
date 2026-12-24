@@ -439,7 +439,7 @@ def running_sweeps(
     A held marker of the launching experiment's own artifact root is left out. A live sweep
     there holds the experiment lock, which refuses the launch before the guard; with that lock
     free, the marker is held by a trainer that outlived the run, or by its guardian, and the
-    launch's own recovery stops that trainer.
+    launch itself waits for that trainer or stops it.
 
     :param Experiment launching: The experiment to launch.
     :param Path | None own: The caller's own marker, left out.

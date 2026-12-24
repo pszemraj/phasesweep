@@ -222,7 +222,7 @@ def _interrupt_first_attempt(
     constraints: list[Constraint] | None = None,
     **phase: object,
 ) -> Experiment:
-    """SIGKILL the runner once the trainer's first attempt touched ``tmp_path / "first"`` and sleeps, so the next run's recovery stops it and its trial reruns."""
+    """Stop the runner by SIGINT once the trainer's first attempt touched ``tmp_path / "first"`` and sleeps, so its trial reruns."""
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=write_trainer(tmp_path / "trainer.py", body),
@@ -231,7 +231,7 @@ def _interrupt_first_attempt(
         **{"n_trials": 1, **phase},
     )
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    with runner_once(config, tmp_path / "first"):
+    with runner_once(config, tmp_path / "first", stop=signal.SIGINT):
         pass
     return experiment
 
@@ -475,8 +475,8 @@ for step in range(start, 8):
 
 
 @pytest.mark.integration
-def test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run(tmp_path: Path) -> None:
-    """After a runner SIGKILL, the next run stops the trainer and reruns the trial in its own directory with the same command, where the trainer resumes its checkpoint and the result it rewrites scores as its own."""
+def test_an_interrupted_trial_resumes_its_checkpoint_in_the_next_run(tmp_path: Path) -> None:
+    """After a Ctrl-C stopped the trainer, the next run reruns the trial in its own directory with the same command, where the trainer resumes its checkpoint and the result it rewrites scores as its own."""
     first_body = _CHECKPOINTING + '    (trial / "r.json").write_text(json.dumps({"loss": 9.0}))'
     experiment = _interrupt_first_attempt(
         tmp_path, _trainer(tmp_path, first_body, _RESUMING), _JSON_METRIC

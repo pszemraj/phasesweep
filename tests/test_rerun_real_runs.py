@@ -1,6 +1,6 @@
 """A stopped ``phasesweep run`` resumes to what an uninterrupted control run evaluates and publishes.
 
-The interrupted copy runs in a subprocess whose trainer holds a chosen trial in flight until the test sends SIGINT to the run's process group, or SIGKILL to the runner alone, which leaves the trainer for the next run to stop.
+The interrupted copy runs in a subprocess whose trainer holds a chosen trial in flight until the test sends SIGINT to the run's process group, or SIGKILL to the runner alone, which leaves the trainer for the next run to wait for.
 """
 
 from __future__ import annotations
@@ -105,11 +105,13 @@ def test_grid_reruns_points_interrupted_by_sigint_and_sigkill(harness: RerunHarn
     config = harness.config(experiment)
 
     harness.interrupt(config, 1, signal.SIGINT)
-    # The second run's first trial is the rerun of trial 1, so this interrupts a rerun.
-    harness.interrupt(config, len(phase_trials(experiment)), signal.SIGKILL)
+    # The second run's first trial is the rerun of trial 1, which finishes after its run is killed.
+    rerun = len(phase_trials(experiment))
+    harness.interrupt(config, rerun, signal.SIGKILL)
+    harness.release()
     harness.complete(config)
 
-    assert len(_assert_matches_control(harness, experiment, phase)) >= 2
+    assert rerun not in _assert_matches_control(harness, experiment, phase)
     grid_ids = [
         t.system_attrs["grid_id"] for t in phase_trials(experiment) if t.state.name == "COMPLETE"
     ]
@@ -130,7 +132,7 @@ def test_seeded_random_repeats_rerun_a_chain_of_interruptions(harness: RerunHarn
     config = harness.config(experiment)
 
     harness.interrupt(config, 2, signal.SIGINT)
-    harness.interrupt(config, 3, signal.SIGKILL)
+    harness.interrupt(config, 3, signal.SIGTERM)
     harness.complete(config)
 
     assert _assert_matches_control(harness, experiment, phase) == [2, 3]
@@ -181,9 +183,10 @@ def test_model_samplers_resume_real_runs_exactly(
     experiment = harness.experiment("interrupted", phase)
     config = harness.config(experiment)
     harness.interrupt(config, second, signal.SIGKILL)
+    harness.release()
     harness.complete(config)
 
-    assert _assert_matches_control(harness, experiment, phase) == [first, second]
+    assert _assert_matches_control(harness, experiment, phase) == [first]
 
 
 def test_phase_deadline_interrupts_a_trial_that_reruns_once_the_phase_continues(

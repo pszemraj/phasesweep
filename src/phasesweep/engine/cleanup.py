@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import math
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import optuna
 
-from phasesweep.config.models import Experiment
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
 from phasesweep.engine.attempts import (
+    _attempt_subject,
     _AttemptRecord,
     _cleanup_recovered_trial_numbers,
     _cleanup_uncertain_trials,
@@ -27,10 +31,13 @@ from phasesweep.engine.attempts import (
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.paths import _experiment_dir, _trial_dir_for
+from phasesweep.engine.progress import _configuration_tail
+from phasesweep.engine.selection import trials_left
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     TRIAL_DIR_ATTR,
+    _completed_trainer_duration,
     _unique_trial_outcomes,
 )
 from phasesweep.errors import (
@@ -39,6 +46,16 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     as_sentence,
 )
+from phasesweep.run_report import progress_line
+from phasesweep.run_report import report as run_report
+from phasesweep.runtime.reaper import (
+    PROCESS_IDENTITY_FILE,
+    StaleProcessIdentity,
+    _stale_guardian_state,
+    read_stale_process_identity,
+    stale_trial_process_decision,
+)
+from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.terminal import plural
 
 _RUNNING = optuna.trial.TrialState.RUNNING
@@ -62,18 +79,18 @@ def unread_result_refusal(phase_name: str, unable: str, *, active: bool) -> Phas
 def stale_running_notice(running: int) -> str:
     """Say what the next run does with trials recorded RUNNING that no active run owns.
 
-    A trainer that ends after its run keeps its result only if its guardian outlived the run too,
-    which a count from the ledger does not show, so the notice says "can".
+    A count from the ledger does not show whether the trainers still run, so a plan that counts
+    these trials as reruns can be too high.
 
     :param int running: How many trials are recorded RUNNING.
-    :return str: Two sentences.
+    :return str: One sentence.
     """
     one = running == 1
     trainer, its = ("trainer", "its") if one else ("trainers", "their")
     return (
-        f"{plural(running, 'trial')} {'is' if one else 'are'} recorded RUNNING; the next run stops "
-        f"{its} {trainer} if still running. Waiting for the {trainer} to finish can keep {its} "
-        f"{'result' if one else 'results'}."
+        f"{plural(running, 'trial')} {'is' if one else 'are'} recorded RUNNING; the next run waits "
+        f"for {its} {trainer} if still running and reruns "
+        f"{'it only if it' if one else 'only those that'} left no result."
     )
 
 
@@ -341,3 +358,79 @@ class RecoveryPass:
             if attempt_generation == generation_id or attempt_id in causal_attempt_ids:
                 attempts[attempt_id] = (phase_name, trial.number, attempt_generation)
         return attempts
+
+
+def await_left_trainers(
+    experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
+    cleanup_report: _PreflightCleanupReport,
+    *,
+    run_deadline: float | None,
+) -> None:
+    """Wait for the trainers a killed run left running, so that recovery reads their results.
+
+    This only delays recovery, which stops a trainer that has not ended. Nothing has applied the
+    per-trial timeout since the kill, so the wait applies it, and the run's deadline.
+
+    :param Experiment experiment: Current config.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every existing study of each phase.
+    :param _PreflightCleanupReport cleanup_report: The run's cleanup evidence.
+    :param float | None run_deadline: Deadline of the whole run, if configured.
+    :raises PhaseSweepShutdown: A shutdown signal ended the wait, and the trainers were stopped.
+    """
+    waiting: list[tuple[StaleProcessIdentity, float]] = []
+    for phase in experiment.phases:
+        timeout = phase.timeout_seconds_per_trial
+        for study in studies.get(phase.name, ()):
+            # A lowered target can have no slot left for the trial.
+            slots = trials_left(study, experiment, phase)
+            for trial, identity, age in _left_in(experiment, phase, study)[:slots]:
+                limit = math.inf if timeout is None else time.monotonic() + timeout - age
+                waiting.append(
+                    (identity, limit if run_deadline is None else min(limit, run_deadline))
+                )
+                facts = _configuration_tail(phase, trial.params)
+                note = "left by an earlier run; waiting for its result"
+                head = [f"trial {trial.number}", "RUNNING"]
+                run_report.info(progress_line(experiment, phase, head, [*facts, note]))
+    try:
+        while any(
+            time.monotonic() < limit and _stale_guardian_state(identity) != "gone"
+            for identity, limit in waiting
+        ):
+            time.sleep(0.1)
+    except PhaseSweepShutdown:
+        # The run has claimed no generation yet, so no pass follows it to stop them.
+        with contextlib.suppress(Exception):
+            RecoveryPass(experiment, confirm=True, report=cleanup_report).registry()
+        raise
+
+
+def _left_in(
+    experiment: Experiment, phase: Phase, study: optuna.Study
+) -> list[tuple[optuna.trial.FrozenTrial, StaleProcessIdentity, float]]:
+    """Find the trials of one study whose trainer runs on under a live guardian.
+
+    :param Experiment experiment: Experiment supplying the artifact root.
+    :param Phase phase: Phase that owns ``study``.
+    :param optuna.Study study: Study whose RUNNING trials are inspected.
+    :return list[tuple[optuna.trial.FrozenTrial, StaleProcessIdentity, float]]: Each trial, its
+        processes and the seconds since its trainer's launch.
+    """
+    left = []
+    for trial in study.get_trials(deepcopy=False, states=(_RUNNING,)):
+        # The slot of a finished trainer holds the reader of its evidence, which recovery restarts.
+        if _completed_trainer_duration(trial, None) is not None:
+            continue
+        # Recovery words the refusal of a record that cannot be used.
+        with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
+            record = _trial_attempt(trial, phase.name, _experiment_dir(experiment))
+            identity = read_stale_process_identity(
+                record.attempt_dir, expected_attempt_id=record.attempt_id
+            )
+            decision = stale_trial_process_decision(identity, subject=_attempt_subject(record))
+            if decision.action == "guardian":
+                # The identity is written once, just before the trainer starts.
+                launched = (record.attempt_dir / PROCESS_IDENTITY_FILE).stat().st_mtime
+                left.append((trial, identity, time.time() - launched))
+    return left

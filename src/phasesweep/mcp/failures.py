@@ -99,10 +99,6 @@ OutsideSweepOutcome: TypeAlias = Literal[
     "running", "published", "signal", "timeout", "budget_below_one_trial", "error", "no_outcome"
 ]
 
-#: Said wherever a killed sweep can leave trainers behind and the next step stops them. A trainer
-#: whose guardian died too leaves no record that it finished, so the sentence says "can".
-_WAITING_KEEPS = "Waiting for a trainer to finish can keep its result."
-
 
 class FailureCausePayload(BaseModel):
     """Safe secondary cause retained beneath an actionable terminal failure."""
@@ -677,7 +673,7 @@ def outside_sweep_failure(
             "run_stopped",
             "execution",
             "The sweep ended without recording an outcome, as when its process is killed; "
-            f"{NEW_RUN_RESUMES} and stops a trainer still running. {_WAITING_KEEPS}",
+            f"{NEW_RUN_RESUMES} and waits for a trainer still running.",
             retryable=True,
         )
     if outcome == "error":
@@ -831,7 +827,8 @@ def diagnose(
             "cleanup_uncertain" if observation.recovery_required else "result_snapshot_unavailable",
             "cleanup",
             "The runner ended without recording how; its trial processes may still be running, and "
-            f"recovery stops them. {_WAITING_KEEPS} {stop_for_recovery(handle.run_id)}"
+            "recovery stops them. Waiting for a trainer to finish can keep its result. "
+            f"{stop_for_recovery(handle.run_id)}"
             if recovery_required
             else unrecorded,
             retryable=not recovery_required,
