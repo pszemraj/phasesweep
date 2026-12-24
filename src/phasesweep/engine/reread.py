@@ -911,6 +911,42 @@ def _read_one(
     return best
 
 
+def _repeat_history(
+    phase: Phase,
+    study: optuna.Study,
+    pool: Sequence[_Candidate],
+    remaining: int,
+) -> dict[str, list[str]]:
+    """Keep the attempts charged to each member of the same search, in retry order.
+
+    :param Phase phase: The requested search.
+    :param optuna.Study study: The study being filled.
+    :param Sequence[_Candidate] pool: The attempts it can still adopt.
+    :param int remaining: Budget left after the study's finished trials.
+    :return dict[str, list[str]]: Attempt IDs by draw when the target covers the retry history.
+    """
+    if not draws_whole_groups(phase):
+        return {}
+    available = {kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] for kept in pool if kept.terminal}
+    history: dict[str, list[str]] = {}
+    retried = False
+    for kept in pool:
+        if not kept.terminal or not kept.unasked or not _same_search(study, kept.owner.study):
+            continue
+        # A local retry can have a borrowed predecessor. Its physical producer's phase
+        # and the lender's preference order say nothing about the slots this search spent.
+        chain = list(_rerun_chain(kept.owner.rows, kept.owner.trial))
+        retried |= len(chain) > 1
+        member = history.setdefault(kept.draw, [])
+        for row in reversed(chain):
+            attempt = row.user_attrs.get(ATTEMPT_ID_ATTR)
+            if isinstance(attempt, str) and attempt in available and attempt not in member:
+                member.append(attempt)
+    if not retried or sum(map(len, history.values())) > remaining:
+        return {}
+    return history
+
+
 def walk(
     experiment: Experiment,
     phase: Phase,
@@ -954,28 +990,15 @@ def walk(
     keep_crashes = replayed or draws_whole_groups(phase)
     # Whole groups are sized after charging the retries the same search already spent.
     # A corrected metric can score the first attempt as well as its replacement.
-    grouped = [
-        kept
-        for kept in pool
-        if draws_whole_groups(phase)
-        and not kept.lent
-        and kept.terminal
-        and _same_search(mirror, kept.owner.study)
-    ]
-    grouped_retries: set[str] = set()
-    if len(_finished_trials(rows)) + len(grouped) <= phase.n_trials:
-        grouped_retries = {
-            kept.draw for kept in grouped if RERUN_OF_ATTR in kept.owner.trial.user_attrs
-        }
-    grouped_draws = {kept.draw for kept in grouped} if grouped_retries else set()
+    history = _repeat_history(phase, mirror, pool, phase.n_trials - len(_finished_trials(rows)))
     by_result = retries_failures(phase)
     launching: set[int] = set()
     while pool or through_target:
         trials = mirror.get_trials(deepcopy=False)
         candidates = _still_fitting(phase, pool, trials) if replay is None else pool[:1]
         # A group from another search can use only the slots this search leaves free.
-        if grouped_draws and replay is None:
-            current = [kept for kept in candidates if kept.draw in grouped_draws]
+        if history and replay is None:
+            current = [kept for kept in candidates if kept.draw in history]
             if current:
                 candidates = current
         positions = _draw_positions(trials)
@@ -996,7 +1019,7 @@ def walk(
                 fits_now = left > undrawn or _same_search(mirror, kept.owner.study)
                 if fits_now and (
                     _trial_run_state(source) == "FAIL"
-                    or (not kept.lent and kept.draw in grouped_retries)
+                    or kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR] in history.get(kept.draw, ())
                 ):
                     retry = Slot(source)
                     break
@@ -1070,10 +1093,13 @@ def walk(
             continue
         # Place the original member before its kept retries. Each has its own budget slot
         # but only the last one that measures counts toward the group.
-        own = [kept for kept in fits if not kept.lent]
-        if fits[0].draw in grouped_retries and len(own) > 1:
-            fits = own[:1]
-        elif not keep_crashes or fits[0].measured or len(own) != len(fits):
+        member = history.get(fits[0].draw, ())
+        if len(member) > 1:
+            recorded = {kept.owner.trial.user_attrs[ATTEMPT_ID_ATTR]: kept for kept in fits}
+            earlier = [recorded[attempt] for attempt in member if attempt in recorded]
+            if len(earlier) > 1:
+                fits = earlier[:1]
+        if not keep_crashes or fits[0].measured or any(kept.lent for kept in fits):
             fits = _by_fit(fits, by_result=by_result)
         match, content = _read_one(fits, read)
         if slot.waiting is not None:

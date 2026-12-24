@@ -21,11 +21,12 @@ from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.fingerprints import _identity_payload
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_trial_tables
-from phasesweep.engine.state import ATTEMPT_ID_ATTR
+from phasesweep.engine.state import ATTEMPT_ID_ATTR, RERUN_OF_ATTR
 from phasesweep.engine.trainings import drawn_params, trained_input
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
+    addressed_phase_study,
     announce_start,
     held_run,
     json_key_metric,
@@ -849,7 +850,7 @@ def test_a_metric_change_keeps_the_successful_retry(tmp_path: Path, search: str)
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("search", ["finite", "continuous", "other-seed"])
+@pytest.mark.parametrize("search", ["finite", "continuous", "other-seed", "renamed"])
 def test_changing_the_metric_preserves_spent_repeat_slots(
     tmp_path: Path, search: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -876,11 +877,56 @@ def test_changing_the_metric_preserves_spent_repeat_slots(
         run_experiment(_experiment(tmp_path, Step([other], 2)))
     before = log.read_text()
 
+    if search == "renamed":
+        phase["name"] = "q"
+    name = str(phase["name"])
     edited = _experiment(tmp_path, Step([phase], 0, key="loss2"))
     assert _counted(edited, caplog) == (0, 0)
-    assert run_experiment(edited)["p"].metric == 3.5
-    assert run_experiment(edited)["p"].metric == 3.5
+    assert run_experiment(edited)[name].metric == 3.5
+    assert run_experiment(edited)[name].metric == 3.5
     assert log.read_text() == before
+
+
+@pytest.mark.integration
+def test_a_repeat_retry_keeps_its_borrowed_predecessor(tmp_path: Path) -> None:
+    """A child retries two borrowed members that lack its checkpoint, spending both slots."""
+    _, log = write_launching_trainer(
+        tmp_path,
+        """
+        if launch > 2:
+            (out.parent / "ok.txt").touch()
+        loss = launch if launch <= 6 else -100
+        out.write_text(json.dumps({"loss": loss, "loss2": loss}))
+        """,
+    )
+    parent = _p(1, seeds=[1, 2], search_space={})
+    child = _grid(
+        "q",
+        "x",
+        1,
+        2,
+        3,
+        4,
+        seeds=[1, 2],
+        sampler={"type": "random", "seed": 0},
+        inherits=["p"],
+        gates=[{"type": "required_file", "path": "ok.txt"}],
+    )
+    for target in (4, 5, 6):
+        child["n_trials"] = target
+        original = _experiment(tmp_path, Step([parent, child], 4 if target == 4 else 1))
+        assert run_experiment(original)["q"].metric == 3.5
+
+    edited = _experiment(tmp_path, Step([parent, child], 0, key="loss2"))
+    assert run_experiment(edited)["q"].metric == 3.5
+    assert len(log.read_text().splitlines()) == 6
+    rows = addressed_phase_study(edited, "q").trials
+    assert len(rows) == 6
+    borrowed = {row.number for row in rows if optuna_ops.taken_from(row) is not None}
+    assert len(borrowed) == 2
+    assert {
+        row.user_attrs[RERUN_OF_ATTR] for row in rows if RERUN_OF_ATTR in row.user_attrs
+    } == borrowed
 
 
 @pytest.mark.integration
