@@ -248,8 +248,7 @@ def result_verdict(
     ``result`` and is never rescued into a measurement here. An attempt that left nothing to
     score is owed a fresh rerun once the study has measured a trial. Until then the settings may
     be what found nothing, so it fails and corrected ones read it again; the first measurement
-    then releases it for its rerun (:func:`phasesweep.engine.state._released_trials`). A re-read,
-    which launches nothing, clears that flag first.
+    then releases it for its rerun (:func:`phasesweep.engine.state._released_trials`).
 
     :param TrialResult result: The extraction result.
     :param optuna.Study study: The study the verdict is recorded in.

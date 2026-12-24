@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -15,6 +16,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import CategoricalParam, Constraint, Experiment, Metric, Sampler
+from phasesweep.config.search import FloatParam
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir
 from phasesweep.engine.state import (
@@ -377,6 +379,71 @@ def test_a_failure_before_the_first_measurement_reruns_after_it(tmp_path: Path) 
     assert (winner.trial_number, winner.metric) == (3, 0.5)
     run_experiment(experiment)
     assert len(phase_trials(experiment)) == 4
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("n_trials", [1, 4])
+def test_a_corrected_reading_reruns_only_the_trial_that_left_nothing(
+    tmp_path: Path, n_trials: int
+) -> None:
+    """Under a mistyped result path every trial fails. The corrected path scores all but the first, whose rerun exited 0 over a finished checkpoint, and trains only that one, from step 0. With no other trial measured, the text names the ``n_trials`` that trains it, before and after the correction."""
+    body = _trainer(tmp_path, _CHECKPOINTING, _SKIPS_WHEN_DONE)
+    mistyped = Metric(extractor=_EXTRACTOR.model_copy(update={"path": "typo.json"}))
+    experiment = _interrupt_first_attempt(
+        tmp_path,
+        body,
+        mistyped,
+        n_trials=n_trials,
+        sampler=Sampler(type="tpe", seed=0),
+        search_space={} if n_trials == 1 else {"x": FloatParam(type="float", low=0.0, high=1.0)},
+    )
+    corrected = experiment.model_copy(update={"metric": _JSON_METRIC})
+    launches = tmp_path / "launches.txt"
+    raise_named = "there is no result to read. phases[p].n_trials=2 runs the 1 missing result."
+
+    with pytest.raises(NoFeasibleTrialError) as failed:
+        run_experiment(experiment)
+    assert (raise_named in str(failed.value)) == (n_trials == 1)
+    assert len(launches.read_text().splitlines()) == n_trials
+
+    if n_trials == 1:
+        with pytest.raises(NoFeasibleTrialError, match=re.escape(raise_named)):
+            run_experiment(corrected)
+        raised = corrected.phases[0].model_copy(update={"n_trials": 2})
+        corrected = corrected.model_copy(update={"phases": [raised]})
+        plan = "would launch 1 trial, 1 of them a rerun"
+    else:
+        plan = "would launch 0 to 1 trial, depending on the re-read results"
+    config = write_experiment_config(tmp_path / "corrected.yaml", corrected)
+    assert plan in invoke_cli(["run", "--dry-run", str(config)]).output
+
+    ran = invoke_cli(["run", str(config)]).output
+    assert "  1 trial to run, 1 of them a rerun" in ran
+    assert len(launches.read_text().splitlines()) == n_trials + 1
+    trials = addressed_phase_study(corrected).get_trials(deepcopy=False)
+    marked = trials[trials[-1].user_attrs[RERUN_OF_ATTR]]
+    assert sum(trial.state.name == "COMPLETE" for trial in trials) == n_trials
+    assert trials[-1].params == marked.params
+    assert trials[-1].user_attrs[TRIAL_DIR_ATTR] != marked.user_attrs[TRIAL_DIR_ATTR]
+
+
+@pytest.mark.integration
+def test_a_reading_never_trains_a_scored_trial_again_for_evidence_that_is_gone(
+    tmp_path: Path,
+) -> None:
+    """A trial that was resumed and scored fails a reading whose file it no longer has, although the reading scores the other trial, and is not trained for it."""
+    rerun_body = _SKIPS_WHEN_DONE.replace('"5"', '"never"') + (
+        '(trial / "other.json").write_text(json.dumps({"loss": 0.7}))\n'
+    )
+    body = _trainer(tmp_path, _CHECKPOINTING, rerun_body)
+    experiment = _interrupt_first_attempt(tmp_path, body, _JSON_METRIC, n_trials=2)
+    assert run_experiment(experiment)["p"].metric == 0.5
+    resumed = Path(phase_trials(experiment)[1].user_attrs[TRIAL_DIR_ATTR])
+    (resumed / "other.json").unlink()
+
+    other = Metric(extractor=_EXTRACTOR.model_copy(update={"path": "other.json"}))
+    assert run_experiment(experiment.model_copy(update={"metric": other}))["p"].metric == 0.7
+    assert len((tmp_path / "launches.txt").read_text().splitlines()) == 2
 
 
 @pytest.mark.integration

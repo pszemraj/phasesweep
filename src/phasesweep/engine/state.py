@@ -724,7 +724,11 @@ def _released_trials(trials: Iterable[FrozenTrial]) -> set[int]:
         trial.number
         for trial in trials
         if _trial_interrupted(trial)
-        or (measured and trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True)
+        or (
+            measured
+            and trial.state.name == "FAIL"
+            and trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True
+        )
     }
 
 

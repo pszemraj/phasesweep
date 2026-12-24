@@ -100,6 +100,7 @@ from phasesweep.engine.state import (
     _parsed_trial_outcome,
     _ParsedTrialOutcome,
     _recorded_identity,
+    _released_trials,
     _trainer_seconds,
     _trial_interrupted,
     _trial_outcome_payload,
@@ -904,13 +905,14 @@ def walk(
             slot = _replay_slot(pool[0], trials, replay)
         if slot is None:
             return
+        owed = slot.rerun is not None and slot.rerun.number in _released_trials(trials)
         candidates = pool if replay is None else pool[:1]
         positions = _draw_positions(trials)
         if (
             replay is None
             and slot.waiting is None
             and (replayed or draws_whole_groups(phase))
-            and (slot.rerun is None or not _trial_interrupted(slot.rerun))
+            and not owed
         ):
             # Kept draws come before kept retries, as they were first tried, and both before a
             # launch, which would end the walk or give a kept retry's slot to a new group. A retry
@@ -956,7 +958,7 @@ def walk(
             if replay is not None:
                 return
             yield Launch(slot, None if asked is None else asked.number)
-            if slot.rerun is not None and _trial_interrupted(slot.rerun):
+            if slot.rerun is not None and owed:
                 launching.add(slot.rerun.number)
                 continue
             if (
@@ -1164,9 +1166,6 @@ def _evidence_reader(
         # optional position and observation reads. Their cleanup can finish after the deadline.
         if result.metric is None:
             _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
-        # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
-        # no rerun; a later retry continues the directory, where the trainer can write it.
-        result = replace(result, nothing_to_score=False)
         verdict = result_verdict(result, study)
         if verdict is None:
             assert result.failure_reason is not None

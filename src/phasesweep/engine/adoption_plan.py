@@ -23,7 +23,7 @@ from phasesweep.engine.fingerprints import (
     refuse_changed_training,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
-from phasesweep.engine.optuna import _trial_run_state, _trial_target, study_named
+from phasesweep.engine.optuna import _trial_target, study_named
 from phasesweep.engine.reread import (
     _COMPLETE,
     Adopt,
@@ -43,9 +43,9 @@ from phasesweep.engine.reread import (
     walk,
 )
 from phasesweep.engine.state import (
-    FINISHED_TRIAL_STATES,
+    LEFT_NOTHING_TO_SCORE_ATTR,
     _finished_trials,
-    _trial_interrupted,
+    _released_trials,
 )
 from phasesweep.engine.study_policy import (
     _failed_draws,
@@ -228,7 +228,8 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     """Bound the launches over every mix of re-read outcomes.
 
     A mix can pass both projections: a re-read that fails may owe its draw a retry under a raised
-    target, and the failure limit stops the projection in which all fail.
+    target, the failure limit stops the projection in which all fail, and an attempt that left
+    nothing to score is owed a rerun if its re-read finds nothing again while another measures.
 
     :param Phase phase: The phase.
     :param _Projection complete: The projection in which every re-read measures.
@@ -238,6 +239,11 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
     """
     most = max(complete.launches, failed.launches)
     kept = failed.study.get_trials(deepcopy=False)
+    read = [*complete.study.get_trials(deepcopy=False), *complete.later]
+    scored = [trial for trial in read if trial.state == _COMPLETE]
+    # Only a projected measurement keeps the mark.
+    marked = sum(trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True for trial in scored)
+    again = marked if marked < len(scored) else 0
     if complete.partial and not failed.partial and phase.repeats is not None:
         # The accepted result ends once no group ranks. One failed member in each does that without
         # the streak that aborts when every re-read fails.
@@ -246,11 +252,11 @@ def _most_launches(phase: Phase, complete: _Projection, failed: _Projection) -> 
         return most, conditional_retries(phase, target, most)
     adds = max(complete.conditional, failed.conditional)
     if complete.partial or not retries_failures(phase):
-        return most, adds
+        return most + again, adds
     owed = sum(map(_trainer_finished, _failed_draws(phase, [*kept, *failed.later])))
-    spent = len(_finished_trials([*complete.study.get_trials(deepcopy=False), *complete.later]))
+    spent = len(_finished_trials(read))
     most = max(most, min(phase.n_trials - spent, complete.launches + owed))
-    return most, max(adds, conditional_retries(phase, spent + most, most))
+    return most + again, max(adds, conditional_retries(phase, spent + most, most))
 
 
 def _project(
@@ -318,7 +324,7 @@ def _project(
     # the walk has projected the re-reads, since a draw whose re-read fails owes a retry the
     # target's remainder pays for.
     launches = 0
-    unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
+    kept = {trial.number for trial in mirror.get_trials(deepcopy=False)}
     stopped = False
     for step in walk(experiment, phase, mirror, pool, read, through_launches=True):
         if isinstance(step, Adopt):
@@ -328,12 +334,12 @@ def _project(
                 adoption.count(step, experiment, phase)
             else:
                 later.append(step.row)
-            unfilled -= _trial_run_state(step.row) in FINISHED_TRIAL_STATES
+            kept.add(step.row.number)
             continue
         if (
             first is None
             and step.slot.rerun is not None
-            and _trial_interrupted(step.slot.rerun)
+            and step.slot.rerun.number in _released_trials(mirror.get_trials(deepcopy=False))
             and not _tripped(tail)
         ):
             # The run adopts past an interrupted trial's rerun and launches it with the
@@ -358,8 +364,9 @@ def _project(
     if not stopped:
         # The walked target less the rows finished before the walk or adopted in it counts
         # the launches the walk projected as finished rows and every slot left after them.
-        target = _trial_target(phase, mirror.get_trials(deepcopy=False))
-        launches = max(0, target + unfilled)
+        trials = mirror.get_trials(deepcopy=False)
+        target = _trial_target(phase, trials)
+        launches = max(0, target - sum(t.number in kept for t in _finished_trials(trials)))
         conditional = conditional_retries(phase, target, launches)
     return (
         _Projection(first, adoption, whole_run, tuple(later), launches, conditional, False),

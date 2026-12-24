@@ -41,6 +41,7 @@ from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     GATES_ATTR,
     GENERATION_ID_ATTR,
+    LEFT_NOTHING_TO_SCORE_ATTR,
     LOST_RUN_REASON_PREFIX,
     OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
@@ -1174,7 +1175,8 @@ def read_finished_attempt(
     :param str | None reader_generation_id: Generation re-reading a terminal trial, which
         registers its own remote reader. Recovery of a RUNNING trial already owns the attempt slot.
     :raises StudyStorageUnavailableError: The trial lacks its recorded trainer input or overrides.
-    :return TrialResult: The extraction result.
+    :return TrialResult: The extraction result. A finished trial left nothing to score only
+        when its launch or recovery found that too.
     """
     from phasesweep.engine.trial import (
         ExecutedTrial,
@@ -1252,6 +1254,9 @@ def read_finished_attempt(
             rereading=reader_generation_id is not None,
             deadline=deadline,
         )
+    if trial.state.is_finished() and trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True:
+        # Evidence that is gone, or that only this reading asks for, owes no training.
+        result.nothing_to_score = False
     return result
 
 

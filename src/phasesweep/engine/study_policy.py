@@ -1094,7 +1094,12 @@ def with_next_launch(
                 again = [positions[trial.number] in read for trial in owed]
                 if again == sorted(again):
                     return f"{text} {key}={named} runs the rest."
-            return text if streak is None else f"{text} If the settings are right, {limit}"
+            if streak is not None:
+                return f"{text} If the settings are right, {limit}"
+            if any(trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is not True for trial in ended):
+                return text
+            # Trained in a fresh directory, such a trial has a result; a NaN would only repeat.
+            text = f"{text} If the settings are right, there is no result to read."
         elif failed and all(
             _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX) for trial in failed
         ):

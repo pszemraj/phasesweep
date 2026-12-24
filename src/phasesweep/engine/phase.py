@@ -1080,8 +1080,9 @@ def _after_trial(
                 study.stop()
         trials = study.get_trials(deepcopy=False)
         finished = len(_finished_trials(trials))
-        ordinal = run.finished_ordinals.get(trial.number, finished)
         target = _trial_target(phase, trials)
+        # A first measurement can release an earlier failure this ordinal still counts.
+        ordinal = min(run.finished_ordinals.get(trial.number, finished), target)
         log_trial_line(experiment, phase, trial, trials, ordinal, recovered=False, target=target)
         cleaned = not _trial_requires_cleanup_recovery(trial)
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
