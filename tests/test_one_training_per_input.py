@@ -1013,6 +1013,41 @@ def test_a_renamed_borrower_keeps_its_measurements_when_another_phase_retries(
 
 
 @pytest.mark.integration
+def test_a_renamed_borrower_keeps_draws_outside_its_retry_chain(tmp_path: Path) -> None:
+    """Repairing one member of a tied group leaves earlier borrowed draws ahead of it."""
+    _, log = write_launching_trainer(
+        tmp_path,
+        """
+        if launch != 3:
+            (out.parent / "ok.txt").touch()
+        out.write_text(json.dumps({"loss": 5}))
+        """,
+    )
+    producer = _p(1, 2, seeds=[1, 2])
+    borrower: JsonObject = {
+        **producer,
+        "name": "q",
+        "sampler": {"type": "random", "seed": 0},
+        "gates": [{"type": "required_file", "path": "ok.txt"}],
+    }
+    phases = [producer, borrower]
+    run_experiment(_experiment(tmp_path, Step(phases, 4)))
+    borrower["n_trials"] = 5
+    original = _experiment(tmp_path, Step(phases, 1))
+    before = run_experiment(original)["q"]
+    draws = addressed_phase_study(original, "q").trials
+
+    borrower["name"] = "renamed"
+    edited = _experiment(tmp_path, Step(phases, 0))
+    after = run_experiment(edited)["renamed"]
+    replayed = addressed_phase_study(edited, "renamed").trials
+    assert [row.params for row in replayed] == [row.params for row in draws]
+    assert replayed[-1].user_attrs[RERUN_OF_ATTR] == 2
+    assert after.attempt_id == before.attempt_id
+    assert len(log.read_text().splitlines()) == 5
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("partial", [False, True])
 def test_a_repeat_retry_keeps_its_borrowed_predecessor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, partial: bool

@@ -361,31 +361,36 @@ def changed_environment_note(
     return None
 
 
-def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:
+def _allocation_order(
+    pool: Sequence[_Candidate],
+    *,
+    allocations: Mapping[str, Mapping[int, optuna.trial.FrozenTrial]] | None = None,
+) -> list[_Candidate]:
     """Order kept attempts oldest first: each study's by row number, the studies by start time.
 
     A start time only interleaves studies and never reorders one study's rows.
 
     :param Sequence[_Candidate] pool: Kept attempts in any order.
-    :return list[_Candidate]: The attempts in allocation order.
+    :param Mapping[str, Mapping[int, optuna.trial.FrozenTrial]] | None allocations: Studies whose slots to replay, defaulting to the producing rows.
+    :return list[_Candidate]: The matching attempts in allocation order, each at most once.
     """
-    by_study: dict[str, list[_Candidate]] = {}
-    for candidate in pool:
-        by_study.setdefault(candidate.owner.study.study_name, []).append(candidate)
-    rows = [
-        sorted(candidates, key=lambda candidate: candidate.owner.trial.number)
-        for _, candidates in sorted(by_study.items())
-    ]
-    return list(
-        heapq.merge(
-            *rows,
-            key=lambda candidate: (
-                0.0
-                if (start := candidate.owner.trial.datetime_start) is None
-                else start.timestamp()
-            ),
-        )
+    by_study: dict[str, list[optuna.trial.FrozenTrial]] = {}
+    if allocations is None:
+        for kept in pool:
+            by_study.setdefault(kept.owner.study.study_name, []).append(kept.owner.trial)
+    else:
+        by_study = {name: list(rows.values()) for name, rows in allocations.items()}
+    ordered = heapq.merge(
+        *(sorted(rows, key=lambda row: row.number) for _, rows in sorted(by_study.items())),
+        key=lambda row: 0.0 if row.datetime_start is None else row.datetime_start.timestamp(),
     )
+    available = {_attempt_id(kept.owner.trial): kept for kept in pool}
+    return [
+        candidate
+        for row in ordered
+        if isinstance(attempt := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
+        and (candidate := available.pop(attempt, None)) is not None
+    ]
 
 
 def _as_drawn(
@@ -932,26 +937,29 @@ def _repeat_history(
     if not draws_whole_groups(phase):
         return set()
     available = {_attempt_id(kept.owner.trial) for kept in pool if kept.terminal}
-    history: set[str] = set()
+    allocations: dict[str, Mapping[int, optuna.trial.FrozenTrial]] = {}
     present = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in study.get_trials(deepcopy=False)}
     crashes: list[_Candidate] = []
     retried = False
     for kept in pool:
         if not kept.terminal or not kept.continues or not _same_search(study, kept.owner.study):
             continue
-        # A local retry can have a borrowed predecessor. Its physical producer's phase
-        # and the lender's preference order say nothing about the slots this search spent.
-        retried |= RERUN_OF_ATTR in kept.owner.trial.user_attrs
+        # Replay the whole search in the order it used the inputs, including borrowed
+        # group members that never needed a retry. That order breaks ties.
+        allocations[kept.owner.study.study_name] = kept.owner.rows
+        if RERUN_OF_ATTR not in kept.owner.trial.user_attrs:
+            continue
+        retried = True
+        if not kept.lent:
+            continue
         for row in _rerun_chain(kept.owner.rows, kept.owner.trial):
             attempt = row.user_attrs.get(ATTEMPT_ID_ATTR)
-            if not isinstance(attempt, str) or attempt in present or attempt in history:
+            if not isinstance(attempt, str) or attempt in present or attempt in available:
                 continue
             # A crash cannot lend a result, but a renamed search still paid for it
             # when it retried this member. Carry it only with its finished retry.
             if (
-                kept.lent
-                and attempt not in available
-                and _trial_run_state(row) == "FAIL"
+                _trial_run_state(row) == "FAIL"
                 and _trainer_seconds(row) is None
                 and taken_from(row) is None
             ):
@@ -965,15 +973,16 @@ def _repeat_history(
                     )
                 )
                 available.add(attempt)
-            if attempt in available:
-                history.add(attempt)
-    if not retried or len(history) > remaining:
+    if not retried:
         return set()
-    # Draw order breaks ties. Lenders offer their newest results first, but replay
-    # must put each original draw back in its place before charging its retries.
-    charged = [kept for kept in pool if _attempt_id(kept.owner.trial) in history]
+    charged = _allocation_order(
+        [*(kept for kept in pool if kept.terminal), *crashes], allocations=allocations
+    )
+    if len(charged) > remaining:
+        return set()
+    history = {_attempt_id(kept.owner.trial) for kept in charged}
     other = [kept for kept in pool if _attempt_id(kept.owner.trial) not in history]
-    pool[:] = [*_allocation_order([*charged, *crashes]), *other]
+    pool[:] = [*charged, *other]
     return history
 
 
