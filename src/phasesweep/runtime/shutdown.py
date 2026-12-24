@@ -284,6 +284,9 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
     if not _shutdown_handler_lock.acquire(blocking=False):
         return
 
+    # The signal can land inside a write to the terminal, which then refuses every line written
+    # here, and so does logging's own report of that, by raising. No line may cost the stop.
+    report_errors, logging.raiseExceptions = logging.raiseExceptions, False
     try:
         if _main_thread_defer_depth > 0:
             # Avoid reacquiring locks held by the interrupted critical section.
@@ -358,6 +361,7 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
             _owed_shutdown = report
         raise PhaseSweepShutdown(signum, report)
     finally:
+        logging.raiseExceptions = report_errors
         _shutdown_handler_lock.release()
 
 

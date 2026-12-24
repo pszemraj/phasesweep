@@ -206,9 +206,11 @@ CLI `run` and the MCP runner take process-lifetime ownership before loading thei
 
 The shutdown handler raises `PhaseSweepShutdown` in whatever frame the signal interrupted, and some frames discard what they raise, such as a pydantic validation callback or a finalizer. A shutdown the handler raises while no run's signal scope is open is therefore owed to the next run: that run's outermost scope entry raises it with the handler's recorded cleanup report and starts nothing. A shutdown delivered at a checkpoint, a deferral's exit or the run's own check after publication, raises into its caller and is owed to no run. A shutdown serviced inside a run belongs to that run: it refuses every later launch, a phase whose loop ends while it is serviced ends as that shutdown, and the next run's start clears it, so a test or library caller that runs again in the same process is not stopped by it. The scope counts its entries under process-lifetime ownership as well as temporary ownership, which is how the handler tells the two cases apart.
 
+No line the handler or the cleanup it starts writes can cost the stop. The signal can land inside a write to the terminal or `run.log`, which then refuses their lines, so the handler turns `logging.raiseExceptions` off while it runs and such a line is dropped.
+
 **Held by:** `runtime.shutdown._shutdown_handler` records `_owed_shutdown` when `_scope_depth` is 0. `runtime.shutdown.signal_handler_scope` counts `_scope_depth` under both kinds of ownership and, at the outermost entry, raises the owed shutdown or resets `_servicing_signum`. `runtime.shutdown.service_pending_shutdown` clears the record for an exit it delivers. `engine.phase._finish_phase` ends a phase as the serviced shutdown.
 
-**Tests:** `tests/test_shutdown.py::test_a_shutdown_serviced_before_a_run_stops_that_run_before_any_launch`, `tests/test_shutdown.py::test_a_shutdown_discarded_between_trials_ends_its_run_and_not_the_next`, `tests/test_publication_transaction.py::test_shutdown_signal_during_publication_is_absorbed_until_committed`
+**Tests:** `tests/test_shutdown.py::test_a_shutdown_serviced_before_a_run_stops_that_run_before_any_launch`, `tests/test_shutdown.py::test_a_shutdown_discarded_between_trials_ends_its_run_and_not_the_next`, `tests/test_shutdown.py::test_a_signal_inside_a_console_write_still_stops_the_run`, `tests/test_publication_transaction.py::test_shutdown_signal_during_publication_is_absorbed_until_committed`
 
 #### 11. Only work claims a generation, after every check that could refuse it
 
