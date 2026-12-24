@@ -329,10 +329,10 @@ def test_a_childs_winner_newer_than_its_parents_publication_reaches_its_run(
 
 
 @pytest.mark.parametrize("beaten", [False, True], ids=["selected", "beaten"])
-def test_a_renamed_parents_run_follows_its_childs_selection(
+def test_a_renamed_parents_run_names_the_phases_that_select_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, beaten: bool
 ) -> None:
-    """After the parent is renamed, only the child still holds the run it took. The run keeps its objective and trial number; it has the winner artifact and tag while the child selects it, and loses the tag once a new value of the child beats it."""
+    """A renamed parent takes the runs it trained under its old name, so the run it selects keeps its objective, trial number and winner tag. The tag of the generation names the child too, until a new value of the child beats it."""
     chain, uploads = _chain(tmp_path, monkeypatch, child_loss=5.0)
     earlier, first = _published(chain)
     taken = earlier["rate"].attempt_id
@@ -379,12 +379,12 @@ def test_a_renamed_parents_run_follows_its_childs_selection(
     assert projection["metrics"]["phasesweep.objective"] == _PARENT_LOSS
     assert projection["tags"]["phasesweep.trial_number"] == "0"
     assert (winners["rate"].attempt_id == taken) != beaten
-    assert ("phasesweep.winner" in projection["tags"]) != beaten
-    if not beaten:
-        run = _shown(uploads[sent:])[f"run-{taken}"]
-        assert "winner-rate" in run.artifacts
-        assert run.tags["phasesweep.winner"] == "true"
-        assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == "rate"
+    run = _shown(uploads[sent:])[f"run-{taken}"]
+    assert "winner-layers" in run.artifacts
+    assert ("winner-rate" in run.artifacts) != beaten
+    assert run.tags["phasesweep.winner"] == "true"
+    won = "layers" if beaten else "layers,rate"
+    assert run.tags[f"{WINNER_GENERATION_TAG_PREFIX}{generation}"] == won
 
 
 def test_a_run_its_parent_rejected_finishes_again_once_a_child_selects_it(

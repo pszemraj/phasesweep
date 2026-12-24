@@ -4,4 +4,4 @@ Call `list_experiments`, then `inspect_experiment`, and relay its `warnings`. Af
 
 A new launch keeps finished trials, also after a change to the training code; `code_revision` flags a winner ranked across code versions.
 
-Report each winner with its flagged `confound` checks, its advisories, and whether it is `incomplete`. A check that reads `n/a` did not run. `taken_trials` were filled from a parent's winner without training. `run_wrote_generation: false` means the run trained nothing, and any winners shown are an earlier run's. The catalog hides values marked `<redacted>`; read them from host files only with the user's permission.
+Report each winner with its flagged `confound` checks, its advisories, and whether it is `incomplete`. A check that reads `n/a` did not run. `taken_trials` were trained by another phase and not again. `run_wrote_generation: false` means the run trained nothing, and any winners shown are an earlier run's. The catalog hides values marked `<redacted>`; read them from host files only with the user's permission.

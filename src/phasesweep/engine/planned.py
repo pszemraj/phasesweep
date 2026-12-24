@@ -1,0 +1,257 @@
+"""What the phases of a dry run will have trained by the time a later phase opens.
+
+A run matches a phase's draws to everything the experiment trained before it (:func:`phasesweep.engine.taking.lend`). A dry run holds the ledger alone, so :class:`PlannedTrainings` adds the trials the phases before it will draw, each with an assumed result, and the configuration each of them will select. A value no phase has selected yet is a mark that equals only itself, so a match that holds whatever is selected is certain. One that needs the selection to turn out right only lowers the fewest launches a phase can need.
+"""
+
+from __future__ import annotations
+
+import itertools
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+import optuna
+
+from phasesweep.config.composition import inherited_baselines, parent_layer, winner_overrides
+from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import (
+    distinct_trials,
+    drawn_cells,
+    draws_adaptively,
+    grid_search_space,
+    sampler_search_space,
+)
+from phasesweep.engine.fingerprints import _identity_payload, _judge_record
+from phasesweep.engine.launch_environment import same_cohort
+from phasesweep.engine.optuna import _phase_namespace
+from phasesweep.engine.reread import _assumed_verdict, _finish_asked, ask_draw, mirror_study
+from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
+    DURATION_ATTR,
+    RETURN_CODE_ATTR,
+    TRAINER_ENV_ATTR,
+    TRAINER_ENV_DIGEST_ATTR,
+    Winner,
+)
+from phasesweep.engine.taking import Lending, draws_whole_space, lend, winning_attempts
+from phasesweep.engine.trainings import (
+    ExperimentAttempt,
+    TrainingPool,
+    drawn_params,
+    may_draw,
+    trained_input,
+)
+from phasesweep.engine.trial import EnvironmentIdentity
+from phasesweep.engine.trial_dirs import ProducingAttempt
+from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256, json_object
+
+_COMPLETE = optuna.trial.TrialState.COMPLETE
+
+
+@dataclass
+class PlannedTrainings:
+    """The ledger's attempts and what the previewed phases add to them."""
+
+    #: What the ledger holds.
+    pool: TrainingPool = TrainingPool()
+    #: Trials the run has whatever its results are.
+    certain: list[ExperimentAttempt] = field(default_factory=list)
+    #: The trials each phase's winner will stand on, which are among the phase's own under other values.
+    selected: list[ExperimentAttempt] = field(default_factory=list)
+    #: Trials of a search that ends before it drew every configuration, which its results choose.
+    chosen: list[ExperimentAttempt] = field(default_factory=list)
+    #: The values each previewed phase without a winner hands its children, a mark for each open one.
+    exports: dict[str, JsonObject] = field(default_factory=dict)
+    marks: set[str] = field(default_factory=set)
+
+    def lend_to(
+        self,
+        experiment: Experiment,
+        phase: Phase,
+        winners: Mapping[str, Winner],
+        environment: EnvironmentIdentity,
+    ) -> tuple[Lending, int]:
+        """Find what a phase takes whatever the phases before it select, and how much more it may take.
+
+        :param Experiment experiment: The config.
+        :param Phase phase: The phase.
+        :param Mapping[str, Winner] winners: Its parents' winners or stand-ins, by phase name.
+        :param EnvironmentIdentity environment: The environment of the phase's trials.
+        :return tuple[Lending, int]: What it takes, and the most further draws that a selection to come can fill.
+        """
+        inherited = self._inherited(phase, winners)
+        trained = [*self.pool.attempts, *self.certain]
+        lending = lend(
+            experiment,
+            phase,
+            inherited,
+            self.pool._replace(attempts=[*trained, *self.selected]),
+            environment,
+            first=winning_attempts(winners.values()),
+        )
+        if not self.marks or distinct_trials(phase) is None:
+            return lending, 0
+        whole = draws_whole_space(phase)
+        if not whole and self._open_start(experiment, phase, inherited):
+            # Which configurations the search draws depends on the one it starts from.
+            lending = lending._replace(attempts=())
+        payload = _identity_payload(experiment, phase, inherited)
+        filled = {_digest(each.owner.trial.params) for each in lending.attempts} | {
+            _digest(params)
+            for attempt in self.pool.attempts
+            if attempt.phase == phase.name
+            and attempt.finished
+            and (params := drawn_params(payload, phase, attempt.trained)) is not None
+        }
+        settled: set[str] = set()
+        unsettled = 0
+        for attempt in (*trained, *self.chosen):
+            if (
+                attempt.phase == phase.name
+                or not attempt.finished
+                or not same_cohort(environment, attempt.owner.trial)
+            ):
+                continue
+            params = may_draw(payload, phase, attempt.trained, self.marks)
+            if params is None or _digest(params) in filled:
+                continue
+            if any(isinstance(value, str) and value in self.marks for value in params.values()):
+                unsettled += 1
+            else:
+                settled.add(_digest(params))
+        most = len(settled) + unsettled
+        if draws_adaptively(phase) and not whole:
+            # An adaptive search is sure of nothing but its start.
+            most = min(most, 1 if phase.repeats is None else len(phase.repeats.values))
+        return lending, most
+
+    def add(
+        self,
+        experiment: Experiment,
+        phase: Phase,
+        winners: Mapping[str, Winner],
+        winner: Winner,
+        environment: EnvironmentIdentity,
+        launches: int | None,
+    ) -> None:
+        """Record what a previewed phase will have trained and selected once it ends.
+
+        :param Experiment experiment: The config.
+        :param Phase phase: The phase.
+        :param Mapping[str, Winner] winners: Its parents' winners or stand-ins, by phase name.
+        :param Winner winner: Its winner, or the stand-in for one to come.
+        :param EnvironmentIdentity environment: The environment of its trials.
+        :param int | None launches: The trials it would launch, or ``None`` when the count is open.
+        """
+        inherited = self._inherited(phase, winners)
+        payload = _identity_payload(experiment, phase, inherited)
+        name = _phase_namespace(experiment.experiment, phase.name)
+        record = _judge_record(
+            None, (), name, experiment, phase, inherited, recorded_root=None
+        ).record
+        study = mirror_study(experiment, phase, None, study_name=name, record=record)
+        value, verdict = _assumed_verdict(experiment, study, _COMPLETE)
+        attrs = {
+            TRAINER_ENV_DIGEST_ATTR: environment.digest,
+            TRAINER_ENV_ATTR: dict(environment.tracked),
+            RETURN_CODE_ATTR: 0,
+            DURATION_ATTR: 0.0,
+            **verdict,
+        }
+
+        def attempts(params: JsonObject) -> list[ExperimentAttempt]:
+            """Assume a finished trial.
+
+            :param JsonObject params: Its params, marks among them.
+            :return list[ExperimentAttempt]: The attempt, or none when the trainer input cannot be composed.
+            """
+            trained = trained_input(payload, params)
+            if trained is None:
+                return []
+            row = optuna.trial.create_trial(
+                value=value, user_attrs={ATTEMPT_ID_ATTR: f"to come: {trained.key}", **attrs}
+            )
+            row.params = dict(params)
+            owner = ProducingAttempt(study, row, {})
+            return [ExperimentAttempt(owner, phase.name, trained, planned=True)]
+
+        members: list[JsonObject] = [{}]
+        if phase.repeats is not None:
+            members = [{phase.repeats.key: each} for each in phase.repeats.values]
+        if winner.trial_number < 0:
+            selected = self._marked(phase, "selected")
+            fixed: JsonObject = dict(phase.fixed_overrides)
+            self.exports[phase.name] = winner_overrides(phase, inherited, fixed, selected)
+            for member in members:
+                self.selected.extend(attempts({**selected, **member}))
+        if launches == 0:
+            return
+        finite = distinct_trials(phase) is not None
+        if draws_whole_space(phase):
+            space = sampler_search_space(phase.search_space, phase.repeats)
+            grid = grid_search_space(space, phase_name=phase.name)
+            for cell in itertools.product(*grid.values()):
+                self.certain.extend(attempts(dict(zip(grid, cell, strict=True))))
+        elif (
+            draws_adaptively(phase)
+            or (phase.sampler.type == "random" and phase.sampler.seed is None)
+            or (finite and self._open_start(experiment, phase, inherited))
+        ):
+            if finite:
+                drawn = self._marked(phase, "drawn")
+                for member in members:
+                    self.chosen.extend(attempts({**drawn, **member}) * phase.n_trials)
+        else:
+            for _ in range(min(phase.n_trials, drawn_cells(phase, retried=0) or phase.n_trials)):
+                asked = ask_draw(study, phase)
+                _finish_asked(study, asked._trial_id, _COMPLETE, value, verdict)
+                self.certain.extend(attempts(json_object(asked.params)))
+
+    def _inherited(self, phase: Phase, winners: Mapping[str, Winner]) -> dict[str, JsonValue]:
+        """Compose a phase's parent layer with a mark for each value yet to be selected.
+
+        :param Phase phase: The phase.
+        :param Mapping[str, Winner] winners: Its parents' winners or stand-ins, by phase name.
+        :return dict[str, JsonValue]: The layer.
+        """
+        return parent_layer(
+            phase,
+            {
+                name: self.exports.get(name, winner.effective_overrides)
+                for name, winner in winners.items()
+            },
+        )
+
+    def _open_start(
+        self, experiment: Experiment, phase: Phase, inherited: Mapping[str, JsonValue]
+    ) -> bool:
+        """Say whether the configuration a phase inherits, which its search draws first, is yet to be selected.
+
+        :param Experiment experiment: The config.
+        :param Phase phase: The phase.
+        :param Mapping[str, JsonValue] inherited: Its parent layer, marks among the values.
+        :return bool: Whether a searched key starts from a mark.
+        """
+        return any(
+            isinstance(value, str) and value in self.marks
+            for value in inherited_baselines(experiment, phase, inherited).values()
+        )
+
+    def _marked(self, phase: Phase, how: str) -> JsonObject:
+        """Mark a phase's searched values as open until the run settles them.
+
+        :param Phase phase: The phase that settles them.
+        :param str how: ``selected`` or ``drawn``.
+        :return JsonObject: A mark of its own for each searched key.
+        """
+        marked = {key: f"<{key} {how} by {phase.name}>" for key in phase.search_space}
+        self.marks.update(marked.values())
+        return dict(marked)
+
+
+def _digest(params: Mapping[str, object]) -> str:
+    """Identify params as a trial records them.
+
+    :param Mapping[str, object] params: The params.
+    :return str: Their digest.
+    """
+    return canonical_json_sha256(json_object(dict(params)))

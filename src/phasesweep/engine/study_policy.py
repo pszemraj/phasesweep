@@ -87,6 +87,7 @@ from phasesweep.runtime.terminal import plural
 if typing.TYPE_CHECKING:
     from phasesweep.engine.adoption_plan import AdoptionPlan
     from phasesweep.engine.taking import Lending
+    from phasesweep.engine.trainings import TrainingPool
 
 log = logging.getLogger(__name__)
 
@@ -697,7 +698,7 @@ def _validate_recorded_adoption_target(
     inherited: Mapping[str, JsonValue],
     study: optuna.Study,
     siblings: Sequence[optuna.Study],
-    lending: Lending | None = None,
+    lending: Lending,
 ) -> AdoptionPlan | None:
     """Check an addressed study's target after projecting its kept attempts.
 
@@ -706,8 +707,7 @@ def _validate_recorded_adoption_target(
     :param Mapping[str, JsonValue] inherited: The parent layer the phase inherits now.
     :param optuna.Study study: The addressed study, after recovery or its projection.
     :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
-    :param Lending | None lending: An inherited parent's winner the phase is about to take,
-        defaults to None.
+    :param Lending lending: What other phases trained for the phase.
     :raises TrialTargetRefusedError: The target does not fit the projected study.
     :raises StudyFingerprintMismatchError: The projected study mixes two trainer environments.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
@@ -1222,9 +1222,9 @@ def _reached_study_refusals(
     experiment: Experiment,
     checked: Mapping[str, Sequence[optuna.Study]],
     *,
+    pool: TrainingPool,
     siblings: Mapping[str, Sequence[optuna.Study]] | None = None,
     from_phase: str | None,
-    preview_plans: dict[str, AdoptionPlan] | None = None,
 ) -> list[Exception]:
     """Check each reached study before any phase runs: identity, target, launch, then evidence.
 
@@ -1233,13 +1233,15 @@ def _reached_study_refusals(
     :param Experiment experiment: Current experiment config.
     :param Mapping[str, Sequence[optuna.Study]] checked: Every study of each phase that passed the
         direction and schema checks; only phases that inherit nothing have a study known up front.
+    :param TrainingPool pool: What the experiment trained, for adoption.
     :param Mapping[str, Sequence[optuna.Study]] | None siblings: Every study each phase holds, for
         adoption, defaults to ``checked``.
     :param str | None from_phase: Optional first phase a launch would execute.
-    :param dict[str, AdoptionPlan] | None preview_plans: If given, receives plans by study name.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
+    from phasesweep.engine.reread import reusable_studies
     from phasesweep.engine.selection import trials_left
+    from phasesweep.engine.taking import lend
 
     siblings = checked if siblings is None else siblings
     reached: list[tuple[Phase, optuna.Study]] = []
@@ -1257,9 +1259,10 @@ def _reached_study_refusals(
     errors: list[Exception] = []
     for phase, study in reached:
         try:
-            plan = _validate_recorded_adoption_target(
-                experiment, phase, {}, study, siblings[phase.name]
-            )
+            found = siblings[phase.name]
+            environment = reusable_studies(experiment, phase, {}, study, found).environment
+            lending = lend(experiment, phase, {}, pool, environment)
+            plan = _validate_recorded_adoption_target(experiment, phase, {}, study, found, lending)
             judged = study if plan is None else plan.failed
             # Before recovery, a RUNNING trial can still fill its slot without a launch.
             running = sum(
@@ -1277,8 +1280,6 @@ def _reached_study_refusals(
                     later=() if plan is None else plan.later,
                 )
             _validate_selection_evidence(experiment, {phase.name: study})
-            if preview_plans is not None and plan is not None:
-                preview_plans[study.study_name] = plan
         except Exception as exc:
             errors.append(exc)
     return errors

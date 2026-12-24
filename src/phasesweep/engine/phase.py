@@ -63,7 +63,6 @@ from phasesweep.engine.ledger import (
     ClaimedLedger,
     experiment_studies_for,
     open_phase_study,
-    studies_of_phase,
 )
 from phasesweep.engine.optuna import (
     _measured_trial_count,
@@ -147,7 +146,8 @@ from phasesweep.engine.study_policy import (
     _validate_study_schema,
     with_next_launch,
 )
-from phasesweep.engine.taking import lent_attempts, log_takes
+from phasesweep.engine.taking import NOTHING_LENT, lend, log_takes, winning_attempts
+from phasesweep.engine.trainings import training_pool
 from phasesweep.engine.trial import (
     _STOPPED_BY_PHASESWEEP,
     EnvironmentIdentity,
@@ -1270,23 +1270,22 @@ def _run_phase(
             _stamp_identity(study, chosen)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
-    # The parent's studies are read from storage, since the claim-time snapshot misses a study
-    # the parent created in this invocation.
+    # The pool is read from storage, since the claim-time snapshot misses what earlier phases
+    # trained in this invocation.
     lending = (
-        lent_attempts(
+        lend(
             experiment,
             phase,
-            inherited_winners,
-            functools.partial(studies_of_phase, study._storage, experiment.experiment),
+            inherited,
+            training_pool(experiment, experiment_studies_for(study)),
             environment,
+            first=winning_attempts(inherited_winners.values()),
         )
-        if phase.inherits
-        and environment is not None
-        and next_slot(study, experiment, phase) is not None
-        else None
+        if next_slot(study, experiment, phase) is not None
+        else NOTHING_LENT
     )
     plan = None
-    if lending is not None or others:
+    if lending.attempts or others:
         # Rows taken or kept before a refused target would count against the one the user restores.
         plan = _validate_recorded_adoption_target(
             experiment, phase, inherited, study, others, lending
@@ -1355,6 +1354,8 @@ def _run_phase(
         return _replay_met_target(
             experiment, phase, inherited_winners, study, resume, verify_evidence=True
         )
+    if lending.left_out is not None:
+        report.info(progress_line(experiment, phase, (), note=lending.left_out, note_label=""))
 
     environment_identity = _launch_preflight(
         experiment, phase.name, study, later=() if plan is None else plan.later

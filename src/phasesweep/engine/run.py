@@ -587,7 +587,9 @@ def _phase_counts(
                 and trial.user_attrs.get(GENERATION_ID_ATTR) != generation_id
             )
         ),
-        taken=len(_finished_trials(trial for trial in trials if trial.number in taken)),
+        taken=Counter(
+            taken[trial.number].phase for trial in _finished_trials(trials) if trial.number in taken
+        ),
         winner_dirs=tuple(directory for directory in standing_dirs if directory is not None),
     )
 

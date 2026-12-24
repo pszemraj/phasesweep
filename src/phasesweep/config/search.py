@@ -395,6 +395,15 @@ def phase_draws(phase: Phase) -> bool:
     return bool(phase.search_space) or phase.repeats is not None
 
 
+def draws_adaptively(phase: Phase) -> bool:
+    """Say whether a phase's sampler proposes each draw from the results before it.
+
+    :param Phase phase: The phase.
+    :return bool: ``True`` under tpe and cmaes, unless the phase holds one fixed configuration.
+    """
+    return phase_draws(phase) and phase.sampler.type in ("tpe", "cmaes")
+
+
 def sampler_warnings(phase: Phase) -> list[str]:
     """List advisory sampler and trial-budget warnings; none blocks a run.
 

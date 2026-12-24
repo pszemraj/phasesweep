@@ -110,9 +110,9 @@ def log_trial_line(
     :param int finished: Trials of the phase's study that count toward its target now.
     :param bool recovered: Whether a later run's recovery settled the trial.
     :param int target: The study's ``_trial_target``, the finished trials that complete the phase.
-    :param str | None taken_from: The trial that trained the measurement a parent's winner filled
-        this one with, as :attr:`~phasesweep.engine.optuna.TakenFrom.label` spells it; the line
-        then carries no duration, which is the parent's, defaults to None.
+    :param str | None taken_from: The trial of another phase that trained this one's result, as
+        :attr:`~phasesweep.engine.optuna.TakenFrom.label` spells it; the line then carries no
+        duration, which is that trial's, defaults to None.
     """
     # Optuna's span also covers the lease wait, the evidence read and any recovery, so the
     # trainer's recorded time is shown, as `status --trials` shows it.

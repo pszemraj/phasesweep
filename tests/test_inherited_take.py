@@ -204,14 +204,14 @@ def test_a_stopped_take_of_a_repeat_group_ends_with_each_member_in_its_own_slot(
         (_grid(0), 0),
         ({"sampler": {"type": "tpe", "seed": 0}}, 1),
         ({"sampler": {"type": "tpe", "seed": 0}, "search_space": _ENDLESS}, 2),
-        ({"fixed_overrides": {"x": 2}}, 2),
+        ({"fixed_overrides": {"x": 2}}, 1),
     ],
     ids=["grid", "only-the-take", "tpe", "endless", "fixes-the-parents-key"],
 )
-def test_a_dry_run_before_the_parent_runs_counts_only_a_certain_take(
+def test_a_dry_run_before_the_parent_runs_counts_the_takes_to_come(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, child: JsonObject, counted: int
 ) -> None:
-    """Before the parent runs, the take of a finite search is certain and counted. An endless one never takes and counts every trial as a launch, and so does a child that fixes the key the parent searches, since which value the parent selects is unknown."""
+    """Before the parent runs, a finite search takes the configuration the parent will select, whatever it is, or the one value of its key that the child fixes, which the parent trains in any case. An endless search takes nothing and counts every trial as a launch."""
     trainer, launches = _trainer(tmp_path)
     experiment = _experiment(tmp_path, trainer, child=child)
     caplog.set_level(logging.INFO)
@@ -219,9 +219,9 @@ def test_a_dry_run_before_the_parent_runs_counts_only_a_certain_take(
     run_experiment(experiment, dry_run=True)
 
     assert most_launches(caplog, "c") == counted
-    assert ("from a parent's winner" in plan_total(caplog)) == (counted < 2)
+    assert plan_total(caplog).endswith(" and take 1 from p") == (counted < 2)
     run_experiment(experiment)
-    assert count_launches(launches) - 3 <= counted
+    assert count_launches(launches) - 3 == counted
 
 
 @pytest.mark.parametrize(
@@ -367,22 +367,21 @@ def test_a_partial_grid_draws_the_cell_it_inherits_next(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("parent", "child", "tag_phase"),
+    ("child", "tag_phase"),
     [
-        ({}, {}, True),
-        ({}, {"fixed_overrides": {"z": 1}}, False),
-        ({"gates": [_BOUND]}, {"gates": [{**_BOUND, "max": 50.0}]}, False),
-        ({}, {**_REPEATS, "n_trials": 4}, False),
-        ({}, {"sampler": {"type": "random", "seed": 0}, "search_space": _ENDLESS}, False),
+        ({}, True),
+        ({"fixed_overrides": {"z": 1}}, False),
+        ({**_REPEATS, "n_trials": 4}, False),
+        ({"sampler": {"type": "random", "seed": 0}, "search_space": _ENDLESS}, False),
     ],
-    ids=["phase-in-command", "fixed-override", "other-bounds", "repeats", "endless"],
+    ids=["phase-in-command", "fixed-override", "repeats", "endless"],
 )
 def test_no_take_when_the_child_differs_or_its_search_is_endless(
-    tmp_path: Path, parent: JsonObject, child: JsonObject, tag_phase: bool
+    tmp_path: Path, child: JsonObject, tag_phase: bool
 ) -> None:
-    """A command reading the phase, a fixed override that changes the input, a gate the parent lacks, repeats of the child's own or a float range without a step each leave the child training every trial, with no refusal."""
+    """A command reading the phase, a fixed override that changes the input, repeats of the child's own or a float range without a step each leave the child training every trial, with no refusal."""
     trainer, launches = _trainer(tmp_path)
-    experiment = _experiment(tmp_path, trainer, parent=parent, child=child, tag_phase=tag_phase)
+    experiment = _experiment(tmp_path, trainer, child=child, tag_phase=tag_phase)
 
     run_experiment(experiment)
 
@@ -412,8 +411,8 @@ def test_a_changed_metric_takes_the_parents_winner_as_the_parent_re_read_it(
     assert winners["p"].attempt_id == first["p"].attempt_id
 
 
-def test_a_gate_only_the_child_gains_trains_the_parents_configuration_once(tmp_path: Path) -> None:
-    """The parent never tested the gate, so it lends the child's new study nothing: the child re-reads its own trials and trains that one configuration itself. Dropping the gate returns to the taken result without a launch."""
+def test_a_gate_only_the_child_gains_is_read_from_the_parents_directory(tmp_path: Path) -> None:
+    """The parent never tested the gate, so the child's new study reads it for the parent's trial as for its own and launches nothing. Dropping the gate returns to the study that took the result as the parent read it."""
     trainer, launches = _trainer(tmp_path)
     plain = _experiment(tmp_path, trainer, child=_grid(1, 2, 0))
     first = run_experiment(plain)
@@ -421,49 +420,56 @@ def test_a_gate_only_the_child_gains_trains_the_parents_configuration_once(tmp_p
 
     winners = run_experiment(gated)
 
-    assert count_launches(launches) == 5 + 1
-    assert [len(_taken(study)) for study in _studies(gated)] == [1, 0]
-    assert winners["c"].params == first["c"].params
-    assert str(winners["c"].trial_dir).startswith("c/")
-    assert run_experiment(plain)["c"].attempt_id == first["c"].attempt_id
-    assert count_launches(launches) == 5 + 1
+    assert [len(_taken(study)) for study in _studies(gated)] == [1, 1]
+    assert winners["c"].attempt_id == first["c"].attempt_id == winners["p"].attempt_id
+    assert [(gate["type"], gate["passed"]) for gate in winners["c"].gates] == [
+        ("required_file", True)
+    ]
+    assert run_experiment(plain)["c"].gates == first["c"].gates == []
+    assert count_launches(launches) == 5
 
 
-def test_a_child_takes_only_the_repeat_that_crashed(
+def test_only_the_repeat_that_crashed_is_trained_when_a_parent_is_added(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The child's gate made it train its parent's configuration itself, and one repeat crashed. Without the gate the child takes the parent's result for that repeat and keeps its own for the other. Nothing launches, and the dry run says so."""
-    trainer, launches = _trainer(tmp_path)
-    parent: JsonObject = {
-        "repeats": {"key": "seed", "values": [2, 1]},
-        "n_trials": 2,
-        "search_space": {"x": {"type": "categorical", "choices": [2]}},
-    }
-    child: JsonObject = {"repeats": {"key": "seed", "values": [2, 1]}, "n_trials": 4}
-    lent = run_experiment(_experiment(tmp_path, trainer, parent=parent, parent_only=True))["p"]
+    """A phase trained at a fixed x, where one repeat of its first configuration crashed. A parent that searches that x takes the other repeat from it and trains the crashed one, which the phase, now its child, takes in place of the crash. The dry run counts that one launch."""
     _trainer(tmp_path, fail_y=0)
+    trainer = tmp_path / "trainer.py"
     crash = trainer.read_text().replace("args.y == 0", "(args.y, args.seed) == (0, 1)")
     trainer.write_text(crash)
-    gated = _experiment(tmp_path, trainer, parent=parent, child={**child, "gates": [_FILE]})
-    assert run_experiment(gated)["c"].params == {"y": 1}
-    (own,) = [
-        row.user_attrs[ATTEMPT_ID_ATTR]
-        for row in phase_trials(gated, "c")
-        if row.params == {"y": 0, "seed": 2}
-    ]
-    _trainer(tmp_path)
-    plain = _experiment(tmp_path, trainer, parent=parent, child=child)
+    repeats: JsonObject = {"repeats": {"key": "seed", "values": [2, 1]}}
+    child: JsonObject = {**repeats, "n_trials": 4}
+    both = _experiment(
+        tmp_path,
+        trainer,
+        parent={
+            **repeats,
+            "n_trials": 2,
+            "search_space": {"x": {"type": "categorical", "choices": [2]}},
+        },
+        child=child,
+    )
+    alone = both.phase("c").model_copy(update={"inherits": [], "fixed_overrides": {"x": 2}})
+    before = both.model_copy(update={"phases": [alone]})
+    assert run_experiment(before)["c"].params == {"y": 1}
+    own = {row.params["seed"]: row.user_attrs[ATTEMPT_ID_ATTR] for row in phase_trials(before, "c")}
+    _, launches = _trainer(tmp_path)
     caplog.set_level(logging.INFO)
 
-    run_experiment(plain, dry_run=True)
-    winner = run_experiment(plain)["c"]
+    run_experiment(both, dry_run=True)
+    winners = run_experiment(both)
 
-    assert plan_total(caplog).startswith("would launch 0 trials")
-    assert count_launches(launches) == 2 + 4
-    assert winner.repeats is not None and lent.repeats is not None
-    members = {member["repeat"]: member["attempt_id"] for member in winner.repeats["members"]}
-    lent_members = {member["repeat"]: member["attempt_id"] for member in lent.repeats["members"]}
-    assert (winner.params, members) == ({"y": 0}, {1: lent_members[1], 2: own})
+    assert plan_total(caplog).startswith("would launch 1 trial ")
+    assert count_launches(launches) == 4 + 1
+    grouped = [winners[phase].repeats for phase in ("p", "c")]
+    assert grouped[0] is not None and grouped[1] is not None
+    first, second = (
+        {member["repeat"]: member["attempt_id"] for member in group["members"]}
+        for group in grouped
+        if group is not None
+    )
+    assert first == second and first[1] not in own.values()
+    assert winners["c"].params == {"y": 0}
 
 
 def test_a_take_alone_is_no_partial_result_and_the_rerun_searches_the_phase(tmp_path: Path) -> None:

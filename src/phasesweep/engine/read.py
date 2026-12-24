@@ -1335,7 +1335,7 @@ class TrialTable:
     checkpoint_warnings: tuple[str, ...] = ()
     #: The distinct code states the trials recorded at launch, empty unless there are two or more.
     code_states: tuple[CodeStateGroup, ...] = ()
-    #: Rows a parent's winner filled without training, by the phase that trained each.
+    #: Rows that other phases trained, by the phase that trained each.
     taken: tuple[tuple[str, int], ...] = ()
 
 

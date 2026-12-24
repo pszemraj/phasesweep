@@ -8,6 +8,7 @@ log path are drawn only for stderr.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -84,7 +85,7 @@ def rerun_clause(reruns: int) -> str:
 
 
 def taken_clause(taken: Mapping[str, int]) -> str:
-    """Say how many of a phase's trials a parent's winner filled without training, and whose.
+    """Say how many trials other phases trained, and which.
 
     :param Mapping[str, int] taken: Positive counts by the phase that trained the measurement.
     :return str: For example ``1 taken from depth``, or ``3 taken from depth and width``.
@@ -239,8 +240,8 @@ def phase_start(
         them taken.
     :param int remaining: Trials still needed to reach ``phase.n_trials``, none of them taken.
     :param int reruns: Reruns among those, for interrupted trials and retried failures.
-    :param Mapping[str, int] | None taken: Trials a parent's winner filled without training,
-        by the phase that trained them, defaults to none.
+    :param Mapping[str, int] | None taken: Trials taken from other phases, by the phase that
+        trained them, defaults to none.
     :return ProgressLine: The block to log.
     """
     if remaining == 0:
@@ -564,7 +565,8 @@ def summary(
                 # A later gate can reject a taken row, so beside several counts the clause names
                 # their total instead of seeming to belong to one of them.
                 whole = "them" if len(clauses) == 1 else f"the {counted.counted}"
-                clauses.append(f"{counted.taken} of {whole} taken from a parent's winner")
+                count, source = taken_clause(counted.taken).split(" ", 1)
+                clauses.append(f"{count} of {whole} {source}")
         counts_lines = _lay_out(
             phase.name, name_width, clauses, (), width - len(INDENT), separator=", "
         )
@@ -599,15 +601,14 @@ def summary(
 def run_totals(counts: Mapping[str, PhaseCounts]) -> str:
     """Count the phases and trials a run covered, as the summary headline and ``run.log`` say it.
 
-    The part of the trials a parent's winner filled without training is named beside their count.
+    The trials one phase took from another are named beside their count.
 
     :param Mapping[str, PhaseCounts] counts: Trial counts toward each executed phase's
         ``n_trials``, as ``status --trials`` counts them, with the previous run's share.
-    :return str: For example ``2 phases, 6 trials (1 taken from a parent's winner), 4 from a
-        previous run``.
+    :return str: For example ``2 phases, 6 trials (1 taken from depth), 4 from a previous run``.
     """
     trials = plural(sum(item.counted for item in counts.values()), "trial")
-    if taken := sum(item.taken for item in counts.values()):
-        trials += f" ({taken} taken from a parent's winner)"
+    if taken := sum((Counter(item.taken) for item in counts.values()), Counter()):
+        trials += f" ({taken_clause(taken)})"
     earlier = sum(item.earlier for item in counts.values())
     return f"{plural(len(counts), 'phase')}, {trials}, {earlier} from a previous run"

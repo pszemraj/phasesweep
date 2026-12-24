@@ -67,7 +67,7 @@ def producing_attempts(
 ) -> dict[str, ProducingAttempt]:
     """Resolve physical attempts by ID across all studies of a phase, each owned by the study that launched it.
 
-    A row taken from a parent's winner, which the taking run may share a generation with, never
+    A row taken from another phase, which the taking run may share a generation with, never
     produces.
 
     :param Sequence[Study] studies: Studies of the phase from one ledger or live run, and any

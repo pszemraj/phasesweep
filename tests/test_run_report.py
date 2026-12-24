@@ -116,7 +116,12 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
         elapsed=125.4,
         counts={
             "learning_rate": PhaseCounts(
-                complete=3, infeasible=1, failed=2, interrupted=1, earlier=3, taken=1
+                complete=3,
+                infeasible=1,
+                failed=2,
+                interrupted=1,
+                earlier=3,
+                taken={"depth": 1},
             )
         },
         winners={"depth": winner, "learning_rate": winner},
@@ -129,14 +134,14 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
     )
     assert block == [
         "",
-        "Finished in 2m05s: 1 phase, 6 trials (1 taken from a",
-        "parent's winner), 3 from a previous run",
+        "Finished in 2m05s: 1 phase, 6 trials (1 taken from depth), 3",
+        "from a previous run",
         "",
         "  depth          skipped",
         "                 winner  trial 0  eval_loss 0.3  lr=0.0003",
         "  learning_rate  3 complete, 2 failed,",
         "                 1 infeasible (1 interrupted),",
-        "                 1 of the 6 taken from a parent's winner",
+        "                 1 of the 6 taken from depth",
         "                 winner  trial 0  eval_loss 0.3  lr=0.0003",
         "",
         "Written",
@@ -147,7 +152,7 @@ def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
 
 
 def test_the_phase_start_line_counts_takes_apart_from_trained_trials() -> None:
-    """A phase's opening line counts the trials a parent's winner fills as taken, never among those to run or already finished."""
+    """A phase's opening line counts the trials another phase trained as taken, never among those to run or already finished."""
     experiment = grid_experiment()
     block = phase_start(
         experiment, experiment.phases[1], reruns=1, finished=2, remaining=2, taken={"depth": 1}

@@ -403,8 +403,8 @@ class PhaseStatusPayload(_ToolPayload):
     taken_trials: int | None = Field(
         ge=0,
         description=(
-            "Finished trials taken from a parent's winner without training, in this run or an "
-            "earlier one; null when unavailable."
+            "Finished trials whose result another phase of the experiment had trained, taken in "
+            "this run or an earlier one; null when unavailable."
         ),
     )
     winner_present: bool = Field(description="Whether this phase has a winner.")

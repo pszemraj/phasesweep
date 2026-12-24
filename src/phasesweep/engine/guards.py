@@ -21,6 +21,7 @@ from phasesweep.engine.fingerprints import _recorded_goal, phase_study_name
 from phasesweep.engine.ledger import (
     ClaimedLedger,
     claim_ledger,
+    experiment_studies_for,
     read_every_phase_study,
     validate_ledger,
 )
@@ -29,6 +30,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     _validate_study_schema,
 )
+from phasesweep.engine.trainings import training_pool
 from phasesweep.errors import (
     ForeignPidNamespaceError,
     OperatorAction,
@@ -151,8 +153,12 @@ def _preflight_existing_studies(
     recovery.refresh_trials_csv(loaded)
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
     # effective target nor the need for a trainer is known, and the run reports pending evidence.
-    if not report.unreadable_evidence:
-        errors.extend(_reached_study_refusals(experiment, studies, from_phase=from_phase))
+    recorded = next((study for found in studies.values() for study in found), None)
+    if recorded is not None and not report.unreadable_evidence:
+        pool = training_pool(experiment, experiment_studies_for(recorded))
+        errors.extend(
+            _reached_study_refusals(experiment, studies, pool=pool, from_phase=from_phase)
+        )
     _raise_collected_errors(errors)
     return studies
 

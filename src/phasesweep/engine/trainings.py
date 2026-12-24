@@ -1,6 +1,6 @@
 """The one rule for "this was already trained": a key of what a trial's trainer received, and the pool of an experiment's attempts under it.
 
-A phase that draws a configuration some attempt of the experiment trained uses that attempt's result, whichever phase launched it. :func:`trained_input` keys what a trainer received from a study's identity payload and a trial's params, so a value counts the same whether the config sets, fixes, inherits, searches or repeats it. :func:`experiment_attempts` keys every attempt in the ledger, and :func:`drawn_params` finds the params under which a phase draws one.
+A phase that draws a configuration some attempt of the experiment trained uses that attempt's result, whichever phase launched it. :func:`trained_input` keys what a trainer received from a study's identity payload and a trial's params, so a value counts the same whether the config sets, fixes, inherits, searches or repeats it. :func:`training_pool` keys every attempt in the ledger, and :func:`drawn_params` finds the params under which a phase draws one.
 
 The key holds everything PhaseSweep controls that can change a training and nothing that only names, orders, bounds or reads trials. The tracked environment is not in it: which variables count changes with ``execution.passthrough_env``, so it is compared per attempt (:func:`phasesweep.engine.launch_environment.same_cohort`). The code revision is not in it either, since a commit that leaves the trainer alone changes it too; ``provenance`` is, which is where a config says that the code changed.
 """
@@ -10,9 +10,8 @@ from __future__ import annotations
 import json
 import re
 import string
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
-from pathlib import Path
 from typing import NamedTuple
 
 import optuna
@@ -34,7 +33,7 @@ from phasesweep.engine.fingerprints import (
     study_recorded_root,
 )
 from phasesweep.engine.launch_environment import _trainer_finished
-from phasesweep.engine.optuna import _study_phase
+from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.state import _recorded_identity
 from phasesweep.engine.trial_dirs import ProducingAttempt, producing_attempts
 from phasesweep.runtime.commands import compose_trainer_input, flatten_trainer_config
@@ -66,6 +65,8 @@ class TrainedInput(NamedTuple):
 
     #: Equal for two trials exactly when training both is training one input twice.
     key: str
+    #: The part of the key beside :attr:`values`: how the trainer is started and on what.
+    setup: str
     #: The whole trainer config with the trial's overrides applied: nested as a config file holds
     #: it, or by dotted key for a command line.
     values: JsonObject
@@ -107,7 +108,7 @@ def trained_input(payload: JsonObject, params: JsonObject) -> TrainedInput | Non
         or _TRIAL_NUMBER in wire
         or _IDENTITY_VARIABLE.search(wire) is not None
     )
-    key = canonical_json_sha256(
+    setup = canonical_json_sha256(
         {
             "trial_command": command,
             "override_format": fmt,
@@ -116,10 +117,9 @@ def trained_input(payload: JsonObject, params: JsonObject) -> TrainedInput | Non
             # A trainer spread over two GPUs trains differently from one on a single leased GPU.
             "devices": [phase["gpu_policy"], phase.get("whole_node_device_count")],
             "phase": name if owned else None,
-            "input": _comparable(values),
         }
     )
-    return TrainedInput(key, values)
+    return TrainedInput(canonical_json_sha256([setup, _comparable(values)]), setup, values)
 
 
 def _command_names_its_trial(command: str) -> bool:
@@ -164,19 +164,65 @@ def drawn_params(payload: JsonObject, phase: Phase, trained: TrainedInput) -> Js
     :param TrainedInput trained: What the attempt's trainer received.
     :return JsonObject | None: The params as the phase's sampler spells them, or ``None`` when no draw of the phase trains this input.
     """
+    params = _read_draw(payload, phase, trained, ())
+    own = None if params is None else trained_input(payload, params)
+    return params if own is not None and own.key == trained.key else None
+
+
+def may_draw(
+    payload: JsonObject, phase: Phase, trained: TrainedInput, marks: Collection[str]
+) -> JsonObject | None:
+    """Find what a phase would draw to train an attempt's input, if values yet to be selected turn out right.
+
+    :param JsonObject payload: The phase's identity payload, a mark in place of each inherited value that no phase has selected yet.
+    :param Phase phase: The phase.
+    :param TrainedInput trained: What the attempt's trainer received or will receive, under the same marks.
+    :param Collection[str] marks: The marks.
+    :return JsonObject | None: The params, a mark for each that depends on a selection, or ``None`` when no selection makes the two one input.
+    """
+    params = _read_draw(payload, phase, trained, marks)
+    own = None if params is None else trained_input(payload, params)
+    if own is None or own.setup != trained.setup:
+        return None
+    mine, theirs = (flatten_trainer_config(each.values) for each in (own, trained))
+    if mine.keys() != theirs.keys():
+        return None
+    same = all(
+        any(isinstance(value, str) and value in marks for value in (mine[key], theirs[key]))
+        or canonical_json_sha256(_comparable(mine[key]))
+        == canonical_json_sha256(_comparable(theirs[key]))
+        for key in mine
+    )
+    return params if same else None
+
+
+def _read_draw(
+    payload: JsonObject, phase: Phase, trained: TrainedInput, marks: Collection[str]
+) -> JsonObject | None:
+    """Read a phase's searched and repeat values out of an attempt's input.
+
+    :param JsonObject payload: The phase's identity payload, which names the override format.
+    :param Phase phase: The phase.
+    :param TrainedInput trained: What the attempt's trainer received.
+    :param Collection[str] marks: Marks that stand for values yet to be selected, kept as they are.
+    :return JsonObject | None: The values as the phase's sampler spells them, or ``None`` when one is missing or outside its search space.
+    """
     params: JsonObject = {}
     by_dotted_key = payload["override_format"] in ("argparse", "hydra")
     for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
         try:
-            value = json_path(trained.values, *([key] if by_dotted_key else key.split(".")))
+            value = json_value(
+                json_path(trained.values, *([key] if by_dotted_key else key.split(".")))
+            )
         except (KeyError, TypeError):
             return None
-        drawn = _as_drawn(param, json_value(value))
-        if drawn is None:
+        if isinstance(value, str) and value in marks:
+            params[key] = value
+        elif (drawn := _as_drawn(param, value)) is not None:
+            params[key] = drawn[0]
+        else:
             return None
-        params[key] = drawn[0]
-    own = trained_input(payload, params)
-    return params if own is not None and own.key == trained.key else None
+    return params
 
 
 def _as_drawn(param: SearchParam, value: JsonValue) -> tuple[JsonValue] | None:
@@ -213,6 +259,8 @@ class ExperimentAttempt(NamedTuple):
     #: The phase name that launched it, in the config or not.
     phase: str
     trained: TrainedInput
+    #: Whether a dry run plans the launch and assumes its result, so the ledger holds no trial.
+    planned: bool = False
 
     @property
     def finished(self) -> bool:
@@ -220,27 +268,34 @@ class ExperimentAttempt(NamedTuple):
         return _trainer_finished(self.owner.trial)
 
 
-def experiment_attempts(
-    experiment: Experiment, studies: Sequence[optuna.Study], *, root: Path
-) -> list[ExperimentAttempt]:
-    """Key every settled attempt of the experiment, each from the study that launched it, oldest first.
+class TrainingPool(NamedTuple):
+    """What an experiment trained so far, whichever phase launched it."""
+
+    #: Every settled attempt, oldest first.
+    attempts: Sequence[ExperimentAttempt] = ()
+    #: Every study of every phase name, whose rows hold the attempts' results.
+    studies: Sequence[optuna.Study] = ()
+
+
+def training_pool(experiment: Experiment, studies: Sequence[optuna.Study]) -> TrainingPool:
+    """Key every settled attempt of the experiment, each from the study that launched it.
 
     :param Experiment experiment: The current config, whose layout names a moved trainer directory.
     :param Sequence[optuna.Study] studies: Every study of every phase name in the ledger.
-    :param Path root: The artifact root where the tree is now.
-    :return list[ExperimentAttempt]: The attempts.
+    :return TrainingPool: The attempts and the studies.
     """
     payloads = {study.study_name: _payload_today(experiment, study) for study in studies}
     attempts = []
-    for owner in producing_attempts(studies, root=root).values():
-        named = _study_phase(owner.study.study_name)
+    for owner in producing_attempts(studies, root=_experiment_dir(experiment)).values():
         payload = payloads[owner.study.study_name]
-        if named is None or payload is None or not owner.trial.state.is_finished():
+        if payload is None or not owner.trial.state.is_finished():
             continue
         trained = trained_input(payload, json_object(owner.trial.params))
         if trained is not None:
-            attempts.append(ExperimentAttempt(owner, named[1], trained))
-    return sorted(attempts, key=lambda attempt: _launched_at(attempt.owner.trial))
+            attempts.append(ExperimentAttempt(owner, owner.phase, trained))
+    return TrainingPool(
+        sorted(attempts, key=lambda attempt: _launched_at(attempt.owner.trial)), studies
+    )
 
 
 def _launched_at(trial: optuna.trial.FrozenTrial) -> tuple[datetime, int]:

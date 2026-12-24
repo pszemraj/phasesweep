@@ -104,7 +104,7 @@ class _PhaseTrialStats:
     published_trial_available: bool = False
     #: The addressed study's results that reran an interrupted trial.
     reruns: InterruptedReruns = InterruptedReruns()
-    #: The addressed study's finished rows a parent's winner filled without training.
+    #: The addressed study's finished rows that other phases trained.
     taken: int = 0
 
 
@@ -1172,7 +1172,7 @@ class TakenFrom(NamedTuple):
 
 
 def taken_from(trial: optuna.trial.FrozenTrial) -> TakenFrom | None:
-    """Read which trial trained a row that a parent's winner filled.
+    """Read which trial of another phase trained a row.
 
     :param optuna.trial.FrozenTrial trial: A study row.
     :return TakenFrom | None: The trial, or ``None`` for a row the phase trained.
@@ -1184,7 +1184,7 @@ def taken_from(trial: optuna.trial.FrozenTrial) -> TakenFrom | None:
 
 
 def taken_rows(study: optuna.Study) -> dict[int, TakenFrom]:
-    """Find the rows of a phase's study that a parent's winner filled without training.
+    """Find the rows of a phase's study that other phases trained.
 
     :param optuna.Study study: A phase study.
     :return dict[int, TakenFrom]: The trial that trained each such row, by the row's trial number.

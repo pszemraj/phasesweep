@@ -6,6 +6,7 @@ A dry run, preflight and ``status`` need the study a run would leave without rea
 from __future__ import annotations
 
 import contextlib
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -57,7 +58,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import Lending
+from phasesweep.engine.taking import NOTHING_LENT, Lending
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import plural
 
@@ -66,9 +67,10 @@ from phasesweep.runtime.terminal import plural
 class AdoptionPlan:
     """What adoption would do to a study, projected without reading evidence or writing."""
 
-    #: Rows taken from an inherited parent's winner anywhere in the run, and that parent.
-    taken: int
-    lender: str | None
+    #: Rows taken from other phases anywhere in the run, by the phase that trained them.
+    taken: Mapping[str, int]
+    #: Whether one of them is a trial this run has yet to launch, so its result is unknown.
+    takes_to_come: bool
     #: Rows adopted before the first launch, by kind.
     adoption: Adoption
     #: Rows adopted anywhere in the run, before or after a launch, by kind, from the projection
@@ -147,7 +149,7 @@ def plan_adoption(
     studies: Sequence[optuna.Study],
     *,
     study_name: str,
-    lending: Lending | None = None,
+    lending: Lending = NOTHING_LENT,
     any_shell: bool = False,
 ) -> AdoptionPlan | None:
     """Project adoption for a read that writes nothing: dry run, preflight, status.
@@ -162,8 +164,7 @@ def plan_adoption(
     :param optuna.Study | None study: The addressed study as captured, or ``None`` if absent.
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
     :param str study_name: The addressed study's name.
-    :param Lending | None lending: An inherited parent's winner the phase's draws can take,
-        defaults to None.
+    :param Lending lending: What other phases trained for the phase, defaults to nothing.
     :param bool any_shell: Whether the run may start from another shell than this one
         (:func:`reusable_studies`), defaults to False.
     :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
@@ -171,7 +172,7 @@ def plan_adoption(
         and nothing is lent.
     """
     others, _ = reusable_studies(experiment, phase, inherited, study, studies, any_shell=any_shell)
-    if not others and lending is None:
+    if not others and not lending.attempts:
         return None
     record = None if study is None else _recorded_identity(study)
     if study is None or not study.get_trials(deepcopy=False):
@@ -203,7 +204,7 @@ def plan_adoption(
     if record is None:
         return None
     mirror = mirror_study(experiment, phase, study, study_name=study_name, record=record)
-    if lending is None and not _compatible_studies(experiment, phase, mirror, others):
+    if not lending.attempts and not _compatible_studies(experiment, phase, mirror, others):
         return None
     complete, replay = _project(
         experiment, phase, mirror, others, lending, _COMPLETE, replay=None, study_name=study_name
@@ -219,8 +220,8 @@ def plan_adoption(
         study_name=study_name,
     )
     return AdoptionPlan(
-        taken=len(complete.whole_run.taken),
-        lender=None if lending is None else lending.lender,
+        taken=Counter(source.phase for source in complete.whole_run.taken.values()),
+        takes_to_come=any(source.trial < 0 for source in complete.whole_run.taken.values()),
         adoption=complete.adoption,
         # A re-read in either projection is pending.
         whole_run=max(complete.whole_run, failed.whole_run, key=lambda run: run.rereads),
@@ -285,7 +286,7 @@ def _project(
     phase: Phase,
     mirror: optuna.Study,
     others: Sequence[optuna.Study],
-    lending: Lending | None,
+    lending: Lending,
     assumed: optuna.trial.TrialState,
     *,
     replay: _PartialReplay | None,
@@ -297,7 +298,7 @@ def _project(
     :param Phase phase: The phase.
     :param optuna.Study mirror: In-memory copy of the addressed study, which the walk advances.
     :param Sequence[optuna.Study] others: The phase's other studies the run can adopt from.
-    :param Lending | None lending: A parent's winner the phase's draws can take.
+    :param Lending lending: What other phases trained for the phase.
     :param optuna.trial.TrialState assumed: COMPLETE, or FAIL.
     :param _PartialReplay | None replay: The accepted partial cohort the measuring projection
         found, or ``None`` in that projection itself, which looks for one.

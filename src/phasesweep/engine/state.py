@@ -187,7 +187,7 @@ class InterruptedReruns:
 class PhaseCounts:
     """A phase's trials by recorded state when the phase ended, as the run's summary reports them.
 
-    ``taken`` is the part of :attr:`counted` a parent's winner filled without training, whichever
+    ``taken`` counts the part of :attr:`counted` that other phases trained, by phase, whichever
     run took it, and ``earlier`` the part a previous run recorded that the phase trained, so the
     two never overlap. ``winner_dirs`` are the trial directories the winner stands on, and
     ``interrupted`` the trials still waiting for a rerun.
@@ -198,7 +198,7 @@ class PhaseCounts:
     failed: int = 0
     interrupted: int = 0
     earlier: int = 0
-    taken: int = 0
+    taken: Mapping[str, int] = field(default_factory=dict)
     winner_dirs: tuple[Path, ...] = ()
 
     @property
@@ -239,7 +239,7 @@ _TRIAL_OUTCOMES = frozenset({"success", "failure", "interrupted", "fatal"})
 # adopted from another study of the phase it names the row of this study the adopted attempt
 # reruns, never a row of the study that launched it.
 RERUN_OF_ATTR = "phasesweep_rerun_of"
-# On a row a parent's winner filled: the phase and trial that trained it, as ``phase`` and
+# On a row another phase's trial filled: the phase and trial that trained it, as ``phase`` and
 # ``trial``. The row belongs to the study that took it alone: no other study adopts it, and
 # nothing reads it again.
 TAKEN_FROM_ATTR = "phasesweep_taken_from"

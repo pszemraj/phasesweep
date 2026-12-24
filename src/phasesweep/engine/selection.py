@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import typing
-from collections.abc import Container, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +17,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
     SearchParam,
+    configuration_id,
     inheritance_cell,
 )
 from phasesweep.engine.artifacts import _warn_environment_drift
@@ -194,7 +195,7 @@ def rank_study(
 ) -> StudyRanking:
     """Rank a study's feasible COMPLETE trials, or its complete repeat groups, and pick the best.
 
-    Nothing ranks while a result taken from a parent is all the study has (:func:`_only_taken_is_left`). An exact tie in the signed value goes to the lowest draw position. A study with a
+    Nothing ranks while the one configuration a phase took is all the study has (:func:`_only_taken_is_left`). An exact tie in the signed value goes to the lowest draw position. A study with a
     recorded identity ranks its own repeat groups, so a sibling's new config cannot regroup it.
 
     :param optuna.Study study: Study of the phase being ranked.
@@ -211,7 +212,7 @@ def rank_study(
         if groups is None
         else [pair for group in groups.groups for pair in groups.members[group.representative]]
     )
-    if not scored or _only_taken_is_left(trials, taken_rows(study)):
+    if not scored or _only_taken_is_left(trials, taken_rows(study), phase):
         return StudyRanking(trials, groups, [], [], None)
     positions = _draw_positions(trials)
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
@@ -225,33 +226,60 @@ def rank_study(
     return StudyRanking(trials, groups, scored, groups.members[winning.representative], winning)
 
 
-def _only_taken_is_left(trials: Sequence[optuna.trial.FrozenTrial], taken: Container[int]) -> bool:
-    """Say whether a phase launched trials, none of whose trainers finished, beside a taken result.
+def _only_taken_is_left(
+    trials: Sequence[optuna.trial.FrozenTrial], taken: Container[int], phase: Phase | None
+) -> bool:
+    """Say whether a phase launched trials, none of whose trainers finished, beside one taken configuration.
 
-    A phase that trains the configuration it inherits learns from it whether the trainer still works. One that takes that result does not, so it needs another trial whose trainer finished before later phases build on it.
+    A phase that trains the configuration it inherits learns from it whether the trainer still works. One that takes that result does not, so it needs another trial whose trainer finished before later phases build on it. Results of several configurations are a search, which a new value that crashes does not undo.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :param Container[int] taken: The numbers of its trials taken from a parent's winner.
+    :param Container[int] taken: The numbers of its trials taken from another phase.
+    :param Phase | None phase: The phase, or ``None`` for a study of no configured phase.
     :return bool: Whether the taken result is all the phase has to select from.
     """
     finished = _finished_trials(trials)
     own = [trial for trial in finished if trial.number not in taken]
-    return 0 < len(own) < len(finished) and not any(map(_trainer_finished, own))
+    return (
+        0 < len(own) < len(finished)
+        and not any(map(_trainer_finished, own))
+        and not _took_a_search(finished, taken, phase)
+    )
+
+
+def _took_a_search(
+    trials: Iterable[optuna.trial.FrozenTrial], taken: Container[int], phase: Phase | None
+) -> bool:
+    """Say whether the results a phase took compare several configurations.
+
+    :param Iterable[optuna.trial.FrozenTrial] trials: Trials of the phase's study.
+    :param Container[int] taken: The numbers of its trials taken from another phase.
+    :param Phase | None phase: The phase, or ``None`` for a study of no configured phase.
+    :return bool: ``False`` for one configuration, whatever its repeats.
+    """
+    space = {} if phase is None else phase.search_space
+    configurations = {
+        configuration_id(space, {key: trial.params[key] for key in space if key in trial.params})
+        for trial in trials
+        if trial.number in taken
+    }
+    return len(configurations) > 1
 
 
 def has_partial_result(study: optuna.Study, experiment: Experiment, phase: Phase) -> bool:
-    """Say whether a phase cut short of its target has a result of its own to accept.
+    """Say whether a phase cut short of its target has a result of its search to accept.
 
-    A result taken from a parent's winner is none: accepted alone, it would end the phase's search before any of its trials measured anything.
+    The result of the one configuration a phase took is none: accepted alone, it would end the phase's search before any of its trials measured anything.
 
     :param optuna.Study study: The phase's study, live or an in-memory copy.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param Phase phase: The phase.
-    :return bool: Whether a trial the phase trained ranks, in a complete group under repeats.
+    :return bool: Whether a trial the phase trained ranks, or several configurations it took do, in complete groups under repeats.
     """
     taken = taken_rows(study)
-    return any(
-        trial.number not in taken for trial, _ in rank_study(study, experiment, phase).scored
+    scored = [trial for trial, _ in rank_study(study, experiment, phase).scored]
+    return any(trial.number not in taken for trial in scored) or _took_a_search(
+        scored, taken, phase
     )
 
 
@@ -344,7 +372,7 @@ def no_winner_error(
     trials = ranking.trials
     reason = (
         "every trial it trained failed"
-        if _only_taken_is_left(trials, taken_rows(study))
+        if _only_taken_is_left(trials, taken_rows(study), phase)
         else _no_winner_reason(trials, experiment, ranking.groups)
     )
     text = f"Phase {phase_name or study.study_name!r} has no winner: {reason}."

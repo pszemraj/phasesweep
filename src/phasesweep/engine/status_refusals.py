@@ -38,6 +38,7 @@ from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _validate_recorded_adoption_target,
 )
+from phasesweep.engine.taking import NOTHING_LENT
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.runtime.terminal import and_list
 
@@ -73,7 +74,10 @@ def _study_diagnostics(
         recorded, study = study, projected
         record = _recorded_identity(study)
         inherited = {} if record is None else _recorded_inheritance(record)
-        _validate_recorded_adoption_target(experiment, phase, inherited, study, recovery.studies)
+        # What other phases trained only fills open slots, so no refusal follows from it.
+        _validate_recorded_adoption_target(
+            experiment, phase, inherited, study, recovery.studies, NOTHING_LENT
+        )
         policy = _load_phase_policy_state(study, experiment)
         if accepted_partial(study, experiment, phase) is None:
             refusal = _phase_refusal(experiment, phase, study, policy)
