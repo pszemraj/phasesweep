@@ -484,6 +484,35 @@ def test_a_retained_crash_does_not_supply_a_result_to_a_later_phase(
 
 
 @pytest.mark.integration
+def test_a_seeded_preview_draws_after_the_trials_a_search_edit_keeps(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An edited partial search lends only the finished inputs it keeps or will draw."""
+    caplog.set_level(logging.INFO)
+    _trainer(tmp_path)
+    edited = {
+        **_p(),
+        "n_trials": 3,
+        "sampler": {"type": "random", "seed": 0},
+        "search_space": {"x": {"type": "int", "low": 1, "high": 10}},
+    }
+    experiment = _experiment(tmp_path, Step([edited, _grid("q", "x", 10)], 2))
+    # The phase namespace seeds the draws. Under this name the fresh draw at position zero is
+    # x=10, but the study starts with the kept x=1 and x=2 instead.
+    experiment = experiment.model_copy(update={"experiment": "probe"})
+    original = _experiment(tmp_path, Step([_p(1, 2)], 2)).model_copy(update={"experiment": "probe"})
+    run_experiment(original)
+    before = len(_launched(tmp_path))
+    assert before == 2
+
+    assert _counted(experiment, caplog) == (2, 2)
+    assert "q  would launch 1 trial" in plan_lines(caplog)
+    assert len(_launched(tmp_path)) == before
+    run_experiment(experiment)
+    assert [json.loads(row)[0] for row in _launched(tmp_path)[before:]] == [5, 10]
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["tpe", "cmaes", "random"])
 def test_a_search_of_part_of_its_values_takes_those_another_phase_trained(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: str

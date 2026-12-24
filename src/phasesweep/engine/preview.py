@@ -99,7 +99,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     validate_adopted_environment,
 )
-from phasesweep.engine.taking import NOTHING_LENT, draws_whole_space
+from phasesweep.engine.taking import NOTHING_LENT, Lending, draws_whole_space
 from phasesweep.engine.trainings import training_pool
 from phasesweep.engine.trial import EnvironmentIdentity, _environment_identity
 from phasesweep.errors import PhaseSweepError
@@ -153,8 +153,8 @@ class _AddressedStudy(NamedTuple):
     environment: EnvironmentIdentity
     #: The most launches that a value yet to be selected or drawn can make needless.
     open_takes: int = 0
-    #: Why finished trials of the same input are trained again, or ``None``.
-    left_out: str | None = None
+    #: The attempts available from other phases when walking planned draws.
+    lending: Lending = NOTHING_LENT
     #: The selection the launch count waits for, or ``None`` when the phase addresses its study.
     waits_for: str | None = None
 
@@ -346,7 +346,7 @@ def _addressed_study(
             out.notes.append(note)
     if plan is not None and not (adopts or plan.taken) and plan.launches == (remaining, remaining):
         plan = None
-    return _AddressedStudy(name, study, plan, environment, open_takes, lending.left_out)
+    return _AddressedStudy(name, study, plan, environment, open_takes, lending)
 
 
 def _preview_ledger(
@@ -429,12 +429,8 @@ def _preview_phase(
         preview = _preview_recorded(
             experiment, phase, inherited_winners, addressed, out, reached=reached
         )
-    if preview.launches != 0 and addressed.left_out is not None:
-        out.notes.append(addressed.left_out)
-    before_launch = addressed.study if addressed.plan is None else addressed.plan.complete
-    trials = [] if before_launch is None else before_launch.get_trials(deepcopy=False)
-    if addressed.plan is not None:
-        trials = [*trials, *addressed.plan.later]
+    if preview.launches != 0 and addressed.lending.left_out is not None:
+        out.notes.append(addressed.lending.left_out)
     recorded.trainings.add(
         experiment,
         phase,
@@ -442,7 +438,9 @@ def _preview_phase(
         preview.winner,
         addressed.environment,
         preview.launches,
-        trials,
+        addressed.study,
+        addressed.plan,
+        addressed.lending,
     )
     return preview
 

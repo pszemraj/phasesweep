@@ -6,7 +6,7 @@ A run matches a phase's draws to everything the experiment trained before it (:f
 from __future__ import annotations
 
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 import optuna
@@ -16,15 +16,22 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     configuration_id,
     distinct_trials,
-    drawn_cells,
     draws_adaptively,
     grid_search_space,
     sampler_search_space,
 )
+from phasesweep.engine.adoption_plan import AdoptionPlan
 from phasesweep.engine.fingerprints import _identity_payload, _judge_record
 from phasesweep.engine.launch_environment import _trainer_finished, same_cohort
 from phasesweep.engine.optuna import _phase_namespace
-from phasesweep.engine.reread import _assumed_verdict, _finish_asked, ask_draw, mirror_study
+from phasesweep.engine.reread import (
+    Launch,
+    _assumed_verdict,
+    assumed_reader,
+    kept_attempts,
+    mirror_study,
+    walk,
+)
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     DURATION_ATTR,
@@ -129,7 +136,9 @@ class PlannedTrainings:
         winner: Winner,
         environment: EnvironmentIdentity,
         launches: int | None,
-        trials: Sequence[optuna.trial.FrozenTrial],
+        source: optuna.Study | None,
+        plan: AdoptionPlan | None,
+        lending: Lending,
     ) -> None:
         """Record what a previewed phase will have trained and selected once it ends.
 
@@ -139,15 +148,24 @@ class PlannedTrainings:
         :param Winner winner: Its winner, or the stand-in for one to come.
         :param EnvironmentIdentity environment: The environment of its trials.
         :param int | None launches: The trials it would launch, or ``None`` when the count is open.
-        :param Sequence[optuna.trial.FrozenTrial] trials: The phase's recorded and projected kept rows.
+        :param optuna.Study | None source: The addressed study before adoption, if recorded.
+        :param AdoptionPlan | None plan: The projected adoption, when the phase takes or keeps trials.
+        :param Lending lending: The attempts available to take from other phases.
         """
         inherited = self._inherited(phase, winners)
         payload = _identity_payload(experiment, phase, inherited)
-        name = _phase_namespace(experiment.experiment, phase.name)
-        record = _judge_record(
-            None, (), name, experiment, phase, inherited, recorded_root=None
-        ).record
-        study = mirror_study(experiment, phase, None, study_name=name, record=record)
+        before_launch = source if plan is None else plan.complete
+        name = (
+            _phase_namespace(experiment.experiment, phase.name)
+            if before_launch is None
+            else before_launch.study_name
+        )
+        record = None
+        if before_launch is None:
+            record = _judge_record(
+                None, (), name, experiment, phase, inherited, recorded_root=None
+            ).record
+        study = mirror_study(experiment, phase, before_launch, study_name=name, record=record)
         value, verdict = _assumed_verdict(experiment, study, _COMPLETE)
         attrs = {
             TRAINER_ENV_DIGEST_ATTR: environment.digest,
@@ -188,9 +206,11 @@ class PlannedTrainings:
         if draws_whole_space(phase):
             space = sampler_search_space(phase.search_space, phase.repeats)
             grid = grid_search_space(space, phase_name=phase.name)
+            trials = study.get_trials(deepcopy=False)
+            kept = trials if plan is None else [*trials, *plan.later]
             finished = {
                 configuration_id(phase.search_space, row.params): row
-                for row in _finished_trials(trials)
+                for row in _finished_trials(kept)
             }
             fresh: list[JsonObject] = []
             for cell in itertools.product(*grid.values()):
@@ -211,8 +231,10 @@ class PlannedTrainings:
                     if not _trainer_finished(row):
                         self.chosen.extend(attempts(json_object(row.params)))
         elif (
-            draws_adaptively(phase)
+            launches is None
+            or draws_adaptively(phase)
             or (phase.sampler.type == "random" and phase.sampler.seed is None)
+            or (plan is not None and (plan.whole_run.rereads or plan.whole_run.taken_rereads))
             or (finite and self._open_start(experiment, phase, inherited))
         ):
             if finite:
@@ -220,10 +242,27 @@ class PlannedTrainings:
                 for member in members:
                     self.chosen.extend(attempts({**drawn, **member}) * phase.n_trials)
         else:
-            for _ in range(min(phase.n_trials, drawn_cells(phase, retried=0) or phase.n_trials)):
-                asked = ask_draw(study, phase)
-                _finish_asked(study, asked._trial_id, _COMPLETE, value, verdict)
-                self.certain.extend(attempts(json_object(asked.params)))
+            pool = (
+                []
+                if plan is None
+                else kept_attempts(experiment, phase, study, plan.siblings, lending)
+            )
+            slots = walk(
+                experiment,
+                phase,
+                study,
+                pool,
+                assumed_reader(experiment, _COMPLETE),
+                through_launches=True,
+                through_target=True,
+            )
+            draws = (step for step in slots if isinstance(step, Launch))
+            for launch in itertools.islice(draws, launches):
+                trial = launch.slot.rerun
+                if trial is None:
+                    assert launch.asked is not None  # Non-adaptive draws are asked in the walk.
+                    trial = study.get_trials(deepcopy=False)[launch.asked]
+                self.certain.extend(attempts(json_object(trial.params)))
 
     def _inherited(self, phase: Phase, winners: Mapping[str, Winner]) -> dict[str, JsonValue]:
         """Compose a phase's parent layer with a mark for each value yet to be selected.

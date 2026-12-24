@@ -919,6 +919,7 @@ def walk(
     read: Reader,
     *,
     through_launches: bool = False,
+    through_target: bool = False,
     replay: _PartialReplay | None = None,
 ) -> Iterator[Adopt | Launch]:
     """Walk a study's next slots, filling each with the best kept attempt that trained it (:func:`_next_kept`, :func:`_by_fit`, :func:`_read_one`).
@@ -934,6 +935,8 @@ def walk(
     :param Reader read: Gives each taken attempt's content under the current settings.
     :param bool through_launches: Keep projecting past unfilled slots, assuming each launch
         measures, until no kept attempt can fill a later slot; otherwise stop at the first.
+    :param bool through_target: When projecting through launches, keep drawing until the
+        target is met even if no attempt can fill a later slot.
     :param _PartialReplay | None replay: Replay already allocated slots at a sibling's accepted
         boundary in its recorded order, without scheduling slots beyond that boundary.
     :return Iterator[Adopt | Launch]: The slots in allocation order.
@@ -963,7 +966,7 @@ def walk(
     }
     by_result = retries_failures(phase)
     launching: set[int] = set()
-    while pool:
+    while pool or through_target:
         trials = mirror.get_trials(deepcopy=False)
         candidates = _still_fitting(phase, pool, trials) if replay is None else pool[:1]
         positions = _draw_positions(trials)
@@ -1032,7 +1035,9 @@ def walk(
                 not through_launches
                 # The next draw depends on the result this launch will have.
                 or (slot.rerun is None and draws_adaptively(phase))
-                or (cells is None and all(kept.draw in held for kept in pool))
+                or (
+                    not through_target and cells is None and all(kept.draw in held for kept in pool)
+                )
             ):
                 return
             if slot.waiting is not None:
