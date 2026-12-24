@@ -32,6 +32,8 @@ from phasesweep.engine.artifact_roots import (
     refuse_copy_sharing_original,
 )
 from phasesweep.engine.cleanup import (
+    LeftTrials,
+    left_trials,
     project_stale_trials,
     stale_running_notice,
     unread_result_refusal,
@@ -117,8 +119,8 @@ class RecordedStudies:
     """One read-only study snapshot and its projected recovery and adoption."""
 
     studies: dict[str, Sequence[optuna.Study]]
-    #: Trials recorded RUNNING by study, empty while the run that launched them may be active.
-    running: Mapping[str, int]
+    #: The trials of each phase that a killed run left RUNNING, those of phases the config does not name included.
+    left: Mapping[str, LeftTrials]
     #: The studies of phases the config does not name.
     unlisted: Sequence[optuna.Study]
     #: What the whole ledger trained, which each previewed phase adds its trials to.
@@ -256,8 +258,9 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
     configured = [phase.name for phase in experiment.phases]
     studies = read_every_phase_study(validate_ledger(experiment), configured, include_unlisted=True)
     recorded: dict[str, Sequence[optuna.Study]] = {}
-    running: dict[str, int] = {}
+    left: dict[str, LeftTrials] = {}
     for phase in experiment.phases:
+        left[phase.name] = left_trials(experiment, phase, studies[phase.name])
         projected = project_stale_trials(experiment, phase.name, studies[phase.name])
         if projected.evidence_pending:
             raise unread_result_refusal(
@@ -265,12 +268,15 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
             )
         if projected.studies:
             recorded[phase.name] = projected.studies
-            if not active:
-                running.update(projected.running)
-    unlisted = [
-        study for name, found in studies.items() if name not in configured for study in found
-    ]
-    return RecordedStudies(recorded, running, unlisted)
+    unlisted: list[optuna.Study] = []
+    for name, found in studies.items():
+        if name not in configured:
+            unlisted += found
+            rows = (trial for study in found for trial in study.get_trials(deepcopy=False))
+            running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in rows)
+            left[name] = LeftTrials(running, wanted=0)
+    # An active run may still own them.
+    return RecordedStudies(recorded, {} if active else left, unlisted)
 
 
 def _addressed_study(
@@ -371,6 +377,11 @@ def _preview_ledger(
         )
     )
     _raise_collected_errors(errors)
+    for name, left in recorded.left.items():
+        if left.running and name in studies:
+            log.warning(PhaseWarning(name, stale_running_notice(left)))
+        elif left.running:
+            log.warning("phase %s: %s", name, stale_running_notice(left))
     return replace(recorded, trainings=PlannedTrainings(pool))
 
 
@@ -411,7 +422,7 @@ def _preview_phase(
         )
     else:
         preview = _preview_recorded(
-            experiment, phase, inherited_winners, addressed, recorded, out, reached=reached
+            experiment, phase, inherited_winners, addressed, out, reached=reached
         )
     if preview.launches != 0 and addressed.left_out is not None:
         out.notes.append(addressed.left_out)
@@ -431,7 +442,6 @@ def _preview_recorded(
     phase: Phase,
     inherited_winners: dict[str, Winner],
     addressed: _AddressedStudy,
-    recorded: RecordedStudies,
     out: PhaseOutlook,
     *,
     reached: bool,
@@ -442,14 +452,12 @@ def _preview_recorded(
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
     :param _AddressedStudy addressed: The phase's study, if it already exists.
-    :param RecordedStudies recorded: Single study snapshot.
     :param PhaseOutlook out: Receives the verdict, study, notes and example command.
     :param bool reached: Whether the run reaches the phase whatever the re-reads before it yield.
     :raises PhaseSweepError: A launch would refuse the phase's recorded state or launch preflight.
     :return PhasePreview: The winner or placeholder, and the trials a launch would run.
     """
     study = addressed.study
-    running = 0 if study is None else recorded.running.get(study.study_name, 0)
     trials = () if study is None else study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     reruns: list[optuna.trial.FrozenTrial] = []
@@ -485,8 +493,6 @@ def _preview_recorded(
             return PhasePreview(winner=resumed, launches=0, reruns=0)
         resume = resumed
     out.study = addressed.name
-    if running:
-        log.warning(PhaseWarning(phase.name, stale_running_notice(running)))
     if remaining == 0:
         out.verdict = _nothing_to_run(phase, study, finished, partial=False)
         if study is None or resume is None:

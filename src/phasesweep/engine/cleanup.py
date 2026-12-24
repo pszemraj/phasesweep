@@ -82,19 +82,62 @@ def unread_result_refusal(phase_name: str, unable: str, *, active: bool) -> Phas
     )
 
 
-def stale_running_notice(running: int) -> str:
+class LeftTrials(NamedTuple):
+    """The trials recorded RUNNING that no active run owns."""
+
+    running: int
+    #: How many of them the config still has a trial for; the next run stops the others' trainers.
+    wanted: int
+
+
+def left_trials(
+    experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study]
+) -> LeftTrials:
+    """Count the RUNNING trials of a phase's studies, and those the next run waits for or reads.
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: Phase that owns the studies.
+    :param Sequence[optuna.Study] studies: Every study of the phase, as recorded.
+    :return LeftTrials: Both counts over all of them.
+    """
+    running = wanted = 0
+    for study in studies:
+        recorded = held = len(study.get_trials(deepcopy=False, states=(_RUNNING,)))
+        # A damaged study has a refusal of its own.
+        with contextlib.suppress(PhaseSweepError):
+            training, ended, slots = _awaited(experiment, phase, study)
+            held = min(len(training), slots) + ended
+        running += recorded
+        wanted += held
+    return LeftTrials(running, wanted)
+
+
+def stale_running_notice(left: LeftTrials) -> str:
     """Say what the next run does with trials recorded RUNNING that no active run owns.
 
     A count from the ledger does not show whether the trainers still run, so a plan that counts
     these trials as reruns can be too high.
 
-    :param int running: How many trials are recorded RUNNING.
+    :param LeftTrials left: The trials.
     :return str: One sentence.
     """
-    one = running == 1
+    one = left.running == 1
+    recorded = f"{plural(left.running, 'trial')} {'is' if one else 'are'} recorded RUNNING"
+    if not left.wanted:
+        them, trainer = ("it", "its trainer") if one else ("them", "their trainers")
+        return (
+            f"{recorded}, but the config has no trial left for {them}; the next run stops "
+            f"{trainer} if still running."
+        )
+    if left.wanted < left.running:
+        return (
+            f"{recorded}, but the config has trials left for only {left.wanted} of them; the next "
+            "run waits for as many trainers if still running, reruns only trials that left no "
+            "result, and stops the other trainers."
+        )
     trainer, its = ("trainer", "its") if one else ("trainers", "their")
     return (
-        f"{plural(running, 'trial')} {'is' if one else 'are'} recorded RUNNING; the next run waits "
+        f"{recorded}; the next run waits "
         f"for {its} {trainer} if still running and reruns "
         f"{'it only if it' if one else 'only those that'} left no result."
     )
@@ -392,19 +435,12 @@ def await_left_trainers(
         for phase in experiment.phases:
             timeout = phase.timeout_seconds_per_trial
             for study in studies.get(phase.name, ()):
-                left, ended = _left_in(experiment, phase, study)
+                training, _, slots = _awaited(experiment, phase, study)
+                left = _live(experiment, phase, training)
                 if left:
                     # A refused run neither waits for a trainer nor stops one.
                     refuse()
-                # A lowered target can have no slot left for a trial. Its trainer is stopped before
-                # the wait, during which it could finish and exceed the target. A study from before an
-                # edit to the search counts nothing: another one takes its trials.
-                record = _recorded_identity(study)
-                slots = len(left)
-                if record is not None and study.study_name == phase_study_name(
-                    experiment, phase, _recorded_inheritance(record)
-                ):
-                    slots = max(0, trials_left(study, experiment, phase) - ended)
+                # Stopped before the wait, during which it could finish and exceed the target.
                 for _, attempt, _, _ in left[slots:]:
                     _resolve_attempt(attempt, confirm=True)
                 for trial, _, identity, age in left[:slots]:
@@ -428,19 +464,19 @@ def await_left_trainers(
         raise
 
 
-def _left_in(
+def _awaited(
     experiment: Experiment, phase: Phase, study: optuna.Study
-) -> tuple[list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]], int]:
-    """Find the trials of one study whose trainer runs on under a live guardian, on values the phase still searches.
+) -> tuple[list[optuna.trial.FrozenTrial], int, int]:
+    """Find the RUNNING trials of one study that the next run waits for if their trainers still run.
 
     :param Experiment experiment: Experiment supplying the artifact root.
     :param Phase phase: Phase that owns ``study``.
     :param optuna.Study study: Study whose RUNNING trials are inspected.
-    :return tuple[list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]], int]:
-        Each trial with its attempt, its processes and the seconds since its trainer's launch; and how
-        many other RUNNING trials fill a slot, as their trainers ended by themselves.
+    :return tuple[list[optuna.trial.FrozenTrial], int, int]: Those on values the phase still searches
+        whose trainers are not known to have ended by themselves, how many did end, and for how many of
+        the first the phase has a trial left.
     """
-    left = []
+    training = []
     ended = 0
     root = _experiment_dir(experiment)
     space = sampler_search_space(phase.search_space, phase.repeats)
@@ -457,7 +493,35 @@ def _left_in(
             # which recovery restarts.
             if _stale_trial_settlement(trial, None, root).state != "INTERRUPTED":
                 ended += 1
-                continue
+            else:
+                training.append(trial)
+    # A lowered target can have none left. A study from before an edit to the search counts nothing:
+    # another one takes its trials.
+    slots = len(training)
+    record = _recorded_identity(study)
+    if record is not None and study.study_name == phase_study_name(
+        experiment, phase, _recorded_inheritance(record)
+    ):
+        slots = max(0, trials_left(study, experiment, phase) - ended)
+    return training, ended, slots
+
+
+def _live(
+    experiment: Experiment, phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
+) -> list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]]:
+    """Find the trials whose trainer runs on under a live guardian.
+
+    :param Experiment experiment: Experiment supplying the artifact root.
+    :param Phase phase: Phase that owns the trials.
+    :param Sequence[optuna.trial.FrozenTrial] trials: RUNNING trials.
+    :return list[tuple[optuna.trial.FrozenTrial, _AttemptRecord, StaleProcessIdentity, float]]: Each
+        with its attempt, its processes and the seconds since its trainer's launch.
+    """
+    left = []
+    root = _experiment_dir(experiment)
+    for trial in trials:
+        # Recovery words the refusal of a record that cannot be used.
+        with contextlib.suppress(ValueError, ProcessCleanupUncertainError):
             record = _trial_attempt(trial, phase.name, root)
             identity = read_stale_process_identity(
                 record.attempt_dir, expected_attempt_id=record.attempt_id
@@ -467,4 +531,4 @@ def _left_in(
                 # The identity is written once, just before the trainer starts.
                 launched = (record.attempt_dir / PROCESS_IDENTITY_FILE).stat().st_mtime
                 left.append((trial, record, identity, time.time() - launched))
-    return left, ended
+    return left

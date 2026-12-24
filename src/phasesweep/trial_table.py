@@ -11,7 +11,7 @@ from pathlib import Path
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, sampler_search_space
-from phasesweep.engine.cleanup import stale_running_notice
+from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.code_state import CodeStateGroup, patch_path
 from phasesweep.engine.paths import TRIALS_CSV_FILENAME
 from phasesweep.engine.read import (
@@ -481,23 +481,23 @@ def render_trial_tables(
     return "\n".join(lines)
 
 
-def activity_comment(experiment: str, running: int | None, width: int | None) -> str:
+def activity_comment(experiment: str, left: LeftTrials | None, width: int | None) -> str:
     """Say who may still change what ``status`` shows: another process, or only the next run.
 
     :param str experiment: The experiment's name.
-    :param int | None running: How many trials the ledger records as RUNNING while no process
+    :param LeftTrials | None left: The trials the ledger records as RUNNING while no process
         holds the experiment's lock, or ``None`` while one does.
     :param int | None width: Terminal width to wrap to, ``# ``-prefixing each line; ``None`` keeps
         the sentence on one line.
     :return str: The ``#`` comment.
     """
-    if running is None:
+    if left is None:
         text = (
             f"Another phasesweep process is using experiment {experiment!r}; counts and winners "
             "are as of this read."
         )
     else:
-        text = f"No run is active; {stale_running_notice(running)}"
+        text = f"No run is active; {stale_running_notice(left)}"
     if width is None:
         return f"# {text}"
     return "\n".join(wrap(text, width, indent="# ", subsequent_indent="# "))

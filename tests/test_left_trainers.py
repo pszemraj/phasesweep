@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import signal
 import time
 from pathlib import Path
@@ -11,17 +12,21 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Phase
 from phasesweep.config.search import FloatParam, Sampler
+from phasesweep.engine.cleanup import LeftTrials, stale_running_notice
 from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.runtime.supervisor import ATTEMPT_LIFECYCLE_FILE
 from tests.conftest import phase_trials
+from tests.plan_helpers import plan_lines, plan_warnings
 from tests.recovery_helpers import RerunHarness
 
 pytestmark = pytest.mark.integration
 
 _WAITING = "left by an earlier run; waiting for its result; Ctrl-C stops it"
+_STOPS = "the config has no trial left for it; the next run stops its trainer if still running."
 _PHASE = Phase(
     name="p",
     n_trials=2,
@@ -172,12 +177,16 @@ def test_the_last_result_is_read_from_another_shell(
 
 @pytest.mark.parametrize(("high", "kept"), [(1.0, True), (1.1e-5, False)], ids=["wider", "without"])
 def test_an_edited_search_waits_only_for_a_trainer_whose_value_it_still_holds(
-    harness: RerunHarness, high: float, kept: bool
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture, high: float, kept: bool
 ) -> None:
-    """A range that still holds the value keeps the result of the trainer the killed run left. One that lost it stops the trainer instead of waiting."""
+    """A range that still holds the value keeps the result of the trainer the killed run left. One that lost it stops the trainer instead of waiting. The dry run says which."""
     harness.interrupt(harness.config(harness.experiment("killed", _PHASE)), 0, signal.SIGKILL)
     space = {"optimizer.lr": FloatParam(type="float", low=1e-5, high=high, log=True)}
     edited = harness.experiment("killed", _PHASE.model_copy(update={"search_space": space}))
+    caplog.set_level(logging.INFO)
+    run_experiment(edited, dry_run=True)
+    waits = "the next run waits for its trainer if still running and reruns it only if it left no"
+    assert any((waits if kept else _STOPS) in line for line in plan_lines(caplog))
 
     run = harness.spawn(harness.config(edited))
     if kept:
@@ -190,11 +199,31 @@ def test_an_edited_search_waits_only_for_a_trainer_whose_value_it_still_holds(
     assert _launches(harness) == (2 if kept else 3)
 
 
-def test_a_trainer_past_a_lowered_target_is_stopped(harness: RerunHarness) -> None:
-    """The run does not wait for a trial the lowered target has no slot for, and publishes the winner it has."""
+def test_a_dry_run_names_the_trainer_a_renamed_phase_leaves_behind(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The next run stops the trainer of a phase the config no longer names, which the plan says before it costs the training."""
+    harness.interrupt(harness.config(harness.experiment("killed", _PHASE)), 0, signal.SIGKILL)
+    caplog.set_level(logging.INFO)
+
+    renamed = harness.experiment("killed", _PHASE.model_copy(update={"name": "q"}))
+    run_experiment(renamed, dry_run=True)
+
+    (warning,) = [line for line in plan_warnings(caplog) if "RUNNING" in line]
+    assert warning.startswith("phase p: 1 trial is recorded RUNNING") and _STOPS in warning
+
+
+def test_a_trainer_past_a_lowered_target_is_stopped(
+    harness: RerunHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The run does not wait for a trial the lowered target has no slot for, and publishes the winner it has. The dry run and ``status`` say so."""
     config = harness.config(harness.experiment("killed", _PHASE))
     harness.interrupt(config, 1, signal.SIGKILL)
     lowered = harness.experiment("killed", _PHASE.model_copy(update={"n_trials": 1}))
+    caplog.set_level(logging.INFO)
+    run_experiment(lowered, dry_run=True)
+    assert any(_STOPS in line for line in plan_lines(caplog))
+    assert _STOPS in stale_running_notice(read_trial_tables(lowered).unsettled_trials)
 
     assert run_experiment(lowered)["p"].trial_number == 0
 
@@ -219,6 +248,7 @@ def test_a_lowered_target_takes_only_the_results_it_has_room_for(
         waiting_for="trials 1 and 2 started",
     )
     lowered = harness.experiment("killed", phase.model_copy(update={"n_trials": 2}))
+    assert read_trial_tables(lowered).unsettled_trials == LeftTrials(running=2, wanted=1)
     config = harness.config(lowered)
 
     if ended:

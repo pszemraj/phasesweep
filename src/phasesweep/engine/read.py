@@ -22,6 +22,7 @@ from phasesweep.engine.adoption_plan import PendingRereadNotice
 from phasesweep.engine.artifact_roots import study_started
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_reason
+from phasesweep.engine.cleanup import LeftTrials, left_trials
 from phasesweep.engine.code_state import (
     CodeState,
     CodeStateGroup,
@@ -1255,17 +1256,17 @@ def _read_status(
     )
 
 
-def _unsettled_trial_count(phase_studies: Iterable[Sequence[optuna.Study]]) -> int:
+def _unsettled_trials(
+    experiment: Experiment, every: Mapping[str, Sequence[optuna.Study]]
+) -> LeftTrials:
     """Count trials that a rerun would settle, including those in other reading studies.
 
-    :param Iterable[Sequence[optuna.Study]] phase_studies: All available studies per phase.
-    :return int: Number of trials still recorded RUNNING.
+    :param Experiment experiment: Config the next run would use.
+    :param Mapping[str, Sequence[optuna.Study]] every: All available studies by phase.
+    :return LeftTrials: The trials of the configured phases still recorded RUNNING.
     """
-    return sum(
-        len(study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.RUNNING,)))
-        for studies in phase_studies
-        for study in studies
-    )
+    counts = [left_trials(experiment, phase, every[phase.name]) for phase in experiment.phases]
+    return LeftTrials(sum(each.running for each in counts), sum(each.wanted for each in counts))
 
 
 def _latest_parent_overrides(
@@ -1355,7 +1356,7 @@ class TrialTables:
     #: Winner generations whose recorded config no longer matches the current one.
     historical_generations: frozenset[str] = frozenset()
     #: RUNNING trials in every study of the configured phases.
-    unsettled_trials: int = 0
+    unsettled_trials: LeftTrials = LeftTrials(0, 0)
 
 
 def _cli_phase_payloads(
@@ -1432,7 +1433,7 @@ class StatusInspection:
     #: The study each phase's counts and refusal were read from.
     studies: dict[str, optuna.Study]
     #: RUNNING trials in every study of the configured phases.
-    unsettled_trials: int
+    unsettled_trials: LeftTrials
 
 
 def inspect_status(
@@ -1462,7 +1463,7 @@ def inspect_status(
         payload,
         refusals,
         studies,
-        _unsettled_trial_count(capture.every[phase.name] for phase in experiment.phases),
+        _unsettled_trials(experiment, capture.every),
     )
 
 
@@ -1800,5 +1801,5 @@ def read_trial_tables(experiment: Experiment) -> TrialTables:
             for view in winners.values()
             if view.generation_id is not None and view.config_matches_current is False
         ),
-        unsettled_trials=_unsettled_trial_count(every.values()),
+        unsettled_trials=_unsettled_trials(experiment, every),
     )
